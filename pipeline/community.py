@@ -1,0 +1,402 @@
+"""Detect functional communities in the call graph using the Leiden algorithm.
+
+Pipeline stage: takes a KnowledgeGraph enriched with CALLS edges (Phase 5)
+and clusters symbol nodes into communities based on call relationships. Creates
+Community nodes and MEMBER_OF edges connecting symbols to their communities.
+
+Community detection:
+  - Symbol-to-symbol edges (CALLS, EXTENDS, IMPLEMENTS, USES_TYPE) feed igraph
+  - Leiden algorithm (RBConfigurationVertexPartition) clusters the graph
+  - Isolated symbols (no CALLS edges) get single-member communities
+  - Community labels are derived from directory frequency (factual)
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import igraph as ig
+import leidenalg
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
+
+logger = logging.getLogger(__name__)
+
+# Symbol kinds that participate in community detection
+_SYMBOL_KINDS: frozenset[NodeKind] = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD})
+
+# Directories to skip when traversing for AGENTS.md files
+_SKIP_DIRS: frozenset[str] = frozenset({".venv", "node_modules", ".git", "__pycache__", ".mypy_cache"})
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def detect_communities(
+    graph: KnowledgeGraph,
+    repo_path: Path,
+    resolution: float = 0.3,
+) -> KnowledgeGraph:
+    """Cluster the call graph into functional communities.
+
+    Args:
+        graph: KnowledgeGraph with nodes + symbol-level edges from Phases 1-6.
+        repo_path: Absolute path to the repository root.
+        resolution: Leiden resolution parameter. Higher values produce more,
+            smaller communities. Default 0.3 balances granularity and cohesion
+            for large codebases (~50-150 meaningful clusters at 55K symbols).
+
+    Returns:
+        The same KnowledgeGraph enriched with Community nodes and MEMBER_OF edges.
+    """
+    _used_labels.clear()
+
+    # Build igraph from CALLS + IMPORTS edges
+    ig_graph, vertex_ids = _build_igraph(graph)
+
+    # Run Leiden if we have vertices
+    partitions: list[list[int]] = []
+    if ig_graph.vcount() > 0:
+        partitions = _run_leiden(ig_graph, resolution)
+
+    # Collect all symbol node IDs
+    all_symbol_ids: set[str] = set()
+    symbol_by_id: dict[str, Node] = {}
+    for node in graph.nodes():
+        if node.kind in _SYMBOL_KINDS:
+            all_symbol_ids.add(node.id)
+            symbol_by_id[node.id] = node
+
+    # Symbols that are in the igraph vs isolated
+    igraph_symbol_ids: set[str] = set(vertex_ids) & all_symbol_ids
+    isolated_symbol_ids: set[str] = all_symbol_ids - igraph_symbol_ids
+
+    # Load AGENTS.md intents
+    intents = _load_agents_intents(repo_path)
+
+    # Create community nodes from Leiden partitions
+    community_index = 0
+    leiden_count = 0
+
+    for partition_indices in partitions:
+        # Map vertex indices back to node IDs, keep only symbols
+        member_ids = [vertex_ids[vi] for vi in partition_indices if vertex_ids[vi] in symbol_by_id]
+        if not member_ids:
+            continue
+
+        members = [symbol_by_id[mid] for mid in member_ids]
+        label = _label_community(members)
+        metadata = _build_community_metadata(members, ig_graph, vertex_ids, intents, label)
+
+        community_node = Node(
+            id=f"community:{community_index}:Community",
+            name=label,
+            kind=NodeKind.COMMUNITY,
+            file_path="",
+            metadata=metadata,
+        )
+        graph.add_node(community_node)
+
+        for mid in member_ids:
+            graph.add_edge(
+                Edge(
+                    source_id=mid,
+                    target_id=community_node.id,
+                    type=EdgeType.MEMBER_OF,
+                    confidence=1.0,
+                    metadata={},
+                )
+            )
+
+        community_index += 1
+        leiden_count += 1
+
+    # Create single-member communities for isolated symbols
+    isolated_count = 0
+    for symbol_id in sorted(isolated_symbol_ids):
+        node = symbol_by_id[symbol_id]
+        label = _label_community([node])
+        metadata = _build_community_metadata([node], None, vertex_ids, intents, label)
+
+        community_node = Node(
+            id=f"community:{community_index}:Community",
+            name=label,
+            kind=NodeKind.COMMUNITY,
+            file_path="",
+            metadata=metadata,
+        )
+        graph.add_node(community_node)
+
+        graph.add_edge(
+            Edge(
+                source_id=symbol_id,
+                target_id=community_node.id,
+                type=EdgeType.MEMBER_OF,
+                confidence=1.0,
+                metadata={},
+            )
+        )
+
+        community_index += 1
+        isolated_count += 1
+
+    logger.info(
+        "Detected %d communities (%d from Leiden, %d isolated) for %d symbols",
+        community_index,
+        leiden_count,
+        isolated_count,
+        len(all_symbol_ids),
+    )
+
+    return graph
+
+
+# ---------------------------------------------------------------------------
+# Private helpers
+# ---------------------------------------------------------------------------
+
+
+def _build_igraph(
+    graph: KnowledgeGraph,
+) -> tuple[ig.Graph, list[str]]:
+    """Build an igraph from symbol-to-symbol edges for community detection.
+
+    Uses CALLS, EXTENDS, IMPLEMENTS, and USES_TYPE edges — all of which connect
+    symbol nodes directly. IMPORTS edges are excluded because they connect
+    File→Module nodes, which would distort Leiden partitioning.
+
+    Returns:
+        Tuple of (igraph.Graph, list of vertex IDs in igraph vertex order).
+    """
+    edge_types = [EdgeType.CALLS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE]
+    all_edges = []
+    for et in edge_types:
+        all_edges.extend(graph.get_edges(edge_type=et))
+
+    if not all_edges:
+        return ig.Graph(directed=True), []
+
+    edge_tuples = [(e.source_id, e.target_id, e.confidence) for e in all_edges]
+
+    ig_graph = ig.Graph.TupleList(
+        edge_tuples,
+        directed=True,
+        vertex_name_attr="node_id",
+        edge_attrs=["weight"],
+    )
+
+    vertex_ids: list[str] = ig_graph.vs["node_id"]
+    return ig_graph, vertex_ids
+
+
+def _run_leiden(
+    ig_graph: ig.Graph,
+    resolution: float,
+) -> list[list[int]]:
+    """Run Leiden community detection on the igraph.
+
+    Uses RBConfigurationVertexPartition (NOT ModularityVertexPartition) because
+    ModularityVertexPartition silently ignores the resolution parameter.
+
+    Returns:
+        List of vertex index lists, one per community.
+    """
+    if ig_graph.vcount() == 0:
+        return []
+
+    partition = leidenalg.find_partition(
+        ig_graph,
+        leidenalg.RBConfigurationVertexPartition,
+        weights="weight",
+        resolution_parameter=resolution,
+        n_iterations=-1,
+        seed=42,
+    )
+
+    return list(partition)
+
+
+_used_labels: set[str] = set()
+
+
+def _label_community(
+    members: list[Node],
+    common_prefix: str = "",
+) -> str:
+    """Derive a unique community label from directory + top symbols.
+
+    Uses 2-level directory paths for specificity. When a label would collide
+    with an already-used label, appends the top symbol name to disambiguate.
+    """
+    dir_counts: Counter[str] = Counter()
+    for member in members:
+        fp = member.file_path
+        if fp.startswith(common_prefix):
+            fp = fp[len(common_prefix) :]
+        parts = [p for p in fp.split("/") if p]
+        if len(parts) >= 3:
+            directory = "/".join(parts[:2])
+        elif len(parts) >= 2:
+            directory = parts[0]
+        else:
+            directory = fp
+        dir_counts[directory] += 1
+
+    if not dir_counts:
+        return "unknown"
+
+    total = len(members)
+    top_dirs = dir_counts.most_common(3)
+
+    if top_dirs[0][1] > total * 0.5:
+        base_label = top_dirs[0][0]
+    else:
+        labels = [d for d, _ in top_dirs]
+        base_label = " + ".join(labels)
+
+    # Disambiguate duplicate labels using the top symbol name
+    label = base_label
+    if label in _used_labels:
+        top_names = sorted(
+            (m.name for m in members),
+            key=lambda n: len(n),
+            reverse=True,
+        )
+        for name in top_names[:3]:
+            candidate = f"{base_label} ({name})"
+            if candidate not in _used_labels:
+                label = candidate
+                break
+        else:
+            label = f"{base_label} ({len(members)} symbols)"
+
+    _used_labels.add(label)
+    return label
+
+
+def _load_agents_intents(repo_path: Path) -> dict[str, str]:
+    """Parse first-paragraph intents from AGENTS.md files in the repository.
+
+    Returns:
+        Mapping of directory (relative to repo_path) to intent paragraph text.
+    """
+    intents: dict[str, str] = {}
+    for root, dirs, files in os.walk(repo_path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        if "AGENTS.md" not in files:
+            continue
+
+        agents_file = Path(root) / "AGENTS.md"
+        try:
+            text = agents_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+
+        directory = str(agents_file.parent.relative_to(repo_path))
+        lines = text.splitlines()
+
+        # Skip title line (starts with #) and any blank lines after it
+        para_lines: list[str] = []
+        past_title = False
+        for line in lines:
+            if not past_title:
+                if line.startswith("#"):
+                    past_title = True
+                continue
+            # Skip blank lines between title and first paragraph
+            if not para_lines and not line.strip():
+                continue
+            # Stop at next blank line or heading after collecting paragraph
+            if para_lines and (not line.strip() or line.startswith("##")):
+                break
+            para_lines.append(line.strip())
+
+        if para_lines:
+            intents[directory] = " ".join(para_lines)
+
+    return intents
+
+
+def _build_community_metadata(
+    members: list[Node],
+    ig_graph: ig.Graph | None,
+    vertex_ids: list[str],
+    intents: dict[str, str],
+    label: str,
+) -> dict[str, Any]:
+    """Build rich metadata for a community node.
+
+    Includes top symbols, directories, decorator patterns, member count,
+    intent from AGENTS.md, and directory concentration metric.
+    """
+    common_prefix = ""
+
+    # top_symbols: top 5 by in-degree within igraph
+    if ig_graph is not None and ig_graph.vcount() > 0:
+        vertex_id_to_idx: dict[str, int] = {vid: i for i, vid in enumerate(vertex_ids)}
+        member_degrees: list[tuple[str, int]] = []
+        for m in members:
+            idx = vertex_id_to_idx.get(m.id)
+            if idx is not None:
+                in_deg: int = ig_graph.degree(idx, mode="in")
+                member_degrees.append((m.name, in_deg))
+            else:
+                member_degrees.append((m.name, 0))
+        member_degrees.sort(key=lambda x: x[1], reverse=True)
+        top_symbols = [name for name, _ in member_degrees[:5]]
+    else:
+        top_symbols = [m.name for m in members[:5]]
+
+    # directories: unique dirs sorted by member count descending
+    dir_counts: Counter[str] = Counter()
+    for m in members:
+        fp = m.file_path
+        if fp.startswith(common_prefix):
+            fp = fp[len(common_prefix) :]
+        parts = [p for p in fp.split("/") if p]
+        if len(parts) >= 3:
+            directory = "/".join(parts[:2])
+        elif len(parts) >= 2:
+            directory = parts[0]
+        else:
+            directory = fp
+        dir_counts[directory] += 1
+
+    directories = [d for d, _ in dir_counts.most_common()]
+
+    # decorator_patterns: top 5 most frequent decorators
+    decorator_counts: Counter[str] = Counter()
+    for m in members:
+        if m.decorators:
+            for dec in m.decorators:
+                decorator_counts[dec] += 1
+    decorator_patterns = [d for d, _ in decorator_counts.most_common(5)]
+
+    # directory_concentration: fraction of members in dominant directory
+    total = len(members)
+    dominant_count = dir_counts.most_common(1)[0][1] if dir_counts else 0
+    directory_concentration = dominant_count / total if total > 0 else 0.0
+
+    # intent: join intents from matching directories
+    intent_parts: list[str] = []
+    for d in directories:
+        if d in intents:
+            intent_parts.append(intents[d])
+    intent = " ".join(intent_parts)
+
+    return {
+        "top_symbols": top_symbols,
+        "directories": directories,
+        "decorator_patterns": decorator_patterns,
+        "member_count": total,
+        "intent": intent,
+        "directory_concentration": directory_concentration,
+    }

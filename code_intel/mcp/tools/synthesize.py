@@ -1,0 +1,97 @@
+"""Synthesize-feature MCP tool for the code-intelligence server.
+
+Thin wrapper that registers a ``synthesize_feature`` MCP tool, allowing
+programmatic synthesis of feature documentation from assembled context.
+Uses ``write_feature_doc`` for atomic markdown + JSON index + Pinecone storage.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+from code_intel.db import KuzuAdapter
+from code_intel.synthesis.assembler import assemble_context
+from code_intel.synthesis.index import FeatureIndex
+from code_intel.synthesis.store import FeatureStore, write_feature_doc
+from code_intel.synthesis.synthesizer import DEFAULT_MODEL, synthesize_feature
+
+logger = logging.getLogger(__name__)
+
+
+def register_synthesize_tool(mcp: FastMCP, adapter: KuzuAdapter) -> None:
+    """Register the synthesize_feature tool on the given MCP server.
+
+    Args:
+        mcp: The FastMCP server instance.
+        adapter: KuzuAdapter for Cypher graph queries.
+    """
+
+    @mcp.tool()
+    async def synthesize_feature_tool(scope: str, model: str = DEFAULT_MODEL) -> str:
+        """Synthesize feature documentation from a PR number, commit range, or 'recent'.
+
+        Assembles multi-source context (structural graph, intent records, code)
+        and calls Claude to produce structured feature documentation.
+
+        Args:
+            scope: PR number (e.g. "42"), commit range (e.g. "abc..def"), or "recent".
+            model: Claude model name (default: claude-sonnet-4-5-20250514).
+        """
+        if not os.getenv("ANTHROPIC_API_KEY"):
+            return "Error: ANTHROPIC_API_KEY not set. Set this environment variable to use synthesis."
+
+        # Create IntentStore if Pinecone key available
+        intent_store = None
+        if os.getenv("PINECONE_API_KEY"):
+            try:
+                from code_intel.intent.store import IntentStore
+
+                intent_store = IntentStore()
+            except Exception:
+                logger.warning("IntentStore init failed, continuing without intent data")
+
+        repo_path = Path.cwd()
+
+        try:
+            ctx = assemble_context(adapter, intent_store, repo_path, scope)
+        except Exception:
+            logger.exception("Context assembly failed")
+            return f"Error: Failed to assemble context for scope '{scope}'. Check git repository and scope format."
+
+        try:
+            result = synthesize_feature(ctx, model)
+        except Exception:
+            logger.exception("Synthesis failed")
+            return "Error: Synthesis failed. Check ANTHROPIC_API_KEY and model availability."
+
+        # Write output via storage pipeline
+        output_dir = Path("docs/features")
+        index = FeatureIndex(output_dir)
+
+        feature_store: FeatureStore | None = None
+        if os.getenv("PINECONE_API_KEY"):
+            try:
+                feature_store = FeatureStore()
+            except Exception:
+                logger.warning("FeatureStore init failed, continuing without Pinecone")
+
+        try:
+            output_path = write_feature_doc(result, ctx, output_dir, index, feature_store)
+        except Exception:
+            logger.exception("Storage pipeline failed")
+            return "Error: Synthesis succeeded but storage pipeline failed. Check file permissions."
+
+        return (
+            f"## Synthesis Complete\n\n"
+            f"**Feature:** {result.feature_name}\n"
+            f"**Schema:** {result.schema_used}\n"
+            f"**Tokens:** {result.input_tokens} input, {result.output_tokens} output\n"
+            f"**Model:** {result.model}\n"
+            f"**Refined:** {result.was_refined}\n"
+            f"**Output:** {output_path}\n\n"
+            f"{result.markdown}"
+        )

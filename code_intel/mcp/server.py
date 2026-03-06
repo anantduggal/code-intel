@@ -1,0 +1,55 @@
+"""Stdio transport entry point for the code-intelligence MCP server.
+
+Usage::
+
+    python -m code_intel.mcp.server --db .code-intel/graph.db
+    python -m code_intel.mcp.server --db .code-intel/graph.db --verbose
+
+The server communicates over stdin/stdout using the MCP JSON-RPC protocol.
+Claude Desktop and other MCP clients can connect via this stdio transport.
+
+Set ``PINECONE_API_KEY`` to enable intent tools (query_intent, link_doc).
+If the key is not set, intent tools are silently skipped.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import click
+
+from code_intel.explorer.app import create_mcp_server
+
+_DEFAULT_DB_PATH = ".code-intel/graph.db"
+
+
+@click.command("mcp-stdio")
+@click.option(
+    "--db",
+    default=_DEFAULT_DB_PATH,
+    show_default=True,
+    help="Path to KuzuDB database directory.",
+)
+@click.option(
+    "--verbose",
+    is_flag=True,
+    default=False,
+    help="Enable verbose (DEBUG) logging.",
+)
+def cli(db: str, verbose: bool) -> None:
+    """Start the code-intelligence MCP server over stdio transport."""
+    db_path = Path(db)
+    if not db_path.exists():
+        click.echo(
+            f"Error: Database not found at '{db_path}'.\nRun `code-intel build` first to create the graph.",
+            err=True,
+        )
+        sys.exit(1)
+
+    mcp = create_mcp_server(db_path, verbose=verbose)
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    cli()

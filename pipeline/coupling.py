@@ -1,0 +1,309 @@
+"""Detect change coupling from git history.
+
+Pipeline stage: takes a KnowledgeGraph with File nodes (from Phase 2) and
+analyzes git commit history to discover files that change together more often
+than chance predicts. Creates COUPLED_WITH edges between co-changing file pairs.
+
+Coupling score uses symmetric Jaccard: |A intersect B| / |A union B|.
+Only pairs with jaccard >= threshold AND co_change_count >= min_co_changes
+produce edges. Edge metadata includes jaccard_score, co_change_count,
+sample_commits (up to 3), and last_co_change ISO date.
+"""
+
+from __future__ import annotations
+
+import itertools
+import logging
+import re
+import subprocess
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge
+
+logger = logging.getLogger(__name__)
+
+# Bot author patterns to filter out
+_BOT_AUTHOR_RE = re.compile(r"dependabot|renovate|github-actions|\[bot\]", re.IGNORECASE)
+
+# Generated file patterns to exclude from per-commit file lists
+_GENERATED_FILE_PATTERNS = (
+    "_pb2.py",
+    "alembic/versions/",
+    "docs/generated/",
+    ".planning/",
+)
+
+
+@dataclass
+class _CommitRecord:
+    """Parsed git commit with file lists."""
+
+    sha: str
+    date: str
+    author: str
+    files: list[str]  # Only .py files after filtering
+    total_file_count: int  # All files in the raw commit (for bulk filtering)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def detect_coupling(
+    graph: KnowledgeGraph,
+    repo_path: Path,
+    max_commits: int = 2000,
+    min_co_changes: int = 3,
+    coupling_threshold: float = 0.3,
+    max_files_per_commit: int = 50,
+) -> KnowledgeGraph:
+    """Analyze git history for file co-changes and create COUPLED_WITH edges.
+
+    Args:
+        graph: KnowledgeGraph with File nodes from Phase 2.
+        repo_path: Absolute path to the repository root.
+        max_commits: Maximum number of commits to analyze.
+        min_co_changes: Minimum co-change count to create an edge.
+        coupling_threshold: Minimum Jaccard score to create an edge.
+        max_files_per_commit: Commits touching more files than this are
+            filtered out (bulk commits like reformats).
+
+    Returns:
+        The same KnowledgeGraph enriched with COUPLED_WITH edges.
+    """
+    # Build lookup from graph's File nodes
+    current_files: set[str] = set()
+    file_path_to_node_id: dict[str, str] = {}
+    for node in graph.nodes():
+        if node.kind == NodeKind.FILE:
+            current_files.add(node.file_path)
+            file_path_to_node_id[node.file_path] = node.id
+
+    if not current_files:
+        logger.warning("No File nodes in graph; skipping coupling detection")
+        return graph
+
+    # Parse and filter git history
+    raw_commits = _parse_git_log(repo_path, max_commits)
+    filtered_commits = _filter_commits(raw_commits, max_files_per_commit)
+
+    # Build indexes and compute coupling
+    file_to_commits, commit_to_files, commit_dates = _build_file_index(filtered_commits, current_files)
+    couplings = _compute_coupling(file_to_commits, commit_to_files, commit_dates, min_co_changes, coupling_threshold)
+
+    # Create COUPLED_WITH edges
+    for file_a, file_b, jaccard, co_count, sample_shas, last_date in couplings:
+        graph.add_edge(
+            Edge(
+                source_id=file_path_to_node_id[file_a],
+                target_id=file_path_to_node_id[file_b],
+                type=EdgeType.COUPLED_WITH,
+                confidence=jaccard,
+                metadata={
+                    "jaccard_score": round(jaccard, 4),
+                    "co_change_count": co_count,
+                    "sample_commits": sample_shas,
+                    "last_co_change": last_date,
+                },
+            )
+        )
+
+    logger.info(
+        "Created %d COUPLED_WITH edges from %d commits (%d after filtering)",
+        len(couplings),
+        len(raw_commits),
+        len(filtered_commits),
+    )
+
+    return graph
+
+
+# ---------------------------------------------------------------------------
+# Private helpers
+# ---------------------------------------------------------------------------
+
+
+def _parse_git_log(repo_path: Path, max_commits: int) -> list[_CommitRecord]:
+    """Run git log and parse commit records with file lists.
+
+    Uses a single subprocess call with --name-only to get all file names per
+    commit (no file type filter). Each commit's total_file_count reflects ALL
+    files while the files list contains only .py files.
+    """
+    cmd = [
+        "git",
+        "log",
+        "--no-merges",
+        "--format=COMMIT%x00%H%x00%aI%x00%aN",
+        "--name-only",
+        f"-n{max_commits}",
+    ]
+
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        logger.warning("Failed to run git log in %s; skipping coupling detection", repo_path)
+        return []
+
+    commits: list[_CommitRecord] = []
+    current_sha = ""
+    current_date = ""
+    current_author = ""
+    all_files: list[str] = []
+
+    for line in result.stdout.splitlines():
+        if line.startswith("COMMIT\x00"):
+            # Flush previous commit
+            if current_sha:
+                py_files = [f for f in all_files if f.endswith(".py")]
+                commits.append(
+                    _CommitRecord(
+                        sha=current_sha,
+                        date=current_date,
+                        author=current_author,
+                        files=py_files,
+                        total_file_count=len(all_files),
+                    )
+                )
+
+            parts = line.split("\x00")
+            current_sha = parts[1] if len(parts) > 1 else ""
+            current_date = parts[2] if len(parts) > 2 else ""
+            current_author = parts[3] if len(parts) > 3 else ""
+            all_files = []
+        elif line.strip():
+            all_files.append(line.strip())
+
+    # Flush last commit
+    if current_sha:
+        py_files = [f for f in all_files if f.endswith(".py")]
+        commits.append(
+            _CommitRecord(
+                sha=current_sha,
+                date=current_date,
+                author=current_author,
+                files=py_files,
+                total_file_count=len(all_files),
+            )
+        )
+
+    return commits
+
+
+def _filter_commits(commits: list[_CommitRecord], max_files_per_commit: int) -> list[_CommitRecord]:
+    """Filter out bulk commits, bot authors, and commits with only generated files."""
+    filtered: list[_CommitRecord] = []
+
+    for commit in commits:
+        # Filter bulk commits by total file count (all types, not just .py)
+        if commit.total_file_count > max_files_per_commit:
+            continue
+
+        # Filter bot authors
+        if _BOT_AUTHOR_RE.search(commit.author):
+            continue
+
+        # Remove generated files from .py list
+        clean_files = [f for f in commit.files if not any(f.endswith(pat) if not pat.endswith("/") else pat in f for pat in _GENERATED_FILE_PATTERNS)]
+
+        # Skip commits with no .py files after generated-file removal
+        if not clean_files:
+            continue
+
+        filtered.append(
+            _CommitRecord(
+                sha=commit.sha,
+                date=commit.date,
+                author=commit.author,
+                files=clean_files,
+                total_file_count=commit.total_file_count,
+            )
+        )
+
+    return filtered
+
+
+def _build_file_index(
+    commits: list[_CommitRecord],
+    current_files: set[str],
+) -> tuple[dict[str, set[str]], dict[str, list[str]], dict[str, str]]:
+    """Build file-to-commits, commit-to-files, and commit-dates indexes.
+
+    Only includes files that exist in current_files (the graph's File nodes).
+    """
+    file_to_commits: dict[str, set[str]] = defaultdict(set)
+    commit_to_files: dict[str, list[str]] = {}
+    commit_dates: dict[str, str] = {}
+
+    for commit in commits:
+        files_in_graph = [f for f in commit.files if f in current_files]
+        if not files_in_graph:
+            continue
+
+        commit_to_files[commit.sha] = files_in_graph
+        commit_dates[commit.sha] = commit.date
+
+        for file_path in files_in_graph:
+            file_to_commits[file_path].add(commit.sha)
+
+    return dict(file_to_commits), commit_to_files, commit_dates
+
+
+def _compute_coupling(
+    file_to_commits: dict[str, set[str]],
+    commit_to_files: dict[str, list[str]],
+    commit_dates: dict[str, str],
+    min_co_changes: int,
+    coupling_threshold: float,
+) -> list[tuple[str, str, float, int, list[str], str]]:
+    """Compute coupling scores for file pairs that co-change frequently.
+
+    Returns list of (file_a, file_b, jaccard, co_change_count, sample_commits,
+    last_co_change) tuples sorted by jaccard descending.
+    """
+    # Count co-occurrences: for each commit, generate all pairs
+    co_occur: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    for sha, files in commit_to_files.items():
+        if len(files) < 2:
+            continue
+        for file_a, file_b in itertools.combinations(sorted(files), 2):
+            co_occur[(file_a, file_b)].append(sha)
+
+    # Compute Jaccard for pairs meeting minimum co-change count
+    results: list[tuple[str, str, float, int, list[str], str]] = []
+
+    for (file_a, file_b), shared_shas in co_occur.items():
+        co_count = len(shared_shas)
+        if co_count < min_co_changes:
+            continue
+
+        set_a = file_to_commits[file_a]
+        set_b = file_to_commits[file_b]
+        jaccard = len(set_a & set_b) / len(set_a | set_b)
+
+        if jaccard < coupling_threshold:
+            continue
+
+        # Sample commits: up to 3 most recent by date
+        sorted_shas = sorted(shared_shas, key=lambda s: commit_dates.get(s, ""), reverse=True)
+        sample_commits = sorted_shas[:3]
+        last_co_change = commit_dates.get(sorted_shas[0], "")
+
+        results.append((file_a, file_b, jaccard, co_count, sample_commits, last_co_change))
+
+    # Sort by Jaccard descending for deterministic output
+    results.sort(key=lambda r: (-r[2], r[0], r[1]))
+
+    return results

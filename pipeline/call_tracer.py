@@ -1,0 +1,768 @@
+"""Extract call expressions and resolve them to CALLS edges via 4-tier resolution.
+
+Pipeline stage: takes a KnowledgeGraph enriched with IMPORTS edges (Phase 4),
+extracts call expressions from function/method bodies via tree-sitter, resolves
+each through a tiered strategy, and creates CALLS edges with confidence scoring.
+
+Resolution tiers (first match wins):
+  1. Same-file   (1.0) -- call name matches a symbol defined in the same file
+  2. Import-resolved (1.0) -- call name was imported into this file
+  3. Receiver method (0.8) -- self.method(), self.client.method(), obj.method()
+  4. Global fuzzy (0.5) -- unique name match across the codebase (blocklist applied)
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import tree_sitter_python
+from tree_sitter import Language, Parser
+
+from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
+from pipeline.symbol_table import SymbolTable
+
+logger = logging.getLogger(__name__)
+
+PY_LANGUAGE = Language(tree_sitter_python.language())
+
+# Regex to extract type annotation from __init__ parameter: `name: SomeType`
+_PARAM_TYPE_RE = re.compile(r"(\w+)\s*:\s*([A-Za-z_]\w*)")
+
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RawCall:
+    """A single call expression extracted from a function/method body."""
+
+    caller_node_id: str  # Node ID of enclosing function/method
+    caller_file: str  # file_path of source file
+    call_name: str  # Resolved callable name
+    call_line: int  # 1-indexed source line
+    call_type: str  # "simple", "self_method", "self_attr_method", "attribute"
+    receiver: str | None  # For attribute calls: object name
+    attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
+    enclosing_class_id: str | None  # If inside a method, the class node ID
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def trace_calls(
+    graph: KnowledgeGraph,
+    symbol_table: SymbolTable,
+    repo_path: Path,
+) -> KnowledgeGraph:
+    """Extract call expressions and create CALLS edges.
+
+    Args:
+        graph: KnowledgeGraph with nodes + IMPORTS edges from Phases 2-4.
+        symbol_table: SymbolTable mapping qualified_name -> Node.
+        repo_path: Absolute path to the repository root.
+
+    Returns:
+        The same KnowledgeGraph enriched with CALLS edges.
+    """
+    # Pass 1: Build lookup indexes
+    same_file_index = _build_same_file_index(graph)
+    import_name_index = _build_import_name_index(graph)
+    class_method_index = _build_class_method_index(graph)
+    name_to_nodes = _build_name_to_nodes_index(graph)
+
+    # Pass 1b: Extract raw calls from all files
+    parser = Parser(PY_LANGUAGE)
+    raw_calls: list[RawCall] = []
+
+    for file_node in graph.nodes():
+        if file_node.kind != NodeKind.FILE or not file_node.file_path.endswith(".py"):
+            continue
+        calls = _extract_calls_from_file(file_node.file_path, graph, repo_path, parser)
+        raw_calls.extend(calls)
+
+    # Pass 2: Resolve each call through 4 tiers
+    stats = _ResolutionStats()
+    for call in raw_calls:
+        edge = _resolve_call(
+            call,
+            same_file_index,
+            import_name_index,
+            class_method_index,
+            name_to_nodes,
+            graph,
+            stats,
+        )
+        if edge is not None:
+            graph.add_edge(edge)
+
+    logger.info(
+        "Call tracing complete: %d calls extracted, %d resolved (same_file=%d, import_resolved=%d, receiver_method=%d, global_fuzzy=%d), %d skipped",
+        stats.total,
+        stats.resolved,
+        stats.same_file,
+        stats.import_resolved,
+        stats.receiver_method,
+        stats.global_fuzzy,
+        stats.skipped,
+    )
+
+    return graph
+
+
+# ---------------------------------------------------------------------------
+# Stats tracking
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ResolutionStats:
+    total: int = 0
+    resolved: int = 0
+    same_file: int = 0
+    import_resolved: int = 0
+    receiver_method: int = 0
+    global_fuzzy: int = 0
+    skipped: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Index builders
+# ---------------------------------------------------------------------------
+
+
+def _build_same_file_index(
+    graph: KnowledgeGraph,
+) -> dict[tuple[str, str], str]:
+    """Build (file_path, symbol_name) -> node_id for same-file resolution."""
+    index: dict[tuple[str, str], str] = {}
+    for node in graph.nodes():
+        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD):
+            index[(node.file_path, node.name)] = node.id
+    return index
+
+
+def _build_import_name_index(
+    graph: KnowledgeGraph,
+) -> dict[tuple[str, str], str]:
+    """Build (file_path, local_name) -> target_node_id from IMPORTS edges.
+
+    For 'from X import Y': local_name is Y (or alias if aliased).
+    For 'import X.Y.Z as W': local_name is W.
+    """
+    index: dict[tuple[str, str], str] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
+        # Extract importing file path from source_id
+        # source_id format: "{file_path}:{filename}:File"
+        source_parts = edge.source_id.rsplit(":", 2)
+        if len(source_parts) < 3:
+            continue
+        file_path = source_parts[0]
+
+        # Extract local name: alias takes precedence, else target name
+        alias = edge.metadata.get("alias")
+        if alias:
+            local_name = alias
+        else:
+            # Target name from target_id: "{file_path}:{name}:{kind}"
+            target_parts = edge.target_id.rsplit(":", 2)
+            if len(target_parts) < 3:
+                continue
+            local_name = target_parts[1]
+
+        index[(file_path, local_name)] = edge.target_id
+    return index
+
+
+def _build_class_method_index(
+    graph: KnowledgeGraph,
+) -> dict[tuple[str, str], str]:
+    """Build (class_id, method_name) -> method_node_id from DEFINES edges."""
+    index: dict[tuple[str, str], str] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
+        target = graph.get_node(edge.target_id)
+        if target and target.kind == NodeKind.METHOD:
+            index[(edge.source_id, target.name)] = target.id
+    return index
+
+
+def _build_name_to_nodes_index(
+    graph: KnowledgeGraph,
+) -> dict[str, list[Node]]:
+    """Build symbol_name -> [Node] for tier 4 global fuzzy matching."""
+    index: dict[str, list[Node]] = {}
+    for node in graph.nodes():
+        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD):
+            index.setdefault(node.name, []).append(node)
+    return index
+
+
+# ---------------------------------------------------------------------------
+# Call extraction
+# ---------------------------------------------------------------------------
+
+
+def _extract_calls_from_file(
+    file_path: str,
+    graph: KnowledgeGraph,
+    repo_path: Path,
+    parser: Parser,
+) -> list[RawCall]:
+    """Extract all call expressions from function/method bodies in a file."""
+    try:
+        source = (repo_path / file_path).read_bytes()
+    except OSError:
+        return []
+
+    tree = parser.parse(source)
+    if tree.root_node.has_error:
+        return []
+
+    calls: list[RawCall] = []
+    file_node_id = f"{file_path}:{Path(file_path).name}:File"
+
+    # Build a map of function/class nodes in this file for caller ID construction
+    _extract_from_children(tree.root_node.children, calls, file_path, file_node_id, graph)
+
+    return calls
+
+
+def _extract_from_children(
+    children: list[Any],
+    out: list[RawCall],
+    file_path: str,
+    file_node_id: str,
+    graph: KnowledgeGraph,
+    class_name: str | None = None,
+    class_node_id: str | None = None,
+) -> None:
+    """Walk top-level children to find function/class definitions and extract calls."""
+    for child in children:
+        actual = child
+        decorator_nodes: list[Any] = []
+
+        if child.type == "decorated_definition":
+            # Collect decorator nodes for later call extraction
+            for dec_child in child.children:
+                if dec_child.type == "decorator":
+                    decorator_nodes.append(dec_child)
+            definition = child.child_by_field_name("definition")
+            if definition is None:
+                continue
+            actual = definition
+
+        if actual.type == "function_definition":
+            name_node = actual.child_by_field_name("name")
+            if name_node is None:
+                continue
+            func_name = name_node.text.decode("utf-8", errors="replace")
+
+            if class_name:
+                caller_id = f"{file_path}:{class_name}.{func_name}:{NodeKind.METHOD}"
+                enclosing_class_id = class_node_id
+            else:
+                caller_id = f"{file_path}:{func_name}:{NodeKind.FUNCTION}"
+                enclosing_class_id = None
+
+            # Extract calls from function body
+            body = actual.child_by_field_name("body")
+            if body:
+                _walk_for_calls(body, out, caller_id, file_path, enclosing_class_id)
+
+            # Extract calls from decorators (attributed to the decorated function)
+            for dec_node in decorator_nodes:
+                _extract_decorator_calls(dec_node, out, caller_id, file_path, enclosing_class_id)
+
+        elif actual.type == "class_definition":
+            name_node = actual.child_by_field_name("name")
+            if name_node is None:
+                continue
+            cls_name = name_node.text.decode("utf-8", errors="replace")
+            full_cls_name = f"{class_name}.{cls_name}" if class_name else cls_name
+            cls_node_id = f"{file_path}:{full_cls_name}:{NodeKind.CLASS}"
+
+            # Extract calls from decorators on the class (attributed to the class)
+            for dec_node in decorator_nodes:
+                _extract_decorator_calls(dec_node, out, cls_node_id, file_path, None)
+
+            # Recurse into class body for methods
+            body = actual.child_by_field_name("body")
+            if body:
+                _extract_from_children(
+                    body.children,
+                    out,
+                    file_path,
+                    file_node_id,
+                    graph,
+                    class_name=full_cls_name,
+                    class_node_id=cls_node_id,
+                )
+
+
+def _walk_for_calls(
+    node: Any,
+    out: list[RawCall],
+    source_node_id: str,
+    file_path: str,
+    enclosing_class_id: str | None,
+) -> None:
+    """Recursively walk AST to find call nodes in a function/method body."""
+    if node.type == "call":
+        raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
+        if raw is not None:
+            out.append(raw)
+    for child in node.children:
+        _walk_for_calls(child, out, source_node_id, file_path, enclosing_class_id)
+
+
+def _extract_decorator_calls(
+    decorator_node: Any,
+    out: list[RawCall],
+    source_node_id: str,
+    file_path: str,
+    enclosing_class_id: str | None,
+) -> None:
+    """Extract call expressions from a decorator node.
+
+    Decorators can be:
+    - @decorator (identifier -- not a call, skip)
+    - @decorator() (call)
+    - @decorator.attr() (call with attribute function)
+    - @module.decorator (attribute -- not a call, skip)
+    """
+    for child in decorator_node.children:
+        if child.type == "call":
+            raw = _parse_call_node(child, source_node_id, file_path, enclosing_class_id)
+            if raw is not None:
+                out.append(raw)
+        elif child.type == "identifier":
+            # @decorator without parens -- not a call expression, skip
+            pass
+        elif child.type == "attribute":
+            # @module.decorator without parens -- not a call expression, skip
+            pass
+
+
+def _parse_call_node(
+    call_node: Any,
+    source_node_id: str,
+    file_path: str,
+    enclosing_class_id: str | None,
+) -> RawCall | None:
+    """Parse a tree-sitter call node into a RawCall."""
+    func_node = call_node.child_by_field_name("function")
+    if func_node is None:
+        return None
+    call_line = call_node.start_point[0] + 1
+
+    if func_node.type == "identifier":
+        # Simple call: foo()
+        name = func_node.text.decode("utf-8", errors="replace")
+        return RawCall(
+            caller_node_id=source_node_id,
+            caller_file=file_path,
+            call_name=name,
+            call_line=call_line,
+            call_type="simple",
+            receiver=None,
+            attr_chain=None,
+            enclosing_class_id=enclosing_class_id,
+        )
+
+    if func_node.type == "attribute":
+        obj = func_node.child_by_field_name("object")
+        attr = func_node.child_by_field_name("attribute")
+        if not obj or not attr:
+            return None
+
+        method_name = attr.text.decode("utf-8", errors="replace")
+
+        # Check for chained call: foo().bar() -- skip outer, inner found by recursion
+        if obj.type == "call":
+            return None
+
+        # self.method()
+        if obj.type == "identifier" and obj.text.decode("utf-8", errors="replace") == "self":
+            return RawCall(
+                caller_node_id=source_node_id,
+                caller_file=file_path,
+                call_name=method_name,
+                call_line=call_line,
+                call_type="self_method",
+                receiver="self",
+                attr_chain=None,
+                enclosing_class_id=enclosing_class_id,
+            )
+
+        # self.client.method()
+        if obj.type == "attribute":
+            inner_obj = obj.child_by_field_name("object")
+            inner_attr = obj.child_by_field_name("attribute")
+            if inner_obj and inner_obj.type == "identifier" and inner_obj.text.decode("utf-8", errors="replace") == "self" and inner_attr:
+                attr_name = inner_attr.text.decode("utf-8", errors="replace")
+                return RawCall(
+                    caller_node_id=source_node_id,
+                    caller_file=file_path,
+                    call_name=method_name,
+                    call_line=call_line,
+                    call_type="self_attr_method",
+                    receiver="self",
+                    attr_chain=[attr_name, method_name],
+                    enclosing_class_id=enclosing_class_id,
+                )
+
+        # obj.method() -- generic attribute call
+        if obj.type == "identifier":
+            receiver_name = obj.text.decode("utf-8", errors="replace")
+            return RawCall(
+                caller_node_id=source_node_id,
+                caller_file=file_path,
+                call_name=method_name,
+                call_line=call_line,
+                call_type="attribute",
+                receiver=receiver_name,
+                attr_chain=None,
+                enclosing_class_id=enclosing_class_id,
+            )
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+
+def _resolve_call(
+    call: RawCall,
+    same_file_index: dict[tuple[str, str], str],
+    import_name_index: dict[tuple[str, str], str],
+    class_method_index: dict[tuple[str, str], str],
+    name_to_nodes: dict[str, list[Node]],
+    graph: KnowledgeGraph,
+    stats: _ResolutionStats,
+) -> Edge | None:
+    """Resolve a single call through the 4-tier cascade. First match wins."""
+    stats.total += 1
+
+    # Tier 1: Same-file (confidence 1.0) -- simple calls only
+    edge = _resolve_tier1(call, same_file_index)
+    if edge is not None:
+        stats.resolved += 1
+        stats.same_file += 1
+        return edge
+
+    # Tier 2: Import-resolved (confidence 1.0)
+    edge = _resolve_tier2(call, import_name_index, class_method_index)
+    if edge is not None:
+        stats.resolved += 1
+        stats.import_resolved += 1
+        return edge
+
+    # Tier 3: Receiver method (confidence 0.8)
+    edge = _resolve_tier3(call, class_method_index, import_name_index, same_file_index, graph)
+    if edge is not None:
+        stats.resolved += 1
+        stats.receiver_method += 1
+        return edge
+
+    # Tier 4: Global fuzzy (confidence 0.5) -- simple calls only
+    edge = _resolve_tier4(call, name_to_nodes)
+    if edge is not None:
+        stats.resolved += 1
+        stats.global_fuzzy += 1
+        return edge
+
+    stats.skipped += 1
+    logger.debug(
+        "Unresolved call: %s (type=%s) in %s at line %d",
+        call.call_name,
+        call.call_type,
+        call.caller_file,
+        call.call_line,
+    )
+    return None
+
+
+def _resolve_tier1(
+    call: RawCall,
+    same_file_index: dict[tuple[str, str], str],
+) -> Edge | None:
+    """Tier 1: Same-file resolution (confidence 1.0). Simple calls only."""
+    if call.call_type != "simple":
+        return None
+    target_id = same_file_index.get((call.caller_file, call.call_name))
+    if target_id is None:
+        return None
+    # Don't create self-referential edges
+    if target_id == call.caller_node_id:
+        return None
+    return Edge(
+        source_id=call.caller_node_id,
+        target_id=target_id,
+        type=EdgeType.CALLS,
+        confidence=1.0,
+        metadata={"call_line": call.call_line, "resolution_tier": "same_file"},
+    )
+
+
+def _resolve_tier2(
+    call: RawCall,
+    import_name_index: dict[tuple[str, str], str],
+    class_method_index: dict[tuple[str, str], str],
+) -> Edge | None:
+    """Tier 2: Import-resolved (confidence 1.0)."""
+    if call.call_type == "simple":
+        target_id = import_name_index.get((call.caller_file, call.call_name))
+        if target_id is not None:
+            return Edge(
+                source_id=call.caller_node_id,
+                target_id=target_id,
+                type=EdgeType.CALLS,
+                confidence=1.0,
+                metadata={
+                    "call_line": call.call_line,
+                    "resolution_tier": "import_resolved",
+                },
+            )
+
+    # For attribute calls: receiver.method() where receiver is an imported name
+    if call.call_type == "attribute" and call.receiver:
+        target_id = import_name_index.get((call.caller_file, call.receiver))
+        if target_id is not None:
+            # The import resolves to a class/module -- look up the method on it
+            method_id = class_method_index.get((target_id, call.call_name))
+            if method_id is not None:
+                return Edge(
+                    source_id=call.caller_node_id,
+                    target_id=method_id,
+                    type=EdgeType.CALLS,
+                    confidence=1.0,
+                    metadata={
+                        "call_line": call.call_line,
+                        "resolution_tier": "import_resolved",
+                    },
+                )
+
+    return None
+
+
+def _resolve_tier3(
+    call: RawCall,
+    class_method_index: dict[tuple[str, str], str],
+    import_name_index: dict[tuple[str, str], str],
+    same_file_index: dict[tuple[str, str], str],
+    graph: KnowledgeGraph,
+) -> Edge | None:
+    """Tier 3: Receiver method resolution (confidence 0.8)."""
+    # self.method() -- look up method in the same class
+    if call.call_type == "self_method" and call.enclosing_class_id:
+        method_id = class_method_index.get((call.enclosing_class_id, call.call_name))
+        if method_id is not None:
+            return Edge(
+                source_id=call.caller_node_id,
+                target_id=method_id,
+                type=EdgeType.CALLS,
+                confidence=0.8,
+                metadata={
+                    "call_line": call.call_line,
+                    "resolution_tier": "receiver_method",
+                },
+            )
+
+    # self.client.method() -- resolve self.client's type, then look up method
+    if call.call_type == "self_attr_method" and call.enclosing_class_id and call.attr_chain:
+        attr_name = call.attr_chain[0]  # "client"
+        method_name = call.attr_chain[1]  # "method"
+
+        resolved_class_id = _resolve_self_attr_type(
+            call.enclosing_class_id,
+            attr_name,
+            class_method_index,
+            import_name_index,
+            same_file_index,
+            graph,
+        )
+        if resolved_class_id is not None:
+            method_id = class_method_index.get((resolved_class_id, method_name))
+            if method_id is not None:
+                return Edge(
+                    source_id=call.caller_node_id,
+                    target_id=method_id,
+                    type=EdgeType.CALLS,
+                    confidence=0.8,
+                    metadata={
+                        "call_line": call.call_line,
+                        "resolution_tier": "receiver_method",
+                    },
+                )
+
+    # attribute calls where receiver was imported: obj.method() where obj is an
+    # import -- already handled in tier 2. Nothing more to do here for attribute.
+
+    return None
+
+
+def _resolve_self_attr_type(
+    class_node_id: str,
+    attr_name: str,
+    class_method_index: dict[tuple[str, str], str],
+    import_name_index: dict[tuple[str, str], str],
+    same_file_index: dict[tuple[str, str], str],
+    graph: KnowledgeGraph,
+) -> str | None:
+    """Resolve self.attr to the class node ID of the attribute's type.
+
+    Strategy:
+    1. Find __init__ method on the class
+    2. Parse __init__ parameters for type annotations (e.g., client: SomeClient)
+    3. Check class-level type annotations in the class body
+    4. Resolve the type name to a class node via import/same-file index
+    """
+    # Extract file_path from class_node_id
+    parts = class_node_id.rsplit(":", 2)
+    if len(parts) < 3:
+        return None
+    file_path = parts[0]
+
+    # Step 1: Look for __init__ and parse parameter types
+    init_id = class_method_index.get((class_node_id, "__init__"))
+    if init_id:
+        init_node = graph.get_node(init_id)
+        if init_node and init_node.parameters:
+            type_name = _extract_param_type(init_node.parameters, attr_name)
+            if type_name:
+                resolved = _resolve_type_name(type_name, file_path, import_name_index, same_file_index)
+                if resolved:
+                    return resolved
+
+    # Step 2: Check class body for type annotations
+    class_node = graph.get_node(class_node_id)
+    if class_node and class_node.metadata:
+        fields = class_node.metadata.get("fields")
+        if isinstance(fields, dict) and attr_name in fields:
+            type_name = fields[attr_name]
+            resolved = _resolve_type_name(type_name, file_path, import_name_index, same_file_index)
+            if resolved:
+                return resolved
+
+    logger.debug("Could not resolve self.%s type in class %s", attr_name, class_node_id)
+    return None
+
+
+def _extract_param_type(parameters: str, param_name: str) -> str | None:
+    """Extract type annotation for a parameter from a parameter string.
+
+    Parameters string example: "(self, client: SomeClient, timeout: int = 30)"
+    """
+    for match in _PARAM_TYPE_RE.finditer(parameters):
+        if match.group(1) == param_name:
+            return match.group(2)
+    return None
+
+
+def _resolve_type_name(
+    type_name: str,
+    file_path: str,
+    import_name_index: dict[tuple[str, str], str],
+    same_file_index: dict[tuple[str, str], str],
+) -> str | None:
+    """Resolve a type name to a class node ID."""
+    # Check import index first (most common case)
+    target_id = import_name_index.get((file_path, type_name))
+    if target_id is not None:
+        return target_id
+
+    # Check same-file index
+    target_id = same_file_index.get((file_path, type_name))
+    if target_id is not None:
+        return target_id
+
+    return None
+
+
+def _resolve_tier4(
+    call: RawCall,
+    name_to_nodes: dict[str, list[Node]],
+) -> Edge | None:
+    """Tier 4: Global fuzzy match (confidence 0.5). Simple calls only."""
+    if call.call_type != "simple":
+        return None
+
+    # Blocklist check -- only applies to tier 4
+    if call.call_name in BUILTIN_BLOCKLIST:
+        return None
+
+    candidates = name_to_nodes.get(call.call_name)
+    if not candidates:
+        return None
+
+    # Filter out self-references
+    candidates = [c for c in candidates if c.id != call.caller_node_id]
+    if not candidates:
+        return None
+
+    if len(candidates) == 1:
+        return Edge(
+            source_id=call.caller_node_id,
+            target_id=candidates[0].id,
+            type=EdgeType.CALLS,
+            confidence=0.5,
+            metadata={
+                "call_line": call.call_line,
+                "resolution_tier": "global_fuzzy",
+            },
+        )
+
+    # Multiple candidates: pick closest by directory distance
+    scored = sorted(candidates, key=lambda c: _directory_distance(call.caller_file, c.file_path))
+
+    # If the top two have the same distance, it's ambiguous -- skip
+    if len(scored) >= 2 and _directory_distance(call.caller_file, scored[0].file_path) == _directory_distance(call.caller_file, scored[1].file_path):
+        logger.debug(
+            "Ambiguous global fuzzy match for '%s' in %s -- skipping",
+            call.call_name,
+            call.caller_file,
+        )
+        return None
+
+    return Edge(
+        source_id=call.caller_node_id,
+        target_id=scored[0].id,
+        type=EdgeType.CALLS,
+        confidence=0.5,
+        metadata={
+            "call_line": call.call_line,
+            "resolution_tier": "global_fuzzy",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+
+def _directory_distance(file_a: str, file_b: str) -> int:
+    """Count non-shared path components between two file paths.
+
+    Lower = closer. Same directory = 0.
+    """
+    parts_a = Path(file_a).parent.parts
+    parts_b = Path(file_b).parent.parts
+    shared = 0
+    for a, b in zip(parts_a, parts_b):
+        if a == b:
+            shared += 1
+        else:
+            break
+    return (len(parts_a) - shared) + (len(parts_b) - shared)

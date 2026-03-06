@@ -1,0 +1,23 @@
+# Runtime data (graph DB, embeddings, indexes)
+.code-intel/
+
+# Environment variables (never commit secrets)
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Node
+node_modules/
+*.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
+.DS_Store

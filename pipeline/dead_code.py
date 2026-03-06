@@ -1,0 +1,670 @@
+"""Detect dead, suspected, and deprecated symbols in the knowledge graph.
+
+Pipeline stage: takes a KnowledgeGraph enriched with CALLS edges (Phase 5),
+IMPLEMENTS edges (Phase 6), and node metadata from Phases 1-6. Enriches every
+symbol node with reachability status (dead/suspected/deprecated/alive) and
+provenance reasoning.
+
+Detection passes:
+  1. Pluggable alive classifiers (framework, protocol, dunder, test, etc.)
+  2. Multi-pass fixed-point: zero-caller symbols, then transitive death
+  3. SCC detection for mutual-recursion cycles with no external callers
+  4. Suspected detection: test-only reachability or single low-confidence caller
+  5. Deprecated detection: @deprecated, DeprecationWarning, AGENTS.md keywords
+  6. Hierarchical rollup: dead files (all symbols dead), dead dirs (all files dead)
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import igraph as ig
+
+from code_intel.constants import DUNDER_METHODS, FRAMEWORK_ALIVE_PATTERNS, EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Type alias for pluggable classifiers (DEAD-011)
+# ---------------------------------------------------------------------------
+
+Classifier = Callable[[Node, KnowledgeGraph], str | None]
+
+# ---------------------------------------------------------------------------
+# Report dataclass (DEAD-009)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DeadCodeReport:
+    """A single dead/suspected/deprecated symbol finding."""
+
+    symbol_id: str
+    symbol_name: str
+    file_path: str
+    reason: str
+    confidence: float
+    status: str  # "dead", "suspected", "deprecated"
+
+
+# ---------------------------------------------------------------------------
+# Symbol kinds targeted by dead code detection
+# ---------------------------------------------------------------------------
+
+_SYMBOL_KINDS: frozenset[NodeKind] = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT})
+
+# Regex for deprecated decorator
+_DEPRECATED_RE: re.Pattern[str] = re.compile(r"@deprecated")
+
+# Regex to extract function names from Depends() calls
+_DEPENDS_RE: re.Pattern[str] = re.compile(r"Depends\((\w+)")
+
+# Directories to skip when traversing for AGENTS.md files
+_SKIP_DIRS: frozenset[str] = frozenset({".venv", "node_modules", ".git", "__pycache__", ".mypy_cache"})
+
+
+# ---------------------------------------------------------------------------
+# Individual classifiers
+# ---------------------------------------------------------------------------
+
+
+def _classify_framework(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-002/DEAD-008: Framework decorators make a symbol alive."""
+    if not node.decorators:
+        return None
+    for dec_str in node.decorators:
+        for reason_prefix, pattern in FRAMEWORK_ALIVE_PATTERNS:
+            if pattern.search(dec_str):
+                return f"{reason_prefix}: {dec_str}"
+    return None
+
+
+def _classify_protocol(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-003: Protocol/ABC implementations are alive."""
+    edges = graph.get_edges(edge_type=EdgeType.IMPLEMENTS, source_id=node.id)
+    if edges:
+        return f"alive_protocol: implements {edges[0].target_id}"
+    return None
+
+
+def _classify_dunder(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-004: Dunder methods on classes are alive."""
+    if node.kind == NodeKind.METHOD and node.name in DUNDER_METHODS:
+        return f"alive_dunder: {node.name}"
+    return None
+
+
+def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-008: __init__.py re-exports are alive."""
+    if node.file_path.endswith("__init__.py"):
+        return "alive_exported: __init__.py re-export"
+    return None
+
+
+def _classify_test(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-007: Test functions and fixtures are alive."""
+    if node.is_test is True:
+        return "alive_test: test function"
+    return None
+
+
+def _classify_pydantic(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-005: Pydantic models and their methods are alive."""
+    if node.metadata and node.metadata.get("is_pydantic"):
+        return "alive_pydantic: Pydantic model"
+    # For methods: check if the parent class is a Pydantic model
+    if node.kind == NodeKind.METHOD:
+        # Build a quick lookup of Pydantic class IDs
+        for other in graph.nodes():
+            if other.kind == NodeKind.CLASS and other.metadata and other.metadata.get("is_pydantic"):
+                # Check if this class defines the method via DEFINES edge
+                defines_edges = graph.get_edges(edge_type=EdgeType.DEFINES, source_id=other.id)
+                for edge in defines_edges:
+                    if edge.target_id == node.id:
+                        return "alive_pydantic: method on Pydantic model"
+    return None
+
+
+def _classify_fastapi_depends(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-006: Functions used in FastAPI Depends() are alive."""
+    if node.kind != NodeKind.FUNCTION:
+        return None
+    # Scan all nodes' parameters for Depends(node.name)
+    depends_pattern = f"Depends({node.name})"
+    for other in graph.nodes():
+        if other.parameters and depends_pattern in other.parameters:
+            return "alive_fastapi_depends: Depends()"
+        if other.source and depends_pattern in other.source:
+            return "alive_fastapi_depends: Depends()"
+    return None
+
+
+def _classify_signal(node: Node, graph: KnowledgeGraph) -> str | None:
+    """DEAD-008: Signal handler fallback for patterns not caught by _classify_framework.
+
+    The primary signal patterns (@receiver, @connect, @signal_handler, @on_event)
+    are already handled by FRAMEWORK_ALIVE_PATTERNS in _classify_framework.
+    This classifier catches any remaining signal-like decorators.
+    """
+    if not node.decorators:
+        return None
+    for dec_str in node.decorators:
+        lower_dec = dec_str.lower()
+        if any(kw in lower_dec for kw in ("receiver(", "connect(", "signal_handler", "on_event")):
+            return f"alive_signal: {dec_str}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Default classifier list (DEAD-011)
+# ---------------------------------------------------------------------------
+
+DEFAULT_CLASSIFIERS: list[Classifier] = [
+    _classify_framework,  # DEAD-002, DEAD-008 (@property, Celery, signal handlers)
+    _classify_protocol,  # DEAD-003
+    _classify_dunder,  # DEAD-004
+    _classify_exported,  # DEAD-008 (__init__.py exports)
+    _classify_test,  # DEAD-007
+    _classify_pydantic,  # DEAD-005
+    _classify_fastapi_depends,  # DEAD-006
+    _classify_signal,  # DEAD-008 (signal handlers fallback)
+]
+
+
+# ---------------------------------------------------------------------------
+# Fixed-point algorithm (DEAD-001)
+# ---------------------------------------------------------------------------
+
+
+def _run_fixed_point(
+    symbol_ids: set[str],
+    alive_reasons: dict[str, str],
+    callers_of: dict[str, set[str]],
+) -> set[str]:
+    """Multi-pass fixed-point to find all transitively dead symbols."""
+    dead_candidates: set[str] = set()
+
+    # Pass 1: zero callers + no alive classification
+    for nid in symbol_ids:
+        if nid in alive_reasons:
+            continue
+        if not callers_of.get(nid):
+            dead_candidates.add(nid)
+
+    logger.info("Pass 1: %d dead candidates (zero callers)", len(dead_candidates))
+
+    # Pass 2+: transitive death propagation
+    pass_num = 1
+    while True:
+        new_dead: set[str] = set()
+        for nid in symbol_ids - dead_candidates:
+            if nid in alive_reasons:
+                continue
+            callers = callers_of.get(nid, set())
+            if callers and callers.issubset(dead_candidates):
+                new_dead.add(nid)
+        if not new_dead:
+            break
+        dead_candidates.update(new_dead)
+        pass_num += 1
+        logger.info("Pass %d: %d new dead candidates", pass_num, len(new_dead))
+
+    return dead_candidates
+
+
+# ---------------------------------------------------------------------------
+# SCC detection (DEAD-001)
+# ---------------------------------------------------------------------------
+
+
+def _detect_dead_sccs(
+    symbol_ids: set[str],
+    dead_candidates: set[str],
+    alive_reasons: dict[str, str],
+    callers_of: dict[str, set[str]],
+) -> set[str]:
+    """Detect mutual-recursion cycles with no external callers via SCC."""
+    # Build subgraph of symbols that are NOT dead and NOT alive
+    remaining = symbol_ids - dead_candidates - set(alive_reasons.keys())
+    if not remaining:
+        return set()
+
+    # Collect CALLS edges among remaining symbols
+    edge_tuples: list[tuple[str, str]] = []
+    for nid in remaining:
+        for caller in callers_of.get(nid, set()):
+            if caller in remaining:
+                edge_tuples.append((caller, nid))
+
+    if not edge_tuples:
+        return set()
+
+    ig_graph = ig.Graph.TupleList(edge_tuples, directed=True, vertex_name_attr="node_id")
+    sccs = ig_graph.connected_components(mode="strong")
+
+    newly_dead: set[str] = set()
+    for scc in sccs:
+        if len(scc) < 2:
+            continue
+        scc_ids = {ig_graph.vs[i]["node_id"] for i in scc}
+        # Check if any caller from outside the SCC (and not already dead) reaches in
+        has_external_caller = False
+        for sid in scc_ids:
+            for caller in callers_of.get(sid, set()):
+                if caller not in scc_ids and caller not in dead_candidates:
+                    has_external_caller = True
+                    break
+            if has_external_caller:
+                break
+        if not has_external_caller:
+            newly_dead.update(scc_ids)
+
+    if newly_dead:
+        logger.info("SCC pass: %d symbols in dead cycles", len(newly_dead))
+
+    return newly_dead
+
+
+# ---------------------------------------------------------------------------
+# Suspected detection
+# ---------------------------------------------------------------------------
+
+
+def _detect_suspected(
+    symbol_ids: set[str],
+    dead_candidates: set[str],
+    alive_reasons: dict[str, str],
+    callers_of: dict[str, set[str]],
+    caller_confidence: dict[tuple[str, str], float],
+    test_node_ids: set[str],
+) -> dict[str, str]:
+    """Find suspected-dead symbols (test-only callers or single low-confidence caller)."""
+    suspected: dict[str, str] = {}
+
+    for nid in symbol_ids - dead_candidates:
+        if nid in alive_reasons:
+            continue
+        callers = callers_of.get(nid, set())
+        if not callers:
+            continue  # Already handled as dead_candidate
+
+        live_callers = callers - dead_candidates
+        if not live_callers:
+            continue  # All callers are dead; should already be dead_candidate
+
+        # Check: all live callers are in test files
+        if all(c in test_node_ids for c in live_callers):
+            suspected[nid] = "only reachable through test files"
+            continue
+
+        # Check: single caller with low confidence (<=0.5)
+        if len(live_callers) == 1:
+            caller = next(iter(live_callers))
+            conf = caller_confidence.get((caller, nid), 1.0)
+            if conf <= 0.5:
+                suspected[nid] = f"single low-confidence caller ({conf})"
+
+    return suspected
+
+
+# ---------------------------------------------------------------------------
+# Deprecated detection
+# ---------------------------------------------------------------------------
+
+
+def _load_agents_intents(repo_path: Path) -> dict[str, str]:
+    """Parse first-paragraph intents from AGENTS.md files in the repository.
+
+    Duplicated from pipeline/community.py for module independence
+    (consistent with project pattern of duplicating small helpers).
+
+    Returns:
+        Mapping of directory (relative to repo_path) to intent paragraph text.
+    """
+    intents: dict[str, str] = {}
+    for root, dirs, files in os.walk(repo_path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        if "AGENTS.md" not in files:
+            continue
+
+        agents_file = Path(root) / "AGENTS.md"
+        try:
+            text = agents_file.read_text(encoding="utf-8")
+        except OSError:
+            continue
+
+        directory = str(agents_file.parent.relative_to(repo_path))
+        lines = text.splitlines()
+
+        # Skip title line (starts with #) and any blank lines after it
+        para_lines: list[str] = []
+        past_title = False
+        for line in lines:
+            if not past_title:
+                if line.startswith("#"):
+                    past_title = True
+                continue
+            # Skip blank lines between title and first paragraph
+            if not para_lines and not line.strip():
+                continue
+            # Stop at next blank line or heading after collecting paragraph
+            if para_lines and (not line.strip() or line.startswith("##")):
+                break
+            para_lines.append(line.strip())
+
+        if para_lines:
+            intents[directory] = " ".join(para_lines)
+
+    return intents
+
+
+# Patterns that indicate a directory IS deprecated/legacy (strict matching)
+_DEPRECATED_DIR_RE: re.Pattern[str] = re.compile(r"\b(legacy|deprecated)\b", re.IGNORECASE)
+
+
+def _detect_deprecated(
+    symbol_ids: set[str],
+    symbol_by_id: dict[str, Node],
+    repo_path: Path,
+) -> dict[str, str]:
+    """Detect deprecated symbols via decorators, DeprecationWarning, and AGENTS.md."""
+    deprecated: dict[str, str] = {}
+
+    for nid in symbol_ids:
+        node = symbol_by_id[nid]
+        # Check decorators for @deprecated
+        if node.decorators:
+            for dec in node.decorators:
+                if _DEPRECATED_RE.search(dec):
+                    deprecated[nid] = f"deprecated_decorator: {dec}"
+                    break
+        # Check source for DeprecationWarning
+        if nid not in deprecated and node.source and "DeprecationWarning" in node.source:
+            deprecated[nid] = "deprecated_warning: DeprecationWarning in source"
+
+    # AGENTS.md directory-level deprecated detection
+    intents = _load_agents_intents(repo_path)
+    deprecated_dirs: dict[str, str] = {}
+    for directory, intent_text in intents.items():
+        if _DEPRECATED_DIR_RE.search(intent_text):
+            deprecated_dirs[directory] = intent_text
+
+    if deprecated_dirs:
+        for nid in symbol_ids:
+            if nid in deprecated:
+                continue
+            node = symbol_by_id[nid]
+            for dir_path, intent_text in deprecated_dirs.items():
+                # Check if the node's file is in the deprecated directory
+                if node.file_path.startswith(dir_path + "/") or node.file_path == dir_path:
+                    # Truncate intent for readability
+                    short_intent = intent_text[:60] + "..." if len(intent_text) > 60 else intent_text
+                    deprecated[nid] = f"deprecated_directory: {dir_path}/ ({short_intent})"
+                    break
+
+    return deprecated
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical rollup
+# ---------------------------------------------------------------------------
+
+
+def _compute_rollups(
+    graph: KnowledgeGraph,
+    dead_ids: set[str],
+    symbol_ids: set[str],
+) -> tuple[set[str], set[str]]:
+    """Compute dead files and dead directories from per-symbol data.
+
+    A file is dead if every symbol defined in it is dead.
+    A directory is dead if every file in it is dead.
+    """
+    # Group symbols by file
+    file_symbols: dict[str, set[str]] = defaultdict(set)
+    for nid in symbol_ids:
+        node = graph.get_node(nid)
+        if node:
+            file_symbols[node.file_path].add(nid)
+
+    # Dead files: all symbols dead
+    dead_files: set[str] = set()
+    for fp, syms in file_symbols.items():
+        if syms and syms.issubset(dead_ids):
+            dead_files.add(fp)
+
+    # Dead directories: all files dead
+    dir_files: dict[str, set[str]] = defaultdict(set)
+    for fp in file_symbols:
+        parent = str(Path(fp).parent)
+        dir_files[parent].add(fp)
+
+    dead_dirs: set[str] = set()
+    for dir_path, files in dir_files.items():
+        if files and files.issubset(dead_files):
+            dead_dirs.add(dir_path)
+
+    return dead_files, dead_dirs
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def detect_dead_code(
+    graph: KnowledgeGraph,
+    repo_path: Path,
+    classifiers: list[Classifier] | None = None,
+) -> KnowledgeGraph:
+    """Detect dead, suspected, and deprecated symbols.
+
+    Args:
+        graph: KnowledgeGraph with nodes + edges from Phases 1-6.
+        repo_path: Absolute path to the repository root.
+        classifiers: Optional list of alive classifiers. Defaults to
+            DEFAULT_CLASSIFIERS if not provided.
+
+    Returns:
+        The same KnowledgeGraph with dead_status metadata on every symbol node.
+    """
+    active_classifiers = classifiers if classifiers is not None else DEFAULT_CLASSIFIERS
+
+    # 1. Collect symbol nodes
+    symbol_by_id: dict[str, Node] = {}
+    symbol_ids: set[str] = set()
+    for node in graph.nodes():
+        if node.kind in _SYMBOL_KINDS:
+            symbol_by_id[node.id] = node
+            symbol_ids.add(node.id)
+
+    logger.info("Dead code detection: %d symbols", len(symbol_ids))
+
+    # 2. Build inverted CALLS index (DEAD-001)
+    callers_of: dict[str, set[str]] = defaultdict(set)
+    caller_confidence: dict[tuple[str, str], float] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        callers_of[edge.target_id].add(edge.source_id)
+        caller_confidence[(edge.source_id, edge.target_id)] = edge.confidence
+
+    # 2b. Pre-compute indices for expensive classifiers (Phase 19 perf fix)
+    # Protocol: source_id -> first IMPLEMENTS target_id
+    implements_target: dict[str, str] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.IMPLEMENTS):
+        if edge.source_id not in implements_target:
+            implements_target[edge.source_id] = edge.target_id
+
+    # Pydantic: set of method IDs defined by Pydantic classes
+    all_nodes = graph.nodes()
+    pydantic_class_ids = {n.id for n in all_nodes if n.kind == NodeKind.CLASS and n.metadata and n.metadata.get("is_pydantic")}
+    pydantic_method_ids: set[str] = set()
+    if pydantic_class_ids:
+        for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
+            if edge.source_id in pydantic_class_ids:
+                pydantic_method_ids.add(edge.target_id)
+
+    # FastAPI Depends: set of function names referenced in Depends() calls
+    depends_names: set[str] = set()
+    for node in all_nodes:
+        for text in (node.parameters, node.source):
+            if text and "Depends(" in text:
+                depends_names.update(_DEPENDS_RE.findall(text))
+
+    # Build optimized classifiers that use O(1) lookups instead of O(N) scans
+    def _fast_classify_protocol(node: Node, _graph: KnowledgeGraph) -> str | None:
+        target = implements_target.get(node.id)
+        if target:
+            return f"alive_protocol: implements {target}"
+        return None
+
+    def _fast_classify_pydantic(node: Node, _graph: KnowledgeGraph) -> str | None:
+        if node.metadata and node.metadata.get("is_pydantic"):
+            return "alive_pydantic: Pydantic model"
+        if node.kind == NodeKind.METHOD and node.id in pydantic_method_ids:
+            return "alive_pydantic: method on Pydantic model"
+        return None
+
+    def _fast_classify_fastapi_depends(node: Node, _graph: KnowledgeGraph) -> str | None:
+        if node.kind == NodeKind.FUNCTION and node.name in depends_names:
+            return "alive_fastapi_depends: Depends()"
+        return None
+
+    # Swap expensive classifiers with fast versions
+    classifier_replacements: dict[Classifier, Classifier] = {
+        _classify_protocol: _fast_classify_protocol,
+        _classify_pydantic: _fast_classify_pydantic,
+        _classify_fastapi_depends: _fast_classify_fastapi_depends,
+    }
+    optimized_classifiers = [classifier_replacements.get(c, c) for c in active_classifiers]
+
+    logger.info(
+        "Pre-computed indices: %d IMPLEMENTS, %d pydantic methods, %d Depends names",
+        len(implements_target),
+        len(pydantic_method_ids),
+        len(depends_names),
+    )
+
+    # 3. Classify alive symbols (DEAD-002 through DEAD-008, DEAD-011)
+    alive_reasons: dict[str, str] = {}
+    for nid, node in symbol_by_id.items():
+        for classifier in optimized_classifiers:
+            reason = classifier(node, graph)
+            if reason is not None:
+                alive_reasons[nid] = reason
+                break
+
+    logger.info("Alive classifications: %d", len(alive_reasons))
+
+    # 4. Multi-pass fixed-point (DEAD-001)
+    dead_candidates = _run_fixed_point(symbol_ids, alive_reasons, callers_of)
+
+    # 5. SCC detection (DEAD-001)
+    scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons, callers_of)
+    dead_candidates.update(scc_dead)
+
+    # 6. Suspected detection
+    test_node_ids: set[str] = set()
+    for node in graph.nodes():
+        if node.is_test is True or "/test_" in node.file_path or "/tests/" in node.file_path:
+            test_node_ids.add(node.id)
+
+    suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids)
+
+    # 7. Deprecated detection
+    deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path)
+
+    # 8. Store metadata on nodes (DEAD-010)
+    for nid in symbol_ids:
+        node = symbol_by_id[nid]
+        if node.metadata is None:
+            node.metadata = {}
+
+        if nid in dead_candidates:
+            node.metadata["dead_status"] = "dead"
+            node.metadata["dead_confidence"] = 1.0
+            # Determine specific reason
+            callers = callers_of.get(nid, set())
+            if not callers:
+                node.metadata["dead_reason"] = "zero callers, no alive classification"
+            elif nid in scc_dead:
+                node.metadata["dead_reason"] = "dead cycle: SCC with no external callers"
+            else:
+                node.metadata["dead_reason"] = "transitively dead: all callers dead"
+        elif nid in suspected:
+            node.metadata["dead_status"] = "suspected"
+            node.metadata["dead_confidence"] = 0.7
+            node.metadata["dead_reason"] = suspected[nid]
+        elif nid in deprecated:
+            node.metadata["dead_status"] = "deprecated"
+            node.metadata["dead_confidence"] = 1.0
+            node.metadata["dead_reason"] = deprecated[nid]
+        else:
+            node.metadata["dead_status"] = "alive"
+            node.metadata["alive_reason"] = alive_reasons.get(nid, "has live callers")
+
+    # 9. Hierarchical rollup
+    dead_files, dead_dirs = _compute_rollups(graph, dead_candidates, symbol_ids)
+
+    # Store rollup metadata on FILE and FOLDER nodes
+    for node in graph.nodes():
+        if node.kind == NodeKind.FILE and node.file_path in dead_files:
+            if node.metadata is None:
+                node.metadata = {}
+            node.metadata["dead_status"] = "dead"
+            node.metadata["dead_reason"] = "all symbols dead"
+        elif node.kind == NodeKind.FOLDER:
+            # Folder node file_path is the directory path
+            if node.file_path in dead_dirs:
+                if node.metadata is None:
+                    node.metadata = {}
+                node.metadata["dead_status"] = "dead"
+                node.metadata["dead_reason"] = "all files dead"
+
+    logger.info(
+        "%d dead files, %d dead dirs",
+        len(dead_files),
+        len(dead_dirs),
+    )
+
+    # 10. Build report list (DEAD-009)
+    reports: list[DeadCodeReport] = []
+    for nid in symbol_ids:
+        node = symbol_by_id[nid]
+        meta = node.metadata or {}
+        status = meta.get("dead_status", "alive")
+        if status in ("dead", "suspected", "deprecated"):
+            reports.append(
+                DeadCodeReport(
+                    symbol_id=nid,
+                    symbol_name=node.name,
+                    file_path=node.file_path,
+                    reason=meta.get("dead_reason", ""),
+                    confidence=meta.get("dead_confidence", 1.0),
+                    status=status,
+                )
+            )
+
+    # 11. Log summary
+    dead_count = sum(1 for r in reports if r.status == "dead")
+    suspected_count = sum(1 for r in reports if r.status == "suspected")
+    deprecated_count = sum(1 for r in reports if r.status == "deprecated")
+    alive_count = len(symbol_ids) - len(reports)
+
+    logger.info(
+        "Dead code summary: %d dead, %d suspected, %d deprecated, %d alive",
+        dead_count,
+        suspected_count,
+        deprecated_count,
+        alive_count,
+    )
+
+    # 12. Return graph
+    return graph

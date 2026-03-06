@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "code-intel"
+version = "0.1.0"
+description = "Index codebases into queryable knowledge graphs with MCP integration, intent capture, and feature synthesis"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Anant Duggal" }]
+keywords = ["code-intelligence", "knowledge-graph", "mcp", "static-analysis", "code-search"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+dependencies = [
+    # --- Graph database (embedded, zero server dependencies) ---
+    "kuzu>=0.4.0",
+
+    # --- AST parsing (tree-sitter for language-agnostic code analysis) ---
+    "tree-sitter>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+
+    # --- DataFrame bulk loading into KuzuDB ---
+    "pandas>=2.0",
+
+    # --- BM25 keyword search index ---
+    "rank-bm25>=0.2.2",
+
+    # --- Community detection (Leiden algorithm on call graphs) ---
+    "python-igraph>=0.11",
+    "leidenalg>=0.10",
+
+    # --- CLI framework ---
+    "click>=8.0",
+
+    # --- Web server (FastAPI for REST API + graph explorer) ---
+    "fastapi>=0.100",
+    "uvicorn>=0.20",
+
+    # --- MCP server (Model Context Protocol for Claude Code integration) ---
+    "mcp[fastmcp]>=1.0",
+
+    # --- LLM feature synthesis (Claude API for documentation generation) ---
+    "anthropic>=0.40",
+    "backoff>=2.0",
+
+    # --- Vector search (Pinecone for intent + feature semantic search) ---
+    # Optional at runtime: gracefully degrades when PINECONE_API_KEY is unset
+    "pinecone>=5.0",
+
+    # --- External enrichment (Notion docs + Linear issues) ---
+    # Optional at runtime: features are gated by API key env vars
+    "notion-client>=2.0",
+    "httpx>=0.24",
+]
+
+[project.optional-dependencies]
+# GCP-based semantic embeddings (requires service account credentials)
+embeddings = [
+    "numpy>=1.24",
+    "google-genai>=1.0",
+    "google-auth>=2.0",
+]
+# Local embeddings (no API key needed, runs on CPU)
+local-embeddings = [
+    "fastembed>=0.3",
+]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+code-intel = "code_intel.cli:cli"
+
+[tool.ruff]
+line-length = 140
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]

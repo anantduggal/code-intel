@@ -1,0 +1,489 @@
+"""Parse Python files via tree-sitter, extract symbol nodes, build SymbolTable.
+
+Pipeline stage: takes a KnowledgeGraph with File nodes, returns it enriched
+with Function/Class/Method/Constant nodes and DEFINES edges.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import tree_sitter_python
+from tree_sitter import Language, Parser, Tree
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
+from pipeline.symbol_table import SymbolTable
+
+PY_LANGUAGE = Language(tree_sitter_python.language())
+
+# Generated code patterns to skip silently (CONTEXT.md locked decision)
+_SKIP_SUFFIXES = ("_pb2.py",)
+_SKIP_PREFIXES = ("alembic/versions/",)
+
+# ALL_CAPS constant name regex
+_CONSTANT_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
+
+# Max lines for full body capture (CONTEXT.md: <=10 lines = full body)
+_FULL_BODY_MAX_LINES = 10
+
+
+def parse_repo(
+    graph: KnowledgeGraph,
+    repo_path: Path,
+) -> tuple[KnowledgeGraph, SymbolTable]:
+    """Parse all Python files in the graph and extract symbol nodes.
+
+    Iterates over File nodes in the graph (created by walk_repo),
+    parses each .py file via tree-sitter, extracts symbols,
+    adds nodes + DEFINES edges to the graph, and builds the SymbolTable.
+
+    Args:
+        graph: KnowledgeGraph pre-populated with File/Folder nodes from Phase 2.
+        repo_path: Absolute path to the repository root.
+
+    Returns:
+        Tuple of (enriched KnowledgeGraph, SymbolTable).
+    """
+    _ast_cache: dict[str, Tree] = {}
+    symbol_table = SymbolTable()
+    parser = Parser(PY_LANGUAGE)
+
+    for node in graph.nodes():
+        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+            continue
+
+        file_path = node.file_path
+
+        # Skip generated code silently
+        if _should_skip(file_path):
+            continue
+
+        is_test = _is_test_file(file_path)
+
+        # Read file bytes
+        try:
+            source = (repo_path / file_path).read_bytes()
+        except OSError:
+            continue
+
+        # Parse via tree-sitter
+        tree = parser.parse(source)
+        _ast_cache[file_path] = tree
+
+        # Skip files with parse errors entirely (no partial entries)
+        if tree.root_node.has_error:
+            continue
+
+        module_path = _file_to_module(file_path)
+
+        # Extract symbols and DEFINES edges
+        symbol_nodes, defines_edges = _extract_symbols(tree, source, file_path, module_path, is_test)
+
+        for sym_node in symbol_nodes:
+            graph.add_node(sym_node)
+            symbol_table.add(sym_node)
+        for edge in defines_edges:
+            graph.add_edge(edge)
+
+    return graph, symbol_table
+
+
+def _should_skip(file_path: str) -> bool:
+    """Check if a file should be skipped (generated code)."""
+    for suffix in _SKIP_SUFFIXES:
+        if file_path.endswith(suffix):
+            return True
+    for prefix in _SKIP_PREFIXES:
+        if file_path.startswith(prefix):
+            return True
+    return False
+
+
+def _is_test_file(file_path: str) -> bool:
+    """Detect test file by path conventions."""
+    parts = file_path.split("/")
+    name = parts[-1] if parts else ""
+    if name.startswith("test_") or name.endswith("_test.py"):
+        return True
+    return any(p in ("tests", "test") for p in parts[:-1])
+
+
+def _file_to_module(file_path: str) -> str:
+    """Convert file path to Python module path.
+
+    'code_intel/constants.py' -> 'code_intel.constants'
+    'code_intel/__init__.py'  -> 'code_intel'
+    """
+    p = file_path.removesuffix(".py")
+    if p.endswith("/__init__"):
+        p = p.removesuffix("/__init__")
+    return p.replace("/", ".")
+
+
+def _qualified_name(module_path: str, *parts: str) -> str:
+    """Build qualified name: module.path:Class.method"""
+    return f"{module_path}:{'.'.join(parts)}"
+
+
+def _extract_symbols(
+    tree: Tree,
+    source: bytes,
+    file_path: str,
+    module_path: str,
+    is_test: bool,
+) -> tuple[list[Node], list[Edge]]:
+    """Extract all symbol nodes and DEFINES edges from a parsed tree."""
+    nodes: list[Node] = []
+    edges: list[Edge] = []
+    file_node_id = f"{file_path}:{Path(file_path).name}:File"
+
+    for child in tree.root_node.children:
+        actual = child
+        decorators: list[str] = []
+
+        if child.type == "decorated_definition":
+            decorators = _extract_decorators(child)
+            actual_node = child.child_by_field_name("definition")
+            if actual_node is None:
+                continue
+            actual = actual_node
+
+        if actual.type == "function_definition":
+            func_node = _build_function_node(actual, source, file_path, module_path, decorators, is_test)
+            nodes.append(func_node)
+            edges.append(Edge(source_id=file_node_id, target_id=func_node.id, type=EdgeType.DEFINES))
+
+        elif actual.type == "class_definition":
+            cls_node, methods, method_edges = _build_class_node(actual, source, file_path, module_path, decorators, is_test)
+            nodes.append(cls_node)
+            edges.append(Edge(source_id=file_node_id, target_id=cls_node.id, type=EdgeType.DEFINES))
+            nodes.extend(methods)
+            edges.extend(method_edges)
+
+        elif actual.type == "expression_statement":
+            const = _try_extract_constant(actual, source, file_path, module_path, is_test)
+            if const is not None:
+                nodes.append(const)
+                edges.append(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES))
+
+    return nodes, edges
+
+
+def _extract_decorators(decorated_node: Any) -> list[str]:
+    """Extract decorator strings from a decorated_definition node."""
+    decorators = []
+    for child in decorated_node.children:
+        if child.type == "decorator":
+            text = child.text.decode("utf-8", errors="replace")
+            decorators.append(text)
+    return decorators
+
+
+def _build_function_node(
+    func_node: Any,
+    source: bytes,
+    file_path: str,
+    module_path: str,
+    decorators: list[str],
+    is_test: bool,
+) -> Node:
+    """Build a Function node from a tree-sitter function_definition."""
+    name_node = func_node.child_by_field_name("name")
+    name = name_node.text.decode("utf-8", errors="replace")
+    qname = _qualified_name(module_path, name)
+    start_line = func_node.start_point[0] + 1
+    end_line = func_node.end_point[0] + 1
+    is_async = any(c.type == "async" for c in func_node.children)
+
+    params_node = func_node.child_by_field_name("parameters")
+    parameters = params_node.text.decode("utf-8", errors="replace") if params_node else None
+
+    body_node = func_node.child_by_field_name("body")
+    docstring = _extract_docstring(body_node, source)
+    src = _capture_source(func_node, source, body_node)
+
+    return Node(
+        id=f"{file_path}:{name}:{NodeKind.FUNCTION}",
+        name=name,
+        kind=NodeKind.FUNCTION,
+        file_path=file_path,
+        start_line=start_line,
+        end_line=end_line,
+        docstring=docstring,
+        qualified_name=qname,
+        decorators=decorators if decorators else None,
+        parameters=parameters,
+        is_async=is_async,
+        is_test=is_test,
+        source=src,
+    )
+
+
+def _build_class_node(
+    cls_node: Any,
+    source: bytes,
+    file_path: str,
+    module_path: str,
+    decorators: list[str],
+    is_test: bool,
+    class_prefix: str = "",
+) -> tuple[Node, list[Node], list[Edge]]:
+    """Build a Class node plus its Method nodes and nested class nodes."""
+    name_node = cls_node.child_by_field_name("name")
+    cls_name = name_node.text.decode("utf-8", errors="replace")
+    full_cls_name = f"{class_prefix}{cls_name}"
+    qname = _qualified_name(module_path, full_cls_name)
+    start_line = cls_node.start_point[0] + 1
+    end_line = cls_node.end_point[0] + 1
+
+    body_node = cls_node.child_by_field_name("body")
+    docstring = _extract_docstring(body_node, source)
+    src = _capture_source(cls_node, source, body_node)
+
+    # Extract base classes
+    bases = _extract_base_classes(cls_node)
+
+    # Build metadata (always includes base_classes, enriched for Pydantic/dataclass)
+    metadata = _extract_class_metadata(cls_node, decorators, bases)
+
+    cls_node_obj = Node(
+        id=f"{file_path}:{full_cls_name}:{NodeKind.CLASS}",
+        name=cls_name,
+        kind=NodeKind.CLASS,
+        file_path=file_path,
+        start_line=start_line,
+        end_line=end_line,
+        docstring=docstring,
+        qualified_name=qname,
+        decorators=decorators if decorators else None,
+        is_test=is_test,
+        source=src,
+        metadata=metadata if metadata else None,
+    )
+
+    # Extract methods and nested classes from body
+    methods: list[Node] = []
+    method_edges: list[Edge] = []
+
+    if body_node:
+        for child in body_node.children:
+            actual = child
+            child_decorators: list[str] = []
+
+            if child.type == "decorated_definition":
+                child_decorators = _extract_decorators(child)
+                actual_inner = child.child_by_field_name("definition")
+                if actual_inner is None:
+                    continue
+                actual = actual_inner
+
+            if actual.type == "function_definition":
+                method = _build_method_node(actual, source, file_path, module_path, full_cls_name, child_decorators, is_test)
+                methods.append(method)
+                method_edges.append(Edge(source_id=cls_node_obj.id, target_id=method.id, type=EdgeType.DEFINES))
+
+            elif actual.type == "class_definition":
+                nested_cls, nested_methods, nested_edges = _build_class_node(
+                    actual,
+                    source,
+                    file_path,
+                    module_path,
+                    child_decorators,
+                    is_test,
+                    class_prefix=f"{full_cls_name}.",
+                )
+                methods.append(nested_cls)
+                method_edges.append(Edge(source_id=cls_node_obj.id, target_id=nested_cls.id, type=EdgeType.DEFINES))
+                methods.extend(nested_methods)
+                method_edges.extend(nested_edges)
+
+    return cls_node_obj, methods, method_edges
+
+
+def _build_method_node(
+    func_node: Any,
+    source: bytes,
+    file_path: str,
+    module_path: str,
+    class_name: str,
+    decorators: list[str],
+    is_test: bool,
+) -> Node:
+    """Build a Method node from a tree-sitter function_definition inside a class."""
+    name_node = func_node.child_by_field_name("name")
+    method_name = name_node.text.decode("utf-8", errors="replace")
+    qname = _qualified_name(module_path, class_name, method_name)
+    start_line = func_node.start_point[0] + 1
+    end_line = func_node.end_point[0] + 1
+    is_async = any(c.type == "async" for c in func_node.children)
+
+    params_node = func_node.child_by_field_name("parameters")
+    parameters = params_node.text.decode("utf-8", errors="replace") if params_node else None
+
+    body_node = func_node.child_by_field_name("body")
+    docstring = _extract_docstring(body_node, source)
+    src = _capture_source(func_node, source, body_node)
+
+    return Node(
+        id=f"{file_path}:{class_name}.{method_name}:{NodeKind.METHOD}",
+        name=method_name,
+        kind=NodeKind.METHOD,
+        file_path=file_path,
+        start_line=start_line,
+        end_line=end_line,
+        docstring=docstring,
+        qualified_name=qname,
+        decorators=decorators if decorators else None,
+        parameters=parameters,
+        is_async=is_async,
+        is_test=is_test,
+        source=src,
+    )
+
+
+def _try_extract_constant(
+    expr_stmt_node: Any,
+    source: bytes,
+    file_path: str,
+    module_path: str,
+    is_test: bool,
+) -> Node | None:
+    """Try to extract a constant from a module-level expression_statement.
+
+    Only extracts ALL_CAPS assignments (e.g., MAX_RETRIES = 3, API_URL: str = "...").
+    """
+    if not expr_stmt_node.named_children:
+        return None
+    assignment = expr_stmt_node.named_children[0]
+    if assignment.type != "assignment":
+        return None
+    left = assignment.child_by_field_name("left")
+    if not left or left.type != "identifier":
+        return None
+    name = left.text.decode("utf-8", errors="replace")
+    if not _CONSTANT_RE.match(name):
+        return None
+
+    qname = _qualified_name(module_path, name)
+    start_line = expr_stmt_node.start_point[0] + 1
+    end_line = expr_stmt_node.end_point[0] + 1
+    const_source = source[expr_stmt_node.start_byte : expr_stmt_node.end_byte].decode("utf-8", errors="replace")
+
+    # Check for type annotation
+    metadata: dict[str, Any] | None = None
+    type_node = assignment.child_by_field_name("type")
+    if type_node:
+        metadata = {"type_annotation": type_node.text.decode("utf-8", errors="replace")}
+
+    return Node(
+        id=f"{file_path}:{name}:{NodeKind.CONSTANT}",
+        name=name,
+        kind=NodeKind.CONSTANT,
+        file_path=file_path,
+        start_line=start_line,
+        end_line=end_line,
+        qualified_name=qname,
+        is_test=is_test,
+        source=const_source,
+        metadata=metadata,
+    )
+
+
+def _extract_docstring(body_node: Any, source: bytes) -> str | None:
+    """Extract docstring from function/class body block.
+
+    Docstrings in tree-sitter-python are expression_statement > string nodes
+    at the start of a body block.
+    """
+    if not body_node or not body_node.named_children:
+        return None
+    first = body_node.named_children[0]
+    if first.type != "expression_statement":
+        return None
+    if not first.named_children:
+        return None
+    str_node = first.named_children[0]
+    if str_node.type != "string":
+        return None
+    raw = source[str_node.start_byte : str_node.end_byte].decode("utf-8", errors="replace")
+    for delim in ('"""', "'''", '"', "'"):
+        if raw.startswith(delim) and raw.endswith(delim):
+            return raw[len(delim) : -len(delim)].strip()
+    return raw
+
+
+def _capture_source(node: Any, source: bytes, body_node: Any) -> str:
+    """Capture source for a symbol node per the 10-line rule.
+
+    Symbols <= 10 lines get full source body.
+    Symbols > 10 lines get signature + docstring only.
+    """
+    total_lines = node.end_point[0] - node.start_point[0] + 1
+    full_source = source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+    if total_lines <= _FULL_BODY_MAX_LINES:
+        return full_source
+
+    # Signature: everything up to the body block
+    if body_node:
+        sig = source[node.start_byte : body_node.start_byte].decode("utf-8", errors="replace").rstrip()
+        docstring = _extract_docstring(body_node, source)
+        if docstring:
+            return f'{sig}\n    """{docstring}"""'
+        return sig
+
+    return full_source
+
+
+def _extract_base_classes(cls_node: Any) -> list[str]:
+    """Extract base class names from a class_definition node."""
+    superclasses = cls_node.child_by_field_name("superclasses")
+    if not superclasses:
+        return []
+    return [c.text.decode("utf-8", errors="replace") for c in superclasses.named_children]
+
+
+def _extract_class_metadata(
+    cls_node: Any,
+    decorators: list[str],
+    bases: list[str],
+) -> dict[str, Any]:
+    """Extract metadata for a class node.
+
+    Always includes base_classes. Enriches Pydantic models and dataclasses
+    with field information.
+    """
+    metadata: dict[str, Any] = {}
+
+    if bases:
+        metadata["base_classes"] = bases
+
+    is_pydantic = any(b in ("BaseModel", "BaseSettings") for b in bases)
+    is_dataclass = any(d.startswith("@dataclass") for d in decorators)
+
+    if is_pydantic:
+        metadata["is_pydantic"] = True
+    if is_dataclass:
+        metadata["is_dataclass"] = True
+
+    if is_pydantic or is_dataclass:
+        # Extract fields from body typed assignments
+        body = cls_node.child_by_field_name("body")
+        fields: dict[str, str] = {}
+        if body:
+            for stmt in body.named_children:
+                if stmt.type == "expression_statement" and stmt.named_children:
+                    assignment = stmt.named_children[0]
+                    if assignment.type == "assignment":
+                        left = assignment.child_by_field_name("left")
+                        type_ann = assignment.child_by_field_name("type")
+                        if left and type_ann and left.type == "identifier":
+                            fields[left.text.decode("utf-8", errors="replace")] = type_ann.text.decode("utf-8", errors="replace")
+        if fields:
+            metadata["fields"] = fields
+
+    return metadata
