@@ -61,6 +61,115 @@ Repository
               └──────────────────────┘
 ```
 
+## Highlights
+
+### Dead Code Detection
+
+Most dead code tools check "is this function called?" and stop. That misses mutual recursion clusters, test-only reachability, and framework-injected calls. code-intel runs **6 passes** to catch what simpler tools miss:
+
+**Pass 1 — Alive classification (8 pluggable classifiers).** Before looking for dead code, identify what's *definitely alive*:
+
+| Classifier | What it catches |
+|-----------|----------------|
+| Framework decorators | `@app.get`, `@router.post`, `@workflow.defn`, `@click.command`, `@serve.deployment` |
+| Protocol/ABC implementations | Classes implementing `Protocol` or `ABC` are alive even without direct callers |
+| Dunder methods | `__init__`, `__eq__`, `__hash__`, etc. — called implicitly by Python |
+| `__init__.py` exports | Re-exported symbols are public API |
+| Test functions | `test_*` functions and `@pytest.fixture` |
+| Pydantic models | Models and their methods (called by Pydantic internals, not your code) |
+| FastAPI `Depends()` | Functions injected via `Depends(get_current_user)` have no explicit callers |
+| Signal handlers | `@receiver`, `@on_event` — called by framework event dispatch |
+
+**Pass 2 — Fixed-point propagation.** Mark all zero-caller symbols as dead. Then loop: if *every* caller of a symbol is already dead, that symbol is dead too. Repeat until stable. Catches transitive chains (A→B→C, nothing calls A → all three dead).
+
+**Pass 3 — SCC detection.** Build a directed graph of remaining ambiguous symbols and find strongly connected components with igraph. If a cluster of functions only call each other (mutual recursion) and nothing outside calls in, the entire cluster is dead — even though each function technically "has a caller."
+
+```
+# These three functions all "have callers" but are collectively dead:
+def process_a():    # called by process_c
+    process_b()
+def process_b():    # called by process_a
+    process_c()
+def process_c():    # called by process_b
+    process_a()
+# SCC detection catches this. Simple "has callers?" checks don't.
+```
+
+**Pass 4 — Suspected detection.** Not dead, but suspicious:
+- Only reachable through test files (dead in production, alive in tests)
+- Single caller with ≤0.5 confidence (likely a tier-4 fuzzy match false positive)
+
+**Pass 5 — Deprecated detection.** `@deprecated` decorators, `DeprecationWarning` in source, and `AGENTS.md` files marking entire directories as legacy.
+
+**Pass 6 — Hierarchical rollup.** If every symbol in a file is dead → dead file. If every file in a directory is dead → dead directory.
+
+Every symbol gets metadata explaining the verdict:
+```
+dead_status: "dead" | "suspected" | "deprecated" | "alive"
+dead_reason: "zero callers, no alive classification"
+           | "dead cycle: SCC with no external callers"
+           | "transitively dead: all callers dead"
+           | "only reachable through test files"
+           | "deprecated_directory: legacy/ (This module is deprecated...)"
+dead_confidence: 1.0 | 0.7
+```
+
+The classifiers are pluggable — pass your own to `detect_dead_code()` or extend `FRAMEWORK_ALIVE_PATTERNS` in `constants.py` to support custom framework decorators.
+
+### Blast Radius Analysis
+
+Before changing a function, see exactly what breaks:
+```
+> impact("UserDAO.save")
+
+Direct callers (3):
+  → user_service.create_user (confidence: 1.0)
+  → user_service.update_user (confidence: 1.0)
+  → migration_runner.backfill (confidence: 0.8)
+
+Transitive impact (7 more symbols across 4 files)
+Affected endpoints: POST /api/v1/users, PUT /api/v1/users/:id
+Affected processes: user_signup, user_onboarding
+```
+
+### Process Detection
+
+Automatically discovers end-to-end execution flows by tracing from entry points (API routes, workflow triggers) through the call graph. Instead of reading 15 files to understand "what happens when someone hits POST /users", you get the full ordered sequence of functions in one query.
+
+### Community Detection
+
+Uses the Leiden algorithm on the call graph to discover natural clusters of tightly-coupled code. These communities often correspond to features or domains that aren't visible from the directory structure alone. The graph explorer visualizes these as color-coded clusters.
+
+### Git Co-Change Coupling
+
+Analyzes git history to find files that *always change together* — a signal of hidden coupling that the import graph doesn't capture. Useful for identifying candidates for refactoring or for understanding implicit dependencies.
+
+### Shared MCP Server via ngrok
+
+Share the knowledge graph with your whole team without everyone building locally:
+
+```bash
+# Terminal 1: start the MCP server
+code-intel serve --port 8765
+
+# Terminal 2: expose it publicly
+ngrok http 8765
+```
+
+Then anyone on your team can point their Claude Code MCP config at the ngrok URL:
+```json
+{
+  "mcpServers": {
+    "code-intel": {
+      "type": "url",
+      "url": "https://your-id.ngrok-free.app/mcp"
+    }
+  }
+}
+```
+
+Now everyone queries the same graph — no local setup required.
+
 ## Quick Start
 
 ### Prerequisites
