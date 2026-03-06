@@ -1,12 +1,27 @@
 # code-intel
 
-Index any Python codebase into a queryable knowledge graph. Ask questions like:
-- "If I change `UserDAO`, what breaks?"
-- "What's the full flow when someone hits `POST /api/v1/invoice`?"
-- "Is this function dead code?"
-- "Which files always change together?"
+Index any Python codebase into a queryable knowledge graph that knows **what** the code does *and* **why** it exists.
 
-code-intel parses your repo with tree-sitter, builds a rich graph of functions, classes, imports, calls, and types in an embedded database (KuzuDB), then exposes everything through an MCP server for Claude Code, a REST API, and an interactive graph explorer.
+```
+"If I change UserDAO, what breaks?"           → structural graph (CALLS, IMPORTS, EXTENDS)
+"What's the full flow for POST /api/v1/invoice?" → process detection + entry points
+"Why was the widget pipeline rewritten?"       → intent layer (commits → PRs → Linear → Notion)
+"Is this function dead code?"                  → multi-pass reachability analysis
+"Which files always change together?"          → git co-change coupling
+```
+
+Most static analysis tools stop at **what** — they can tell you a function exists, what it calls, and who calls it. But they can't tell you **why** it was built, what product requirement it serves, or which design doc describes its architecture.
+
+code-intel bridges this gap with an **intent capture layer** that automatically links code to its human context:
+
+1. **Git commits** are parsed and mapped to the structural symbols they changed
+2. **Pull requests** (via GitHub CLI) contribute descriptions and review comments
+3. **Linear issues** are linked to PRs through a 3-tier resolution strategy (explicit attachment → PR body/branch scan → semantic search)
+4. **Notion design docs** are discovered by searching for Linear issue titles, connecting architecture decisions back to implementation
+
+All of this is embedded and stored in Pinecone, creating a bidirectional provenance chain: from any code symbol, you can trace back through the commit, PR, issue, and design doc that motivated it — and from any design doc, you can find every piece of code that implements it.
+
+The graph rebuilds automatically via a GitHub Actions workflow triggered on every PR merge, keeping the knowledge graph perpetually fresh.
 
 ## Architecture
 
@@ -14,22 +29,36 @@ code-intel parses your repo with tree-sitter, builds a rich graph of functions, 
 Repository
     |
     v
- ┌──────────────────────── Pipeline ────────────────────────┐
- │  file_walker -> parser -> import_resolver -> call_tracer  │
- │  -> entry_points -> heritage -> types -> community        │
- │  -> process_detector -> dead_code -> coupling             │
- └───────────────────────────┬──────────────────────────────┘
-                             |
-                             v
-              ┌─────────── Storage ───────────┐
-              │  KuzuDB     BM25     Pinecone  │
-              │  (graph)   (search)  (vectors)  │
-              └──────────────┬────────────────┘
-                             |
-              ┌──────────────┼──────────────┐
-              v              v              v
-         MCP Server    Graph Explorer   Feature Synthesis
-        (14+ tools)   (React/sigma.js) (Claude API -> docs)
+ ┌─────────────── Structural Pipeline ───────────────┐
+ │  file_walker -> parser -> import_resolver           │
+ │  -> call_tracer -> entry_points -> heritage         │
+ │  -> types -> community -> process_detector          │
+ │  -> dead_code -> coupling                           │
+ └────────────────────────┬────────────────────────────┘
+                          |
+                          v
+ ┌─────────────── Intent Pipeline ────────────────────┐
+ │  commit_extractor -> pr_enricher -> comment_extract │
+ │  -> linear_enricher -> notion_enricher -> backfill  │
+ └────────────────────────┬────────────────────────────┘
+                          |
+                          v
+              ┌──────── Storage ────────┐
+              │  KuzuDB    BM25         │
+              │  (graph)  (search)      │
+              │       Pinecone          │
+              │  (intent + features)    │
+              └────────────┬────────────┘
+                           |
+            ┌──────────────┼──────────────┐
+            v              v              v
+       MCP Server    Graph Explorer   Feature Synthesis
+      (14+ tools)   (React/sigma.js) (Claude API -> docs)
+
+              ┌──── Self-Healing ────┐
+              │  GitHub Actions      │
+              │  (rebuild on merge)  │
+              └──────────────────────┘
 ```
 
 ## Quick Start
@@ -179,6 +208,81 @@ The call tracer uses 4 tiers of decreasing confidence:
 | 3 | 0.8 | Qualified module call |
 | 4 | 0.5 | Global fuzzy match (filtered by builtin blocklist) |
 
+## Intent Pipeline — The "Why" Layer
+
+The structural pipeline tells you **what** the code does. The intent pipeline tells you **why** it exists. When you run `code-intel build --enrich`, the system captures developer intent from four sources and links them into a searchable provenance chain.
+
+### Sources
+
+| # | Source | Extractor | What it captures |
+|---|--------|-----------|------------------|
+| 1 | Git commits | `commit_extractor` | Commit messages mapped to changed symbols via KuzuDB |
+| 2 | Pull requests | `pr_enricher` | PR descriptions + substantive review comments (via `gh` CLI) |
+| 3 | Code comments | `comment_extractor` | Inline TODO/FIXME/HACK/NOTE comments mapped to enclosing symbols |
+| 4 | Linear issues | `linear_enricher` | Issue titles, descriptions, and comments linked to PRs |
+| 5 | Notion docs | `notion_enricher` | Design documents discovered by searching Linear issue titles |
+
+### Linear Issue Linking (3-Tier Strategy)
+
+Connecting PRs to their motivating Linear issue uses progressively fuzzier matching:
+
+| Tier | Confidence | Method |
+|------|-----------|--------|
+| 1a | High | Linear attachment lookup (PR URL → issue) |
+| 1b | High | PR body/comment scan for `linear.app` URLs or `ENG-123` patterns |
+| 1c | High | Branch name prefix extraction (`ENG-123-feature-name`) |
+| 2 | Medium | Semantic search of Linear issues using PR title |
+| 3 | None | No match found |
+
+### Notion Doc Linking
+
+After Linear issues are resolved, Notion documents are discovered by:
+1. **Tier 1 (High):** Search Notion using the Linear issue title
+2. **Tier 2 (Medium):** Search Notion using the PR title
+3. **Tier 3:** No match
+
+### Provenance Chain
+
+Once all sources are linked, a cross-reference backfill re-upserts commit and PR records with their `linear_issue_id` and `notion_page_id`, enabling bidirectional traversal:
+
+```
+Code Symbol
+  └── changed in Commit abc123
+        └── part of PR #42
+              └── implements Linear ENG-123
+                    └── designed in Notion doc "Auth Architecture"
+```
+
+Querying from *any* direction works: "which code implements ENG-123?" or "what design doc covers `auth_handler`?"
+
+### Incremental Enrichment
+
+The system tracks state in `.code-intel/.enrichment_state.json` so subsequent runs only process new PRs and commits. Use `--full-enrichment` to force a complete rebuild.
+
+```bash
+# Structural graph only (no intent)
+code-intel build --repo .
+
+# Structural + intent capture from all sources
+code-intel build --repo . --enrich
+
+# Force full re-enrichment (ignore incremental state)
+code-intel build --repo . --enrich --full-enrichment
+```
+
+## Self-Healing via GitHub Actions
+
+A workflow at `.github/workflows/rebuild-graph.yml` triggers on every PR merge to `main`, automatically rebuilding the knowledge graph and running intent enrichment. This keeps the graph perpetually in sync with the codebase — no manual rebuilds needed.
+
+The workflow:
+1. Checks out the repo
+2. Installs code-intel
+3. Runs `code-intel build --repo . --enrich --verbose`
+4. Synthesizes feature docs for the merged changes (`code-intel synthesize --recent`)
+5. Commits updated graph artifacts back to the repo
+
+Required repository secrets: `ANTHROPIC_API_KEY`, and optionally `PINECONE_API_KEY`, `LINEAR_API_KEY`, `NOTION_TOKEN` for full enrichment.
+
 ## Knowledge Graph Schema
 
 ### Node Types
@@ -229,12 +333,12 @@ The MCP server exposes 14 tools and 5 resources for Claude Code integration:
 | `dead_code` | Find unreachable functions with reachability analysis |
 | `coupling` | Find files that always change together |
 | `cypher` | Run read-only Cypher queries directly |
-| `query_intent` | Search developer intent (commits, PRs, comments) |
-| `link_doc` | Link a design document to code intent |
-| `query_feature` | Semantic search over feature documentation |
+| `query_intent` | Search the "why" layer — find commits, PRs, Linear issues, and Notion docs by meaning |
+| `link_doc` | Manually link a design document to code symbols |
+| `query_feature` | Semantic search over synthesized feature documentation |
 | `list_features` | Browse the feature documentation catalog |
 | `feature_context` | Read full feature documentation |
-| `synthesize` | Generate feature docs from a commit range |
+| `synthesize` | Generate feature docs from a commit range (uses intent context) |
 
 ### Resources
 
@@ -315,12 +419,13 @@ code_intel/                  # Main package
     app.py                   # REST API (detail panel, filters, process view)
     frontend/                # React + TypeScript + sigma.js
     static/                  # Pre-built frontend assets
-  intent/                    # Developer intent capture
-    store.py                 # Pinecone-backed intent store
-    commit_extractor.py      # Git commit message extraction
-    pr_enricher.py           # GitHub PR enrichment
-    linear_enricher.py       # Linear issue cross-referencing
-    notion_enricher.py       # Notion document linking
+  intent/                    # "Why" layer — developer intent capture
+    store.py                 # Pinecone-backed intent store (embed + rerank)
+    commit_extractor.py      # Git commit → symbol mapping
+    pr_enricher.py           # GitHub PR descriptions + review comments
+    comment_extractor.py     # Inline TODO/FIXME/HACK/NOTE extraction
+    linear_enricher.py       # 3-tier Linear issue linking
+    notion_enricher.py       # Design document discovery via Notion search
   mcp/                       # MCP server
     server.py                # Server entry point
     tools/                   # 14 semantic tools
@@ -347,6 +452,9 @@ search/                      # Search engines
   bm25.py                    # BM25 keyword index
   embeddings.py              # Semantic vector index
   hybrid.py                  # Reciprocal Rank Fusion
+
+.github/workflows/
+  rebuild-graph.yml          # Self-healing: rebuild on every PR merge
 ```
 
 ## License
