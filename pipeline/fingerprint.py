@@ -1,0 +1,280 @@
+"""Build manifest persistence and git-based change detection for incremental builds.
+
+Provides:
+- ``BuildManifest``: Dataclass capturing build state (commit SHAs, node/edge counts,
+  symbol names) with JSON save/load to ``.code-intel/manifest.json``.
+- ``ChangedFileSet``: Dataclass classifying files as added/modified/removed/renamed
+  from ``git diff --name-status`` output.
+- Git helper functions for SHA validation and diff parsing.
+- Source file filter functions reusing existing walker patterns.
+- ``compute_changed_files``: High-level API combining diff + filtering.
+- ``extract_symbol_names``: Extract sorted qualified names from a SymbolTable.
+- ``create_manifest``: Convenience factory from live build state.
+
+Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
+from pipeline.symbol_table import SymbolTable
+from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
+
+# ---------------------------------------------------------------------------
+# BuildManifest
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BuildManifest:
+    """Persisted build state enabling incremental rebuilds.
+
+    Written to ``output_dir/manifest.json`` after every successful build.
+    Loaded at build start when ``--incremental`` is passed.
+    """
+
+    be_commit_sha: str
+    fe_commit_sha: str
+    build_timestamp: str
+    node_count: int
+    edge_count: int
+    symbol_names: list[str] = field(default_factory=list)
+    pickle_checksum: str | None = None
+
+    def save(self, output_dir: Path) -> Path:
+        """Write manifest to ``output_dir/manifest.json``. Returns the path."""
+        path = output_dir / "manifest.json"
+        with open(path, "w") as f:
+            json.dump(asdict(self), f)
+        return path
+
+    @classmethod
+    def load(cls, output_dir: Path) -> BuildManifest | None:
+        """Load manifest from ``output_dir/manifest.json``.
+
+        Returns None if the file is missing, unreadable, or contains invalid JSON.
+        Graceful degradation: the caller should fall through to a full build.
+        """
+        path = output_dir / "manifest.json"
+        if not path.exists():
+            return None
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            # Filter to known fields for forward compatibility
+            return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        except (json.JSONDecodeError, TypeError, KeyError):
+            return None
+
+
+# ---------------------------------------------------------------------------
+# ChangedFileSet
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChangedFileSet:
+    """Files changed between two git commits, classified by change type."""
+
+    added: list[str] = field(default_factory=list)
+    modified: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    renamed: list[tuple[str, str]] = field(default_factory=list)  # (old_path, new_path)
+
+    @property
+    def is_empty(self) -> bool:
+        """True when no files changed."""
+        return not (self.added or self.modified or self.removed or self.renamed)
+
+    @property
+    def total_count(self) -> int:
+        """Total number of changed files across all categories."""
+        return len(self.added) + len(self.modified) + len(self.removed) + len(self.renamed)
+
+
+# ---------------------------------------------------------------------------
+# Git helpers
+# ---------------------------------------------------------------------------
+
+
+def _git_rev_parse(repo_path: Path) -> str:
+    """Get HEAD commit SHA for a repository."""
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def _git_sha_exists(repo_path: Path, sha: str) -> bool:
+    """Verify a commit SHA exists in git history."""
+    result = subprocess.run(
+        ["git", "cat-file", "-t", sha],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "commit"
+
+
+def _git_commit_count_between(repo_path: Path, old_sha: str, new_sha: str) -> int:
+    """Count commits between two SHAs. Returns 999 on error (triggers fallback)."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-list", "--count", f"{old_sha}..{new_sha}"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return int(result.stdout.strip())
+    except (subprocess.CalledProcessError, ValueError):
+        return 999
+
+
+# ---------------------------------------------------------------------------
+# Diff parsing
+# ---------------------------------------------------------------------------
+
+
+def _parse_git_diff_output(raw_output: str) -> ChangedFileSet:
+    """Parse raw ``git diff --name-status`` output into a ChangedFileSet.
+
+    Handles status codes: A (added), M (modified), D (deleted),
+    R{score} (renamed), C{score} (copied, treated as added).
+    """
+    cfs = ChangedFileSet()
+    for line in raw_output.strip().splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        status = parts[0]
+
+        if status == "A":
+            cfs.added.append(parts[1])
+        elif status == "M":
+            cfs.modified.append(parts[1])
+        elif status == "D":
+            cfs.removed.append(parts[1])
+        elif status.startswith("R"):
+            # R{score}\told_path\tnew_path
+            cfs.renamed.append((parts[1], parts[2]))
+        elif status.startswith("C"):
+            # Copy — treat destination as added
+            cfs.added.append(parts[2])
+
+    return cfs
+
+
+# ---------------------------------------------------------------------------
+# Source file filter functions
+# ---------------------------------------------------------------------------
+
+
+def _is_python_source(path: str) -> bool:
+    """Check if path is a Python source file (.py only).
+
+    Per D-02: filter to .py only for BE change detection, not all
+    DEFAULT_EXTENSIONS, because only .py files get parsed into the graph.
+    """
+    return Path(path).suffix == ".py"
+
+
+def _is_ts_source(path: str) -> bool:
+    """Check if path is a TS/TSX source file (matches walk_ts_repo filter).
+
+    Uses _TS_EXTENSIONS and _should_exclude from ts_file_walker to stay
+    consistent with the TS file walking patterns.
+    """
+    return Path(path).suffix in _TS_EXTENSIONS and not _should_exclude(path)
+
+
+# ---------------------------------------------------------------------------
+# High-level API
+# ---------------------------------------------------------------------------
+
+
+def compute_changed_files(
+    repo_path: Path,
+    old_sha: str,
+    new_sha: str,
+    filter_fn: Callable[[str], bool] | None = None,
+) -> ChangedFileSet:
+    """Compute changed files between two commits, optionally filtering by source type.
+
+    Args:
+        repo_path: Path to the git repository.
+        old_sha: Starting commit SHA (from manifest).
+        new_sha: Ending commit SHA (current HEAD).
+        filter_fn: Optional predicate to filter file paths (e.g. _is_python_source).
+
+    Returns:
+        A ChangedFileSet with files classified by change type.
+    """
+    if old_sha == new_sha:
+        return ChangedFileSet()
+
+    result = subprocess.run(
+        ["git", "diff", "--name-status", "-M", f"{old_sha}..{new_sha}"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    cfs = _parse_git_diff_output(result.stdout)
+
+    if filter_fn is not None:
+        cfs = ChangedFileSet(
+            added=[f for f in cfs.added if filter_fn(f)],
+            modified=[f for f in cfs.modified if filter_fn(f)],
+            removed=[f for f in cfs.removed if filter_fn(f)],
+            renamed=[(old, new) for old, new in cfs.renamed if filter_fn(new)],
+        )
+
+    return cfs
+
+
+def extract_symbol_names(symbol_table: SymbolTable) -> list[str]:
+    """Extract sorted list of all qualified_name strings from a SymbolTable."""
+    return sorted(qname for qname, _node in symbol_table.items())
+
+
+def create_manifest(
+    be_repo: Path,
+    fe_repo: Path | None,
+    graph_node_count: int,
+    graph_edge_count: int,
+    symbol_table: SymbolTable,
+) -> BuildManifest:
+    """Build a manifest from live build state.
+
+    Args:
+        be_repo: Path to backend repository.
+        fe_repo: Path to frontend repository (None or non-existent to skip).
+        graph_node_count: Number of nodes in the built graph.
+        graph_edge_count: Number of edges in the built graph.
+        symbol_table: SymbolTable for extracting qualified names.
+
+    Returns:
+        A BuildManifest ready to be saved.
+    """
+    return BuildManifest(
+        be_commit_sha=_git_rev_parse(be_repo),
+        fe_commit_sha=_git_rev_parse(fe_repo) if fe_repo and fe_repo.exists() else "",
+        build_timestamp=datetime.now(timezone.utc).isoformat(),
+        node_count=graph_node_count,
+        edge_count=graph_edge_count,
+        symbol_names=extract_symbol_names(symbol_table),
+        pickle_checksum=None,  # Phase 45 will populate this
+    )
