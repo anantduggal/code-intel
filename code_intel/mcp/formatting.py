@@ -57,23 +57,23 @@ def format_symbol_table(rows: list[list[Any]], headers: list[str]) -> str:
     return "\n".join(lines)
 
 
-def format_count_header(label: str, showing: int, total: int) -> str:
+def format_count_header(label: str, count: int, truncated: bool = False) -> str:
     """Format a section header with count information.
 
     Args:
         label: Section label (e.g. "Callers").
-        showing: Number of items shown.
-        total: Total number of items.
+        count: Number of items shown.
+        truncated: Whether the results were capped at the display limit.
 
     Returns:
         A markdown H2 header with counts.
 
     Examples:
-        >>> format_count_header("Callers", 10, 23)
-        '## Callers (23 total, showing top 10)'
-        >>> format_count_header("Callers", 5, 5)
+        >>> format_count_header("Callers", 10, truncated=True)
+        '## Top 10 Callers'
+        >>> format_count_header("Callers", 5)
         '## Callers (5)'
     """
-    if showing == total:
-        return f"## {label} ({total})"
-    return f"## {label} ({total} total, showing top {showing})"
+    if truncated:
+        return f"## Top {count} {label}"
+    return f"## {label} ({count})"

@@ -147,6 +147,79 @@ def coupling_hints(pair_count: int, top_score: float | None) -> str:
     return "\n".join(lines)
 
 
+def diff_impact_hints(total_affected: int, changed_count: int, capped: bool) -> str:
+    """Generate next-step hints for the diff_impact tool.
+
+    Args:
+        total_affected: Total number of symbols affected across all tiers.
+        changed_count: Number of changed symbols analysed.
+        capped: Whether the changed symbol list was capped at the limit.
+    """
+    lines = ["\n## Next Steps\n"]
+
+    if total_affected > 0:
+        lines.append("- Review WILL BREAK symbols first -- these are direct dependents of changed code")
+        lines.append("- Run context on any affected symbol to see its full relationship map")
+        lines.append("- Run impact on a specific changed symbol for detailed per-symbol analysis")
+    else:
+        lines.append("- No downstream dependents found -- changes appear safe to ship")
+
+    if capped:
+        lines.append("- Some changed symbols were omitted -- use detect_changes for the full list")
+
+    return "\n".join(lines)
+
+
+def feature_flag_hints(flag_count: int, fe_gate_count: int, be_gate_count: int, has_dead_signal: bool) -> str:
+    """Generate next-step hints for the feature_flag tool.
+
+    Args:
+        flag_count: Number of matched feature flags.
+        fe_gate_count: Total number of FE gated components across all flags.
+        be_gate_count: Total number of BE gated functions across all flags.
+        has_dead_signal: Whether any matched flag has a dead signal (fe_missing or be_missing).
+    """
+    lines = ["\n## Next Steps\n"]
+
+    if fe_gate_count > 0:
+        lines.append("- Run context on a gated component to explore its full dependency tree")
+    if fe_gate_count > 0 or be_gate_count > 0:
+        lines.append("- Run api_surface to see what endpoints the gated components call")
+    if has_dead_signal:
+        lines.append("- Dead flag signal detected -- consider cleanup")
+    if flag_count > 1:
+        lines.append("- Multiple flags matched -- use an exact key for focused analysis")
+    if fe_gate_count == 0 and be_gate_count == 0:
+        lines.append("- No gated symbols found -- the flag may not be wired into any code")
+
+    return "\n".join(lines)
+
+
+def api_surface_hints(match_count: int, unmatched_fe_count: int, uncalled_be_count: int) -> str:
+    """Generate next-step hints for the api_surface tool.
+
+    Args:
+        match_count: Number of matched FE-BE endpoint pairs.
+        unmatched_fe_count: Number of FE API calls with no matching BE endpoint.
+        uncalled_be_count: Number of BE endpoints with no FE callers.
+    """
+    lines = ["\n## Next Steps\n"]
+
+    if match_count > 0:
+        lines.append("- Run context on a BE endpoint handler to explore its full implementation")
+        lines.append("- Run feature_flag to check if any matched endpoints are gated by feature flags")
+    else:
+        lines.append("- Try a broader path or different module name")
+        lines.append("- Use cypher for direct graph queries if you know the endpoint structure")
+
+    if unmatched_fe_count > 0:
+        lines.append("- Unmatched FE calls may indicate missing BE endpoints or URL mismatch")
+    if uncalled_be_count > 0:
+        lines.append("- Uncalled BE endpoints may be dead code -- verify with dead_code tool")
+
+    return "\n".join(lines)
+
+
 def cypher_hints(row_count: int) -> str:
     """Generate next-step hints for the cypher tool.
 

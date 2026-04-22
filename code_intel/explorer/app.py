@@ -32,7 +32,10 @@ from code_intel.mcp.tools.coupling import format_coupling
 from code_intel.mcp.tools.cypher import format_cypher
 from code_intel.mcp.tools.dead_code import format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
+from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
+from code_intel.mcp.tools.api_surface import register_api_surface_tool
+from code_intel.mcp.tools.feature_flag import register_feature_flag_tool
 from code_intel.mcp.tools.impact import format_impact
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
@@ -40,7 +43,8 @@ from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
-from search.hybrid import SearchResult
+from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
+from search.hybrid import HybridSearch, SearchResult
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +55,7 @@ _MCP_INSTRUCTIONS = (
     "context (360-degree view of a symbol's relationships), "
     "impact (blast radius analysis for change planning), "
     "detect_changes (map git diff to graph symbols), "
+    "diff_impact (blast radius for all changed symbols in a diff), "
     "dead_code (find unreachable symbols), "
     "coupling (show co-change file pairs), "
     "cypher (run read-only Cypher queries), "
@@ -58,13 +63,48 @@ _MCP_INSTRUCTIONS = (
     "link_doc (link design documents to code symbols), "
     "query_feature (search feature docs), "
     "list_features (browse feature catalog), "
-    "feature_context (read full feature doc). "
+    "feature_context (read full feature doc), "
+    "feature_flag (trace a feature flag across FE+BE: gated components, behaviors, dead signals), "
+    "api_surface (FE-BE endpoint mapping: callers, handlers, orphans for a path or module). "
+    "All tools (except cypher) accept a `scope` parameter: "
+    "'fe' (Frontend TypeScript only), 'be' (backend Python only), "
+    "'cross' (shared feature flags only), or null (all repos, results partitioned by repo). "
+    "The cypher tool does not apply scope filtering -- use WHERE n.repo = 'fe' in your query if needed. "
     "Resources: repo://schema (graph schema reference), "
     "repo://communities (detected communities), "
     "repo://processes (detected processes), "
     "repo://staleness (index freshness), "
     "repo://context (repository overview)."
 )
+
+
+_HYBRID_FALLBACK_WARNING = (
+    "Warning: Hybrid unavailable (no GCP credentials) -- BM25 only. "
+    "Set GCP_CREDENTIALS_JSON for hybrid search.\n\n"
+)
+
+_VALID_MODES = {"hybrid", "bm25", "semantic"}
+
+
+def _resolve_search_mode(
+    mode: str,
+    embeddings_available: bool,
+) -> tuple[str, bool, str | None]:
+    """Resolve the effective search mode given embedding availability.
+
+    Returns:
+        (effective_mode, fallback, error_message_or_none)
+    """
+    if mode not in _VALID_MODES:
+        return mode, False, f"Invalid search mode: {mode!r}. Must be 'hybrid', 'bm25', or 'semantic'."
+
+    if mode in ("hybrid", "semantic") and not embeddings_available:
+        if mode == "semantic":
+            return mode, False, "Semantic search unavailable (no GCP credentials). Use mode='hybrid' or mode='bm25'."
+        # hybrid -> fall back to bm25
+        return "bm25", True, None
+
+    return mode, False, None
 
 
 def register_tools(
@@ -112,72 +152,266 @@ def register_tools(
             except Exception:
                 logger.warning("Failed to load text representations", exc_info=True)
 
+    # -- Load embedding index (graceful degradation if not found) --
+    embedding_index: EmbeddingIndex | None = None
+    if db_path:
+        emb_path = db_path.parent / "embedding_index"
+        if Path(f"{emb_path}.npy").exists() and Path(f"{emb_path}_doc_ids.json").exists():
+            try:
+                embedding_index = EmbeddingIndex.load(emb_path)
+                logger.info("Loaded embedding index from %s", emb_path)
+            except Exception:
+                logger.warning("Failed to load embedding index", exc_info=True)
+
+    # -- Init Gemini client (only if embedding index loaded) --
+    genai_client = None
+    cached_embed = None
+    if embedding_index is not None:
+        try:
+            genai_client = _init_genai_client()
+            cached_embed = make_cached_embed_query(genai_client)
+            logger.info("Initialized Gemini client for hybrid search")
+        except Exception:
+            logger.warning("Failed to init Gemini client -- hybrid/semantic search unavailable", exc_info=True)
+            embedding_index = None  # Can't use embeddings without client
+
+    # -- Construct HybridSearch instance (Option A: bypass for BM25-only) --
+    hybrid_search: HybridSearch | None = None
+    embeddings_available = embedding_index is not None and genai_client is not None
+    if bm25_index is not None and embeddings_available:
+        hybrid_search = HybridSearch(
+            bm25_index=bm25_index,
+            embedding_index=embedding_index,
+            text_representations=text_reprs,
+            client=genai_client,
+            embed_fn=cached_embed,
+        )
+        logger.info("Constructed HybridSearch (BM25 + semantic)")
+    elif bm25_index is not None:
+        logger.info("HybridSearch not available -- BM25-only mode")
+
     @mcp.tool()
-    async def query(query: str, top_k: int = 10) -> str:
+    async def query(
+        query: str,
+        top_k: int = 10,
+        mode: str = "hybrid",
+        scope: str | None = None,
+        include_hints: bool = True,
+        include: list[str] | None = None,
+    ) -> str:
         """Search the codebase by name, path, docstring, or concept.
 
-        Returns process-grouped results with symbol signatures and file locations.
+        Args:
+            query: Natural language or symbol name (e.g. "authentication", "handle_upload").
+            top_k: Max results (default 10).
+            mode: Search mode -- "hybrid" (BM25 + semantic, default), "bm25" (exact matching),
+                or "semantic" (conceptual similarity). Falls back to BM25 if embeddings unavailable.
+            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
+                "cross" (shared feature flags), or null (all repos, partitioned in output).
+            include_hints: Set false to suppress Next Steps section.
+            include: Sections to expand. Default compact numbered list.
+                Use ["all"] for full output, or selective tags: snippets, process_groups, rank_detail.
+
+        Output: Numbered results with symbol ID, kind, file:line, score. Process-grouped when available.
+
+        Related: context (details for a result) | impact (blast radius) | dead_code (unreachable symbols)
         """
         if bm25_index is None:
             return staleness_header + "Search index not available. Run the build pipeline first to create the index."
 
-        # BM25 search
-        raw_results = bm25_index.search(query, top_k=top_k)
-        results = [
-            SearchResult(
-                node_id=doc_id,
-                score=score,
-                bm25_rank=rank + 1,
-                semantic_rank=None,
-                text_snippet=text_reprs.get(doc_id, "")[:200],
-            )
-            for rank, (doc_id, score) in enumerate(raw_results)
-        ]
+        # Resolve effective mode with fallback
+        effective_mode, fallback, error = _resolve_search_mode(mode, embeddings_available)
+        if error is not None:
+            return staleness_header + error
+
+        # Dispatch search
+        if hybrid_search is not None and effective_mode in ("hybrid", "semantic"):
+            results = hybrid_search.search(query, top_k=top_k, mode=effective_mode)
+        else:
+            # BM25-only path
+            raw_results = bm25_index.search(query, top_k=top_k)
+            results = [
+                SearchResult(
+                    node_id=doc_id,
+                    score=score,
+                    bm25_rank=rank + 1,
+                    semantic_rank=None,
+                    text_snippet=text_reprs.get(doc_id, "")[:200],
+                )
+                for rank, (doc_id, score) in enumerate(raw_results)
+            ]
 
         # Optional process grouping via Cypher
         process_groups = _build_process_groups(results, adapter)
 
-        return format_query_results(results, process_groups, staleness_header)
+        # Build warning prefix if fallback
+        warning = _HYBRID_FALLBACK_WARNING if fallback else ""
+
+        return warning + format_query_results(
+            results, process_groups, staleness_header,
+            include_hints=include_hints, include=include,
+            mode=effective_mode, fallback=fallback, scope=scope,
+        )
 
     @mcp.tool()
-    async def context(symbol_id: str) -> str:
-        """Get 360-degree view of a symbol: callers, callees, processes, community, types, heritage."""
-        return format_context(symbol_id, adapter, staleness_header)
+    async def context(
+        symbol_id: str, scope: str | None = None, include_hints: bool = True, include: list[str] | None = None
+    ) -> str:
+        """Get 360-degree view of a symbol: callers, callees, processes, community, types, heritage.
+
+        Args:
+            symbol_id: Composite ID "file_path:name:KIND" (e.g. "app/auth.py:login:Function").
+                Use query tool first to find valid symbol IDs.
+            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
+                "cross" (shared feature flags), or null (all repos, partitioned in output).
+            include_hints: Set false to suppress Next Steps section.
+            include: Sections to expand. Default compact overview with counts.
+                Use ["all"] for full output, or selective tags: callers, callees, processes, community, heritage, types.
+
+        Output: Identity + counts per section (callers, callees, processes, community, heritage, types).
+
+        Related: query (find IDs) | impact (blast radius) | coupling (co-change files)
+        """
+        return format_context(
+            symbol_id, adapter, staleness_header, include_hints=include_hints, include=include, scope=scope
+        )
 
     @mcp.tool()
-    async def impact(symbol_id: str, max_depth: int = 3) -> str:
-        """Analyze blast radius: who breaks if this symbol changes."""
-        return format_impact(symbol_id, adapter, max_depth, staleness_header)
+    async def impact(
+        symbol_id: str,
+        max_depth: int = 3,
+        scope: str | None = None,
+        include_hints: bool = True,
+        include: list[str] | None = None,
+    ) -> str:
+        """Analyze blast radius: who breaks if this symbol changes.
+
+        Args:
+            symbol_id: Composite ID "file_path:name:KIND" (e.g. "app/auth.py:login:Function").
+            max_depth: BFS traversal depth (default 3).
+            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
+                "cross" (shared feature flags), or null (all repos, partitioned in output).
+            include_hints: Set false to suppress Next Steps section.
+            include: Sections to expand. Default compact summary with tier counts.
+                Use ["all"] for full output, or selective tags: will_break, likely_affected, may_need_testing, processes.
+
+        Output: Total affected, tier counts (WILL BREAK, LIKELY AFFECTED, MAY NEED TESTING), impacted process names.
+
+        Related: context (symbol details) | detect_changes (find changed symbols) | coupling (co-change files)
+        """
+        return format_impact(
+            symbol_id, adapter, max_depth, staleness_header, include_hints=include_hints, include=include, scope=scope
+        )
 
     @mcp.tool()
-    async def detect_changes(ref: str | None = None) -> str:
-        """Map git diff to graph nodes: see which symbols changed."""
-        return format_detect_changes(adapter, repo_path or "", ref, staleness_header)
+    async def detect_changes(
+        ref: str | None = None, scope: str | None = None, include_hints: bool = True
+    ) -> str:
+        """Map git diff to graph symbols: see which functions/classes changed.
+
+        Args:
+            ref: Git ref to diff against (e.g. "HEAD~3", "main..HEAD"). Default: working tree vs HEAD.
+            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
+                "cross" (shared feature flags), or null (all repos, partitioned in output).
+            include_hints: Set false to suppress Next Steps section.
+
+        Output: Changed symbols grouped by file, plus unmapped files list.
+
+        Related: impact (blast radius for changed symbol) | context (details) | coupling (co-change files)
+        """
+        return format_detect_changes(
+            adapter, repo_path or "", ref, staleness_header, include_hints=include_hints, scope=scope
+        )
 
     @mcp.tool()
-    async def dead_code(path: str | None = None) -> str:
-        """Find unreachable symbols with exemption reasoning."""
-        return format_dead_code(adapter, path, staleness_header)
+    async def diff_impact(
+        ref: str | None = None,
+        max_depth: int = 3,
+        scope: str | None = None,
+        include_hints: bool = True,
+        include: list[str] | None = None,
+    ) -> str:
+        """Blast radius for all changed symbols in a diff -- one call, full picture.
+
+        Args:
+            ref: Git ref to diff against (e.g. "HEAD~3", "main..HEAD"). Default: working tree vs HEAD.
+            max_depth: BFS traversal depth (default 3).
+            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
+                "cross" (shared feature flags), or null (all repos, partitioned in output).
+            include_hints: Set false to suppress Next Steps section.
+            include: Sections to expand. Default compact merged tier counts.
+                Use ["all"] for full output, or selective tags: summary, per_symbol, processes.
+
+        Output: Merged blast radius (deduplicated union) + per-symbol tier breakdowns.
+
+        Related: detect_changes (list changed symbols) | impact (single symbol blast radius) | context (symbol details)
+        """
+        return format_diff_impact(
+            adapter, repo_path or "", ref, max_depth,
+            staleness_header, include_hints=include_hints, include=include, scope=scope,
+        )
 
     @mcp.tool()
-    async def coupling(file_path: str) -> str:
-        """Show files that historically change together with the given file."""
-        return format_coupling(adapter, file_path, staleness_header)
+    async def dead_code(
+        path: str | None = None, scope: str | None = None, include_hints: bool = True, include: list[str] | None = None
+    ) -> str:
+        """Find unreachable symbols: confirmed dead and possibly dead with exemption reasoning.
+
+        Args:
+            path: File path prefix to scope analysis (e.g. "app/api/"). Default: entire codebase.
+            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
+                "cross" (shared feature flags), or null (all repos, partitioned in output).
+            include_hints: Set false to suppress Next Steps section.
+            include: Sections to expand. Default compact counts.
+                Use ["all"] for full output, or selective tags: confirmed, possibly_dead.
+
+        Output: Confirmed and possibly dead symbol lists with file locations and reasons.
+
+        Related: context (verify if truly unreachable) | query (search for usages) | impact (check dependents)
+        """
+        return format_dead_code(
+            adapter, path, staleness_header, include_hints=include_hints, include=include, scope=scope
+        )
+
+    @mcp.tool()
+    async def coupling(file_path: str, scope: str | None = None, include_hints: bool = True) -> str:
+        """Show files that historically change together with the given file.
+
+        Args:
+            file_path: File to analyze (e.g. "app/api/auth.py").
+            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
+                "cross" (shared feature flags), or null (all repos, partitioned in output).
+            include_hints: Set false to suppress Next Steps section.
+
+        Output: Table of coupled files with Jaccard scores, co-change counts, recent commits.
+
+        Related: detect_changes (find recently changed files) | impact (blast radius) | context (symbol details)
+        """
+        return format_coupling(adapter, file_path, staleness_header, include_hints=include_hints, scope=scope)
 
     _cypher_schema = (
-        "Schema: CodeNode(id, name, kind, file_path, start_line, end_line, docstring, metadata)\n"
+        "Schema: CodeNode(id, name, kind, file_path, start_line, end_line, docstring, repo, metadata)\n"
         "Edge: CodeRelation(type, confidence, metadata) FROM CodeNode TO CodeNode\n"
         f"Node kinds: {', '.join(k.value for k in NodeKind)}\n"
         f"Edge types: {', '.join(e.value for e in EdgeType)}"
     )
 
     @mcp.tool()
-    async def cypher(query: str) -> str:
+    async def cypher(query: str, include_hints: bool = True) -> str:
         f"""Execute a read-only Cypher query against the knowledge graph.
 
+        Args:
+            query: Cypher MATCH/RETURN statement (e.g. "MATCH (n:CodeNode) WHERE n.name = 'login' RETURN n.id, n.kind").
+                Write-keywords (CREATE, DELETE, SET, etc.) are rejected. LIMIT auto-injected if missing (default 100, max 1000).
+            include_hints: Set false to suppress Next Steps section.
+
         {_cypher_schema}
+
+        Output: Markdown table of query results.
+
+        Related: context (structured symbol view) | query (text search) | schema resource (repo://schema)
         """
-        return format_cypher(adapter, query, staleness_header)
+        return format_cypher(adapter, query, staleness_header, include_hints=include_hints)
 
     # -- Register intent tools (graceful degradation if Pinecone key missing) --
     pinecone_key = os.getenv("PINECONE_API_KEY")
@@ -198,6 +432,8 @@ def register_tools(
     docs_dir = Path("docs/features")
     register_list_features_tool(mcp, docs_dir)
     register_feature_context_tool(mcp, docs_dir)
+    register_feature_flag_tool(mcp, adapter, staleness_header)
+    register_api_surface_tool(mcp, adapter, staleness_header)
 
     if pinecone_key:
         try:

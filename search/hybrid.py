@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from code_intel.constants import EdgeType
@@ -81,6 +82,7 @@ class HybridSearch:
     embedding_index: EmbeddingIndex
     text_representations: dict[str, str]
     client: object | None = None  # genai.Client; typed as object to avoid import at field level
+    embed_fn: Callable[[str], list[float]] | None = None
 
     def search(self, query: str, top_k: int = 20, mode: str = "hybrid", k: int = 60) -> list[SearchResult]:
         """Search with selectable mode: 'hybrid', 'bm25', or 'semantic'."""
@@ -109,7 +111,7 @@ class HybridSearch:
 
     def _search_semantic(self, query: str, top_k: int) -> list[SearchResult]:
         """Semantic-only search."""
-        query_emb = embed_query(query, client=self.client)
+        query_emb = self.embed_fn(query) if self.embed_fn is not None else embed_query(query, client=self.client)
         results = self.embedding_index.search(query_emb, top_k=top_k)
         return [
             SearchResult(
@@ -125,7 +127,7 @@ class HybridSearch:
     def _search_hybrid(self, query: str, top_k: int, k: int) -> list[SearchResult]:
         """Hybrid search: BM25 + semantic fused via RRF."""
         bm25_results = self.bm25_index.search(query, top_k=top_k)
-        query_emb = embed_query(query, client=self.client)
+        query_emb = self.embed_fn(query) if self.embed_fn is not None else embed_query(query, client=self.client)
         semantic_results = self.embedding_index.search(query_emb, top_k=top_k)
 
         fused = _rrf_fuse(bm25_results, semantic_results, k=k)

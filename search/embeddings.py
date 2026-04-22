@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,11 +23,9 @@ logger = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-from code_intel.config import GCP_EMBEDDING_DIM, GCP_EMBEDDING_MODEL
-
-EMBEDDING_DIM = GCP_EMBEDDING_DIM
+EMBEDDING_DIM = 768
 BATCH_SIZE = 100
-MODEL = GCP_EMBEDDING_MODEL
+MODEL = "gemini-embedding-001"
 MAX_TEXT_LENGTH = 2048
 MAX_WORKERS = 8
 
@@ -40,7 +40,7 @@ def _init_genai_client() -> genai.Client:
     creds_json = os.environ.get("GCP_CREDENTIALS_JSON") or os.environ.get("GOOGLE_CREDENTIALS_JSON")
     if not creds_json:
         raise ValueError(
-            "GCP_CREDENTIALS_JSON or GOOGLE_CREDENTIALS_JSON environment variable is required for embeddings. Set this to a GCP service account JSON string."
+            "GCP_CREDENTIALS_JSON or GOOGLE_CREDENTIALS_JSON environment variable is required for embeddings. Please ensure Secrets is properly configured."
         )
 
     try:
@@ -343,3 +343,18 @@ def embed_query(query: str, client: genai.Client | None = None) -> list[float]:
 
     matrix = _embed_texts_parallel(client, [query], task_type="RETRIEVAL_QUERY", max_workers=1)
     return matrix[0].tolist()
+
+
+def make_cached_embed_query(client: genai.Client) -> Callable[[str], list[float]]:
+    """Create an LRU-cached embed_query that captures the client via closure.
+
+    The ``client`` argument is unhashable, so we wrap ``embed_query`` in a
+    closure that only takes the hashable query string, making it safe for
+    ``functools.lru_cache``.
+    """
+
+    @functools.lru_cache(maxsize=100)
+    def _cached(query: str) -> list[float]:
+        return embed_query(query, client=client)
+
+    return _cached

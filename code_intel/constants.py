@@ -1,13 +1,3 @@
-"""Node kinds, edge types, and framework patterns for the knowledge graph.
-
-This module defines the vocabulary of the graph schema:
-  - ``NodeKind``: all possible node types (File, Function, Class, Endpoint, etc.)
-  - ``EdgeType``: all possible edge types (CALLS, IMPORTS, EXTENDS, etc.)
-  - ``BUILTIN_BLOCKLIST``: names excluded from tier-4 global fuzzy call resolution
-  - ``FRAMEWORK_ALIVE_PATTERNS``: decorator regexes that mark functions as "alive"
-    for dead code detection (extend this list to support your own framework decorators)
-"""
-
 import re
 import sys
 
@@ -27,6 +17,11 @@ class NodeKind(StrEnum):
     CLASS = "Class"
     METHOD = "Method"
     CONSTANT = "Constant"
+    INTERFACE = "Interface"
+    TYPE_ALIAS = "TypeAlias"
+    ENUM = "Enum"
+    COMPONENT = "Component"
+    HOOK = "Hook"
     EXTERNAL_MODULE = "ExternalModule"
     ENDPOINT = "Endpoint"
     WORKFLOW = "Workflow"
@@ -34,6 +29,8 @@ class NodeKind(StrEnum):
     COMMUNITY = "Community"
     PROCESS = "Process"
     RAYSERVE_DEPLOYMENT = "RayServeDeployment"
+    FEATURE_FLAG = "FeatureFlag"
+    API_CALL = "APICall"
 
 
 class EdgeType(StrEnum):
@@ -48,6 +45,11 @@ class EdgeType(StrEnum):
     STEP_IN_PROCESS = "STEP_IN_PROCESS"
     COUPLED_WITH = "COUPLED_WITH"
     ROUTES_TO = "ROUTES_TO"
+    RENDERS = "RENDERS"
+    USES_HOOK = "USES_HOOK"
+    GATES = "GATES"
+    SAME_FLAG = "SAME_FLAG"
+    CALLS_ENDPOINT = "CALLS_ENDPOINT"
 
 
 # ---------------------------------------------------------------------------
@@ -297,16 +299,14 @@ DUNDER_METHODS: frozenset[str] = frozenset(
     }
 )
 
-# Decorator patterns that mark functions/classes as "alive" for dead code detection.
-# Each entry is a (reason_tag, regex) tuple. The regex is matched against the node's
-# decorator strings. To add support for your own framework, append entries here or
-# pass custom classifiers to ``detect_dead_code()`` in pipeline/dead_code.py.
 FRAMEWORK_ALIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     # FastAPI route decorators
     ("alive_framework", re.compile(r"@router\.(get|post|put|delete|patch)")),
     ("alive_framework", re.compile(r"@app\.(get|post|put|delete|patch)")),
     # Flask blueprint route decorators
     ("alive_framework", re.compile(r"@\w+\.route\s*\(")),
+    # Example custom API gateway decorator
+    ("alive_framework", re.compile(r"@ServiceAPI\s*\(")),
     # Temporal workflow/activity decorators
     ("alive_framework", re.compile(r"@workflow\.defn")),
     ("alive_framework", re.compile(r"@activity\.defn")),
@@ -314,6 +314,8 @@ FRAMEWORK_ALIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("alive_framework", re.compile(r"@click\.(command|group)")),
     # Ray Serve deployment decorators
     ("alive_framework", re.compile(r"@serve\.(deployment|ingress)")),
+    # Orchestrator agent function registration
+    ("alive_framework", re.compile(r"@pipeline_step")),
     # Test infrastructure
     ("alive_test", re.compile(r"@pytest\.fixture")),
     ("alive_property", re.compile(r"@property")),

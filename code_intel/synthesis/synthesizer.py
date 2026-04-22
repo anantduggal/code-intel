@@ -28,12 +28,13 @@ from code_intel.synthesis.prompts import (
     render_markdown,
 )
 
-from code_intel.config import SYNTHESIS_MODEL, TOKEN_BUDGET
-
 logger = logging.getLogger(__name__)
 
-# Re-export for backward compatibility.
-DEFAULT_MODEL = SYNTHESIS_MODEL
+# Default model for synthesis.
+DEFAULT_MODEL = "claude-sonnet-4-6"
+
+# Token budget threshold -- if input exceeds this, context is prioritized.
+TOKEN_BUDGET = 100_000
 
 # Refinement prompt for large features (draft-then-refine).
 _REFINE_PROMPT = """\

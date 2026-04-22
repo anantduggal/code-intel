@@ -19,7 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -123,7 +124,7 @@ def _classify_pydantic(node: Node, graph: KnowledgeGraph) -> str | None:
     # For methods: check if the parent class is a Pydantic model
     if node.kind == NodeKind.METHOD:
         # Build a quick lookup of Pydantic class IDs
-        for other in graph.nodes():
+        for other in graph.iter_nodes():
             if other.kind == NodeKind.CLASS and other.metadata and other.metadata.get("is_pydantic"):
                 # Check if this class defines the method via DEFINES edge
                 defines_edges = graph.get_edges(edge_type=EdgeType.DEFINES, source_id=other.id)
@@ -139,7 +140,7 @@ def _classify_fastapi_depends(node: Node, graph: KnowledgeGraph) -> str | None:
         return None
     # Scan all nodes' parameters for Depends(node.name)
     depends_pattern = f"Depends({node.name})"
-    for other in graph.nodes():
+    for other in graph.iter_nodes():
         if other.parameters and depends_pattern in other.parameters:
             return "alive_fastapi_depends: Depends()"
         if other.source and depends_pattern in other.source:
@@ -177,6 +178,294 @@ DEFAULT_CLASSIFIERS: list[Classifier] = [
     _classify_fastapi_depends,  # DEAD-006
     _classify_signal,  # DEAD-008 (signal handlers fallback)
 ]
+
+
+# ---------------------------------------------------------------------------
+# Forward BFS helpers (FWD-01 through FWD-05)
+# ---------------------------------------------------------------------------
+
+
+def _should_propagate_defines(method_name: str, method_node: Node | None) -> bool:
+    """Determine if a method should be marked alive when its class is reached.
+
+    Rules:
+      - Dunder (__x__): True -- called implicitly by Python
+      - Private (_x, __x without trailing __): False -- internal helpers
+      - Public (no prefix): True -- callable via instance.method(), covers @property
+    """
+    # Dunder methods: starts and ends with double underscore
+    if method_name.startswith("__") and method_name.endswith("__"):
+        return True
+    # Private methods (single _ or name-mangled __): do NOT auto-vivify
+    if method_name.startswith("_"):
+        return False
+    # Public methods: alive (includes @property since they have public names)
+    return True
+
+
+def _forward_bfs(
+    graph: KnowledgeGraph,
+    symbol_ids: set[str],
+    alive_reasons: dict[str, str],
+) -> set[str]:
+    """Forward BFS from entry points to build the alive set.
+
+    Starts from targets of ROUTES_TO edges (endpoint handlers, workflow classes,
+    activity functions) and classifier-alive symbols. Traverses CALLS edges forward
+    and DEFINES edges for public/dunder methods on reached classes.
+
+    Args:
+        graph: KnowledgeGraph with nodes + edges.
+        symbol_ids: Set of symbol node IDs to consider.
+        alive_reasons: Dict of symbol_id -> reason from classifiers.
+
+    Returns:
+        Set of symbol IDs reachable from entry points via CALLS+DEFINES.
+    """
+    t0 = time.monotonic()
+
+    # Build forward CALLS index: source_id -> set of target_ids
+    calls_forward: dict[str, set[str]] = defaultdict(set)
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        calls_forward[edge.source_id].add(edge.target_id)
+
+    # Build DEFINES index: class_id -> list of (method_id, method_name)
+    defines_index: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
+        target = graph.get_node(edge.target_id)
+        if target and target.kind == NodeKind.METHOD:
+            defines_index[edge.source_id].append((target.id, target.name))
+
+    # Collect BFS seeds: targets of ROUTES_TO edges that are symbols
+    route_seeds: set[str] = set()
+    for edge in graph.get_edges(edge_type=EdgeType.ROUTES_TO):
+        if edge.target_id in symbol_ids:
+            route_seeds.add(edge.target_id)
+
+    # Also add classifier-alive symbols as seeds (they are "entry points"
+    # in the sense that classifiers have determined they're externally invoked)
+    classifier_seeds = set(alive_reasons.keys()) & symbol_ids
+
+    seeds = route_seeds | classifier_seeds
+
+    logger.info(
+        "Forward BFS seeds: %d entry point handlers + %d classifier-alive",
+        len(route_seeds),
+        len(classifier_seeds),
+    )
+
+    # BFS with deque for O(1) popleft
+    alive: set[str] = set(seeds)
+    queue: deque[str] = deque(seeds)
+
+    while queue:
+        current = queue.popleft()
+        node = graph.get_node(current)
+
+        # If current node is a Class, follow DEFINES edges for public/dunder methods
+        if node and node.kind == NodeKind.CLASS:
+            for method_id, method_name in defines_index.get(current, []):
+                if method_id in alive:
+                    continue
+                if _should_propagate_defines(method_name, graph.get_node(method_id)):
+                    alive.add(method_id)
+                    queue.append(method_id)
+
+        # Follow CALLS edges forward (NOT USES_TYPE)
+        for target_id in calls_forward.get(current, set()):
+            if target_id not in alive and target_id in symbol_ids:
+                alive.add(target_id)
+                queue.append(target_id)
+
+    elapsed_ms = (time.monotonic() - t0) * 1000
+    logger.info("Forward BFS: %d alive from %d seeds (%.1fms)", len(alive), len(seeds), elapsed_ms)
+
+    return alive
+
+
+# ---------------------------------------------------------------------------
+# Comparison report (FWD-07)
+# ---------------------------------------------------------------------------
+
+_COMPARISON_TOP_N = 50
+
+
+def _compare_classifications(
+    symbol_ids: set[str],
+    forward_alive: set[str],
+    dead_candidates: set[str],
+    alive_reasons: dict[str, str],
+    callers_of: dict[str, set[str]],
+    symbol_by_id: dict[str, Node],
+) -> list[dict[str, str]]:
+    """Compare forward BFS vs bottom-up fixed-point classifications.
+
+    Key disagreement: symbol NOT in forward_alive AND NOT in dead_candidates
+    (forward says dead, bottom-up says alive -- the symbol has live callers
+    in the bottom-up view but no path from entry points in forward BFS).
+
+    Returns top 50 disagreements sorted by caller count descending.
+    """
+    # Derive bottom-up alive set: symbols not in dead_candidates and not classifier-alive
+    # (bottom-up considers them alive because they have live callers)
+    bottomup_alive = symbol_ids - dead_candidates
+
+    # Forward alive set (already computed)
+    # Forward dead = symbol_ids - forward_alive
+
+    # Classification buckets
+    agree_alive = 0
+    agree_dead = 0
+    fwd_only_dead = 0  # forward says dead, bottom-up says alive
+    bu_only_dead = 0   # bottom-up says dead, forward says alive
+
+    disagreements: list[dict[str, str]] = []
+
+    for nid in symbol_ids:
+        fwd_alive = nid in forward_alive
+        bu_alive = nid in bottomup_alive
+
+        if fwd_alive and bu_alive:
+            agree_alive += 1
+        elif not fwd_alive and not bu_alive:
+            agree_dead += 1
+        elif not fwd_alive and bu_alive:
+            # Forward says dead, bottom-up says alive -- key disagreement
+            fwd_only_dead += 1
+            node = symbol_by_id.get(nid)
+            if node:
+                disagreements.append({
+                    "symbol_id": nid,
+                    "symbol_name": node.name,
+                    "file_path": node.file_path,
+                    "forward_class": "dead",
+                    "bottomup_class": "alive",
+                    "caller_count": str(len(callers_of.get(nid, set()))),
+                })
+        else:
+            # Forward says alive, bottom-up says dead
+            bu_only_dead += 1
+
+    # Sort by caller count descending (higher impact first)
+    disagreements.sort(key=lambda d: int(d["caller_count"]), reverse=True)
+    top_n = disagreements[:_COMPARISON_TOP_N]
+
+    logger.info(
+        "Forward vs bottom-up: %d agree-dead, %d agree-alive, %d forward-only-dead, %d bottomup-only-dead",
+        agree_dead,
+        agree_alive,
+        fwd_only_dead,
+        bu_only_dead,
+    )
+
+    if top_n:
+        lines = [f"  {d['symbol_name']} ({d['file_path']}) callers={d['caller_count']}" for d in top_n]
+        logger.info("Top %d disagreements (forward=dead, bottomup=alive):\n%s", len(top_n), "\n".join(lines))
+
+    return top_n
+
+
+# ---------------------------------------------------------------------------
+# Router mount verification (FWD-09)
+# ---------------------------------------------------------------------------
+
+
+def _verify_router_mounts(
+    graph: KnowledgeGraph,
+    symbol_ids: set[str],
+) -> set[str]:
+    """Find endpoint handlers on unmounted APIRouters.
+
+    Returns set of symbol IDs whose endpoints are on routers that have
+    no include_router() call site resolvable via the graph.
+    """
+    # Collect all Endpoint nodes
+    endpoint_nodes = [n for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT]
+    if not endpoint_nodes:
+        return set()
+
+    # For each Endpoint, follow ROUTES_TO to find handler symbol
+    # Then check if the Endpoint's source file has an APIRouter with include_router() CALLS edge
+    unmounted: set[str] = set()
+
+    # Build index: file_path -> set of Endpoint nodes in that file
+    file_endpoints: dict[str, list[Node]] = defaultdict(list)
+    for ep in endpoint_nodes:
+        file_endpoints[ep.file_path].append(ep)
+
+    # Build index of all CALLS edges where target name contains "include_router"
+    include_router_sources: set[str] = set()
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        target = graph.get_node(edge.target_id)
+        if target and "include_router" in target.name:
+            # The source file of the CALLS edge is where include_router is called
+            source_node = graph.get_node(edge.source_id)
+            if source_node:
+                include_router_sources.add(edge.target_id)
+
+    # For each file with endpoints, check if there is an include_router CALLS edge
+    # whose target references the router defined in this file
+    # Heuristic: if ANY include_router call targets something in the same file,
+    # the router is considered mounted. Otherwise, flag endpoints.
+    for file_path, eps in file_endpoints.items():
+        # Check if any CALLS edge from any source targets include_router for this file's router
+        # Conservative: look for CALLS edges where source file != endpoint file
+        # and target relates to include_router with a connection to this file
+        file_has_mount = False
+
+        for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+            target = graph.get_node(edge.target_id)
+            if not target or "include_router" not in target.name:
+                continue
+            # Check if the edge metadata or the calling context references this file's router
+            source = graph.get_node(edge.source_id)
+            if source and source.file_path != file_path:
+                # Found an include_router call from another file -- check if it references
+                # a router defined in our endpoint file via edge metadata
+                edge_meta = edge.metadata or {}
+                args_text = edge_meta.get("args", "")
+                # Check if any identifier in args could reference a module/router from file_path
+                module_stem = file_path.replace("/", ".").replace(".py", "")
+                if module_stem in args_text or file_path in args_text:
+                    file_has_mount = True
+                    break
+
+        if not file_has_mount:
+            # Also check: does ANY include_router call exist that is IN the same file
+            # (e.g., app.include_router(router) in the same file as the endpoints)
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+                target = graph.get_node(edge.target_id)
+                if not target or "include_router" not in target.name:
+                    continue
+                source = graph.get_node(edge.source_id)
+                if source and source.file_path == file_path:
+                    file_has_mount = True
+                    break
+
+        if not file_has_mount:
+            # Check one more heuristic: is there ANY include_router call referencing
+            # any node defined in this file as an argument?
+            for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+                target = graph.get_node(edge.target_id)
+                if not target or "include_router" not in target.name:
+                    continue
+                # If the include_router target node's file is our file, it's mounted
+                if target.file_path == file_path:
+                    file_has_mount = True
+                    break
+
+        if not file_has_mount:
+            # Flag all handler symbols from these endpoints
+            for ep in eps:
+                routes_to_edges = graph.get_edges(edge_type=EdgeType.ROUTES_TO, source_id=ep.id)
+                for rt_edge in routes_to_edges:
+                    if rt_edge.target_id in symbol_ids:
+                        unmounted.add(rt_edge.target_id)
+
+    if unmounted:
+        logger.info("Router mount verification: %d handlers on unmounted routers", len(unmounted))
+
+    return unmounted
 
 
 # ---------------------------------------------------------------------------
@@ -481,7 +770,7 @@ def detect_dead_code(
     # 1. Collect symbol nodes
     symbol_by_id: dict[str, Node] = {}
     symbol_ids: set[str] = set()
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind in _SYMBOL_KINDS:
             symbol_by_id[node.id] = node
             symbol_ids.add(node.id)
@@ -503,7 +792,7 @@ def detect_dead_code(
             implements_target[edge.source_id] = edge.target_id
 
     # Pydantic: set of method IDs defined by Pydantic classes
-    all_nodes = graph.nodes()
+    all_nodes = graph.iter_nodes()
     pydantic_class_ids = {n.id for n in all_nodes if n.kind == NodeKind.CLASS and n.metadata and n.metadata.get("is_pydantic")}
     pydantic_method_ids: set[str] = set()
     if pydantic_class_ids:
@@ -563,6 +852,12 @@ def detect_dead_code(
 
     logger.info("Alive classifications: %d", len(alive_reasons))
 
+    # 3b. Forward BFS from entry points (FWD-01 through FWD-05)
+    forward_alive = _forward_bfs(graph, symbol_ids, alive_reasons)
+
+    # 3c. Router mount verification (FWD-09)
+    unmounted_endpoints = _verify_router_mounts(graph, symbol_ids)
+
     # 4. Multi-pass fixed-point (DEAD-001)
     dead_candidates = _run_fixed_point(symbol_ids, alive_reasons, callers_of)
 
@@ -572,7 +867,7 @@ def detect_dead_code(
 
     # 6. Suspected detection
     test_node_ids: set[str] = set()
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.is_test is True or "/test_" in node.file_path or "/tests/" in node.file_path:
             test_node_ids.add(node.id)
 
@@ -581,7 +876,12 @@ def detect_dead_code(
     # 7. Deprecated detection
     deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path)
 
-    # 8. Store metadata on nodes (DEAD-010)
+    # 7b. Compare forward vs bottom-up classifications
+    _compare_classifications(
+        symbol_ids, forward_alive, dead_candidates, alive_reasons, callers_of, symbol_by_id
+    )
+
+    # 8. Store metadata on nodes (DEAD-010) + dead_detail (FWD-06)
     for nid in symbol_ids:
         node = symbol_by_id[nid]
         if node.metadata is None:
@@ -590,31 +890,58 @@ def detect_dead_code(
         if nid in dead_candidates:
             node.metadata["dead_status"] = "dead"
             node.metadata["dead_confidence"] = 1.0
-            # Determine specific reason
+            # Determine specific reason and dead_detail
             callers = callers_of.get(nid, set())
             if not callers:
                 node.metadata["dead_reason"] = "zero callers, no alive classification"
+                node.metadata["dead_detail"] = "confirmed"
             elif nid in scc_dead:
                 node.metadata["dead_reason"] = "dead cycle: SCC with no external callers"
+                node.metadata["dead_detail"] = "orphaned_chain"
             else:
                 node.metadata["dead_reason"] = "transitively dead: all callers dead"
+                node.metadata["dead_detail"] = "orphaned_chain"
         elif nid in suspected:
             node.metadata["dead_status"] = "suspected"
             node.metadata["dead_confidence"] = 0.7
             node.metadata["dead_reason"] = suspected[nid]
+            # Determine suspected dead_detail
+            reason_text = suspected[nid]
+            if "test" in reason_text:
+                node.metadata["dead_detail"] = "test_only"
+            elif "low-confidence" in reason_text or "low_confidence" in reason_text:
+                node.metadata["dead_detail"] = "low_confidence"
         elif nid in deprecated:
             node.metadata["dead_status"] = "deprecated"
             node.metadata["dead_confidence"] = 1.0
             node.metadata["dead_reason"] = deprecated[nid]
+            # Determine deprecated dead_detail from reason prefix
+            dep_reason = deprecated[nid]
+            if dep_reason.startswith("deprecated_decorator"):
+                node.metadata["dead_detail"] = "deprecated_decorator"
+            elif dep_reason.startswith("deprecated_warning"):
+                node.metadata["dead_detail"] = "deprecated_warning"
+            elif dep_reason.startswith("deprecated_directory"):
+                node.metadata["dead_detail"] = "deprecated_directory"
+            else:
+                node.metadata["dead_detail"] = "deprecated"
         else:
             node.metadata["dead_status"] = "alive"
             node.metadata["alive_reason"] = alive_reasons.get(nid, "has live callers")
+
+    # 8b. Override dead_detail for unmounted router endpoints (FWD-09)
+    for nid in unmounted_endpoints & dead_candidates:
+        node = symbol_by_id[nid]
+        node.metadata["dead_detail"] = "unreachable_endpoint"
+        node.metadata["dead_status"] = "suspected"
+        node.metadata["dead_confidence"] = 0.8
+        node.metadata["dead_reason"] = "endpoint handler on unmounted APIRouter"
 
     # 9. Hierarchical rollup
     dead_files, dead_dirs = _compute_rollups(graph, dead_candidates, symbol_ids)
 
     # Store rollup metadata on FILE and FOLDER nodes
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and node.file_path in dead_files:
             if node.metadata is None:
                 node.metadata = {}

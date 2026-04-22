@@ -170,7 +170,7 @@ def generate_text_representations(graph: KnowledgeGraph) -> dict[str, str]:
     """
     result: dict[str, str] = {}
 
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         repr_fn = _REPR_DISPATCH.get(node.kind)
         if repr_fn is None:
             logger.debug("No text repr for kind %s", node.kind)

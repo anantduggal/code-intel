@@ -32,6 +32,7 @@ def analyze_heritage(
     graph: KnowledgeGraph,
     symbol_table: SymbolTable,
     repo_path: Path,
+    changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
     """Create EXTENDS and IMPLEMENTS edges from class inheritance.
 
@@ -39,11 +40,13 @@ def analyze_heritage(
         graph: KnowledgeGraph with nodes + IMPORTS edges from Phases 2-4.
         symbol_table: SymbolTable mapping qualified_name -> Node.
         repo_path: Absolute path to the repository root.
+        changed_files: If provided, only create edges for classes in these files.
+            Unchanged files' heritage edges are preserved from the previous build.
 
     Returns:
         The same KnowledgeGraph enriched with EXTENDS/IMPLEMENTS edges.
     """
-    # Build resolution indexes
+    # Build resolution indexes (always full — resolution targets can be anywhere)
     import_name_index = _build_import_name_index(graph)
     same_file_class_index = _build_same_file_class_index(graph)
     protocol_set = _build_protocol_set(graph, import_name_index)
@@ -52,8 +55,10 @@ def analyze_heritage(
     extends_count = 0
     implements_count = 0
 
-    for node in graph.nodes():
+    for node in list(graph.iter_nodes()):  # snapshot: loop creates ExternalModule nodes
         if node.kind != NodeKind.CLASS:
+            continue
+        if changed_files is not None and node.file_path not in changed_files:
             continue
         base_classes: list[str] = (node.metadata or {}).get("base_classes", [])
         for base_name in base_classes:
@@ -141,7 +146,7 @@ def _build_same_file_class_index(
 ) -> dict[tuple[str, str], str]:
     """Build (file_path, class_name) -> class_node_id for same-file resolution."""
     index: dict[tuple[str, str], str] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.CLASS:
             index[(node.file_path, node.name)] = node.id
     return index
@@ -157,7 +162,7 @@ def _build_protocol_set(
     "typing.Protocol".
     """
     protocols: set[str] = set()
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind != NodeKind.CLASS:
             continue
         base_classes: list[str] = (node.metadata or {}).get("base_classes", [])
@@ -173,7 +178,7 @@ def _collect_existing_externals(
 ) -> dict[str, Node]:
     """Collect existing ExternalModule nodes into dict keyed by root package name."""
     externals: dict[str, Node] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.EXTERNAL_MODULE:
             # ID format: <external>:{pkg}:ExternalModule
             parts = node.id.split(":", 2)

@@ -34,7 +34,7 @@ function communityDisplayName(communityId: string): string {
 
 /**
  * Extract top-level directory prefixes from file paths.
- * Takes the first 2 path segments (e.g., "src/services" from "src/services/api/handlers.py").
+ * Takes the first 2 path segments (e.g., "example/services" from "example/services/api/handlers.py").
  * Deduplicates, sorts, and limits to top 20.
  */
 function extractFilePrefixes(nodes: GraphNode[]): string[] {

@@ -10,6 +10,8 @@ Provides subcommands:
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import logging
 import os
@@ -17,6 +19,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,23 +31,42 @@ if TYPE_CHECKING:
 import click
 import uvicorn
 
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.explorer.app import create_serve_app
+from code_intel.graph import KnowledgeGraph
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, _parse_frontmatter, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
+from pipeline.api_client_mapper import map_api_clients
 from pipeline.call_tracer import trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import detect_entry_points
+from pipeline.feature_flag_detector import detect_feature_flags
 from pipeline.file_walker import walk_repo
+from pipeline.fingerprint import (
+    BuildManifest,
+    ChangedFileSet,
+    _git_commit_count_between,
+    _git_rev_parse,
+    _git_sha_exists,
+    _is_python_source,
+    _is_ts_source,
+    compute_changed_files,
+    create_manifest,
+)
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
+from pipeline.ts_file_walker import walk_ts_repo
+from pipeline.ts_import_resolver import resolve_ts_imports
+from pipeline.ts_parser import parse_ts_repo
 from pipeline.type_analyzer import analyze_types
+from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
 from search.embeddings import build_embedding_index
 from search.text_repr import generate_text_representations
@@ -53,6 +75,12 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"
 DEFAULT_PORT = 8765
 MAX_PORT_ATTEMPTS = 3
 _STATIC_DIR = Path(__file__).parent / "explorer" / "static"
+
+# Incremental build thresholds (Phase 46)
+INCREMENTAL_EDGE_DELTA_THRESHOLD = 100  # D-18: re-run global stages above this
+INCREMENTAL_FILE_PCT_THRESHOLD = 0.30  # D-13: >30% files -> full rebuild
+INCREMENTAL_COMMIT_THRESHOLD = 100  # D-14: >100 commits -> full rebuild
+INCREMENTAL_CASCADE_CAP = 500  # D-05: >500 cascade files -> full rebuild
 
 
 def _validate_db(db: str) -> Path:
@@ -124,6 +152,300 @@ def _backfill_cross_references(store: "IntentStore", enrichment_state: "Enrichme
     return updated
 
 
+def _compute_cascade_set(
+    graph: KnowledgeGraph,
+    removed_node_ids: set[str],
+) -> set[str]:
+    """Find files whose imports targeted removed symbols (one level, per D-03).
+
+    Args:
+        graph: The current graph (after node removal but before edge removal).
+        removed_node_ids: IDs of nodes that were removed from the graph.
+
+    Returns:
+        Set of file_path strings for files that need re-resolution.
+    """
+    # Only care about removed symbols (non-File nodes)
+    removed_symbol_ids = {nid for nid in removed_node_ids if not nid.endswith(":File")}
+    if not removed_symbol_ids:
+        return set()
+
+    cascade_files: set[str] = set()
+    for edge in graph.iter_edges():
+        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS):
+            if edge.target_id in removed_symbol_ids:
+                # Find the file_path of the source node
+                source_node = graph.get_node(edge.source_id)
+                if source_node:
+                    cascade_files.add(source_node.file_path)
+    return cascade_files
+
+
+def _try_incremental_build(
+    repo_path: Path,
+    db_path: Path,
+    output_dir: Path,
+    frontend_root: Path | None,
+    verbose: bool,
+    _log: Callable[[str], None],
+) -> bool:
+    """Attempt an incremental build. Returns True on success, False for fallback to full build.
+
+    Implements the incremental pipeline per CONTEXT.md decisions D-01 through D-19.
+    Any error is caught by the caller (build()) and triggers a full build fallback.
+    """
+    from code_intel.db import KuzuAdapter
+
+    # Step 1: Load manifest (D-17)
+    manifest = BuildManifest.load(output_dir)
+    if manifest is None:
+        _log("No manifest found -- falling back to full build")
+        return False
+
+    # Step 2: Validate SHAs exist in git
+    if not _git_sha_exists(repo_path, manifest.be_commit_sha):
+        _log(f"BE SHA {manifest.be_commit_sha} not found -- falling back to full build")
+        return False
+    if frontend_root and frontend_root.exists() and manifest.fe_commit_sha:
+        if not _git_sha_exists(frontend_root, manifest.fe_commit_sha):
+            _log(f"FE SHA {manifest.fe_commit_sha} not found -- falling back to full build")
+            return False
+
+    # Step 3: Load pickle and verify checksum (D-16)
+    pickle_path = output_dir / "graph.pickle"
+    if not pickle_path.exists():
+        _log("Pickle file not found -- falling back to full build")
+        return False
+
+    if manifest.pickle_checksum:
+        h = hashlib.sha256()
+        with open(pickle_path, "rb") as f:
+            while chunk := f.read(8192):
+                h.update(chunk)
+        actual_checksum = h.hexdigest()
+        if actual_checksum != manifest.pickle_checksum:
+            _log("Pickle checksum mismatch -- falling back to full build")
+            return False
+
+    graph, symbol_table = KnowledgeGraph.deserialize(pickle_path)
+
+    # Step 4: Compute changed file sets
+    be_head = _git_rev_parse(repo_path)
+    be_changes = compute_changed_files(repo_path, manifest.be_commit_sha, be_head, _is_python_source)
+
+    fe_changes = ChangedFileSet()
+    fe_head = ""
+    if frontend_root and frontend_root.exists() and manifest.fe_commit_sha:
+        fe_head = _git_rev_parse(frontend_root)
+        fe_changes = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, _is_ts_source)
+
+    # Step 5: Check commit count (D-14)
+    be_commit_count = _git_commit_count_between(repo_path, manifest.be_commit_sha, be_head)
+    if be_commit_count > INCREMENTAL_COMMIT_THRESHOLD:
+        _log(f"BE {be_commit_count} commits behind (>{INCREMENTAL_COMMIT_THRESHOLD}) -- falling back to full build")
+        return False
+    if frontend_root and frontend_root.exists() and manifest.fe_commit_sha and fe_head:
+        fe_commit_count = _git_commit_count_between(frontend_root, manifest.fe_commit_sha, fe_head)
+        if fe_commit_count > INCREMENTAL_COMMIT_THRESHOLD:
+            _log(f"FE {fe_commit_count} commits behind (>{INCREMENTAL_COMMIT_THRESHOLD}) -- falling back to full build")
+            return False
+
+    # Step 6: Check file percentage (D-13)
+    file_node_count = sum(1 for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
+    total_changed = be_changes.total_count + fe_changes.total_count
+    if file_node_count > 0 and total_changed / file_node_count > INCREMENTAL_FILE_PCT_THRESHOLD:
+        _log(
+            f"{total_changed}/{file_node_count} files changed "
+            f"({total_changed / file_node_count:.0%} > {INCREMENTAL_FILE_PCT_THRESHOLD:.0%}) "
+            "-- falling back to full build"
+        )
+        return False
+
+    # Step 7: Collect all changed file paths
+    be_changed_paths: set[str] = set(be_changes.added + be_changes.modified + be_changes.removed)
+    be_changed_paths.update(new for _, new in be_changes.renamed)
+
+    fe_changed_paths: set[str] = set()
+    for f in fe_changes.added + fe_changes.modified + fe_changes.removed:
+        fe_changed_paths.add(f"frontend/{f}" if not f.startswith("frontend/") else f)
+    for _, new in fe_changes.renamed:
+        fe_changed_paths.add(f"frontend/{new}" if not new.startswith("frontend/") else new)
+
+    all_changed_paths = be_changed_paths | fe_changed_paths
+
+    # Step 8: Cross-repo stage skipping (INCR-10)
+    run_py_stages = not be_changes.is_empty
+    run_ts_stages = not fe_changes.is_empty
+
+    _log(
+        f"Incremental: {total_changed} files changed "
+        f"(BE={be_changes.total_count}, FE={fe_changes.total_count})"
+    )
+
+    # Step 9: Save old graph for later diff
+    old_graph = copy.deepcopy(graph)
+
+    # Step 10: Remove old nodes for changed+removed files
+    removed_ids = graph.remove_nodes_for_files(all_changed_paths)
+    removed_id_set = set(removed_ids)
+    _log(f"Removed {len(removed_ids)} nodes for changed files")
+
+    # Step 11: Compute cascade set (D-03, D-05)
+    cascade_files = _compute_cascade_set(graph, removed_id_set)
+    if len(cascade_files) + len(all_changed_paths) > INCREMENTAL_CASCADE_CAP:
+        _log(
+            f"Cascade set too large ({len(cascade_files)} + {len(all_changed_paths)} "
+            f"> {INCREMENTAL_CASCADE_CAP}) -- falling back to full build"
+        )
+        return False
+    if cascade_files:
+        _log(f"Cascade: {len(cascade_files)} additional files need re-resolution")
+
+    # Step 12: Remove edges sourced from removed nodes and cascade file nodes
+    cascade_node_ids: set[str] = set()
+    for node in graph.iter_nodes():
+        if node.file_path in cascade_files:
+            cascade_node_ids.add(node.id)
+    graph.remove_edges_for_sources(removed_id_set | cascade_node_ids)
+
+    # Step 13: Remove SymbolTable entries for changed + cascade files
+    symbol_table.remove_for_files(all_changed_paths | cascade_files)
+
+    # Step 14: Re-parse changed Python files
+    all_py_reprocess = (be_changed_paths | {f for f in cascade_files if f.endswith(".py")}) - set(be_changes.removed)
+    if run_py_stages:
+        _log("Re-walking and re-parsing changed Python files...")
+        fresh_walk = walk_repo(repo_path)
+        for node in fresh_walk.iter_nodes():
+            if node.file_path in be_changed_paths:
+                graph.add_node(node)
+        graph, new_st = parse_repo(graph, repo_path, changed_files=all_py_reprocess)
+        for qname, node in new_st.items():
+            symbol_table.add(node)
+
+    # Step 15: Re-parse changed TS files
+    all_ts_reprocess = (fe_changed_paths | {f for f in cascade_files if f.startswith("frontend/")}) - {
+        f"frontend/{f}" if not f.startswith("frontend/") else f for f in fe_changes.removed
+    }
+    if run_ts_stages and frontend_root:
+        _log("Re-walking and re-parsing changed TypeScript files...")
+        ts_walk = walk_ts_repo(frontend_root, subdirs=None)
+        for node in ts_walk.iter_nodes():
+            if node.file_path in fe_changed_paths:
+                graph.add_node(node)
+        for edge in ts_walk.iter_edges():
+            if any(
+                node.file_path in fe_changed_paths
+                for nid in (edge.source_id, edge.target_id)
+                if (node := graph.get_node(nid)) is not None
+            ):
+                graph.add_edge(edge)
+        graph, ts_st = parse_ts_repo(graph, frontend_root, changed_files=all_ts_reprocess)
+        for qname, node in ts_st.items():
+            symbol_table.add(node)
+
+    # Step 16: Re-resolve imports/calls scoped to changed + cascade files
+    if run_py_stages:
+        _log("Re-resolving Python imports and calls...")
+        graph = resolve_imports(graph, symbol_table, repo_path, changed_files=all_py_reprocess)
+        graph = trace_calls(graph, symbol_table, repo_path, changed_files=all_py_reprocess)
+    if run_ts_stages and frontend_root:
+        _log("Re-resolving TypeScript imports...")
+        graph = resolve_ts_imports(graph, symbol_table, frontend_root, changed_files=all_ts_reprocess)
+
+    # Step 17: Scoped analysis stages — only run when files changed (Bug 1 fix)
+    if total_changed > 0:
+        if run_ts_stages and frontend_root:
+            _log("Re-detecting feature flags and API clients...")
+            graph = detect_feature_flags(graph, frontend_root, repo_path)
+            graph = map_api_clients(graph, frontend_root)
+        _log("Re-detecting entry points...")
+        graph = detect_entry_points(graph, repo_path, changed_files=all_changed_paths)
+
+        _log("Running scoped analysis stages...")
+        graph = analyze_heritage(graph, symbol_table, repo_path, changed_files=all_changed_paths)
+        graph = analyze_types(graph, symbol_table, repo_path, changed_files=all_changed_paths)
+        graph = detect_coupling(graph, repo_path, changed_files=all_changed_paths)
+
+    # Step 18: Preliminary edge delta for smart-skip decision
+    prelim_delta = graph.diff(old_graph, changed_files=all_changed_paths)
+    _log(f"Edge delta: {prelim_delta.edge_delta_count}, entry point changed: {prelim_delta.entry_point_changed}")
+
+    # Step 19: Smart-skip global stages (D-18)
+    if prelim_delta.edge_delta_count > INCREMENTAL_EDGE_DELTA_THRESHOLD or prelim_delta.entry_point_changed:
+        _log("Running graph-global stages (edge delta exceeds threshold or entry points changed)...")
+        graph = detect_communities(graph, repo_path)
+        graph = detect_processes(graph, repo_path)
+        graph = detect_dead_code(graph, repo_path)
+    else:
+        _log("Skipping graph-global stages (edge delta below threshold)")
+
+    # Step 20: Persist
+    _log("Serializing pickle...")
+    new_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
+
+    # Rebuild KuzuDB from the in-memory graph (drop + bulk_load).
+    # Profiling showed COPY FROM into populated tables is ~10x slower per batch
+    # than into empty tables. Since the pickle has the authoritative graph state,
+    # full rebuild from memory is both simpler and faster than delta operations.
+    _log("Rebuilding KuzuDB from graph...")
+    adapter = KuzuAdapter(db_path)
+    adapter.init_db()
+    adapter.drop_and_recreate()
+    adapter.bulk_load(graph)
+
+    # Step 21: Search indexes (D-06/D-07/D-08)
+    _log("Updating search indexes...")
+    text_repr_path = output_dir / "text_representations.json"
+    existing_text_reprs: dict[str, str] = {}
+    if text_repr_path.exists():
+        with open(text_repr_path) as f:
+            existing_text_reprs = json.load(f)
+
+    # Delete entries for removed node IDs
+    for nid in removed_ids:
+        existing_text_reprs.pop(nid, None)
+
+    # Generate text representations only for new/modified nodes
+    new_text_reprs = generate_text_representations(graph)
+    for nid, text in new_text_reprs.items():
+        node = graph.get_node(nid)
+        if node and node.file_path in all_changed_paths:
+            existing_text_reprs[nid] = text
+
+    # Write updated dict
+    with open(text_repr_path, "w") as f:
+        json.dump(existing_text_reprs, f)
+
+    # Rebuild BM25 fully (D-07)
+    _log("Rebuilding BM25 index...")
+    bm25 = build_bm25_index(existing_text_reprs)
+    bm25.save(output_dir / "bm25_index.json")
+
+    # Rebuild embedding index fully (D-08)
+    _log("Rebuilding embedding index...")
+    try:
+        embedding = build_embedding_index(existing_text_reprs, cache_dir=output_dir)
+        embedding.save(output_dir / "embedding_index")
+    except Exception as exc:
+        click.echo(f"  Warning: Embedding index skipped ({exc})", err=True)
+
+    # Step 23: Write manifest with updated pickle_checksum
+    _log("Writing build manifest...")
+    manifest_out = create_manifest(
+        be_repo=repo_path,
+        fe_repo=frontend_root,
+        graph_node_count=graph.node_count,
+        graph_edge_count=graph.edge_count,
+        symbol_table=symbol_table,
+    )
+    manifest_out.pickle_checksum = new_checksum
+    manifest_out.save(output_dir)
+
+    _log("Incremental build complete")
+    return True
+
+
 @click.group()
 def cli() -> None:
     """Code Intelligence CLI."""
@@ -136,25 +458,16 @@ def cli() -> None:
 @click.option("--verbose", is_flag=True, default=False, help="Show progress for each stage")
 @click.option("--enrich", is_flag=True, default=False, help="Run Notion + Linear enrichment after graph build")
 @click.option("--full-enrichment", is_flag=True, default=False, help="Force complete re-enrichment (ignore incremental state)")
-def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool) -> None:
-    """Build the complete code intelligence graph from a repository.
-
-    Pipeline stages (each enriches the in-memory KnowledgeGraph):
-      1. walk_repo          File/Folder nodes from filesystem
-      2. parse_repo         Function/Class/Method nodes via tree-sitter AST
-      3. resolve_imports    IMPORTS edges between files
-      4. trace_calls        CALLS edges between functions (4-tier confidence)
-      5. detect_entry_points  Endpoint/Workflow/Activity nodes + ROUTES_TO edges
-      6. analyze_heritage   EXTENDS/IMPLEMENTS edges from class inheritance
-      7. analyze_types      USES_TYPE edges from type annotations
-      8. detect_communities Community nodes + MEMBER_OF edges (Leiden algorithm)
-      9. detect_processes   Process nodes + STEP_IN_PROCESS edges
-     10. detect_dead_code   dead_status metadata on all symbol nodes
-     11. detect_coupling    COUPLED_WITH edges from git co-change history
-     12. bulk_load          Flush graph to KuzuDB
-     13. build_bm25_index   BM25 keyword search index
-     14. build_embeddings   Semantic vector index (optional, requires GCP credentials)
-    """
+@click.option("--incremental", is_flag=True, default=False, help="Incremental build from last manifest")
+@click.option(
+    "--frontend",
+    default="",
+    show_default=False,
+    required=False,
+    help="Path to a sibling frontend (TypeScript/TSX) repository. Leave empty to skip TS parsing.",
+)
+def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool, incremental: bool, frontend: str) -> None:
+    """Build the complete code intelligence graph from a repository."""
     repo_path = Path(repo).resolve()
     if not (repo_path / ".git").exists():
         click.echo(f"Error: {repo_path} is not a git repository.", err=True)
@@ -164,7 +477,41 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
     output_dir = db_path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # ── Incremental build (Phase 46) ──
+    frontend_root_inc = Path(frontend) if frontend else None
+
+    incremental_succeeded = False
+    if incremental:
+        start_inc = time.time()
+
+        if verbose:
+            logging.basicConfig(level=logging.INFO, format="  [%(name)s] %(message)s")
+
+        def _log_inc(msg: str) -> None:
+            if verbose:
+                elapsed = time.time() - start_inc
+                click.echo(f"  [{elapsed:5.1f}s] {msg}")
+
+        try:
+            incremental_succeeded = _try_incremental_build(
+                repo_path,
+                db_path,
+                output_dir,
+                frontend_root_inc,
+                verbose,
+                _log_inc,
+            )
+        except Exception as exc:
+            click.echo(f"  Incremental build failed ({exc}), falling back to full build")
+
+    if incremental_succeeded:
+        return
+
+    # -- Full build path (unchanged) --
     start = time.time()
+
+    if verbose:
+        logging.basicConfig(level=logging.INFO, format="  [%(name)s] %(message)s")
 
     def _log(msg: str) -> None:
         if verbose:
@@ -187,15 +534,56 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
     graph, symbol_table = parse_repo(graph, repo_path)
     _log(f"Parsed {graph.node_count} nodes")
 
+    # -- TypeScript parsing (v1.2) --
+    frontend_root = Path(frontend) if frontend else None
+    if frontend_root and frontend_root.exists():
+        _log("Walking Frontend repository...")
+        ts_graph = walk_ts_repo(frontend_root, subdirs=None)
+        _log(f"Found {ts_graph.node_count} Frontend files/folders")
+
+        # Merge TS file nodes into main graph
+        for node in ts_graph.iter_nodes():
+            graph.add_node(node)
+        for edge in ts_graph.iter_edges():
+            graph.add_edge(edge)
+
+        _log("Parsing TypeScript files...")
+        graph, ts_symbol_table = parse_ts_repo(graph, frontend_root)
+        _log(f"Parsed {graph.node_count} total nodes (including TS)")
+
+        # Merge TS symbols into main symbol table
+        for qname, node in ts_symbol_table.items():
+            symbol_table.add(node)
+    else:
+        _log("Frontend repository not found, skipping TypeScript parsing")
+
+    # -- TypeScript import resolution (v1.2 Phase 38) --
+    if frontend_root and frontend_root.exists():
+        _log("Resolving TypeScript imports...")
+        graph = resolve_ts_imports(graph, symbol_table, frontend_root)
+        _log(f"Resolved TS imports, {graph.edge_count} total edges")
+
     _log("Resolving imports...")
     graph = resolve_imports(graph, symbol_table, repo_path)
 
     _log("Tracing calls...")
     graph = trace_calls(graph, symbol_table, repo_path)
 
+    # -- Feature flag detection (v1.2 Phase 39) --
+    if frontend_root and frontend_root.exists():
+        _log("Detecting feature flags...")
+        graph = detect_feature_flags(graph, frontend_root, repo_path)
+        _log(f"Feature flags detected, {graph.node_count} nodes, {graph.edge_count} edges")
+
     # ── Entry points (Phase 17+18) ──
     _log("Detecting entry points...")
     graph = detect_entry_points(graph, repo_path)
+
+    # -- API client mapping (v1.2 Phase 40) --
+    if frontend_root and frontend_root.exists():
+        _log("Mapping API clients...")
+        graph = map_api_clients(graph, frontend_root)
+        _log(f"API clients mapped, {graph.node_count} nodes, {graph.edge_count} edges")
 
     # ── Analysis stages (Phases 6-10) ──
     _log("Analyzing heritage...")
@@ -216,9 +604,19 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
     _log("Analyzing change coupling...")
     graph = detect_coupling(graph, repo_path)
 
+    # ── Graph quality validation ──
+    _log("Validating graph quality...")
+    depth_stats = validate_call_depth(graph)
+    build_stats = compute_build_stats(graph)
+
     # ── Persist graph to KuzuDB ──
     _log("Saving to KuzuDB...")
     adapter.bulk_load(graph)
+
+    # ── Serialize pickle for incremental builds (Phase 46) ──
+    pickle_path = output_dir / "graph.pickle"
+    _log("Serializing graph pickle...")
+    pickle_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
 
     # ── Search indexes (Phase 11) ──
     _log("Building text representations...")
@@ -334,14 +732,43 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
 
     # ── Summary ──
     elapsed = time.time() - start
+    nodes_breakdown = "".join(
+        f"    {kind}: {count}\n" for kind, count in sorted(build_stats["nodes_by_kind"].items())
+    )
+    edges_breakdown = "".join(
+        f"    {etype}: {count}\n" for etype, count in sorted(build_stats["edges_by_type"].items())
+    )
     click.echo(
         f"\nBuild complete in {elapsed:.1f}s\n"
         f"  Nodes: {graph.node_count}\n"
         f"  Edges: {graph.edge_count}\n"
         f"  Database: {db_path}\n"
         f"  BM25 index: {output_dir / 'bm25_index.json'}\n"
-        f"  Text reprs: {output_dir / 'text_representations.json'}"
+        f"  Text reprs: {output_dir / 'text_representations.json'}\n"
+        f"\n"
+        f"  Nodes by kind:\n"
+        + nodes_breakdown
+        + "  Edges by type:\n"
+        + edges_breakdown
+        + f"  Call depth from entry points:\n"
+        f"    Max: {depth_stats['max_depth']}\n"
+        f"    Avg: {depth_stats['avg_depth']:.1f}\n"
+        f"    Entry points: {depth_stats['entry_point_count']}\n"
+        f"    Deep paths (2+ hops): {'yes' if depth_stats['has_deep_paths'] else 'no'}"
     )
+
+    # ── Write build manifest (Phase 44) ──
+    _log("Writing build manifest...")
+    manifest_out = create_manifest(
+        be_repo=repo_path,
+        fe_repo=frontend_root,
+        graph_node_count=graph.node_count,
+        graph_edge_count=graph.edge_count,
+        symbol_table=symbol_table,
+    )
+    manifest_out.pickle_checksum = pickle_checksum
+    manifest_out.save(output_dir)
+    _log(f"Manifest saved: {output_dir / 'manifest.json'}")
 
 
 @cli.command()

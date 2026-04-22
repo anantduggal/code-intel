@@ -27,6 +27,9 @@ PY_LANGUAGE = Language(tree_sitter_python.language())
 # HTTP methods recognized for FastAPI route decorators
 _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch"})
 
+# Sentinel returned by _extract_keyword_arg when value is dynamic (e.g. function call)
+_DYNAMIC_VALUE = "__DYNAMIC__"
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -36,6 +39,7 @@ _HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch"})
 def detect_entry_points(
     graph: KnowledgeGraph,
     repo_path: Path,
+    changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
     """Detect entry points and add Endpoint/Workflow/Activity nodes + ROUTES_TO edges.
 
@@ -50,12 +54,14 @@ def detect_entry_points(
     Args:
         graph: KnowledgeGraph with nodes from Phases 2-5.
         repo_path: Absolute path to the repository root.
+        changed_files: If provided, only scan files in this set. Unchanged
+            files' entry points are preserved from the previous build.
 
     Returns:
         The same KnowledgeGraph enriched with entry point nodes and ROUTES_TO edges.
     """
     # Step 1: Pre-filter candidate files by scanning existing node decorators
-    candidates = _collect_candidates(graph)
+    candidates = _collect_candidates(graph, changed_files=changed_files)
 
     if not candidates:
         logger.info("Entry point detection: no candidates found")
@@ -112,17 +118,26 @@ class _Stats:
 # ---------------------------------------------------------------------------
 
 
-def _collect_candidates(graph: KnowledgeGraph) -> dict[str, set[str]]:
+def _collect_candidates(
+    graph: KnowledgeGraph,
+    changed_files: set[str] | None = None,
+) -> dict[str, set[str]]:
     """Scan graph nodes for decorator patterns and group by file_path.
+
+    Args:
+        graph: KnowledgeGraph with Function/Class/Method nodes.
+        changed_files: If provided, only consider nodes in these files.
 
     Returns a dict of file_path -> set of node names that have matching decorators.
     """
     candidates: dict[str, set[str]] = {}
 
-    for node in graph.nodes():
+    for node in list(graph.iter_nodes()):  # snapshot: loop adds Endpoint/Workflow/Activity nodes
         if node.kind not in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD):
             continue
         if not node.decorators:
+            continue
+        if changed_files is not None and node.file_path not in changed_files:
             continue
 
         has_match = False
@@ -401,13 +416,13 @@ def _extract_keyword_arg(decorator_node: Any, keyword: str) -> str | None:
                     name_node = arg.child_by_field_name("name")
                     value_node = arg.child_by_field_name("value")
                     if name_node and name_node.text.decode("utf-8", errors="replace") == keyword and value_node:
-                        # Check for dynamic values (function calls) -- skip
+                        # Check for dynamic values (function calls) -- can't resolve statically
                         if value_node.type == "call":
                             logger.warning(
                                 "Dynamic decorator argument '%s' (function call), skipping",
                                 keyword,
                             )
-                            return None
+                            return _DYNAMIC_VALUE
                         return value_node.text.decode("utf-8", errors="replace")
     return None
 
@@ -595,13 +610,14 @@ def _handle_workflow(
 ) -> None:
     """Create a Workflow node and ROUTES_TO edge for a Temporal workflow decorator."""
     workflow_name = _extract_keyword_arg(decorator_node, "name")
-    if workflow_name is None:
-        logger.warning("No workflow name found for @workflow.defn in %s:%s, skipping", file_path, cls_name)
+    if workflow_name == _DYNAMIC_VALUE:
         stats.skipped += 1
         return
-
-    # Strip quotes if it's a string literal
-    workflow_name = workflow_name.strip("\"'")
+    if workflow_name is None:
+        # Temporal defaults to class name when name= not provided
+        workflow_name = cls_name
+    else:
+        workflow_name = workflow_name.strip("\"'")
 
     # Look for companion @job_config(business_domain=...) decorator
     business_domain: str | None = None
@@ -656,13 +672,14 @@ def _handle_activity(
 ) -> None:
     """Create an Activity node and ROUTES_TO edge for a Temporal activity decorator."""
     activity_name = _extract_keyword_arg(decorator_node, "name")
-    if activity_name is None:
-        logger.warning("No activity name found for @activity.defn in %s:%s, skipping", file_path, func_name)
+    if activity_name == _DYNAMIC_VALUE:
         stats.skipped += 1
         return
-
-    # Strip quotes if it's a string literal
-    activity_name = activity_name.strip("\"'")
+    if activity_name is None:
+        # Temporal defaults to function name when name= not provided
+        activity_name = func_name
+    else:
+        activity_name = activity_name.strip("\"'")
 
     has_heartbeater = _has_heartbeater_decorator(all_decorator_nodes)
 

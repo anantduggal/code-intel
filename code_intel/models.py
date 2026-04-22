@@ -1,10 +1,3 @@
-"""Core data models for the knowledge graph.
-
-Defines the two primitives that all pipeline stages produce:
-  - ``Node``: a code entity (function, class, file, endpoint, etc.)
-  - ``Edge``: a directed relationship between two nodes (calls, imports, extends, etc.)
-"""
-
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,3 +36,19 @@ class Edge:
     type: EdgeType
     confidence: float = 1.0  # 0.0-1.0, defaults to 1.0
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GraphDelta:
+    """Structural difference between two KnowledgeGraph snapshots.
+
+    Computed by KnowledgeGraph.diff(). Consumed by KuzuAdapter.delta_load().
+    """
+
+    added_nodes: list[Node]
+    removed_node_ids: list[str]
+    modified_nodes: list[Node]  # Metadata-only changes (D-12: dead_detail)
+    added_edges: list[Edge]
+    removed_edge_keys: list[tuple[str, str, str]]  # (source_id, target_id, type)
+    edge_delta_count: int  # For Phase 46 smart-skip threshold
+    entry_point_changed: bool  # For Phase 46 smart-skip decision

@@ -34,6 +34,7 @@ _FULL_BODY_MAX_LINES = 10
 def parse_repo(
     graph: KnowledgeGraph,
     repo_path: Path,
+    changed_files: set[str] | None = None,
 ) -> tuple[KnowledgeGraph, SymbolTable]:
     """Parse all Python files in the graph and extract symbol nodes.
 
@@ -44,6 +45,8 @@ def parse_repo(
     Args:
         graph: KnowledgeGraph pre-populated with File/Folder nodes from Phase 2.
         repo_path: Absolute path to the repository root.
+        changed_files: When provided, only parse files in this set (incremental mode).
+            When None, parse all files (full build, backward compatible).
 
     Returns:
         Tuple of (enriched KnowledgeGraph, SymbolTable).
@@ -52,8 +55,10 @@ def parse_repo(
     symbol_table = SymbolTable()
     parser = Parser(PY_LANGUAGE)
 
-    for node in graph.nodes():
+    for node in list(graph.iter_nodes()):  # snapshot: loop adds nodes
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+            continue
+        if changed_files is not None and node.file_path not in changed_files:
             continue
 
         file_path = node.file_path
@@ -88,6 +93,13 @@ def parse_repo(
             symbol_table.add(sym_node)
         for edge in defines_edges:
             graph.add_edge(edge)
+
+        # Capture imports on File node metadata (consumed by import_resolver without re-reading file)
+        py_imports = _extract_import_metadata(tree, file_path)
+        if py_imports:
+            if node.metadata is None:
+                node.metadata = {}
+            node.metadata["py_imports"] = py_imports
 
     return graph, symbol_table
 
@@ -487,3 +499,170 @@ def _extract_class_metadata(
             metadata["fields"] = fields
 
     return metadata
+
+
+# ---------------------------------------------------------------------------
+# Import metadata extraction (captured at parse time for import_resolver)
+# ---------------------------------------------------------------------------
+
+
+def _extract_import_metadata(tree: Tree, file_path: str) -> list[dict[str, Any]]:
+    """Extract import statements from a parsed tree as serializable dicts.
+
+    Called during parse_repo() to store import data on File node metadata,
+    so import_resolver can consume it without re-reading files from disk.
+
+    Returns a list of import records matching the shape expected by
+    import_resolver._build_raw_imports_from_metadata().
+    """
+    imports: list[dict[str, Any]] = []
+    for child in tree.root_node.children:
+        if child.type == "import_statement":
+            imports.extend(_parse_import_stmt_meta(child, file_path))
+        elif child.type == "import_from_statement":
+            rec = _parse_from_import_stmt_meta(child, file_path)
+            if rec is not None:
+                imports.append(rec)
+        elif child.type == "if_statement" and _is_type_checking_guard(child):
+            imports.extend(_extract_from_block_meta(child, file_path))
+        elif child.type == "try_statement":
+            imports.extend(_extract_from_try_block_meta(child, file_path))
+    return imports
+
+
+def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
+    """Parse ``import X``, ``import X.Y.Z``, ``import X as Y`` into metadata dicts."""
+    results: list[dict[str, Any]] = []
+    line = node.start_point[0] + 1
+    for child in node.named_children:
+        if child.type == "dotted_name":
+            module_path = child.text.decode("utf-8", errors="replace")
+            results.append({
+                "module_path": module_path,
+                "names": [],
+                "style": "import",
+                "is_relative": False,
+                "dot_count": 0,
+                "is_star": False,
+                "line": line,
+            })
+        elif child.type == "aliased_import":
+            dotted = None
+            alias = None
+            for sub in child.named_children:
+                if sub.type == "dotted_name":
+                    dotted = sub.text.decode("utf-8", errors="replace")
+                elif sub.type == "identifier" and dotted is not None:
+                    alias = sub.text.decode("utf-8", errors="replace")
+            if dotted:
+                results.append({
+                    "module_path": dotted,
+                    "names": [[dotted.rsplit(".", 1)[-1], alias]],
+                    "style": "import",
+                    "is_relative": False,
+                    "dot_count": 0,
+                    "is_star": False,
+                    "line": line,
+                })
+    return results
+
+
+def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | None:
+    """Parse ``from X import Y, Z`` into a metadata dict."""
+    line = node.start_point[0] + 1
+    module_path = ""
+    is_relative = False
+    dot_count = 0
+    names: list[list[str | None]] = []
+    module_found = False
+
+    for child in node.named_children:
+        if child.type == "relative_import":
+            is_relative = True
+            for sub in child.children:
+                if sub.type == "import_prefix":
+                    dot_count = len(sub.text.decode("utf-8", errors="replace"))
+                elif sub.type == "dotted_name":
+                    module_path = sub.text.decode("utf-8", errors="replace")
+            module_found = True
+        elif child.type == "dotted_name" and not module_found:
+            module_path = child.text.decode("utf-8", errors="replace")
+            module_found = True
+        elif child.type == "dotted_name" and module_found:
+            name = child.text.decode("utf-8", errors="replace")
+            names.append([name, None])
+        elif child.type == "aliased_import":
+            original = None
+            alias = None
+            for sub in child.named_children:
+                if sub.type in ("dotted_name", "identifier") and original is None:
+                    original = sub.text.decode("utf-8", errors="replace")
+                elif sub.type == "identifier" and original is not None:
+                    alias = sub.text.decode("utf-8", errors="replace")
+            if original:
+                names.append([original, alias])
+        elif child.type == "wildcard_import":
+            return {
+                "module_path": module_path,
+                "names": [],
+                "style": "from_import",
+                "is_relative": is_relative,
+                "dot_count": dot_count,
+                "is_star": True,
+                "line": line,
+            }
+
+    if not module_found and not is_relative:
+        return None
+
+    return {
+        "module_path": module_path,
+        "names": names,
+        "style": "from_import",
+        "is_relative": is_relative,
+        "dot_count": dot_count,
+        "is_star": False,
+        "line": line,
+    }
+
+
+def _is_type_checking_guard(node: Any) -> bool:
+    """Check if an if-statement is a ``TYPE_CHECKING`` guard."""
+    if node.type != "if_statement":
+        return False
+    condition = node.child_by_field_name("condition")
+    if condition is None:
+        return False
+    text = condition.text.decode("utf-8", errors="replace")
+    return "TYPE_CHECKING" in text
+
+
+def _extract_from_block_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
+    """Extract imports from the body of a TYPE_CHECKING block."""
+    results: list[dict[str, Any]] = []
+    body = node.child_by_field_name("consequence")
+    if body is None:
+        return results
+    for child in body.named_children:
+        if child.type == "import_statement":
+            results.extend(_parse_import_stmt_meta(child, file_path))
+        elif child.type == "import_from_statement":
+            rec = _parse_from_import_stmt_meta(child, file_path)
+            if rec is not None:
+                results.append(rec)
+    return results
+
+
+def _extract_from_try_block_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
+    """Extract imports from try/except blocks."""
+    results: list[dict[str, Any]] = []
+    for child in node.named_children:
+        if child.type == "block":
+            for stmt in child.named_children:
+                if stmt.type == "import_statement":
+                    results.extend(_parse_import_stmt_meta(stmt, file_path))
+                elif stmt.type == "import_from_statement":
+                    rec = _parse_from_import_stmt_meta(stmt, file_path)
+                    if rec is not None:
+                        results.append(rec)
+    return results

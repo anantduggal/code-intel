@@ -47,6 +47,10 @@ def detect_communities(
 ) -> KnowledgeGraph:
     """Cluster the call graph into functional communities.
 
+    Membership-aware: compares Leiden output against existing Community nodes
+    and MEMBER_OF edges. Only creates/removes communities that genuinely changed.
+    Unchanged communities are preserved as-is — no duplicates, no phantom delta.
+
     Args:
         graph: KnowledgeGraph with nodes + symbol-level edges from Phases 1-6.
         repo_path: Absolute path to the repository root.
@@ -70,7 +74,7 @@ def detect_communities(
     # Collect all symbol node IDs
     all_symbol_ids: set[str] = set()
     symbol_by_id: dict[str, Node] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind in _SYMBOL_KINDS:
             all_symbol_ids.add(node.id)
             symbol_by_id[node.id] = node
@@ -79,36 +83,107 @@ def detect_communities(
     igraph_symbol_ids: set[str] = set(vertex_ids) & all_symbol_ids
     isolated_symbol_ids: set[str] = all_symbol_ids - igraph_symbol_ids
 
+    # Read existing community state from graph (membership-aware)
+    existing_by_members: dict[frozenset[str], str] = {}  # member_set → community_id
+    existing_members = graph.get_members_by_community()
+    for community_id, members in existing_members.items():
+        existing_by_members[members] = community_id
+    # Track which existing communities are still valid (matched by new partitions)
+    matched_existing: set[str] = set()
+
     # Load AGENTS.md intents
     intents = _load_agents_intents(repo_path)
 
-    # Create community nodes from Leiden partitions
-    community_index = 0
+    # Find the next available community index (to avoid ID collisions)
+    max_existing_index = -1
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.COMMUNITY and node.id.startswith("community:"):
+            parts = node.id.split(":")
+            if len(parts) >= 2 and parts[1].isdigit():
+                max_existing_index = max(max_existing_index, int(parts[1]))
+    community_index = max_existing_index + 1
+
+    # Process Leiden partitions — match against existing or create new
     leiden_count = 0
+    reused_count = 0
+    created_count = 0
 
     for partition_indices in partitions:
-        # Map vertex indices back to node IDs, keep only symbols
         member_ids = [vertex_ids[vi] for vi in partition_indices if vertex_ids[vi] in symbol_by_id]
         if not member_ids:
             continue
 
-        members = [symbol_by_id[mid] for mid in member_ids]
-        label = _label_community(members)
-        metadata = _build_community_metadata(members, ig_graph, vertex_ids, intents, label)
+        member_set = frozenset(member_ids)
 
-        community_node = Node(
-            id=f"community:{community_index}:Community",
-            name=label,
-            kind=NodeKind.COMMUNITY,
-            file_path="",
-            metadata=metadata,
-        )
-        graph.add_node(community_node)
+        # Check if an existing community has this exact membership
+        existing_id = existing_by_members.get(member_set)
+        if existing_id is not None:
+            matched_existing.add(existing_id)
+            # Register its label so disambiguation works correctly
+            existing_node = graph.get_node(existing_id)
+            if existing_node:
+                _used_labels.add(existing_node.name)
+            reused_count += 1
+        else:
+            # New community — create node + edges
+            members = [symbol_by_id[mid] for mid in member_ids]
+            label = _label_community(members)
+            metadata = _build_community_metadata(members, ig_graph, vertex_ids, intents, label)
 
-        for mid in member_ids:
+            community_node = Node(
+                id=f"community:{community_index}:Community",
+                name=label,
+                kind=NodeKind.COMMUNITY,
+                file_path="",
+                metadata=metadata,
+            )
+            graph.add_node(community_node)
+
+            for mid in member_ids:
+                graph.add_edge(
+                    Edge(
+                        source_id=mid,
+                        target_id=community_node.id,
+                        type=EdgeType.MEMBER_OF,
+                        confidence=1.0,
+                        metadata={},
+                    )
+                )
+
+            community_index += 1
+            created_count += 1
+
+        leiden_count += 1
+
+    # Process isolated symbols — same membership-aware pattern
+    isolated_count = 0
+    for symbol_id in sorted(isolated_symbol_ids):
+        member_set = frozenset({symbol_id})
+
+        existing_id = existing_by_members.get(member_set)
+        if existing_id is not None:
+            matched_existing.add(existing_id)
+            existing_node = graph.get_node(existing_id)
+            if existing_node:
+                _used_labels.add(existing_node.name)
+            reused_count += 1
+        else:
+            node = symbol_by_id[symbol_id]
+            label = _label_community([node])
+            metadata = _build_community_metadata([node], None, vertex_ids, intents, label)
+
+            community_node = Node(
+                id=f"community:{community_index}:Community",
+                name=label,
+                kind=NodeKind.COMMUNITY,
+                file_path="",
+                metadata=metadata,
+            )
+            graph.add_node(community_node)
+
             graph.add_edge(
                 Edge(
-                    source_id=mid,
+                    source_id=symbol_id,
                     target_id=community_node.id,
                     type=EdgeType.MEMBER_OF,
                     confidence=1.0,
@@ -116,44 +191,27 @@ def detect_communities(
                 )
             )
 
-        community_index += 1
-        leiden_count += 1
+            community_index += 1
 
-    # Create single-member communities for isolated symbols
-    isolated_count = 0
-    for symbol_id in sorted(isolated_symbol_ids):
-        node = symbol_by_id[symbol_id]
-        label = _label_community([node])
-        metadata = _build_community_metadata([node], None, vertex_ids, intents, label)
-
-        community_node = Node(
-            id=f"community:{community_index}:Community",
-            name=label,
-            kind=NodeKind.COMMUNITY,
-            file_path="",
-            metadata=metadata,
-        )
-        graph.add_node(community_node)
-
-        graph.add_edge(
-            Edge(
-                source_id=symbol_id,
-                target_id=community_node.id,
-                type=EdgeType.MEMBER_OF,
-                confidence=1.0,
-                metadata={},
-            )
-        )
-
-        community_index += 1
         isolated_count += 1
 
+    # Remove dissolved communities (existing but not matched by any new partition)
+    dissolved_count = 0
+    for community_id in existing_members:
+        if community_id not in matched_existing:
+            graph.remove_community(community_id)
+            dissolved_count += 1
+
+    total = leiden_count + isolated_count
     logger.info(
-        "Detected %d communities (%d from Leiden, %d isolated) for %d symbols",
-        community_index,
+        "Community detection: %d total (%d Leiden, %d isolated) — "
+        "%d reused, %d created, %d dissolved",
+        total,
         leiden_count,
         isolated_count,
-        len(all_symbol_ids),
+        reused_count,
+        created_count,
+        dissolved_count,
     )
 
     return graph
@@ -229,7 +287,7 @@ _used_labels: set[str] = set()
 
 def _label_community(
     members: list[Node],
-    common_prefix: str = "",
+    common_prefix: str = "example/services/",
 ) -> str:
     """Derive a unique community label from directory + top symbols.
 
@@ -337,7 +395,7 @@ def _build_community_metadata(
     Includes top symbols, directories, decorator patterns, member count,
     intent from AGENTS.md, and directory concentration metric.
     """
-    common_prefix = ""
+    common_prefix = "example/services/"
 
     # top_symbols: top 5 by in-degree within igraph
     if ig_graph is not None and ig_graph.vcount() > 0:

@@ -25,14 +25,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-from code_intel.config import PINECONE_INDEX, RERANKER_MODEL
-
 # ---------------------------------------------------------------------------
 # Pinecone configuration
 # ---------------------------------------------------------------------------
 
+PINECONE_INDEX = "code-intel"
 PINECONE_NAMESPACE = "features"
 BATCH_SIZE = 96
+RERANKER_MODEL = "bge-reranker-v2-m3"
 MAX_CHANGED_FILES = 50
 MAX_TAGS = 20
 

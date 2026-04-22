@@ -3,15 +3,22 @@
 Provides a 360-degree view of any symbol: callers, callees, processes,
 community, types, and heritage -- all via Cypher queries against the
 KuzuDB graph.
+
+Consolidated from 11 queries down to ~4-5 (Phase 28 optimization).
 """
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Any
 
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_count_header, format_symbol_ref
 from code_intel.mcp.hints import context_hints
+from code_intel.mcp.scope import ScopeType, build_scope_clause
+
+logger = logging.getLogger(__name__)
 
 # KuzuAdapter.find_node returns n.* columns in this order:
 _COL_ID = 0
@@ -29,24 +36,38 @@ _COL_PARAMETERS = 11
 _COL_IS_ASYNC = 12
 _COL_IS_TEST = 13
 _COL_SOURCE = 14
-_COL_METADATA = 15
+_COL_REPO = 15
+_COL_METADATA = 16
 
 _TOP_N = 10
 _COMMUNITY_PEERS = 5
 
 
-def format_context(symbol_id: str, adapter: KuzuAdapter, staleness_header: str) -> str:
+def format_context(
+    symbol_id: str,
+    adapter: KuzuAdapter,
+    staleness_header: str,
+    include_hints: bool = True,
+    include: list[str] | None = None,
+    scope: ScopeType = None,
+) -> str:
     """Build a 360-degree context view for a symbol.
 
     Args:
         symbol_id: The composite node ID (``file_path:name:kind``).
         adapter: KuzuAdapter for Cypher queries.
         staleness_header: Pre-formatted staleness warning (may be empty).
+        include_hints: Include the Next Steps hint section (default True).
+        include: Sections to expand. None = compact overview with counts only.
+            ``["all"]`` = full output. ``["callers"]`` = expand only callers.
+            Valid tags: callers, callees, processes, community, heritage, types, all.
+        scope: Repo filter for callers/callees/outgoing edges. None = all repos.
 
     Returns:
         Structured markdown with identity, callers, callees, processes,
         community, heritage, and types sections.
     """
+    # Q1: find_node (kept as-is)
     row = adapter.find_node(symbol_id)
     if row is None:
         return (
@@ -56,13 +77,19 @@ def format_context(symbol_id: str, adapter: KuzuAdapter, staleness_header: str) 
             + "Run **query** first to search for valid symbol IDs."
         )
 
+    t0 = time.monotonic()
+
+    # Determine expansion mode
+    expand_all = include is not None and "all" in include
+    expand = set(include or [])
+
     parts: list[str] = []
 
     # -- Staleness header --
     if staleness_header:
         parts.append(staleness_header)
 
-    # -- Identity section --
+    # -- Identity section (always full) --
     name = row[_COL_NAME]
     kind = row[_COL_KIND]
     file_path = row[_COL_FILE_PATH]
@@ -79,127 +106,160 @@ def format_context(symbol_id: str, adapter: KuzuAdapter, staleness_header: str) 
         parts.append(f"**Docstring:**\n```\n{docstring}\n```")
     parts.append("")
 
+    # Q2: callers + callees in one UNION ALL query (always run)
+    callers, callees = _query_callers_callees(adapter, symbol_id, _TOP_N, scope=scope)
+
     # -- Callers --
-    caller_total = _count_edges(adapter, symbol_id, "CALLS", incoming=True)
-    callers = _top_edges(adapter, symbol_id, "CALLS", incoming=True, limit=_TOP_N)
-    parts.append(format_count_header("Callers", len(callers), caller_total))
-    parts.append(_format_edge_list(callers) if callers else "(none)")
-    parts.append("")
+    if expand_all or "callers" in expand:
+        parts.append(format_count_header("Callers", len(callers), truncated=(len(callers) == _TOP_N)))
+        parts.append(_format_edge_list(callers) if callers else "(none)")
+        parts.append("")
+    else:
+        parts.append(f"Callers: {len(callers)}")
 
     # -- Callees --
-    callee_total = _count_edges(adapter, symbol_id, "CALLS", incoming=False)
-    callees = _top_edges(adapter, symbol_id, "CALLS", incoming=False, limit=_TOP_N)
-    parts.append(format_count_header("Callees", len(callees), callee_total))
-    parts.append(_format_edge_list(callees) if callees else "(none)")
-    parts.append("")
+    if expand_all or "callees" in expand:
+        parts.append(format_count_header("Callees", len(callees), truncated=(len(callees) == _TOP_N)))
+        parts.append(_format_edge_list(callees) if callees else "(none)")
+        parts.append("")
+    else:
+        parts.append(f"Callees: {len(callees)}")
+
+    # Q3: outgoing non-CALLS edges (processes, community, heritage parents, types)
+    outgoing = _query_outgoing_edges(adapter, symbol_id, scope=scope)
 
     # -- Processes --
-    processes = _query_processes(adapter, symbol_id)
-    parts.append(f"## Processes ({len(processes)})")
-    if processes:
-        for proc_name in processes:
-            parts.append(f"- {proc_name}")
+    processes = outgoing.get("STEP_IN_PROCESS", [])
+    if expand_all or "processes" in expand:
+        parts.append(f"## Processes ({len(processes)})")
+        if processes:
+            for proc in processes:
+                parts.append(f"- {proc['name']}")
+        else:
+            parts.append("(none)")
+        parts.append("")
     else:
-        parts.append("(none)")
-    parts.append("")
+        parts.append(f"Processes: {len(processes)}")
 
     # -- Community --
-    community_info = _query_community(adapter, symbol_id)
-    parts.append("## Community")
-    if community_info:
-        comm_name, comm_metadata, peers = community_info
-        meta_str = ""
-        if comm_metadata:
-            meta_str = f" | size: {comm_metadata}" if isinstance(comm_metadata, int) else f" | {comm_metadata}"
-        parts.append(f"**{comm_name}**{meta_str}\n")
-        if peers:
-            parts.append(f"Top {len(peers)} peers:")
-            for peer in peers:
-                parts.append(f"- {format_symbol_ref(peer['name'], peer['file_path'], None)} ({peer['kind']})")
+    member_of = outgoing.get("MEMBER_OF", [])
+    if expand_all or "community" in expand:
+        parts.append("## Community")
+        if member_of:
+            comm = member_of[0]
+            comm_id = comm["id"]
+            comm_name = comm["name"]
+            comm_metadata = comm.get("metadata")
+            meta_str = ""
+            if comm_metadata:
+                meta_str = f" | size: {comm_metadata}" if isinstance(comm_metadata, int) else f" | {comm_metadata}"
+            parts.append(f"**{comm_name}**{meta_str}\n")
+            # Q4 (conditional): community peers
+            peers = _query_community_peers(adapter, comm_id, symbol_id, _COMMUNITY_PEERS)
+            if peers:
+                parts.append(f"Top {len(peers)} peers:")
+                for peer in peers:
+                    parts.append(f"- {format_symbol_ref(peer['name'], peer['file_path'], None)} ({peer['kind']})")
+            else:
+                parts.append("(no peers)")
         else:
-            parts.append("(no peers)")
+            parts.append("(none)")
+        parts.append("")
     else:
-        parts.append("(none)")
-    parts.append("")
+        if member_of:
+            comm_name = member_of[0]["name"]
+            # Count peers via query to show accurate peer count
+            comm_id = member_of[0]["id"]
+            peers = _query_community_peers(adapter, comm_id, symbol_id, _COMMUNITY_PEERS)
+            parts.append(f"Community: {comm_name} ({len(peers)} peers)")
+        else:
+            parts.append("Community: (none)")
 
     # -- Heritage --
-    parents, children = _query_heritage(adapter, symbol_id)
-    total_heritage = len(parents) + len(children)
-    parts.append(f"## Heritage ({total_heritage})")
-    if parents:
-        for p in parents:
-            parts.append(f"- extends {format_symbol_ref(p['name'], '', None)} ({p['rel_type'].lower()})")
-    if children:
-        for c in children:
-            parts.append(f"- extended by {format_symbol_ref(c['name'], '', None)} ({c['rel_type'].lower()})")
-    if not parents and not children:
-        parts.append("(none)")
-    parts.append("")
+    heritage_parents = outgoing.get("EXTENDS", []) + outgoing.get("IMPLEMENTS", [])
+    # Q3b: incoming heritage children
+    children = _query_incoming_heritage(adapter, symbol_id)
+    total_heritage = len(heritage_parents) + len(children)
+    if expand_all or "heritage" in expand:
+        parts.append(f"## Heritage ({total_heritage})")
+        if heritage_parents:
+            for p in heritage_parents:
+                parts.append(f"- extends {format_symbol_ref(p['name'], '', None)} ({p['rel_type'].lower()})")
+        if children:
+            for c in children:
+                parts.append(f"- extended by {format_symbol_ref(c['name'], '', None)} ({c['rel_type'].lower()})")
+        if not heritage_parents and not children:
+            parts.append("(none)")
+        parts.append("")
+    else:
+        parts.append(f"Heritage: {total_heritage}")
 
     # -- Types --
-    types = _query_types(adapter, symbol_id)
-    parts.append(f"## Types ({len(types)})")
-    if types:
-        for t in types:
-            parts.append(f"- {format_symbol_ref(t['name'], t['file_path'], None)} ({t['kind']})")
+    types = outgoing.get("USES_TYPE", [])
+    if expand_all or "types" in expand:
+        parts.append(f"## Types ({len(types)})")
+        if types:
+            for t in types:
+                parts.append(f"- {format_symbol_ref(t['name'], t['file_path'], None)} ({t['kind']})")
+        else:
+            parts.append("(none)")
+        parts.append("")
     else:
-        parts.append("(none)")
-    parts.append("")
+        parts.append(f"Types: {len(types)}")
 
     # -- Next-step hints --
-    parts.append(
-        context_hints(
-            caller_count=caller_total,
-            callee_count=callee_total,
-            has_processes=len(processes) > 0,
-            is_dead=None,
+    if include_hints:
+        parts.append(
+            context_hints(
+                caller_count=len(callers),
+                callee_count=len(callees),
+                has_processes=len(processes) > 0,
+                is_dead=None,
+            )
         )
-    )
+
+    logger.info("Context queries completed in %.3fs", time.monotonic() - t0)
 
     return "\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
-# Internal query helpers
+# Internal query helpers (consolidated)
 # ---------------------------------------------------------------------------
 
 
-def _count_edges(adapter: KuzuAdapter, symbol_id: str, edge_type: str, *, incoming: bool) -> int:
-    """Count edges of a given type to/from a symbol."""
-    if incoming:
-        cypher = "MATCH (other:CodeNode)-[r:CodeRelation]->(target:CodeNode) WHERE target.id = $symbol_id AND r.type = $edge_type RETURN count(other)"
-    else:
-        cypher = "MATCH (source:CodeNode)-[r:CodeRelation]->(other:CodeNode) WHERE source.id = $symbol_id AND r.type = $edge_type RETURN count(other)"
-    rows = adapter.query(cypher, {"symbol_id": symbol_id, "edge_type": edge_type})
-    return int(rows[0][0]) if rows else 0
+def _query_callers_callees(
+    adapter: KuzuAdapter, symbol_id: str, limit: int, scope: ScopeType = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Q2: Fetch callers and callees in a single UNION ALL query.
 
+    Each sub-query has its own ORDER BY / LIMIT so the DB does the work.
+    Python partitions by the 'direction' column.
 
-def _top_edges(
-    adapter: KuzuAdapter,
-    symbol_id: str,
-    edge_type: str,
-    *,
-    incoming: bool,
-    limit: int,
-) -> list[dict[str, Any]]:
-    """Return top N connected symbols sorted by confidence DESC."""
-    if incoming:
-        cypher = (
-            "MATCH (other:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-            "WHERE target.id = $symbol_id AND r.type = $edge_type "
-            "RETURN other.id, other.name, other.kind, other.file_path, other.start_line, r.confidence "
-            "ORDER BY r.confidence DESC LIMIT $limit"
-        )
-    else:
-        cypher = (
-            "MATCH (source:CodeNode)-[r:CodeRelation]->(other:CodeNode) "
-            "WHERE source.id = $symbol_id AND r.type = $edge_type "
-            "RETURN other.id, other.name, other.kind, other.file_path, other.start_line, r.confidence "
-            "ORDER BY r.confidence DESC LIMIT $limit"
-        )
-    rows = adapter.query(cypher, {"symbol_id": symbol_id, "edge_type": edge_type, "limit": limit})
-    return [
-        {
+    When ``scope`` is set, only callers/callees matching the repo scope are returned.
+    """
+    caller_clause, caller_params = build_scope_clause("caller", scope, param_name="scope_caller")
+    callee_clause, callee_params = build_scope_clause("callee", scope, param_name="scope_callee")
+    cypher = (
+        "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
+        f"WHERE target.id = $sid AND r.type = 'CALLS'{caller_clause} "
+        "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, r.confidence, 'caller' "
+        "ORDER BY r.confidence DESC LIMIT $lim "
+        "UNION ALL "
+        "MATCH (source:CodeNode)-[r2:CodeRelation]->(callee:CodeNode) "
+        f"WHERE source.id = $sid AND r2.type = 'CALLS'{callee_clause} "
+        "RETURN callee.id, callee.name, callee.kind, callee.file_path, callee.start_line, r2.confidence, 'callee' "
+        "ORDER BY r2.confidence DESC LIMIT $lim"
+    )
+    params: dict[str, Any] = {"sid": symbol_id, "lim": limit}
+    params.update(caller_params)
+    params.update(callee_params)
+    rows = adapter.query(cypher, params)
+
+    callers: list[dict[str, Any]] = []
+    callees: list[dict[str, Any]] = []
+    for r in rows:
+        entry = {
             "id": r[0],
             "name": r[1],
             "kind": r[2],
@@ -207,8 +267,73 @@ def _top_edges(
             "start_line": r[4],
             "confidence": r[5],
         }
-        for r in rows
-    ]
+        if r[6] == "caller":
+            callers.append(entry)
+        else:
+            callees.append(entry)
+
+    return callers, callees
+
+
+def _query_outgoing_edges(
+    adapter: KuzuAdapter, symbol_id: str, scope: ScopeType = None
+) -> dict[str, list[dict[str, Any]]]:
+    """Q3: Fetch all outgoing non-CALLS edges in a single query.
+
+    Covers: STEP_IN_PROCESS, MEMBER_OF, EXTENDS, IMPLEMENTS, USES_TYPE.
+    Returns dict keyed by edge type.
+
+    When ``scope`` is set, only targets matching the repo scope are returned.
+    """
+    scope_clause, scope_params = build_scope_clause("other", scope)
+    cypher = (
+        "MATCH (sym:CodeNode)-[r:CodeRelation]->(other:CodeNode) "
+        f"WHERE sym.id = $sid AND r.type <> 'CALLS'{scope_clause} "
+        "RETURN other.id, other.name, other.kind, other.file_path, r.type, other.metadata"
+    )
+    params: dict[str, Any] = {"sid": symbol_id}
+    params.update(scope_params)
+    rows = adapter.query(cypher, params)
+
+    result: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        edge_type = r[4]
+        entry: dict[str, Any] = {
+            "id": r[0],
+            "name": r[1],
+            "kind": r[2],
+            "file_path": r[3],
+            "rel_type": edge_type,
+            "metadata": r[5],
+        }
+        result.setdefault(edge_type, []).append(entry)
+
+    return result
+
+
+def _query_incoming_heritage(adapter: KuzuAdapter, symbol_id: str) -> list[dict[str, Any]]:
+    """Q3b: Fetch incoming EXTENDS/IMPLEMENTS edges (heritage children)."""
+    cypher = (
+        "MATCH (child:CodeNode)-[r:CodeRelation]->(sym:CodeNode) "
+        "WHERE sym.id = $sid AND (r.type = 'EXTENDS' OR r.type = 'IMPLEMENTS') "
+        "RETURN child.id, child.name, child.kind, r.type"
+    )
+    rows = adapter.query(cypher, {"sid": symbol_id})
+    return [{"id": r[0], "name": r[1], "kind": r[2], "rel_type": r[3]} for r in rows]
+
+
+def _query_community_peers(
+    adapter: KuzuAdapter, comm_id: str, symbol_id: str, limit: int
+) -> list[dict[str, Any]]:
+    """Q4 (conditional): Fetch community peers, excluding the target symbol."""
+    cypher = (
+        "MATCH (peer:CodeNode)-[r:CodeRelation]->(comm:CodeNode) "
+        "WHERE comm.id = $cid AND r.type = 'MEMBER_OF' AND peer.id <> $sid "
+        "RETURN peer.id, peer.name, peer.kind, peer.file_path "
+        "LIMIT $lim"
+    )
+    rows = adapter.query(cypher, {"cid": comm_id, "sid": symbol_id, "lim": limit})
+    return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3]} for r in rows]
 
 
 def _format_edge_list(edges: list[dict[str, Any]]) -> str:
@@ -218,80 +343,3 @@ def _format_edge_list(edges: list[dict[str, Any]]) -> str:
         ref = format_symbol_ref(e["name"], e["file_path"], e["start_line"])
         lines.append(f"- {ref} (confidence: {e['confidence']:.1f})")
     return "\n".join(lines)
-
-
-def _query_processes(adapter: KuzuAdapter, symbol_id: str) -> list[str]:
-    """Return process names for a symbol."""
-    rows = adapter.query(
-        "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) WHERE sym.id = $symbol_id AND r.type = 'STEP_IN_PROCESS' RETURN proc.name",
-        {"symbol_id": symbol_id},
-    )
-    return [r[0] for r in rows]
-
-
-def _query_community(
-    adapter: KuzuAdapter,
-    symbol_id: str,
-) -> tuple[str, Any, list[dict[str, Any]]] | None:
-    """Return (community_name, metadata, peers) or None."""
-    # Find the community this symbol belongs to
-    comm_rows = adapter.query(
-        "MATCH (sym:CodeNode)-[r:CodeRelation]->(comm:CodeNode) "
-        "WHERE sym.id = $symbol_id AND r.type = 'MEMBER_OF' "
-        "RETURN comm.id, comm.name, comm.metadata",
-        {"symbol_id": symbol_id},
-    )
-    if not comm_rows:
-        return None
-
-    comm_id = comm_rows[0][0]
-    comm_name = comm_rows[0][1]
-    comm_metadata = comm_rows[0][2]
-
-    # Find top peers in the same community
-    peer_rows = adapter.query(
-        "MATCH (peer:CodeNode)-[r:CodeRelation]->(comm:CodeNode) "
-        "WHERE comm.id = $comm_id AND r.type = 'MEMBER_OF' AND peer.id <> $symbol_id "
-        "RETURN peer.id, peer.name, peer.kind, peer.file_path "
-        "LIMIT $limit",
-        {"comm_id": comm_id, "symbol_id": symbol_id, "limit": _COMMUNITY_PEERS},
-    )
-    peers = [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3]} for r in peer_rows]
-    return comm_name, comm_metadata, peers
-
-
-def _query_heritage(
-    adapter: KuzuAdapter,
-    symbol_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return (parents, children) for heritage edges."""
-    # Parents: symbol extends/implements something
-    parent_rows = adapter.query(
-        "MATCH (sym:CodeNode)-[r:CodeRelation]->(parent:CodeNode) "
-        "WHERE sym.id = $symbol_id AND (r.type = 'EXTENDS' OR r.type = 'IMPLEMENTS') "
-        "RETURN parent.id, parent.name, parent.kind, r.type",
-        {"symbol_id": symbol_id},
-    )
-    parents = [{"id": r[0], "name": r[1], "kind": r[2], "rel_type": r[3]} for r in parent_rows]
-
-    # Children: something extends/implements this symbol
-    child_rows = adapter.query(
-        "MATCH (child:CodeNode)-[r:CodeRelation]->(sym:CodeNode) "
-        "WHERE sym.id = $symbol_id AND (r.type = 'EXTENDS' OR r.type = 'IMPLEMENTS') "
-        "RETURN child.id, child.name, child.kind, r.type",
-        {"symbol_id": symbol_id},
-    )
-    children = [{"id": r[0], "name": r[1], "kind": r[2], "rel_type": r[3]} for r in child_rows]
-
-    return parents, children
-
-
-def _query_types(adapter: KuzuAdapter, symbol_id: str) -> list[dict[str, Any]]:
-    """Return types used by a symbol."""
-    rows = adapter.query(
-        "MATCH (sym:CodeNode)-[r:CodeRelation]->(typ:CodeNode) "
-        "WHERE sym.id = $symbol_id AND r.type = 'USES_TYPE' "
-        "RETURN typ.id, typ.name, typ.kind, typ.file_path",
-        {"symbol_id": symbol_id},
-    )
-    return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3]} for r in rows]

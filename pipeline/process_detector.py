@@ -113,9 +113,34 @@ def detect_processes(
     # Deduplicate
     kept = _deduplicate_processes(raw_processes, min_steps, max_processes)
 
-    # Create Process nodes and STEP_IN_PROCESS edges
+    # Read existing process membership for comparison
+    existing_process_steps: dict[str, frozenset[str]] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.STEP_IN_PROCESS):
+        existing_process_steps.setdefault(edge.target_id, set()).add(edge.source_id)
+    existing_process_steps = {pid: frozenset(s) for pid, s in existing_process_steps.items()}
+
+    # Create/update Process nodes and STEP_IN_PROCESS edges (membership-aware)
+    reused_count = 0
+    created_count = 0
+    new_process_ids: set[str] = set()
+
     for process_id, process_name, steps, score, ep_id in kept:
-        # Find entry point node for file_path
+        new_process_ids.add(process_id)
+        new_step_set = frozenset(steps)
+        existing_steps = existing_process_steps.get(process_id)
+
+        if existing_steps == new_step_set:
+            # Process unchanged — skip
+            reused_count += 1
+            continue
+
+        # Process is new or changed — remove old edges if updating, create fresh
+        if existing_steps is not None:
+            graph._edges = [
+                e for e in graph._edges
+                if not (e.target_id == process_id and e.type == EdgeType.STEP_IN_PROCESS)
+            ]
+
         ep_node = graph.get_node(ep_id)
         ep_file_path = ep_node.file_path if ep_node else ""
 
@@ -142,14 +167,30 @@ def detect_processes(
                     metadata={"step_order": step_order},
                 )
             )
+        created_count += 1
+
+    # Remove dissolved processes (existed before but not in new set)
+    dissolved_count = 0
+    for old_pid in existing_process_steps:
+        if old_pid not in new_process_ids:
+            graph._nodes.pop(old_pid, None)
+            graph._edges = [
+                e for e in graph._edges
+                if not (e.target_id == old_pid and e.type == EdgeType.STEP_IN_PROCESS)
+            ]
+            dissolved_count += 1
 
     # Logging summary
     filtered_count = len(raw_processes) - len(kept)
     logger.info(
-        "Detected %d processes from %d entry points (%d filtered by min_steps/dedup)",
+        "Process detection: %d total from %d entry points (%d filtered) — "
+        "%d reused, %d created/updated, %d dissolved",
         len(kept),
         len(entry_points),
         filtered_count,
+        reused_count,
+        created_count,
+        dissolved_count,
     )
 
     return graph
@@ -178,7 +219,7 @@ def _build_callers_index(graph: KnowledgeGraph) -> dict[str, set[str]]:
 
 def _find_entry_points(graph: KnowledgeGraph) -> list[Node]:
     """Query graph for all entry point nodes by NodeKind."""
-    return [n for n in graph.nodes() if n.kind in _ENTRY_POINT_KINDS]
+    return [n for n in graph.iter_nodes() if n.kind in _ENTRY_POINT_KINDS]
 
 
 def _score_entry_point(

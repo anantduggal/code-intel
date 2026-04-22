@@ -57,6 +57,7 @@ def format_cypher(
     adapter: KuzuAdapter,
     query_str: str,
     staleness_header: str,
+    include_hints: bool = True,
 ) -> str:
     """Execute a read-only Cypher query and format results as markdown.
 
@@ -64,6 +65,7 @@ def format_cypher(
         adapter: KuzuAdapter for Cypher graph queries.
         query_str: The Cypher query to execute.
         staleness_header: Pre-formatted staleness warning (may be empty).
+        include_hints: Include the Next Steps hint section (default True).
 
     Returns:
         Structured markdown with query results table and next-step hints.
@@ -98,12 +100,14 @@ def format_cypher(
             "- Check property names: id, name, kind, file_path, start_line\n"
             "- Use the schema resource (`repo://schema`) for full reference\n"
         )
-        parts.append(cypher_hints(0))
+        if include_hints:
+            parts.append(cypher_hints(0))
         return "\n".join(parts)
 
     if not rows:
         parts.append("No results.\n")
-        parts.append(cypher_hints(0))
+        if include_hints:
+            parts.append(cypher_hints(0))
         return "\n".join(parts)
 
     # Format as markdown table with numbered column headers
@@ -115,6 +119,7 @@ def format_cypher(
     parts.append("")
 
     # Next-step hints
-    parts.append(cypher_hints(len(rows)))
+    if include_hints:
+        parts.append(cypher_hints(len(rows)))
 
     return "\n".join(parts)

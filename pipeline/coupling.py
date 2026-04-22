@@ -27,7 +27,7 @@ from code_intel.models import Edge
 logger = logging.getLogger(__name__)
 
 # Bot author patterns to filter out
-_BOT_AUTHOR_RE = re.compile(r"dependabot|renovate|github-actions|\[bot\]", re.IGNORECASE)
+_BOT_AUTHOR_RE = re.compile(r"dependabot|renovate|github-actions|ci-bot", re.IGNORECASE)
 
 # Generated file patterns to exclude from per-commit file lists
 _GENERATED_FILE_PATTERNS = (
@@ -61,6 +61,7 @@ def detect_coupling(
     min_co_changes: int = 3,
     coupling_threshold: float = 0.3,
     max_files_per_commit: int = 50,
+    changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
     """Analyze git history for file co-changes and create COUPLED_WITH edges.
 
@@ -72,6 +73,9 @@ def detect_coupling(
         coupling_threshold: Minimum Jaccard score to create an edge.
         max_files_per_commit: Commits touching more files than this are
             filtered out (bulk commits like reformats).
+        changed_files: If provided, only create edges for file pairs where
+            at least one file is in this set. Unchanged file-pair couplings
+            are preserved from the previous build.
 
     Returns:
         The same KnowledgeGraph enriched with COUPLED_WITH edges.
@@ -79,7 +83,7 @@ def detect_coupling(
     # Build lookup from graph's File nodes
     current_files: set[str] = set()
     file_path_to_node_id: dict[str, str] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE:
             current_files.add(node.file_path)
             file_path_to_node_id[node.file_path] = node.id
@@ -98,6 +102,8 @@ def detect_coupling(
 
     # Create COUPLED_WITH edges
     for file_a, file_b, jaccard, co_count, sample_shas, last_date in couplings:
+        if changed_files is not None and file_a not in changed_files and file_b not in changed_files:
+            continue
         graph.add_edge(
             Edge(
                 source_id=file_path_to_node_id[file_a],

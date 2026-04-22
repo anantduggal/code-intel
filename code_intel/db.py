@@ -1,18 +1,40 @@
 from __future__ import annotations
 
 import json
+import logging
+import random
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 import kuzu
 import pandas as pd
 
-from code_intel.constants import EdgeType
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge, Node
+from code_intel.models import Edge, GraphDelta, Node
 
 # Maximum rows per COPY FROM batch — avoids KuzuDB segfaults on large DataFrames.
 _BATCH_SIZE = 2000
+
+
+def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> str:
+    """Derive the repo classification for a node.
+
+    Rules:
+    - frontend/ prefix -> "fe"
+    - FeatureFlag with metadata.repo -> use that value ("cross", "fe", or "be")
+    - Everything else -> "be"
+    """
+    if node_id.startswith("frontend/"):
+        return "fe"
+    if kind_value == NodeKind.FEATURE_FLAG.value and metadata_json is not None:
+        meta = json.loads(metadata_json)
+        repo = meta.get("repo")
+        if repo:
+            return repo
+    return "be"
 
 
 class KuzuAdapter:
@@ -53,6 +75,7 @@ class KuzuAdapter:
             "    is_async BOOLEAN,"
             "    is_test BOOLEAN,"
             "    source STRING,"
+            "    repo STRING,"
             "    metadata STRING"
             ")"
         )
@@ -80,15 +103,26 @@ class KuzuAdapter:
             node_batch = nodes[i : i + _BATCH_SIZE]
             self._load_node_batch(conn, node_batch)
 
-        # -- Edges (deduplicate, then batch) --
+        # -- Edges (deduplicate, filter dangling, then batch) --
         edges = graph.edges()
         if edges:
+            # Use graph's internal dict keys for O(1) membership check
+            node_ids = graph.node_ids()
+
             deduped: dict[tuple[str, str, str], Edge] = {}
+            dangling_count = 0
             for edge in edges:
+                # Skip edges with unresolved or missing targets/sources
+                if edge.source_id not in node_ids or edge.target_id not in node_ids:
+                    dangling_count += 1
+                    continue
                 key = (edge.source_id, edge.target_id, edge.type.value)
                 existing = deduped.get(key)
                 if existing is None or edge.confidence > existing.confidence:
                     deduped[key] = edge
+
+            if dangling_count:
+                logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling_count)
 
             deduped_edges = list(deduped.values())
             for i in range(0, len(deduped_edges), _BATCH_SIZE):
@@ -115,6 +149,7 @@ class KuzuAdapter:
                 "is_async": [n.is_async for n in batch],
                 "is_test": [n.is_test for n in batch],
                 "source": [n.source for n in batch],
+                "repo": [_derive_repo(n.id, n.kind.value, json.dumps(n.metadata) if n.metadata else None) for n in batch],
                 "metadata": [json.dumps(n.metadata) if n.metadata is not None else None for n in batch],
             }
         )
@@ -203,6 +238,178 @@ class KuzuAdapter:
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+    def delta_load(self, delta: GraphDelta, graph: KnowledgeGraph) -> None:
+        """Apply a GraphDelta to KuzuDB via batch DELETE, COPY FROM, and UNWIND SET.
+
+        Orchestrates 4 steps:
+        1. DETACH DELETE removed nodes (cascades to connected edges)
+        2. COPY FROM added nodes (reuses _load_node_batch)
+        3. COPY FROM added edges (dedup + dangling filter, reuses _load_edge_batch)
+        4. UNWIND SET for metadata-only modifications
+
+        Args:
+            delta: The structural diff to apply.
+            graph: The new (target) graph state, used for node_ids membership checks.
+        """
+        import time
+
+        conn = self._get_conn()
+        t0 = time.time()
+
+        # Step 1: DETACH DELETE removed nodes (batch by _BATCH_SIZE)
+        if delta.removed_node_ids:
+            for i in range(0, len(delta.removed_node_ids), _BATCH_SIZE):
+                batch_ids = delta.removed_node_ids[i : i + _BATCH_SIZE]
+                conn.execute(
+                    "MATCH (n:CodeNode) WHERE n.id IN $ids DETACH DELETE n",
+                    {"ids": batch_ids},
+                )
+
+        t1 = time.time()
+        logger.info("Delta step 1 (DETACH DELETE %d nodes): %.1fs", len(delta.removed_node_ids), t1 - t0)
+
+        # Step 2: COPY FROM for added nodes (reuse _load_node_batch)
+        if delta.added_nodes:
+            for i in range(0, len(delta.added_nodes), _BATCH_SIZE):
+                batch = delta.added_nodes[i : i + _BATCH_SIZE]
+                self._load_node_batch(conn, batch)
+
+        t2 = time.time()
+        logger.info("Delta step 2 (COPY FROM %d nodes): %.1fs", len(delta.added_nodes), t2 - t1)
+
+        # Step 3: COPY FROM for added edges (dedup + dangling filter, then _load_edge_batch)
+        # Use KuzuDB's actual node IDs for dangling filter, not in-memory graph.
+        # The in-memory graph may contain nodes that were never persisted to KuzuDB
+        # (e.g., Folder nodes from walk_repo that were filtered during incremental re-walk).
+        deduped_edges: list[Edge] = []
+        if delta.added_edges:
+            kuzu_node_ids: set[str] = set()
+            t_q = time.time()
+            result = conn.execute("MATCH (n:CodeNode) RETURN n.id")
+            for row in result.get_all():
+                kuzu_node_ids.add(row[0])
+            logger.info("Delta step 3a (KuzuDB node ID query, %d nodes): %.1fs", len(kuzu_node_ids), time.time() - t_q)
+
+            graph_node_ids = graph.node_ids()
+            dangling_count = 0
+            deduped: dict[tuple[str, str, str], Edge] = {}
+            for edge in delta.added_edges:
+                if edge.source_id not in kuzu_node_ids or edge.target_id not in kuzu_node_ids:
+                    dangling_count += 1
+                    # Log details for first few dangling edges to aid debugging
+                    if dangling_count <= 5:
+                        in_graph_src = edge.source_id in graph_node_ids
+                        in_graph_tgt = edge.target_id in graph_node_ids
+                        in_kuzu_src = edge.source_id in kuzu_node_ids
+                        in_kuzu_tgt = edge.target_id in kuzu_node_ids
+                        logger.warning(
+                            "Delta dangling edge: %s -> %s (%s) | "
+                            "src in_graph=%s in_kuzu=%s | tgt in_graph=%s in_kuzu=%s",
+                            edge.source_id[:60],
+                            edge.target_id[:60],
+                            edge.type.value,
+                            in_graph_src,
+                            in_kuzu_src,
+                            in_graph_tgt,
+                            in_kuzu_tgt,
+                        )
+                    continue
+                key = (edge.source_id, edge.target_id, edge.type.value)
+                existing = deduped.get(key)
+                if existing is None or edge.confidence > existing.confidence:
+                    deduped[key] = edge
+
+            if dangling_count:
+                logger.warning("Delta: filtered %d dangling edges (in-memory but not in KuzuDB)", dangling_count)
+
+            deduped_edges = list(deduped.values())
+            for i in range(0, len(deduped_edges), _BATCH_SIZE):
+                batch = deduped_edges[i : i + _BATCH_SIZE]
+                self._load_edge_batch(conn, batch)
+
+        t3 = time.time()
+        logger.info("Delta step 3 (COPY FROM %d edges, %d dangling filtered): %.1fs", len(deduped_edges), dangling_count if delta.added_edges else 0, t3 - t2)
+
+        # Step 4: Batch SET for metadata-only modifications (UNWIND per D-13)
+        if delta.modified_nodes:
+            updates = [{"id": n.id, "meta": json.dumps(n.metadata) if n.metadata else None} for n in delta.modified_nodes]
+            conn.execute(
+                "UNWIND $updates AS upd MATCH (n:CodeNode) WHERE n.id = upd.id SET n.metadata = upd.meta",
+                {"updates": updates},
+            )
+
+        t4 = time.time()
+        logger.info("Delta step 4 (UNWIND SET %d modified): %.1fs", len(delta.modified_nodes), t4 - t3)
+
+        logger.info(
+            "Delta applied in %.1fs: %d nodes removed, %d added, %d modified, %d edges added",
+            t4 - t0,
+            len(delta.removed_node_ids),
+            len(delta.added_nodes),
+            len(delta.modified_nodes),
+            len(deduped_edges),
+        )
+
+    def _sanity_check(self, graph: KnowledgeGraph) -> bool:
+        """Validate KuzuDB state matches in-memory graph via count + spot-check.
+
+        1. Count check: compare KuzuDB node count with graph.node_count
+        2. Spot-check: sample up to 50 random nodes and verify kind/name/file_path match
+
+        Returns:
+            True if count matches AND zero mismatches in spot-check.
+        """
+        conn = self._get_conn()
+
+        # Count check
+        result = conn.execute("MATCH (n:CodeNode) RETURN count(n)")
+        kuzu_count = result.get_all()[0][0]
+        if kuzu_count != graph.node_count:
+            logger.warning(
+                "Sanity check FAILED: KuzuDB has %d nodes, graph has %d",
+                kuzu_count,
+                graph.node_count,
+            )
+            return False
+
+        # Spot-check: sample up to 50 random nodes
+        all_ids = list(graph.node_ids())
+        sample_size = min(50, len(all_ids))
+        if sample_size == 0:
+            return True
+
+        sample_ids = random.sample(all_ids, sample_size)
+        mismatches = 0
+        for nid in sample_ids:
+            rows = conn.execute(
+                "MATCH (n:CodeNode) WHERE n.id = $id RETURN n.kind, n.name, n.file_path",
+                {"id": nid},
+            ).get_all()
+            if not rows:
+                logger.warning("Sanity check: node %s missing from KuzuDB", nid)
+                mismatches += 1
+                continue
+            kuzu_kind, kuzu_name, kuzu_file_path = rows[0]
+            graph_node = graph.get_node(nid)
+            if graph_node is None:
+                mismatches += 1
+                continue
+            if kuzu_kind != graph_node.kind.value:
+                logger.warning("Sanity check: node %s kind mismatch: %s vs %s", nid, kuzu_kind, graph_node.kind.value)
+                mismatches += 1
+            if kuzu_name != graph_node.name:
+                logger.warning("Sanity check: node %s name mismatch: %s vs %s", nid, kuzu_name, graph_node.name)
+                mismatches += 1
+            if kuzu_file_path != graph_node.file_path:
+                logger.warning("Sanity check: node %s file_path mismatch: %s vs %s", nid, kuzu_file_path, graph_node.file_path)
+                mismatches += 1
+
+        if mismatches > 0:
+            logger.warning("Sanity check FAILED: %d mismatches in %d spot-checked nodes", mismatches, sample_size)
+            return False
+
+        return True
 
     def _get_conn(self) -> kuzu.Connection:
         """Get the active connection, raising if not initialized."""

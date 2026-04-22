@@ -41,6 +41,7 @@ def analyze_types(
     graph: KnowledgeGraph,
     symbol_table: SymbolTable,
     repo_path: Path,
+    changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
     """Create USES_TYPE edges from function/method type annotations.
 
@@ -48,11 +49,13 @@ def analyze_types(
         graph: KnowledgeGraph with nodes + IMPORTS edges from Phases 2-4.
         symbol_table: SymbolTable mapping qualified_name -> Node.
         repo_path: Absolute path to the repository root.
+        changed_files: If provided, only create edges for functions in these files.
+            Unchanged files' type edges are preserved from the previous build.
 
     Returns:
         The same KnowledgeGraph enriched with USES_TYPE edges.
     """
-    # Build resolution indexes
+    # Build resolution indexes (always full — resolution targets can be anywhere)
     import_name_index = _build_import_name_index(graph)
     same_file_class_index = _build_same_file_class_index(graph)
     external_modules = _collect_existing_externals(graph)
@@ -63,8 +66,10 @@ def analyze_types(
 
     uses_type_count = 0
 
-    for node in graph.nodes():
+    for node in list(graph.iter_nodes()):  # snapshot: loop creates ExternalModule nodes
         if node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+            continue
+        if changed_files is not None and node.file_path not in changed_files:
             continue
         if node.start_line is None or node.end_line is None:
             continue
@@ -161,7 +166,7 @@ def _build_same_file_class_index(
 ) -> dict[tuple[str, str], str]:
     """Build (file_path, class_name) -> class_node_id for same-file resolution."""
     index: dict[tuple[str, str], str] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.CLASS:
             index[(node.file_path, node.name)] = node.id
     return index
@@ -172,7 +177,7 @@ def _collect_existing_externals(
 ) -> dict[str, Node]:
     """Collect existing ExternalModule nodes keyed by root package name."""
     externals: dict[str, Node] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.EXTERNAL_MODULE:
             parts = node.id.split(":", 2)
             if len(parts) >= 2:

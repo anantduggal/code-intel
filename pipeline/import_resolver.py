@@ -23,6 +23,10 @@ from pipeline.symbol_table import SymbolTable
 logger = logging.getLogger(__name__)
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
+_MODULE_PARSER = Parser(PY_LANGUAGE)
+
+# Type alias for pre-computed re-export map: {module_path: {exported_name: resolved_qualified_name}}
+ReExportMap = dict[str, dict[str, str]]
 
 
 @dataclass
@@ -30,7 +34,7 @@ class RawImport:
     """A single import extracted from a Python file."""
 
     source_file: str  # file path of the importing file
-    module_path: str  # dotted module path (e.g., "myapp.services.auth.session")
+    module_path: str  # dotted module path (e.g., "shop_app.os.clients.example.memory")
     imported_names: list[tuple[str, str | None]]  # (name, alias) pairs; alias is None if no alias
     import_style: str  # "import", "from_import", or "relative"
     is_relative: bool  # True if starts with dots
@@ -48,6 +52,7 @@ def resolve_imports(
     graph: KnowledgeGraph,
     symbol_table: SymbolTable,
     repo_path: Path,
+    changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
     """Resolve imports across all Python files and add IMPORTS edges.
 
@@ -68,13 +73,33 @@ def resolve_imports(
     suffix_index = _build_suffix_index(file_index)
     root_packages = _build_root_packages(graph)
 
+    # Pass 1a: build re-export map (replaces per-import _follow_reexport I/O)
+    reexport_map = _build_reexport_map(graph, file_index, symbol_table, repo_path)
+    logger.info(
+        "ReExportMap: %d packages with %d total re-exports",
+        len(reexport_map),
+        sum(len(v) for v in reexport_map.values()),
+    )
+
     # Pass 1b: extract raw imports from all files
+    # Prefer pre-cached metadata from parser (no file re-read); fall back to disk
     all_imports: list[RawImport] = []
-    for node in graph.nodes():
+    cache_hits = 0
+    for node in graph.iter_nodes():
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
-        imports = _extract_imports_from_file(node.file_path, repo_path)
+        if changed_files is not None and node.file_path not in changed_files:
+            continue
+        if node.metadata and "py_imports" in node.metadata:
+            imports = _build_raw_imports_from_metadata(node.file_path, node.metadata["py_imports"])
+            cache_hits += 1
+        else:
+            imports = _extract_imports_from_file(node.file_path, repo_path)
         all_imports.extend(imports)
+    logger.info(
+        "Import extraction: %d files from metadata cache, %d from disk, %d total imports",
+        cache_hits, len(all_imports) - cache_hits, len(all_imports),
+    )
 
     # Pass 2: resolve each import
     external_modules: dict[str, Node] = {}
@@ -90,6 +115,7 @@ def resolve_imports(
             external_modules,
             graph,
             repo_path,
+            reexport_map,
         )
         for edge in edges:
             graph.add_edge(edge)
@@ -105,11 +131,11 @@ def resolve_imports(
 def _build_file_index(graph: KnowledgeGraph) -> dict[str, str]:
     """Build module_path -> file_path index from File nodes.
 
-    'myapp.services.auth.session' -> 'myapp/services/auth/session.py'
+    'shop_app.os.clients.example.memory' -> 'shop_app/os/clients/example/memory.py'
     'core.knowledge' -> 'core/knowledge/__init__.py'
     """
     index: dict[str, str] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
         module_path = _file_to_module(node.file_path)
@@ -135,16 +161,127 @@ def _build_suffix_index(file_index: dict[str, str]) -> dict[str, list[str]]:
 def _build_root_packages(graph: KnowledgeGraph) -> set[str]:
     """Build set of root-level package names that exist in the repo."""
     roots: set[str] = set()
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.FOLDER:
             parts = node.file_path.split("/")
             if len(parts) == 1:
                 roots.add(parts[0])
     # Also add top-level Python files as root modules
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and "/" not in node.file_path and node.file_path.endswith(".py"):
             roots.add(node.file_path.removesuffix(".py"))
     return roots
+
+
+# ---------------------------------------------------------------------------
+# ReExportMap builder
+# ---------------------------------------------------------------------------
+
+
+def _build_reexport_map(
+    graph: KnowledgeGraph,
+    file_index: dict[str, str],
+    symbol_table: SymbolTable,
+    repo_path: Path,
+) -> ReExportMap:
+    """Pre-compute a map of re-exported names from __init__.py files.
+
+    Multi-pass fixed-point (up to 3 passes, matching _follow_reexport depth=3 limit).
+    Each pass resolves exports that depend on packages resolved in previous passes.
+
+    Returns:
+        {module_path: {exported_name: resolved_qualified_name}}
+    """
+    # Collect all __init__.py modules
+    init_modules = {mod: fp for mod, fp in file_index.items() if fp.endswith("__init__.py")}
+
+    reexport_map: ReExportMap = {}
+    unresolved_modules = set(init_modules.keys())
+
+    for pass_num in range(3):
+        progress = False
+        still_unresolved: set[str] = set()
+
+        for module_path in unresolved_modules:
+            file_path = init_modules[module_path]
+            exports = _parse_init_exports(
+                file_path, module_path, file_index, symbol_table, reexport_map, repo_path, _MODULE_PARSER
+            )
+            if exports:
+                if module_path in reexport_map:
+                    # Merge new exports into existing
+                    prev_count = len(reexport_map[module_path])
+                    reexport_map[module_path].update(exports)
+                    if len(reexport_map[module_path]) > prev_count:
+                        progress = True
+                else:
+                    reexport_map[module_path] = exports
+                    progress = True
+            else:
+                still_unresolved.add(module_path)
+
+        unresolved_modules = still_unresolved
+        if not progress:
+            break  # Fixed point reached
+
+    return reexport_map
+
+
+def _parse_init_exports(
+    file_path: str,
+    module_path: str,
+    file_index: dict[str, str],
+    symbol_table: SymbolTable,
+    existing_map: ReExportMap,
+    repo_path: Path,
+    parser: Parser,
+) -> dict[str, str] | None:
+    """Parse an __init__.py and resolve its re-exported names.
+
+    For each `from X import Y` statement, tries to resolve Y via:
+    1. Direct symbol_table lookup (module:name)
+    2. Existing reexport_map lookup (for multi-hop chains)
+
+    Returns:
+        {name: qualified_name} or None if nothing resolved.
+    """
+    try:
+        source = (repo_path / file_path).read_bytes()
+    except OSError:
+        return None
+
+    tree = parser.parse(source)
+    if tree.root_node.has_error:
+        return None
+
+    exports: dict[str, str] = {}
+    for child in tree.root_node.children:
+        if child.type != "import_from_statement":
+            continue
+
+        raw = _parse_import_from_statement(child, file_path)
+        if raw is None:
+            continue
+
+        # Resolve the import source module
+        if raw.is_relative:
+            resolved = _resolve_relative_import(file_path, raw.dot_count, raw.module_path or None)
+        else:
+            resolved = raw.module_path
+
+        for name, _alias in raw.imported_names:
+            # Try direct symbol table lookup
+            candidate = f"{resolved}:{name}"
+            target = symbol_table.get(candidate)
+            if target and target.qualified_name:
+                exports[name] = target.qualified_name
+                continue
+
+            # Try multi-hop via existing map
+            if resolved in existing_map and name in existing_map[resolved]:
+                exports[name] = existing_map[resolved][name]
+
+    return exports if exports else None
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +325,35 @@ def _directory_distance(file_a: str, file_b: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Import extraction (tree-sitter)
+# Import metadata deserialization (from parser cache)
+# ---------------------------------------------------------------------------
+
+
+def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> list[RawImport]:
+    """Convert cached import metadata dicts back into RawImport objects.
+
+    The parser stores imports as serializable dicts on File node metadata.
+    This reconstructs the same RawImport objects that _extract_imports_from_file would produce.
+    """
+    results: list[RawImport] = []
+    for rec in py_imports:
+        results.append(
+            RawImport(
+                source_file=file_path,
+                module_path=rec["module_path"],
+                imported_names=[(n[0], n[1] if len(n) > 1 else None) for n in rec.get("names", [])],
+                import_style=rec.get("style", "import"),
+                is_relative=rec.get("is_relative", False),
+                dot_count=rec.get("dot_count", 0),
+                is_star=rec.get("is_star", False),
+                line=rec.get("line", 0),
+            )
+        )
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Import extraction (tree-sitter) -- fallback when metadata not cached
 # ---------------------------------------------------------------------------
 
 
@@ -199,8 +364,7 @@ def _extract_imports_from_file(file_path: str, repo_path: Path) -> list[RawImpor
     except OSError:
         return []
 
-    parser = Parser(PY_LANGUAGE)
-    tree = parser.parse(source)
+    tree = _MODULE_PARSER.parse(source)
 
     if tree.root_node.has_error:
         return []
@@ -394,6 +558,7 @@ def _resolve_import(
     external_modules: dict[str, Node],
     graph: KnowledgeGraph,
     repo_path: Path,
+    reexport_map: ReExportMap | None = None,
 ) -> list[Edge]:
     """Resolve a single RawImport into IMPORTS edges."""
     edges: list[Edge] = []
@@ -510,6 +675,7 @@ def _resolve_import(
             suffix_index,
             symbol_table,
             repo_path,
+            reexport_map or {},
         )
         if edge:
             edges.append(edge)
@@ -528,6 +694,7 @@ def _resolve_imported_name(
     suffix_index: dict[str, list[str]],
     symbol_table: SymbolTable,
     repo_path: Path,
+    reexport_map: ReExportMap | None = None,
 ) -> Edge | None:
     """Resolve a single imported name from a from-import to an Edge."""
     # Tier 1: exact match in symbol table
@@ -547,23 +714,26 @@ def _resolve_imported_name(
             },
         )
 
-    # Tier 2: re-export chain following
+    # Tier 2: re-export via pre-computed map (replaces per-import _follow_reexport I/O)
+    _reexport_map = reexport_map or {}
     target_file = _resolve_module_path(resolved_module, file_index)
     if target_file and target_file.endswith("__init__.py"):
-        reexport_node = _follow_reexport(name, resolved_module, file_index, symbol_table, repo_path)
-        if reexport_node:
-            return Edge(
-                source_id=source_node_id,
-                target_id=reexport_node.id,
-                type=EdgeType.IMPORTS,
-                confidence=0.8,
-                metadata={
-                    "import_style": import_style,
-                    "import_path": imp.module_path if imp.module_path else resolved_module,
-                    "is_reexport": True,
-                    "alias": alias,
-                },
-            )
+        if resolved_module in _reexport_map and name in _reexport_map[resolved_module]:
+            target_qname = _reexport_map[resolved_module][name]
+            target = symbol_table.get(target_qname)
+            if target:
+                return Edge(
+                    source_id=source_node_id,
+                    target_id=target.id,
+                    type=EdgeType.IMPORTS,
+                    confidence=0.8,
+                    metadata={
+                        "import_style": import_style,
+                        "import_path": imp.module_path if imp.module_path else resolved_module,
+                        "is_reexport": True,
+                        "alias": alias,
+                    },
+                )
 
     # Tier 2b: check if imported name is a submodule (from pkg import submod)
     submodule_path = f"{resolved_module}.{name}"
@@ -583,21 +753,32 @@ def _resolve_imported_name(
             },
         )
 
-    # Tier 3: suffix matching in symbol table (ambiguous)
-    for qname, node in symbol_table.items():
-        if qname.endswith(f":{name}"):
-            return Edge(
-                source_id=source_node_id,
-                target_id=node.id,
-                type=EdgeType.IMPORTS,
-                confidence=0.5,
-                metadata={
-                    "import_style": import_style,
-                    "import_path": imp.module_path if imp.module_path else resolved_module,
-                    "is_reexport": False,
-                    "alias": alias,
-                },
+    # Tier 3: O(1) bare-name lookup via reverse index (replaces linear scan)
+    candidates = symbol_table.get_by_name(name)
+    if candidates:
+        if len(candidates) == 1:
+            target = candidates[0]
+        else:
+            # Nearest-file disambiguation with alphabetical tiebreak (per D-15)
+            target = min(
+                candidates,
+                key=lambda n: (
+                    _directory_distance(imp.source_file, n.file_path),
+                    n.qualified_name or "",
+                ),
             )
+        return Edge(
+            source_id=source_node_id,
+            target_id=target.id,
+            type=EdgeType.IMPORTS,
+            confidence=0.5,
+            metadata={
+                "import_style": import_style,
+                "import_path": imp.module_path if imp.module_path else resolved_module,
+                "is_reexport": False,
+                "alias": alias,
+            },
+        )
 
     # Fallback: if module resolves to a file, point to the File node
     if target_file:

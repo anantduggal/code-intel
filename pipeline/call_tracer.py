@@ -49,6 +49,7 @@ class RawCall:
     call_name: str  # Resolved callable name
     call_line: int  # 1-indexed source line
     call_type: str  # "simple", "self_method", "self_attr_method", "attribute"
+    arg_count: int  # Number of arguments at the call site
     receiver: str | None  # For attribute calls: object name
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
     enclosing_class_id: str | None  # If inside a method, the class node ID
@@ -63,6 +64,7 @@ def trace_calls(
     graph: KnowledgeGraph,
     symbol_table: SymbolTable,
     repo_path: Path,
+    changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
     """Extract call expressions and create CALLS edges.
 
@@ -84,8 +86,10 @@ def trace_calls(
     parser = Parser(PY_LANGUAGE)
     raw_calls: list[RawCall] = []
 
-    for file_node in graph.nodes():
+    for file_node in graph.iter_nodes():
         if file_node.kind != NodeKind.FILE or not file_node.file_path.endswith(".py"):
+            continue
+        if changed_files is not None and file_node.file_path not in changed_files:
             continue
         calls = _extract_calls_from_file(file_node.file_path, graph, repo_path, parser)
         raw_calls.extend(calls)
@@ -145,7 +149,7 @@ def _build_same_file_index(
 ) -> dict[tuple[str, str], str]:
     """Build (file_path, symbol_name) -> node_id for same-file resolution."""
     index: dict[tuple[str, str], str] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD):
             index[(node.file_path, node.name)] = node.id
     return index
@@ -200,7 +204,7 @@ def _build_name_to_nodes_index(
 ) -> dict[str, list[Node]]:
     """Build symbol_name -> [Node] for tier 4 global fuzzy matching."""
     index: dict[str, list[Node]] = {}
-    for node in graph.nodes():
+    for node in graph.iter_nodes():
         if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD):
             index.setdefault(node.name, []).append(node)
     return index
@@ -352,6 +356,31 @@ def _extract_decorator_calls(
             pass
 
 
+def _count_call_args(call_node: Any) -> int:
+    """Count arguments in a call expression from tree-sitter AST."""
+    args_node = call_node.child_by_field_name("arguments")
+    if args_node is None:
+        return 0
+    return len(args_node.named_children)
+
+
+def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
+    """Build standard metadata dict for a CALLS edge.
+
+    Centralizes metadata construction so all resolution tiers produce
+    consistent fields: call_line, resolution_tier, call_type, arg_count,
+    is_method, source_line.
+    """
+    return {
+        "call_line": call.call_line,
+        "resolution_tier": resolution_tier,
+        "call_type": call.call_type,
+        "arg_count": call.arg_count,
+        "is_method": call.call_type != "simple",
+        "source_line": call.call_line,
+    }
+
+
 def _parse_call_node(
     call_node: Any,
     source_node_id: str,
@@ -363,6 +392,7 @@ def _parse_call_node(
     if func_node is None:
         return None
     call_line = call_node.start_point[0] + 1
+    arg_count = _count_call_args(call_node)
 
     if func_node.type == "identifier":
         # Simple call: foo()
@@ -373,6 +403,7 @@ def _parse_call_node(
             call_name=name,
             call_line=call_line,
             call_type="simple",
+            arg_count=arg_count,
             receiver=None,
             attr_chain=None,
             enclosing_class_id=enclosing_class_id,
@@ -398,6 +429,7 @@ def _parse_call_node(
                 call_name=method_name,
                 call_line=call_line,
                 call_type="self_method",
+                arg_count=arg_count,
                 receiver="self",
                 attr_chain=None,
                 enclosing_class_id=enclosing_class_id,
@@ -415,6 +447,7 @@ def _parse_call_node(
                     call_name=method_name,
                     call_line=call_line,
                     call_type="self_attr_method",
+                    arg_count=arg_count,
                     receiver="self",
                     attr_chain=[attr_name, method_name],
                     enclosing_class_id=enclosing_class_id,
@@ -429,6 +462,7 @@ def _parse_call_node(
                 call_name=method_name,
                 call_line=call_line,
                 call_type="attribute",
+                arg_count=arg_count,
                 receiver=receiver_name,
                 attr_chain=None,
                 enclosing_class_id=enclosing_class_id,
@@ -511,7 +545,7 @@ def _resolve_tier1(
         target_id=target_id,
         type=EdgeType.CALLS,
         confidence=1.0,
-        metadata={"call_line": call.call_line, "resolution_tier": "same_file"},
+        metadata=_build_edge_metadata(call, "same_file"),
     )
 
 
@@ -529,10 +563,7 @@ def _resolve_tier2(
                 target_id=target_id,
                 type=EdgeType.CALLS,
                 confidence=1.0,
-                metadata={
-                    "call_line": call.call_line,
-                    "resolution_tier": "import_resolved",
-                },
+                metadata=_build_edge_metadata(call, "import_resolved"),
             )
 
     # For attribute calls: receiver.method() where receiver is an imported name
@@ -547,10 +578,7 @@ def _resolve_tier2(
                     target_id=method_id,
                     type=EdgeType.CALLS,
                     confidence=1.0,
-                    metadata={
-                        "call_line": call.call_line,
-                        "resolution_tier": "import_resolved",
-                    },
+                    metadata=_build_edge_metadata(call, "import_resolved"),
                 )
 
     return None
@@ -573,10 +601,7 @@ def _resolve_tier3(
                 target_id=method_id,
                 type=EdgeType.CALLS,
                 confidence=0.8,
-                metadata={
-                    "call_line": call.call_line,
-                    "resolution_tier": "receiver_method",
-                },
+                metadata=_build_edge_metadata(call, "receiver_method"),
             )
 
     # self.client.method() -- resolve self.client's type, then look up method
@@ -600,10 +625,7 @@ def _resolve_tier3(
                     target_id=method_id,
                     type=EdgeType.CALLS,
                     confidence=0.8,
-                    metadata={
-                        "call_line": call.call_line,
-                        "resolution_tier": "receiver_method",
-                    },
+                    metadata=_build_edge_metadata(call, "receiver_method"),
                 )
 
     # attribute calls where receiver was imported: obj.method() where obj is an
@@ -717,10 +739,7 @@ def _resolve_tier4(
             target_id=candidates[0].id,
             type=EdgeType.CALLS,
             confidence=0.5,
-            metadata={
-                "call_line": call.call_line,
-                "resolution_tier": "global_fuzzy",
-            },
+            metadata=_build_edge_metadata(call, "global_fuzzy"),
         )
 
     # Multiple candidates: pick closest by directory distance
@@ -740,10 +759,7 @@ def _resolve_tier4(
         target_id=scored[0].id,
         type=EdgeType.CALLS,
         confidence=0.5,
-        metadata={
-            "call_line": call.call_line,
-            "resolution_tier": "global_fuzzy",
-        },
+        metadata=_build_edge_metadata(call, "global_fuzzy"),
     )
 
 

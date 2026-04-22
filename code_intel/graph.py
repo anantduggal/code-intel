@@ -1,13 +1,19 @@
-"""In-memory knowledge graph used as the accumulator during pipeline execution.
+from __future__ import annotations
 
-All pipeline stages write into a single ``KnowledgeGraph`` instance. After all
-stages complete, the graph is flushed to KuzuDB via ``KuzuAdapter.bulk_load()``.
-"""
-
+import hashlib
+import json
+import os
+import pickle
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from code_intel.constants import EdgeType
-from code_intel.models import Edge, Node
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.models import Edge, GraphDelta, Node
+
+if TYPE_CHECKING:
+    from pipeline.symbol_table import SymbolTable
 
 
 @dataclass
@@ -42,12 +48,24 @@ class KnowledgeGraph:
             result = [e for e in result if e.source_id == source_id]
         return result
 
+    def iter_nodes(self) -> Iterable[Node]:
+        """Iterate nodes without copying. Use in read-only loops."""
+        return self._nodes.values()
+
+    def iter_edges(self) -> Iterator[Edge]:
+        """Iterate edges without copying."""
+        return iter(self._edges)
+
+    def node_ids(self) -> set[str]:
+        """Return the set of all node IDs (O(1) membership test)."""
+        return set(self._nodes.keys())
+
     def nodes(self) -> list[Node]:
-        """Return all nodes as a list."""
+        """Return all nodes as a new list (snapshot). Prefer iter_nodes() for loops."""
         return list(self._nodes.values())
 
     def edges(self) -> list[Edge]:
-        """Return all edges as a list."""
+        """Return all edges as a new list (snapshot). Prefer iter_edges() for loops."""
         return list(self._edges)
 
     @property
@@ -59,3 +77,196 @@ class KnowledgeGraph:
     def edge_count(self) -> int:
         """Number of edges in the graph."""
         return len(self._edges)
+
+    # ------------------------------------------------------------------
+    # Graph mutation (Phase 46 — incremental pipeline)
+    # ------------------------------------------------------------------
+
+    def remove_nodes_for_files(self, file_paths: set[str]) -> list[str]:
+        """Remove all nodes whose file_path is in file_paths. Returns removed node IDs."""
+        removed_ids: list[str] = []
+        for nid in list(self._nodes.keys()):
+            if self._nodes[nid].file_path in file_paths:
+                removed_ids.append(nid)
+                del self._nodes[nid]
+        return removed_ids
+
+    def remove_edges_for_sources(self, source_ids: set[str]) -> int:
+        """Remove all edges whose source_id is in source_ids. Returns count removed."""
+        before = len(self._edges)
+        self._edges = [e for e in self._edges if e.source_id not in source_ids]
+        return before - len(self._edges)
+
+    def remove_edges_for_targets(self, target_ids: set[str]) -> int:
+        """Remove all edges whose target_id is in target_ids. Returns count removed."""
+        before = len(self._edges)
+        self._edges = [e for e in self._edges if e.target_id not in target_ids]
+        return before - len(self._edges)
+
+    def get_members_by_community(self) -> dict[str, frozenset[str]]:
+        """Build mapping of community node ID → frozenset of member symbol IDs.
+
+        Reads existing MEMBER_OF edges to reconstruct community membership.
+        Used by membership-aware detect_communities to avoid duplicates.
+        """
+        from code_intel.constants import EdgeType
+
+        community_members: dict[str, set[str]] = {}
+        for edge in self._edges:
+            if edge.type == EdgeType.MEMBER_OF:
+                community_members.setdefault(edge.target_id, set()).add(edge.source_id)
+        return {cid: frozenset(members) for cid, members in community_members.items()}
+
+    def remove_community(self, community_id: str) -> None:
+        """Remove a community node and all its MEMBER_OF edges."""
+        from code_intel.constants import EdgeType
+
+        self._nodes.pop(community_id, None)
+        self._edges = [
+            e for e in self._edges
+            if not (e.target_id == community_id and e.type == EdgeType.MEMBER_OF)
+        ]
+
+    # ------------------------------------------------------------------
+    # Delta computation (Phase 45)
+    # ------------------------------------------------------------------
+
+    def diff(self, old: KnowledgeGraph, changed_files: set[str] | None = None) -> GraphDelta:
+        """Compute structural diff between this (new) graph and an old graph.
+
+        Args:
+            old: Previous graph snapshot.
+            changed_files: Files that changed between builds. Nodes in these files
+                are treated as remove+add (D-11: no field-level comparison).
+
+        Returns:
+            GraphDelta with all classification lists populated.
+        """
+        old_ids = old.node_ids()
+        new_ids = self.node_ids()
+        changed_files = changed_files or set()
+
+        # Pure additions and removals
+        added_ids = new_ids - old_ids
+        removed_ids = old_ids - new_ids
+
+        # Changed-file nodes (D-11): nodes in both graphs whose file changed
+        # are treated as delete + reinsert
+        changed_file_ids: set[str] = set()
+        common_ids = old_ids & new_ids
+        for nid in common_ids:
+            old_node = old.get_node(nid)
+            if old_node and old_node.file_path in changed_files:
+                changed_file_ids.add(nid)
+
+        # Merge changed-file nodes into added/removed sets
+        effective_removed_ids = removed_ids | changed_file_ids
+        effective_added_ids = added_ids | changed_file_ids
+
+        # Modified metadata (D-12, D-13): same file, different metadata
+        modified_nodes: list[Node] = []
+        stable_ids = common_ids - changed_file_ids
+        for nid in stable_ids:
+            old_node = old.get_node(nid)
+            new_node = self.get_node(nid)
+            if old_node and new_node:
+                old_meta = json.dumps(old_node.metadata, sort_keys=True)
+                new_meta = json.dumps(new_node.metadata, sort_keys=True)
+                if old_meta != new_meta:
+                    modified_nodes.append(new_node)
+
+        # Build added_nodes list
+        added_nodes = [self.get_node(nid) for nid in effective_added_ids]
+        added_nodes = [n for n in added_nodes if n is not None]
+
+        # Edge delta (D-15)
+        old_edge_keys = {(e.source_id, e.target_id, e.type.value) for e in old.iter_edges()}
+
+        # Removed edges: old edges where source or target is in removed set
+        removed_edge_keys = [k for k in old_edge_keys if k[0] in effective_removed_ids or k[1] in effective_removed_ids]
+
+        # Added edges: new edges whose key is not in old OR whose source/target is in added set
+        added_edges: list[Edge] = []
+        for edge in self.iter_edges():
+            key = (edge.source_id, edge.target_id, edge.type.value)
+            if key not in old_edge_keys or edge.source_id in effective_added_ids or edge.target_id in effective_added_ids:
+                added_edges.append(edge)
+
+        edge_delta_count = len(added_edges) + len(removed_edge_keys)
+
+        # Entry point detection
+        entry_point_changed = False
+        for node in added_nodes:
+            if node.kind == NodeKind.ENDPOINT:
+                entry_point_changed = True
+                break
+        if not entry_point_changed:
+            for nid in effective_removed_ids:
+                old_node = old.get_node(nid)
+                if old_node and old_node.kind == NodeKind.ENDPOINT:
+                    entry_point_changed = True
+                    break
+
+        return GraphDelta(
+            added_nodes=added_nodes,
+            removed_node_ids=list(effective_removed_ids),
+            modified_nodes=modified_nodes,
+            added_edges=added_edges,
+            removed_edge_keys=removed_edge_keys,
+            edge_delta_count=edge_delta_count,
+            entry_point_changed=entry_point_changed,
+        )
+
+    # ------------------------------------------------------------------
+    # Pickle persistence (Phase 45)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def serialize(cls, graph: KnowledgeGraph, symbol_table: SymbolTable, path: Path) -> str:
+        """Serialize (graph, symbol_table) to a pickle file with atomic write.
+
+        Writes to a .tmp file first, computes SHA-256 checksum, then renames
+        atomically (D-08) to prevent corruption on crash.
+
+        Args:
+            graph: The knowledge graph to persist.
+            symbol_table: The symbol table to persist alongside the graph.
+            path: Destination path for the pickle file.
+
+        Returns:
+            SHA-256 hex digest of the written file.
+        """
+        tmp_path = str(path) + ".tmp"
+
+        with open(tmp_path, "wb") as f:
+            pickle.dump((graph, symbol_table), f, protocol=5)
+
+        # Compute SHA-256 checksum
+        h = hashlib.sha256()
+        with open(tmp_path, "rb") as f:
+            while chunk := f.read(8192):
+                h.update(chunk)
+        checksum = h.hexdigest()
+
+        # Atomic rename
+        os.rename(tmp_path, str(path))
+
+        return checksum
+
+    @classmethod
+    def deserialize(cls, path: Path) -> tuple[KnowledgeGraph, SymbolTable]:
+        """Deserialize (graph, symbol_table) from a pickle file.
+
+        Does NOT catch exceptions -- caller handles fallback to full rebuild (D-19).
+
+        Args:
+            path: Path to the pickle file.
+
+        Returns:
+            Tuple of (KnowledgeGraph, SymbolTable).
+
+        Raises:
+            FileNotFoundError: If path does not exist.
+        """
+        with open(path, "rb") as f:
+            return pickle.load(f)  # noqa: S301 — trusted local file

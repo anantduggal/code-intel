@@ -7,19 +7,15 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from code_intel.config import (
-    INTENT_EMBEDDING_MODEL,
-    PINECONE_INDEX,
-    RERANKER_MODEL,
-)
-
 # ---------------------------------------------------------------------------
 # Pinecone configuration
 # ---------------------------------------------------------------------------
 
+PINECONE_INDEX = "code-intel"
 PINECONE_NAMESPACE = "intent"
 BATCH_SIZE = 96
-EMBEDDING_MODEL = INTENT_EMBEDDING_MODEL
+RERANKER_MODEL = "bge-reranker-v2-m3"
+EMBEDDING_MODEL = "llama-text-embed-v2"
 
 # ---------------------------------------------------------------------------
 # Metadata size limits (Pinecone: 40KB flat JSON per record)

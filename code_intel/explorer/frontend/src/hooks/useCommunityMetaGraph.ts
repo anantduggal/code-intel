@@ -77,13 +77,13 @@ function parseMetadata(raw: unknown): RawMetadata {
 // ---------------------------------------------------------------------------
 
 const MOCK_COMMUNITIES: CommunityMetaNode[] = [
-  { id: "community:0:Community", name: "API Handlers", memberCount: 47, intent: "HTTP request handling and validation", topSymbols: ["handle_request", "validate_input", "send_response"], directories: ["src/api/", "src/routes/"] },
-  { id: "community:1:Community", name: "Data Pipeline", memberCount: 63, intent: "Data processing and transformation pipeline", topSymbols: ["process_data", "encode_frame", "merge_results"], directories: ["src/services/", "lib/processing/"] },
-  { id: "community:2:Community", name: "Database Layer", memberCount: 91, intent: "Database access objects and session management", topSymbols: ["SessionDAO", "query_builder", "migrate_schema"], directories: ["src/db/", "src/models/"] },
-  { id: "community:3:Community", name: "Authentication", memberCount: 32, intent: "User authentication and authorization", topSymbols: ["verify_token", "create_session", "check_permissions"], directories: ["src/auth/", "src/middleware/"] },
-  { id: "community:4:Community", name: "Core Engine", memberCount: 55, intent: "Core engine processing and rendering", topSymbols: ["run_engine", "render_output", "apply_transform"], directories: ["src/engine/", "lib/rendering/"] },
-  { id: "community:5:Community", name: "Workflow Orchestration", memberCount: 78, intent: "Distributed workflow orchestration", topSymbols: ["MainWorkflow", "ProcessActivity", "retry_policy"], directories: ["src/workflows/", "src/activities/"] },
-  { id: "community:6:Community", name: "Storage & Cache", memberCount: 28, intent: "Object storage and caching layer", topSymbols: ["upload_to_s3", "get_cached", "invalidate_cache"], directories: ["src/storage/", "src/cache/"] },
+  { id: "community:0:Community", name: "API Handlers", memberCount: 47, intent: "HTTP request handling and validation", topSymbols: ["handle_request", "validate_input", "send_response"], directories: ["example/services/api/", "app/api/"] },
+  { id: "community:1:Community", name: "Invoice Pipeline", memberCount: 63, intent: "Invoice processing and encoding pipeline", topSymbols: ["process_invoice", "encode_frame", "merge_audio"], directories: ["example/services/invoice/", "lib/media_pipeline/"] },
+  { id: "community:2:Community", name: "Database Layer", memberCount: 91, intent: "Database access objects and session management", topSymbols: ["SessionDAO", "query_builder", "migrate_schema"], directories: ["db/depot/", "core/db/"] },
+  { id: "community:3:Community", name: "Authentication", memberCount: 32, intent: "User authentication and authorization", topSymbols: ["verify_token", "create_session", "check_permissions"], directories: ["example/services/auth/", "core/auth/"] },
+  { id: "community:4:Community", name: "Widget Engine", memberCount: 55, intent: "Widget generation and facial rendering", topSymbols: ["generate_widget", "render_face", "apply_expression"], directories: ["example/services/widget/", "lib/image_rendering/"] },
+  { id: "community:5:Community", name: "Temporal Workflows", memberCount: 78, intent: "Distributed workflow orchestration with Temporal", topSymbols: ["InvoiceWorkflow", "TranslationActivity", "retry_policy"], directories: ["example/temporal/workflows/", "example/temporal/activities/"] },
+  { id: "community:6:Community", name: "Storage & Cache", memberCount: 28, intent: "S3 storage operations and Redis caching layer", topSymbols: ["upload_to_s3", "get_cached", "invalidate_cache"], directories: ["core/storage/", "core/cache/"] },
 ];
 
 const MOCK_INTER_EDGES: Array<{ source: string; target: string; weight: number }> = [

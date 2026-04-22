@@ -28,10 +28,169 @@ _NODE_PROPERTIES = (
     "start_line INT64, end_line INT64, docstring STRING, size_bytes INT64, "
     "line_count INT64, qualified_name STRING, decorators STRING, "
     "parameters STRING, is_async BOOLEAN, is_test BOOLEAN, "
-    "source STRING, metadata STRING"
+    "source STRING, repo STRING, metadata STRING"
 )
 
 _EDGE_PROPERTIES = "type STRING, confidence DOUBLE, metadata STRING"
+
+_EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
+    "CONTAINS": (
+        "File/folder structural containment",
+        "Created by file_walker during directory traversal",
+        "Always 1.0",
+    ),
+    "DEFINES": (
+        "File defines a symbol (Function, Class, Method, Constant)",
+        "Created by parser during AST symbol extraction",
+        "Always 1.0",
+    ),
+    "IMPORTS": (
+        "Module/symbol import statement",
+        "Created by import_resolver with 4-tier resolution",
+        "1.0 direct resolved | 0.8 re-export/alias | 0.5 fuzzy match",
+    ),
+    "CALLS": (
+        "Function/method invocation",
+        "Created by call_tracer from AST call-expression analysis",
+        "1.0 same-file/import-resolved | 0.8 receiver method | 0.5 global fuzzy",
+    ),
+    "EXTENDS": (
+        "Class inheritance (concrete base class)",
+        "Created by heritage analyzer from class definitions",
+        "Always 1.0",
+    ),
+    "IMPLEMENTS": (
+        "Protocol/interface implementation",
+        "Created by heritage analyzer for Protocol bases only",
+        "Always 1.0",
+    ),
+    "USES_TYPE": (
+        "Type annotation reference in function/method signatures",
+        "Created by type_analyzer from parameter and return annotations",
+        "Always 1.0",
+    ),
+    "MEMBER_OF": (
+        "Symbol belongs to a detected community cluster",
+        "Created by community detector using Louvain algorithm",
+        "Always 1.0",
+    ),
+    "STEP_IN_PROCESS": (
+        "Symbol is a step in an entry-point-to-handler process",
+        "Created by process_detector via BFS from entry points",
+        "Always 1.0",
+    ),
+    "COUPLED_WITH": (
+        "Symbols frequently change together in git history",
+        "Created by coupling analyzer from git co-change analysis",
+        "Variable (Jaccard similarity 0.0-1.0)",
+    ),
+    "ROUTES_TO": (
+        "HTTP/RPC endpoint routes to handler function",
+        "Created by entry_points from decorator pattern matching (FastAPI, Temporal, Ray Serve)",
+        "Always 1.0",
+    ),
+    "RENDERS": (
+        "React component renders a child component in JSX",
+        "Created by ts_parser from JSX tree analysis (Phase 37)",
+        "Always 1.0",
+    ),
+    "USES_HOOK": (
+        "React component or hook calls a custom hook",
+        "Created by ts_parser from hook call expression analysis (Phase 37)",
+        "Always 1.0",
+    ),
+    "GATES": (
+        "Feature flag gates a component/hook/function (controls what code runs when flag is on/off)",
+        "Created by feature_flag_detector from useFeatureFlag/FlagExperiment call analysis (Phase 39)",
+        "Always 1.0",
+    ),
+    "SAME_FLAG": (
+        "Cross-repo link between FeatureFlag node and BE FlagExperiment enum class",
+        "Created by feature_flag_detector when same flag key exists on both FE and BE (Phase 39)",
+        "Always 1.0",
+    ),
+    "CALLS_ENDPOINT": (
+        "FE API call targets a BE endpoint (request.get/post -> FastAPI/Flask route handler)",
+        "Created by api_client_mapper from FE request.* call analysis matched to BE Endpoint nodes (Phase 40)",
+        "0.95 static URL, 0.85 template URL",
+    ),
+}
+
+_EXAMPLE_QUERIES: list[tuple[str, str]] = [
+    ("Find by name", "MATCH (n:CodeNode) WHERE n.name = $name RETURN n.id, n.kind, n.file_path"),
+    ("Find by kind", "MATCH (n:CodeNode) WHERE n.kind = 'Function' RETURN n.id, n.name LIMIT 10"),
+    ("Filter by repo", "MATCH (n:CodeNode) WHERE n.repo = 'fe' RETURN n.id, n.name, n.kind LIMIT 10"),
+    ("Direct callers", "MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id = $id AND r.type = 'CALLS' RETURN caller.id, caller.name, r.confidence"),
+    ("2-hop call chain", "MATCH (a)-[r1:CodeRelation]->(b)-[r2:CodeRelation]->(n) WHERE n.id = $id AND r1.type = 'CALLS' AND r2.type = 'CALLS' RETURN a.id, a.name, r1.confidence * r2.confidence AS cumulative_conf"),
+    ("Filter by call metadata", "MATCH ()-[r:CodeRelation]->(n) WHERE r.type = 'CALLS' AND r.metadata CONTAINS '\"is_method\":true' RETURN n.id, n.name"),
+    ("Entry point trace", "MATCH (ep)-[r:CodeRelation]->(handler) WHERE r.type = 'ROUTES_TO' RETURN ep.id, ep.name, handler.id"),
+    ("Dead code check", "MATCH (n:CodeNode) WHERE n.metadata CONTAINS '\"dead_reason\"' RETURN n.id, n.name, n.kind"),
+    ("Heritage chain", "MATCH (child)-[r:CodeRelation]->(parent) WHERE r.type = 'EXTENDS' RETURN child.id, child.name, parent.id, parent.name"),
+]
+
+
+def _build_schema_markdown(adapter: KuzuAdapter) -> str:
+    """Build enriched graph schema markdown with semantics, counts, and examples.
+
+    Returns a structured markdown document covering node kinds, edge types
+    with semantic descriptions and confidence tiers, live counts, and
+    example Cypher queries.
+    """
+    # Live count queries
+    node_rows = adapter.query(
+        "MATCH (n:CodeNode) RETURN n.kind, count(n) ORDER BY count(n) DESC",
+    )
+    edge_rows = adapter.query(
+        "MATCH ()-[r:CodeRelation]->() RETURN r.type, count(r) ORDER BY count(r) DESC",
+    )
+
+    node_counts: dict[str, int] = {r[0]: int(r[1]) for r in node_rows} if node_rows else {}
+    edge_counts: dict[str, int] = {r[0]: int(r[1]) for r in edge_rows} if edge_rows else {}
+    total_nodes = sum(node_counts.values())
+    total_edges = sum(edge_counts.values())
+
+    lines: list[str] = ["# Graph Schema", ""]
+
+    # -- Nodes section --
+    lines.append(f"## Nodes (CodeNode) -- {total_nodes} total")
+    lines.append(f"Properties: {_NODE_PROPERTIES}")
+    lines.append("")
+    lines.append("### Node Kinds")
+    for kind in NodeKind:
+        count = node_counts.get(kind.value, 0)
+        lines.append(f"- {kind.value}: {count}")
+    lines.append("")
+
+    # -- Edges section --
+    lines.append(f"## Edges (CodeRelation) -- {total_edges} total")
+    lines.append(f"Properties: {_EDGE_PROPERTIES}")
+    lines.append("")
+    lines.append("### Edge Types")
+    for etype in EdgeType:
+        count = edge_counts.get(etype.value, 0)
+        meaning, source, confidence = _EDGE_SEMANTICS[etype.value]
+        lines.append(f"**{etype.value}** ({count})")
+        lines.append(f"  {meaning}")
+        lines.append(f"  {source}")
+        lines.append(f"  Confidence: {confidence}")
+    lines.append("")
+
+    # -- Example Queries section --
+    lines.append("## Example Queries")
+    for i, (title, cypher) in enumerate(_EXAMPLE_QUERIES, 1):
+        lines.append(f"**{i}. {title}**")
+        lines.append("```cypher")
+        lines.append(cypher)
+        lines.append("```")
+
+    return "\n".join(lines)
+
+
+def _build_context_markdown(adapter: KuzuAdapter, repo_name: str) -> str:
+    """Build trimmed context markdown with repo name only (counts moved to schema)."""
+    lines = ["# Repository Context", ""]
+    lines.append(f"**Repository:** {repo_name}")
+    return "\n".join(lines)
 
 
 def register_resources(
@@ -52,22 +211,7 @@ def register_resources(
     @mcp.resource("repo://schema")
     async def schema_resource() -> str:
         """Full graph schema: node types, edge types, and their properties."""
-        lines = ["# Graph Schema", ""]
-        lines.append("## Node: CodeNode")
-        lines.append(f"Properties: {_NODE_PROPERTIES}")
-        lines.append("")
-        lines.append("### Node Kinds")
-        for kind in NodeKind:
-            lines.append(f"- {kind.value}")
-        lines.append("")
-        lines.append("## Edge: CodeRelation")
-        lines.append("FROM CodeNode TO CodeNode")
-        lines.append(f"Properties: {_EDGE_PROPERTIES}")
-        lines.append("")
-        lines.append("### Edge Types")
-        for etype in EdgeType:
-            lines.append(f"- {etype.value}")
-        return "\n".join(lines)
+        return _build_schema_markdown(adapter)
 
     @mcp.resource("repo://communities")
     async def communities_resource() -> str:
@@ -177,36 +321,6 @@ def register_resources(
 
     @mcp.resource("repo://context")
     async def context_resource() -> str:
-        """Repository overview: symbol counts, edge counts, repo name."""
+        """Repository overview: repo name (counts moved to repo://schema)."""
         repo_name = Path(repo_path).name if repo_path else "unknown"
-
-        lines = ["# Repository Context", ""]
-        lines.append(f"**Repository:** {repo_name}")
-        lines.append("")
-
-        # Node counts by kind
-        node_rows = adapter.query(
-            "MATCH (n:CodeNode) RETURN n.kind, count(n) ORDER BY count(n) DESC",
-        )
-        if node_rows:
-            total_nodes = sum(int(r[1]) for r in node_rows)
-            lines.append(f"## Symbols ({total_nodes} total)")
-            for r in node_rows:
-                lines.append(f"- **{r[0]}:** {r[1]}")
-            lines.append("")
-
-        # Edge counts by type
-        edge_rows = adapter.query(
-            "MATCH ()-[r:CodeRelation]->() RETURN r.type, count(r) ORDER BY count(r) DESC",
-        )
-        if edge_rows:
-            total_edges = sum(int(r[1]) for r in edge_rows)
-            lines.append(f"## Relationships ({total_edges} total)")
-            for r in edge_rows:
-                lines.append(f"- **{r[0]}:** {r[1]}")
-            lines.append("")
-
-        if not node_rows and not edge_rows:
-            lines.append("No data in graph. Run the build pipeline first.")
-
-        return "\n".join(lines)
+        return _build_context_markdown(adapter, repo_name)

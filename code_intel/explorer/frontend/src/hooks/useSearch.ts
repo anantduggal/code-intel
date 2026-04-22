@@ -4,18 +4,18 @@ import { callTool } from "../mcp-client";
 
 /** Mock symbol data for fallback when MCP is not available. */
 const MOCK_SYMBOLS: SearchResult[] = [
-  { node_id: "src/api/handlers.py:handle_request:Function", name: "handle_request", kind: "Function", file_path: "src/api/handlers.py", score: 1.0 },
-  { node_id: "src/api/validation.py:validate_input:Function", name: "validate_input", kind: "Function", file_path: "src/api/validation.py", score: 0.9 },
-  { node_id: "src/services/pipeline.py:process_data:Function", name: "process_data", kind: "Function", file_path: "src/services/pipeline.py", score: 0.85 },
-  { node_id: "src/services/encoder.py:encode_frame:Function", name: "encode_frame", kind: "Function", file_path: "src/services/encoder.py", score: 0.8 },
-  { node_id: "src/db/session.py:SessionDAO:Class", name: "SessionDAO", kind: "Class", file_path: "src/db/session.py", score: 0.75 },
-  { node_id: "src/auth/token.py:verify_token:Function", name: "verify_token", kind: "Function", file_path: "src/auth/token.py", score: 0.7 },
-  { node_id: "src/services/engine.py:run_engine:Function", name: "run_engine", kind: "Function", file_path: "src/services/engine.py", score: 0.65 },
-  { node_id: "src/workflows/main.py:MainWorkflow:Class", name: "MainWorkflow", kind: "Class", file_path: "src/workflows/main.py", score: 0.6 },
-  { node_id: "src/storage/s3.py:upload_to_s3:Function", name: "upload_to_s3", kind: "Function", file_path: "src/storage/s3.py", score: 0.55 },
-  { node_id: "src/api/routes.py:APIRouter:Class", name: "APIRouter", kind: "Class", file_path: "src/api/routes.py", score: 0.5 },
-  { node_id: "src/api/handlers.py:send_response:Function", name: "send_response", kind: "Function", file_path: "src/api/handlers.py", score: 0.45 },
-  { node_id: "src/services/pipeline.py:merge_results:Function", name: "merge_results", kind: "Function", file_path: "src/services/pipeline.py", score: 0.4 },
+  { node_id: "example/services/api/handler.py:handle_request:Function", name: "handle_request", kind: "Function", file_path: "example/services/api/handler.py", score: 1.0 },
+  { node_id: "example/services/api/handler.py:validate_input:Function", name: "validate_input", kind: "Function", file_path: "example/services/api/handler.py", score: 0.9 },
+  { node_id: "example/services/invoice/pipeline.py:process_invoice:Function", name: "process_invoice", kind: "Function", file_path: "example/services/invoice/pipeline.py", score: 0.85 },
+  { node_id: "example/services/invoice/pipeline.py:encode_frame:Function", name: "encode_frame", kind: "Function", file_path: "example/services/invoice/pipeline.py", score: 0.8 },
+  { node_id: "db/depot/session.py:SessionDAO:Class", name: "SessionDAO", kind: "Class", file_path: "db/depot/session.py", score: 0.75 },
+  { node_id: "core/auth/token.py:verify_token:Function", name: "verify_token", kind: "Function", file_path: "core/auth/token.py", score: 0.7 },
+  { node_id: "example/services/widget/engine.py:generate_widget:Function", name: "generate_widget", kind: "Function", file_path: "example/services/widget/engine.py", score: 0.65 },
+  { node_id: "example/temporal/workflows/invoice.py:InvoiceWorkflow:Class", name: "InvoiceWorkflow", kind: "Class", file_path: "example/temporal/workflows/invoice.py", score: 0.6 },
+  { node_id: "core/storage/s3.py:upload_to_s3:Function", name: "upload_to_s3", kind: "Function", file_path: "core/storage/s3.py", score: 0.55 },
+  { node_id: "app/api/routes.py:APIRouter:Class", name: "APIRouter", kind: "Class", file_path: "app/api/routes.py", score: 0.5 },
+  { node_id: "example/services/api/handler.py:send_response:Function", name: "send_response", kind: "Function", file_path: "example/services/api/handler.py", score: 0.45 },
+  { node_id: "example/services/invoice/pipeline.py:merge_audio:Function", name: "merge_audio", kind: "Function", file_path: "example/services/invoice/pipeline.py", score: 0.4 },
 ];
 
 const DEBOUNCE_MS = 200;

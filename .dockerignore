@@ -1,0 +1,29 @@
+# Git
+.git/
+.gitignore
+
+# Build artifacts
+.code-intel/
+*.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Tests
+code_intel/tests/
+
+# Dev tooling
+local_dev.py
+uv.lock
+.claude/
+.cursorrules
+README.md
+TASKS.md
+AGENTS.md
