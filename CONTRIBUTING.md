@@ -2,105 +2,153 @@
 
 Thanks for your interest in contributing! This guide will help you get started.
 
-## Development Setup
+## Development setup
 
 ```bash
-# Clone the repository
 git clone https://github.com/anantduggal/code-intel.git
 cd code-intel
 
 # Install in development mode
 pip install -e ".[dev]"
 
-# Run linting
+# Lint / format
 ruff check .
 ruff format --check .
+
+# Run the test suite (~20 test files under code_intel/tests/)
+pytest code_intel/tests/ -v
 ```
 
-## Project Structure
+## Building a graph locally
 
-```
-code_intel/          # Main package
-  cli.py             # Click CLI entry point (build, serve, explore, synthesize)
-  config.py          # Centralized configuration with env var overrides
-  constants.py       # Node/edge types, framework patterns, builtin blocklist
-  db.py              # KuzuDB persistence layer
-  graph.py           # In-memory knowledge graph accumulator
-  models.py          # Node and Edge dataclasses
-  agent/             # Agent augmentation hooks
-  explorer/          # FastAPI backend + React/TypeScript frontend
-  intent/            # Intent capture (commits, PRs, Notion, Linear)
-  mcp/               # MCP server with 14+ semantic tools
-  synthesis/         # LLM-powered feature documentation generation
+```bash
+# Python-only
+code-intel build --repo . --verbose
 
-pipeline/            # Code parsing and analysis stages
-  file_walker.py     # Filesystem traversal -> File/Folder nodes
-  parser.py          # tree-sitter AST -> Function/Class/Method nodes
-  import_resolver.py # Import resolution -> IMPORTS edges
-  call_tracer.py     # Call tracing -> CALLS edges (4-tier confidence)
-  entry_points.py    # Framework endpoint detection (FastAPI, Flask, Temporal, Ray Serve)
-  heritage.py        # Inheritance -> EXTENDS/IMPLEMENTS edges
-  type_analyzer.py   # Type annotations -> USES_TYPE edges
-  community.py       # Leiden clustering -> Community nodes
-  process_detector.py# Execution flow detection -> Process nodes
-  dead_code.py       # Reachability analysis with pluggable classifiers
-  coupling.py        # Git co-change analysis -> COUPLED_WITH edges
+# With TypeScript / TSX
+code-intel build --repo . --frontend /path/to/sibling/frontend --verbose
 
-search/              # Hybrid search (BM25 + embeddings)
-  bm25.py            # rank-bm25 keyword index
-  embeddings.py      # Gemini/local embedding index
-  hybrid.py          # Reciprocal Rank Fusion
+# Incremental (reuses last manifest)
+code-intel build --repo . --incremental
 ```
 
-## How to Add a New Pipeline Stage
+Artifacts land under `.code-intel/` (the graph DB, pickle, search indexes, build manifest). Delete the directory for a guaranteed clean slate.
 
-1. Create a new file in `pipeline/` following the pattern of existing stages
-2. Your function should accept a `KnowledgeGraph` and return it (mutated in place)
-3. Add the stage call to the `build` command in `code_intel/cli.py`
-4. Add any new `NodeKind` or `EdgeType` values to `code_intel/constants.py`
+## Project structure
 
-## How to Add a New MCP Tool
+```
+code_intel/                      # Main package
+  cli.py                         # Click CLI entry point
+  constants.py                   # Node / edge types, framework patterns
+  db.py                          # KuzuDB persistence (scope, delta_load, _derive_repo)
+  graph.py                       # In-memory graph + GraphDelta + pickle
+  models.py                      # Node / Edge dataclasses
+  agent/                         # Agent augmentation hooks
+  explorer/                      # FastAPI backend + React/TypeScript frontend
+  intent/                        # Intent capture (commits, PRs, Linear, Notion)
+  mcp/
+    server.py                    # MCP server entry point
+    scope.py                     # Shared scope utilities (fe / be / cross)
+    tools/                       # 16 semantic tools (all scope-aware except cypher)
+  synthesis/                     # LLM-powered feature doc generation
+  tests/                         # pytest suite
 
-1. Create a new file in `code_intel/mcp/tools/`
-2. Define a function decorated with `@mcp_server.tool()`
-3. Import and register it in `code_intel/mcp/server.py`
-4. See existing tools for the response format pattern
+pipeline/                        # Code parsing and analysis stages
+  file_walker.py                 # Python filesystem traversal
+  parser.py                      # tree-sitter Python AST
+  import_resolver.py             # Optimized Python import resolution
+  call_tracer.py                 # 4-tier call resolution
+  entry_points.py                # FastAPI / Flask / Temporal / Ray Serve
+  heritage.py                    # Class inheritance / protocols
+  type_analyzer.py               # Type annotation dependencies
+  ts_file_walker.py              # pnpm workspace + package discovery
+  ts_parser.py                   # tree-sitter TypeScript + JSX
+  ts_import_resolver.py          # Path alias + cross-package TS imports
+  feature_flag_detector.py       # FE flag config → FE + BE cross-references
+  api_client_mapper.py           # FE API calls → BE endpoints
+  community.py                   # Leiden clustering
+  process_detector.py            # Execution flow detection
+  dead_code.py                   # 6-pass reachability
+  coupling.py                    # Git co-change analysis
+  validation.py                  # Post-build graph integrity checks
+  fingerprint.py                 # File hashes + build manifest for incremental runs
 
-## How to Add Framework-Aware Dead Code Patterns
+search/                          # Hybrid search
+  bm25.py                        # rank-bm25 keyword index
+  embeddings.py                  # Gemini / local embeddings
+  hybrid.py                      # Reciprocal Rank Fusion
+  text_repr.py                   # Node → searchable text
+  tokenizer.py
+```
+
+## How to add a new pipeline stage
+
+1. Create a new file in `pipeline/` following the pattern of existing stages (see `ts_parser.py` or `feature_flag_detector.py`).
+2. Your function should accept a `KnowledgeGraph` (plus any required paths / state) and return the mutated graph.
+3. Add the stage call to the `build` command in `code_intel/cli.py`. Honor `--incremental` if the stage can short-circuit on unchanged inputs.
+4. Add any new `NodeKind` or `EdgeType` values to `code_intel/constants.py`.
+5. Write tests under `code_intel/tests/`. Integration tests belong in `test_integration_pipeline.py` or a new `test_integration_*.py` that drives a synthetic fixture through the full pipeline.
+
+## How to add a new MCP tool
+
+1. Create a new file in `code_intel/mcp/tools/`.
+2. Define a function decorated with `@mcp_server.tool()`.
+3. Accept a `scope: ScopeType = None` parameter and use `code_intel.mcp.scope.build_scope_clause` + `partition_results_by_repo` so results are consistent with the rest of the suite.
+4. Import and register it in `code_intel/mcp/server.py`.
+5. Add tests under `code_intel/tests/test_<tool_name>_tool.py`. See `test_feature_flag_tool.py` for the pattern.
+
+## How to add a new language
+
+Follow the TypeScript pattern in `pipeline/ts_parser.py` and `pipeline/ts_file_walker.py`:
+
+1. Add a tree-sitter grammar dependency to `pyproject.toml`.
+2. Create a `<lang>_file_walker.py` that discovers source files in the target layout (workspace file, module roots, etc.).
+3. Create a `<lang>_parser.py` that emits nodes using the shared `NodeKind` enum (extend with new kinds if the language has concepts the graph doesn't yet model).
+4. Create a `<lang>_import_resolver.py` that produces `IMPORTS` edges and patches `__unresolved__` targets on later passes.
+5. Wire the new stages into `build` behind a language-specific CLI flag.
+6. Update `_derive_repo` in `code_intel/db.py` if the new language lives in its own sibling repo.
+
+## How to add framework-aware dead-code patterns
 
 The dead code detector uses pluggable classifiers. To add patterns for your framework:
 
 ```python
-from code_intel.constants import FRAMEWORK_ALIVE_PATTERNS
-import re
-
-# Add to FRAMEWORK_ALIVE_PATTERNS in constants.py:
+# In code_intel/constants.py, add to FRAMEWORK_ALIVE_PATTERNS:
 ("alive_framework", re.compile(r"@my_framework\.handler")),
 
 # Or pass custom classifiers at runtime:
-from pipeline.dead_code import detect_dead_code
+from pipeline.dead_code import detect_dead_code, DEFAULT_CLASSIFIERS
 
 def my_classifier(node, graph):
-    if node.decorators:
-        for dec in node.decorators:
-            if "@my_decorator" in dec:
-                return "alive_framework: my_decorator"
+    for dec in node.decorators or []:
+        if "@my_decorator" in dec:
+            return "alive_framework: my_decorator"
     return None
 
 detect_dead_code(graph, repo_path, classifiers=DEFAULT_CLASSIFIERS + [my_classifier])
 ```
 
-## Code Style
+## Scope-aware tools
 
-- Python: ruff with 140-char line length, type hints everywhere
-- TypeScript: strict mode, no `any` where avoidable
-- Prefer docstrings on public functions
-- Keep imports sorted (ruff handles this)
+All non-`cypher` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`, `"cross"`, or `None`). Honor it by:
 
-## Pull Requests
+1. Importing `build_scope_clause` and `partition_results_by_repo` from `code_intel.mcp.scope`.
+2. Appending the scope clause to your Cypher WHERE predicate.
+3. When `scope is None`, partition your output so the caller sees `## Backend`, `## Frontend`, `## Cross-repo` sections.
+4. Tests should include at least one case per scope value. See `test_scope.py` for the canonical patterns.
 
-1. Fork the repository
-2. Create a feature branch from `main`
-3. Make your changes with clear commit messages
-4. Run `ruff check .` and fix any issues
-5. Open a PR with a description of what changed and why
+## Code style
+
+- Python: ruff with 140-char line length, type hints everywhere possible.
+- TypeScript: strict mode, no `any` where avoidable.
+- Prefer docstrings on public functions; keep them terse.
+- Keep imports sorted (ruff handles this).
+
+## Pull requests
+
+1. Fork the repo, create a feature branch from `main`.
+2. Make your changes with clear commit messages — one conceptual change per commit.
+3. Run `ruff check .` and `pytest code_intel/tests/` before pushing.
+4. Open a PR describing what changed and why. Link any issues / design docs.
+
+When your change touches a pipeline stage, include a minimal synthetic fixture in the integration test suite so the behavior is locked in end-to-end.

@@ -1,0 +1,104 @@
+# Changelog
+
+## v2 — Cross-stack intelligence
+
+This release turns code-intel from a Python-only structural graph into a
+cross-stack knowledge graph that spans Python backend and TypeScript/TSX
+frontend repos, with incremental rebuilds and a post-build validation pass.
+
+### Added
+
+- **TypeScript / TSX parsing (phases 36–38).** New pipeline stages
+  `ts_file_walker`, `ts_parser`, and `ts_import_resolver`. Walks
+  `pnpm-workspace.yaml` to discover packages, emits `Component`, `Hook`,
+  `Interface`, `TypeAlias`, and `Enum` nodes, and resolves path aliases,
+  relative imports, and cross-package imports with tier-confidence
+  scoring (0.95 / 0.75 / 0.50).
+- **Feature flag detection (phase 39).** `pipeline/feature_flag_detector.py`
+  parses the frontend flag config, walks the graph for usage patterns in
+  both TS/TSX (tree-sitter) and Python (regex), and emits `FeatureFlag`
+  nodes with `GATES` and `SAME_FLAG` edges. FE-only and BE-only flags are
+  flagged via metadata so the new `feature_flag` tool can surface gaps.
+- **API surface mapping (phase 40).** `pipeline/api_client_mapper.py`
+  scans frontend API modules for fetch / axios / service-client calls,
+  normalizes URL templates, and links them via `CALLS_ENDPOINT` edges to
+  backend `Endpoint` nodes. Static URL matches get 0.95 confidence;
+  templated URLs get 0.60. Orphan API calls are flagged on the node.
+- **Multi-repo scope (phase 41).** Every non-`cypher` MCP tool now
+  accepts a `scope` parameter (`fe`, `be`, `cross`, or null). A shared
+  utility at `code_intel/mcp/scope.py` emits Cypher WHERE fragments and
+  partitioning helpers so the implementation stays uniform.
+  `_derive_repo` classifies every node based on its ID path.
+- **New MCP tools (phase 42):**
+  - `feature_flag` — given a flag name, returns definition + gated symbols
+    per repo + FE/BE coverage gap report.
+  - `api_surface` — given an endpoint path or FE module, returns callers /
+    callees with confidence and orphan status.
+  - `diff_impact` — combined diff-level impact with merged + deduped +
+    capped results for a commit range.
+- **Graph validation + E2E tests (phase 43).** New `pipeline/validation.py`
+  catches dangling edges, duplicate node IDs, missing required metadata,
+  circular CONTAINS chains, and broken scope derivation. New integration
+  tests (`test_integration_pipeline`, `test_integration_e2e`) drive a
+  ~20-node synthetic cross-repo fixture through the full pipeline and
+  lock in Cypher-level behavior for every MCP tool.
+- **Incremental builds (phases 44–47).** `pipeline/fingerprint.py`
+  hashes each source file, captures repo SHAs, and writes a manifest
+  alongside the graph. On the next build, `compute_changed_files`
+  returns added / modified / removed sets per repo. Cascades via
+  `IMPORTS` edges so renames propagate to dependents.
+  `KnowledgeGraph.diff()` produces `GraphDelta`;
+  `KuzuAdapter.delta_load()` applies it to an existing DB without a
+  full rebuild. Pickle round-trip keeps warm graph reload sub-second.
+  End-to-end: 421s full build → <60s incremental on a typical slice.
+- **Python import resolver optimization (phase 47).** Symbol-table
+  lookups are now batched and cached; cross-package resolution uses a
+  pre-built lookup instead of linear scans.
+
+### Changed
+
+- **MCP tool surface.** 14 tools → 16 (new tools listed above). All
+  non-`cypher` tools accept `scope`. Response formatting now partitions
+  by repo when scope is null.
+- **Dead code pass 1.** Alive classifiers now recognize React hook
+  patterns (`useXxx` with hook-return shape), JSX-returning components,
+  and TS/TSX framework decorators alongside the existing Python
+  patterns. Flask blueprint routes are exempted (`@bp.route(...)`).
+- **BFS confidence propagation.** Multi-hop impact traversals now carry
+  cumulative confidence; results can be filtered by threshold.
+- **Hybrid search.** BM25 + semantic search is now the default, with an
+  LRU cache for recent queries and a `mode` parameter for BM25-only or
+  semantic-only fallbacks.
+- **Context query batching.** The `context` tool consolidates 11
+  separate Cypher queries into 4 batched ones.
+- **Graph explorer.** Frontend hooks and detail panel handle the new
+  node kinds (Component / Hook / FeatureFlag / APICall) and new edge
+  types (GATES / SAME_FLAG / CALLS_ENDPOINT / RENDERS / USES_HOOK).
+
+### Removed
+
+- `code_intel/config.py` — configuration is now entirely env-var driven
+  (see README "Configuration" table). Defaults live at their point of
+  use instead of a central module.
+
+### Infrastructure
+
+- **Dockerfile.** Multi-stage build with `builder` (CLI entrypoint) and
+  `server` (MCP server on port 8765) targets. Dependencies are
+  installed via a cached stub layer so source changes rebuild fast.
+- **`.dockerignore`, `uv.lock`.** Added for reproducible builds.
+
+### Dependencies
+
+- Added: `tree-sitter-typescript` (TS / TSX grammar), `pyyaml` (pnpm
+  workspace parsing).
+- Removed: nothing.
+
+## v1 — Initial open-source release (2026-03)
+
+- Structural pipeline with 12 stages (Python only)
+- Intent capture layer: commits → PRs → Linear → Notion
+- 14-tool MCP server
+- React + sigma.js graph explorer
+- Self-healing GitHub Actions workflow (`rebuild-graph.yml`)
+- Feature documentation synthesis via Claude API
