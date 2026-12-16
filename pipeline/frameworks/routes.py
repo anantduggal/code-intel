@@ -10,8 +10,11 @@ several shapes (an optional group, an alternation); :func:`regex_forms` lists th
 from __future__ import annotations
 
 import importlib
+import logging
 import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _ANGLE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")  # <int:pk> / <pk>
 # :id / :id? / :id(\\d+) (Express) / :id{[0-9]+} (Hono): the name stays, a pattern after it goes
@@ -174,7 +177,8 @@ def regex_forms(pattern: str, limit: int = FORMS_LIMIT) -> list[str] | None:
         tree = _rp.parse(pattern)
         names = {num: name for name, num in tree.state.groupdict.items()}
         raw = _RegexWalk(names, limit).seq(list(tree))
-    except Exception:  # re.error for a bad pattern; anything else from a parser that changed shape
+    except Exception:  # noqa: BLE001 - re.error for a bad pattern, or a regex parser that changed shape: no forms
+        logger.debug("route regex %r not expanded", pattern, exc_info=True)
         return None
     out: list[str] = []
     for form in raw:
