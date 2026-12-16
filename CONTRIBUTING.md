@@ -108,15 +108,32 @@ Follow the TypeScript pattern in `pipeline/ts_parser.py` and `pipeline/ts_file_w
 5. Wire the new stages into `build` behind a language-specific CLI flag.
 6. Update `_derive_repo` in `code_intel/db.py` if the new language lives in its own sibling repo.
 
-## How to add framework-aware dead-code patterns
+## How to add a framework
 
-The dead code detector uses pluggable classifiers. To add patterns for your framework:
+Frameworks are plug-ins in `pipeline/frameworks/` (one module per framework; the contract is in
+`pipeline/frameworks/base.py`). A plug-in declares routes (`endpoints()` → Endpoint nodes + ROUTES_TO edges) and
+what the framework calls on the code's behalf (`alive()` and declarative `alive_decorators`, `alive_bases`,
+`alive_functions`, `alive_files` → dead-code roots):
 
 ```python
-# In code_intel/constants.py, add to FRAMEWORK_ALIVE_PATTERNS:
-("alive_framework", re.compile(r"@my_framework\.handler")),
+from pipeline.frameworks import AliveBase, BaseFrameworkPlugin
 
-# Or pass custom classifiers at runtime:
+class MyFrameworkPlugin(BaseFrameworkPlugin):
+    id = "my-framework"
+    languages = frozenset({"python"})
+    packages = frozenset({"my_framework"})          # base/name rules run only when the build imports it
+    alive_decorators = (("alive_framework", r"@my_framework\.handler"),)
+    alive_bases = {"Handler": AliveBase("handler", frozenset({"handle"}))}
+```
+
+Register it in `_builtins()` in `pipeline/frameworks/__init__.py`, or ship it out of tree under the
+`code_intel.frameworks` entry-point group. A team's own conventions need no code: `.code-intel.toml`
+`[dead_code] alive_decorators` / `alive_patterns` and `[[entry_points.decorators]]` (see
+`pipeline/frameworks/config_plugin.py`); `[frameworks] enabled` / `disabled` picks plug-ins.
+
+The dead code detector also takes extra classifiers at runtime:
+
+```python
 from pipeline.dead_code import detect_dead_code, DEFAULT_CLASSIFIERS
 
 def my_classifier(node, graph):

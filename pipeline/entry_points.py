@@ -4,6 +4,9 @@ Pipeline stage: takes a KnowledgeGraph enriched with Function/Class/Method nodes
 (from Phase 3 parser), scans for decorator patterns via tree-sitter AST, creates
 Endpoint/Workflow/Activity nodes and ROUTES_TO edges to their handler definitions.
 
+Routes (Endpoint nodes) come from the framework plug-ins in ``pipeline/frameworks``
+(FastAPI, Flask, Django, ...); this module keeps the Temporal and Ray Serve nodes.
+
 Runs after parse_repo (needs decorator data). Does NOT modify the parser.
 """
 
@@ -24,9 +27,6 @@ logger = logging.getLogger(__name__)
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
 
-# HTTP methods recognized for FastAPI route decorators
-_HTTP_METHODS = frozenset({"get", "post", "put", "delete", "patch"})
-
 # Sentinel returned by _extract_keyword_arg when value is dynamic (e.g. function call)
 _DYNAMIC_VALUE = "__DYNAMIC__"
 
@@ -43,8 +43,8 @@ def detect_entry_points(
 ) -> KnowledgeGraph:
     """Detect entry points and add Endpoint/Workflow/Activity nodes + ROUTES_TO edges.
 
-    Scans all Function/Class/Method nodes for decorator patterns:
-    - FastAPI @router.{method}(...) -> Endpoint node
+    Routes come from the framework plug-ins (``pipeline/frameworks``: FastAPI, Flask, Django, ...).
+    Then scans all Function/Class/Method nodes for decorator patterns:
     - Temporal @workflow.defn(name=...) -> Workflow node
     - Temporal @activity.defn(name=...) -> Activity node
 
@@ -60,11 +60,16 @@ def detect_entry_points(
     Returns:
         The same KnowledgeGraph enriched with entry point nodes and ROUTES_TO edges.
     """
+    # Routes: every framework plug-in (pipeline/frameworks)
+    from pipeline.frameworks.stage import detect_framework_endpoints
+
+    detect_framework_endpoints(graph, [("", repo_path)], changed_files=changed_files)
+
     # Step 1: Pre-filter candidate files by scanning existing node decorators
     candidates = _collect_candidates(graph, changed_files=changed_files)
 
     if not candidates:
-        logger.info("Entry point detection: no candidates found")
+        logger.info("Entry point detection: no workflow/activity/deployment candidates found")
         return graph
 
     # Step 2: For each candidate file, re-parse with tree-sitter and extract entry points
@@ -86,8 +91,7 @@ def detect_entry_points(
         _process_file(tree.root_node, file_path, graph, stats)
 
     logger.info(
-        "Entry point detection complete: %d endpoints, %d workflows, %d activities, %d deployments (%d skipped)",
-        stats.endpoints,
+        "Entry point detection complete: %d workflows, %d activities, %d deployments (%d skipped)",
         stats.workflows,
         stats.activities,
         stats.deployments,
@@ -142,12 +146,6 @@ def _collect_candidates(
 
         has_match = False
         for dec in node.decorators:
-            # FastAPI route: @router.get, @router.post, etc.
-            if dec.startswith("@router.") or dec.startswith("@app."):
-                for method in _HTTP_METHODS:
-                    if f".{method}" in dec:
-                        has_match = True
-                        break
             # Temporal workflow
             if "workflow.defn" in dec:
                 has_match = True
@@ -178,11 +176,7 @@ def _process_file(
     stats: _Stats,
 ) -> None:
     """Process a single file's AST to extract entry point nodes and edges."""
-    # Extract router prefix for endpoint files
-    router_var, router_prefix = _extract_router_info(root_node)
-
-    # Walk top-level children
-    _walk_definitions(root_node.children, file_path, graph, stats, router_var, router_prefix, parent_class=None)
+    _walk_definitions(root_node.children, file_path, graph, stats, parent_class=None)
 
 
 def _walk_definitions(
@@ -190,8 +184,6 @@ def _walk_definitions(
     file_path: str,
     graph: KnowledgeGraph,
     stats: _Stats,
-    router_var: str,
-    router_prefix: str,
     parent_class: str | None,
 ) -> None:
     """Walk AST children looking for decorated definitions."""
@@ -215,11 +207,8 @@ def _walk_definitions(
             func_name = name_node.text.decode("utf-8", errors="replace")
 
             for dec_node in decorator_nodes:
-                # FastAPI route
-                if _is_router_decorator(dec_node, router_var):
-                    _handle_endpoint(dec_node, file_path, func_name, parent_class, graph, stats, router_prefix)
-                # Activity on standalone function
-                elif _is_activity_defn_decorator(dec_node):
+                # Activity on standalone function (routes come from pipeline/frameworks)
+                if _is_activity_defn_decorator(dec_node):
                     _handle_activity(dec_node, decorator_nodes, file_path, func_name, parent_class, graph, stats)
 
         elif actual.type == "class_definition":
@@ -239,7 +228,7 @@ def _walk_definitions(
             # Recurse into class body for methods (activities can be class methods)
             body = actual.child_by_field_name("body")
             if body:
-                _walk_definitions(body.children, file_path, graph, stats, router_var, router_prefix, parent_class=cls_name)
+                _walk_definitions(body.children, file_path, graph, stats, parent_class=cls_name)
 
 
 # ---------------------------------------------------------------------------
@@ -247,23 +236,6 @@ def _walk_definitions(
 # ---------------------------------------------------------------------------
 
 
-def _is_router_decorator(decorator_node: Any, router_var: str) -> bool:
-    """Check if a decorator is @router.{method}(...) or @{router_var}.{method}(...)."""
-    for child in decorator_node.children:
-        if child.type == "call":
-            func = child.child_by_field_name("function")
-            if func and func.type == "attribute":
-                obj = func.child_by_field_name("object")
-                attr = func.child_by_field_name("attribute")
-                if (
-                    obj
-                    and obj.type == "identifier"
-                    and obj.text.decode("utf-8", errors="replace") in (router_var, "app")
-                    and attr
-                    and attr.text.decode("utf-8", errors="replace") in _HTTP_METHODS
-                ):
-                    return True
-    return False
 
 
 def _is_workflow_defn_decorator(decorator_node: Any) -> bool:
@@ -380,24 +352,6 @@ def _is_serve_ingress_decorator(decorator_node: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _extract_first_string_arg(decorator_node: Any) -> str | None:
-    """Extract the first positional string argument from a decorator call.
-
-    For @router.post("/list", ...) this returns "/list".
-    """
-    for child in decorator_node.children:
-        if child.type == "call":
-            args = child.child_by_field_name("arguments")
-            if args is None:
-                continue
-            for arg in args.named_children:
-                if arg.type == "string":
-                    raw = arg.text.decode("utf-8", errors="replace")
-                    for delim in ('"""', "'''", '"', "'"):
-                        if raw.startswith(delim) and raw.endswith(delim):
-                            return raw[len(delim) : -len(delim)]
-                    return raw
-    return None
 
 
 def _extract_keyword_arg(decorator_node: Any, keyword: str) -> str | None:
@@ -427,72 +381,8 @@ def _extract_keyword_arg(decorator_node: Any, keyword: str) -> str | None:
     return None
 
 
-def _get_http_method(decorator_node: Any) -> str | None:
-    """Extract the HTTP method name from a router decorator (e.g., 'get', 'post')."""
-    for child in decorator_node.children:
-        if child.type == "call":
-            func = child.child_by_field_name("function")
-            if func and func.type == "attribute":
-                attr = func.child_by_field_name("attribute")
-                if attr:
-                    method = attr.text.decode("utf-8", errors="replace")
-                    if method in _HTTP_METHODS:
-                        return method
-    return None
 
 
-def _extract_router_info(root_node: Any) -> tuple[str, str]:
-    """Scan module-level assignments for router = APIRouter(prefix=...).
-
-    Returns (router_variable_name, prefix_string).
-    Defaults to ("router", "") if not found.
-    """
-    for child in root_node.children:
-        # Handle both plain assignment and expression_statement wrapping
-        assignment = None
-        if child.type == "assignment":
-            assignment = child
-        elif child.type == "expression_statement":
-            for named in child.named_children:
-                if named.type == "assignment":
-                    assignment = named
-                    break
-
-        if assignment is None:
-            continue
-
-        left = assignment.child_by_field_name("left")
-        right = assignment.child_by_field_name("right")
-        if not left or not right:
-            continue
-        if left.type != "identifier" or right.type != "call":
-            continue
-
-        func = right.child_by_field_name("function")
-        if not func:
-            continue
-
-        func_text = func.text.decode("utf-8", errors="replace")
-        if func_text != "APIRouter":
-            continue
-
-        var_name = left.text.decode("utf-8", errors="replace")
-
-        # Extract prefix keyword argument
-        args = right.child_by_field_name("arguments")
-        if args:
-            for arg in args.named_children:
-                if arg.type == "keyword_argument":
-                    name_node = arg.child_by_field_name("name")
-                    val_node = arg.child_by_field_name("value")
-                    if name_node and name_node.text.decode("utf-8", errors="replace") == "prefix" and val_node:
-                        raw = val_node.text.decode("utf-8", errors="replace")
-                        # Strip quotes
-                        return var_name, raw.strip("\"'")
-
-        return var_name, ""
-
-    return "router", ""
 
 
 def _extract_resource_from_ray_actor_options(decorator_node: Any, resource_key: str) -> str | None:
@@ -533,71 +423,6 @@ def _extract_resource_from_ray_actor_options(decorator_node: Any, resource_key: 
 # ---------------------------------------------------------------------------
 
 
-def _handle_endpoint(
-    decorator_node: Any,
-    file_path: str,
-    func_name: str,
-    parent_class: str | None,
-    graph: KnowledgeGraph,
-    stats: _Stats,
-    router_prefix: str,
-) -> None:
-    """Create an Endpoint node and ROUTES_TO edge for a FastAPI route decorator."""
-    http_method = _get_http_method(decorator_node)
-    if http_method is None:
-        stats.skipped += 1
-        return
-
-    route_path = _extract_first_string_arg(decorator_node)
-    if route_path is None:
-        logger.warning("No route path found for @router.%s in %s:%s, skipping", http_method, file_path, func_name)
-        stats.skipped += 1
-        return
-
-    full_path = f"{router_prefix}{route_path}"
-    response_model = _extract_keyword_arg(decorator_node, "response_model")
-
-    # Strip quotes from response_model if it's a string literal
-    if response_model:
-        response_model = response_model.strip("\"'")
-
-    # Create Endpoint node
-    endpoint_id = f"endpoint:{http_method.upper()}:{full_path}"
-    endpoint_node = Node(
-        id=endpoint_id,
-        name=f"{http_method.upper()} {full_path}",
-        kind=NodeKind.ENDPOINT,
-        file_path=file_path,
-        start_line=decorator_node.start_point[0] + 1,
-        end_line=decorator_node.start_point[0] + 1,
-        metadata={
-            "http_method": http_method,
-            "route_path": full_path,
-            "response_model": response_model,
-        },
-    )
-    graph.add_node(endpoint_node)
-
-    # Find target node: Method if inside a class, Function if standalone
-    if parent_class:
-        target_kind = NodeKind.METHOD
-    else:
-        target_kind = NodeKind.FUNCTION
-
-    target_id = _find_target_node_id(graph, file_path, func_name, parent_class, target_kind)
-    if target_id is None:
-        logger.warning("Target node not found for endpoint %s in %s", endpoint_id, file_path)
-        stats.skipped += 1
-        return
-
-    graph.add_edge(
-        Edge(
-            source_id=endpoint_id,
-            target_id=target_id,
-            type=EdgeType.ROUTES_TO,
-        )
-    )
-    stats.endpoints += 1
 
 
 def _handle_workflow(

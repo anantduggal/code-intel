@@ -1,0 +1,339 @@
+"""What a framework plug-in reads: the graph, indexed once, plus cached sources and syntax trees.
+
+Plug-ins never walk ``graph.get_edges`` per node (it is a linear scan); every index they need is built here once
+per stage and shared by all plug-ins.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from functools import cached_property
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
+
+logger = logging.getLogger(__name__)
+
+SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT})
+
+# Extension -> language id, for languages whose plug-in may not be installed (a framework rule can still name them).
+_EXT_LANG: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".js": "typescript",
+    ".jsx": "typescript",
+    ".mjs": "typescript",
+    ".cjs": "typescript",
+    ".go": "go",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".rs": "rust",
+    ".rb": "ruby",
+    ".cs": "csharp",
+    ".php": "php",
+}
+
+
+def language_for_path(path: str) -> str | None:
+    return _EXT_LANG.get(PurePosixPath(path).suffix)
+
+
+class FrameworkCtx:
+    """One build's view for framework plug-ins.
+
+    ``roots`` maps graph mounts to repository roots (``[("", repo)]`` for one repo; the legacy two-repo build
+    adds ``("frontend/", fe_root)``). ``scan_files`` limits endpoint extraction to those graph paths (an
+    incremental build); ``None`` scans everything.
+    """
+
+    def __init__(
+        self,
+        graph: KnowledgeGraph,
+        roots: Sequence[tuple[str, Path]],
+        scan_files: set[str] | None = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.graph = graph
+        self.roots = sorted(((m, Path(r)) for m, r in roots), key=lambda mr: len(mr[0]), reverse=True)
+        self.scan_files = scan_files
+        self.config = config or {}
+        self._sources: dict[str, bytes | None] = {}
+        self._trees: dict[tuple[str, str], Any] = {}
+
+    # -- files ---------------------------------------------------------------------------------------------
+
+    def abs_path(self, graph_path: str) -> Path | None:
+        for mount, root in self.roots:
+            if graph_path.startswith(mount):
+                return root / graph_path[len(mount) :]
+        return None
+
+    def source(self, graph_path: str) -> bytes | None:
+        if graph_path not in self._sources:
+            path = self.abs_path(graph_path)
+            try:
+                self._sources[graph_path] = path.read_bytes() if path is not None else None
+            except OSError:
+                self._sources[graph_path] = None
+        return self._sources[graph_path]
+
+    def tree(self, graph_path: str, language: str = "python"):
+        """The tree-sitter tree of a file, or None (no source, no grammar, or a parse error at the root)."""
+        key = (graph_path, language)
+        if key not in self._trees:
+            src = self.source(graph_path)
+            parser = _parser(language)
+            tree = parser.parse(src) if src is not None and parser is not None else None
+            self._trees[key] = tree
+        return self._trees[key]
+
+    @cached_property
+    def file_paths(self) -> list[str]:
+        return sorted(n.file_path for n in self.graph.iter_nodes() if n.kind == NodeKind.FILE)
+
+    def files(self, language: str, *, scan_only: bool = True) -> list[str]:
+        """Graph paths of this language's files (only those in ``scan_files`` when ``scan_only``)."""
+        out = [p for p in self.file_paths if language_for_path(p) == language]
+        if scan_only and self.scan_files is not None:
+            out = [p for p in out if p in self.scan_files]
+        return out
+
+    @staticmethod
+    def language_of(path: str) -> str | None:
+        return language_for_path(path)
+
+    # -- symbols -------------------------------------------------------------------------------------------
+
+    @cached_property
+    def _symbols(self) -> list[Node]:
+        return [n for n in self.graph.iter_nodes() if n.kind in SYMBOL_KINDS]
+
+    def symbols(self) -> list[Node]:
+        return self._symbols
+
+    @cached_property
+    def by_local(self) -> dict[tuple[str, str], Node]:
+        """(file path, local name) -> symbol; the local name is the id's middle part (``Cls.method``)."""
+        out: dict[tuple[str, str], Node] = {}
+        for node in self._symbols:
+            out.setdefault((node.file_path, local_name(node)), node)
+        return out
+
+    def symbol(self, file_path: str, local: str, kinds: Iterable[NodeKind] | None = None) -> Node | None:
+        node = self.by_local.get((file_path, local))
+        if node is not None and kinds is not None and node.kind not in set(kinds):
+            return None
+        return node
+
+    @cached_property
+    def _children(self) -> dict[str, list[Node]]:
+        out: dict[str, list[Node]] = defaultdict(list)
+        for edge in self.graph.iter_edges():
+            if edge.type == EdgeType.DEFINES:
+                child = self.graph.get_node(edge.target_id)
+                if child is not None and child.kind in SYMBOL_KINDS:
+                    out[edge.source_id].append(child)
+        return out
+
+    def members(self, cls: Node) -> list[Node]:
+        """Methods and inner classes a class defines (by DEFINES edge, else by local-name prefix)."""
+        found = self._children.get(cls.id)
+        if found:
+            return found
+        prefix = local_name(cls) + "."
+        return [
+            n for (fp, loc), n in self.by_local.items()
+            if fp == cls.file_path and loc.startswith(prefix) and "." not in loc[len(prefix) :]
+        ]
+
+    @cached_property
+    def _classes_by_name(self) -> dict[str, list[Node]]:
+        out: dict[str, list[Node]] = defaultdict(list)
+        for node in self._symbols:
+            if node.kind == NodeKind.CLASS:
+                out[node.name.rsplit(".", 1)[-1]].append(node)
+        return out
+
+    def base_refs(self, cls: Node) -> list[tuple[str, str]]:
+        """(simple name, as written) of a class's declared bases (``models.Model`` -> ("Model", "models.Model"))."""
+        out = []
+        for base in (cls.metadata or {}).get("base_classes") or ():
+            written = str(base).split("[", 1)[0].split("(", 1)[0].strip()
+            name = written.rsplit(".", 1)[-1]
+            if name and name.isidentifier():
+                out.append((name, written))
+        return out
+
+    def base_names(self, cls: Node) -> list[str]:
+        """Simple names of a class's declared bases (``models.Model`` -> ``Model``, ``Generic[T]`` -> ``Generic``)."""
+        return [name for name, _ in self.base_refs(cls)]
+
+    @cached_property
+    def _extends(self) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = defaultdict(list)
+        for edge in self.graph.iter_edges():
+            if edge.type in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS):
+                out[edge.source_id].append(edge.target_id)
+        return out
+
+    def _in_repo_bases(self, cls: Node, name: str, written: str) -> list[Node]:
+        """The in-repo classes a declared base names: by the heritage edge when there is one, else by name."""
+        targets = self._extends.get(cls.id, ())
+        found = []
+        external_target = False
+        for tid in targets:
+            node = self.graph.get_node(tid)
+            if node is None:
+                continue
+            if node.kind == NodeKind.CLASS and node.name.rsplit(".", 1)[-1] == name:
+                found.append(node)
+            elif node.kind == NodeKind.EXTERNAL_MODULE:
+                external_target = True
+        if found:
+            return found
+        if "." in written and external_target:  # ``models.Model`` through an imported external package
+            return []
+        return [c for c in self._classes_by_name.get(name, ()) if c.id != cls.id]
+
+    def ancestry(self, cls: Node, _seen: frozenset[str] = frozenset()) -> set[str]:
+        """Every framework (out-of-repo) base name a class derives from, through its in-repo bases.
+
+        A base that names an in-repo class is followed, not counted: a repository's own ``BaseCommand`` is not
+        Django's.
+        """
+        memo = self.__dict__.setdefault("_ancestry_memo", {})
+        if cls.id in memo:
+            return memo[cls.id]
+        out: set[str] = set()
+        for name, written in self.base_refs(cls):
+            parents = self._in_repo_bases(cls, name, written)
+            if not parents:
+                out.add(name)
+            for parent in parents:
+                if parent.id not in _seen:
+                    out |= self.ancestry(parent, _seen | {cls.id})
+        if not _seen:
+            memo[cls.id] = out
+        return out
+
+    def classes_deriving(self, bases: Iterable[str], languages: Iterable[str] | None = None) -> Iterator[tuple[Node, str]]:
+        """(class, matched base) for each class whose ancestry holds one of ``bases`` (first in order)."""
+        wanted = list(bases)
+        langs = set(languages) if languages is not None else None
+        for node in self._symbols:
+            if node.kind != NodeKind.CLASS:
+                continue
+            if langs is not None and language_for_path(node.file_path) not in langs:
+                continue
+            anc = self.ancestry(node)
+            if not anc:
+                continue
+            for base in wanted:
+                if base in anc:
+                    yield node, base
+                    break
+
+    @cached_property
+    def _external_modules(self) -> set[str]:
+        return {n.name.split("/", 1)[0].split(".", 1)[0] for n in self.graph.iter_nodes() if n.kind == NodeKind.EXTERNAL_MODULE}
+
+    def uses_package(self, package: str) -> bool:
+        """An external import of the package anywhere, or the package's own source in the build."""
+        if package in self._external_modules:
+            return True
+        return any(
+            p in (f"{package}/__init__.py", f"src/{package}/__init__.py", f"{package}.py")
+            for p in self._py_modules.get(package, ())
+        )
+
+    # -- Python modules ------------------------------------------------------------------------------------
+
+    @cached_property
+    def _py_modules(self) -> dict[str, list[str]]:
+        """Dotted module name (every suffix of the path, so ``src/`` layouts resolve) -> graph paths."""
+        out: dict[str, list[str]] = defaultdict(list)
+        for path in self.file_paths:
+            if not path.endswith(".py"):
+                continue
+            parts = list(PurePosixPath(path).with_suffix("").parts)
+            if parts and parts[-1] == "__init__":
+                parts = parts[:-1]
+            for i in range(len(parts)):
+                out[".".join(parts[i:])].append(path)
+        return out
+
+    def py_module_file(self, dotted: str, near: str | None = None) -> str | None:
+        """The graph path of a Python module; among several candidates the one sharing most of *near*'s path."""
+        cands = self._py_modules.get(dotted)
+        if not cands:
+            return None
+        if len(cands) == 1 or near is None:
+            return cands[0]
+        near_parts = PurePosixPath(near).parts
+
+        def shared(p: str) -> tuple[int, int]:
+            parts = PurePosixPath(p).parts
+            n = 0
+            for a, b in zip(parts, near_parts):
+                if a != b:
+                    break
+                n += 1
+            return (n, -len(parts))
+
+        return max(cands, key=shared)
+
+    @staticmethod
+    def py_package_of(graph_path: str) -> list[str]:
+        """The package parts a file lives in (for relative imports)."""
+        parts = list(PurePosixPath(graph_path).parent.parts)
+        return parts
+
+    def py_resolve_relative(self, from_file: str, level: int, module: str) -> str:
+        """``from ..x import y`` inside *from_file* -> the dotted module path (graph-path based)."""
+        pkg = self.py_package_of(from_file)
+        if level > 1:
+            pkg = pkg[: len(pkg) - (level - 1)] if level - 1 <= len(pkg) else []
+        return ".".join([*pkg, *([module] if module else [])])
+
+
+def local_name(node: Node) -> str:
+    """The middle part of a symbol id ``<file>:<local>:<Kind>``."""
+    head, _, _kind = node.id.rpartition(":")
+    prefix = node.file_path + ":"
+    return head[len(prefix) :] if head.startswith(prefix) else node.name
+
+
+_PARSERS: dict[str, Any] = {}
+
+
+def _parser(language: str):
+    if language in _PARSERS:
+        return _PARSERS[language]
+    parser = None
+    module = {
+        "python": ("tree_sitter_python", "language"),
+        "typescript": ("tree_sitter_typescript", "language_tsx"),
+        "go": ("tree_sitter_go", "language"),
+    }.get(language)
+    if module is not None:
+        try:
+            import importlib
+
+            from tree_sitter import Language, Parser
+
+            mod = importlib.import_module(module[0])
+            parser = Parser(Language(getattr(mod, module[1])()))
+        except Exception as exc:  # grammar missing: plug-ins for this language skip their files
+            logger.info("framework stage: no %s grammar (%s); its files are skipped", language, exc)
+    _PARSERS[language] = parser
+    return parser

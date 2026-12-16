@@ -1,4 +1,3 @@
-import re
 import sys
 
 if sys.version_info >= (3, 11):
@@ -299,28 +298,5 @@ DUNDER_METHODS: frozenset[str] = frozenset(
     }
 )
 
-FRAMEWORK_ALIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    # FastAPI route decorators
-    ("alive_framework", re.compile(r"@router\.(get|post|put|delete|patch)")),
-    ("alive_framework", re.compile(r"@app\.(get|post|put|delete|patch)")),
-    # Flask blueprint route decorators
-    ("alive_framework", re.compile(r"@\w+\.route\s*\(")),
-    # Example custom API gateway decorator
-    ("alive_framework", re.compile(r"@ServiceAPI\s*\(")),
-    # Temporal workflow/activity decorators
-    ("alive_framework", re.compile(r"@workflow\.defn")),
-    ("alive_framework", re.compile(r"@activity\.defn")),
-    # CLI entry points: @click.command/@click.group and commands registered on a
-    # group or app object (@cli.command(), @orders.group(), typer's @app.command()),
-    # plus a group's @cli.result_callback()
-    ("alive_framework", re.compile(r"@[\w.]+\.(command|group|result_callback)\b")),
-    # Ray Serve deployment decorators
-    ("alive_framework", re.compile(r"@serve\.(deployment|ingress)")),
-    # Orchestrator agent function registration
-    ("alive_framework", re.compile(r"@pipeline_step")),
-    # Test infrastructure
-    ("alive_test", re.compile(r"@pytest\.fixture")),
-    ("alive_property", re.compile(r"@property")),
-    ("alive_celery", re.compile(r"@(app\.task|shared_task|celery_app\.task)")),
-    ("alive_signal", re.compile(r"@(receiver|connect|signal_handler|on_event)")),
-]
+# Framework alive rules (decorators, base classes, conventions) live in the framework plug-ins:
+# pipeline/frameworks/ (one module per framework; teams add their own in .code-intel.toml [dead_code]).

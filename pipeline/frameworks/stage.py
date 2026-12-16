@@ -1,0 +1,157 @@
+"""The framework stage: plug-in endpoints become Endpoint nodes + ROUTES_TO edges; plug-in roots feed dead code.
+
+``detect_framework_endpoints`` runs inside the entry-point stage (``pipeline/entry_points.py``).
+``framework_alive_roots`` and ``framework_decorator_rules`` run inside dead-code detection.
+
+Endpoint ids stay ``endpoint:<METHOD>:<path>`` (the API-surface matcher and older graphs rely on it). Two handlers
+of the same method and path share the node, which keeps the first declaration (sorted by file, then line) and
+gets one ROUTES_TO edge per handler.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
+from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
+from pipeline.frameworks.context import FrameworkCtx
+
+logger = logging.getLogger(__name__)
+
+_LAST_TIMINGS: dict[str, float] = {}
+
+
+def repo_sections(repo_path: Path | None) -> Mapping[str, Mapping[str, Any]]:
+    """The ``.code-intel.toml`` sections of a repository (empty when absent or unreadable)."""
+    if repo_path is None:
+        return {}
+    from code_intel.repo_config import ConfigError, find_config, load_repo_config
+
+    if find_config(repo_path) is None:
+        return {}
+    try:
+        return load_repo_config(repo_path).sections
+    except ConfigError as exc:
+        logger.warning("framework stage: %s (using defaults)", exc)
+        return {}
+
+
+def endpoint_node(hit: EndpointHit) -> Node:
+    return Node(
+        id=f"endpoint:{hit.method}:{hit.path}",
+        name=f"{hit.method} {hit.path}",
+        kind=NodeKind.ENDPOINT,
+        file_path=hit.file_path,
+        start_line=hit.line,
+        end_line=hit.line,
+        metadata={
+            "http_method": hit.method.lower() if hit.method.isalpha() and hit.method not in ("ANY", "WS") else hit.method,
+            "route_path": hit.path,
+            "framework": hit.framework,
+            **dict(hit.metadata),
+        },
+    )
+
+
+def detect_framework_endpoints(
+    graph: KnowledgeGraph,
+    roots: Sequence[tuple[str, Path]],
+    changed_files: set[str] | None = None,
+    *,
+    sections: Mapping[str, Mapping[str, Any]] | None = None,
+    plugins: list[FrameworkPlugin] | None = None,
+) -> int:
+    """Add Endpoint nodes and ROUTES_TO edges from every framework plug-in; returns the number of routes added.
+
+    With *changed_files* only those files' routes are (re)extracted; the rest of the graph keeps its endpoints.
+    """
+    if sections is None:
+        sections = repo_sections(roots[0][1] if roots else None)
+    plugins = plugins if plugins is not None else load_frameworks(sections)
+    t_start = time.perf_counter()
+    ctx = FrameworkCtx(graph, roots, scan_files=changed_files, config=sections)
+    hits: list[EndpointHit] = []
+    for plugin in plugins:
+        t0 = time.perf_counter()
+        try:
+            hits.extend(plugin.endpoints(ctx))
+        except Exception as exc:  # one plug-in never breaks a build
+            logger.warning("framework plug-in %s failed on endpoints: %s", plugin.id, exc, exc_info=True)
+        _LAST_TIMINGS[f"endpoints:{plugin.id}"] = time.perf_counter() - t0
+    hits.sort(key=lambda h: (h.file_path, h.line, h.method, h.path, h.handler_id or ""))
+    edges_seen: set[tuple[str, str]] = set()
+    added = 0
+    for hit in hits:
+        node = endpoint_node(hit)
+        if graph.get_node(node.id) is None:
+            graph.add_node(node)
+        if hit.handler_id is not None and graph.get_node(hit.handler_id) is not None:
+            key = (node.id, hit.handler_id)
+            if key not in edges_seen:
+                edges_seen.add(key)
+                graph.add_edge(Edge(source_id=node.id, target_id=hit.handler_id, type=EdgeType.ROUTES_TO,
+                                    metadata={"framework": hit.framework}))
+        added += 1
+    _LAST_TIMINGS["endpoints"] = time.perf_counter() - t_start
+    logger.info("Framework endpoints: %d routes from %d plug-ins in %.3fs", added, len(plugins), _LAST_TIMINGS["endpoints"])
+    return added
+
+
+def framework_decorator_rules(repo_path: Path | None = None, sections=None, plugins=None):
+    """(reason prefix, compiled pattern) for every plug-in, in registry order (the dead-code decorator classifier)."""
+    if plugins is None:
+        plugins = load_frameworks(sections if sections is not None else repo_sections(repo_path))
+    out = []
+    for plugin in plugins:
+        out.extend(plugin.decorator_rules())
+    return out
+
+
+def framework_alive_roots(
+    graph: KnowledgeGraph,
+    repo_path: Path,
+    roots: Sequence[tuple[str, Path]] | None = None,
+    *,
+    sections=None,
+    plugins: list[FrameworkPlugin] | None = None,
+) -> dict[str, str]:
+    """Symbol id -> reason, from every plug-in that applies, plus the handlers of framework-detected endpoints."""
+    if sections is None:
+        sections = repo_sections(repo_path)
+    plugins = plugins if plugins is not None else load_frameworks(sections)
+    t_start = time.perf_counter()
+    ctx = FrameworkCtx(graph, roots or [("", repo_path)], config=sections)
+    out: dict[str, str] = {}
+    # Handlers of endpoints a framework plug-in found (legacy endpoints keep their own rules)
+    framework_eps = {
+        n.id: n.name for n in graph.iter_nodes()
+        if n.kind == NodeKind.ENDPOINT and (n.metadata or {}).get("framework")
+    }
+    if framework_eps:
+        for edge in graph.iter_edges():
+            if edge.type == EdgeType.ROUTES_TO and edge.source_id in framework_eps:
+                out.setdefault(edge.target_id, f"alive_framework: route {framework_eps[edge.source_id]}")
+    for plugin in plugins:
+        t0 = time.perf_counter()
+        try:
+            if plugin.applies(ctx):
+                for nid, reason in plugin.alive(ctx).items():
+                    out.setdefault(nid, reason)
+        except Exception as exc:
+            logger.warning("framework plug-in %s failed on alive roots: %s", plugin.id, exc, exc_info=True)
+        _LAST_TIMINGS[f"alive:{plugin.id}"] = time.perf_counter() - t0
+    _LAST_TIMINGS["alive"] = time.perf_counter() - t_start
+    logger.info("Framework alive roots: %d in %.3fs (%s)", len(out), _LAST_TIMINGS["alive"],
+                ", ".join(f"{k.split(':', 1)[1]} {v:.3f}" for k, v in _LAST_TIMINGS.items() if k.startswith("alive:")))
+    return out
+
+
+def last_timings() -> dict[str, float]:
+    """Seconds per plug-in phase in the last stage run (for ``build --profile`` style reports and the bench)."""
+    return dict(_LAST_TIMINGS)

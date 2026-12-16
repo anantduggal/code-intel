@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from code_intel.constants import DUNDER_METHODS, FRAMEWORK_ALIVE_PATTERNS, EdgeType, NodeKind
+from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 
@@ -75,12 +75,19 @@ _SKIP_DIRS: frozenset[str] = frozenset({".venv", "node_modules", ".git", "__pyca
 # ---------------------------------------------------------------------------
 
 
-def _classify_framework(node: Node, graph: KnowledgeGraph) -> str | None:
+def _framework_rules(repo_path: Path | None = None) -> list[tuple[str, re.Pattern[str]]]:
+    """Decorator rules of the framework plug-ins (``pipeline/frameworks``), in registry order."""
+    from pipeline.frameworks.stage import framework_decorator_rules
+
+    return framework_decorator_rules(repo_path)
+
+
+def _classify_framework(node: Node, graph: KnowledgeGraph, rules: list[tuple[str, re.Pattern[str]]] | None = None) -> str | None:
     """DEAD-002/DEAD-008: Framework decorators make a symbol alive."""
     if not node.decorators:
         return None
     for dec_str in node.decorators:
-        for reason_prefix, pattern in FRAMEWORK_ALIVE_PATTERNS:
+        for reason_prefix, pattern in rules if rules is not None else _framework_rules():
             if pattern.search(dec_str):
                 return f"{reason_prefix}: {dec_str}"
     return None
@@ -150,7 +157,7 @@ def _classify_signal(node: Node, graph: KnowledgeGraph) -> str | None:
     """DEAD-008: Signal handler fallback for patterns not caught by _classify_framework.
 
     The primary signal patterns (@receiver, @connect, @signal_handler, @on_event)
-    are already handled by FRAMEWORK_ALIVE_PATTERNS in _classify_framework.
+    are already handled by the framework plug-ins' decorator rules in _classify_framework.
     This classifier catches any remaining signal-like decorators.
     """
     if not node.decorators:
@@ -1313,8 +1320,14 @@ def detect_dead_code(
             return "alive_fastapi_depends: Depends()"
         return None
 
+    framework_rules = _framework_rules(repo_path)
+
+    def _fast_classify_framework(node: Node, _graph: KnowledgeGraph) -> str | None:
+        return _classify_framework(node, _graph, framework_rules)
+
     # Swap expensive classifiers with fast versions
     classifier_replacements: dict[Classifier, Classifier] = {
+        _classify_framework: _fast_classify_framework,
         _classify_protocol: _fast_classify_protocol,
         _classify_pydantic: _fast_classify_pydantic,
         _classify_fastapi_depends: _fast_classify_fastapi_depends,
@@ -1344,6 +1357,13 @@ def detect_dead_code(
     # 3a'. Whitelists: configured globs, stdlib protocol methods, asv benchmarks
     for nid, reason in _whitelist_roots(graph, symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
+
+    # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks)
+    from pipeline.frameworks.stage import framework_alive_roots
+
+    for nid, reason in framework_alive_roots(graph, repo_path).items():
+        if nid in symbol_by_id:
+            alive_reasons.setdefault(nid, reason)
 
     # 3a''. Exports (explicit re-exports, __all__) and, for libraries, the public API
     for nid, reason in _export_roots(graph, symbol_by_id).items():
