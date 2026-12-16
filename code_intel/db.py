@@ -78,12 +78,14 @@ class KuzuAdapter:
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = str(db_path)
         self._patched = False
+        self.read_only = False
         self._db: kuzu.Database | None = None
         self._conn: kuzu.Connection | None = None
 
     def init_db(self, read_only: bool = False) -> None:
         """Open the database. Read-write (the default) also creates the schema; servers open it ``read_only``."""
         self._db = open_database(self._db_path, read_only=read_only)
+        self.read_only = read_only
         self._conn = kuzu.Connection(self._db)
         if not read_only:
             self._create_schema()
@@ -221,6 +223,14 @@ class KuzuAdapter:
         if isinstance(result, list):
             raise TypeError("Multiple statements not supported; pass a single Cypher query.")
         return result.get_all()
+
+    def read_columns(self, cypher: str):
+        """Export one scan without building a Python list per result row."""
+        result = self._get_conn().execute(cypher)
+        if isinstance(result, list):
+            raise TypeError("Expected a single read query")
+        with result:
+            return result.get_as_arrow()
 
     def find_node(self, node_id: str) -> list[Any] | None:
         """Find a node by ID. Returns the row or None if not found."""

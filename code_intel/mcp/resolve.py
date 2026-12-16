@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from code_intel.mcp.serving import ServingGraph
 from search.symbols import _PIN_PRIORITY, SymbolIndex, normalize_name_query
 
 #: Candidates listed when a name is ambiguous.
@@ -42,6 +43,8 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
 
     if symbols is not None:
         ids = [i for i in symbols.exact(q) if symbols.entries[i].kind != "File"]
+    elif isinstance(adapter, ServingGraph):
+        ids = adapter.named(q)
     else:
         rows = adapter.query(
             "MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id LIMIT 50", {"q": q}

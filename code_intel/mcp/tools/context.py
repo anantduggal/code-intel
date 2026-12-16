@@ -1,11 +1,4 @@
-"""Context tool implementation for the code-intelligence MCP server.
-
-Provides a 360-degree view of any symbol: callers, callees, processes,
-community, types, and heritage -- all via Cypher queries against the
-KuzuDB graph.
-
-Consolidated from 11 queries down to ~4-5 (Phase 28 optimization).
-"""
+"""Format context from a revision snapshot or batched database reads."""
 
 from __future__ import annotations
 
@@ -18,6 +11,7 @@ from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of
 from code_intel.mcp.hints import context_hints
 from code_intel.mcp.scope import ScopeType, build_scope_clause
+from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.skills import scoped_guidance
 
 logger = logging.getLogger(__name__)
@@ -50,7 +44,7 @@ _COMMUNITY_PEERS = 5
 
 def format_context(
     symbol_id: str,
-    adapter: KuzuAdapter,
+    adapter: KuzuAdapter | ServingGraph,
     staleness_header: str,
     include_hints: bool = True,
     include: list[str] | None = None,
@@ -115,9 +109,12 @@ def format_context(
         parts.append(f"**Docstring:**\n```\n{docstring}\n```")
     parts.append("")
 
-    # Q2: callers + callees in one UNION ALL query (always run)
-    callers, callees = _query_callers_callees(adapter, symbol_id, _TOP_N, scope=scope)
-    n_callers, n_callees = _count_callers_callees(adapter, symbol_id, scope=scope)
+    # Filter before truncating so scoped counts and displayed rows agree.
+    if isinstance(adapter, ServingGraph):
+        callers, callees, n_callers, n_callees = adapter.context_calls(symbol_id, _TOP_N, scope)
+    else:
+        callers, callees = _query_callers_callees(adapter, symbol_id, _TOP_N, scope=scope)
+        n_callers, n_callees = _count_callers_callees(adapter, symbol_id, scope=scope)
 
     # -- Callers (the count is the true total, not the length of the capped list) --
     if expand_all or "callers" in expand:
@@ -182,10 +179,12 @@ def format_context(
     else:
         if member_of:
             comm_name = member_of[0]["name"]
-            # Count peers via query to show accurate peer count
             comm_id = member_of[0]["id"]
-            peers = _query_community_peers(adapter, comm_id, symbol_id, _COMMUNITY_PEERS)
-            parts.append(f"Community: {comm_name} ({len(peers)} peers)")
+            if isinstance(adapter, ServingGraph):
+                count = adapter.peer_count(comm_id, symbol_id, _COMMUNITY_PEERS)
+            else:
+                count = len(_query_community_peers(adapter, comm_id, symbol_id, _COMMUNITY_PEERS))
+            parts.append(f"Community: {comm_name} ({count} peers)")
         else:
             parts.append("Community: (none)")
 
@@ -239,7 +238,7 @@ def format_context(
             )
         )
 
-    logger.info("Context queries completed in %.3fs", time.monotonic() - t0)
+    logger.debug("Context queries completed in %.3fs", time.monotonic() - t0)
 
     return "\n".join(parts)
 
@@ -297,7 +296,7 @@ def _query_callers_callees(
 
 
 def _query_outgoing_edges(
-    adapter: KuzuAdapter, symbol_id: str, scope: ScopeType = None
+    adapter: KuzuAdapter | ServingGraph, symbol_id: str, scope: ScopeType = None
 ) -> dict[str, list[dict[str, Any]]]:
     """Q3: Fetch all outgoing non-CALLS edges in a single query.
 
@@ -306,6 +305,8 @@ def _query_outgoing_edges(
 
     When ``scope`` is set, only targets matching the repo scope are returned.
     """
+    if isinstance(adapter, ServingGraph):
+        return adapter.relations(symbol_id, scope)
     scope_clause, scope_params = build_scope_clause("other", scope)
     cypher = (
         "MATCH (sym:CodeNode)-[r:CodeRelation]->(other:CodeNode) "
@@ -333,8 +334,10 @@ def _query_outgoing_edges(
     return result
 
 
-def _query_incoming_heritage(adapter: KuzuAdapter, symbol_id: str) -> list[dict[str, Any]]:
+def _query_incoming_heritage(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[dict[str, Any]]:
     """Q3b: Fetch incoming EXTENDS/IMPLEMENTS edges (heritage children)."""
+    if isinstance(adapter, ServingGraph):
+        return adapter.children(symbol_id)
     cypher = (
         "MATCH (child:CodeNode)-[r:CodeRelation]->(sym:CodeNode) "
         "WHERE sym.id = $sid AND (r.type = 'EXTENDS' OR r.type = 'IMPLEMENTS') "
@@ -346,9 +349,11 @@ def _query_incoming_heritage(adapter: KuzuAdapter, symbol_id: str) -> list[dict[
 
 
 def _query_community_peers(
-    adapter: KuzuAdapter, comm_id: str, symbol_id: str, limit: int
+    adapter: KuzuAdapter | ServingGraph, comm_id: str, symbol_id: str, limit: int
 ) -> list[dict[str, Any]]:
     """Q4 (conditional): Fetch community peers, excluding the target symbol."""
+    if isinstance(adapter, ServingGraph):
+        return adapter.peers(comm_id, symbol_id, limit)
     cypher = (
         "MATCH (peer:CodeNode)-[r:CodeRelation]->(comm:CodeNode) "
         "WHERE comm.id = $cid AND r.type = 'MEMBER_OF' AND peer.id <> $sid "

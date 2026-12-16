@@ -15,6 +15,7 @@ from collections import defaultdict
 from typing import Any
 
 from code_intel.mcp.formatting import qualified_name_of, stable_key
+from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
 from search.symbols import looks_like_test_path
 
@@ -39,6 +40,8 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
     """True when symbols at the depth limit have callers the traversal did not reach."""
     if not frontier:
         return False
+    if isinstance(adapter, ServingGraph):
+        return adapter.more_callers(frontier, seen)
     rows = adapter.query(
         "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'CALLS' RETURN DISTINCT c.id",
         {"ids": frontier},

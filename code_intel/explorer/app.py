@@ -42,6 +42,7 @@ from code_intel.mcp.descriptions import (
 from code_intel.mcp.envelope import Status, ref_error, tool_error
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
+from code_intel.mcp.serving import ServingGraph, serving_graph
 from code_intel.mcp.staleness import check_staleness, format_staleness_header
 from code_intel.mcp.surface import compact_tools, enabled_tools, prune_tools
 from code_intel.mcp.surface import instructions as surface_instructions
@@ -139,6 +140,9 @@ def register_tools(
         from code_intel.mcp.hubs import load_hubs
 
         adapter.impact_hubs, adapter.process_names = load_hubs(db_path.parent)
+    # Each revision registers fresh closures, so an in-flight request keeps
+    # its own graph and symbol index even when the next server is ready.
+    graph = serving_graph(adapter)
     # -- Compute staleness once (cached as closure variable) --
     staleness_header = ""
     if repo_path and db_path:
@@ -294,9 +298,9 @@ def register_tools(
         except ValueError as exc:
             return staleness_header + str(exc)
 
-        # Optional process grouping via Cypher
+        # Optional process grouping for expanded query results
         needs_groups = include_hints or bool({"all", "process_groups"}.intersection(include or ()))
-        process_groups = _build_process_groups(results, adapter) if needs_groups else None
+        process_groups = _build_process_groups(results, graph) if needs_groups else None
 
         # Build warning prefix if fallback
         warning = _HYBRID_FALLBACK_WARNING if fallback else ""
@@ -325,7 +329,7 @@ def register_tools(
         )
 
     def _resolve(symbol_id: str) -> Resolution:
-        return resolve_symbol(symbol_id, adapter, search_engine.symbols if search_engine is not None else None)
+        return resolve_symbol(symbol_id, graph, search_engine.symbols if search_engine is not None else None)
 
     def _unresolved(r: Resolution) -> CallToolResult:
         if r.candidates:
@@ -337,7 +341,7 @@ def register_tools(
         r = _resolve(symbol)
         if r.node_id is None:
             return _unresolved(r)
-        return r.message + format_callers(r.node_id, adapter, staleness_header)
+        return r.message + format_callers(r.node_id, graph, staleness_header)
 
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
@@ -345,7 +349,7 @@ def register_tools(
         if r.node_id is None:
             return _unresolved(r)
         return r.message + format_context(
-            r.node_id, adapter, staleness_header, include_hints=False, include=include or ["callers", "callees"],
+            r.node_id, graph, staleness_header, include_hints=False, include=include or ["callers", "callees"],
             source_roots=roots,
         )
 
@@ -355,7 +359,7 @@ def register_tools(
         if r.node_id is None:
             return _unresolved(r)
         return r.message + format_impact_answer(
-            r.node_id, adapter, max_depth, staleness_header,
+            r.node_id, graph, max_depth, staleness_header,
             symbols=search_engine.symbols if search_engine is not None else None, include=include,
         )
 
@@ -514,7 +518,7 @@ def register_tools(
 
 def _build_process_groups(
     results: list[SearchResult],
-    adapter: KuzuAdapter,
+    adapter: KuzuAdapter | ServingGraph,
 ) -> dict[str, list[SearchResult]] | None:
     """Group results by process using STEP_IN_PROCESS edges in the graph.
 
@@ -527,6 +531,8 @@ def _build_process_groups(
     result_map = {r.node_id: r for r in results}
 
     names = getattr(adapter, "process_names", None)
+    if isinstance(adapter, ServingGraph):
+        names = adapter.processes(node_ids)
     if isinstance(names, dict):
         rows = [(node_id, name) for node_id in node_ids for name in names.get(node_id, ())]
     else:

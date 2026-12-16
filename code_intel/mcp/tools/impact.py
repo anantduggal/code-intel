@@ -6,8 +6,7 @@ into three confidence tiers: WILL BREAK, LIKELY AFFECTED, and MAY NEED TESTING.
 A class or file is reached through its members too. Downstream callees are a
 separate ranked tier after the callers (for a test seed: what the test exercises).
 
-BFS traversal and process lookup use batch Cypher queries (one per depth level
-for BFS, one total for process associations) to avoid N+1 query patterns.
+The server and the batched Cypher fallback share the traversal and ranking rules.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref, stable_key
 from code_intel.mcp.hints import impact_hints
 from code_intel.mcp.scope import ScopeType, filter_results_by_scope
+from code_intel.mcp.serving import ServingGraph
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +64,7 @@ _NOT_TRACKED = (
 
 def format_impact(
     symbol_id: str,
-    adapter: KuzuAdapter,
+    adapter: KuzuAdapter | ServingGraph,
     max_depth: int,
     staleness_header: str,
     include_hints: bool = True,
@@ -98,10 +98,13 @@ def format_impact(
         )
 
     symbol_name = row[1]  # name column
-    seed_info = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.id = $id RETURN n.is_test, n.file_path, n.metadata", {"id": symbol_id}
-    )
-    seed_is_test, seed_file, seed_meta = seed_info[0] if seed_info else (False, "", None)
+    if isinstance(adapter, ServingGraph):
+        seed_is_test, seed_file, seed_meta = adapter.seed_info(symbol_id)
+    else:
+        seed_info = adapter.query(
+            "MATCH (n:CodeNode) WHERE n.id = $id RETURN n.is_test, n.file_path, n.metadata", {"id": symbol_id}
+        )
+        seed_is_test, seed_file, seed_meta = seed_info[0] if seed_info else (False, "", None)
     seed_is_test = bool(seed_is_test) or _is_test_path(seed_file or "")
 
     # -- Batch BFS traversal + process grouping --
@@ -117,7 +120,7 @@ def format_impact(
 
     tier_processes = _batch_process_lookup(adapter, tiers)
     elapsed = time.perf_counter() - start
-    logger.info(f"Impact BFS completed in {elapsed:.3f}s")
+    logger.debug("Impact BFS completed in %.3fs", elapsed)
 
     all_process_names: set[str] = set()
     for procs in tier_processes.values():
@@ -242,7 +245,7 @@ def format_impact(
 # ---------------------------------------------------------------------------
 
 
-def _batch_query_callers(adapter: KuzuAdapter, target_ids: list[str]) -> list[dict[str, Any]]:
+def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[str]) -> list[dict[str, Any]]:
     """Query the direct dependents of multiple symbols in a single batch Cypher query.
 
     A dependent is the source of a CALLS, EXTENDS, IMPLEMENTS, IMPORTS or USES_TYPE edge into a
@@ -259,6 +262,8 @@ def _batch_query_callers(adapter: KuzuAdapter, target_ids: list[str]) -> list[di
     """
     if not target_ids:
         return []
+    if isinstance(adapter, ServingGraph):
+        return adapter.dependents(target_ids, _DEPENDENT_EDGE_WEIGHTS)
     rows = adapter.query(
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
         "WHERE target.id IN $target_ids AND r.type IN $types "
@@ -282,7 +287,7 @@ def _batch_query_callers(adapter: KuzuAdapter, target_ids: list[str]) -> list[di
     ]
 
 
-def _seed_members(adapter: KuzuAdapter, symbol_id: str) -> list[str]:
+def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[str]:
     """What changing ``symbol_id`` also changes: a class's methods; a file's symbols and their methods."""
     kind = symbol_id.rsplit(":", 1)[-1]
     if kind not in ("Class", "File"):
@@ -290,11 +295,14 @@ def _seed_members(adapter: KuzuAdapter, symbol_id: str) -> list[str]:
     members: list[str] = []
     frontier = [symbol_id]
     for _ in range(2 if kind == "File" else 1):
-        rows = adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
-            "RETURN m.id, m.kind",
-            {"ids": frontier},
-        )
+        if isinstance(adapter, ServingGraph):
+            rows = adapter.defines(frontier)
+        else:
+            rows = adapter.query(
+                "MATCH (a:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
+                "RETURN m.id, m.kind",
+                {"ids": frontier},
+            )
         members.extend(r[0] for r in rows)
         frontier = [r[0] for r in rows if r[1] == "Class"]
         if not frontier:
@@ -302,19 +310,22 @@ def _seed_members(adapter: KuzuAdapter, symbol_id: str) -> list[str]:
     return members
 
 
-def _batch_callees(adapter: KuzuAdapter, symbol_id: str, limit: int = _MAX_CALLEES) -> list[dict[str, Any]]:
+def _batch_callees(adapter: KuzuAdapter | ServingGraph, symbol_id: str, limit: int = _MAX_CALLEES) -> list[dict[str, Any]]:
     """What the symbol (and, for a class or file, its members) calls directly, ranked.
 
     Ranked by summed edge confidence over the seed's call sites, then by file and line. Callees
     outside the repo and the seed's own members are left out.
     """
     seeds = [symbol_id, *_seed_members(adapter, symbol_id)]
-    rows = adapter.query(
-        "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) "
-        "WHERE s.id IN $ids AND r.type = 'CALLS' AND t.kind <> 'ExternalModule' "
-        "RETURN t.id, t.name, t.kind, t.file_path, t.start_line, r.confidence",
-        {"ids": seeds},
-    )
+    if isinstance(adapter, ServingGraph):
+        rows = adapter.callees(seeds)
+    else:
+        rows = adapter.query(
+            "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) "
+            "WHERE s.id IN $ids AND r.type = 'CALLS' AND t.kind <> 'ExternalModule' "
+            "RETURN t.id, t.name, t.kind, t.file_path, t.start_line, r.confidence",
+            {"ids": seeds},
+        )
     seed_set = set(seeds)
     best: dict[str, dict[str, Any]] = {}
     for tid, name, kind, file_path, start_line, conf in rows:
@@ -391,7 +402,7 @@ def _public_api_note(metadata_json: str | None) -> str:
     return ""
 
 
-def _batch_query_processes(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[str, list[str]]:
+def _batch_query_processes(adapter: KuzuAdapter | ServingGraph, symbol_ids: list[str]) -> dict[str, list[str]]:
     """Query process associations for multiple symbols in a single batch Cypher query.
 
     Args:
@@ -403,6 +414,8 @@ def _batch_query_processes(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[
     """
     if not symbol_ids:
         return {}
+    if isinstance(adapter, ServingGraph):
+        return adapter.processes(symbol_ids)
     rows = adapter.query(
         "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) "
         "WHERE sym.id IN $symbol_ids AND r.type = 'STEP_IN_PROCESS' "
@@ -422,7 +435,7 @@ def _batch_query_processes(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[
 
 
 def _batch_bfs(
-    adapter: KuzuAdapter, symbol_id: str, max_depth: int
+    adapter: KuzuAdapter | ServingGraph, symbol_id: str, max_depth: int
 ) -> dict[str, list[dict[str, Any]]]:
     """Perform BFS over reverse dependent edges, classifying dependents into tiers.
 
@@ -456,7 +469,7 @@ def _traverse(seeds, max_depth, callers_for):
     tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
     visited: set[str] = set(seeds)
     current_level: set[str] = set(seeds)
-    cumulative_conf: dict[str, float] = {sid: 1.0 for sid in seeds}
+    cumulative_conf: dict[str, float] = dict.fromkeys(seeds, 1.0)
     # Track tier placement for multi-path upgrades: caller_id -> (tier, index)
     tier_placement: dict[str, tuple[str, int]] = {}
 
@@ -532,7 +545,7 @@ def _affected_symbol(caller: dict[str, Any], depth: int, path_confidence: float)
 
 
 def _batch_process_lookup(
-    adapter: KuzuAdapter, tiers: dict[str, list[dict[str, Any]]]
+    adapter: KuzuAdapter | ServingGraph, tiers: dict[str, list[dict[str, Any]]]
 ) -> dict[str, list[str]]:
     """Look up process associations for all symbols across all tiers in one query.
 
