@@ -21,6 +21,7 @@ import {
   useGraphData,
 } from "@/hooks/useGraphData";
 import { DEAD_COLORS, IMPACT_COLORS, PATH_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
+import { nameFromId, overlayKey } from "@/lib/hash";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
 import { firstShown, pathEdgeKeys, pathHops, pathTint, pickPath } from "@/lib/path";
 import type { ChangesResult, CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, Overlay, TracePath, TraceResult, View } from "@/lib/types";
@@ -151,6 +152,9 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   traceRef.current = trace;
   // The overlay to open again (see Props.overlay); cleared once it is.
   const carried = useRef<Overlay>(overlay ?? null);
+  // The overlay this workspace has open (or is opening), as overlayKey. App's overlay with another key came from the
+  // URL (back / forward, an edited link) and is opened here; with this key it is our own report coming back.
+  const ownKey = useRef(overlayKey(overlay ?? null));
 
   const dataRef = useRef<GraphData | null>(null);
   dataRef.current = data;
@@ -589,7 +593,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     [drawPath, onSelectedNodeChange],
   );
 
-  const nameOf = useCallback((id: string) => dataRef.current?.nodes.find((n) => n.id === id)?.name ?? id.split(":").slice(-2, -1)[0] ?? id, []);
+  const nameOf = useCallback((id: string) => dataRef.current?.nodes.find((n) => n.id === id)?.name ?? nameFromId(id), []);
 
   /** `p` / the detail panel's path button: start a path at the selection, or end the one being picked there. */
   const pathKey = useCallback(() => {
@@ -618,30 +622,51 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   // An overlay open when the view changed opens again for this view (galaxy counts mean nothing inside a community,
   // so it reloads rather than carrying data over), once this view's data is in: pulling members in needs it. A
   // path being picked keeps its start, so the end can be found by a search that jumps to another community.
+  const openOverlay = useCallback(
+    (o: Overlay) => {
+      if (o?.kind === "dead") return void loadDead();
+      if (o?.kind === "changes") return void loadChanges(o.ref);
+      if (o?.target) return void runTrace(o.source, o.target, o.allEdges, true);
+      setDead(null);
+      setChanges(null);
+      dropTrace();
+      if (o) setTrace({ source: o.source, target: null, allEdges: o.allEdges, result: null, shown: 0, communityOf: null, loading: false, error: null });
+    },
+    [loadDead, loadChanges, runTrace, dropTrace],
+  );
+
   useEffect(() => {
     const o = carried.current;
     if (!data || !o) return;
     carried.current = null;
-    if (o.kind === "dead") void loadDead();
-    else if (o.kind === "changes") void loadChanges(o.ref);
-    else if (o.target) void runTrace(o.source, o.target, o.allEdges, true);
-    else setTrace({ source: o.source, target: null, allEdges: o.allEdges, result: null, shown: 0, communityOf: null, loading: false, error: null });
+    openOverlay(o);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
+
+  // An overlay from the URL for this same view: open it now, or once the view's data is in (as a carried one).
+  useEffect(() => {
+    const o = overlay ?? null;
+    const key = overlayKey(o);
+    if (key === ownKey.current) return;
+    ownKey.current = key;
+    if (dataRef.current) openOverlay(o);
+    else carried.current = o;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overlay]);
 
   // Tell App which overlay is open, so the next view opens it too. Not before the carried one has opened: that
   // would report "none" and lose it.
   useEffect(() => {
     if (carried.current) return;
-    onOverlayChange?.(
-      dead
-        ? { kind: "dead" }
-        : changes
-          ? { kind: "changes", ref: changes.ref }
-          : trace
-            ? { kind: "path", source: trace.source, target: trace.target, allEdges: trace.allEdges }
-            : null,
-    );
+    const o: Overlay = dead
+      ? { kind: "dead" }
+      : changes
+        ? { kind: "changes", ref: changes.ref }
+        : trace
+          ? { kind: "path", source: trace.source, target: trace.target, allEdges: trace.allEdges }
+          : null;
+    ownKey.current = overlayKey(o);
+    onOverlayChange?.(o);
   }, [dead, changes, trace, onOverlayChange]);
 
   // In the galaxy the stars a path crosses light up too; inside a community only its steps do.

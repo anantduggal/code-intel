@@ -5,6 +5,7 @@ A 3D "galaxy" of the code graph in the browser.
 ```bash
 code-intel build --repo .
 code-intel explore        # serves the graph on localhost and opens http://localhost:8765/explorer/
+code-intel explore --changes main...HEAD   # ...with that diff and its blast radius drawn
 ```
 
 `code-intel serve` serves the same page at `/explorer/`, next to the MCP endpoint.
@@ -47,7 +48,16 @@ nothing to build time or to the MCP tools.
 - **Search.** Press `/` or Cmd/Ctrl+K for the header search. It resolves a name through the server's search engine
   (exact names first) and falls back to a plain name match when the graph has no search index. Arrow keys and Enter
   pick a hit, and the explorer jumps into its community with the hit selected.
-- **Links.** The URL holds the view: `#/community/<id>?node=<symbol id>`. Back and forward work.
+- **Links.** The URL holds the view, the selection and the open overlay, so a link opens what you were looking at:
+  - `#/community/<id>?node=<symbol id>`: a community, with a symbol selected.
+  - `#/?changes=main...HEAD`: a diff's blast radius. `changes=` alone means uncommitted work.
+  - `#/?dead`: the dead-code overlay.
+  - `#/?path=<from>&to=<to>`: the paths from one symbol to another. Names work as well as ids, as in `trace`. Add
+    `&edges=all` to follow dependency edges too; leave out `to` to start picking a path.
+
+  Back and forward move between views and selections. Opening or closing an overlay updates the current entry
+  without adding one, so Back still means "the previous place". `code-intel explore` takes the same overlays:
+  `--changes [REF]`, `--dead`, or `--path FROM TO`.
 
 ## How it reads the graph
 

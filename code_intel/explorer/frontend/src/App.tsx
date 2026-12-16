@@ -3,7 +3,7 @@ import { ChevronLeft } from "lucide-react";
 import { GraphWorkspace } from "@/components/GraphWorkspace";
 import { SearchBox } from "@/components/SearchBox";
 import { fetchCommunities } from "@/hooks/useGraphData";
-import { decodeHash, encodeHash } from "@/lib/hash";
+import { decodeHash, encodeHash, overlayKey } from "@/lib/hash";
 import type { FocusRequest, Overlay, SearchHit, View } from "@/lib/types";
 
 export function App() {
@@ -11,28 +11,36 @@ export function App() {
   const [view, setView] = useState<View>(initial.current.view);
   const [nodeId, setNodeId] = useState<string | null>(initial.current.nodeId);
   const [communityName, setCommunityName] = useState<string | undefined>();
-  const skipHashWrite = useRef(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   // Outlives the workspace, which is keyed by view: an overlay open in the galaxy stays open in a drilled community.
-  const [overlay, setOverlay] = useState<Overlay>(null);
+  // It starts from the URL, so a link (`#/?changes=main...HEAD`) opens the page with the overlay drawn.
+  const [overlay, setOverlay] = useState<Overlay>(initial.current.overlay);
+  // The view + selection part of the current history entry's hash.
+  const step = useRef(encodeHash(initial.current.view, initial.current.nodeId));
 
-  // state -> hash
+  // state -> hash. A new view or selection is a step back/forward can return to; opening, changing or closing an
+  // overlay rewrites the current step instead, so Back still means "the previous place", not "undo the overlay".
   useEffect(() => {
-    if (skipHashWrite.current) {
-      skipHashWrite.current = false;
-      return;
-    }
-    const next = encodeHash(view, nodeId);
-    if (window.location.hash !== next) window.history.pushState(null, "", next);
-  }, [view, nodeId]);
+    const here = encodeHash(view, nodeId);
+    const next = encodeHash(view, nodeId, overlay);
+    const replace = here === step.current;
+    step.current = here;
+    if (window.location.hash === next) return;
+    if (replace) window.history.replaceState(null, "", next);
+    else window.history.pushState(null, "", next);
+  }, [view, nodeId, overlay]);
 
-  // back / forward -> state
+  // back / forward / an edited URL -> state, the overlay included
   useEffect(() => {
     const onHash = () => {
       const r = decodeHash(window.location.hash);
-      skipHashWrite.current = true;
-      setView(r.view);
+      // This entry is where we are now: writing the state back to it rewrites it rather than adding a step. (A flag
+      // set here and cleared by the write would stay set when nothing changed, e.g. popstate + hashchange for one Back.)
+      step.current = encodeHash(r.view, r.nodeId);
+      // Unchanged parts keep their objects, so nothing keyed on them starts over.
+      setView((v) => (encodeHash(v) === encodeHash(r.view) ? v : r.view));
       setNodeId(r.nodeId);
+      setOverlay((o) => (overlayKey(o) === overlayKey(r.overlay) ? o : r.overlay));
     };
     window.addEventListener("popstate", onHash);
     window.addEventListener("hashchange", onHash);

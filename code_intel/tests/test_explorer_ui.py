@@ -144,7 +144,7 @@ def test_explore_serves_the_explorer_with_the_bridge(db, monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(command.uvicorn, "run", lambda app, host, port, log_level: seen.update(app=app, host=host, port=port))
     monkeypatch.setattr(command.webbrowser, "open", lambda url: seen.update(opened=url))
-    assert cli.cli.commands["explore"] is command.explore  # the placeholder in cli.py is replaced
+    assert cli.cli.commands["explore"] is command.explore  # registered from its own module
     result = CliRunner().invoke(cli.cli, ["explore", "--db", str(db), "--port", "8765", "--no-browser"])
     assert result.exit_code == 0, result.output
     assert seen["host"] == "127.0.0.1" and seen["port"] in range(8765, 8768)
@@ -152,6 +152,39 @@ def test_explore_serves_the_explorer_with_the_bridge(db, monkeypatch):
     assert "opened" not in seen
     routes = {getattr(r, "path", "") for r in seen["app"].routes}
     assert {"/api/mcp", "/explorer"} <= routes
+
+
+def test_explore_opens_the_page_with_an_overlay(db, monkeypatch):
+    """`explore --changes/--dead/--path` print (and open) the page's own overlay URL; the page reads it back
+    (src/lib/hash.ts, whose test pins the same strings)."""
+    from code_intel import cli
+    from code_intel.explorer import command
+
+    monkeypatch.setattr(command.uvicorn, "run", lambda app, host, port, log_level: None)
+    base = ["explore", "--db", str(db), "--port", "8765", "--no-browser"]
+    for args, fragment in [
+        (["--changes", "origin/main...HEAD"], "#/?changes=origin/main...HEAD"),
+        (["--changes"], "#/?changes="),
+        (["--changes", "a&b=c+d #e"], "#/?changes=a%26b%3Dc%2Bd%20%23e"),
+        (["--dead"], "#/?dead"),
+        (["--path", "BaseCommand.main", "pkg/a.py:run:Function"], "#/?path=BaseCommand.main&to=pkg/a.py:run:Function"),
+        ([], ""),
+    ]:
+        result = CliRunner().invoke(cli.cli, base + args)
+        assert result.exit_code == 0, result.output
+        assert re.search(rf"http://localhost:\d+/explorer/{re.escape(fragment)}\n", result.output), (args, result.output)
+
+    two = CliRunner().invoke(cli.cli, [*base, "--dead", "--changes", "HEAD~1"])
+    assert two.exit_code == 2 and "Pick one overlay" in two.output
+
+    # --repo reaches the app, as with `serve`: the changes overlay diffs that repo.
+    from code_intel.explorer import app as explorer_app
+
+    made: dict = {}
+    real = explorer_app.create_serve_app
+    monkeypatch.setattr(explorer_app, "create_serve_app", lambda db_path, **kw: made.update(kw) or real(db_path, **kw))
+    assert CliRunner().invoke(cli.cli, [*base, "--repo", str(db.parent.parent)]).exit_code == 0
+    assert made == {"repo_path": str(db.parent.parent)}
 
 
 def _tool(client: TestClient, name: str, arguments: dict) -> dict:
