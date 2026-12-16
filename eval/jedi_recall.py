@@ -99,6 +99,14 @@ def _definition_id(spans, line: int, name: str) -> str | None:
     return None
 
 
+def _source_definition(scopes: list[tuple[int, int, str]], line: int, name: str) -> str | None:
+    """The scope the SOURCE defines at ``line`` under ``name`` (its would-be node id), whether or not the graph has it."""
+    for start, _end, nid in scopes:
+        if start <= line <= start + 40 and nid.split(":")[1].rsplit(".", 1)[-1] == name:
+            return nid
+    return None
+
+
 def _is_test_path(rel: str) -> bool:
     parts = rel.split("/")
     return parts[-1].startswith("test_") or parts[-1] == "conftest.py" or any(p in ("tests", "test") for p in parts[:-1])
@@ -262,6 +270,9 @@ def main() -> None:
     # The caller is the innermost def in the SOURCE (``outer.inner`` for a nested def), so a graph that credits a
     # nested def's calls to the outer def misses them. ``lenient`` takes the innermost symbol the graph extracted,
     # as runs before 2026-12-16 01:45 did.
+    # A callee the graph has no node for (a nested def, a def under a module-level if/try, a class in a def) is
+    # named from the source too and counts as a miss, never dropped: excluding such sites inflated recall
+    # (orchestrator 02:41, PY-QUALITY #16). ``lenient`` keeps the old rule (graph-node callees only), for comparison.
     truth: dict[tuple[str, str], tuple[str, str, bool]] = {}
     lenient: dict[tuple[str, str], bool] = {}
     where: dict[str, str] = {}  # caller id -> "in a def" | "under if/try" (from the source, see _source_scopes)
@@ -270,13 +281,20 @@ def main() -> None:
         rel, line = r["file"], r["line"]
         target = next((t for drel, dline, name in r["defs"]
                        if (t := _definition_id(by_file.get(drel, ()), dline, name))), None)
-        if target is None or rel not in by_file:
-            continue
+        in_graph = target is not None
+        if target is None:
+            for drel, dline, name in r["defs"]:
+                if drel not in scopes:
+                    scopes[drel] = _source_scopes(src, drel, where)
+                if (target := _source_definition(scopes[drel], dline, name)) is not None:
+                    break
+        if target is None:
+            continue  # Jedi's definition is not a def or class in the source (a lambda, an assignment)
         if rel not in scopes:
             scopes[rel] = _source_scopes(src, rel, where)
         caller = _innermost(scopes[rel], rel, line)
-        loose = _enclosing(by_file[rel], rel, line)
-        if loose != target:
+        loose = _enclosing(by_file.get(rel, ()), rel, line)
+        if in_graph and loose != target:
             lenient.setdefault((loose, target), _is_test_path(rel))
         if caller == target:
             continue  # recursion: the graph records no self-edge
@@ -291,12 +309,17 @@ def main() -> None:
           f"missed {len(graded) - len(hit)}")
     for shape, n in by_shape.most_common():
         print(f"    {shape:10s} {hit_shape[shape]:5d}/{n:<5d} {hit_shape[shape] / n:.3f}")
+    nodes = {nid for spans in by_file.values() for _, _, nid, _, _ in spans}
+    nodeless = {k for k in graded if k[0] not in nodes and not k[0].endswith(":File") or k[1] not in nodes}
+    print(f"    {'node-less':12s} {len(nodeless & hit):5d}/{len(nodeless):<5d} (caller or callee has no graph node: "
+          f"always a miss; counted, not dropped)")
     for bucket in ("in a def", "under if/try"):
         sel = {k for k in graded if where.get(k[0]) == bucket}
         print(f"    {bucket:12s} {len(sel & hit):5d}/{len(sel):<5d} {len(sel & hit) / max(len(sel), 1):.3f} "
               f"(caller {'nested in a def' if bucket == 'in a def' else 'a module def inside a module-level if/try/with'})")
     loose_graded = {k for k, t in lenient.items() if args.include_tests or not t}
-    print(f"  lenient (caller = innermost extracted symbol): {len(loose_graded & edges)}/{len(loose_graded)} = "
+    print(f"  lenient (old metric: caller = innermost extracted symbol, node-less callees dropped): "
+          f"{len(loose_graded & edges)}/{len(loose_graded)} = "
           f"{len(loose_graded & edges) / max(len(loose_graded), 1):.3f}")
 
     # Impact recall: each called non-test definition's upstream set (depth D) in Jedi's call graph vs the graph's

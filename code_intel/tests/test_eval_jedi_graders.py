@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("jedi")
 
 from eval.jedi_calls import Oracle
-from eval.jedi_recall import _innermost, _source_scopes, _upstream
+from eval.jedi_recall import _innermost, _source_definition, _source_scopes, _upstream
 
 SHOP = (
     "class Widget:\n"            # 1
@@ -70,6 +70,10 @@ def test_source_scopes_name_nested_defs_and_bucket_them_from_the_source(tmp_path
     assert _innermost(scopes, "shop/flow.py", 3) == "shop/flow.py:register.tool:Function"
     assert _innermost(scopes, "shop/flow.py", 17) == "shop/flow.py:Cart.add.check:Function"
     assert _innermost(scopes, "shop/flow.py", 18) == "shop/flow.py:Cart.add:Method"
+    # a callee the graph may lack is still named from the source (an honest miss, never a dropped site)
+    assert _source_definition(scopes, 2, "tool") == "shop/flow.py:register.tool:Function"
+    assert _source_definition(scopes, 10, "total") == "shop/flow.py:total:Function"
+    assert _source_definition(scopes, 2, "missing") is None
     assert where == {
         "shop/flow.py:register.tool:Function": "in a def",
         "shop/flow.py:Cart.add.check:Function": "in a def",
