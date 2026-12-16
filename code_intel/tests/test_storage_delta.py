@@ -103,3 +103,37 @@ def test_delta_sees_in_place_metadata_changes_and_dirties_both_call_endpoints(tm
     assert (calls.source_id, calls.target_id, "CALLS") in delta.edges_delete
     assert {calls.source_id, calls.target_id} <= delta.search_dirty
     assert StorageDelta.full_rewrite("r").full and not StorageDelta.full_rewrite().empty
+
+
+def _patched_equals_full(base, root, mutate) -> StorageDelta:
+    before = storage_fingerprint(base)
+    old_docs = generate_body_representations(base, {"": root})
+    mutate()
+    delta, _ = compute_storage_delta(before, base)  # no files_changed on purpose (a Layer-2 or synthetic delta)
+    new_docs = generate_body_representations(base, {"": root})
+    assert {**old_docs, **{k: new_docs[k] for k in delta.search_dirty if k in new_docs}} == new_docs
+    return delta
+
+
+def test_a_changed_method_span_dirties_its_class(tmp_path: Path) -> None:
+    """Codex's CONTRACT 2 amendment: a class's body record skips its methods' lines."""
+    _name, base, _new, _changed, root = next(_replay(tmp_path))
+    method = next(n for n in base.iter_nodes() if n.kind.value == "Method" and "." in n.id.rsplit(":", 2)[1])
+    owner = f"{method.file_path}:{method.id.rsplit(':', 2)[1].rsplit('.', 1)[0]}:Class"
+
+    def shrink() -> None:
+        method.end_line = (method.end_line or 0) - 1
+
+    assert owner in _patched_equals_full(base, root, shrink).search_dirty
+
+
+def test_a_same_id_rename_dirties_callers_and_callees(tmp_path: Path) -> None:
+    """Codex's CONTRACT 2 amendment: headers name the top callers and callees, even when no edge changed."""
+    _name, base, _new, _changed, root = next(_replay(tmp_path))
+    calls = next(e for e in base.iter_edges() if e.type.value == "CALLS")
+    callee = base.get_node(calls.target_id)
+
+    def rename() -> None:
+        callee.name = callee.name + "_renamed"
+
+    assert calls.source_id in _patched_equals_full(base, root, rename).search_dirty
