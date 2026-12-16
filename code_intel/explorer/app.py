@@ -32,7 +32,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.extras import MissingExtraError, has_module
 from code_intel.mcp.resources import register_resources
-from code_intel.mcp.envelope import Status, tool_error
+from code_intel.mcp.envelope import Status, ref_error, tool_error
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -340,10 +340,10 @@ def register_tools(
             symbols=search_engine.symbols if search_engine is not None else None, include=include,
         )
 
-    @mcp.tool()
+    @mcp.tool(structured_output=False)
     async def detect_changes(
         ref: str | None = None, scope: str | None = None, include_hints: bool = True
-    ) -> str:
+    ) -> str | CallToolResult:
         """Map git diff to graph symbols: see which functions/classes changed.
 
         Args:
@@ -356,18 +356,20 @@ def register_tools(
 
         Related: impact (blast radius for changed symbol) | context (details) | coupling (co-change files)
         """
+        if (err := ref_error(repo_path or "", ref)) is not None:
+            return err
         return format_detect_changes(
             adapter, repo_path or "", ref, staleness_header, include_hints=include_hints, scope=scope
         )
 
-    @mcp.tool()
+    @mcp.tool(structured_output=False)
     async def diff_impact(
         ref: str | None = None,
         max_depth: int = 3,
         scope: str | None = None,
         include_hints: bool = True,
         include: list[str] | None = None,
-    ) -> str:
+    ) -> str | CallToolResult:
         """Blast radius for all changed symbols in a diff -- one call, full picture.
 
         Args:
@@ -383,6 +385,8 @@ def register_tools(
 
         Related: detect_changes (list changed symbols) | impact (single symbol blast radius) | context (symbol details)
         """
+        if (err := ref_error(repo_path or "", ref)) is not None:
+            return err
         return format_diff_impact(
             adapter, repo_path or "", ref, max_depth,
             staleness_header, include_hints=include_hints, include=include, scope=scope,

@@ -11,10 +11,12 @@ import pytest
 from mcp.types import CallToolResult
 
 from code_intel.mcp.surface import CORE_TOOLS, enabled_tools
-from code_intel.tests.mcp_fixture import build_mcp_db
+from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
 
 #: Bytes of tools/list + instructions the default surface may use (measured ~5.1 KB; the full surface ~17 KB).
 SURFACE_BUDGET_BYTES = 6000
+
+pytestmark = pytest.mark.usefixtures("release_databases")
 
 
 def _content(out):

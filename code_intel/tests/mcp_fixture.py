@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
+
+import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
@@ -44,3 +47,12 @@ def build_mcp_db(tmp_path: Path) -> Path:
     writer._conn.close()
     writer._db.close()
     return path
+
+
+@pytest.fixture(autouse=False)
+def release_databases():
+    """Collect test servers after each test. Each open Kuzu database reserves ~8 TB of address space, and a server
+    keeps its database alive through reference cycles in its tool closures, so a few dozen uncollected servers
+    exhaust the process's address space ("Mmap for size 8796093022208 failed")."""
+    yield
+    gc.collect()

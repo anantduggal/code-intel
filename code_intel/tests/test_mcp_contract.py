@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult
 
-from code_intel.tests.mcp_fixture import build_mcp_db
+from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("release_databases")
 
 
 @pytest.fixture()
@@ -96,3 +98,22 @@ def test_core_tools_have_no_output_schema(mcp):
     for tool in asyncio.run(mcp.list_tools()):
         assert tool.outputSchema is None, tool.name
     json.dumps([t.model_dump(by_alias=True, exclude_none=True) for t in asyncio.run(mcp.list_tools())])
+
+
+@pytest.mark.parametrize("tool", ["detect_changes", "diff_impact"])
+def test_a_bad_git_ref_is_bad_ref(tmp_path, monkeypatch, tool):
+    from code_intel.explorer.app import create_mcp_server
+
+    monkeypatch.setenv("CODE_INTEL_TOOLS", "all")
+    mcp = create_mcp_server(build_mcp_db(tmp_path))  # not a git repo: no ref resolves
+    for ref in ("no-such-branch", "--output=x.txt"):
+        is_error, data, text = _call(mcp, tool, ref=ref)
+        assert is_error and data["status"] == "bad_ref" and data["ref"] == ref and "Bad ref" in text
+
+
+def test_the_schema_resource_states_the_contract(mcp):
+    from code_intel.mcp.envelope import CONTRACT_VERSION, Status
+
+    text = "".join(c.content for c in asyncio.run(mcp.read_resource("repo://schema")))
+    first = text.splitlines()[0]
+    assert first.startswith(f"contract: {CONTRACT_VERSION} ") and all(s.value in first for s in Status)

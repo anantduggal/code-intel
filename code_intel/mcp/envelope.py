@@ -13,12 +13,30 @@ from typing import Any
 from mcp.types import CallToolResult, TextContent
 
 
+#: Version of this reply contract, stated in repo://schema. Bump it when a status is renamed or removed.
+CONTRACT_VERSION = 1
+
+
 class Status(str, Enum):
     NOT_FOUND = "not_found"  # no symbol by that name or id
     AMBIGUOUS = "ambiguous_id"  # several symbols: pick one of the candidates
     NO_INDEX = "index_missing"  # the index this tool needs was not built
     REJECTED = "rejected"  # the input was refused (e.g. a non-read-only Cypher query)
     BAD_INPUT = "bad_input"  # the input could not be run as given
+    BAD_REF = "bad_ref"  # a git ref that is not a commit, branch, tag or range of them
+
+
+def ref_error(repo_path: str, ref: str | None) -> CallToolResult | None:
+    """A bad_ref error for a git ref that does not resolve (or would be read as an option), else None."""
+    from code_intel.gitref import BadRef, bad_ref_message, check_ref
+
+    if ref is None:
+        return None
+    try:
+        check_ref(repo_path, ref)
+    except BadRef as exc:
+        return tool_error(Status.BAD_REF, bad_ref_message(exc).strip(), ref=ref, reason=str(exc))
+    return None
 
 
 def tool_error(status: Status, text: str, **data: Any) -> CallToolResult:

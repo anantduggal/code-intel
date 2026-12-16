@@ -211,7 +211,13 @@ def register_resources(
     @mcp.resource("repo://schema")
     async def schema_resource() -> str:
         """Full graph schema: node types, edge types, and their properties."""
-        return _build_schema_markdown(adapter)
+        from code_intel.mcp.envelope import CONTRACT_VERSION, Status
+
+        statuses = ", ".join(s.value for s in Status)
+        return (
+            f"contract: {CONTRACT_VERSION} (tool errors: isError + structuredContent.status in {statuses})\n\n"
+            + _build_schema_markdown(adapter)
+        )
 
     @mcp.resource("repo://communities")
     async def communities_resource() -> str:
