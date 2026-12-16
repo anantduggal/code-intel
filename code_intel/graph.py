@@ -125,16 +125,19 @@ class KnowledgeGraph:
                 community_members.setdefault(edge.target_id, set()).add(edge.source_id)
         return {cid: frozenset(members) for cid, members in community_members.items()}
 
-    def normalize_for_storage(self) -> tuple[int, int]:
+    def normalize_for_storage(self) -> tuple[int, int, int]:
         """Make the graph exactly what the database stores.
 
         Drops edges whose source or target is not a node (unresolved or external
         targets), and keeps one edge per (source, target, type): the highest
         confidence, the first on ties (the rule KuzuAdapter.bulk_load applies).
+        Then drops ExternalModule placeholders that no edge references any more:
+        a full build only creates them when referenced, so an incremental build
+        must not keep them after the last reference goes.
         Afterwards counts, `check` and the pickle describe the served graph.
 
         Returns:
-            (dangling edges removed, duplicate edges removed)
+            (dangling edges removed, duplicate edges removed, unreferenced externals removed)
         """
         node_ids = self._nodes.keys()
         slot: dict[tuple[str, str, EdgeType], int] = {}
@@ -154,7 +157,11 @@ class KnowledgeGraph:
                 if edge.confidence > kept[i].confidence:
                     kept[i] = edge
         self._edges = kept
-        return dangling, duplicates
+        touched = {e.source_id for e in kept} | {e.target_id for e in kept}
+        externals = [nid for nid, n in self._nodes.items() if n.kind == NodeKind.EXTERNAL_MODULE and nid not in touched]
+        for nid in externals:
+            del self._nodes[nid]
+        return dangling, duplicates, len(externals)
 
     def remove_edges_of_type(self, edge_type: EdgeType) -> int:
         """Remove every edge of ``edge_type``. Returns the count removed."""

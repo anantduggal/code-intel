@@ -23,11 +23,18 @@ def test_normalize_for_storage_matches_bulk_load_rule() -> None:
     g.add_edge(Edge(a, b, EdgeType.CALLS, 0.9, {"resolution_tier": "same_file"}))  # tie: first kept
     g.add_edge(Edge(a, b, EdgeType.USES_TYPE, 0.8))  # other type: kept
     g.add_edge(Edge(a, "external:requests:Module", EdgeType.CALLS, 0.3))  # dangling
-    assert g.normalize_for_storage() == (1, 2)
+    g.add_node(Node(id="<external>:CouponCode:ExternalModule", name="CouponCode", kind=NodeKind.EXTERNAL_MODULE,
+                    file_path="<external>"))  # referenced by nothing: dropped
+    g.add_node(Node(id="<external>:Money:ExternalModule", name="Money", kind=NodeKind.EXTERNAL_MODULE,
+                    file_path="<external>"))
+    g.add_edge(Edge(a, "<external>:Money:ExternalModule", EdgeType.USES_TYPE, 0.7))  # referenced: kept
+    assert g.normalize_for_storage() == (1, 2, 1)
+    assert g.get_node("<external>:CouponCode:ExternalModule") is None
+    assert g.get_node("<external>:Money:ExternalModule") is not None
     calls = g.get_edges(edge_type=EdgeType.CALLS)
     assert len(calls) == 1 and calls[0].metadata["resolution_tier"] == "import_resolved"
-    assert g.edge_count == 2
-    assert g.normalize_for_storage() == (0, 0)  # idempotent
+    assert g.edge_count == 3
+    assert g.normalize_for_storage() == (0, 0, 0)  # idempotent
 
 
 def _summary_edges(output: str) -> dict[str, int]:

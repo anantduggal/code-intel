@@ -117,6 +117,16 @@ def _symbols_have_file(graph: KnowledgeGraph) -> Violation | None:
     return None
 
 
+@register_invariant("external_nodes_are_referenced")
+def _external_referenced(graph: KnowledgeGraph) -> Violation | None:
+    touched = {e.source_id for e in graph.iter_edges()} | {e.target_id for e in graph.iter_edges()}
+    bad = [n.id for n in graph.iter_nodes() if n.kind == NodeKind.EXTERNAL_MODULE and n.id not in touched]
+    if bad:
+        return Violation("external_nodes_are_referenced", "ExternalModule placeholders with no edge (ghosts)",
+                         len(bad), _examples(bad))
+    return None
+
+
 @register_invariant("confidence_in_range")
 def _confidence(graph: KnowledgeGraph) -> Violation | None:
     bad = [f"{e.source_id} -{e.type.value}-> {e.target_id} ({e.confidence})" for e in graph.iter_edges()

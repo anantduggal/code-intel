@@ -557,8 +557,8 @@ def _try_incremental_build(
         _log(f"Removed {orphan_c} empty communities, {orphan_p} empty processes")
 
     # Step 20: Persist (the pickle and the DB hold the same, normalised graph)
-    dangling, duplicates = graph.normalize_for_storage()
-    _log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges")
+    dangling, duplicates, externals = graph.normalize_for_storage()
+    _log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
     _log("Serializing pickle...")
     stage("serialize")
     new_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
@@ -815,8 +815,8 @@ def build(
 
     # The summary, the pickle and the DB all describe the stored graph: drop what the
     # DB would not store (dangling and duplicate edges) before counting.
-    dangling, duplicates = graph.normalize_for_storage()
-    _log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges")
+    dangling, duplicates, externals = graph.normalize_for_storage()
+    _log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
 
     # ── Graph quality validation ──
     _log("Validating graph quality...")
