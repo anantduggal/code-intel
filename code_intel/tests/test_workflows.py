@@ -69,3 +69,35 @@ def test_test_workflow_is_read_only_and_uses_lock() -> None:
 @pytest.mark.parametrize("name", sorted(p.name for p in WORKFLOWS.glob("*.yml")))
 def test_no_workflow_uses_pull_request_target(name: str) -> None:
     assert "pull_request_target" not in _triggers(_load(name))
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in WORKFLOWS.glob("*.yml")))
+def test_no_workflow_commits_or_pushes(name: str) -> None:
+    for step in _steps(_load(name)):
+        run = step.get("run", "")
+        assert not re.search(r"\bgit\s+(push|commit)\b", run), (name, step.get("name"))
+
+
+def test_rebuild_graph_is_opt_in() -> None:
+    wf = _load("rebuild-graph.yml")
+    assert set(_triggers(wf)) == {"workflow_dispatch"}
+    assert wf["permissions"] == {"contents": "read"}
+
+
+def test_rebuild_graph_vendor_steps_are_secret_gated() -> None:
+    wf = _load("rebuild-graph.yml")
+    vendor_keys = {"PINECONE_API_KEY", "ANTHROPIC_API_KEY", "LINEAR_API_KEY", "NOTION_TOKEN"}
+    structural = 0
+    for step in _steps(wf):
+        env = step.get("env") or {}
+        if vendor_keys & set(env):
+            assert "if" in step, f"vendor step without a gate: {step.get('name')}"
+            assert "HAS_" in step["if"], step["if"]
+        if "code-intel build" in step.get("run", "") and not vendor_keys & set(env):
+            structural += 1
+    assert structural == 1, "exactly one structural build step that needs no vendor secret"
+
+
+def test_rebuild_graph_uploads_artifact() -> None:
+    uses = [s.get("uses", "") for s in _steps(_load("rebuild-graph.yml"))]
+    assert any(u.startswith("actions/upload-artifact@") for u in uses)

@@ -1,12 +1,24 @@
 name: Rebuild Knowledge Graph
 
+# Opt-in: runs only when started by hand (Actions tab -> Run workflow).
+# The structural graph needs no secrets. Each vendor step runs only when its
+# secret is configured in the repository. The graph is uploaded as a workflow
+# artifact; this workflow never commits or pushes.
+
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "*.md"
-      - "LICENSE"
-      - ".env.example"
+  workflow_dispatch:
+    inputs:
+      enrich:
+        description: "Intent enrichment (needs PINECONE_API_KEY; uses LINEAR_API_KEY / NOTION_TOKEN when set)"
+        type: boolean
+        default: false
+      synthesize:
+        description: "Synthesize feature docs for recent changes (needs ANTHROPIC_API_KEY)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: rebuild-graph
@@ -16,55 +28,50 @@ jobs:
   rebuild:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # `secrets` cannot be used in step-level `if:`; expose presence flags instead.
+      HAS_PINECONE: ${{ secrets.PINECONE_API_KEY != '' }}
+      HAS_ANTHROPIC: ${{ secrets.ANTHROPIC_API_KEY != '' }}
 
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # Full history needed for coupling analysis + commit extraction
+          fetch-depth: 0  # coupling analysis and commit extraction read history
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v6
 
-      - name: Install code-intel
-        run: pip install -e .
+      - name: Install code-intel (locked)
+        run: uv sync --locked
 
-      - name: Rebuild structural graph + intent enrichment
+      - name: Structural build (no secrets)
+        if: ${{ !(inputs.enrich && env.HAS_PINECONE == 'true') }}
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Optional: embeddings are skipped with a warning when unset.
+          GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
+        run: uv run code-intel build --repo . --db .code-intel/graph.db --verbose
+
+      - name: Build with intent enrichment
+        if: ${{ inputs.enrich && env.HAS_PINECONE == 'true' }}
+        env:
           PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
-        run: |
-          # Build the structural graph and capture intent from all sources.
-          # --enrich enables commit/PR/Linear/Notion extraction (skips gracefully
-          # if API keys are missing). Incremental state in .enrichment_state.json
-          # means only new PRs/commits are processed on each run.
-          code-intel build --repo . --enrich --verbose
+        run: uv run code-intel build --repo . --db .code-intel/graph.db --enrich --verbose
 
       - name: Synthesize feature docs for recent changes
-        if: env.ANTHROPIC_API_KEY != ''
+        if: ${{ inputs.synthesize && env.HAS_ANTHROPIC == 'true' }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
-        run: |
-          code-intel synthesize --db .code-intel/graph.db --recent || true
+        run: uv run code-intel synthesize --db .code-intel/graph.db --recent
 
-      - name: Commit updated graph artifacts
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Stage graph DB, search indexes, enrichment state, and generated docs.
-          # These are the artifacts that keep the knowledge graph self-healing.
-          git add -f .code-intel/ docs/features/ || true
-          git add -f search/*.json search/*.npy || true
-
-          # Only commit if there are actual changes
-          if git diff --cached --quiet; then
-            echo "No graph changes to commit"
-          else
-            git commit -m "chore: rebuild knowledge graph [skip ci]"
-            git push
-          fi
+      - name: Upload graph artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-intel-graph-${{ github.sha }}
+          path: |
+            .code-intel/
+            docs/features/
+          if-no-files-found: warn
+          retention-days: 14
