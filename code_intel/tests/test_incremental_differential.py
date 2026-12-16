@@ -206,6 +206,14 @@ def test_incremental_equals_full(replay: list[StepResult]) -> None:
         assert step.violations == [], (step.name, [str(v) for v in step.violations])
 
 
+def test_non_source_commit_refreshes_file_rows(replay: list[StepResult]) -> None:
+    """Codex 01:13: a commit touching no Python file left File.size_bytes / line_count stale."""
+    step = next(s for s in replay if s.name == "non_source_edited")
+    full = next(n for n in step.full.iter_nodes() if n.file_path == ".github/workflows/tests.yaml" and n.kind.value == "File")
+    inc = next(n for n in step.incremental.iter_nodes() if n.file_path == ".github/workflows/tests.yaml" and n.kind.value == "File")
+    assert (inc.size_bytes, inc.line_count) == (full.size_bytes, full.line_count) and full.line_count == 5
+
+
 
 def _is_layer2_id(node_id: str) -> bool:
     return node_id.endswith(":Community") or node_id.endswith(":Process")

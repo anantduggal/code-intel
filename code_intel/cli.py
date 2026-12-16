@@ -444,8 +444,8 @@ def _try_incremental_build(
 
     # Step 14: Re-parse changed Python files
     all_py_reprocess = (be_changed_paths | {f for f in cascade_files if f.endswith(".py")}) - be_gone_paths
-    if run_py_stages:
-        _log("Re-walking and re-parsing changed Python files...")
+    if run_py_stages or be_head != manifest.be_commit_sha:
+        _log("Refreshing tracked files and folders...")
         stage("walk")
         fresh_walk = walk_repo(repo_path, **scan.walk_kwargs("be", repo_path))
         for node in fresh_walk.iter_nodes():
@@ -454,6 +454,7 @@ def _try_incremental_build(
         # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
         sync_stats = sync_file_structure(graph, fresh_walk, in_scope=_in_backend_tree)
         _log(f"File structure synced: {sync_stats}")
+    if run_py_stages:
         stage("parse")
         graph, new_st = parse_repo(graph, repo_path, changed_files=all_py_reprocess)
         for _qname, node in new_st.items():

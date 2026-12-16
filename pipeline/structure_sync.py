@@ -30,8 +30,8 @@ def sync_file_structure(
         in_scope: Predicate on a node's file_path selecting the part of the graph
             the walk covers (e.g. the backend tree, not a sibling frontend).
 
-    Existing File nodes are kept as they are (later stages may have enriched
-    them); missing ones are added from the walk. Skeleton nodes the walk no
+    Refresh file sizes and line counts while retaining parser enrichment.
+    Add missing entries from the walk. Skeleton nodes the walk no
     longer has are removed together with every edge touching them.
 
     Returns:
@@ -49,9 +49,13 @@ def sync_file_structure(
 
     added = 0
     for nid, node in walk_nodes.items():
-        if graph.get_node(nid) is None:
+        existing = graph.get_node(nid)
+        if existing is None:
             graph.add_node(node)
             added += 1
+        elif node.kind == NodeKind.FILE:
+            existing.size_bytes = node.size_bytes
+            existing.line_count = node.line_count
 
     def _scoped_contains(e) -> bool:
         if e.type != EdgeType.CONTAINS:
