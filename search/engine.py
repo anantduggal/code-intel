@@ -186,7 +186,7 @@ class SearchEngine:
             rank_of = dict(zip(names, ranks))
             sources = tuple(n for n, r in rank_of.items() if r is not None)
             if doc_id in pinned_set:
-                sources = ("exact",) + sources
+                sources = ("exact", *sources)
             results.append(
                 SearchResult(
                     node_id=doc_id,

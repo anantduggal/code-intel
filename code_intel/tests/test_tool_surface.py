@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from mcp.types import CallToolResult
 
 from code_intel.mcp.surface import CORE_TOOLS, enabled_tools

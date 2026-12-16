@@ -9,8 +9,8 @@ import pytest
 
 pytest.importorskip("google.genai")  # search.embeddings imports the optional SDK at module level
 
-from search import embeddings  # noqa: E402
-from search.embeddings import build_embedding_index, default_cache_key  # noqa: E402
+from search import embeddings
+from search.embeddings import build_embedding_index, default_cache_key
 
 TEXTS = {f"shop/cart.py:fn_{i}:Function": f"fn_{i} shop/cart.py adds item {i} to the cart" for i in range(6)}
 

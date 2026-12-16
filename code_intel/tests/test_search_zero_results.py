@@ -34,7 +34,7 @@ def test_an_identifier_only_in_source_text_counts_as_known(tmp_path):
     body = "def ship(order):\n    tracking_ref_xq = order.id\n    return tracking_ref_xq\n"
     repo, index_dir, _ = build_shop_repo(tmp_path, extra_files={"shop/shipping.py": body})
     engine = load_search_engine(index_dir, repo)
-    assert [r.node_id for r in engine.search("tracking_ref_xq")][0] == "shop/shipping.py:ship:Function"
+    assert next(r.node_id for r in engine.search("tracking_ref_xq")) == "shop/shipping.py:ship:Function"
 
 
 def test_plain_words_and_short_names_are_not_judged(engine):

@@ -15,10 +15,10 @@ import time
 from typing import Any
 
 from code_intel.db import KuzuAdapter
+from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
 from code_intel.mcp.scope import ScopeType
-from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.tools.detect_changes import _GRAPH_EXTENSIONS, _get_changed_files, _map_files_to_nodes
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,

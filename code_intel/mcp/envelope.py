@@ -12,7 +12,6 @@ from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
-
 #: Version of this reply contract, stated in repo://schema. Bump it when a status is renamed or removed.
 CONTRACT_VERSION = 1
 

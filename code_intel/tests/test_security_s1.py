@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
-
 from mcp.types import CallToolResult
 
 from code_intel.constants import NodeKind
