@@ -26,7 +26,8 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   and a call the resolver cannot place is left out rather than guessed.
 - **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
   definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
-  history behind a symbol) and more are opt-in (see [MCP server](#mcp-server)).
+  history behind a symbol), `tests_for` (the tests that exercise a symbol or a diff) and more are opt-in (see
+  [MCP server](#mcp-server)).
 - **Generated docs, no LLM:** `code-intel docs` writes a page per module. Each page has its purpose, entry points,
   key types, a Mermaid call map, tests, dead code and owners. Its history says why each change was made: the PR,
   the issues and the reason from the commit message, by the same rules as `why`
@@ -45,6 +46,14 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   evidence. The same findings appear in the pull-request comment ([Code review](docs/review.md)).
 - **See it:** `code-intel explore` opens a 3D map of the graph in the browser. You can drill into a community, search
   a name, and overlay a symbol's blast radius or the dead code ([Graph explorer](docs/explorer.md)).
+- **Semantic search on your machine:** with an open model, `search` also finds code from a description whose words
+  are not in the code. No API key, and no network at build or query time:
+  `pip install 'fastembed>=0.10,<0.11' && code-intel models pull`. On click, concept recall@10 goes from 0.800 to
+  1.000 (`eval/retrieval/run.py`; [Local embeddings](docs/local-embeddings.md)).
+- **Frameworks:** plug-ins for FastAPI, Flask, Django, Celery, Click/Typer, pytest, Temporal, Ray, Alembic and more
+  turn each route into an `Endpoint` node linked to its handler, and mark the code a framework calls for you
+  (handlers, models, commands, tasks, fixtures) as alive, so it is not reported dead
+  ([Frameworks](docs/frameworks.md)).
 - **Fresh:** `--incremental` rebuilds only what changed; `code-intel check` validates graph invariants.
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
   languages, and an optional frontend repository for cross-stack flags and API calls.
@@ -70,11 +79,12 @@ Measured by `python eval/doc_numbers.py` at code-intel `2b5aab6e8`; commands and
 
 ```bash
 pip install "git+https://github.com/anantduggal/code-intel"   # core: build, docs, serve, every structural tool
-pip install "code-intel[embeddings] @ git+https://github.com/anantduggal/code-intel"   # + semantic search
+pip install 'fastembed>=0.10,<0.11' && code-intel models pull   # + semantic search on your machine (Python 3.11-3.12)
 ```
 
-Extras are optional and the core needs none of them: `embeddings` (semantic search), `synthesis` (LLM feature docs),
-`intent` (commits, PRs, issues and design docs as a "why" layer), `all`. From a checkout: `pip install -e '.[dev]'`.
+Extras are optional and the core needs none of them: `embeddings` (semantic search with Gemini instead, which needs a
+cloud key), `synthesis` (LLM feature docs), `intent` (commits, PRs, issues and design docs as a "why" layer), `all`.
+From a checkout: `pip install -e '.[dev]'`.
 Docker: `docker build --target builder -t code-intel:builder .`.
 
 ## Use it from an agent
@@ -100,7 +110,7 @@ Each core tool takes a symbol name or an id. Each answers in plain text, or fail
 
 | Tool | Description |
 |------|-------------|
-| `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, when built) |
+| `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, with [local embeddings](docs/local-embeddings.md)). A pasted issue, traceback or long question works too ([docs](docs/issue-search.md)) |
 | `callers` | Who calls X? Direct callers with file:line |
 | `context` | Tell me about X: signature, docstring, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |
@@ -114,13 +124,14 @@ These keep the optional `scope` parameter (`fe` / `be` / `cross` / null).
 | `query` | Search with scope, mode and hints (the pre-diet search tool) |
 | `diff_impact` | Combined diff-level impact: merged + deduped + capped results for a commit range |
 | `detect_changes` | Map a git diff to affected graph nodes |
-| `dead_code` | Find unreachable functions / components via 6-pass reachability |
+| `dead_code` | What can I delete, and why is it safe? Confirmed-dead symbols grouped by file, each with the evidence for the verdict ([docs](docs/dead-code.md)) |
 | `coupling` | Find files that always change together |
 | `feature_flag` | Look up a flag: definition + gated symbols per repo + FE/BE coverage gap |
 | `api_surface` | Bidirectional endpoint ↔ frontend caller lookup with confidence + orphan status |
 | `trace` | How does A reach B? Call paths between two symbols, shortest first, with path:line per hop ([docs](docs/trace.md)) |
 | `span` | Which code emits this trace span? Emitting symbol, callers and tests ([docs](docs/span.md)) |
 | `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |
+| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test / vitest command that runs them ([docs](docs/tests-for.md)) |
 | `list_features` | Browse the feature doc catalog |
 | `feature_context` | Read a full feature document |
 | `query_intent` | Search the "why" layer for commits, PRs, issues and docs (needs the `intent` extra and `PINECONE_API_KEY`) |
@@ -138,8 +149,12 @@ The docs site is built from [`docs/`](docs/) by `mkdocs build` (see [`docs/requi
 - [Quickstart](docs/quickstart.md) and [Concepts](docs/concepts.md): nodes, edges, resolution tiers, freshness.
 - [Generated docs](docs/generated-docs.md) and [Configuration](docs/configuration.md).
 - [Terminal commands](docs/terminal.md), [pull requests](docs/pull-requests.md), [code review](docs/review.md),
-  [why a symbol is the way it is](docs/why.md) and the [graph explorer](docs/explorer.md).
-- [Frameworks, flags and API calls](docs/frameworks.md), the [intent layer](docs/intent.md) and [serving](docs/serving.md).
+  [why a symbol is the way it is](docs/why.md), [the tests for a symbol](docs/tests-for.md), [dead code](docs/dead-code.md)
+  and the [graph explorer](docs/explorer.md).
+- [Searching with an issue or a long question](docs/issue-search.md) and
+  [semantic search with local embeddings](docs/local-embeddings.md).
+- [Frameworks, flags and API calls](docs/frameworks.md), the [intent layer](docs/intent.md), [serving](docs/serving.md)
+  and [pointing the server at a graph](docs/serve-config.md).
 - [Architecture](docs/architecture.md) and [Benchmarks](docs/benchmarks.md).
 - The CLI, MCP tool and language references, generated from the code by `tools/docs_gen.py`.
 

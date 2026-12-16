@@ -4,6 +4,11 @@ repo_url: https://github.com/anantduggal/code-intel
 repo_name: anantduggal/code-intel
 edit_uri: edit/main/docs/
 strict: true
+# A page under docs/ that is in neither the nav nor not_in_nav is unreachable from the site's menus. Make that a
+# warning, which strict turns into a failed build, so a feature page is listed when it lands.
+validation:
+  nav:
+    omitted_files: warn
 
 # Builds the design-decision index and nav from the records, so adding a record is one new file.
 hooks:
@@ -56,12 +61,16 @@ nav:
   - Span names (span): span.md
   - Why code is the way it is (why): why.md
   - Tests for a symbol (tests_for): tests-for.md
+  - Dead code (dead_code, code-intel dead): dead-code.md
   - The shape of an area (overview): overview.md
   - What changed lately (changes): changes.md
   - Configuration: configuration.md
+  - Searching with an issue or a long question: issue-search.md
+  - Semantic search (local embeddings): local-embeddings.md
   - Frameworks, flags and API calls: frameworks.md
   - Intent layer (optional): intent.md
   - Serving the graph: serving.md
+  - Pointing the server at a graph: serve-config.md
   - Keeping the graph fresh: freshness.md
   - Graph explorer: explorer.md
   - Reference:

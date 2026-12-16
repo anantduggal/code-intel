@@ -16,7 +16,7 @@ python -m code_intel.mcp.server --db .code-intel/graph.db   # MCP over stdio for
 
 | Question | Tool |
 |---|---|
-| Where is the code that does X? | `search`: exact names, literal text, then BM25 (and embeddings, if enabled) |
+| Where is the code that does X? | `search`: exact names, literal text, then BM25 (and semantic, with [local embeddings](local-embeddings.md)) |
 | Who calls this? | `callers`, with file:line |
 | Tell me about this symbol | `context`: signature, docstring, callers, callees |
 | What breaks if I change this? | `impact`: ranked callers by file, plus the tests to run |
