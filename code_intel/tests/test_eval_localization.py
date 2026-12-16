@@ -155,3 +155,16 @@ def test_a_run_on_the_shop_fixture(tmp_path):
         return {k: v["ranks"] for k, v in json.loads(path.read_text())["tasks"].items()}
 
     assert ranks(again) == ranks(out)  # the second run reuses the indexes and ranks the same
+
+
+def test_a_task_whose_code_cannot_be_checked_out_counts_as_a_miss(tmp_path):
+    run = _load("run")
+    tasks = tmp_path / "tasks.jsonl"
+    row = {"instance_id": "gone-1", "repo": "example/gone", "base_commit": "deadbeef", "problem_statement": "x", "patch": ""}
+    tasks.write_text(json.dumps(row))
+    out = tmp_path / "result.json"
+    argv = ["--tasks", str(tasks), "--repos", str(tmp_path / "no-clones"), "--work", str(tmp_path / "work")]
+    assert run.main([*argv, "--out", str(out)]) == 0
+    result = json.loads(out.read_text())
+    assert result["tasks"]["gone-1"]["gold_source"] == "build failed"
+    assert result["summary"]["file@5"] == {"mean": 0.0, "hits": 0, "n": 1}
