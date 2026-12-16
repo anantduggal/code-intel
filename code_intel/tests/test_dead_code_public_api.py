@@ -99,6 +99,13 @@ def test_public_api_mode_can_be_switched_off(tmp_path: Path) -> None:
     assert dead_status(graph, "shop/core.py:make_order:Function") == "dead"
 
 
+def test_console_scripts_in_setup_py_make_an_application(tmp_path: Path) -> None:
+    # Django declared its command in setup.py, then in setup.cfg: either place must give the same answer
+    setup_py = "from setuptools import setup\n\nsetup(name='shop', entry_points={'console_scripts': ['shop = shop.cli:main']})\n"
+    graph = build_python_graph(tmp_path, {"setup.py": setup_py, "shop/__init__.py": "", "shop/core.py": CORE})
+    assert dead_status(graph, "shop/core.py:make_order:Function") == "dead"
+
+
 def test_library_reexport_from_a_private_module_is_public_api(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,
