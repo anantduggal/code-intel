@@ -16,15 +16,26 @@ from code_intel.tests.shop_fixture import build_shop_repo
 _EVAL_DIR = Path(__file__).resolve().parents[2] / "eval" / "localization"
 
 
+_HARNESS = {p.stem for p in _EVAL_DIR.glob("*.py")}  # its scripts import each other by these flat names
+
+
 def _load(name: str):
-    if str(_EVAL_DIR) not in sys.path:
-        sys.path.insert(0, str(_EVAL_DIR))
-    spec = importlib.util.spec_from_file_location(name, _EVAL_DIR / f"{name}.py")
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    """A harness script as a module, leaving sys.path and sys.modules as they were: the harness's flat module names
+    (pipeline.py) would otherwise replace the repo's packages (pipeline/) for every test after this one."""
+    path, before = list(sys.path), {k: sys.modules[k] for k in _HARNESS if k in sys.modules}
+    sys.path.insert(0, str(_EVAL_DIR))
+    try:
+        spec = importlib.util.spec_from_file_location(name, _EVAL_DIR / f"{name}.py")
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path[:] = path
+        for key in _HARNESS:
+            sys.modules.pop(key, None)
+        sys.modules.update(before)
 
 
 metrics = _load("metrics")
@@ -304,6 +315,13 @@ _PROMPT = (
     f"change?\n\nIssue:\n\n{_SHOP_ISSUE}\n\nRank up to 10 candidates, the most likely first.\n\n"
     'When you are done, end your reply with exactly one fenced JSON block: {"answer": [...]}'
 )
+
+
+def test_loading_the_harness_leaves_the_repos_pipeline_package_importable():
+    _load("pipeline")
+    spec = importlib.util.find_spec("pipeline")
+    assert spec is not None and spec.submodule_search_locations  # the package, not eval/localization/pipeline.py
+    assert str(_EVAL_DIR) not in sys.path
 
 
 def test_the_pipeline_reads_the_issue_out_of_a_harness_prompt():
