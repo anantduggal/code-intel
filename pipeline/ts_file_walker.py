@@ -212,6 +212,8 @@ def walk_ts_repo(
         dirs_to_walk = _discover_packages(frontend_root) or [""]
     else:
         dirs_to_walk = list(subdirs)  # type: ignore[arg-type]
+    # git ls-files paths have no "./": a workspace whose root is itself a package lists "." ("./src" from its tsconfig)
+    dirs_to_walk = ["" if (p := Path(d).as_posix()) == "." else p for d in dirs_to_walk]
 
     # 1. Discover tracked files via git ls-files (or use the build's single scan)
     if files is None:
