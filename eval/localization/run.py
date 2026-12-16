@@ -7,8 +7,8 @@ Usage (from the code-intel checkout)::
         [--baseline before.json]
 
 Tasks: a ``.parquet`` or ``.jsonl`` file with ``instance_id``, ``repo`` (``owner/name``), ``base_commit``,
-``problem_statement`` and either ``edit_functions`` (LocAgent's filtered SWE-bench sets, e.g. ``czlll/SWE-bench_Lite``)
-or ``patch`` (SWE-bench Verified and others; gold from ``metrics.gold_from_patch``). Download it yourself: this
+``problem_statement`` and either ``edit_functions`` (LocAgent's filtered SWE-bench sets, e.g. ``czlll/SWE-bench_Lite``;
+with ``gold_files`` for the files gold at file level only) or ``patch`` (SWE-bench Verified and others; gold from ``metrics.gold_from_patch``). Download it yourself: this
 script never touches the network.
 
 Code: ``--repos DIR`` holds one clone per repo, named ``owner__name``. Each base commit is checked out as a detached
@@ -167,11 +167,16 @@ class TaskResult:
 
 
 def task_gold(task: dict[str, Any], index_dir: Path) -> tuple[metrics.Gold, str]:
-    """LocAgent's ``edit_functions`` when the task has them, else the gold derived from its patch."""
-    edit_functions = list(task.get("edit_functions") or [])
-    if edit_functions:
-        return metrics.gold_from_edit_functions(edit_functions), "edit_functions"
-    return metrics.gold_from_patch(task.get("patch") or "", definitions_from(index_dir)), "patch"
+    """The set's own gold when it has one, else the gold derived from the task's patch.
+
+    The set's gold is ``edit_functions`` (LocAgent's sets, the multi-language ones) plus, at file level, the files of
+    ``gold_files``: a file the fix edits outside every function (a Java ``package-info.java``) is gold there only."""
+    edit_functions, gold_files = list(task.get("edit_functions") or []), list(task.get("gold_files") or [])
+    if not (edit_functions or gold_files):
+        return metrics.gold_from_patch(task.get("patch") or "", definitions_from(index_dir)), "patch"
+    gold = metrics.gold_from_edit_functions(edit_functions)
+    gold.files = list(dict.fromkeys([*gold.files, *gold_files]))
+    return gold, "edit_functions"
 
 
 def rank(engine: Any, text: str, mode: str) -> tuple[list[str], float]:
