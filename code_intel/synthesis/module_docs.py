@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import math
 import os
 import posixpath
 import re
 import subprocess
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +53,9 @@ SOURCE_EXTENSIONS = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mj
 ROOT_PAGE = "_root"
 
 
+logger = logging.getLogger(__name__)
+
+
 # ── options and results ──────────────────────────────────────────────────────────────────────────
 
 
@@ -76,6 +80,76 @@ class PageInfo:
     files: int
     symbols: int
     facts: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PageFacts:
+    """What a summarizer may ground on: the page's checked facts and its extractive text (no summary in it)."""
+
+    module: str
+    page: str
+    facts: list[dict[str, Any]]
+    text: str
+
+
+#: A summarizer turns one page's facts into a short paragraph (an LLM call, say). It may raise; the page still gets
+#: written, keeping whatever summary it had.
+Summarizer = Callable[[PageFacts], str]
+
+SUMMARY_START = "<!-- summary:start -->"
+SUMMARY_END = "<!-- summary:end -->"
+SUMMARY_NOTE = "_Written by a language model from the facts on this page. The facts are checked; this paragraph is not._"
+SUMMARY_STALE = "_Possibly stale: the module changed after this summary was written._"
+
+
+def _summary_block(text: str, stale: bool) -> str:
+    lines = [SUMMARY_START, SUMMARY_NOTE, ""]
+    if stale:
+        lines += [SUMMARY_STALE, ""]
+    return "\n".join([*lines, text.strip(), SUMMARY_END, ""]) + "\n"
+
+
+def _old_summary(page_text: str) -> tuple[str, bool] | None:
+    """(summary text, marked stale) from a page written earlier, or None if it has no summary block."""
+    if SUMMARY_START not in page_text or SUMMARY_END not in page_text:
+        return None
+    body = page_text.split(SUMMARY_START, 1)[1].split(SUMMARY_END, 1)[0]
+    stale = SUMMARY_STALE in body
+    body = body.replace(SUMMARY_NOTE, "").replace(SUMMARY_STALE, "").strip()
+    return (body, stale) if body else None
+
+
+def _with_summary(text: str, block: str) -> str:
+    """*text* with *block* right under its title (the first line)."""
+    title, _, rest = text.partition("\n\n")
+    return f"{title}\n\n{block}{rest}"
+
+
+def _summarize(
+    info: PageInfo, text: str, old_text: str | None, old_facts: list[dict[str, Any]] | None, summarizer: Summarizer | None
+) -> str:
+    """The page text with its summary, under the rule agreed for CI (decisions/0008):
+    - facts unchanged and a summary exists: keep it byte for byte (LLM output is not deterministic, so asking again
+      would churn every docs PR);
+    - facts changed (or no summary yet) and a summarizer: ask it; if it fails, fall through to the next rule;
+    - no summarizer (a keyless CI run): keep the old summary, marked stale when the facts changed; never delete it,
+      or a keyless run would wipe every keyed summary.
+    """
+    old = _old_summary(old_text) if old_text else None
+    changed = old_facts != info.facts
+    if old and not changed:
+        return _with_summary(text, _summary_block(old[0], old[1]))
+    if summarizer is not None:
+        try:
+            fresh = summarizer(PageFacts(info.module, info.page, info.facts, text)).strip()
+        except Exception as exc:  # noqa: BLE001 -- a failed LLM call must never block a page
+            logger.warning("summary for %s failed (%s); keeping the previous one", info.page, exc)
+            fresh = ""
+        if fresh:
+            return _with_summary(text, _summary_block(fresh, stale=False))
+    if old:
+        return _with_summary(text, _summary_block(old[0], stale=True))
+    return text
 
 
 @dataclass
@@ -1004,7 +1078,9 @@ def select_modules(idx: _Index, opts: DocsOptions) -> list[Module]:
     return sorted(mods, key=lambda m: m.path)
 
 
-def generate_docs(graph: KnowledgeGraph, repo_root: Path, out_dir: Path, opts: DocsOptions | None = None) -> DocsResult:
+def generate_docs(
+    graph: KnowledgeGraph, repo_root: Path, out_dir: Path, opts: DocsOptions | None = None, summarizer: Summarizer | None = None
+) -> DocsResult:
     """Write ``index.md``, ``modules/<folder>.md`` and ``docs.json`` under *out_dir*; return what was written.
 
     Pages listed in a previous ``docs.json`` that are no longer generated are deleted; nothing else in *out_dir* is
@@ -1023,18 +1099,6 @@ def generate_docs(graph: KnowledgeGraph, repo_root: Path, out_dir: Path, opts: D
             fe = read_git_history(opts.frontend_root, opts.max_commits, prefix="frontend/")
             history = sorted(history + fe, key=lambda c: c.date, reverse=True)
 
-    mods = select_modules(idx, opts)
-    documented = {m.path for m in mods}
-    pages: list[PageInfo] = []
-    writes: dict[str, str] = {}
-    for m in mods:
-        w = _write_module_page(m, idx, sources, history, head_date, documented, opts)
-        writes[w.page] = w.text()
-        pages.append(PageInfo(m.path, w.page, len(m.files), len(m.symbols), w.facts))
-    iw = _write_index(repo_root.name, head, idx, sources, mods, opts)
-    writes[iw.page] = iw.text()
-    pages.insert(0, PageInfo("", iw.page, len(idx.source_files), len(idx.symbols), iw.facts))
-
     manifest_path = out_dir / MANIFEST_NAME
     old_manifest: dict[str, Any] = {}
     if manifest_path.exists():
@@ -1042,6 +1106,26 @@ def generate_docs(graph: KnowledgeGraph, repo_root: Path, out_dir: Path, opts: D
             old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except ValueError:
             old_manifest = {}
+    old_facts: dict[str, list[dict[str, Any]]] = {}
+    for entry in old_manifest.get("pages", []) if isinstance(old_manifest.get("pages"), list) else []:
+        if isinstance(entry, dict) and "page" in entry:
+            old_facts[entry["page"]] = entry.get("facts", [])
+
+    mods = select_modules(idx, opts)
+    documented = {m.path for m in mods}
+    pages: list[PageInfo] = []
+    writes: dict[str, str] = {}
+    for m in mods:
+        w = _write_module_page(m, idx, sources, history, head_date, documented, opts)
+        info = PageInfo(m.path, w.page, len(m.files), len(m.symbols), w.facts)
+        target = out_dir / w.page
+        old_text = target.read_text(encoding="utf-8") if target.is_file() else None
+        writes[w.page] = _summarize(info, w.text(), old_text, old_facts.get(w.page), summarizer)
+        pages.append(info)
+    iw = _write_index(repo_root.name, head, idx, sources, mods, opts)
+    writes[iw.page] = iw.text()
+    pages.insert(0, PageInfo("", iw.page, len(idx.source_files), len(idx.symbols), iw.facts))
+
     try:
         previous = {p["page"] for p in old_manifest.get("pages", [])}
     except (KeyError, TypeError):

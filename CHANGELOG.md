@@ -24,7 +24,12 @@
   deterministic outputs. Each gives the context, the decision, the alternatives that lost and the evidence, and a
   concept page links to it.
 - **`code-intel docs --dry-run` / `--check`**: list the pages that would be added, changed or removed, writing
-  nothing. `--check` exits 1 when the pages on disk are stale.
+  nothing. `--check` exits 1 when the pages on disk are stale. With `--json`, `out_rel` turns page paths into
+  repo-relative links.
+- **A summary hook** for module pages: `generate_docs(..., summarizer=...)` puts a short paragraph, written from the
+  page's own facts, under each module title. A summary is asked for only when the page's facts changed. A run
+  without a summarizer keeps the old summary and marks it stale instead of deleting it, and a failing summarizer
+  never blocks a page. The LLM-backed summarizer and its CLI flag come with the docs CI job.
 
 ### Fixed
 

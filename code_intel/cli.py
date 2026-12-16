@@ -1203,7 +1203,10 @@ def docs(
     )
     result = generate_docs(load_graph(db_path), repo_path, out_dir, opts)
     if as_json:
-        click.echo(json.dumps(result.to_json(), indent=2))
+        data = result.to_json()
+        # page paths are relative to the output folder; out_rel joins them to repo-relative links (a PR comment's)
+        data["out_rel"] = os.path.relpath(out_dir, repo_path) if out_dir.is_relative_to(repo_path) else None
+        click.echo(json.dumps(data, indent=2))
         sys.exit(1 if check and result.stale else 0)
     if not result.pages[1:]:
         click.echo("  No module pages: no source files matched (check --module, or pass --include-tests).", err=True)

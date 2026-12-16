@@ -296,3 +296,70 @@ def test_symbols_whose_calls_are_not_traced_make_no_call_claims(shop, tmp_path):
     assert "Public callables no test reaches" not in page
     assert "reached from tests" not in page and "## Dead code" not in page
     assert "`charge`" in page  # still listed in the API
+
+
+def _bump_facts(out: Path, page: str) -> None:
+    """Make the previous run's facts for *page* differ, as a code change would."""
+    manifest = json.loads((out / "docs.json").read_text())
+    for entry in manifest["pages"]:
+        if entry["page"] == page:
+            entry["facts"] = [*entry["facts"], {"t": "count", "key": "changed", "module": "shop", "value": 1}]
+    (out / "docs.json").write_text(json.dumps(manifest, indent=1) + "\n")
+
+
+def test_summaries_are_kept_until_the_facts_change(shop, tmp_path):
+    """A5 with ci-feat-pr: an LLM summary is asked for only when a page's facts changed, a keyless run keeps it (marked
+    stale if the facts moved), and a failing summarizer never blocks a page."""
+    root, graph = shop
+    out = tmp_path / "docs"
+    asked: list[str] = []
+
+    def first(pf):
+        asked.append(pf.page)
+        assert pf.facts and pf.text.startswith(f"# {pf.module}")
+        return f"{pf.module} summary one."
+
+    generate_docs(graph, root, out, summarizer=first)
+    page = (out / "modules" / "shop.md").read_text()
+    assert page.startswith("# shop\n\n<!-- summary:start -->") and "shop summary one." in page
+    assert sorted(asked) == ["modules/payments.md", "modules/shop.md"]  # module pages only, not the index
+
+    # same facts: the summary is kept byte for byte, the summarizer is not asked again
+    asked.clear()
+    assert not generate_docs(graph, root, out, summarizer=lambda pf: asked.append(pf.page) or "other").stale
+    assert asked == [] and (out / "modules" / "shop.md").read_text() == page
+
+    # facts changed and no summarizer (a keyless CI run): keep the summary, mark it stale, never delete it
+    _bump_facts(out, "modules/shop.md")
+    generate_docs(graph, root, out)
+    stale = (out / "modules" / "shop.md").read_text()
+    assert "shop summary one." in stale and "Possibly stale" in stale
+    assert "Possibly stale" not in (out / "modules" / "payments.md").read_text()
+
+    # a failing summarizer: the page is still written and keeps what it had
+    _bump_facts(out, "modules/shop.md")
+
+    def broken(pf):
+        raise RuntimeError("rate limited")
+
+    generate_docs(graph, root, out, summarizer=broken)
+    assert "shop summary one." in (out / "modules" / "shop.md").read_text()
+
+    # facts changed with a working summarizer: a fresh summary, the stale mark gone
+    _bump_facts(out, "modules/shop.md")
+    generate_docs(graph, root, out, summarizer=lambda pf: "shop summary two.")
+    fresh = (out / "modules" / "shop.md").read_text()
+    assert "shop summary two." in fresh and "summary one" not in fresh and "Possibly stale" not in fresh
+    assert fresh.count("<!-- summary:start -->") == 1
+
+
+def test_a_summary_does_not_disturb_the_checked_facts(shop, tmp_path):
+    root, graph = shop
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out, summarizer=lambda pf: "Prose that is not a fact.")
+    facts = _facts_module()
+    manifest = json.loads((out / "docs.json").read_text())
+    syms = [f for p in manifest["pages"] for f in p["facts"] if f["t"] == "sym"]
+    src = facts.Checkout(root)
+    assert syms and all(facts.check_sym(f, src)[0] for f in syms)
+    assert all("Prose that is not a fact" not in str(f) for p in manifest["pages"] for f in p["facts"])
