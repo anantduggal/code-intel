@@ -57,6 +57,7 @@ export function ChangesPanel(props: Props) {
   }, [result, communityOf, byId]);
   const here = (id: string) => mode === "galaxy" || communityOf?.get(id) === communityId;
   const changed = result?.changed.filter((c) => here(c.id)) ?? [];
+  const atRisk = result?.affected.filter((a) => !a.changed && here(a.id)) ?? [];
 
   return (
     <div className="glass animate-fade-in flex h-full flex-col overflow-hidden rounded-xl" data-testid="changes-panel">
@@ -117,6 +118,9 @@ export function ChangesPanel(props: Props) {
           {error && <div className="px-2 py-3 text-xs break-words text-destructive">{error}</div>}
           {result && !loading && result.changed_total === 0 && (
             <div className="px-2 py-3 text-xs text-muted-foreground">No graph symbols changed{result.other_files ? ` (${result.other_files} other files changed)` : ""}.</div>
+          )}
+          {mode === "community" && result && communityOf && !loading && result.changed_total > 0 && changed.length + atRisk.length === 0 && (
+            <div className="px-2 py-3 text-xs text-muted-foreground">Nothing in this community changed or is at risk. The counts above are the whole diff's.</div>
           )}
           {mode === "galaxy" && ranked.length > 0 && (
             <div className="mb-2">

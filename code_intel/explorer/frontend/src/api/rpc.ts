@@ -75,3 +75,18 @@ export async function cypherAll<T = Record<string, unknown>>(query: string, max 
   }
   return out;
 }
+
+/** Ids per `IN [...]` list: a chunk's rows fit one page, so each chunk is one request. */
+export const ID_CHUNK = 200;
+
+/**
+ * Rows for a list of ids: `query` is given a chunk's `IN` list (ID_CHUNK ids) and must order its rows; each chunk is
+ * paged by cypherAll. Not plain cypher(): a query with no LIMIT gets the bridge's default of 100 rows, which cut the
+ * changes overlay's community lookup short for any diff touching more than 100 symbols.
+ */
+export async function cypherForIds<T = Record<string, unknown>>(ids: string[], query: (list: string) => string, max = PAGE): Promise<T[]> {
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += ID_CHUNK) chunks.push(ids.slice(i, i + ID_CHUNK));
+  const pages = await Promise.all(chunks.map((c) => cypherAll<T>(query(`[${c.map(cypherString).join(", ")}]`), max)));
+  return pages.flat();
+}
