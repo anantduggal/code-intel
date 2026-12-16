@@ -220,6 +220,15 @@ def resolve_graph(db: str | Path) -> Path:
     return cur.path / db.name if cur else db
 
 
+def graph_dir(db: str | Path) -> Path:
+    """The directory holding the graph's files (pickle, manifest, search indexes) for a ``--db`` argument.
+
+    Readers must not use ``Path(db).parent``: with published revisions, ``<state>/`` holds only
+    CURRENT and ``graphs/``, and the files live in ``graphs/<rev>/``.
+    """
+    return resolve_graph(db).parent
+
+
 def state_dir_of(db_path: str | Path) -> Path:
     """The state directory a (possibly resolved) database path belongs to."""
     db_path = Path(db_path)

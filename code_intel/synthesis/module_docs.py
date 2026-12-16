@@ -1201,7 +1201,9 @@ def _commit_to_keep(old_manifest: dict[str, Any], head: str, pages: dict[str, st
 
 def load_graph(db: Path) -> KnowledgeGraph:
     """The in-memory graph saved next to *db* by ``code-intel build`` (``graph.pickle``)."""
-    pickle_path = Path(db).parent / "graph.pickle"
+    from code_intel.freshness.revisions import graph_dir
+
+    pickle_path = graph_dir(db) / "graph.pickle"
     graph, _ = KnowledgeGraph.deserialize(pickle_path)
     return graph
 

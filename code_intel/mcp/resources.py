@@ -285,7 +285,9 @@ def register_resources(
         lines.append(f"- **Stale:** {'Yes' if is_stale else 'No'}")
 
         # Read last indexed commit from metadata
-        metadata_path = Path(db_path).parent / "metadata.json"
+        from code_intel.freshness.revisions import graph_dir
+
+        metadata_path = graph_dir(db_path) / "metadata.json"
         if metadata_path.exists():
             try:
                 with open(metadata_path) as f:

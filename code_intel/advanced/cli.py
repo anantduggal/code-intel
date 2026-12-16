@@ -24,9 +24,11 @@ _DEFAULT_DB = ".code-intel/graph.db"
 def _open(db: str):
     from code_intel.db import KuzuAdapter
 
-    path = Path(db)
+    from code_intel.freshness.revisions import resolve_graph
+
+    path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not path.exists():
-        click.echo(f"Error: no graph at '{path}'. Run `code-intel build` first (or pass --db).", err=True)
+        click.echo(f"Error: no graph at '{db}'. Run `code-intel build` first (or pass --db).", err=True)
         sys.exit(1)
     adapter = KuzuAdapter(path)
     adapter.init_db(read_only=True)
