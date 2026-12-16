@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Loader2, RefreshCw, X } from "lucide-react";
+import { ArrowRight, Loader2, RefreshCw, Skull, X } from "lucide-react";
 import {
   BLOOM_MEMBER_LIMIT,
   COMMUNITY_FIRST_PAGE,
@@ -8,6 +8,8 @@ import {
   connectionNode,
   fetchCommunities,
   fetchCommunityMembers,
+  fetchDeadCounts,
+  fetchDeadMembers,
   fetchDegrees,
   fetchEdgesTouching,
   fetchImpact,
@@ -15,15 +17,16 @@ import {
   fetchNodeInfo,
   useGraphData,
 } from "@/hooks/useGraphData";
-import { IMPACT_COLORS, getRepoColor } from "@/lib/colors";
+import { DEAD_COLORS, IMPACT_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
-import type { CommunitySummary, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, View } from "@/lib/types";
+import type { CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, View } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilterPanel } from "./FilterPanel";
 import { GalaxyNav } from "./GalaxyNav";
 import { GraphScene, computeCameraTarget, computeNodeFocusTarget, type CameraTarget } from "./GraphScene";
 import { ImpactSection } from "./ImpactSection";
+import { DeadCodePanel } from "./DeadCodePanel";
 import { Legend } from "./Legend";
 import { NodeDetailPanel } from "./NodeDetailPanel";
 import { Sidebar } from "./Sidebar";
@@ -35,6 +38,16 @@ const MAX_REVEALED = 6;
 const EXPAND_LIMIT = 60;
 /** Blast-radius symbols pulled into the view when they are not on screen (highest-confidence first). */
 const IMPACT_PULL_LIMIT = 150;
+
+/** Off-screen dead members pulled into a community view when the overlay turns on. */
+const DEAD_PULL_LIMIT = 300;
+
+interface DeadState {
+  counts: CommunityDeadCount[] | null;
+  members: DeadSymbol[] | null;
+  loading: boolean;
+  error: string | null;
+}
 
 interface ImpactState {
   seed: string;
@@ -81,6 +94,9 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const [impact, setImpact] = useState<ImpactState | null>(null);
   const impactRef = useRef<ImpactState | null>(null);
   impactRef.current = impact;
+  const [dead, setDead] = useState<DeadState | null>(null);
+  const deadRef = useRef<DeadState | null>(null);
+  deadRef.current = dead;
 
   const dataRef = useRef<GraphData | null>(null);
   dataRef.current = data;
@@ -322,6 +338,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       setHighlighted(null);
       return;
     }
+    setDead(null);
     setImpact({ seed, result: null, loading: true, error: null });
     try {
       const result = await fetchImpact(seed);
@@ -356,7 +373,67 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     }
   }, [setData]);
 
-  const tinted = useMemo(() => {
+  // The view's community, or "" for the galaxy. Overlays key on this, not on `view`, which also changes on every
+  // ?node= selection: reloading an overlay per click would re-run its queries for nothing.
+  const viewCommunity = view.kind === "galaxy" ? "" : view.communityId;
+
+  /** Dead-code overlay: tint the stars by dead share (galaxy) or the dead members (community), pulling those in. */
+  const loadDead = useCallback(async () => {
+    setImpact(null);
+    setHighlighted(null);
+    setDead({ counts: null, members: null, loading: true, error: null });
+    try {
+      if (!viewCommunity) {
+        const counts = await fetchDeadCounts();
+        setDead((d) => d && { ...d, counts, loading: false });
+        return;
+      }
+      const members = await fetchDeadMembers(viewCommunity);
+      const cur = dataRef.current;
+      if (cur) {
+        const have = new Set(cur.nodes.map((n) => n.id));
+        const missing = members.filter((m) => !have.has(m.id)).slice(0, DEAD_PULL_LIMIT);
+        if (missing.length) {
+          const degrees = await fetchDegrees(missing.map((m) => m.id)).catch(() => new Map<string, number>());
+          const fresh = missing.map((m) => connectionNode({ ...m, type: "", direction: "in" }, degrees.get(m.id) ?? 0));
+          const shown = new Set([...have, ...fresh.map((n) => n.id)]);
+          const edges = await fetchEdgesTouching(fresh.map((n) => n.id), shown).catch(() => [] as GraphEdge[]);
+          const placed = extendLayout((dataRef.current ?? cur).nodes, fresh, edges);
+          setData((d) => (d ? mergeInto(d, placed, edges) : d));
+        }
+      }
+      setDead((d) => d && { ...d, members, loading: false });
+    } catch (e) {
+      setDead((d) => d && { ...d, loading: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  }, [viewCommunity, setData]);
+
+  const toggleDead = useCallback(() => {
+    if (deadRef.current) setDead(null);
+    else void loadDead();
+  }, [loadDead]);
+
+  // The overlay follows a drill (and the way back out): galaxy counts mean nothing inside a community, so an open
+  // overlay reloads for the new view instead of showing an empty panel.
+  useEffect(() => {
+    if (deadRef.current) void loadDead();
+  }, [loadDead]);
+
+  const deadTint = useMemo(() => {
+    if (!dead) return null;
+    const m = new Map<string, string>();
+    if (dead.counts) {
+      const sizes = new Map(communities.map((c) => [c.id, c.memberCount]));
+      for (const c of dead.counts) {
+        const flagged = c.dead + c.possibly;
+        if (flagged > 0 && sizes.has(c.id)) m.set(c.id, deadShareColor(flagged / Math.max(1, sizes.get(c.id)!)));
+      }
+    }
+    dead.members?.forEach((d) => m.set(d.id, d.status === "dead" ? DEAD_COLORS.dead : DEAD_COLORS.possibly));
+    return m;
+  }, [dead, communities]);
+
+  const impactTint = useMemo(() => {
     const r = impact?.result;
     if (!r) return null;
     const m = new Map<string, string>();
@@ -365,11 +442,12 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     m.set(r.symbol_id, IMPACT_COLORS.seed);
     return m;
   }, [impact]);
+  const tinted = impactTint ?? deadTint;
 
   const emphasisedEdges = useMemo(() => {
-    if (!tinted || !data) return null;
-    return new Set(data.edges.filter((e) => tinted.has(e.source) && tinted.has(e.target)).map((e) => `${e.source}|${e.target}`));
-  }, [tinted, data]);
+    if (!impactTint || !data) return null;
+    return new Set(data.edges.filter((e) => impactTint.has(e.source) && impactTint.has(e.target)).map((e) => `${e.source}|${e.target}`));
+  }, [impactTint, data]);
 
   const focusId = useCallback(
     (id: string) => {
@@ -392,11 +470,12 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement) return;
       if (e.key === "Escape") clearSelection();
+      if (e.key === "d" && !e.metaKey && !e.ctrlKey) toggleDead();
       if (e.key === "i" && !e.metaKey && !e.ctrlKey && selectedRef.current && !selectedRef.current.endsWith(":Community")) void toggleImpact();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [clearSelection, toggleImpact]);
+  }, [clearSelection, toggleImpact, toggleDead]);
 
   // ---- filtering
   const labelCounts = useMemo(() => {
@@ -432,6 +511,8 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const focused = focusedCommunity ? communities.find((c) => c.id === focusedCommunity) : undefined;
   const selectedNode = selectedId ? data?.nodes.find((n) => n.id === selectedId) : undefined;
   const showDetail = selectedId && !selectedNode?.isCommunity;
+  const showDead = !!dead && !showDetail;
+  const rightOpen = !!(showDetail || showDead || focused);
   const shownNodes = filteredData?.nodes.length ?? 0;
 
   return (
@@ -501,7 +582,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       </div>
 
       {/* HUD */}
-      <div className="pointer-events-none absolute top-3 flex justify-center" style={{ left: LEFT_W + 24, right: (showDetail || focused ? RIGHT_W : 0) + 24 }}>
+      <div className="pointer-events-none absolute top-3 flex justify-center" style={{ left: LEFT_W + 24, right: (rightOpen ? RIGHT_W : 0) + 24 }}>
         <div className="glass-soft pointer-events-auto flex items-center gap-3 rounded-full px-4 py-1.5 text-[11.5px] text-muted-foreground" data-testid="hud">
           {mode === "galaxy" ? (
             <span>
@@ -525,6 +606,14 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
               Load {Math.min(REVEAL_MEMBER_LIMIT, totalCount - loadedMembers)} more
             </button>
           )}
+          <button
+            className={cn("flex items-center gap-1 rounded-full px-2 py-0.5", dead ? "bg-red-500/15 text-red-200" : "hover:text-foreground")}
+            onClick={toggleDead}
+            title="Dead-code overlay (d)"
+            data-testid="dead-toggle"
+          >
+            <Skull className="size-3" /> Dead code
+          </button>
           {(highlighted || selectedId) && (
             <button className="flex items-center gap-1 hover:text-foreground" onClick={clearSelection}>
               <X className="size-3" /> Clear
@@ -562,7 +651,25 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
           />
         </div>
       )}
-      {!showDetail && focused && mode === "galaxy" && (
+      {showDead && dead && (
+        <div className="absolute top-3 right-3 bottom-3" style={{ width: RIGHT_W }}>
+          <DeadCodePanel
+            mode={mode}
+            counts={dead.counts}
+            communities={communities}
+            members={dead.members}
+            loading={dead.loading}
+            error={dead.error}
+            onClose={() => setDead(null)}
+            onFocusCommunity={(id) => {
+              const n = dataRef.current?.nodes.find((x) => x.id === id);
+              if (n) select(n);
+            }}
+            onSelect={focusId}
+          />
+        </div>
+      )}
+      {!showDetail && !showDead && focused && mode === "galaxy" && (
         <div className="glass animate-fade-in absolute top-3 right-3 overflow-hidden rounded-xl" style={{ width: RIGHT_W }} data-testid="community-card">
           <div className="border-b px-4 pt-3.5 pb-3">
             <div className="flex items-start gap-2">
@@ -608,13 +715,13 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       )}
 
       {/* bottom: legend + hint */}
-      <div className="pointer-events-none absolute bottom-3 flex flex-col items-center gap-2" style={{ left: LEFT_W + 24, right: (showDetail ? RIGHT_W : 0) + 24 }}>
+      <div className="pointer-events-none absolute bottom-3 flex flex-col items-center gap-2" style={{ left: LEFT_W + 24, right: (rightOpen ? RIGHT_W : 0) + 24 }}>
         <div className="text-[11px] text-muted-foreground/80">
           {mode === "galaxy"
             ? "Click a star to focus · double-click to drill in · fly close to bloom its members"
             : "Click a node for callers & callees · double-click to pull in neighbours · Esc clears"}
         </div>
-        <Legend mode={mode} overlay={impact?.result ? "impact" : null} />
+        <Legend mode={mode} overlay={impact?.result ? "impact" : dead ? "dead" : null} />
       </div>
 
       {/* loading / error / empty */}

@@ -197,3 +197,31 @@ def test_impact_branch_matches_the_impact_tool(db):
     assert payload["total"] == 4 and payload["truncated"] is False and payload["callees"] == []
     order = [(-s["path_confidence"], s["depth"], s["id"]) for s in payload["affected"]]
     assert order == sorted(order)
+
+
+# Mirror of useGraphData.ts DEAD_FILTER / IS_DEAD.
+DEAD_FILTER = (
+    "n.kind IN ['Function', 'Class', 'Method'] AND n.metadata CONTAINS '\"dead_reason\"' AND ("
+    + " OR ".join(f"n.metadata CONTAINS '\"dead_status\": \"{s}\"'" for s in ("dead", "suspected", "deprecated"))
+    + ")"
+)
+IS_DEAD = "n.metadata CONTAINS '\"dead_status\": \"dead\"'"
+
+
+def test_dead_code_overlay_selects_what_the_dead_code_tool_reports(db):
+    from code_intel.mcp.tools.dead_code import _query_dead_symbols
+
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        counts = _rows(client, f"MATCH (n:CodeNode)-{MEMBER_OF}->(c:CodeNode) WHERE {DEAD_FILTER} "
+                               f"RETURN c.id AS id, sum(CASE WHEN {IS_DEAD} THEN 1 ELSE 0 END) AS dead, count(n) AS flagged "
+                               "ORDER BY flagged DESC, id SKIP 0 LIMIT 1000")
+        members = _rows(client, f"MATCH (n:CodeNode)-{MEMBER_OF}->(c:CodeNode {{id: {_lit('community:1:Community')}}}) "
+                                f"WHERE {DEAD_FILTER} RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, "
+                                "n.start_line AS start_line, n.metadata AS metadata ORDER BY file_path, start_line LIMIT 1000")
+    # Kuzu's sum() is an int128, which the bridge sends as a string; the frontend coerces it (num()).
+    assert [{**c, "dead": int(c["dead"])} for c in counts] == [{"id": "community:1:Community", "dead": 1, "flagged": 1}]
+    adapter = KuzuAdapter(db)
+    adapter.init_db(read_only=True)
+    tool = _query_dead_symbols(adapter, None)
+    assert {m["id"] for m in members} == {t["id"] for t in tool} == {"shop/odd.py:it's_odd:Function"}
+    assert json.loads(members[0]["metadata"])["dead_reason"] == tool[0]["dead_reason"]

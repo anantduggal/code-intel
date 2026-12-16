@@ -1,6 +1,26 @@
-import { IMPACT_COLORS, STELLAR_LEGEND } from "@/lib/colors";
+import { DEAD_COLORS, IMPACT_COLORS, STELLAR_LEGEND } from "@/lib/colors";
 
-export function Legend({ mode, overlay }: { mode: "galaxy" | "community"; overlay?: "impact" | null }) {
+export function Legend({ mode, overlay }: { mode: "galaxy" | "community"; overlay?: "impact" | "dead" | null }) {
+  if (overlay === "dead") {
+    return (
+      <div className="glass-soft pointer-events-auto flex items-center gap-4 rounded-full px-4 py-1.5 text-[11px] text-muted-foreground">
+        <span>dead code</span>
+        {mode === "galaxy" ? (
+          <span className="flex items-center gap-1.5">
+            <span className="size-2 rounded-full" style={{ background: "#6b5a5a" }} />
+            <span className="size-2 rounded-full" style={{ background: "#b04848" }} />
+            <span className="size-2 rounded-full" style={{ background: DEAD_COLORS.dead, boxShadow: `0 0 6px ${DEAD_COLORS.dead}` }} />
+            share of members flagged · unlit = none
+          </span>
+        ) : (
+          <>
+            <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={{ background: DEAD_COLORS.dead, boxShadow: `0 0 6px ${DEAD_COLORS.dead}` }} />confirmed dead</span>
+            <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={{ background: DEAD_COLORS.possibly, boxShadow: `0 0 6px ${DEAD_COLORS.possibly}` }} />possibly dead</span>
+          </>
+        )}
+      </div>
+    );
+  }
   if (overlay === "impact") {
     const items: [string, string][] = [
       ["changed", IMPACT_COLORS.seed],

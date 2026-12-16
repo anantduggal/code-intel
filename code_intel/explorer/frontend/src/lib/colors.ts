@@ -94,3 +94,19 @@ export const IMPACT_COLORS = {
   "MAY NEED TESTING": "#ffe27a",
   callee: "#6cc4ff",
 } as const;
+
+/** Dead-code overlay: the dead_code tool's two tiers. */
+export const DEAD_COLORS = {
+  dead: "#ff4d4d",
+  possibly: "#ffb13d",
+  alive: "#3a3a42",
+} as const;
+
+/** A star's tint by how much of it is dead: grey when none, toward red as the share grows. */
+export function deadShareColor(share: number): string {
+  if (share <= 0) return DEAD_COLORS.alive;
+  const t = Math.min(1, Math.sqrt(share * 3));
+  const from = [0x6b, 0x5a, 0x5a], to = [0xff, 0x3d, 0x3d];
+  const c = from.map((f, i) => Math.round(f + (to[i] - f) * t));
+  return `#${((1 << 24) | (c[0] << 16) | (c[1] << 8) | c[2]).toString(16).slice(1)}`;
+}

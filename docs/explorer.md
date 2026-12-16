@@ -30,6 +30,10 @@ nothing to build time or to the MCP tools.
   changes lights up in the `impact` tool's own tiers: will break, likely affected, may need testing, plus what the
   node calls. Dependents that are off screen are pulled in on shells around it, one shell per depth, and the panel
   lists each tier.
+- **Dead code.** Press `d` (or "Dead code" in the top bar). In the galaxy, stars light up by the share of their
+  members the build flagged as dead, and the side panel ranks the communities. In a community, confirmed-dead
+  (red) and possibly-dead (amber) members light up, flagged ones that are off screen are pulled in, and the panel
+  lists each with the reason the build gave. It selects exactly what the `dead_code` tool reports.
 - **Search.** Press `/` or Cmd/Ctrl+K for the header search. It resolves a name through the server's search engine
   (exact names first) and falls back to a plain name match when the graph has no search index. Arrow keys and Enter
   pick a hit, and the explorer jumps into its community with the hit selected.
@@ -43,6 +47,9 @@ nothing to build time or to the MCP tools.
   search on django.
 - The blast radius uses the bridge's `impact` branch, which runs the `impact` tool's own traversal and returns it
   as JSON (ranked, at most 2000 symbols, counts always complete): 110-160 ms for a hub on django.
+- The dead-code overlay is two cypher queries using the `dead_code` tool's own filter (Function / Class / Method
+  nodes with a `dead_reason` and a dead, suspected or deprecated status): 48 ms for the galaxy counts and 19 ms for a
+  community on django, matching the tool's 225 confirmed and 5,457 possibly dead.
 - No graph data leaves the machine, and the fonts are bundled: the page fetches nothing from third parties.
 - On django 5.1 (50k nodes, 135k edges) the galaxy loads in about 0.8 s. A community's first page takes about
   1.2 s, each further page about 0.3 s, and a node's detail panel about 50 ms.

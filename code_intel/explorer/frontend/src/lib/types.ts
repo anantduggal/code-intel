@@ -110,3 +110,21 @@ export interface ImpactResult {
   affected: ImpactSymbol[];
   callees: { id: string; name: string; kind: string; file_path: string; start_line: number | null }[];
 }
+
+export type DeadStatus = "dead" | "suspected" | "deprecated";
+
+export interface DeadSymbol {
+  id: string;
+  name: string;
+  kind: string;
+  file_path: string;
+  start_line: number | null;
+  status: DeadStatus;
+  reason: string;
+}
+
+export interface CommunityDeadCount {
+  id: string;
+  dead: number;
+  possibly: number;
+}
