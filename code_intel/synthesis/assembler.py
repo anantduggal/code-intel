@@ -332,11 +332,11 @@ def _git_log_commits(
         f"-n{max_commits}",
     ]
 
-    # If ref starts with -- it's a filter argument, otherwise a range
-    if ref.startswith("--"):
-        cmd.append(ref)
-    else:
-        cmd.append(ref)
+    # The only option allowed through is the PR lookup's own --grep=; anything else option-like is refused, because
+    # git log, like git diff, takes --output=<file>
+    if ref.startswith("-") and not ref.startswith("--grep="):
+        return []
+    cmd.append(ref)
 
     try:
         result = subprocess.run(

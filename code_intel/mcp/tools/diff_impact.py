@@ -18,6 +18,7 @@ from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
 from code_intel.mcp.scope import ScopeType
+from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.tools.detect_changes import _GRAPH_EXTENSIONS, _get_changed_files, _map_files_to_nodes
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
@@ -159,7 +160,10 @@ def format_diff_impact(
     start = time.perf_counter()
 
     # Step 1: Get changed files (Python + TypeScript)
-    all_changed = _get_changed_files(repo_path, ref)
+    try:
+        all_changed = _get_changed_files(repo_path, ref)
+    except BadRef as exc:
+        return staleness_header + bad_ref_message(exc)
     graph_files = [f for f in all_changed if any(f.endswith(ext) for ext in _GRAPH_EXTENSIONS)]
 
     # Step 2: Map to graph symbols

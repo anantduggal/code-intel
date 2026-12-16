@@ -11,6 +11,7 @@ import subprocess
 from typing import Any
 
 from code_intel.db import KuzuAdapter
+from code_intel.gitref import BadRef, bad_ref_message, check_ref
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType
@@ -39,7 +40,12 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
 
     Returns:
         List of changed file paths (all files, not just Python).
+
+    Raises:
+        BadRef: ``ref`` is not a commit-ish or a range of them (checked before it reaches ``git diff``).
     """
+    if ref is not None:
+        check_ref(repo_path, ref)
     if ref is None:
         cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD"]
     else:
@@ -110,7 +116,10 @@ def format_detect_changes(
         parts.append(staleness_header)
 
     # Get all changed files from git
-    all_changed = _get_changed_files(repo_path, ref)
+    try:
+        all_changed = _get_changed_files(repo_path, ref)
+    except BadRef as exc:
+        return "\n".join([*parts, bad_ref_message(exc)])
 
     if not all_changed:
         parts.append("# Detected Changes\n")
