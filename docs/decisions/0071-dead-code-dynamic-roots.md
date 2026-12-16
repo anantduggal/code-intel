@@ -26,7 +26,8 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
    literal text of a string is not.
 3. **getattr by prefix.** `getattr(x, "_handle_" + kind)`, `getattr(x, f"visit_{node.kind}")` and
    `hasattr(x, "clean_%s" % name)` are stored as a read of the prefix. The prefix must be an identifier of at
-   least 2 characters. What the read reaches depends on the object:
+   least 2 characters, or of 1 on `self` (amended 2026-12-16: `getattr(self, "_" + self.style)` dispatches to that
+   class family's `_*` methods, and nothing wider). What the read reaches depends on the object:
    - on `self`, `cls`, `self.__class__` or `type(self)` inside a class: methods with that prefix in the reader's
      class, its in-repo bases and its in-repo subclasses (a base that dispatches to its subclasses' handlers);
    - on any other object: every symbol with that prefix.
