@@ -40,7 +40,25 @@ With no cache it builds in full. A fork's token cannot comment: the action then 
 the job summary and still passes, so a fork's pull request is never red over a permission it cannot have.
 
 Inputs: `install` (what to `pip install`, default this repository), `python-version`, `build-args`, `fail-on`,
-`github-token` and `graph-dir`.
+`review`, `review-event`, `github-token` and `graph-dir`.
+
+## The review
+
+Next to the comment, the action posts the report's findings (from the graph checks) as one **GitHub review**, so
+each one sits on the line it is about:
+
+- a finding on a line this diff changes is an inline comment: on the new line (`RIGHT`), or on the deleted line
+  (`LEFT`) when it is about code the pull request removed. Each comment carries the evidence a reviewer cannot see
+  in the diff (call sites in untouched files, marked "not in this pull request"), the fix, and the tests that reach
+  it;
+- a finding anywhere else (a file the pull request never touched) is listed in the review's body. GitHub rejects a
+  whole review when one comment sits on a line its diff does not show, so these are never anchored;
+- each finding has a stable id, hidden in its comment. A later push posts only the findings that are not on the pull
+  request yet, and a push with nothing new posts no review. The comment above it is still edited on every push.
+
+`review: "false"` turns it off. `review-event: request-changes` blocks the merge while a new finding is an error;
+the default is a plain comment. Locally, `code-intel pr --base main --head HEAD --review` prints where each finding
+would go, without posting.
 
 ## Locally
 

@@ -19,6 +19,14 @@ inputs:
     description: >-
       Space-separated checks that fail the job: removed-referenced, will-break-outside, new-dead, untested-hub
     default: ""
+  review:
+    description: >-
+      Also post the report's findings as one GitHub review, inline on the changed lines ("true" / "false"). A later
+      push posts only findings that are not on the pull request yet.
+    default: "true"
+  review-event:
+    description: comment, or request-changes (blocks the merge when a new finding is an error)
+    default: comment
   github-token:
     description: Token that may comment on the pull request
     default: ${{ github.token }}
@@ -95,10 +103,15 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        REVIEW: ${{ inputs.review }}
+        REVIEW_EVENT: ${{ inputs.review-event }}
       run: |
         out="$RUNNER_TEMP/code-intel-pr.md"
         fail=""
         for check in ${{ inputs.fail-on }}; do fail="$fail --fail-on $check"; done
-        code-intel pr --post --db "${{ inputs.graph-dir }}/graph.db" --output "$out" $fail \
+        review=()
+        # Through env, not ${{ }} in the script: click's Choice rejects anything but comment / request-changes.
+        [ "$REVIEW" = "true" ] && review=(--review --review-event "$REVIEW_EVENT")
+        code-intel pr --post --db "${{ inputs.graph-dir }}/graph.db" --output "$out" $fail "${review[@]}" \
           --note "${{ steps.build.outputs.mode }} build in ${{ steps.build.outputs.seconds }} s"
         echo "comment-file=$out" >> "$GITHUB_OUTPUT"

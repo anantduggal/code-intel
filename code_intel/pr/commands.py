@@ -78,6 +78,10 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
 @click.option("--db", default=_DEFAULT_DB, show_default=True, help="Graph built at the head")
 @click.option("--repo", default=".", show_default=True, help="Repository checkout (with both commits fetched)")
 @click.option("--post", is_flag=True, default=False, help="Create or update the comment (else: dry run, print it)")
+@click.option("--review", "with_review", is_flag=True, default=False,
+              help="Also post the report's findings as one GitHub review, inline on the changed lines")
+@click.option("--review-event", type=click.Choice(["comment", "request-changes"]), default="comment", show_default=True,
+              help="request-changes: block the merge when a new finding is an error")
 @click.option("--token", envvar="GITHUB_TOKEN", default=None, help="Token for --post (default $GITHUB_TOKEN)")
 @click.option("--gh-repo", envvar="GITHUB_REPOSITORY", default=None, help="owner/name (default: from the event)")
 @click.option("--api-url", envvar="GITHUB_API_URL", default=None, help="GitHub API root (default api.github.com)")
@@ -92,7 +96,8 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
                    "API breaks, override drift, flipped conditions, new dead code (docs/review.md)")
 def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo: str, post: bool, token: str | None,
        gh_repo: str | None, api_url: str | None, server_url: str, output: Path | None, note: str, depth: int,
-       fail_on: tuple[str, ...], as_json: bool, checks: bool) -> None:
+       fail_on: tuple[str, ...], as_json: bool, checks: bool = True, with_review: bool = False,
+       review_event: str = "comment") -> None:
     """The pull-request report: changed symbols, blast radius, callers outside the diff, dead code, hubs, tests.
 
     In GitHub Actions it reads the pull request from the event; locally pass --base/--head (a dry run unless
@@ -145,10 +150,19 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
         with open(summary, "a") as fh:
             fh.write(body.replace(MARKER, "") + "\n")
 
+    review_diffs = None
+    if with_review:
+        from code_intel.pr.diff import read_diff
+
+        # Read again rather than threaded out of build_report: only --review pays for it (one `git diff`).
+        review_diffs = read_diff(repo, f"{base}...{head}")
+
     if as_json:
         click.echo(json.dumps(report, indent=2, default=str))
     elif not post:
         click.echo(body)
+        if with_review:
+            _print_review_plan(report, review_diffs)
 
     if post:
         number = event.number if event else None
@@ -159,6 +173,12 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
         try:
             action, comment = client.upsert_comment(number, body, MARKER)
             click.echo(f"{action} comment {comment.get('html_url') or comment.get('id')}")
+            if with_review and "findings" not in report:
+                click.echo("review: not posted, the report has no findings section (the graph checks did not run)")
+            elif with_review:
+                from code_intel.pr.review_post import post_review
+
+                click.echo(post_review(client, number, head_sha, report["findings"], review_diffs, mode=review_event))
         except GitHubError as exc:
             # A fork's token is read-only: the report is still in the job summary.
             click.echo(f"Warning: could not post the comment ({exc}); the report is in the job summary.", err=True)
@@ -171,6 +191,22 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
     if failed:
         click.echo("code-intel: " + "; ".join(failed), err=True)
         sys.exit(1)
+
+
+def _print_review_plan(report: dict[str, Any], diffs: Any) -> None:
+    """Dry run of --review: where each finding would go, without GitHub."""
+    from code_intel.pr.review_post import plan_review
+
+    if "findings" not in report:
+        click.echo("== review (dry run): this report has no findings section (the graph checks did not run)")
+        return
+    plan = plan_review(report["findings"], diffs)
+    click.echo(f"== review (dry run): {len(plan.inline)} inline, {len(plan.in_body)} in the review body")
+    for c in plan.inline:
+        f = c["_finding"]
+        click.echo(f"{c['path']}:{c['line']} {c['side']} [{f.get('severity')} {f.get('rule')}] {f.get('title')}")
+    for f in plan.in_body:
+        click.echo(f"(body) {f.get('path')}:{f.get('line')} [{f.get('severity')} {f.get('rule')}] {f.get('title')}")
 
 
 @click.command("prepush")

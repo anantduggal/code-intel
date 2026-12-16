@@ -104,8 +104,23 @@ class GitHub:
         return self._request("POST", f"/repos/{self.repo}/pulls/{number}/reviews",
                              json={"commit_id": commit_id, "body": body, "event": event, "comments": comments})
 
+    def _paged(self, path: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = self._request("GET", path, params={"per_page": 100, "page": page}) or []
+            out.extend(batch)
+            if len(batch) < 100:
+                return out
+            page += 1
+
     def list_reviews(self, number: int) -> list[dict[str, Any]]:
-        return self._request("GET", f"/repos/{self.repo}/pulls/{number}/reviews", params={"per_page": 100}) or []
+        """Every review on the pull request (paginated: a long-lived pull request can pass 100)."""
+        return self._paged(f"/repos/{self.repo}/pulls/{number}/reviews")
+
+    def list_review_comments(self, number: int) -> list[dict[str, Any]]:
+        """Every inline review comment on the pull request (paginated)."""
+        return self._paged(f"/repos/{self.repo}/pulls/{number}/comments")
 
     def close(self) -> None:
         self._client.close()
