@@ -1138,3 +1138,60 @@ class TestIntegration:
             assert not fid.endswith(".d.ts:File"), f"Declaration file leaked: {fid}"
             for suffix in (".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".stories.ts", ".stories.tsx"):
                 assert not any(fid.endswith(f"{suffix}:{Path(suffix).name}:File") for _ in [1]), True
+
+
+# ---------------------------------------------------------------------------
+# Error tolerance and definition coverage
+# ---------------------------------------------------------------------------
+
+# tree-sitter-typescript fails on newline-separated call signatures in a type literal (valid TS); the error must
+# drop only that statement, not the store module around it.
+_TOLERANT_SRC = """type UseCart = {
+  (): CartState
+  <U>(selector: (s: CartState) => U): U
+}
+
+export const createCart = ((init) => init ? build(init) : build) as CreateCart
+
+export const cartStore = createCart({ items: [] })
+
+export const checkout = function () {
+  return 1
+}
+
+export abstract class Removable {
+  scheduleGc(): void {}
+}
+
+export function* products() {}
+
+const internalHelper = 42
+"""
+
+
+class TestTolerantParseAndDefinitions:
+    def test_error_in_a_type_drops_only_that_statement(self, tmp_path):
+        from code_intel.graph import KnowledgeGraph
+        from pipeline.ts_parser import parse_ts_repo
+
+        src = tmp_path / "src" / "store.ts"
+        src.parent.mkdir()
+        src.write_text(_TOLERANT_SRC)
+        g = KnowledgeGraph()
+        g.add_node(Node(id="frontend/src/store.ts:store.ts:File", name="store.ts", kind=NodeKind.FILE, file_path="frontend/src/store.ts"))
+        parse_ts_repo(g, tmp_path)
+        names = {n.name: n.kind for n in g.iter_nodes() if n.kind != NodeKind.FILE}
+        assert names["createCart"] == NodeKind.FUNCTION  # cast-wrapped arrow
+        assert names["checkout"] == NodeKind.FUNCTION  # function expression
+        assert names["cartStore"] == NodeKind.CONSTANT  # exported, not ALL_CAPS
+        assert names["Removable"] == NodeKind.CLASS and names["scheduleGc"] == NodeKind.METHOD  # abstract class
+        assert names["products"] == NodeKind.FUNCTION  # generator
+        assert "internalHelper" not in names  # an unexported lowercase const stays out
+
+    def test_unwrap_expression(self):
+        from pipeline.ts_parser import unwrap_expression
+
+        tree = Parser(TS_LANGUAGE).parse(b"const a = ((x) => x)! as T satisfies U")
+        decl = tree.root_node.children[0].named_children[0]
+        assert unwrap_expression(decl.child_by_field_name("value")).type == "arrow_function"
+

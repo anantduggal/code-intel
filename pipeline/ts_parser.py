@@ -37,7 +37,9 @@ _FULL_BODY_MAX_LINES = 10
 _DECLARATION_TYPES = frozenset(
     {
         "function_declaration",
+        "generator_function_declaration",
         "class_declaration",
+        "abstract_class_declaration",
         "interface_declaration",
         "type_alias_declaration",
         "enum_declaration",
@@ -491,9 +493,9 @@ def parse_ts_repo(
         else:
             tree = tsx_parser.parse(source)
 
-        # Skip files with parse errors entirely (no partial entries)
-        if tree.root_node.has_error:
-            continue
+        # A parse error drops only the top-level statement it sits in (an ERROR node), not the file: the grammar
+        # fails on some valid TS (newline-separated call signatures in type literals), which used to hide whole
+        # modules.
 
         # Extract symbols and DEFINES edges
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path)
@@ -526,6 +528,8 @@ def _extract_ts_symbols(
     file_node_id = f"{file_path}:{file_name}:File"
 
     for child in tree.root_node.children:
+        if child.type == "ERROR":
+            continue
         exported = False
         default_export = False
         actual = child
@@ -549,7 +553,7 @@ def _extract_ts_symbols(
             "repo": "fe",
         }
 
-        if actual.type == "function_declaration":
+        if actual.type in ("function_declaration", "generator_function_declaration"):
             func_node = _build_function_node(actual, source, file_path, meta_base)
             if func_node:
                 nodes.append(func_node)
@@ -562,7 +566,7 @@ def _extract_ts_symbols(
                 if func_node.kind in (NodeKind.COMPONENT, NodeKind.HOOK):
                     edges.extend(_extract_hook_calls(body, func_node.id, file_path))
 
-        elif actual.type == "class_declaration":
+        elif actual.type in ("class_declaration", "abstract_class_declaration"):
             cls_node, methods, method_edges = _build_class_node(actual, source, file_path, meta_base)
             if cls_node:
                 nodes.append(cls_node)
@@ -861,8 +865,9 @@ def _handle_lexical_declaration(
             continue
 
         name = name_node.text.decode("utf-8", errors="replace")
+        value_node = unwrap_expression(value_node)
 
-        if value_node and value_node.type == "arrow_function":
+        if value_node and value_node.type in ("arrow_function", "function_expression", "generator_function"):
             # Arrow function -> Function/Component/Hook node
             start_line = lexical_node.start_point[0] + 1
             end_line = lexical_node.end_point[0] + 1
@@ -906,8 +911,12 @@ def _handle_lexical_declaration(
             if kind in (NodeKind.COMPONENT, NodeKind.HOOK):
                 edges.extend(_extract_hook_calls(body, func_node.id, file_path))
 
-        elif value_node and value_node.type == "call_expression":
-            # Check for memo()/forwardRef() wrappers
+        elif (
+            value_node
+            and value_node.type == "call_expression"
+            and _get_wrapper_name(value_node.child_by_field_name("function"))
+        ):
+            # memo()/forwardRef() wrappers (other call-valued consts fall through to the Constant branch)
             callee = value_node.child_by_field_name("function")
             wrapper_name = _get_wrapper_name(callee)
             if wrapper_name:
@@ -970,8 +979,8 @@ def _handle_lexical_declaration(
                         edges.extend(_extract_renders_edges(inner_body, new_node.id, file_path))
                     edges.extend(_extract_hook_calls(inner_body, new_node.id, file_path))
 
-        elif name_node and _CONSTANT_RE.match(name):
-            # ALL_CAPS const -> Constant node
+        elif name_node and name_node.type == "identifier" and (_CONSTANT_RE.match(name) or meta_base.get("exported")):
+            # ALL_CAPS or exported const -> Constant node
             start_line = lexical_node.start_point[0] + 1
             end_line = lexical_node.end_point[0] + 1
             src = source[lexical_node.start_byte : lexical_node.end_byte].decode("utf-8", errors="replace")
@@ -996,6 +1005,21 @@ def _handle_lexical_declaration(
         # else: skip regular variable assignments (lowercase, non-arrow, non-wrapper)
 
     return nodes, edges
+
+
+_TRANSPARENT_EXPRESSIONS = frozenset(
+    {"as_expression", "satisfies_expression", "parenthesized_expression", "non_null_expression", "type_assertion"}
+)
+
+
+def unwrap_expression(node: Any) -> Any:
+    """The expression inside ``(x)``, ``x as T``, ``x satisfies T``, ``x!`` and ``<T>x`` (type-only wrappers)."""
+    while node is not None and node.type in _TRANSPARENT_EXPRESSIONS:
+        inner = [c for c in node.named_children if c.type not in ("type_arguments", "comment")]
+        if not inner:
+            break
+        node = inner[-1] if node.type == "type_assertion" else inner[0]
+    return node
 
 
 def _capture_source(node: Any, source: bytes) -> str:

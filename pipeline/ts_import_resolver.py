@@ -238,6 +238,75 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
     return index
 
 
+def strip_jsonc(raw: str) -> str:
+    """JSONC to JSON: drop ``//`` and ``/* */`` comments, then trailing commas, never inside a string (a
+    ``"$schema": "https://..."`` line is not a comment)."""
+    return _scan_jsonc(_scan_jsonc(raw, comments=True), comments=False)
+
+
+def _scan_jsonc(raw: str, comments: bool) -> str:
+    out: list[str] = []
+    i, n = 0, len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and raw[j] != '"':
+                j += 2 if raw[j] == "\\" else 1
+            out.append(raw[i:j + 1])
+            i = j + 1
+        elif comments and raw.startswith("//", i):
+            j = raw.find("\n", i)
+            i = n if j < 0 else j
+        elif comments and raw.startswith("/*", i):
+            j = raw.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif not comments and ch == ",":
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if not (j < n and raw[j] in "}]"):
+                out.append(ch)
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _read_tsconfig(tsconfig_file: Path, depth: int = 0) -> dict | None:
+    """A tsconfig as a dict, with ``extends`` (relative paths, one or a list) merged under it: compilerOptions
+    keys of the file win over its bases'."""
+    try:
+        raw = tsconfig_file.read_text()
+    except OSError:
+        return None
+    try:
+        data = json.loads(strip_jsonc(raw))
+    except json.JSONDecodeError:
+        logger.warning("Failed to parse tsconfig at %s", tsconfig_file)
+        return None
+    if not isinstance(data, dict):
+        return None
+    bases = data.get("extends")
+    if bases and depth < 8:
+        merged: dict = {}
+        for base in [bases] if isinstance(bases, str) else list(bases):
+            if not isinstance(base, str) or not base.startswith("."):
+                continue  # a package (e.g. "@tsconfig/node18") is not read from node_modules
+            path = (tsconfig_file.parent / base).resolve()
+            if path.is_dir():
+                path = path / "tsconfig.json"
+            elif not path.suffix:
+                path = path.with_suffix(".json")
+            parent = _read_tsconfig(path, depth + 1)
+            if parent:
+                merged.update(parent.get("compilerOptions", {}))
+        merged.update(data.get("compilerOptions", {}))
+        data = {**data, "compilerOptions": merged}
+    return data
+
+
 def _load_tsconfig(tsconfig_file: Path) -> TsconfigPaths | None:
     """Load and parse a single tsconfig.json file with JSONC comment stripping.
 
@@ -246,20 +315,8 @@ def _load_tsconfig(tsconfig_file: Path) -> TsconfigPaths | None:
     if not tsconfig_file.exists():
         return None
 
-    try:
-        raw = tsconfig_file.read_text()
-    except OSError:
-        return None
-
-    # Strip // line comments (tsconfig.json is JSONC)
-    stripped = re.sub(r"//.*$", "", raw, flags=re.MULTILINE)
-    # Strip trailing commas before } or ]
-    stripped = re.sub(r",\s*([}\]])", r"\1", stripped)
-
-    try:
-        tsconfig = json.loads(stripped)
-    except json.JSONDecodeError:
-        logger.warning("Failed to parse tsconfig at %s", tsconfig_file)
+    tsconfig = _read_tsconfig(tsconfig_file)
+    if tsconfig is None:
         return None
 
     compiler_opts = tsconfig.get("compilerOptions", {})
