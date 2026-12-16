@@ -200,6 +200,45 @@ def ci_python(ci_root: Path, explicit: str | None) -> str:
     return str(venv)
 
 
+def preflight_server(py: str, export: Path, db: Path, timeout: int = 120) -> str:
+    """Start the code-intel MCP server the way a B/C run does (cwd = a copy of the subject checkout, the graph a
+    private copy) and complete an MCP initialize. Returns '' on success, else the reason."""
+    base = Path(tempfile.mkdtemp(prefix="ab-pre-"))
+    try:
+        work = base / "w"
+        shutil.copytree(export, work, ignore=shutil.ignore_patterns(".complete"))
+        shutil.copytree(db.parent, base / "g", ignore=shutil.ignore_patterns("build.log", ".complete"))
+        cfg = mcp_config("B", py, base / "g" / db.name)["mcpServers"][MCP_SERVER_NAME]
+        # which code_intel does the server's interpreter import from the subject cwd? It must be the install under
+        # test: a subject with its own code_intel/ would otherwise be served (a crash, or silently the wrong code)
+        flags = cfg["args"][:cfg["args"].index("-m")]
+        where = subprocess.run([cfg["command"], *flags, "-c", "import code_intel; print(code_intel.__file__)"],
+                               cwd=str(work), capture_output=True, text=True, timeout=timeout)
+        loaded = Path(where.stdout.strip() or "/nonexistent").resolve()
+        if where.returncode != 0 or work.resolve() in loaded.parents:
+            return f"the server would import code_intel from {loaded} (expected the install under test)"
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                           "clientInfo": {"name": "agent-ab-preflight", "version": "0"}}}
+        try:
+            p = subprocess.run([cfg["command"], *cfg["args"]], cwd=str(work), input=json.dumps(init) + "\n",
+                               capture_output=True, text=True, timeout=timeout,
+                               env={**os.environ, **cfg.get("env", {})})
+        except subprocess.TimeoutExpired:
+            return f"no reply to initialize within {timeout}s"
+        for ln in p.stdout.splitlines():
+            try:
+                msg = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("id") == 1 and "result" in msg:
+                return ""
+        tail = (p.stderr or "").strip().splitlines()[-3:]
+        return f"exit {p.returncode}, no initialize result; stderr tail: {' | '.join(tail)}"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def ensure_graph(cache: Path, name: str, fx: dict, src: Path, py: str, ci_ver: str, rebuild: bool) -> Path:
     """Build (once per subject sha × code-intel version) the graph the B/C arms serve."""
     gdir = cache / "graphs" / f"{name}@{fx['sha'][:7]}__ci-{ci_ver}"
@@ -250,7 +289,11 @@ def build_prompt(task: dict, fx: dict) -> str:
 def mcp_config(arm: str, py: str, db_copy: Path | None, specs: Path | None = None) -> dict:
     if arm in ("B", "C"):
         return {"mcpServers": {MCP_SERVER_NAME: {"type": "stdio", "command": py,
-                                                  "args": ["-m", "code_intel.mcp.server", "--db", str(db_copy)],
+                                                  # -P: the server starts in the subject checkout; without it
+                                                  # `python -m` puts that cwd first on sys.path, so a subject that
+                                                  # has its own code_intel/ (or rich/, click/, ...) package shadows
+                                                  # the install under test (full1: every code-intel B/C run failed)
+                                                  "args": ["-P", "-m", "code_intel.mcp.server", "--db", str(db_copy)],
                                                   "env": {"PYTHONUNBUFFERED": "1"}}}}
     if arm == "P":
         return {"mcpServers": {MCP_SERVER_NAME: {"type": "stdio", "command": py,
@@ -260,16 +303,23 @@ def mcp_config(arm: str, py: str, db_copy: Path | None, specs: Path | None = Non
 
 
 def claude_argv(args: argparse.Namespace, arm: str, prompt: str, mcp_cfg_path: Path) -> list[str]:
+    tools = list(BUILTIN_TOOLS)
     allowed = list(BUILTIN_TOOLS[:3]) + [f"Bash({c}:*)" for c in READ_ONLY_BASH]
     if arm in ("B", "C", "P"):
         allowed.append(f"mcp__{MCP_SERVER_NAME}")
+    if getattr(args, "tool_search", False):
+        # Claude Code's default: MCP tool schemas are deferred behind ToolSearch and loaded on demand. Without
+        # ToolSearch in --tools, tool search is off and every MCP schema is in the prompt from turn 1 (debug log:
+        # "Tool search disabled: ToolSearchTool is not available", "0/0 deferred tools").
+        tools.append("ToolSearch")
+        allowed.append("ToolSearch")
     argv = [
         args.claude_bin, "-p", prompt,
         "--output-format", "stream-json", "--verbose",
         "--model", args.model,
         "--max-turns", str(args.max_turns),
         "--strict-mcp-config", "--mcp-config", str(mcp_cfg_path),
-        "--tools", ",".join(BUILTIN_TOOLS),
+        "--tools", ",".join(tools),
         "--allowedTools", ",".join(allowed),
         "--permission-mode", "dontAsk",
         "--no-session-persistence",
@@ -371,8 +421,20 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
         "mcp_status": mcp_status,
         "ci_tools_listed": ci_tools_listed,
         "model_reported": init.get("model"),
+        "has_init": bool(init),
         "has_result_event": bool(result),
     }
+
+
+def mcp_problem(arm: str, parsed: dict) -> str:
+    """A B/C/P run whose MCP server did not connect is an arm-A run with a bigger prompt: it must never be scored
+    as B/C/P. Returns the reason, or '' when the run is valid."""
+    if arm not in ("B", "C", "P") or not parsed.get("has_init"):
+        return ""
+    status = (parsed.get("mcp_status") or {}).get(MCP_SERVER_NAME)
+    if status != "connected":
+        return f"MCP server {MCP_SERVER_NAME!r} status {status!r} (expected 'connected')"
+    return ""
 
 
 def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict) -> dict:
@@ -433,8 +495,9 @@ def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict
             "final_text_tail": final_text[-1500:] if final_text else "",
             "workdir_name": work.name, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        if arm in ("B", "C", "P") and parsed["mcp_status"].get(MCP_SERVER_NAME) not in ("connected", None):
-            row["mcp_warning"] = f"MCP server status {parsed['mcp_status'].get(MCP_SERVER_NAME)!r}"
+        problem = mcp_problem(arm, parsed)
+        if problem:
+            row["harness_error"] = problem
         return row
     finally:
         if not args.keep_workdirs:
@@ -477,6 +540,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="settings: skip user settings/hooks/plugins/skills (default); bare: claude --bare "
                          "(needs ANTHROPIC_API_KEY); none: the caller's full config")
     ap.add_argument("--claude-bin", default="claude")
+    ap.add_argument("--tool-search", action="store_true",
+                    help="allow ToolSearch, so MCP tools are deferred and loaded on demand (Claude Code's default); "
+                         "off: every MCP schema is in the prompt from turn 1")
+    ap.add_argument("--skip-preflight", action="store_true", help="do not test-start the MCP server per repo")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="re-run jobs already in results.jsonl")
     ap.add_argument("--keep-workdirs", action="store_true")
@@ -516,6 +583,11 @@ def main(argv: list[str] | None = None) -> int:
         files[name] = repo_files(exports[name])
         if need_graph:
             graphs[name] = ensure_graph(cache, name, fx, src, py, ci_ver, args.rebuild_graphs)
+            if any(a in ("B", "C") for a in arms) and not args.dry_run and not args.skip_preflight:
+                why = preflight_server(py, exports[name], graphs[name])
+                if why:
+                    raise SystemExit(f"[preflight] code-intel MCP server does not start for {name}: {why}")
+                print(f"[preflight] {name}: MCP server answers initialize", flush=True)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -543,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
             if (t["id"], a, s) not in done]
     batch = {
         "model": args.model, "ci_version": ci_ver, "arms": arms, "seeds": args.seeds, "max_turns": args.max_turns,
-        "isolation": args.isolation, "tasks": [t["id"] for t in tasks], "n_jobs_pending": len(jobs),
+        "isolation": args.isolation, "tool_search": args.tool_search, "tasks": [t["id"] for t in tasks], "n_jobs_pending": len(jobs),
         "steering_note_sha": hashlib.sha256(STEERING_NOTE.encode()).hexdigest()[:12],
         "prompt_template_sha": hashlib.sha256(PROMPT_TEMPLATE.encode()).hexdigest()[:12],
         "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

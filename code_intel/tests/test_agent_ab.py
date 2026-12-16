@@ -207,3 +207,38 @@ def test_check_tasks_catches_bad_evidence(tmp_path):
     assert any("not a def" in e for e in check_tasks.check(not_a_def, tmp_path)[0])
     leak = {**good, "class": "localization", "question": "Where is total computed?"}
     assert any("names an answer" in w for w in check_tasks.check(leak, tmp_path)[1])
+
+
+def test_mcp_server_never_imports_the_subject_repos_packages(tmp_path):
+    """B/C start the server in the subject checkout. full1: on the code-intel subject `python -m` imported the
+    subject's own (old) code_intel/ and every B/C run there had no server."""
+    (tmp_path / "code_intel").mkdir()
+    (tmp_path / "code_intel" / "__init__.py").write_text('raise SystemExit("shadowed by the subject repo")\n')
+    args = run.mcp_config("B", sys.executable, Path("/x/graph.db"))["mcpServers"]["codeintel"]["args"]
+    assert args[:3] == ["-P", "-m", "code_intel.mcp.server"]
+    r = subprocess.run([sys.executable, *args[:3], "--help"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0 and "Usage" in r.stdout, r.stderr[-300:]
+
+
+def test_mcp_not_connected_is_a_harness_error():
+    ok = {"has_init": True, "mcp_status": {"codeintel": "connected"}}
+    bad = {"has_init": True, "mcp_status": {"codeintel": "failed"}}
+    assert run.mcp_problem("B", ok) == "" and run.mcp_problem("A", bad) == ""
+    assert "failed" in run.mcp_problem("C", bad) and run.mcp_problem("P", {"has_init": True, "mcp_status": {}})
+    assert run.mcp_problem("B", {"has_init": False}) == ""  # no init event: a crash, reported elsewhere
+
+
+def test_tool_search_flag_allows_deferred_mcp_tools():
+    class A:
+        claude_bin, model, max_turns, isolation, effort, max_budget_usd, tool_search = "c", "m", 5, "settings", "", 0, True
+
+    b = run.claude_argv(A, "B", "q", Path("/x/mcp.json"))
+    assert b[b.index("--tools") + 1] == "Read,Grep,Glob,Bash,ToolSearch"
+    assert "ToolSearch" in b[b.index("--allowedTools") + 1].split(",")
+
+
+def test_sanity_tasks_force_one_code_intel_call():
+    tasks = run.load_tasks([str(AB / "sanity" / "*.yaml")])
+    assert len(tasks) >= 2
+    for t in tasks:
+        assert t["tier"] == "sanity" and f"mcp__codeintel__{t['sanity_tool']}" in t["question"]

@@ -18,6 +18,23 @@ task's pinned commit (no `.git`, no history, nothing from our folders). The grap
 separate temp directory. User settings, hooks, plugins and skills are not loaded (`--setting-sources project,local
 --disable-slash-commands`; `--isolation none` turns this off if your auth needs a user-level `apiKeyHelper`).
 
+How the MCP side is wired, and why:
+- **Tool schemas are in the prompt from turn 1.** `--tools Read,Grep,Glob,Bash` leaves out ToolSearch, so Claude
+  Code's tool search is off. The debug log says `Tool search disabled: ToolSearchTool is not available` and
+  `0/0 deferred tools`. Arms B and P cost about +6.0k tokens per request.
+- **`--tool-search`** adds ToolSearch, which is Claude Code's default. The 12 tools are then deferred
+  (`0/12 deferred tools included`), and the model must load a schema before it can call that tool.
+- **`python -P -m code_intel.mcp.server`.** The server starts in the subject checkout. Plain `-m` puts that cwd
+  first on `sys.path`, so a subject's own `code_intel/` package is imported instead of the install under test.
+  In full1 that crashed every B/C run on the code-intel subject; with optional packages installed, it would
+  silently serve the wrong code.
+- **Preflight.** Before a batch, each repo's server is started the way a run starts it, and must import the
+  install under test and answer an MCP `initialize`.
+- **A run whose server is not `connected`** is a harness error: dropped from the report, re-run on resume.
+  `reparse.py` applies the same rule to older batches.
+- **`sanity/*.yaml`.** These prompts force one named code-intel call, to check that the tools are reachable.
+  Run them with `--tasks 'eval/agent_ab/sanity/*.yaml' --arms B,C,P`; every run should show `ci calls/run ≥ 1`.
+
 ## Tasks (`tasks/*.yaml`)
 Public repos only, pinned in `fixtures.yaml`: pallets/click 8.1.8, Textualize/rich v13.9.4, code-intel `d5d1d2c` and
 django/django 5.1.4.

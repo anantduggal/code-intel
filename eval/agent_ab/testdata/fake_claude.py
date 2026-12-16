@@ -13,7 +13,8 @@ answer = json.loads(os.environ.get("FAKE_ANSWER", '["src/shop/cart.py:Cart.total
 tools = ["Bash", "Glob", "Grep", "Read"] + (["mcp__codeintel__query", "mcp__codeintel__impact"] if has_mcp else [])
 ev = [
     {"type": "system", "subtype": "init", "tools": tools, "model": model,
-     "mcp_servers": [{"name": "codeintel", "status": "connected"}] if has_mcp else []},
+     "mcp_servers": [{"name": "codeintel", "status": os.environ.get("FAKE_MCP_STATUS", "connected")}]
+     if has_mcp else []},
     {"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 10, "cache_creation_input_tokens": 1000,
                                                             "cache_read_input_tokens": 0, "output_tokens": 50},
                                       "content": [{"type": "tool_use", "id": "t1", "name": "Grep", "input": {}}]

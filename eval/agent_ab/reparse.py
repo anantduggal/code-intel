@@ -34,7 +34,7 @@ def main() -> int:
     tasks = {t["id"]: t for t in run.load_tasks(a.tasks)}
     fixtures = run.load_fixtures()
     files: dict[str, set[str] | None] = {}
-    rows, missing = [], 0
+    rows, missing, flagged = [], 0, 0
     for ln in res.read_text().splitlines():
         if not ln.strip():
             continue
@@ -61,13 +61,19 @@ def main() -> int:
                   "precision": head["precision"], "recall": head["recall"], "f1_set": sc["lenient"]["f1"],
                   "f1_strict": sc["strict"]["f1"], "score": sc,
                   "final_text_tail": final_text[-1500:] if final_text else ""})
+        r.pop("mcp_warning", None)
+        problem = run.mcp_problem(r["arm"], parsed)
+        if problem:  # same rule as run.py: dropped from the report, re-run on resume
+            r["harness_error"] = problem
+            flagged += 1
         rows.append(r)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     shutil.copy2(res, res.with_name(f"results.jsonl.bak-{stamp}"))
     tmp = res.with_name("results.jsonl.tmp")
     tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
     os.replace(tmp, res)
-    print(f"re-scored {len(rows)} rows ({missing} with a task id no longer in tasks/); backup "
+    print(f"re-scored {len(rows)} rows ({missing} with a task id no longer in tasks/, {flagged} newly flagged as "
+          f"harness errors: MCP server not connected); backup "
           f"results.jsonl.bak-{stamp}")
     return 0
 
