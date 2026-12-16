@@ -30,15 +30,20 @@ MARKER = "<!-- managed by `code-intel setup --skills`; rewritten on every run --
 BLOCK_START = "<!-- code-intel-skills:start -->"
 BLOCK_END = "<!-- code-intel-skills:end -->"
 _FRONT = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+#: `apply_text_block`'s actions in this module's words.
+_BLOCK_ACTION = {"created": "write", "updated": "write", "removed": "remove"}
 
 
 @dataclass
 class Change:
-    action: str  # write | unchanged | refused | remove | absent
+    """One file the install wrote, left, refused or removed."""
+
+    action: str  # write | unchanged | refused | remove | absent (an index block that was not there)
     path: Path
     detail: str = ""
 
     def line(self, root: Path) -> str:
+        """The change as one report line, its path relative to ``root``."""
         try:
             rel = self.path.relative_to(root)
         except ValueError:
@@ -48,6 +53,8 @@ class Change:
 
 @dataclass
 class Skill:
+    """A skill of the pack: its source folder and its front matter."""
+
     folder: Path
     name: str
     description: str
@@ -82,46 +89,46 @@ def _files(skill: Skill) -> list[tuple[Path, str]]:
     ]
 
 
-def _managed(src: Path) -> str:
-    return src.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + MARKER + "\n"
-
-
 def install_files(dest_root: Path, skills: list[Skill], *, dry_run: bool, remove: bool) -> list[Change]:
-    """Copy each skill folder to ``dest_root/<name>/``, or take the copies out again."""
-    changes: list[Change] = []
-    for skill in skills:
-        for src, rel in _files(skill):
-            dest = dest_root / skill.name / rel
-            existing = dest.read_text(encoding="utf-8") if dest.is_file() else None
-            if existing is not None and MARKER not in existing:
-                changes.append(Change("refused", dest, "not written by code-intel; left alone"))
-                continue
-            if remove:
-                if existing is not None:
-                    changes.append(Change("remove", dest))
-                    if not dry_run:
-                        dest.unlink()
-                continue
-            text = _managed(src)
-            if existing == text:
-                changes.append(Change("unchanged", dest))
-                continue
-            changes.append(Change("write", dest))
-            if not dry_run:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_name(dest.name + ".tmp")
-                tmp.write_text(text, encoding="utf-8")
-                tmp.replace(dest)
-        if remove and not dry_run:
-            for d in sorted({p.parent for p in (skill.folder.rglob("*"))} | {skill.folder}, key=lambda p: -len(p.parts)):
-                target = dest_root / skill.name / d.relative_to(skill.folder)
-                if target.is_dir() and not any(target.iterdir()):
-                    target.rmdir()
-    if remove and not dry_run:
-        for d in (dest_root, dest_root.parent):
-            if d.is_dir() and not any(d.iterdir()):
-                d.rmdir()
-    return changes
+    """Copy each skill folder to ``dest_root/<name>/``, or take the copies out again. A file there without the marker
+    is someone else's: it is reported as refused and never touched."""
+    planned = [p for s in skills for src, rel in _files(s) if (p := _plan(src, dest_root / s.name / rel, remove))]
+    if not dry_run:
+        for change, text in planned:
+            _apply(change, text)
+        if remove:
+            _prune_empty_dirs(dest_root, skills)
+    return [change for change, _ in planned]
+
+
+def _plan(src: Path, dest: Path, remove: bool) -> tuple[Change, str] | None:
+    """The change for one file and the text to write (``""`` unless it is a write); None when removing a file that
+    is not there."""
+    existing = dest.read_text(encoding="utf-8") if dest.is_file() else None
+    if existing is not None and MARKER not in existing:
+        return Change("refused", dest, "not written by code-intel; left alone"), ""
+    if remove:
+        return (Change("remove", dest), "") if existing is not None else None
+    text = src.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + MARKER + "\n"
+    return (Change("unchanged", dest), "") if existing == text else (Change("write", dest), text)
+
+
+def _apply(change: Change, text: str) -> None:
+    if change.action == "remove":
+        change.path.unlink()
+    elif change.action == "write":  # through a temporary file, so a reader never sees half a skill
+        change.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = change.path.with_name(change.path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(change.path)
+
+
+def _prune_empty_dirs(dest_root: Path, skills: list[Skill]) -> None:
+    """After a remove: the folders the pack created, deepest first, then the skills folder and its parent, if empty."""
+    created = {dest_root / s.name / d.relative_to(s.folder) for s in skills for d in [s.folder, *(p.parent for p in s.folder.rglob("*"))]}
+    for d in [*sorted(created, key=lambda p: -len(p.parts)), dest_root, dest_root.parent]:
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
 
 
 #: The question each skill answers, as one short line for the always-loaded index (the description is longer and
@@ -172,5 +179,5 @@ def install_skills(repo: Path, agents: list[str], *, dry_run: bool = False, remo
     for path, folder in targets:
         block = None if remove else index_block(skills, folder)
         ch = apply_text_block(path, block, dry_run, start=BLOCK_START, end=BLOCK_END)
-        changes.append(Change({"created": "write", "updated": "write", "removed": "remove"}.get(ch.action, ch.action), path, ch.detail))
+        changes.append(Change(_BLOCK_ACTION.get(ch.action, ch.action), path, ch.detail))
     return changes
