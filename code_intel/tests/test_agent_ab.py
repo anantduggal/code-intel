@@ -464,3 +464,22 @@ def test_diagnose_misses_names_the_nested_def_gap(tmp_path):
     d = dm.diagnose(row, task, idx, files, raw)
     assert d["fn"] == [("pkg/m.py:outer.inner", "agent: missed (no code-intel call)")]
     assert d["fp"] == [("pkg/m.py:outer", "agent: added")] and not d["stopped_early"]
+
+
+def test_ci_python_resyncs_a_venv_older_than_its_lockfile(tmp_path, monkeypatch):
+    """A venv synced before a dependency landed (pyarrow, for the bulk copy into Kuzu) failed every graph build. The
+    harness re-syncs when uv.lock changed since its last sync, and only then."""
+    root = tmp_path / "ci"
+    (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "bin" / "python").write_text("")
+    (root / "uv.lock").write_text("version = 1\n")
+    calls = []
+    monkeypatch.setattr(run.subprocess, "run", lambda argv, **kw: calls.append((argv, kw.get("cwd"))))
+    assert run.ci_python(root, None) == str(root / ".venv" / "bin" / "python")
+    assert len(calls) == 1 and "--frozen" in calls[0][0] and "--inexact" in calls[0][0] and calls[0][1] == root
+    run.ci_python(root, None)  # same lockfile: no sync
+    assert len(calls) == 1
+    (root / "uv.lock").write_text("version = 1\n# pyarrow added\n")
+    run.ci_python(root, None)
+    assert len(calls) == 2
+    assert run.ci_python(root, "/explicit/python") == "/explicit/python" and len(calls) == 2
