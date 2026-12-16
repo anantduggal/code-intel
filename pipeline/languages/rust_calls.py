@@ -436,7 +436,7 @@ class CallTracer:
     def on_call(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
-            self.edge(frame.caller, callee, tier, line0 + node.start_point[0] + 1, extra)
+            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
 
     def on_macro(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
         mac = node.child_by_field_name("macro")
@@ -1612,6 +1612,21 @@ def _twins(st) -> dict[int, list]:
         if item.kind in _CALLABLE:
             groups[(_TWIN_SUFFIX.sub("", nid), item.self_text)].append(item)
     return {id(i): g for g in groups.values() if len(g) > 1 for i in g}
+
+
+# the field that names what a callee shape calls: a chain's method, a path's last segment, a turbofish's function
+_CALLEE_NAME = {"field_expression": "field", "scoped_identifier": "name", "generic_function": "function"}
+
+
+def _callee_line(call) -> int:
+    """The 0-based line where a call's callee is named: in a chain written over several lines
+    (``Builder::new()`` then ``.line_number(true)`` on the next) each call is on its method's line, not the chain's
+    first line. So the line is the same as the Java plug-in's and the indexers' (rust-analyzer records the method
+    name), and precise mode reads plug-in and index sites as the same site."""
+    node = call.child_by_field_name("function") or call
+    while (field := _CALLEE_NAME.get(node.type)) and (inner := node.child_by_field_name(field)) is not None:
+        node = inner
+    return node.start_point[0]
 
 
 def _t(node, src: bytes) -> str:
