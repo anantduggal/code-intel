@@ -39,6 +39,11 @@ MAX_WORKERS = 8
 # ---------------------------------------------------------------------------
 
 
+def embeddings_configured() -> bool:
+    """True when embedding credentials are set. No import of the vendor SDK, no network call."""
+    return bool(os.environ.get("GCP_CREDENTIALS_JSON") or os.environ.get("GOOGLE_CREDENTIALS_JSON"))
+
+
 def _init_genai_client() -> genai.Client:
     """Initialize the Google Gemini client from environment credentials."""
     creds_json = os.environ.get("GCP_CREDENTIALS_JSON") or os.environ.get("GOOGLE_CREDENTIALS_JSON")

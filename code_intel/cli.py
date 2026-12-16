@@ -73,8 +73,9 @@ from pipeline.ts_parser import parse_ts_repo
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
+from code_intel.extras import has_extra
 from search.build import default_source_roots, write_search_indexes
-from search.embeddings import build_embedding_index
+from search.embeddings import build_embedding_index, embeddings_configured
 from search.text_repr import generate_text_representations
 
 DEFAULT_DB_PATH = ".code-intel/graph.db"
@@ -167,6 +168,25 @@ def _changed_by_full_build_languages(repo_path: Path, old_sha: str, new_sha: str
     changes = compute_changed_files(repo_path, old_sha, new_sha, owned)
     paths = {*changes.added, *changes.modified, *changes.removed, *(p for pair in changes.renamed for p in pair)}
     return sorted(p for p in paths if owned(p))
+
+
+def _build_embeddings(text_reprs: dict[str, str], output_dir: Path, log: Callable[[str], None]) -> None:
+    """Build the embedding index if embeddings are configured; skip quietly if not.
+
+    Embeddings are optional. With the extra installed but no credentials set, the
+    build says so only in verbose output. A missing extra still prints its install
+    hint, and a configured backend that fails still warns on stderr.
+    """
+    if has_extra("embeddings") and not embeddings_configured():
+        log("Embedding index skipped (no embedding credentials configured)")
+        return
+    log("Building embedding index...")
+    try:
+        embedding = build_embedding_index(text_reprs, cache_dir=output_dir)
+        embedding.save(output_dir / "embedding_index")
+        log("Embedding index saved")
+    except Exception as exc:
+        click.echo(f"  Warning: Embedding index skipped ({exc})", err=True)
 
 
 def _in_backend_tree(path: str) -> bool:
@@ -579,13 +599,8 @@ def _try_incremental_build(
     )
 
     # Rebuild embedding index fully (D-08)
-    _log("Rebuilding embedding index...")
-    try:
-        stage("embeddings")
-        embedding = build_embedding_index(existing_text_reprs, cache_dir=output_dir)
-        embedding.save(output_dir / "embedding_index")
-    except Exception as exc:
-        click.echo(f"  Warning: Embedding index skipped ({exc})", err=True)
+    stage("embeddings")
+    _build_embeddings(existing_text_reprs, output_dir, _log)
 
     # Step 23: Write manifest with updated pickle_checksum
     _log("Writing build manifest...")
@@ -833,14 +848,8 @@ def build(
         source_roots=default_source_roots(repo_path, frontend_root), embedder="auto",
     )
 
-    _log("Building embedding index...")
-    try:
-        stage("embeddings")
-        embedding = build_embedding_index(text_reprs, cache_dir=output_dir)
-        embedding.save(output_dir / "embedding_index")
-        _log("Embedding index saved")
-    except Exception as exc:
-        click.echo(f"  Warning: Embedding index skipped ({exc})", err=True)
+    stage("embeddings")
+    _build_embeddings(text_reprs, output_dir, _log)
 
     # ── Intent enrichment (Phase 14 + 21, gated on --enrich) ──
     if enrich:
