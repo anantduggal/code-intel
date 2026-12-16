@@ -149,10 +149,15 @@ class _ResolutionStats:
 def _build_same_file_index(
     graph: KnowledgeGraph,
 ) -> dict[tuple[str, str], str]:
-    """Build (file_path, symbol_name) -> node_id for same-file resolution."""
+    """Build (file_path, symbol_name) -> node_id for same-file resolution.
+
+    Only module-scope names are indexed: a bare call ``foo()`` can bind to a
+    module-level function or class, never to a method (``Cls.foo`` is only
+    reachable through an attribute, e.g. ``self.foo()``).
+    """
     index: dict[tuple[str, str], str] = {}
     for node in graph.iter_nodes():
-        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD):
+        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and "." not in node.name:
             index[(node.file_path, node.name)] = node.id
     return index
 
@@ -204,10 +209,14 @@ def _build_class_method_index(
 def _build_name_to_nodes_index(
     graph: KnowledgeGraph,
 ) -> dict[str, list[Node]]:
-    """Build symbol_name -> [Node] for tier 4 global fuzzy matching."""
+    """Build symbol_name -> [Node] for tier 4 global fuzzy matching.
+
+    Tier 4 only resolves simple (bare-name) calls, which can never reach a
+    method, so methods are not candidates.
+    """
     index: dict[str, list[Node]] = {}
     for node in graph.iter_nodes():
-        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD):
+        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and "." not in node.name:
             index.setdefault(node.name, []).append(node)
     return index
 
