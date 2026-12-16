@@ -481,7 +481,7 @@ class TsCallTracer:
         if t == "generic_type":
             base = n.child_by_field_name("name")
             args_node = n.child_by_field_name("type_arguments")
-            args = [a for a in args_node.named_children] if args_node is not None else []
+            args = list(args_node.named_children) if args_node is not None else []
             bname = _text(base).split(".")[-1]
             if bname in _ELEM_GENERICS and args:
                 inner = self.ty_from_annotation(m, args[0], depth + 1)
@@ -947,11 +947,11 @@ class _Walker:
             return None
         t = expr.type
         if t in ("as_expression", "satisfies_expression"):
-            parts = [c for c in expr.named_children]
+            parts = list(expr.named_children)
             ty = self.tr.ty_from_annotation(self.m, parts[-1]) if len(parts) > 1 else None
             return ty or self.infer(parts[0] if parts else None, depth + 1)
         if t == "type_assertion":
-            parts = [c for c in expr.named_children]
+            parts = list(expr.named_children)
             ty = self.tr.ty_from_annotation(self.m, parts[0].named_children[0]) if parts and parts[0].named_children else None
             return ty or self.infer(parts[-1] if parts else None, depth + 1)
         if t in ("non_null_expression", "parenthesized_expression"):

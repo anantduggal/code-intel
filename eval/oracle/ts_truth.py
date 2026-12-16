@@ -90,7 +90,7 @@ class SymbolIndex:
         best = None
         for k in range(bisect.bisect_right(self._starts[rel], line) - 1, -1, -1):
             s, e, nid = spans[k]
-            if s <= line <= e and (best is None or s >= best[0] and e <= best[1]):
+            if s <= line <= e and (best is None or (s >= best[0] and e <= best[1])):
                 best = (s, e, nid)
         return best[2] if best else None
 

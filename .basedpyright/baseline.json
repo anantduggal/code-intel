@@ -136,6 +136,32 @@
                 }
             }
         ],
+        "./code_intel/cli_embed.py": [
+            {
+                "code": "reportMissingImports",
+                "range": {
+                    "startColumn": 13,
+                    "endColumn": 22,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingImports",
+                "range": {
+                    "startColumn": 15,
+                    "endColumn": 26,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingImports",
+                "range": {
+                    "startColumn": 13,
+                    "endColumn": 22,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./code_intel/cli_graph/render.py": [
             {
                 "code": "reportArgumentType",
@@ -249,7 +275,7 @@
                 "code": "reportAssignmentType",
                 "range": {
                     "startColumn": 19,
-                    "endColumn": 23,
+                    "endColumn": 58,
                     "lineCount": 1
                 }
             },
@@ -848,6 +874,24 @@
                 }
             }
         ],
+        "./code_intel/tests/test_deterministic_outputs.py": [
+            {
+                "code": "reportArgumentType",
+                "range": {
+                    "startColumn": 47,
+                    "endColumn": 57,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportArgumentType",
+                "range": {
+                    "startColumn": 47,
+                    "endColumn": 63,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./code_intel/tests/test_docs_site.py": [
             {
                 "code": "reportArgumentType",
@@ -1186,6 +1230,48 @@
                 }
             }
         ],
+        "./code_intel/tests/test_local_embed.py": [
+            {
+                "code": "reportGeneralTypeIssues",
+                "range": {
+                    "startColumn": 21,
+                    "endColumn": 70,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportGeneralTypeIssues",
+                "range": {
+                    "startColumn": 18,
+                    "endColumn": 67,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportAttributeAccessIssue",
+                "range": {
+                    "startColumn": 29,
+                    "endColumn": 42,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportGeneralTypeIssues",
+                "range": {
+                    "startColumn": 18,
+                    "endColumn": 67,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportGeneralTypeIssues",
+                "range": {
+                    "startColumn": 15,
+                    "endColumn": 62,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./code_intel/tests/test_mcp_contract.py": [
             {
                 "code": "reportAttributeAccessIssue",
@@ -1400,6 +1486,16 @@
                 }
             }
         ],
+        "./code_intel/tests/test_server_config.py": [
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 41,
+                    "endColumn": 50,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./code_intel/tests/test_serving_graph.py": [
             {
                 "code": "reportArgumentType",
@@ -1516,6 +1612,16 @@
                 "range": {
                     "startColumn": 15,
                     "endColumn": 22,
+                    "lineCount": 1
+                }
+            }
+        ],
+        "./code_intel/tests/test_ts_calls.py": [
+            {
+                "code": "reportOptionalSubscript",
+                "range": {
+                    "startColumn": 11,
+                    "endColumn": 57,
                     "lineCount": 1
                 }
             }
@@ -1718,6 +1824,30 @@
                 "range": {
                     "startColumn": 30,
                     "endColumn": 33,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 65,
+                    "endColumn": 73,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 74,
+                    "endColumn": 77,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 81,
+                    "endColumn": 89,
                     "lineCount": 1
                 }
             }
@@ -2057,6 +2187,16 @@
             }
         ],
         "./eval/oracle/java_scip.py": [
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 53,
+                    "endColumn": 58,
+                    "lineCount": 1
+                }
+            }
+        ],
+        "./eval/oracle/ts_truth.py": [
             {
                 "code": "reportOptionalMemberAccess",
                 "range": {
@@ -3668,6 +3808,24 @@
                 }
             }
         ],
+        "./pipeline/languages/ts_calls.py": [
+            {
+                "code": "reportAssignmentType",
+                "range": {
+                    "startColumn": 16,
+                    "endColumn": 31,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportArgumentType",
+                "range": {
+                    "startColumn": 39,
+                    "endColumn": 49,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./pipeline/process_detector.py": [
             {
                 "code": "reportArgumentType",
@@ -3748,6 +3906,14 @@
                     "endColumn": 36,
                     "lineCount": 1
                 }
+            },
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 35,
+                    "endColumn": 47,
+                    "lineCount": 1
+                }
             }
         ],
         "./search/embeddings.py": [
@@ -3774,6 +3940,24 @@
                 "range": {
                     "startColumn": 101,
                     "endColumn": 112,
+                    "lineCount": 1
+                }
+            }
+        ],
+        "./search/local_embed.py": [
+            {
+                "code": "reportMissingImports",
+                "range": {
+                    "startColumn": 15,
+                    "endColumn": 26,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingImports",
+                "range": {
+                    "startColumn": 13,
+                    "endColumn": 22,
                     "lineCount": 1
                 }
             }
