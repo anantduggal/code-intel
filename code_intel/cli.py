@@ -3,7 +3,7 @@
 Provides subcommands:
   - ``build``: Build the complete code intelligence graph from a repository.
   - ``serve``: Start the MCP server over HTTP (for ngrok tunneling).
-  - ``explore``: Serve the WASM graph explorer frontend locally.
+  - ``explore``: Serve the graph and open the 3D explorer (code_intel/explorer/command.py).
   - ``synthesize``: Generate feature documentation from PR, commit range, or recent changes.
   - ``backfill-features``: Rebuild Pinecone + JSON index + _index.md from existing markdown.
 """
@@ -17,11 +17,8 @@ import logging
 import os
 import subprocess
 import sys
-import threading
 import time
-import webbrowser
 from collections.abc import Callable
-from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -81,8 +78,6 @@ from search.text_repr import generate_text_representations
 
 DEFAULT_DB_PATH = ".code-intel/graph.db"
 DEFAULT_PORT = 8765
-MAX_PORT_ATTEMPTS = 3
-_STATIC_DIR = Path(__file__).parent / "explorer" / "static"
 
 # Incremental build thresholds (Phase 46)
 INCREMENTAL_EDGE_DELTA_THRESHOLD = 100  # D-18: re-run global stages above this
@@ -1027,43 +1022,6 @@ def serve(
 
 
 @cli.command()
-@click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port for frontend server")
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
-def explore(port: int, db: str) -> None:
-    """Serve the WASM graph explorer frontend (placeholder until Phase 16b/c)."""
-    _validate_db(db)
-
-    actual_port = port
-    server: HTTPServer | None = None
-    for attempt in range(MAX_PORT_ATTEMPTS):
-        try:
-            server = HTTPServer(("localhost", actual_port), SimpleHTTPRequestHandler)
-            break
-        except OSError:
-            if attempt < MAX_PORT_ATTEMPTS - 1:
-                click.echo(f"Port {actual_port} in use, trying {actual_port + 1}...")
-                actual_port += 1
-            else:
-                click.echo(
-                    f"Error: Could not find an available port after {MAX_PORT_ATTEMPTS} attempts.",
-                    err=True,
-                )
-                sys.exit(1)
-
-    assert server is not None  # for type checker -- loop always sets or exits
-
-    url = f"http://localhost:{actual_port}"
-    click.echo(f"Serving graph explorer at {url}\nPress Ctrl+C to stop.")
-
-    threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    os.chdir(str(_STATIC_DIR))
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-
-
-@cli.command()
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="Claude model for synthesis")
 @click.option("--recent", is_flag=True, default=False, help="Synthesize all changes since last run")
@@ -1381,7 +1339,7 @@ def _register_graph_commands() -> None:
 
 
 _register_graph_commands()
-# `explore` (code_intel/explorer/command.py) replaces the static-only placeholder above.
+# `explore` lives in code_intel/explorer/command.py, next to the page it serves.
 register_explorer(cli)
 
 
