@@ -229,3 +229,22 @@ def test_a_name_no_lexical_list_matches_gets_no_semantic_guesses(shop):
     assert engine.search("WELCOME10", top_k=5, mode="bm25", kinds=["Class"]) == []
     assert engine.search("WELCOME10", top_k=5, mode="hybrid", kinds=["Class"]) == []
     assert engine.search("a discount code", top_k=5, mode="hybrid", kinds=["Class"])  # prose still gets neighbours
+
+
+def test_an_incremental_build_renders_and_embeds_only_the_dirty_records(tmp_path):
+    from types import SimpleNamespace
+
+    root, index_dir, graph = build_shop_repo(tmp_path)
+    _index(root, graph, index_dir, _embedder())
+    first = json.loads((index_dir / MANIFEST_FILE).read_text())
+    edited = (root / "shop" / "cart.py").read_text().replace("return total * 0.9", "return round(total * 0.9, 2)")
+    root, index_dir, graph = build_shop_repo(tmp_path, extra_files={"shop/cart.py": edited})
+    second = _embedder()
+    delta = SimpleNamespace(full=False, search_dirty=frozenset({"shop/cart.py:apply_discount:Function"}))
+    write_search_indexes(graph, index_dir, generate_text_representations(graph), source_roots={"": root},
+                         delta=delta, embedder=second)
+    manifest = json.loads((index_dir / MANIFEST_FILE).read_text())
+    assert manifest["records"] == first["records"] and manifest["rendered"] == 1 and manifest["embedded"] == 1
+    assert "round(total" in second._model.embedded[0]
+    found, _ = load_local_semantic(index_dir, embedder=second)
+    assert found("apply discount code to the total", 3)[0][0] == "shop/cart.py:apply_discount:Function"
