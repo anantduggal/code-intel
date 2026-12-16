@@ -4,10 +4,11 @@ The definitions follow LocAgent's evaluator (arXiv 2503.09089), so numbers here 
 the two fixes its scorer leaves to the caller:
 
 - Gold from ``edit_functions`` (``path:Qualified.name``): file = the path; module = ``path:TopLevelName``; function =
-  ``path:Qualified.name`` with a trailing ``.__init__`` stripped, so a constructor's gold is its class.
+  ``path:Qualified.name``. LocAgent's sets write a constructor as its class, so by default a trailing ``.__init__``
+  is stripped on both sides (``constructors_as_class``); the multi-language sets write it as a method (A11R-2).
 - Predictions: node ids (``path:Qualified.name:Kind``) folded to files, modules and functions by FIRST occurrence (the
-  max-score rollup), each list deduplicated, ``Class.__init__`` folded to ``Class`` like the gold. LocAgent's scorer
-  takes predictions as given: a duplicate counts twice, and ``Class.__init__`` never equals a ``Class`` gold.
+  max-score rollup), each list deduplicated. LocAgent's scorer takes predictions as given: a duplicate counts twice,
+  and ``Class.__init__`` never equals a ``Class`` gold.
 - Acc@k: success iff ``|top_k ∩ gold| == min(|gold|, k)``. A task with an empty gold is left out of the denominator;
   a task with no prediction (or a timeout) is a miss.
 - Gold for sets without ``edit_functions`` comes from the patch (``gold_from_patch``): the existing definitions whose
@@ -27,9 +28,10 @@ from itertools import accumulate
 #: The k values reported for each level (LocAgent's Lite set uses file 1/3/5, module 5/10, function 5/10).
 K: dict[str, tuple[int, ...]] = {"file": (1, 3, 5, 10), "module": (5, 10), "func": (1, 5, 10)}
 LEVELS = ("file", "module", "func")
-#: Definitions a gold can name: functions and methods, and class-like containers (Java / TS interfaces, Rust traits,
-#: enums), as the multi-language golds count them. Django's indexes hold none of the last two kinds.
-_DEF_KINDS = frozenset({"Function", "Method", "Class", "Interface", "Enum"})
+#: Definitions a gold can name: functions and methods (TS/JS hooks and components are functions), and class-like
+#: containers (Go types, Java / TS interfaces, Rust traits, enums), as the multi-language golds count them. Django's
+#: indexes hold none of the last four kinds; a TS type alias is no gold entity.
+_DEF_KINDS = frozenset({"Function", "Method", "Class", "Interface", "Enum", "Hook", "Component"})
 
 
 @dataclass
@@ -57,19 +59,15 @@ def _impl_type(qualified: str) -> str:
     return implementor.split("<", 1)[0].rsplit("::", 1)[-1] + qualified[end + 1 :]
 
 
-def _canonical(qualified: str) -> str:
-    return _strip_init(_impl_type(qualified))
-
-
-def gold_from_edit_functions(edit_functions: Iterable[str]) -> Gold:
-    """LocAgent's gold for one task, each list deduplicated in order."""
+def gold_from_edit_functions(edit_functions: Iterable[str], constructors_as_class: bool = True) -> Gold:
+    """A task's gold, each list deduplicated in order; ``constructors_as_class``: ``Form.__init__`` is ``Form``."""
     gold = Gold()
     for entry in edit_functions:
         path, _, qualified = entry.partition(":")
         for items, item in (
             (gold.files, path),
             (gold.modules, f"{path}:{qualified.split('.')[0]}"),
-            (gold.funcs, f"{path}:{_strip_init(qualified)}"),
+            (gold.funcs, f"{path}:{_strip_init(qualified) if constructors_as_class else qualified}"),
         ):
             if item not in items:
                 items.append(item)
@@ -86,8 +84,9 @@ def split_id(node_id: str) -> tuple[str, str, str]:
     return (path, qualified, kind) if qualified and kind else (node_id, "", "")
 
 
-def fold(node_ids: Iterable[str]) -> dict[str, list[str]]:
-    """Ranked node ids -> ranked files, modules and functions: first occurrence, deduplicated, ``__init__`` folded."""
+def fold(node_ids: Iterable[str], constructors_as_class: bool = True) -> dict[str, list[str]]:
+    """Ranked node ids -> ranked files, modules and functions: first occurrence, deduplicated, named as the golds name
+    them (``constructors_as_class``: ``Form.__init__`` is ``Form``, as in LocAgent's sets)."""
     out: dict[str, list[str]] = {level: [] for level in LEVELS}
     seen: dict[str, set[str]] = {level: set() for level in LEVELS}
 
@@ -102,7 +101,8 @@ def fold(node_ids: Iterable[str]) -> dict[str, list[str]]:
             continue
         add("file", path)
         if qualified and kind in _DEF_KINDS:
-            name = _canonical(qualified)
+            name = _impl_type(qualified)
+            name = _strip_init(name) if constructors_as_class else name
             add("module", f"{path}:{name.split('.')[0]}")
             add("func", f"{path}:{name}")
     return out

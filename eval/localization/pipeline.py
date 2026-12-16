@@ -54,9 +54,11 @@ def candidates(repo: Path, issue: str, depth: int = TOP_K) -> list:
 
 
 def answer(results: list, repo: Path, size: int = ANSWER) -> list[str]:
-    """``path:Qualified.name`` of the first ``size`` functions, methods and classes, as the scorer folds them, with
-    paths relative to ``repo`` (a TS/JS repository built as a ``--frontend`` has its paths mounted: see run.py)."""
-    return metrics.fold(unmounted(r.node_id, repo) for r in results)["func"][:size]
+    """``path:Qualified.name`` of the first ``size`` functions, methods and classes, as the harness's multi-language
+    golds name them: a constructor is a method (``Form.__init__``), and paths are relative to ``repo`` (a TS/JS
+    repository built as a ``--frontend`` has its paths mounted: see run.py)."""
+    ids = (unmounted(r.node_id, repo) for r in results)
+    return metrics.fold(ids, constructors_as_class=False)["func"][:size]
 
 
 def version() -> str:
