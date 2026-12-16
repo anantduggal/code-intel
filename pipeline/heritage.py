@@ -65,6 +65,7 @@ def analyze_heritage(
             # Skip keyword arguments (e.g., "metaclass=ABCMeta")
             if "=" in base_name:
                 continue
+            base_name = base_name.split("[", 1)[0].strip()  # ``Base[int]``: a subscripted generic is still Base
 
             target_id = _resolve_base_class(
                 base_name,
