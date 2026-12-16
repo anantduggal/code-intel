@@ -14,6 +14,12 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
+from importlib import import_module
+
+try:
+    _scan = import_module("_code_intel_words").scan
+except ImportError:
+    _scan = None
 
 #: Recorded with every BM25 index; an index built with another version is flagged for a rebuild.
 TOKENIZER_VERSION = "ident-v1"
@@ -46,13 +52,20 @@ def _split_word(word: str) -> tuple[str, ...]:
 
 
 # Keep large literals out of the bounded identifier cache.
+_CACHE_LIMIT = 96
 _identifier = lru_cache(maxsize=65_536)(_split_word)
+
+
+def _tokenize_python(text: str) -> list[str]:
+    tokens: list[str] = []
+    for word in _WORD_SPLIT.split(text):
+        if word:
+            tokens.extend(_identifier(word) if len(word) <= _CACHE_LIMIT else _split_word(word))
+    return tokens
 
 
 def tokenize(text: str) -> list[str]:
     """Emit whole words and their snake_case and camelCase parts, in order."""
-    tokens: list[str] = []
-    for word in _WORD_SPLIT.split(text):
-        if word:
-            tokens.extend(_identifier(word) if len(word) <= 96 else _split_word(word))
-    return tokens
+    if _scan is None:
+        return _tokenize_python(text)
+    return _scan(text, _identifier, _split_word, _CACHE_LIMIT)

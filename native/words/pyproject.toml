@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "code-intel-words"
+version = "0.1.0"
+description = "Optional CPython word scanner for code-intel"
+requires-python = ">=3.11,<3.14"
+license = "MIT"
+
+[tool.setuptools]
+packages = []
+ext-modules = [{name = "_code_intel_words", sources = ["words.c"]}]
