@@ -100,6 +100,11 @@ A use is closed only when the graph or the text settles it. A code file the grap
 excluded from it) is read as code, so its uses are open, and a note names it. A module-level caller is listed as
 `path:<module>`.
 
+Languages: the same classes hold on Python, TypeScript/JavaScript, Go, Java and Rust (a spec builds one small repo in
+each). The build indexes TypeScript/JavaScript only as a `--frontend` repository, whose paths the graph stores under
+`frontend/`; `sites` reads the build manifest and reports the files under the repository you search, so build a
+TypeScript repository with `code-intel build --repo . --frontend .`.
+
 Options: `--tests` lists hits in test files. `--alias NAME` also searches another name. `--name` searches a plain
 word with no graph symbol (a flag, a config key). `--json` prints machine-readable output. `--limit N` sets the lines
 shown per section. SYMBOL is a name, `Class.method`, `path:line` (the def holding that line) or a node id.
