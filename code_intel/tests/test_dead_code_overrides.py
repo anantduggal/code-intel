@@ -113,6 +113,66 @@ def test_a_base_from_a_star_import_is_outside_the_repo(tmp_path: Path) -> None:
     assert dead_status(graph, "app/star.py:Quiet.stale_helper:Method") == "dead"
 
 
+def test_a_repo_class_named_like_the_stdlib_base_does_not_hide_it(tmp_path: Path) -> None:
+    # `import http.server` is absolute: it means the stdlib, not app/http/server.py
+    files = {
+        "app/__init__.py": "",
+        "app/http/__init__.py": "",
+        "app/http/server.py": "import http.server\n\n\nclass HTTPServer(http.server.HTTPServer):\n    pass\n",
+        "app/srv.py": (
+            "import http.server\n\n\n"
+            "class Quiet(http.server.HTTPServer):\n"
+            "    def handle_error(self, request, client_address):\n"
+            "        pass\n\n"
+            "    def stale_helper(self):\n"
+            "        return 1\n\n\n"
+            "def serve():\n"
+            "    return Quiet\n"
+        ),
+        "main.py": "from app.srv import serve\nserve()\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "app/srv.py:Quiet.handle_error:Method") == "alive"
+    assert dead_status(graph, "app/srv.py:Quiet.stale_helper:Method") == "dead"
+
+
+def test_a_base_bound_by_assignment_in_a_repo_module_is_in_the_repo(tmp_path: Path) -> None:
+    # `Base = declarative_base()` or an alias: the resolver cannot link it, yet it lives in the repository
+    files = {
+        "app/__init__.py": "",
+        "app/db.py": "from sqlalchemy.orm import declarative_base\nBase = declarative_base()\n",
+        "app/base.py": "class Plugin:\n    def run(self):\n        return 1\n\n\nAliasBase = Plugin\n",
+        "app/models.py": (
+            "from app.db import Base\n"
+            "from app.base import AliasBase\n\n\n"
+            "class User(Base):\n"
+            "    def unused_helper(self):\n"
+            "        return 1\n\n\n"
+            "class Other(AliasBase):\n"
+            "    def also_unused(self):\n"
+            "        return 3\n"
+        ),
+        "main.py": "from app.models import User, Other\nUser()\nOther().run()\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "app/models.py:User.unused_helper:Method") == "dead"
+    assert dead_status(graph, "app/models.py:Other.also_unused:Method") == "dead"
+
+
+def test_a_base_the_file_assigns_is_not_taken_from_its_star_import(tmp_path: Path) -> None:
+    source = (
+        "from http.server import *\n"
+        "from app.base import Plugin\n\n"
+        "Base = Plugin\n\n\n"
+        "class Other(Base):\n"
+        "    def also_unused(self):\n"
+        "        return 3\n"
+    )
+    files = {"app/base.py": "class Plugin:\n    pass\n", "app/impl.py": source, "main.py": "from app.impl import Other\nOther()\n"}
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "app/impl.py:Other.also_unused:Method") == "dead"
+
+
 def test_an_in_repo_base_is_not_outside_the_repo(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,

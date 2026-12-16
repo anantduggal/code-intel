@@ -17,9 +17,11 @@ import builtins
 import functools
 import importlib
 import logging
+import re
 import sys
 import warnings
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.constants import EdgeType, NodeKind
@@ -50,10 +52,10 @@ class _Base(NamedTuple):
     methods: frozenset[str] | None  # what the base defines; None: a third-party base, which cannot be listed
 
 
-def override_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[str, str]:
+def override_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
     """Method id -> ``alive_override: ...`` reason, for each method that may override a method of a base class
     defined outside the repository."""
-    classes = _Classes(graph, symbol_by_id)
+    classes = _Classes(graph, symbol_by_id, repo_path)
     roots: dict[str, str] = {}
     for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
         method = symbol_by_id.get(edge.target_id)
@@ -67,14 +69,11 @@ def override_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict
 class _Classes:
     """Each in-repo class's bases outside the repository, its own and its in-repo ancestors'."""
 
-    def __init__(self, graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> None:
+    def __init__(self, graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_path: Path) -> None:
         self._symbols = symbol_by_id
+        self._repo = repo_path
         self._files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
-        # class name -> module names (every path suffix) of the in-repo files that define a class of that name
-        self._class_modules: dict[str, set[str]] = defaultdict(set)
-        for sym in symbol_by_id.values():
-            if sym.kind == NodeKind.CLASS:
-                self._class_modules[sym.name.rsplit(".", 1)[-1]].update(module_keys(sym.file_path))
+        self._own_modules = {key for fp in self._files if fp.endswith((".py", ".pyi")) for key in _own_keys(fp)}
         self._parents: dict[str, set[str]] = defaultdict(set)
         for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
             target = symbol_by_id.get(edge.target_id)
@@ -131,23 +130,41 @@ class _Classes:
             return None if target.startswith(".") or self._in_repo(target) else target
         if hasattr(builtins, root):
             return f"builtins.{expr}"
-        # `from torch.nn import *` then `class Encoder(Module)`: the name can only have come from a star import
+        return self._star_target(expr, root, file_path)
+
+    def _star_target(self, expr: str, root: str, file_path: str) -> str | None:
+        """``from torch.nn import *`` then ``class Encoder(Module)``: the base came from a star import of a module
+        outside the repository, unless the file assigns the name itself (``Base = Plugin``), which cannot be
+        followed."""
         stars = [f"{m}.{expr}" for m in self._star_modules(file_path)]
-        return next((t for t in stars if not self._in_repo(t)), None)
+        outside = next((t for t in stars if not self._in_repo(t)), None)
+        return None if outside is None or self._assigns(file_path, root) else outside
 
     def _in_repo(self, target: str) -> bool:
-        """Whether the class *target* names is defined in the repository: a class of that name in a module under
-        its top-level package. A path suffix alone is not enough: ``app/http.py`` does not define
-        ``http.server.HTTPServer``."""
+        """Whether *target* lies in a module of the repository: whatever it names there, a class or a name bound to
+        one (``Base = declarative_base()``), is not outside it."""
         parts = target.split(".")
-        top = parts[0]
-        return any(key == top or key.startswith(f"{top}.") for key in self._class_modules.get(parts[-1], ()))
+        return any(".".join(parts[:i]) in self._own_modules for i in range(1, len(parts)))
+
+    def _assigns(self, file_path: str, name: str) -> bool:
+        try:
+            source = (self._repo / file_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True  # unreadable: do not claim the name came from outside
+        return re.search(rf"^{re.escape(name)}\s*(?::[^=\n]*)?=(?!=)", source, re.MULTILINE) is not None
 
     def _star_modules(self, file_path: str) -> list[str]:
         node = self._files.get(file_path)
         if node is None:
             return []
         return [m for rec in records(node) if rec.get("is_star") and (m := imported_module(file_path, rec))]
+
+
+def _own_keys(file_path: str) -> list[str]:
+    """The dotted names an absolute import can mean *file_path* by. A path suffix whose top part is a stdlib module
+    is left out: in Python 3 ``import http.server`` is the stdlib's, not ``app/http/server.py``."""
+    keys = module_keys(file_path)
+    return keys[:1] + [k for k in keys[1:] if k.split(".", 1)[0] not in sys.stdlib_module_names]
 
 
 @functools.cache

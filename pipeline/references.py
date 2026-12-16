@@ -226,13 +226,6 @@ def _is_self(node: Any) -> bool:
     return node.type == "call" and _is_type_of_self(node)
 
 
-def _inside_class(node: Any) -> bool:
-    cur = node.parent
-    while cur is not None and cur.type != "class_definition":
-        cur = cur.parent
-    return cur is not None
-
-
 def _is_type_of_self(call: Any) -> bool:
     fn, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
     inner = list(args.named_children) if args is not None else []
@@ -326,26 +319,40 @@ def _type_strings(node: Any) -> Iterator[Read]:
 
 
 def _read_subscript(node: Any, store: bool) -> Iterator[Read]:
-    # `MaybeOrder = Optional['Order']` outside an annotation: a string argument of a generic type is a forward
-    # reference too. Only of a generic: `handlers['refund']` reads no name.
-    if _names_a_generic(node.child_by_field_name("value")):
-        for sub in node.children_by_field_name("subscript"):
+    # `MaybeOrder = Optional['Order']` outside an annotation: a string argument of a typing generic is a forward
+    # reference too. Only of one: `Settings['json']` and `Literal['json']` read no name, and of `Annotated` only the
+    # type is one.
+    generic = _generic_name(node.child_by_field_name("value"))
+    if generic is not None:
+        args = node.children_by_field_name("subscript")
+        for sub in args[:1] if generic == "Annotated" else args:
             for part in sub.named_children if sub.type == "list" else (sub,):
                 if part.type == "string":
                     yield from _type_strings(part)
     yield from _read_children(node, store)
 
 
-#: Lower-case builtins that take type arguments (``list['Order']``)
-_LOWER_GENERICS = frozenset({"list", "dict", "set", "frozenset", "tuple", "type"})
+#: Generics of the builtins, typing and collections.abc whose arguments are types (``Literal``'s are values)
+_TYPE_GENERICS = frozenset(
+    {
+        *("list", "dict", "set", "frozenset", "tuple", "type"),
+        *("List", "Dict", "Set", "FrozenSet", "Tuple", "Type", "DefaultDict", "OrderedDict", "Counter", "Deque"),
+        *("ChainMap", "Optional", "Union", "ClassVar", "Final", "Callable", "Annotated", "TypeGuard", "TypeIs"),
+        *("Required", "NotRequired", "ReadOnly", "Unpack", "Concatenate", "Iterable", "Iterator", "Generator"),
+        *("Sequence", "MutableSequence", "Mapping", "MutableMapping", "AbstractSet", "MutableSet", "Collection"),
+        *("Container", "Reversible", "Awaitable", "Coroutine", "AsyncIterable", "AsyncIterator", "AsyncGenerator"),
+        *("ContextManager", "AsyncContextManager", "AbstractContextManager", "AbstractAsyncContextManager"),
+        *("KeysView", "ValuesView", "ItemsView", "Pattern", "Match", "IO"),
+    }
+)
 
 
-def _names_a_generic(value: Any) -> bool:
-    """``Optional``, ``typing.List``, ``list``: a name that looks like a generic type (CamelCase, not CONSTANT_CASE)."""
+def _generic_name(value: Any) -> str | None:
+    """The typing generic a subscript's value names (``Optional``, ``typing.List``, ``list``), or None."""
     if value is None or value.type not in ("identifier", "attribute"):
-        return False
+        return None
     name = _text(value).rsplit(".", 1)[-1]
-    return name in _LOWER_GENERICS or (name[:1].isupper() and not name.isupper())
+    return name if name in _TYPE_GENERICS else None
 
 
 def _read_definition(node: Any, _store: bool) -> Iterator[Read]:
@@ -450,10 +457,9 @@ def _attribute_string_arg(fname: str, args: Any) -> Iterator[Read]:
     elif fname in ("getattr", "hasattr"):  # setattr with a prefix creates names, reads none
         prefix = _string_prefix(positional[1])
         on_self = _is_self(positional[0])
-        # one character is enough on self in a class: getattr(self, "_" + style) reaches only that class family's _*
-        # methods. Outside a class (a property factory's lambda) no family scopes it, and "_*" would reach every
-        # private name.
-        if prefix and (len(prefix) >= 2 or (on_self and _inside_class(positional[1]))):
+        # one character is enough on self: getattr(self, "_" + style) reaches only methods, those of the reader's
+        # class family when it sits in a class (dead_code scopes it)
+        if prefix and (len(prefix) >= 2 or on_self):
             yield Read(f"{'self.' if on_self else ''}{prefix}*", _line(positional[1]), STRING)
 
 
