@@ -1260,5 +1260,10 @@ def setup(repo: Path, db: str, agents: str, python_exe: str | None, dry_run: boo
         sys.exit(1)
 
 
+# Human graph commands (impact, callers, where, dead, diff-impact): code_intel/cli_graph/commands.py
+from code_intel.cli_graph.commands import register as _register_graph_commands  # noqa: E402
+
+_register_graph_commands(cli)
+
 if __name__ == "__main__":
     cli()

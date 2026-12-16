@@ -1,0 +1,117 @@
+"""A two-commit shop repo with a real graph, for the diff report, the human CLI and the PR comment.
+
+Base commit: a cart with ``price_of`` <- ``cart_total`` <- ``checkout``, a test that reaches it, and two
+``format_price`` helpers (an ambiguous name). Head commit (the "pull request"): ``price_of`` gets a one-line
+change, and ``legacy_discount`` -- called by nothing -- is added to an existing file.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+from code_intel.tests.graph_fixture import build_python_graph, write_repo
+
+GIT_ENV = {
+    **os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
+    "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com",
+}
+
+CART_BASE = '''"""Cart pricing."""
+
+
+def price_of(product):
+    """Unit price of a product."""
+    return product["price"]
+
+
+def cart_total(items):
+    return sum(price_of(p) * q for p, q in items)
+
+
+def format_price(value):
+    return f"${value:.2f}"
+'''
+
+CART_HEAD = '''"""Cart pricing."""
+
+
+def price_of(product):
+    """Unit price of a product."""
+    return round(product["price"] * (1 - product.get("discount", 0)), 2)
+
+
+def cart_total(items):
+    return sum(price_of(p) * q for p, q in items)
+
+
+def format_price(value):
+    return f"${value:.2f}"
+
+
+def legacy_discount(product):
+    return product.get("old_discount", 0)
+'''
+
+CHECKOUT = '''from shop.cart import cart_total
+
+
+def checkout(items):
+    total = cart_total(items)
+    return {"total": total}
+
+
+def receipt(items):
+    return checkout(items)["total"]
+'''
+
+REPORTS = '''def format_price(value):
+    return str(value)
+'''
+
+TEST_CART = '''from shop.cart import cart_total
+
+
+def test_cart_total_empty():
+    assert cart_total([]) == 0
+'''
+
+BASE_FILES = {
+    "shop/__init__.py": "",
+    "shop/cart.py": CART_BASE,
+    "shop/checkout.py": CHECKOUT,
+    "shop/reports.py": REPORTS,
+    "tests/__init__.py": "",
+    "tests/test_cart.py": TEST_CART,
+}
+HEAD_FILES = {**BASE_FILES, "shop/cart.py": CART_HEAD}
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True, env=GIT_ENV).stdout
+
+
+def make_shop_pr_repo(root: Path) -> Path:
+    """Write the repo with a base commit and a head commit on top; return the root."""
+    write_repo(root, BASE_FILES)
+    git(root, "commit", "-q", "-m", "base")
+    git(root, "branch", "-q", "-M", "main")
+    git(root, "checkout", "-q", "-b", "feature")
+    return root
+
+
+def build_head_db(root: Path, db_dir: Path):
+    """Build the head-side graph, commit the head, and load the graph into a Kuzu DB; return the DB path."""
+    from code_intel.db import KuzuAdapter
+
+    graph = build_python_graph(root, HEAD_FILES)
+    git(root, "commit", "-q", "-am", "feature: discounted prices")
+    db_path = db_dir / "graph.db"
+    adapter = KuzuAdapter(db_path)
+    adapter.init_db()
+    adapter.drop_and_recreate()
+    adapter.bulk_load(graph)
+    del adapter
+    return db_path

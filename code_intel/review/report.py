@@ -1,0 +1,145 @@
+"""One report for a diff: what changed, what it can break, and what to check before merging.
+
+It is the single source for ``code-intel diff-impact``, ``code-intel review`` and the pull-request comment, so the
+three always agree. Input: a graph built at the diff's new side, plus the diff itself. Output: a JSON-ready dict.
+
+Sections:
+- ``changed``: the Function / Method / Class whose lines the diff touches (innermost, see ``review.diff``)
+- ``tiers``: everything that depends on them (impact BFS), each symbol once at its most severe tier
+- ``outside_callers``: direct dependents the diff did not touch -- the code a reviewer has not seen
+- ``dead_code``: changed symbols the graph finds unreachable (``new`` when the diff added them)
+- ``hubs``: changed symbols with many callers, and whether any test reaches them
+- ``tests``: test files to run: tests that reach the change, plus test files the diff edits
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from code_intel.cli_graph.queries import TIER_KEYS, _slim, hub_scores, merge_tiers, sort_affected
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _is_test_path
+from code_intel.review.diff import FileDiff, line_in_diff, map_hunks_to_symbols, read_diff
+
+#: A changed symbol with at least this many direct callers is a hub.
+HUB_MIN_CALLERS = 8
+#: BFS runs for at most this many changed symbols (most-called first); the rest are listed but not traversed.
+MAX_SEEDS = 150
+#: Symbols listed per section in rendered output (JSON keeps everything).
+DISPLAY_LIMIT = 15
+
+
+def _meta(adapter: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
+    if not ids:
+        return {}
+    rows = adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": ids})
+    out: dict[str, dict[str, Any]] = {}
+    for nid, meta in rows:
+        try:
+            out[nid] = json.loads(meta) if meta else {}
+        except (TypeError, ValueError):
+            out[nid] = {}
+    return out
+
+
+def build_report(
+    adapter: Any,
+    repo: str,
+    spec: str | None = None,
+    diffs: list[FileDiff] | None = None,
+    depth: int = 3,
+    max_seeds: int = MAX_SEEDS,
+) -> dict[str, Any]:
+    """Build the diff report. ``diffs`` overrides reading ``git diff <spec>`` (tests, a PR's patch)."""
+    t0 = time.perf_counter()
+    if diffs is None:
+        diffs = read_diff(repo, spec)
+    changed = map_hunks_to_symbols(adapter, diffs)
+    changed_ids = [c["id"] for c in changed]
+    callers_n = hub_scores(adapter, changed_ids)
+    for c in changed:
+        c["callers"] = callers_n.get(c["id"], 0)
+
+    # Traverse from the most-called changed symbols first; a capped run says so.
+    seeds = sorted(changed, key=lambda c: (-c["callers"], c["file_path"], c["start_line"] or 0))[:max_seeds]
+    per_seed = {s["id"]: _batch_bfs(adapter, s["id"], depth) for s in seeds}
+    merged = merge_tiers(per_seed)
+    changed_set = set(changed_ids)
+    name_of = {c["id"]: c["name"] for c in changed}
+
+    tiers: dict[str, list[dict[str, Any]]] = {TIER_KEYS[t]: [] for t in _TIER_ORDER}
+    outside: list[dict[str, Any]] = []
+    for sid, entry in merged.items():
+        if sid in changed_set:
+            continue
+        sym = entry["sym"]
+        in_diff = line_in_diff(diffs, sym["file_path"], sym["start_line"])
+        row = {**_slim(sym), "tier": TIER_KEYS[entry["tier"]], "reaches": sorted(name_of.get(r, r) for r in entry["roots"]),
+               "in_diff": in_diff}
+        tiers[TIER_KEYS[entry["tier"]]].append(row)
+        if sym["depth"] == 1 and not in_diff and sym.get("kind") != "File":
+            outside.append(row)
+    order = {k: i for i, k in enumerate(TIER_KEYS.values())}
+    for key in tiers:
+        tiers[key] = sort_affected(tiers[key])
+    outside.sort(key=lambda r: (r["is_test"], order[r["tier"]], -r["confidence"], r["file_path"] or "", r["start_line"] or 0))
+
+    # Tests: test files that reach a changed symbol, closest first, then test files the diff edits.
+    test_hits: dict[str, tuple[int, float]] = {}
+    tests_for: dict[str, set[str]] = {}
+    for sid, entry in merged.items():
+        sym = entry["sym"]
+        fp = sym.get("file_path") or ""
+        if sym.get("is_test") or _is_test_path(fp):
+            key = (sym["depth"], -sym["path_confidence"])
+            if fp not in test_hits or key < test_hits[fp]:
+                test_hits[fp] = key
+            for r in entry["roots"]:
+                tests_for.setdefault(r, set()).add(fp)
+    edited_tests = sorted({d.path for d in diffs if d.path and d.status != "deleted" and _is_test_path(d.path)})
+    tests = sorted(test_hits, key=lambda f: (test_hits[f], f))
+    tests += [f for f in edited_tests if f not in test_hits]
+
+    # Dead code and hubs among the changed symbols.
+    meta = _meta(adapter, changed_ids)
+    dead: list[dict[str, Any]] = []
+    hubs: list[dict[str, Any]] = []
+    for c in changed:
+        m = meta.get(c["id"], {})
+        status = m.get("dead_status", "alive")
+        c["dead_status"] = status
+        if status == "dead" and not c.get("is_test") and not _is_test_path(c["file_path"]):
+            dead.append({**{k: c[k] for k in ("id", "name", "kind", "file_path", "start_line")},
+                         "new": c["change"] == "added", "reason": m.get("dead_reason", "")})
+        if c["callers"] >= HUB_MIN_CALLERS and not c.get("is_test"):
+            reached = sorted(tests_for.get(c["id"], ()))
+            hubs.append({**{k: c[k] for k in ("id", "name", "kind", "file_path", "start_line")},
+                         "callers": c["callers"], "tests": reached[:5], "untested": not reached})
+    hubs.sort(key=lambda h: (-h["callers"], h["file_path"]))
+
+    files = [
+        {"path": d.path or d.old_path, "status": d.status, "added": d.added_lines, "removed": d.removed_lines}
+        for d in diffs
+    ]
+    counts = {k: len(v) for k, v in tiers.items()}
+    return {
+        "spec": spec or "HEAD (working tree)",
+        "files": files,
+        "changed": [
+            {k: c.get(k) for k in ("id", "name", "kind", "file_path", "start_line", "end_line", "change",
+                                   "lines_changed", "callers", "dead_status", "is_test")}
+            for c in changed
+        ],
+        "tiers": tiers,
+        "counts": {**counts, "affected": sum(counts.values()), "changed": len(changed),
+                   "outside_callers": len(outside), "files": len(files)},
+        "outside_callers": outside,
+        "dead_code": dead,
+        "hubs": hubs,
+        "tests": tests,
+        "traversed": len(seeds),
+        "capped": len(changed) > len(seeds),
+        "depth": depth,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+    }

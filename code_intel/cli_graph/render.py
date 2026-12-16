@@ -1,0 +1,225 @@
+"""Terminal tables for the human CLI. Uses rich when present (it ships with ``mcp[cli]``), plain columns otherwise."""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import Any
+
+try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
+    from rich.console import Console
+    from rich.table import Table
+
+    _HAS_RICH = True
+except ImportError:  # pragma: no cover - exercised only without rich
+    _HAS_RICH = False
+
+TIER_LABEL = {"will_break": "WILL BREAK", "likely_affected": "LIKELY AFFECTED", "may_need_testing": "MAY NEED TESTING"}
+TIER_STYLE = {"will_break": "bold red", "likely_affected": "yellow", "may_need_testing": "cyan"}
+
+
+def label(sym: dict[str, Any]) -> str:
+    """``Class.method`` for a method (from the node id ``path:Class.method:Kind``), else the name."""
+    nid = sym.get("id") or ""
+    parts = nid.rsplit(":", 2)
+    if len(parts) == 3 and parts[2] in ("Method", "Function", "Class") and parts[1]:
+        return parts[1]
+    return sym.get("name") or nid
+
+
+def loc(sym: dict[str, Any]) -> str:
+    fp = sym.get("file_path") or ""
+    line = sym.get("start_line")
+    return f"{fp}:{line}" if line is not None else fp
+
+
+class Out:
+    """A thin printer: rich tables on a terminal, aligned plain text when piped or without rich."""
+
+    def __init__(self, color: bool | None = None) -> None:
+        self.rich = _HAS_RICH
+        if self.rich:
+            tty = sys.stdout.isatty()
+            width = None if tty else int(os.environ.get("COLUMNS", "160"))
+            no_color = color is False or (color is None and (not tty or os.environ.get("NO_COLOR")))
+            self.console = Console(width=width, no_color=bool(no_color), highlight=False, soft_wrap=False)
+
+    def line(self, text: str = "", style: str | None = None) -> None:
+        if self.rich:
+            self.console.print(text, style=style, markup=False)
+        else:
+            print(text)
+
+    def markup(self, text: str) -> None:
+        """Rich markup (``[bold]...[/]``); stripped to text without rich."""
+        if self.rich:
+            self.console.print(text)
+        else:
+            import re
+
+            print(re.sub(r"\[/?[a-z ]*\]", "", text))
+
+    def table(self, title: str, headers: list[str], rows: list[list[Any]], styles: list[str | None] | None = None,
+              more: int = 0) -> None:
+        if not rows:
+            return
+        if self.rich:
+            t = Table(title=title, title_justify="left", title_style="bold", show_edge=False, pad_edge=False,
+                      header_style="dim")
+            for h in headers:
+                t.add_column(h, overflow="fold")
+            for i, r in enumerate(rows):
+                t.add_row(*[("" if c is None else str(c)) for c in r], style=(styles[i] if styles else None))
+            self.console.print(t)
+        else:
+            print(title)
+            cells = [headers] + [[("" if c is None else str(c)) for c in r] for r in rows]
+            widths = [max(len(row[i]) for row in cells) for i in range(len(headers))]
+            for row in cells:
+                print("  " + "  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+        if more:
+            self.line(f"  ...and {more} more (--limit, or --json for everything)", style="dim")
+        self.line()
+
+
+def render_candidates(out: Out, message: str, cands: list[dict[str, Any]], limit: int = 15) -> None:
+    out.line(message, style="yellow")
+    rows = [[i, c.get("kind", ""), c.get("name", ""), loc(c), c.get("callers", ""), c.get("id") or ""]
+            for i, c in enumerate(cands[:limit], 1)]
+    out.table("", ["#", "kind", "name", "where", "callers", "id"], rows, more=max(0, len(cands) - limit))
+
+
+def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
+    s = d["symbol"]
+    c = d["counts"]
+    total = sum(c.values())
+    out.markup(f"[bold]Impact of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}[/]  [dim]{loc(s)}[/]")
+    summary = "  ".join(f"{n} {TIER_LABEL[k].lower()}" for k, n in c.items() if n)
+    out.line(f"{total} dependents (depth {d['depth']})" + (f": {summary}" if summary else ""))
+    if total == 0 and not s.get("is_test"):
+        note = "No dependents in the graph. Dynamic dispatch, string lookups and callers outside this repo are not tracked."
+        if "public_api" in (s.get("alive_reason") or "") or "exported" in (s.get("alive_reason") or ""):
+            note += " It is public API: outside callers are likely."
+        out.line(note, style="dim")
+    out.line()
+    for key, rows in d["tiers"].items():
+        if not rows:
+            continue
+        shown = rows[:limit]
+        out.table(
+            f"{TIER_LABEL[key]} ({len(rows)})", ["symbol", "kind", "where", "depth", "via", "conf"],
+            [[label(r), r["kind"], loc(r), r["depth"], r["via"], f"{r['confidence']:.2f}"] for r in shown],
+            styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown),
+        )
+    if d["callees"]:
+        shown = d["callees"][:limit]
+        out.table(f"Calls into ({len(d['callees'])})", ["symbol", "kind", "where", "conf"],
+                  [[r["name"], r["kind"], loc(r), f"{r['confidence']:.2f}"] for r in shown],
+                  more=len(d["callees"]) - len(shown))
+    if d["tests"]:
+        out.markup("[bold]Tests that reach it:[/] " + ", ".join(d["tests"][:10])
+                   + (f" (+{len(d['tests']) - 10} more)" if len(d["tests"]) > 10 else ""))
+    elif not s.get("is_test"):
+        out.line("Tests that reach it: none found in the graph", style="yellow")
+    if d["top_files"]:
+        out.markup("[bold]Files most likely to change with it:[/] " + ", ".join(d["top_files"]))
+
+
+def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
+    s = d["symbol"]
+    out.markup(f"[bold]Callers of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}[/]  [dim]{loc(s)}[/]")
+    rows = d["callers"]
+    if not rows:
+        out.line("No callers in the graph (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
+        return
+    shown = rows[:limit]
+    show_target = any(r["target"] != s.get("name") for r in shown)
+    headers = ["caller", "kind", "where", "via", "conf"] + (["calls"] if show_target else [])
+    out.table(
+        f"{d['count']} direct dependents", headers,
+        [[label(r), r["kind"], loc(r), r["via"], f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
+         for r in shown],
+        styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),
+    )
+
+
+def render_where(out: Out, d: dict[str, Any]) -> None:
+    rows = d["definitions"]
+    if not rows:
+        out.line(f"No definition named {d['query']!r} in the graph.", style="yellow")
+        return
+    how = {"name": "", "qualified": " (qualified name)", "name-ci": " (case-insensitive)", "substring": " (name contains it)"}
+    total = f"{d['total']}+" if d.get("capped") else str(d["total"])
+    out.table(
+        f"{total} definition(s) of {d['query']!r}{how.get(d['match'], '')}",
+        ["kind", "name", "where", "callers", "status", "id"],
+        [[r["kind"], label(r), loc(r), r["callers"], ("test" if r["is_test"] else r["dead_status"]), r["id"]] for r in rows],
+        styles=["red" if r["dead_status"] == "dead" else ("dim" if r["is_test"] else None) for r in rows],
+        more=d["total"] - len(rows),
+    )
+
+
+def render_dead(out: Out, d: dict[str, Any], limit: int, show_possibly: bool) -> None:
+    c = d["counts"]
+    scope = f" under {d['path']}" if d["path"] else ""
+    out.markup(f"[bold]Dead code{scope}:[/] {c['confirmed']} confirmed, {c['possibly']} possibly dead")
+    out.line()
+    shown = d["confirmed"][:limit]
+    out.table(f"Confirmed dead ({c['confirmed']})", ["symbol", "kind", "where", "why"],
+              [[label(r), r["kind"], loc(r), r.get("dead_detail") or r.get("dead_reason") or ""] for r in shown],
+              styles=["red"] * len(shown), more=c["confirmed"] - len(shown))
+    if show_possibly:
+        shown = d["possibly"][:limit]
+        out.table(f"Possibly dead ({c['possibly']})", ["symbol", "kind", "where", "status", "why"],
+                  [[label(r), r["kind"], loc(r), r["status"], r.get("dead_detail") or r.get("dead_reason") or ""]
+                   for r in shown], more=c["possibly"] - len(shown))
+    elif c["possibly"]:
+        out.line(f"{c['possibly']} possibly-dead symbols hidden (--possibly to list them).", style="dim")
+
+
+def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
+    c = r["counts"]
+    out.markup(f"[bold]Diff impact[/] [dim]{r['spec']}[/]: {c['changed']} changed symbols in {c['files']} files; "
+               f"{c['affected']} dependents ([bold red]{c['will_break']} will break[/], "
+               f"[yellow]{c['likely_affected']} likely[/], [cyan]{c['may_need_testing']} may need testing[/]); "
+               f"{c['outside_callers']} callers outside the diff")
+    if r["capped"]:
+        out.line(f"Traversed the {r['traversed']} most-called changed symbols of {c['changed']}.", style="yellow")
+    out.line()
+    if not r["changed"]:
+        out.line("No changed functions, methods or classes in the graph (is the graph built at this commit?).", style="dim")
+        return
+    # Most-called first: what survives the row limit is what matters most.
+    shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
+    out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
+              [[label(s), s["kind"], loc(s), s["change"], s["lines_changed"], s["callers"]] for s in shown],
+              more=c["changed"] - len(shown))
+    oc = r["outside_callers"]
+    if oc:
+        shown = oc[:limit]
+        out.table(f"Callers outside the diff ({len(oc)}): check these", ["caller", "where", "tier", "calls", "via"],
+                  [[label(x), loc(x), TIER_LABEL[x["tier"]], ", ".join(x["reaches"][:3]), x["via"]] for x in shown],
+                  styles=[TIER_STYLE[x["tier"]] for x in shown], more=len(oc) - len(shown))
+    for key in ("will_break", "likely_affected", "may_need_testing"):
+        # Indirect dependents; importer File rows stay in --json but are noise in a table.
+        rows = [x for x in r["tiers"][key] if (x["depth"] > 1 or x["in_diff"]) and x["kind"] != "File"]
+        if not rows:
+            continue
+        shown = rows[:limit]
+        out.table(f"{TIER_LABEL[key]}, indirect ({len(rows)})", ["symbol", "where", "depth", "reaches"],
+                  [[label(x), loc(x), x["depth"], ", ".join(x["reaches"][:3])] for x in shown],
+                  styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown))
+    if r["dead_code"]:
+        out.table(f"Dead code in the diff ({len(r['dead_code'])})", ["symbol", "where", "new?"],
+                  [[label(x), loc(x), "new" if x["new"] else "existing"] for x in r["dead_code"][:limit]],
+                  styles=["red"] * min(limit, len(r["dead_code"])), more=max(0, len(r["dead_code"]) - limit))
+    if r["hubs"]:
+        out.table(f"Hubs touched ({len(r['hubs'])})", ["symbol", "where", "callers", "tests"],
+                  [[label(x), loc(x), x["callers"], "NONE" if x["untested"] else ", ".join(x["tests"][:2])]
+                   for x in r["hubs"][:limit]],
+                  styles=["bold red" if x["untested"] else None for x in r["hubs"][:limit]])
+    if r["tests"]:
+        out.markup("[bold]Tests to run:[/] " + " ".join(r["tests"][:20]))
+        out.line(f"  python -m pytest {' '.join(r['tests'][:20])}", style="dim")
+    else:
+        out.line("Tests to run: none reach the changed symbols in the graph.", style="yellow")

@@ -1,0 +1,189 @@
+"""Data for the human CLI: plain dicts built on the MCP tool cores (impact BFS, dead-code query, diff mapping).
+
+Each function returns JSON-ready data; ``render.py`` turns it into terminal tables and ``--json`` prints it as is.
+Nothing here formats text, so the PR comment and ``code-intel review`` reuse the same numbers.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from code_intel.mcp.tools.dead_code import _query_dead_symbols
+from code_intel.mcp.tools.impact import (
+    _TIER_ORDER,
+    _batch_bfs,
+    _batch_callees,
+    _batch_query_callers,
+    _is_test_path,
+    _seed_members,
+    _test_files,
+    rank_impact_files,
+)
+
+from code_intel.cli_graph.resolve import caller_counts
+
+TIER_KEYS = {"WILL BREAK": "will_break", "LIKELY AFFECTED": "likely_affected", "MAY NEED TESTING": "may_need_testing"}
+
+
+def node_info(adapter: Any, node_id: str) -> dict[str, Any]:
+    rows = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.id = $id RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, "
+        "n.is_test, n.qualified_name, n.metadata",
+        {"id": node_id},
+    )
+    if not rows:
+        return {"id": node_id}
+    r = rows[0]
+    try:
+        meta = json.loads(r[8]) if r[8] else {}
+    except (TypeError, ValueError):
+        meta = {}
+    return {
+        "id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],
+        "is_test": bool(r[6]), "qualified_name": r[7] or "",
+        "dead_status": meta.get("dead_status", "alive"), "alive_reason": meta.get("alive_reason", ""),
+    }
+
+
+def _slim(sym: dict[str, Any]) -> dict[str, Any]:
+    out = {k: sym.get(k) for k in ("id", "name", "kind", "file_path", "start_line")}
+    for k in ("depth", "via"):
+        if k in sym:
+            out[k] = sym[k]
+    # A test file's File node carries is_test=False; the path convention catches it.
+    out["is_test"] = bool(sym.get("is_test")) or _is_test_path(sym.get("file_path") or "")
+    if "path_confidence" in sym:
+        out["confidence"] = round(float(sym["path_confidence"]), 3)
+    elif "confidence" in sym:
+        out["confidence"] = round(float(sym["confidence"]), 3)
+    return out
+
+
+def sort_affected(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Production code before tests, then strongest path, nearest, and by location."""
+    return sorted(rows, key=lambda r: (r.get("is_test", False), -r.get("confidence", 0.0), r.get("depth") or 0,
+                                       r.get("file_path") or "", r.get("start_line") or 0))
+
+
+def impact_data(adapter: Any, node_id: str, depth: int = 3) -> dict[str, Any]:
+    """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved."""
+    seed = node_info(adapter, node_id)
+    tiers = _batch_bfs(adapter, node_id, depth)
+    callees = _batch_callees(adapter, node_id)
+    seed_is_test = bool(seed.get("is_test"))
+    top_files = rank_impact_files(
+        tiers, callees if seed_is_test else [], k=5,
+        exclude_files={seed["file_path"]} if seed.get("file_path") else None,
+    )
+    return {
+        "symbol": seed,
+        "depth": depth,
+        "tiers": {TIER_KEYS[t]: sort_affected([_slim(s) for s in tiers[t]]) for t in _TIER_ORDER},
+        "counts": {TIER_KEYS[t]: len(tiers[t]) for t in _TIER_ORDER},
+        "callees": [_slim(c) for c in callees],
+        "tests": _test_files(tiers),
+        "top_files": top_files,
+    }
+
+
+def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
+    """Direct dependents: who calls, extends, imports or type-references it (for a class, also its methods)."""
+    seed = node_info(adapter, node_id)
+    targets = [node_id, *_seed_members(adapter, node_id)]
+    rows = _batch_query_callers(adapter, targets)
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    target_names = {node_id: seed.get("name", "")}
+    if len(targets) > 1:
+        for r in adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.name", {"ids": targets}):
+            target_names[r[0]] = r[1]
+    for r in rows:
+        if r["id"] in targets:
+            continue
+        key = (r["id"], r["via"])
+        cur = best.get(key)
+        if cur is None or r["confidence"] > cur["confidence"]:
+            best[key] = {**_slim(r), "target": target_names.get(r["target_id"], r["target_id"])}
+    callers = sorted(best.values(), key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0))
+    return {"symbol": seed, "callers": callers, "count": len({c["id"] for c in callers})}
+
+
+def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
+    """Every definition of a name, with its caller count and dead-code status. Falls back to a substring match."""
+    from code_intel.cli_graph.resolve import find_by_name, rank_candidates
+
+    cands, how = find_by_name(adapter, name, kinds=["Function", "Method", "Class", "Constant"])
+    cap = max(limit * 4, 100)
+    if not cands:
+        rows = adapter.query(
+            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'Constant'] "
+            "AND contains(lower(n.name), $q) "
+            "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test, n.qualified_name "
+            f"LIMIT {cap}",
+            {"q": name.lower()},
+        )
+        cands = [
+            {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],
+             "is_test": bool(r[6]), "qualified_name": r[7] or ""}
+            for r in rows
+        ]
+        how = "substring"
+    ranked = rank_candidates(adapter, cands)
+    dead = _dead_status(adapter, [c["id"] for c in ranked[:limit]])
+    out = []
+    for c in ranked[:limit]:
+        out.append({**{k: c.get(k) for k in ("id", "name", "kind", "file_path", "start_line", "end_line", "is_test")},
+                    "callers": c.get("callers", 0), "dead_status": dead.get(c["id"], "alive")})
+    capped = len(ranked) >= (cap if how == "substring" else 50)
+    return {"query": name, "match": how, "total": len(ranked), "capped": capped, "definitions": out}
+
+
+def _dead_status(adapter: Any, ids: list[str]) -> dict[str, str]:
+    if not ids:
+        return {}
+    rows = adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": ids})
+    out: dict[str, str] = {}
+    for nid, meta in rows:
+        try:
+            out[nid] = (json.loads(meta) if meta else {}).get("dead_status", "alive")
+        except (TypeError, ValueError):
+            out[nid] = "alive"
+    return out
+
+
+def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False) -> dict[str, Any]:
+    """Dead code under ``path``: confirmed (no inbound edge, no exemption) and possibly dead (suspected/deprecated)."""
+    syms = _query_dead_symbols(adapter, path)
+    if not include_tests:
+        syms = [s for s in syms if not _is_test_path(s["file_path"] or "")]
+    keep = ("id", "name", "kind", "file_path", "start_line", "dead_reason", "dead_detail")
+    confirmed = sorted(({k: s.get(k) for k in keep} for s in syms if s["dead_status"] == "dead"),
+                       key=lambda s: (s["file_path"], s["start_line"] or 0))
+    possibly = sorted(({**{k: s.get(k) for k in keep}, "status": s["dead_status"]} for s in syms if s["dead_status"] != "dead"),
+                      key=lambda s: (s["file_path"], s["start_line"] or 0))
+    return {"path": path or "", "confirmed": confirmed, "possibly": possibly,
+            "counts": {"confirmed": len(confirmed), "possibly": len(possibly)}}
+
+
+def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, Any]]:
+    """Merge per-seed BFS tiers: each affected symbol once, at its most severe tier, with the seeds that reach it."""
+    severity = {t: i for i, t in enumerate(reversed(_TIER_ORDER))}
+    merged: dict[str, dict[str, Any]] = {}
+    for root, tiers in per_seed.items():
+        for tier in _TIER_ORDER:
+            for s in tiers[tier]:
+                cur = merged.get(s["id"])
+                if cur is None:
+                    merged[s["id"]] = {"sym": s, "tier": tier, "roots": {root}}
+                    continue
+                cur["roots"].add(root)
+                if severity[tier] > severity[cur["tier"]] or (
+                    tier == cur["tier"] and s["path_confidence"] > cur["sym"]["path_confidence"]
+                ):
+                    cur["sym"], cur["tier"] = s, tier
+    return merged
+
+
+def hub_scores(adapter: Any, ids: list[str]) -> dict[str, int]:
+    """Inbound CALLS count: a changed symbol with many callers is a hub."""
+    return caller_counts(adapter, ids)

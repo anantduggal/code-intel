@@ -1,0 +1,180 @@
+"""The human CLI (impact, callers, where, dead, diff-impact), the name resolver and the hunk-level diff report."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.review.diff import FileDiff, map_hunks_to_symbols, parse_unified_diff
+from code_intel.tests.review_fixture import build_head_db, make_shop_pr_repo
+
+
+@pytest.fixture(scope="module")
+def shop(tmp_path_factory):
+    root = make_shop_pr_repo(tmp_path_factory.mktemp("shop") / "repo")
+    db = build_head_db(root, tmp_path_factory.mktemp("shopdb"))
+    return root, db
+
+
+@pytest.fixture(scope="module")
+def adapter(shop):
+    from code_intel.db import KuzuAdapter
+
+    a = KuzuAdapter(shop[1])
+    a.init_db(read_only=True)
+    return a
+
+
+def run(shop, *args: str):
+    root, db = shop
+    return CliRunner().invoke(cli, [*args, "--db", str(db), "--repo", str(root)], catch_exceptions=False)
+
+
+def run_json(shop, *args: str):
+    res = run(shop, *args, "--json")
+    assert res.exit_code == 0, res.output
+    return json.loads(res.output)
+
+
+# -- diff parsing ------------------------------------------------------------------------------------------
+
+
+DIFF = """diff --git a/shop/cart.py b/shop/cart.py
+index 1..2 100644
+--- a/shop/cart.py
++++ b/shop/cart.py
+@@ -6 +6 @@ def price_of(product):
+-    return product["price"]
++    return round(product["price"], 2)
+@@ -14,0 +15,4 @@ def format_price(value):
++
++
++def legacy_discount(product):
++    return 0
+@@ -20,2 +23,0 @@
+--- removed sql comment looks like a header
+-x = 1
+diff --git a/shop/new.py b/shop/new.py
+new file mode 100644
+--- /dev/null
++++ b/shop/new.py
+@@ -0,0 +1,2 @@
++def fresh():
++    return 1
+diff --git a/shop/old.py b/shop/old.py
+deleted file mode 100644
+--- a/shop/old.py
++++ /dev/null
+@@ -1 +0,0 @@
+-def gone(): pass
+"""
+
+
+def test_parse_unified_diff_ranges_status_and_removed_names():
+    files = {f.path or f.old_path: f for f in parse_unified_diff(DIFF)}
+    cart = files["shop/cart.py"]
+    assert cart.status == "modified"
+    assert cart.ranges == [(6, 6), (15, 18), (23, 23)]  # the pure deletion marks the line it follows
+    assert cart.old_ranges == [(6, 6), (20, 21)]
+    assert "price" in cart.removed_idents and "legacy_discount" not in cart.removed_idents
+    assert cart.path == "shop/cart.py"  # a removed "-- ..." line inside a hunk is not a file header
+    assert files["shop/new.py"].status == "added" and files["shop/new.py"].ranges == [(1, 2)]
+    assert files["shop/old.py"].status == "deleted" and files["shop/old.py"].path == ""
+
+
+def test_hunks_map_to_the_innermost_symbol_and_new_symbols_are_added(adapter):
+    # Line numbers of the head fixture: price_of 4-6, legacy_discount 17-18.
+    files = [FileDiff(path="shop/cart.py", old_path="shop/cart.py", status="modified", ranges=[(6, 6), (16, 18)],
+                      removed_idents={"return", "product", "price"})]
+    changed = {c["name"]: c for c in map_hunks_to_symbols(adapter, files)}
+    assert set(changed) == {"price_of", "legacy_discount"}
+    assert changed["price_of"]["change"] == "modified"
+    assert changed["legacy_discount"]["change"] == "added"
+
+
+def test_a_rewritten_function_stays_modified(adapter):
+    files = [FileDiff(path="shop/cart.py", old_path="shop/cart.py", status="modified", ranges=[(4, 6)],
+                      removed_idents={"def", "price_of", "product"})]
+    (only,) = map_hunks_to_symbols(adapter, files)
+    assert only["name"] == "price_of" and only["change"] == "modified"
+
+
+# -- resolver ----------------------------------------------------------------------------------------------
+
+
+def test_resolve_forms(adapter):
+    from code_intel.cli_graph.resolve import resolve
+
+    assert resolve(adapter, "price_of").node_id == "shop/cart.py:price_of:Function"
+    assert resolve(adapter, "shop/cart.py:10").node_id == "shop/cart.py:cart_total:Function"
+    assert resolve(adapter, "cart.py:5").node_id == "shop/cart.py:price_of:Function"
+    assert resolve(adapter, "shop/cart.py:price_of:Function").how == "id"
+    assert resolve(adapter, "shop.cart.price_of").node_id == "shop/cart.py:price_of:Function"
+    assert resolve(adapter, "PRICE_OF").how == "name-ci"
+    assert resolve(adapter, "shop/checkout.py").node_id.endswith(":File")
+    amb = resolve(adapter, "format_price")
+    assert amb.node_id is None and len(amb.candidates) == 2
+    assert resolve(adapter, "format_price", pick=2).node_id in {c["id"] for c in amb.candidates}
+    assert resolve(adapter, "no_such_thing").node_id is None
+
+
+# -- commands ----------------------------------------------------------------------------------------------
+
+
+def test_impact_lists_dependents_tests_and_tables(shop):
+    data = run_json(shop, "impact", "price_of")
+    names = {r["name"] for tier in data["tiers"].values() for r in tier}
+    assert {"cart_total", "checkout"} <= names
+    assert "tests/test_cart.py" in data["tests"]
+    text = run(shop, "impact", "price_of").output
+    assert "Impact of Function" in text and "cart_total" in text and "WILL BREAK" in text
+
+
+def test_callers_and_where(shop):
+    data = run_json(shop, "callers", "cart_total")
+    assert {c["name"] for c in data["callers"]} >= {"checkout", "test_cart_total_empty"}
+    tests_last = [c["is_test"] for c in data["callers"]]
+    assert tests_last == sorted(tests_last)
+    where = run_json(shop, "where", "format_price")
+    assert where["total"] == 2 and {d["file_path"] for d in where["definitions"]} == {"shop/cart.py", "shop/reports.py"}
+    assert "2 definition(s)" in run(shop, "where", "format_price").output
+
+
+def test_ambiguous_name_lists_candidates_and_exits_2(shop):
+    res = run(shop, "impact", "format_price")
+    assert res.exit_code == 2
+    assert "names 2 symbols" in res.output and "shop/reports.py" in res.output
+    assert run(shop, "impact", "format_price", "--pick", "1").exit_code == 0
+    assert run(shop, "callers", "nope_nothing").exit_code == 1
+
+
+def test_dead_lists_the_unreferenced_function(shop):
+    data = run_json(shop, "dead", "shop/")
+    assert "legacy_discount" in {d["name"] for d in data["confirmed"]}
+    assert all(d["file_path"].startswith("shop") for d in data["confirmed"] + data["possibly"])
+    assert "Confirmed dead" in run(shop, "dead").output
+
+
+def test_diff_impact_report(shop):
+    r = run_json(shop, "diff-impact", "HEAD~1..HEAD")
+    changed = {c["name"]: c for c in r["changed"]}
+    assert set(changed) == {"price_of", "legacy_discount"}  # not every symbol in the file
+    assert changed["legacy_discount"]["change"] == "added"
+    assert "cart_total" in {c["name"] for c in r["outside_callers"]}  # a caller the diff did not touch
+    assert r["tests"] == ["tests/test_cart.py"]
+    assert [d["name"] for d in r["dead_code"]] == ["legacy_discount"] and r["dead_code"][0]["new"]
+    text = run(shop, "diff-impact", "HEAD~1..HEAD").output
+    assert "Callers outside the diff" in text and "Tests to run" in text and "python -m pytest tests/test_cart.py" in text
+
+
+def test_diff_impact_bad_ref_is_a_clean_error(shop):
+    res = run(shop, "diff-impact", "no-such-ref..HEAD")
+    assert res.exit_code == 1 and "Error" in res.output
+
+
+def test_missing_graph_is_a_clean_error(tmp_path):
+    res = CliRunner().invoke(cli, ["where", "x", "--db", str(tmp_path / "none.db")])
+    assert res.exit_code == 1 and "code-intel build" in res.output

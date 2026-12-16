@@ -1,0 +1,185 @@
+"""Resolve what a person types for a symbol into graph node ids.
+
+Accepted forms, tried in order:
+
+- a full node id: ``code_intel/graph.py:KnowledgeGraph.add_node:Method``
+- ``file:line``: the innermost Function / Method / Class whose lines contain ``line`` (the file may be a path suffix)
+- a file path: ``code_intel/graph.py`` (or a unique suffix such as ``graph.py``)
+- a dotted name: ``KnowledgeGraph.add_node`` or ``module.func`` (matched against the qualified name)
+- a bare name: ``add_node``; case-insensitive if nothing matches exactly
+
+When a name matches several definitions, the best one wins if it is clearly best (the only non-test definition
+of the highest kind, classes and functions before methods); otherwise the caller gets the candidates.
+Graph-only: it needs no search index, so it works on any built graph.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+_SYMBOL_KINDS = ["Function", "Method", "Class", "Constant"]
+_KIND_RANK = {"Class": 0, "Function": 0, "Method": 1, "Constant": 2, "File": 3}
+_FILE_LINE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
+_CANDIDATE_LIMIT = 50
+
+
+@dataclass
+class Resolution:
+    node_id: str | None
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    how: str = ""  # id | file:line | file | qualified | name | name-ci
+    message: str = ""
+
+
+def _rows_to_dicts(rows: list[list[Any]]) -> list[dict[str, Any]]:
+    return [
+        {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],
+         "is_test": bool(r[6]), "qualified_name": r[7] or ""}
+        for r in rows
+    ]
+
+
+_RETURN = "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test, n.qualified_name"
+
+
+def _file_paths_matching(adapter: Any, path: str) -> list[str]:
+    path = path.lstrip("./") if path.startswith("./") else path
+    rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path = $p RETURN n.file_path", {"p": path})
+    if rows:
+        return [rows[0][0]]
+    rows = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.kind = 'File' AND ends_with(n.file_path, $s) RETURN n.file_path ORDER BY n.file_path",
+        {"s": "/" + path},
+    )
+    return [r[0] for r in rows]
+
+
+def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | None:
+    rows = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.file_path = $f AND n.kind IN ['Function', 'Method', 'Class'] "
+        "AND n.start_line <= $l AND n.end_line >= $l " + _RETURN,
+        {"f": file_path, "l": line},
+    )
+    syms = _rows_to_dicts(rows)
+    if not syms:
+        return None
+    return min(syms, key=lambda s: ((s["end_line"] or s["start_line"]) - s["start_line"], -s["start_line"]))
+
+
+def caller_counts(adapter: Any, ids: list[str]) -> dict[str, int]:
+    """Inbound CALLS count per id."""
+    if not ids:
+        return {}
+    rows = adapter.query(
+        "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'CALLS' "
+        "RETURN t.id, count(c)",
+        {"ids": ids},
+    )
+    return {r[0]: r[1] for r in rows}
+
+
+def find_by_name(adapter: Any, name: str, kinds: list[str] | None = None) -> tuple[list[dict[str, Any]], str]:
+    """Definitions named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how)."""
+    kinds = kinds or _SYMBOL_KINDS
+    if "." in name and not name.endswith("."):
+        # Class.method or module.func: match the tail of the qualified name ("module.path:Class.method").
+        rows = adapter.query(
+            "MATCH (n:CodeNode) WHERE n.kind IN $k AND (ends_with(n.qualified_name, $colon) "
+            "OR ends_with(n.qualified_name, $dot) OR n.qualified_name = $q) " + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+            {"k": kinds, "colon": ":" + name, "dot": "." + name, "q": name},
+        )
+        if not rows:
+            # module.func written with dots all the way: "code_intel.graph.KnowledgeGraph" -> "code_intel.graph:KnowledgeGraph"
+            head, _, tail = name.rpartition(".")
+            rows = adapter.query(
+                "MATCH (n:CodeNode) WHERE n.kind IN $k AND ends_with(n.qualified_name, $q) " + _RETURN
+                + f" LIMIT {_CANDIDATE_LIMIT}",
+                {"k": kinds, "q": f"{head}:{tail}"},
+            )
+        if rows:
+            return _rows_to_dicts(rows), "qualified"
+    rows = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.kind IN $k AND n.name = $q " + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+        {"k": kinds, "q": name},
+    )
+    if rows:
+        return _rows_to_dicts(rows), "name"
+    rows = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.kind IN $k AND lower(n.name) = $q " + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+        {"k": kinds, "q": name.lower()},
+    )
+    return _rows_to_dicts(rows), "name-ci"
+
+
+def rank_candidates(adapter: Any, cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Best first: non-test, then kind (class/function, method, constant), then most callers, then path."""
+    counts = caller_counts(adapter, [c["id"] for c in cands])
+    for c in cands:
+        c["callers"] = counts.get(c["id"], 0)
+    return sorted(
+        cands,
+        key=lambda c: (c["is_test"], _KIND_RANK.get(c["kind"], 9), -c["callers"], c["file_path"], c["start_line"] or 0),
+    )
+
+
+def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
+    """Resolve ``arg`` to one node id, or return the candidates when it is ambiguous.
+
+    ``pick`` (1-based) chooses among ranked candidates explicitly.
+    """
+    q = arg.strip().strip("`")
+    if not q:
+        return Resolution(None, message="Give a symbol name, Class.method, file:line, a file path or a node id.")
+    if adapter.find_node(q) is not None:
+        return Resolution(q, how="id")
+
+    m = _FILE_LINE.match(q)
+    if m and not q.endswith(":Function") and not q.endswith(":Method"):
+        paths = _file_paths_matching(adapter, m.group("file"))
+        if len(paths) == 1:
+            sym = _innermost_at(adapter, paths[0], int(m.group("line")))
+            if sym is None:
+                return Resolution(None, message=f"No function, method or class contains {paths[0]}:{m.group('line')}.")
+            return Resolution(sym["id"], [sym], how="file:line")
+        if len(paths) > 1:
+            return Resolution(
+                None, [{"id": f"{p}:{p.rsplit('/', 1)[-1]}:File", "name": p, "kind": "File", "file_path": p,
+                        "start_line": None, "is_test": False} for p in paths],
+                message=f"`{m.group('file')}` matches {len(paths)} files; give more of the path.",
+            )
+
+    if "/" in q or re.search(r"\.[A-Za-z]{1,5}$", q) and not re.search(r"\.[A-Za-z_]\w*\.[A-Za-z_]", q):
+        paths = _file_paths_matching(adapter, q)
+        if len(paths) == 1:
+            rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path = $p RETURN n.id", {"p": paths[0]})
+            if rows:
+                return Resolution(rows[0][0], how="file")
+        elif len(paths) > 1:
+            return Resolution(
+                None, [{"id": None, "name": p, "kind": "File", "file_path": p, "start_line": None, "is_test": False}
+                       for p in paths],
+                message=f"`{q}` matches {len(paths)} files; give more of the path.",
+            )
+
+    cands, how = find_by_name(adapter, q)
+    if not cands:
+        return Resolution(None, message=f"No symbol named `{q}` in the graph. Try `code-intel where {q}` or a search.")
+    ranked = rank_candidates(adapter, cands)
+    if pick is not None:
+        if 1 <= pick <= len(ranked):
+            return Resolution(ranked[pick - 1]["id"], ranked, how=how)
+        return Resolution(None, ranked, how=how, message=f"--pick {pick} is out of range (1-{len(ranked)}).")
+    if len(ranked) == 1:
+        return Resolution(ranked[0]["id"], ranked, how=how)
+    best, second = ranked[0], ranked[1]
+    clear = not best["is_test"] and (
+        second["is_test"] or _KIND_RANK.get(best["kind"], 9) < _KIND_RANK.get(second["kind"], 9)
+    )
+    if clear:
+        return Resolution(best["id"], ranked, how=how)
+    return Resolution(
+        None, ranked, how=how,
+        message=f"`{q}` names {len(ranked)} symbols. Re-run with one of the ids below, or --pick N.",
+    )
