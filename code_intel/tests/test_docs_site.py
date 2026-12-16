@@ -292,6 +292,23 @@ def test_two_records_with_one_number_fail_with_the_fix(tmp_path: Path) -> None:
         hooks.records(tmp_path)
 
 
+
+def test_a_status_line_wrapped_at_the_line_width_keeps_its_relation(tmp_path: Path) -> None:
+    """Records wrap prose at the line width, so "Extends" can end one line and "[0030](...)" start the next."""
+    hooks = _docs_hooks()
+    folder = tmp_path / "decisions"
+    folder.mkdir()
+    _write_record(folder, "0030-base.md", "Accepted (`f4c2973`).")
+    wrapped = "Accepted (`code-intel pr`, `review --description`). Extends\n[0030](0030-base.md)."
+    _write_record(folder, "0031-next.md", wrapped)
+    base, nxt = hooks.records(tmp_path)
+    assert [(r.verb, r.target) for r in nxt.relations] == [("Extends", "0030")]
+    assert "Extended by [0031](0031-next.md)" in hooks.index_table([base, nxt])
+    page = hooks.with_later_records((folder / "0030-base.md").read_text(encoding="utf-8"), base, [base, nxt])
+    later = "**Later records:** [0031](0031-next.md): Extends [0030](0030-base.md)."
+    assert f"**Status:** Accepted (`f4c2973`).\n\n{later}" in page
+
+
 def test_a_record_may_start_with_front_matter(tmp_path: Path) -> None:
     """Front matter is allowed and ignored: the index reads the title line and the Status line."""
     hooks = _docs_hooks()

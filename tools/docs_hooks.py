@@ -27,7 +27,9 @@ TITLE = re.compile(r"^# (\d{4})\. (.+)$")
 # A record may start with YAML front matter (MkDocs strips it from the page). The index does not read it: the title
 # line and the Status line are the record's own words, and one source cannot drift from another.
 FRONT_MATTER = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
-STATUS = re.compile(r"^\*\*Status:\*\*\s*(.+)$", re.MULTILINE)
+# The Status paragraph, up to the next blank line: records wrap it at the line width, and a relation such as
+# "Extends\n[0030](...)" must not be lost at the line break.
+STATUS = re.compile(r"^\*\*Status:\*\*[ \t]*(.+?)(?=\n[ \t]*\n|\Z)", re.MULTILINE | re.DOTALL)
 STATUS_WORDS = re.compile(r"\b(accepted|proposed|in progress|superseded|deprecated|rejected)\b", re.IGNORECASE)
 # "Extends [0001](...)", "Refines [0006](...)", "Supersedes the on-disk format in [0002](...)": the verb, then the
 # first linked record number in the same sentence.
@@ -97,11 +99,12 @@ def parse_record(path: Path) -> Record:
     if not status:
         raise RecordError(f"{path.name}: no '**Status:**' line")
     relations = []
-    for sentence in _sentences(status.group(1).strip()):
+    status_text = " ".join(status.group(1).split())
+    for sentence in _sentences(status_text):
         for verb, target, _file in RELATION.findall(sentence):
             if target != match.group(1):
                 relations.append(Relation(verb, target, sentence))
-    return Record(match.group(1), path.name, title.group(2).strip(), status.group(1).strip(), tuple(relations))
+    return Record(match.group(1), path.name, title.group(2).strip(), status_text, tuple(relations))
 
 
 def records(docs_dir: Path) -> list[Record]:
