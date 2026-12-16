@@ -68,9 +68,15 @@ def parse_findings(text: str) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             line = None
         sev = str(f.get("severity", "info")).lower()
-        out.append({"path": str(f.get("path", "")).removeprefix("b/").removeprefix("a/"), "line": line,
-                    "severity": sev if sev in ("error", "warning", "info") else "info",
-                    "symbol": str(f.get("symbol", "")), "title": str(f.get("title", ""))[:300]})
+        out.append(
+            {
+                "path": str(f.get("path", "")).removeprefix("b/").removeprefix("a/"),
+                "line": line,
+                "severity": sev if sev in ("error", "warning", "info") else "info",
+                "symbol": str(f.get("symbol", "")),
+                "title": str(f.get("title", ""))[:300],
+            }
+        )
     return out
 
 
@@ -97,20 +103,26 @@ def verify(raw: list[dict[str, Any]], report: Report) -> list[Finding]:
         lines = ctx.added_by_file.get(path, set()) if side == "RIGHT" else ctx.removed_by_file.get(path, set())
         ix = ctx.hix if side == "RIGHT" else ctx.bix
         owners = [n for n in ix.by_file.get(path, []) if (n.start_line or 0) <= line <= (n.end_line or 0)]
-        in_changed_symbol = any(n.id in ctx.modified_ids or n.id in ctx.added_ids or n.id in ctx.removed_ids
-                                for n in owners)
+        in_changed_symbol = any(n.id in ctx.modified_ids or n.id in ctx.added_ids or n.id in ctx.removed_ids for n in owners)
         if not (line in lines or (path, line) in cited or in_changed_symbol):
             continue
         text = snap.line(path, line).strip()
         conf = 0.5 + (0.1 if f["symbol"] and f["symbol"].split(".")[-1] in text else 0.0)
-        out.append(Finding(
-            rule="llm", severity=f["severity"], confidence=conf, title=f["title"] or "LLM finding",
-            message="Found by the LLM pass; its location is in this change or on a site the graph cited.",
-            path=path, line=line, side=side,
-            symbol=next((n.id for n in sorted(owners, key=lambda n: (n.end_line or 0) - (n.start_line or 0))), ""),
-            evidence=[Evidence(path, line, "cited by the LLM", text[:160], side, "llm", line in lines)],
-            source="llm",
-        ))
+        out.append(
+            Finding(
+                rule="llm",
+                severity=f["severity"],
+                confidence=conf,
+                title=f["title"] or "LLM finding",
+                message="Found by the LLM pass; its location is in this change or on a site the graph cited.",
+                path=path,
+                line=line,
+                side=side,
+                symbol=next((n.id for n in sorted(owners, key=lambda n: (n.end_line or 0) - (n.start_line or 0))), ""),
+                evidence=[Evidence(path, line, "cited by the LLM", text[:160], side, "llm", line in lines)],
+                source="llm",
+            )
+        )
     return out
 
 

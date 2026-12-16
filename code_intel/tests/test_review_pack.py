@@ -12,7 +12,7 @@ from code_intel.tests.test_review_checks import _change
 
 @pytest.fixture
 def shop(git_repo):
-    return base.shop.__wrapped__(git_repo)
+    return base.shop.__wrapped__(git_repo)  # type: ignore[attr-defined]  # pytest keeps the plain function there
 
 
 def test_review_pack_install_is_idempotent_and_safe(tmp_path):
@@ -20,8 +20,13 @@ def test_review_pack_install_is_idempotent_and_safe(tmp_path):
 
     names = {rel for _, rel in pack_files()}
     assert "skills/code-intel-review/SKILL.md" in names
-    assert {"agents/review-area.md", "agents/review-lens.md", "agents/review-crosscheck.md",
-            "agents/review-premortem.md", "agents/review-owner.md"} <= names
+    assert {
+        "agents/review-area.md",
+        "agents/review-lens.md",
+        "agents/review-crosscheck.md",
+        "agents/review-premortem.md",
+        "agents/review-owner.md",
+    } <= names
     first = install_review_pack(tmp_path)
     assert {c.action for c in first} == {"write"}
     skill = (tmp_path / ".claude/skills/code-intel-review/SKILL.md").read_text()
@@ -52,7 +57,9 @@ def test_review_agents_have_frontmatter_and_read_only_tools():
     for src in agents:
         head = src.read_text().split("---")[1]
         assert "name: " + src.stem in head and "description: " in head and "tools: " in head
-        tools = [t.strip() for t in re.search(r"^tools: (.*)$", head, re.MULTILINE).group(1).split(",")]
+        line = re.search(r"^tools: (.*)$", head, re.MULTILINE)
+        assert line, f"{src.name}: no tools line"
+        tools = [t.strip() for t in line.group(1).split(",")]
         for tool in tools:
             bash = re.fullmatch(r"Bash\((.+?):\*\)", tool)
             ok = tool in _READ_ONLY or tool.startswith("mcp__codeintel__") or (bash and bash.group(1) in _READ_ONLY_BASH)
@@ -87,8 +94,9 @@ def test_review_context_flag_prints_the_graph_context(shop):
     res = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--context"])
     assert "Graph context per changed symbol" in res.output
     assert "shop/orders.py:5 in order_total [outside diff]" in res.output
-    data = json.loads(CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache",
-                                               "--context", "--format", "json"]).output)
+    data = json.loads(
+        CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--context", "--format", "json"]).output
+    )
     assert "order_total" in data["context"]
 
 
@@ -116,12 +124,21 @@ def test_llm_pass_keeps_only_findings_the_graph_can_place(shop):
 
     def fake(prompt: str, model: str) -> str:
         seen["prompt"] = prompt
-        return json.dumps({"findings": [
-            {"path": "shop/pricing.py", "line": 2, "severity": "warning", "symbol": "apply_discount",
-             "title": "a zero percent discount now takes the discount branch"},
-            {"path": "shop/orders.py", "line": 9, "severity": "error", "symbol": "quote", "title": "made up"},
-            {"path": "nowhere.py", "line": 1, "severity": "error", "symbol": "x", "title": "hallucinated"},
-        ]})
+        return json.dumps(
+            {
+                "findings": [
+                    {
+                        "path": "shop/pricing.py",
+                        "line": 2,
+                        "severity": "warning",
+                        "symbol": "apply_discount",
+                        "title": "a zero percent discount now takes the discount branch",
+                    },
+                    {"path": "shop/orders.py", "line": 9, "severity": "error", "symbol": "quote", "title": "made up"},
+                    {"path": "nowhere.py", "line": 1, "severity": "error", "symbol": "x", "title": "hallucinated"},
+                ]
+            }
+        )
 
     kept = llm_pass(shop.path, report, complete=fake)
     assert "## Code graph" in seen["prompt"] and "apply_discount" in seen["prompt"]
@@ -136,5 +153,6 @@ def test_llm_arms_dry_run_builds_both_prompts(tmp_path, shop):
 
     cases = tmp_path / "cases.json"
     assert seeded(["--repo", str(shop.path), "--per-kind", "1", "--clean", "0", "--out", str(cases)]) == 0
-    assert arms(["--cases", str(cases), "--arms", "plain,graph+llm", "--dry-run", "--limit", "2",
-                 "--out", str(tmp_path / "arms.json")]) == 0
+    assert (
+        arms(["--cases", str(cases), "--arms", "plain,graph+llm", "--dry-run", "--limit", "2", "--out", str(tmp_path / "arms.json")]) == 0
+    )

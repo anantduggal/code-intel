@@ -38,6 +38,7 @@ from eval.review.seeded import KINDS, Mutation, score
 ARMS = ("plain", "graph+llm", "agent")
 _SEV = {"error": 2, "warning": 1, "info": 0}
 
+
 def prompt_for(case: dict[str, Any], arm: str) -> str:
     diff = case["diff"]
     if len(diff) > 60_000:
@@ -81,10 +82,27 @@ def score_arm(case: dict[str, Any], findings: list[dict[str, Any]]) -> tuple[boo
 
 
 def call_cli(prompt: str, model: str, claude_bin: str, cwd: Path | None, tools: str, timeout: int) -> dict[str, Any]:
-    argv = [claude_bin, "-p", prompt, "--output-format", "json", "--model", model,
-            "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {}}),
-            "--tools", tools, "--permission-mode", "dontAsk", "--no-session-persistence",
-            "--setting-sources", "project,local", "--max-turns", "30" if tools else "1"]
+    argv = [
+        claude_bin,
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--model",
+        model,
+        "--strict-mcp-config",
+        "--mcp-config",
+        json.dumps({"mcpServers": {}}),
+        "--tools",
+        tools,
+        "--permission-mode",
+        "dontAsk",
+        "--no-session-persistence",
+        "--setting-sources",
+        "project,local",
+        "--max-turns",
+        "30" if tools else "1",
+    ]
     if tools:
         argv += ["--allowedTools", tools]
     work = cwd or Path(tempfile.mkdtemp(prefix="review-llm-"))
@@ -97,9 +115,15 @@ def call_cli(prompt: str, model: str, claude_bin: str, cwd: Path | None, tools: 
     except json.JSONDecodeError:
         return {"text": "", "error": (proc.stderr or proc.stdout)[-500:], "seconds": secs}
     usage = data.get("usage") or {}
-    return {"text": data.get("result", ""), "seconds": secs, "cost_usd": data.get("total_cost_usd"),
-            "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
-            "turns": data.get("num_turns"), "error": None if not data.get("is_error") else data.get("result")}
+    return {
+        "text": data.get("result", ""),
+        "seconds": secs,
+        "cost_usd": data.get("total_cost_usd"),
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "turns": data.get("num_turns"),
+        "error": None if not data.get("is_error") else data.get("result"),
+    }
 
 
 def call_api(prompt: str, model: str, timeout: int) -> dict[str, Any]:
@@ -110,8 +134,13 @@ def call_api(prompt: str, model: str, timeout: int) -> dict[str, Any]:
     t = time.perf_counter()
     msg = client.messages.create(model=model, max_tokens=4000, messages=[{"role": "user", "content": prompt}])
     text = "".join(getattr(b, "text", "") for b in msg.content)
-    return {"text": text, "seconds": time.perf_counter() - t, "input_tokens": msg.usage.input_tokens,
-            "output_tokens": msg.usage.output_tokens, "error": None}
+    return {
+        "text": text,
+        "seconds": time.perf_counter() - t,
+        "input_tokens": msg.usage.input_tokens,
+        "output_tokens": msg.usage.output_tokens,
+        "error": None,
+    }
 
 
 def run_one(case: dict[str, Any], arm: str, args: argparse.Namespace, repo_export: Path | None) -> dict[str, Any]:
@@ -124,15 +153,21 @@ def run_one(case: dict[str, Any], arm: str, args: argparse.Namespace, repo_expor
     llm = parse_findings(res.get("text", ""))
     findings = llm + ([dict(f, source="graph") for f in case.get("findings", [])] if arm == "graph+llm" else [])
     detected, fps = score_arm(case, findings)
-    return {"case": case["case"], "kind": case["kind"], "arm": arm, "detected": detected,
-            "false_positives": fps, "n_llm_findings": len(llm), **{k: v for k, v in res.items() if k != "text"},
-            "raw": res.get("text", "")[:4000]}
+    return {
+        "case": case["case"],
+        "kind": case["kind"],
+        "arm": arm,
+        "detected": detected,
+        "false_positives": fps,
+        "n_llm_findings": len(llm),
+        **{k: v for k, v in res.items() if k != "text"},
+        "raw": res.get("text", "")[:4000],
+    }
 
 
 def summarize(rows: list[dict[str, Any]], cases: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    graph_rows = [{"arm": "graph", "kind": c["kind"], "detected": c["detected"],
-                   "false_positives": c["false_positives"]} for c in cases]
+    graph_rows = [{"arm": "graph", "kind": c["kind"], "detected": c["detected"], "false_positives": c["false_positives"]} for c in cases]
     for arm, rs in [("graph", graph_rows)] + [(a, [r for r in rows if r["arm"] == a]) for a in ARMS]:
         if not rs:
             continue
@@ -141,29 +176,36 @@ def summarize(rows: list[dict[str, Any]], cases: list[dict[str, Any]]) -> dict[s
         tp = sum(1 for r in seeded if r["detected"])
         fp = sum(len(r["false_positives"]) for r in seeded)
         out[arm] = {
-            "seeded": len(seeded), "recall": round(tp / len(seeded), 3) if seeded else None,
+            "seeded": len(seeded),
+            "recall": round(tp / len(seeded), 3) if seeded else None,
             "precision": round(tp / (tp + fp), 3) if tp + fp else None,
-            "by_kind": {k: round(sum(1 for r in seeded if r["kind"] == k and r["detected"])
-                                 / max(1, sum(1 for r in seeded if r["kind"] == k)), 3) for k in KINDS},
+            "by_kind": {
+                k: round(sum(1 for r in seeded if r["kind"] == k and r["detected"]) / max(1, sum(1 for r in seeded if r["kind"] == k)), 3)
+                for k in KINDS
+            },
             "clean_commits": len(clean),
-            "false_alarms_per_clean_commit": round(sum(len(r["false_positives"]) for r in clean) / len(clean), 3)
-            if clean else None,
+            "false_alarms_per_clean_commit": round(sum(len(r["false_positives"]) for r in clean) / len(clean), 3) if clean else None,
             "cost_usd": round(sum(r.get("cost_usd") or 0 for r in rs), 3),
         }
     return out
 
 
 def render(summary: dict[str, Any]) -> str:
-    rows = ["| arm | recall | precision | " + " | ".join(KINDS) + " | false alarms / clean commit | cost $ |",
-            "|---|---:|---:|" + "---:|" * len(KINDS) + "---:|---:|"]
+    rows = [
+        "| arm | recall | precision | " + " | ".join(KINDS) + " | false alarms / clean commit | cost $ |",
+        "|---|---:|---:|" + "---:|" * len(KINDS) + "---:|---:|",
+    ]
     for arm, s in summary.items():
-        rows.append(f"| {arm} | {s['recall']} | {s['precision']} | " + " | ".join(str(s['by_kind'][k]) for k in KINDS)
-                    + f" | {s['false_alarms_per_clean_commit']} | {s['cost_usd']} |")
+        rows.append(
+            f"| {arm} | {s['recall']} | {s['precision']} | "
+            + " | ".join(str(s["by_kind"][k]) for k in KINDS)
+            + f" | {s['false_alarms_per_clean_commit']} | {s['cost_usd']} |"
+        )
     return "\n".join(rows)
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m eval.review.llm_arms", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="python -m eval.review.llm_arms", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--cases", type=Path, required=True, help="a results file from eval/review/seeded.py")
     ap.add_argument("--arms", default="plain,graph+llm")
     ap.add_argument("--model", default="claude-sonnet-5-5")
@@ -210,8 +252,11 @@ def main(argv: list[str] | None = None) -> int:
             rows.append(r)
             fh.write(json.dumps(r) + "\n")
             fh.flush()
-            print(f"  {r['arm']:10} {r['kind']:11} {'HIT ' if r['detected'] else ('MISS' if r['detected'] is False else 'CLEAN')} "
-                  f"fp={len(r['false_positives'])} {r.get('seconds', 0):.0f}s {r['case'][:50]}", flush=True)
+            print(
+                f"  {r['arm']:10} {r['kind']:11} {'HIT ' if r['detected'] else ('MISS' if r['detected'] is False else 'CLEAN')} "
+                f"fp={len(r['false_positives'])} {r.get('seconds', 0):.0f}s {r['case'][:50]}",
+                flush=True,
+            )
     summary = summarize(rows, cases)
     print(render(summary))
     if args.out:

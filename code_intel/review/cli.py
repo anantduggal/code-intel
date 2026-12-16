@@ -5,7 +5,9 @@ from __future__ import annotations
 import functools
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -105,15 +107,14 @@ def register(cli: click.Group) -> None:
     ``setup`` (code_intel/agent/setup.py) stays unaware of the review pack."""
     cli.add_command(review_command)
     setup = cli.commands.get("setup")
-    if setup is not None and not any(p.name == "review" for p in setup.params):
-        _add_review_option(setup)
+    if setup is not None and setup.callback is not None and not any(p.name == "review" for p in setup.params):
+        _add_review_option(setup, setup.callback)
 
 
-def _add_review_option(setup: click.Command) -> None:
+def _add_review_option(setup: click.Command, inner: Callable[..., Any]) -> None:
     setup.params.append(click.Option(
         ["--review"], is_flag=True, default=False,
         help="Also install the code-intel-review skill and its reviewer agents into .claude/ (Claude Code)"))
-    inner = setup.callback
 
     @functools.wraps(inner)
     def callback(*args, review: bool = False, **kwargs):
