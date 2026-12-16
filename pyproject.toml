@@ -19,9 +19,9 @@ dependencies = [
     "fastapi>=0.100",
     "uvicorn>=0.20",
     "starlette>=0.27",
-    # Community detection
-    "igraph>=0.11",
-    "leidenalg>=0.10",
+    # Community detection: Leiden (MIT, Rust). 1.2.x has no dependencies and abi3 wheels for every platform kuzu
+    # has; 1.3 adds a scipy requirement (~33 MB) for wheels kuzu lacks anyway (musl, win-arm64).
+    "graspologic-native>=1.2.5,<1.3",
     # Retry helper (used by the optional vendor integrations)
     "backoff>=2.0",
     # HTTP client

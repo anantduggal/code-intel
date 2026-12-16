@@ -5,8 +5,8 @@ and clusters symbol nodes into communities based on call relationships. Creates
 Community nodes and MEMBER_OF edges connecting symbols to their communities.
 
 Community detection:
-  - Symbol-to-symbol edges (CALLS, EXTENDS, IMPLEMENTS, USES_TYPE) feed igraph
-  - Leiden algorithm (RBConfigurationVertexPartition) clusters the graph
+  - Symbol-to-symbol edges (CALLS, EXTENDS, IMPLEMENTS, USES_TYPE), weighted by confidence and folded into an
+    undirected network, feed Leiden (graspologic-native, MIT) maximising modularity at a low resolution
   - Isolated symbols (no CALLS edges) get single-member communities
   - Community labels are derived from directory frequency (factual)
 """
@@ -15,12 +15,12 @@ from __future__ import annotations
 
 import logging
 import os
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import igraph as ig
-import leidenalg
+import graspologic_native
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -63,13 +63,14 @@ def detect_communities(
     """
     _used_labels.clear()
 
-    # Build igraph from CALLS + IMPORTS edges
-    ig_graph, vertex_ids = _build_igraph(graph)
+    # Build the call network from symbol-to-symbol edges
+    call_graph = _build_call_graph(graph)
+    vertex_ids = call_graph.vertex_ids
 
     # Run Leiden if we have vertices
     partitions: list[list[int]] = []
-    if ig_graph.vcount() > 0:
-        partitions = _run_leiden(ig_graph, resolution)
+    if vertex_ids:
+        partitions = _run_leiden(call_graph, resolution)
 
     # Collect all symbol node IDs
     all_symbol_ids: set[str] = set()
@@ -79,9 +80,9 @@ def detect_communities(
             all_symbol_ids.add(node.id)
             symbol_by_id[node.id] = node
 
-    # Symbols that are in the igraph vs isolated
-    igraph_symbol_ids: set[str] = set(vertex_ids) & all_symbol_ids
-    isolated_symbol_ids: set[str] = all_symbol_ids - igraph_symbol_ids
+    # Symbols that are in the call network vs isolated
+    network_symbol_ids: set[str] = set(vertex_ids) & all_symbol_ids
+    isolated_symbol_ids: set[str] = all_symbol_ids - network_symbol_ids
 
     # Read existing community state from graph (membership-aware)
     existing_by_members: dict[frozenset[str], str] = {}  # member_set → community_id
@@ -128,7 +129,7 @@ def detect_communities(
             # New community — create node + edges
             members = [symbol_by_id[mid] for mid in member_ids]
             label = _label_community(members)
-            metadata = _build_community_metadata(members, ig_graph, vertex_ids, intents, label)
+            metadata = _build_community_metadata(members, call_graph, intents, label)
 
             community_node = Node(
                 id=f"community:{community_index}:Community",
@@ -170,7 +171,7 @@ def detect_communities(
         else:
             node = symbol_by_id[symbol_id]
             label = _label_community([node])
-            metadata = _build_community_metadata([node], None, vertex_ids, intents, label)
+            metadata = _build_community_metadata([node], None, intents, label)
 
             community_node = Node(
                 id=f"community:{community_index}:Community",
@@ -225,64 +226,78 @@ def detect_communities(
 # ---------------------------------------------------------------------------
 
 
-def _build_igraph(
-    graph: KnowledgeGraph,
-) -> tuple[ig.Graph, list[str]]:
-    """Build an igraph from symbol-to-symbol edges for community detection.
+# Leiden settings: modularity with a low resolution (fewer, larger communities); fixed seed for stable ids.
+_LEIDEN_ITERATIONS = 5
+_LEIDEN_TRIALS = 1
+_LEIDEN_RANDOMNESS = 0.001
+_LEIDEN_SEED = 42
+
+
+@dataclass
+class CallGraph:
+    """The weighted symbol network that Leiden clusters."""
+
+    edges: list[tuple[str, str, float]] = field(default_factory=list)  # directed, as in the graph
+    vertex_ids: list[str] = field(default_factory=list)  # first-seen order
+    in_degree: dict[str, int] = field(default_factory=dict)  # edge count into each vertex
+
+    def undirected_weights(self) -> list[tuple[str, str, float]]:
+        """Edges folded into an undirected network (weights of parallel and opposite edges summed; no self-loops)."""
+        weights: dict[tuple[str, str], float] = defaultdict(float)
+        for s, t, w in self.edges:
+            if s != t:
+                weights[(s, t) if s < t else (t, s)] += w
+        return sorted((s, t, w) for (s, t), w in weights.items())
+
+
+def _build_call_graph(graph: KnowledgeGraph) -> CallGraph:
+    """Collect symbol-to-symbol edges for community detection.
 
     Uses CALLS, EXTENDS, IMPLEMENTS, and USES_TYPE edges — all of which connect
     symbol nodes directly. IMPORTS edges are excluded because they connect
     File→Module nodes, which would distort Leiden partitioning.
-
-    Returns:
-        Tuple of (igraph.Graph, list of vertex IDs in igraph vertex order).
     """
     edge_types = [EdgeType.CALLS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE]
-    all_edges = []
+    cg = CallGraph()
+    seen: dict[str, None] = {}
+    in_degree: Counter[str] = Counter()
     for et in edge_types:
-        all_edges.extend(graph.get_edges(edge_type=et))
-
-    if not all_edges:
-        return ig.Graph(directed=True), []
-
-    edge_tuples = [(e.source_id, e.target_id, e.confidence) for e in all_edges]
-
-    ig_graph = ig.Graph.TupleList(
-        edge_tuples,
-        directed=True,
-        vertex_name_attr="node_id",
-        edge_attrs=["weight"],
-    )
-
-    vertex_ids: list[str] = ig_graph.vs["node_id"]
-    return ig_graph, vertex_ids
+        for e in graph.get_edges(edge_type=et):
+            cg.edges.append((e.source_id, e.target_id, float(e.confidence)))
+            seen.setdefault(e.source_id)
+            seen.setdefault(e.target_id)
+            in_degree[e.target_id] += 1
+    cg.vertex_ids = list(seen)
+    cg.in_degree = dict(in_degree)
+    return cg
 
 
-def _run_leiden(
-    ig_graph: ig.Graph,
-    resolution: float,
-) -> list[list[int]]:
-    """Run Leiden community detection on the igraph.
-
-    Uses RBConfigurationVertexPartition (NOT ModularityVertexPartition) because
-    ModularityVertexPartition silently ignores the resolution parameter.
+def _run_leiden(call_graph: CallGraph, resolution: float) -> list[list[int]]:
+    """Run Leiden (graspologic-native, MIT) on the call network.
 
     Returns:
-        List of vertex index lists, one per community.
+        List of vertex index lists, one per community, largest first (ties by first vertex), so community ids
+        are assigned in a stable order. Vertices with no edge left after folding (self-loops only) are singletons.
     """
-    if ig_graph.vcount() == 0:
+    if not call_graph.vertex_ids:
         return []
-
-    partition = leidenalg.find_partition(
-        ig_graph,
-        leidenalg.RBConfigurationVertexPartition,
-        weights="weight",
-        resolution_parameter=resolution,
-        n_iterations=-1,
-        seed=42,
-    )
-
-    return list(partition)
+    index = {vid: i for i, vid in enumerate(call_graph.vertex_ids)}
+    edges = call_graph.undirected_weights()
+    membership: dict[str, int] = {}
+    if edges:
+        _quality, membership = graspologic_native.leiden(
+            edges,
+            resolution=resolution,
+            randomness=_LEIDEN_RANDOMNESS,
+            iterations=_LEIDEN_ITERATIONS,
+            trials=_LEIDEN_TRIALS,
+            use_modularity=True,
+            seed=_LEIDEN_SEED,
+        )
+    groups: dict[object, list[int]] = defaultdict(list)
+    for vid, i in index.items():
+        groups[membership.get(vid, ("singleton", vid))].append(i)
+    return sorted((sorted(g) for g in groups.values()), key=lambda g: (-len(g), g[0]))
 
 
 _used_labels: set[str] = set()
@@ -388,8 +403,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
 
 def _build_community_metadata(
     members: list[Node],
-    ig_graph: ig.Graph | None,
-    vertex_ids: list[str],
+    call_graph: CallGraph | None,
     intents: dict[str, str],
     label: str,
 ) -> dict[str, Any]:
@@ -400,17 +414,9 @@ def _build_community_metadata(
     """
     common_prefix = "example/services/"
 
-    # top_symbols: top 5 by in-degree within igraph
-    if ig_graph is not None and ig_graph.vcount() > 0:
-        vertex_id_to_idx: dict[str, int] = {vid: i for i, vid in enumerate(vertex_ids)}
-        member_degrees: list[tuple[str, int]] = []
-        for m in members:
-            idx = vertex_id_to_idx.get(m.id)
-            if idx is not None:
-                in_deg: int = ig_graph.degree(idx, mode="in")
-                member_degrees.append((m.name, in_deg))
-            else:
-                member_degrees.append((m.name, 0))
+    # top_symbols: top 5 by in-degree within the call network
+    if call_graph is not None and call_graph.vertex_ids:
+        member_degrees: list[tuple[str, int]] = [(m.name, call_graph.in_degree.get(m.id, 0)) for m in members]
         member_degrees.sort(key=lambda x: x[1], reverse=True)
         top_symbols = [name for name, _ in member_degrees[:5]]
     else:

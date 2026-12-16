@@ -170,7 +170,7 @@ Most dead code tools check "is this function called?" and stop. That misses mutu
 
 **Pass 2 — Fixed-point propagation.** Mark all zero-caller symbols as dead. Loop: if *every* caller of a symbol is already dead, that symbol is dead too.
 
-**Pass 3 — SCC detection.** Build a directed graph of remaining ambiguous symbols and find strongly connected components with igraph. Mutual recursion clusters with no external entry point are collectively dead.
+**Pass 3 — SCC detection.** Build a directed graph of remaining ambiguous symbols and find strongly connected components (iterative Tarjan, standard library). Mutual recursion clusters with no external entry point are collectively dead.
 
 **Pass 4 — Suspected detection.** Only reachable through test files, or single-caller with ≤0.5 confidence.
 
@@ -530,8 +530,7 @@ Features:
 | `tree-sitter-typescript` | TypeScript + TSX grammar | Yes |
 | `pandas` | DataFrame-based bulk loading into KuzuDB | Yes |
 | `rank-bm25` | BM25 keyword search | Yes |
-| `python-igraph` | Graph algorithms (SCC detection) | Yes |
-| `leidenalg` | Leiden community detection | Yes |
+| `graspologic-native` | Leiden community detection (MIT) | Yes |
 | `click` | CLI framework | Yes |
 | `fastapi` / `uvicorn` | Explorer REST API + HTTP MCP transport | Yes |
 | `mcp[cli]` | Model Context Protocol server | Yes |

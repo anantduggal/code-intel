@@ -23,9 +23,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
-
-import igraph as ig
+from typing import Callable, Iterable
 
 from code_intel.constants import DUNDER_METHODS, FRAMEWORK_ALIVE_PATTERNS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -514,6 +512,62 @@ def _run_fixed_point(
 # ---------------------------------------------------------------------------
 
 
+def strongly_connected_components(edges: Iterable[tuple[str, str]]) -> list[list[str]]:
+    """Strongly connected components of a directed graph given as (source, target) pairs.
+
+    Iterative Tarjan (no recursion limit on long chains or big cycles), linear in vertices + edges. Vertices are
+    visited in first-seen order and each component lists its vertices in the order Tarjan pops them, so the output
+    is deterministic for a given edge order.
+    """
+    succ: dict[str, list[str]] = {}
+    for s, t in edges:
+        succ.setdefault(s, []).append(t)
+        succ.setdefault(t, [])
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    out: list[list[str]] = []
+    counter = 0
+    for root in succ:
+        if root in index:
+            continue
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        work: list[tuple[str, int]] = [(root, 0)]
+        while work:
+            v, i = work[-1]
+            nbrs = succ[v]
+            if i < len(nbrs):
+                work[-1] = (v, i + 1)
+                w = nbrs[i]
+                if w not in index:
+                    index[w] = low[w] = counter
+                    counter += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    work.append((w, 0))
+                elif w in on_stack:
+                    low[v] = min(low[v], index[w])
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[v])
+            if low[v] == index[v]:
+                comp: list[str] = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                out.append(comp)
+    return out
+
+
 def _detect_dead_sccs(
     symbol_ids: set[str],
     dead_candidates: set[str],
@@ -536,14 +590,11 @@ def _detect_dead_sccs(
     if not edge_tuples:
         return set()
 
-    ig_graph = ig.Graph.TupleList(edge_tuples, directed=True, vertex_name_attr="node_id")
-    sccs = ig_graph.connected_components(mode="strong")
-
     newly_dead: set[str] = set()
-    for scc in sccs:
+    for scc in strongly_connected_components(edge_tuples):
         if len(scc) < 2:
             continue
-        scc_ids = {ig_graph.vs[i]["node_id"] for i in scc}
+        scc_ids = set(scc)
         # Check if any caller from outside the SCC (and not already dead) reaches in
         has_external_caller = False
         for sid in scc_ids:
