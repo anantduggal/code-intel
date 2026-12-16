@@ -65,6 +65,7 @@ from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from code_intel.freshness.revisions import resolve_graph
+from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
@@ -645,20 +646,18 @@ def create_mcp_server(
         allowed_origins: Origin headers it accepts; default loopback only.
 
     Returns:
-        A configured FastMCP instance with tools registered.
+        A configured FastMCP instance with tools registered. Without ``adapter`` it follows the
+        state directory's published revision: each request checks ``CURRENT`` and a new
+        revision is loaded and swapped in (hot reload, :mod:`code_intel.mcp.graph_state`).
     """
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
 
-    db_path = resolve_graph(db_path)  # a state dir's published revision (no-op for a resolved path)
-    if adapter is None:
-        adapter = KuzuAdapter(db_path)
-        adapter.init_db(read_only=True)
-
-    # The repo the graph was built from (detect_changes / diff_impact run git there): --repo, else the build manifest.
+    # The repo the graph was built from (detect_changes / diff_impact run git there): --repo, else the root recorded
+    # in the published revision's build manifest, else the folder above the state directory.
     from pipeline.fingerprint import resolve_repo_root
 
-    repo_path = str(resolve_repo_root(db_path, repo_path))
+    repo_path = str(resolve_repo_root(Path(db_path), repo_path))
 
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -668,9 +667,27 @@ def create_mcp_server(
     served = enabled_tools() | set(enabled_advanced_tools(repo_path))
     if not _intent_tools_status()[0]:
         served = served - {"query_intent", "link_doc", "query_feature"}
-    mcp = FastMCP(name=_MCP_NAME, instructions=surface_instructions(served), stateless_http=True, transport_security=transport_security)
-    register_tools(mcp, adapter, repo_path=repo_path, db_path=db_path)
-    return mcp
+    settings: dict[str, Any] = {
+        "name": _MCP_NAME,
+        "instructions": surface_instructions(served),
+        "stateless_http": True,
+        "transport_security": transport_security,
+    }
+    if adapter is not None:  # a shared adapter pins the server to that database
+        mcp = FastMCP(**settings)
+        register_tools(mcp, adapter, repo_path=repo_path, db_path=resolve_graph(db_path))
+        return mcp
+
+    def load(path: Path, rev: str | None) -> GraphState:
+        revision_adapter = KuzuAdapter(path)
+        revision_adapter.init_db(read_only=True)
+        inner = FastMCP(name=_MCP_NAME)
+        register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
+        return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner)
+
+    follower = GraphFollower(db_path, load)
+    follower.get()  # load now, so a missing or broken graph fails at start
+    return FollowingFastMCP(follower, **settings)
 
 
 def create_serve_app(
@@ -700,16 +717,19 @@ def create_serve_app(
         A FastAPI app with /health, the /api/mcp bridge, and the MCP transport mounted at /.
     """
     names = sorted(set(LOOPBACK_HOSTS) | set(allowed_hosts) | ({host} if host not in WILDCARD_HOSTS else set()))
-    adapter = KuzuAdapter(db_path)
-    adapter.init_db(read_only=True)
     mcp = create_mcp_server(
         db_path,
         verbose,
-        adapter=adapter,
         allowed_hosts=[h for n in names for h in (n, f"{n}:*")],
         allowed_origins=list(LOOPBACK_ORIGINS) + list(cors_origins),
         repo_path=repo_path,
     )
+    follower: GraphFollower = mcp.graph_follower  # type: ignore[attr-defined]
+    from pipeline.fingerprint import resolve_repo_root
+
+    # The repo the changes overlay diffs, found as create_mcp_server finds it (--repo / CODE_INTEL_REPO, the root the
+    # build recorded, then the folder above .code-intel), so a graph stored elsewhere still diffs its own repo.
+    repo_root = resolve_repo_root(Path(db_path), repo_path)
 
     # CRITICAL: streamable_http_app() must be called BEFORE the lifespan
     # because session_manager is lazy-initialized here.
@@ -743,21 +763,23 @@ def create_serve_app(
 
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "db": str(db_path)}
+        state = follower.get()
+        return {"status": "ok", "db": str(state.db_path), "revision": state.rev or ""}
+
+    def _bridge_engine(state: GraphState) -> Any:
+        index_dir = state.db_path.parent
+        return state.cached(
+            "engine",
+            lambda: load_search_engine(index_dir, repo_root) if (index_dir / "bm25_index.json").exists() else None,
+        )
 
     # REST bridge for the frontend explorer — translates JSON-RPC tool calls
     # into direct adapter calls so the frontend doesn't need MCP session setup.
-    _adapter = adapter  # the same read-only connection as the MCP tools
-
-    from pipeline.fingerprint import resolve_repo_root
-
-    # The repo the changes overlay diffs, found as create_mcp_server finds it (--repo / CODE_INTEL_REPO, the root the
-    # build recorded, then the folder above .code-intel), so a graph stored elsewhere still diffs its own repo.
-    _repo_path = str(resolve_repo_root(db_path, repo_path))
-    _engine = load_search_engine(db_path.parent, resolve_repo_root(db_path, repo_path)) if (db_path.parent / "bm25_index.json").exists() else None
-
     @app.post("/api/mcp")
     async def api_mcp_bridge(req: dict[str, Any]) -> dict[str, Any]:
+        state = follower.get()  # the current revision, the same read-only connection as the MCP tools
+        _adapter = state.adapter
+        _engine = _bridge_engine(state)
         body = req
         method = body.get("method", "")
         params = body.get("params", {})
@@ -807,7 +829,7 @@ def create_serve_app(
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
             elif tool_name == "changes":
                 # The changes overlay: a diff's blast radius as lists (diff_impact's pieces; see changes.py).
-                payload = changes_payload(_adapter, _repo_path, tool_args.get("ref"), tool_args.get("max_depth", 3))
+                payload = changes_payload(_adapter, str(repo_root), tool_args.get("ref"), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]
             elif tool_name == "impact":
                 payload = impact_payload(_adapter, str(tool_args.get("symbol_id", "")), tool_args.get("max_depth", 3))

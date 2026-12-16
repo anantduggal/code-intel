@@ -56,7 +56,7 @@ def cli(db: str, repo: str | None, verbose: bool) -> None:
         )
         sys.exit(1)
 
-    mcp = create_mcp_server(db_path, verbose=verbose, repo_path=repo)
+    mcp = create_mcp_server(Path(db), verbose=verbose, repo_path=repo)  # follows the published revision (hot reload)
     mcp.run(transport="stdio")
 
 
