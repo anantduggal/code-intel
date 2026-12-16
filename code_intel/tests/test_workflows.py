@@ -127,3 +127,51 @@ def test_dogfood_job_builds_and_checks_this_repo() -> None:
     assert "exit $rc" in runs, "the job fails when the check fails"
     checkout = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout"))
     assert checkout.get("with", {}).get("fetch-depth") == 0, "the PR comparison needs the base commit"
+
+
+# Every workflow and composite action, as GitHub reads them. GitHub substitutes `${{ ... }}` in a run script before the
+# shell sees it, comment lines included, and refuses to load a file whose expression is empty or unclosed: the whole
+# workflow or action then fails at load time ("An expression was expected"), on every run, with no step output.
+GITHUB_YAML = sorted(p for ext in ("yml", "yaml") for p in (ROOT / ".github").rglob(f"*.{ext}"))
+_COMMENTED_EXPR = re.compile(r"(?:^|\s)#\s.*\$\{\{")
+_EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+
+
+def expression_problems(text: str) -> list[str]:
+    """The `${{ }}` uses in one workflow or action file that GitHub refuses to load, or that a reader would misread."""
+    problems = [
+        f"line {n}: an expression inside a comment is still evaluated"
+        for n, line in enumerate(text.splitlines(), 1)
+        if _COMMENTED_EXPR.search(line)
+    ]
+    exprs = _EXPR.findall(text)
+    problems += [f"an empty expression ${{{{{e}}}}}" for e in exprs if not e.strip()]
+    if text.count("${{") != len(exprs):
+        problems.append(f"{text.count('${{') - len(exprs)} unclosed ${{{{")
+    return problems
+
+
+def test_github_yaml_files_are_found() -> None:
+    names = {p.relative_to(ROOT).as_posix() for p in GITHUB_YAML}
+    assert {".github/workflows/test.yml", ".github/actions/code-intel-pr/action.yml"} <= names, names
+
+
+@pytest.mark.parametrize("path", GITHUB_YAML, ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_every_expression_loads(path: Path) -> None:
+    problems = expression_problems(path.read_text(encoding="utf-8"))
+    assert not problems, f"{path.relative_to(ROOT)}: {problems}. Name the expression in words in comments ('an inline expression')."
+
+
+@pytest.mark.parametrize(
+    ("text", "found"),
+    [
+        ("run: |\n  # Through env, not ${{ }} in the script\n  echo hi\n", 2),  # the bug that stopped every PR report
+        ("run: |\n  # pass it as ${{ inputs.x }}, not inline\n", 1),
+        ("# top-level YAML comment with ${{ github.sha }}\non: push\n", 1),
+        ("run: echo ${{  }}\n", 1),
+        ("run: echo ${{ inputs.x\n", 1),
+        ('run: echo "PR #${{ github.event.number }}" ${{ inputs.a }}\nkey: x-${{ runner.os }}  # cached per OS\n', 0),
+    ],
+)
+def test_expression_problems_are_caught(text: str, found: int) -> None:
+    assert len(expression_problems(text)) == found, expression_problems(text)
