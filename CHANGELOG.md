@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- **Module pages say why each change was made.** The history on a `code-intel docs` page gives each change its PR,
+  issues and the reason its message states, by the `why` tool's rules. Mechanical commits are left out, and the
+  commit that added the module is named when the full history was read. Each cited commit is a `history` fact
+  that `eval/docs_facts.py` grades against git (design decision 0090).
 - **One file per design decision.** The decisions index table and the site nav are built from the records
   (`tools/docs_hooks.py`, a MkDocs hook). A record that extends, refines or supersedes an older one is named on the
   older record's page automatically.
