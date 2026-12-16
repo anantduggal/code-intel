@@ -1,6 +1,7 @@
 """Parity is on rendered answers, including cutoffs, order and depth-limit warnings."""
 
 import asyncio
+from unittest.mock import patch
 
 import pytest
 
@@ -109,3 +110,33 @@ def test_projection_failure_keeps_database_reads(tmp_path, monkeypatch):
 
         monkeypatch.setattr(db, "read_columns", unavailable)
         assert serving_graph(db) is db
+
+
+def test_impact_visits_skip_large_fields_until_explicit_lookup(tmp_path):
+    graph = KnowledgeGraph()
+    graph.add_node(Node("seed", "seed", NodeKind.FUNCTION, "a.py"))
+    graph.add_node(Node("test", "test", NodeKind.FUNCTION, "test.py", 19, is_test=True, source="large body", docstring="large docs"))
+    graph.add_edge(Edge("test", "seed", EdgeType.CALLS, 0.75))
+    with KuzuAdapter(tmp_path / "graph.db") as db:
+        db.init_db()
+        db.bulk_load(graph)
+        snap = ServingGraph(db)
+        with patch.object(snap, "_row", side_effect=AssertionError("impact requested a full row")):
+            assert snap.more_callers(["seed"], set())
+            assert snap.dependents(["seed"], {"CALLS": 0.5}) == [
+                {
+                    "id": "test",
+                    "name": "test",
+                    "kind": "Function",
+                    "file_path": "test.py",
+                    "start_line": 19,
+                    "target_id": "seed",
+                    "via": "CALLS",
+                    "is_test": True,
+                    "confidence": 0.375,
+                }
+            ]
+            assert snap.callees(["test"]) == [("seed", "seed", "Function", "a.py", None, 0.75)]
+        assert snap.find_node("test") == db.find_node("test")
+        assert snap.find_node("seed") == db.find_node("seed")
+        assert snap.dependents(["seed"], {"CALLS": 1.0})[0]["is_test"] is True
