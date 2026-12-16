@@ -21,7 +21,12 @@ def skill_text(s: Skill) -> str:
 
 
 def test_every_skill_has_an_index_line_and_every_index_line_a_skill() -> None:
-    assert {s.name for s in SKILLS} == set(WHEN)
+    assert {s.name for s in SKILLS} == set(WHEN)  # a skill whose front matter is not valid YAML drops out here
+
+
+def test_front_matter_is_read_as_yaml_so_a_bad_one_is_caught() -> None:
+    assert front_matter("---\nname: a\ndescription: x - y\n---\nbody") == {"name": "a", "description": "x - y"}
+    assert front_matter("---\nname: a\ndescription: finds X: who calls it\n---\nbody") == {}
 
 
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda s: s.name)

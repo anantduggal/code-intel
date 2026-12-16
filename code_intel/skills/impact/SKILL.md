@@ -1,9 +1,11 @@
 ---
 name: code-intel-impact
-description: What breaks if a function, method or class changes - its callers one, two or three levels up (the blast radius) and the tests that reach it. Use before editing a function, when asked "what could this change affect", "what depends on X", or "which tests should I run for X". Graph first, then every level checked against a word search so nothing the graph cannot resolve is lost.
+description: Finds what breaks if a function, method or class changes - its callers one, two or three levels up (the blast radius) and the tests that reach it. Use it before editing a function, and whenever asked what a change could affect, what depends on X, or which tests to run for X. Takes the graph's levels, then checks each level against a word search so nothing the graph cannot resolve is lost.
 ---
 
 # Impact of changing X: who is affected, level by level, and which tests to run
+
+**Rule:** check every level with `code-intel sites`; `impact` alone is a lower bound.
 
 The graph walks callers level by level in one call. But a caller it could not resolve is also missing from every
 level above it, and a call inside a nested function is credited to the outer function. So: take the graph's levels,
@@ -32,10 +34,10 @@ then check each level with `code-intel sites`, which joins the graph with a word
 - Zero callers at level 1 for a public name: not "nothing breaks". See the strings and references sections, and
   look for registration (decorators, entry points, URL routes, plug-in tables).
 
-## Not allowed
-- Answering from `impact` alone. Its list is a lower bound wherever `sites` has open lines.
-- Stopping at level 1 when the question asks for two levels.
-- Listing the outer def for a call in a nested function.
+## Do this (each fixes a measured loss)
+- Answer from `impact` plus the `sites` checks: `impact` alone is a lower bound wherever `sites` has open lines.
+- Go to the depth the question asks for: two levels means level 2 as well.
+- Credit a call inside a nested function to the nested def.
 
 ## Before you answer (gate)
 - [ ] `sites` ran on X and on every level-1 caller.

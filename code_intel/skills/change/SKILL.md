@@ -1,9 +1,11 @@
 ---
 name: code-intel-change
-description: Find everything a cross-cutting change must touch - removing a feature flag, dropping a deprecated function, class or parameter, renaming or migrating an API, removing a dead feature or endpoint, bumping a dependency with breaking changes, or changing a config key or env var. Lists every code, test, config and doc site, plus the code the change leaves dead, so no call site is left behind.
+description: Finds everything a cross-cutting change must touch - removing a feature flag, dropping a deprecated function, class or parameter, renaming or migrating an API, removing a dead feature or endpoint, a breaking dependency bump, or changing a config key or env var. Use it before making such a change or when asked to list its sites. Lists every code, test, config and doc site, plus the code the change leaves dead, so no call site is left behind.
 ---
 
 # A change that must reach every site: enumerate, decide each, repeat until nothing new
+
+**Rule:** run `code-intel sites` on every handle of the thing (symbol, aliases, string keys, wrappers), decide every hit, and repeat on the code the change makes dead until a round adds nothing.
 
 A missed call site is a bug left in the code. Grep finds names but not aliases or calls it cannot tell apart; the
 graph finds resolved calls but not strings, config or docs. Use both, decide every hit, and repeat for the code

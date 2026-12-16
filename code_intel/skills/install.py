@@ -24,6 +24,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from code_intel.agent.setup import apply_text_block
 
 MARKER = "<!-- managed by `code-intel setup --skills`; rewritten on every run -->"
@@ -61,16 +63,14 @@ class Skill:
 
 
 def front_matter(text: str) -> dict[str, str]:
-    """``name`` / ``description`` from a SKILL.md front matter (one ``key: value`` per line)."""
+    """A SKILL.md's front matter, read as YAML the way agents read it; ``{}`` when it is missing or not valid YAML
+    (an agent would then load the skill with no name or description, so the pack must not ship it)."""
     m = _FRONT.match(text)
-    if not m:
+    try:
+        data = yaml.safe_load(m.group(1)) if m else None
+    except yaml.YAMLError:
         return {}
-    out: dict[str, str] = {}
-    for line in m.group(1).splitlines():
-        key, sep, value = line.partition(":")
-        if sep and key.strip() and not key.startswith(" "):
-            out[key.strip()] = value.strip()
-    return out
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
 
 
 def pack() -> list[Skill]:
@@ -147,18 +147,19 @@ def index_block(skills: list[Skill], skills_dir: str) -> str:
     """The always-loaded block: three rules, then which procedure file to read for which question."""
     lines = [
         BLOCK_START,
-        "## Code questions: read the procedure first",
+        "## Code questions: run the procedure, then answer",
         "",
-        "For these questions, Read the procedure file and follow its steps before answering. Its `code-intel` commands are read-only.",
+        "Before answering any of these, Read the procedure file named and follow its steps. Its `code-intel` commands are read-only.",
         "",
     ]
     for s in skills:
         lines.append(f"- {WHEN.get(s.name, s.description)}: `{skills_dir}/{s.name}/SKILL.md`")
     lines += [
         "",
-        'Rules: (1) a graph list is a lower bound until `code-intel sites` shows `Open: 0`; never answer "all '
-        'callers" from the graph or from grep alone. (2) A call inside a nested function belongs to the nested '
-        "function. (3) Literal text (an error message, a string, a config key in one file): plain Grep.",
+        "Rules: (1) Run `code-intel sites X` before calling any list of X's callers complete, and call it complete "
+        "only when it prints `Open: 0` or you have decided every open line. (2) Credit a call inside a nested function "
+        "to the nested function. (3) Find literal text (an error message, a string, a config key) with plain Grep. "
+        "(4) When the graph, grep and the source disagree, the source file wins: report each disagreement.",
         BLOCK_END,
     ]
     return "\n".join(lines) + "\n"
