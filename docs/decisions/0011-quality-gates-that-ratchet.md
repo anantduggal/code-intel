@@ -64,7 +64,7 @@ every one of them would then rebase onto a conflict.
   with its dead-code deletions not yet committed). Layer 1 of the incremental update differed from the full build by
   4 stale nodes (3 functions, 1 constant): the deleted symbols stayed in the graph because the edits were not
   committed.
-- While this change waited in the merge queue, each batch that merged ahead of it (#14-#28) needed a small fix-up under
+- While this change waited in the merge queue, each batch that merged ahead of it (#14 onward) needed a small fix-up under
   the same rules, and none changed behaviour. One example was B007 in the Rust plug-in: two unused loop names were renamed with
   a leading underscore after checking that each later loop binds the name again.
 
