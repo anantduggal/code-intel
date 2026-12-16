@@ -41,7 +41,7 @@ _SECTION_KEYS: dict[str, frozenset[str]] = {
     "exclude": frozenset({"patterns"}),
     "include": frozenset({"patterns"}),
     "languages": frozenset({"enabled", "disabled"}),
-    "dead_code": frozenset({"alive_decorators", "alive_patterns"}),
+    "dead_code": frozenset({"roots", "alive_decorators", "alive_patterns"}),  # pipeline/dead_code.py _dead_code_config
     "entry_points": frozenset({"metadata_decorators", "decorators"}),
     "coupling": frozenset({"bot_author_patterns"}),
     "community": frozenset({"strip_prefixes"}),

@@ -52,6 +52,26 @@ An unknown argument (`paths=`), include tag, language or kind is an error (`isEr
 the bad value. Before this change it was dropped silently, and the call answered as if the argument had not been
 passed.
 
+## Code reached without a call
+
+Some live code is reached by no call and no plain read of its name. code-intel keeps these alive:
+- functions registered by an in-repo decorator that stores what it decorates (`REGISTRY[name] = fn`,
+  `HOOKS.append(fn)`);
+- names read inside f-string interpolations (`f"{PREFIX}-tag"`);
+- methods reached by `getattr` with a literal prefix (`getattr(self, "_handle_" + kind)` keeps every `_handle_*`).
+
+Anything else (plug-ins loaded by path, third-party hook decorators, names used from templates) can be declared in
+`.code-intel.toml`:
+
+```toml
+[dead_code]
+roots = ["app/plugins/*.py:*", "export_*"]   # name, qualified name, or path:qualname globs
+alive_decorators = ["@hookimpl", "@app.task"]
+```
+
+`[tool.code-intel.dead-code]` in `pyproject.toml` (`ignore-names`, `ignore-decorators`) and vulture's
+`[tool.vulture]` settings are read too.
+
 ## How good is it?
 It is measured by independent oracles under `eval/dead/` (see its README), never by code-intel's own graph:
 - **Deletion oracle (precision):** delete the symbol in a temp worktree, then compile, run pyflakes, import every

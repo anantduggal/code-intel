@@ -1038,6 +1038,36 @@ _ASV_HOOKS = frozenset({"setup", "teardown", "setup_cache"})
 
 
 def _dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
+    """(root / ignore-name globs, decorator globs) that keep symbols alive.
+
+    Read from ``[dead_code]`` in ``.code-intel.toml`` (``roots``, ``alive_patterns``, ``alive_decorators``) plus
+    ``[tool.code-intel.dead-code]`` in pyproject.toml, else ``[tool.vulture]``. A name glob matches the bare name,
+    the qualified name, or ``path:qualname`` (``app/plugins/*.py:*``, ``app/tasks.py:send_*``).
+    """
+    names, decorators = _pyproject_dead_code_config(repo_path)
+    toml_file = repo_path / ".code-intel.toml"
+    if toml_file.is_file():
+        try:
+            import tomllib
+
+            section = tomllib.loads(toml_file.read_text(encoding="utf-8")).get("dead_code", {})
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not read %s: %s", toml_file, exc)
+            section = {}
+        if isinstance(section, dict):
+            for key in ("roots", "alive_patterns"):
+                names += [x for x in _as_str_list(section.get(key)) if x not in names]
+            decorators += [x for x in _as_str_list(section.get("alive_decorators")) if x not in decorators]
+    return names, decorators
+
+
+def _as_str_list(value: object) -> list[str]:
+    if value is None:
+        return []
+    return [x for x in (value if isinstance(value, list) else [value]) if isinstance(x, str)]
+
+
+def _pyproject_dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
     """(ignore_names, ignore_decorators) globs from ``[tool.code-intel.dead-code]``, else ``[tool.vulture]``."""
     pyproject = repo_path / "pyproject.toml"
     if not pyproject.is_file():
@@ -1055,8 +1085,7 @@ def _dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
     else:
         vulture = tool.get("vulture", {})
         names, decorators = vulture.get("ignore_names", []), vulture.get("ignore_decorators", [])
-    as_list = lambda v: [x for x in (v if isinstance(v, list) else [v]) if isinstance(x, str)]  # noqa: E731
-    return as_list(names), as_list(decorators)
+    return _as_str_list(names), _as_str_list(decorators)
 
 
 def _asv_benchmark_dir(repo_path: Path) -> str | None:
@@ -1084,9 +1113,14 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
     ignore_names, ignore_decorators = _dead_code_config(repo_path)
     for nid, node in symbol_by_id.items():
         bare = node.name.rsplit(".", 1)[-1]
+        qual = nid.rsplit(":", 2)[1] if nid.count(":") >= 2 else (node.qualified_name or node.name)
         for pattern in ignore_names:
-            if fnmatch.fnmatchcase(bare, pattern) or fnmatch.fnmatchcase(node.qualified_name or "", pattern):
-                roots[nid] = f"alive_whitelist: ignore-names pattern '{pattern}'"
+            if (
+                fnmatch.fnmatchcase(bare, pattern)
+                or fnmatch.fnmatchcase(node.qualified_name or "", pattern)
+                or (":" in pattern and fnmatch.fnmatchcase(f"{node.file_path}:{qual}", pattern))
+            ):
+                roots[nid] = f"alive_whitelist: ignore-names / root pattern '{pattern}'"
                 break
         else:
             for dec in node.decorators or ():
