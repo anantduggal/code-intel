@@ -25,12 +25,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult
 from mcp.server.transport_security import TransportSecuritySettings
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.extras import MissingExtraError, has_module
 from code_intel.mcp.resources import register_resources
+from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -285,15 +287,20 @@ def register_tools(
             mode=effective_mode, fallback=fallback, scope=scope, prefiltered=search_engine.can_filter, query=query,
         )
 
-    @mcp.tool(description=SEARCH_DESCRIPTION)
-    async def search(query: str, top_k: int = 10, kinds: list[str] | None = None, include_tests: bool = True) -> str:
+    # Core tools: plain-text answers, and CallToolResult(isError=True) with a status when they cannot answer.
+    # structured_output=False: no output schema (smaller tools/list, and error results pass through unchanged).
+
+    @mcp.tool(description=SEARCH_DESCRIPTION, structured_output=False)
+    async def search(
+        query: str, top_k: int = 10, kinds: list[str] | None = None, include_tests: bool = True
+    ) -> str | CallToolResult:
         if search_engine is None:
-            return staleness_header + "Search index not available. Run `code-intel build` first."
+            return tool_error(Status.NO_INDEX, "Search index not available. Run `code-intel build` first.")
         mode = "hybrid" if embeddings_available else "bm25"
         try:
             results = search_engine.search(query, top_k=top_k, mode=mode, include_tests=include_tests, kinds=kinds)
         except ValueError as exc:
-            return staleness_header + str(exc)
+            return tool_error(Status.BAD_INPUT, str(exc))
         return format_query_results(
             results, None, staleness_header + search_engine.notice, include_hints=False,
             prefiltered=search_engine.can_filter, query=query,
@@ -302,27 +309,32 @@ def register_tools(
     def _resolve(symbol_id: str) -> Resolution:
         return resolve_symbol(symbol_id, adapter, search_engine.symbols if search_engine is not None else None)
 
-    @mcp.tool(description=CALLERS_DESCRIPTION)
-    async def callers(symbol_id: str) -> str:
+    def _unresolved(r: Resolution) -> CallToolResult:
+        if r.candidates:
+            return tool_error(Status.AMBIGUOUS, r.message, candidates=r.candidates[:20], total_candidates=len(r.candidates))
+        return tool_error(Status.NOT_FOUND, r.message)
+
+    @mcp.tool(description=CALLERS_DESCRIPTION, structured_output=False)
+    async def callers(symbol_id: str) -> str | CallToolResult:
         r = _resolve(symbol_id)
         if r.node_id is None:
-            return staleness_header + r.message
+            return _unresolved(r)
         return r.message + format_callers(r.node_id, adapter, staleness_header)
 
-    @mcp.tool(description=CONTEXT_DESCRIPTION)
-    async def context(symbol_id: str, include: list[str] | None = None) -> str:
+    @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
+    async def context(symbol_id: str, include: list[str] | None = None) -> str | CallToolResult:
         r = _resolve(symbol_id)
         if r.node_id is None:
-            return staleness_header + r.message
+            return _unresolved(r)
         return r.message + format_context(
             r.node_id, adapter, staleness_header, include_hints=False, include=include or ["callers", "callees"]
         )
 
-    @mcp.tool(description=IMPACT_DESCRIPTION)
-    async def impact(symbol_id: str, max_depth: int = 3, include: list[str] | None = None) -> str:
+    @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
+    async def impact(symbol_id: str, max_depth: int = 3, include: list[str] | None = None) -> str | CallToolResult:
         r = _resolve(symbol_id)
         if r.node_id is None:
-            return staleness_header + r.message
+            return _unresolved(r)
         return r.message + format_impact_answer(
             r.node_id, adapter, max_depth, staleness_header,
             symbols=search_engine.symbols if search_engine is not None else None, include=include,
@@ -421,9 +433,15 @@ def register_tools(
         f"Edge types: {', '.join(e.value for e in EdgeType)}"
     )
 
-    @mcp.tool(description=cypher_description(_cypher_schema))
-    async def cypher(query: str) -> str:
-        return format_cypher(adapter, query, staleness_header, include_hints=False)
+    @mcp.tool(description=cypher_description(_cypher_schema), structured_output=False)
+    async def cypher(query: str) -> str | CallToolResult:
+        reason = validate_read_query(query)
+        if reason is not None:
+            return tool_error(Status.REJECTED, f"Query rejected: {reason}. Only read-only queries run here.", reason=reason)
+        out = format_cypher(adapter, query, staleness_header, include_hints=False)
+        if "**Query error:**" in out:
+            return tool_error(Status.BAD_INPUT, out)
+        return out
 
     # -- Register intent tools (graceful degradation if the key or the 'intent' extra is missing) --
     intent_tools, intent_reason = _intent_tools_status()

@@ -10,6 +10,8 @@ import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
+from mcp.types import CallToolResult
+
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
@@ -17,6 +19,13 @@ from code_intel.models import Node
 from code_intel.mcp.tools.cypher import format_cypher, validate_read_query
 
 LOCAL = "http://127.0.0.1:8000"
+
+
+def _content(out):
+    """Content blocks of a call_tool reply: a CallToolResult (errors), or (content, structured) / content."""
+    if isinstance(out, CallToolResult):
+        return out.content
+    return out[0] if isinstance(out, tuple) else out
 
 
 @pytest.fixture()
@@ -128,7 +137,7 @@ def test_servers_open_the_database_read_only(db):
 
     mcp = create_mcp_server(db)
     out = asyncio.run(mcp.call_tool("cypher", {"query": "MATCH (n:CodeNode) SET n.docstring = 'pwned' RETURN n.id"}))
-    text = "".join(getattr(c, "text", "") for c in (out[0] if isinstance(out, tuple) else out))
+    text = "".join(getattr(c, "text", "") for c in _content(out))
     assert "Query rejected" in text
     adapter = KuzuAdapter(db)
     adapter.init_db(read_only=True)
