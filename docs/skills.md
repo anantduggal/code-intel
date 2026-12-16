@@ -7,12 +7,14 @@ agent procedures that use both, and a command that joins them.
 
 ```console
 $ code-intel setup --agents claude,codex --skills
-write     .claude/skills/code-intel-call-sites/SKILL.md
+created   .mcp.json
+...                                                  (setup's own lines first)
+created   .claude/skills/code-intel-call-sites/SKILL.md
 ...
-write     CLAUDE.md
-write     .agents/skills/code-intel-call-sites/SKILL.md
+updated   CLAUDE.md
+created   .agents/skills/code-intel-call-sites/SKILL.md
 ...
-write     AGENTS.md
+updated   AGENTS.md
 ```
 
 ## What is installed
@@ -79,20 +81,24 @@ outside git). Every hit lands in exactly one class:
 
 | Class | Meaning |
 |---|---|
-| calls-target | the graph resolves the call on this line to the symbol |
+| calls-target | the graph resolves the call on this line to the symbol (or this def's call of it on the same receiver) |
 | calls-other | the graph resolves it to a different symbol with the same name, which is named |
-| unresolved-call | it looks like a call and the graph has no edge for it: read the line |
-| decorator | `@name` |
+| unresolved-call | a call or a decoration the graph has no edge for: read the line |
+| decorator | `@name`, resolved by the graph to the symbol |
 | reference | a use that is not a call (passed, assigned, an attribute) |
 | name-string | a string literal that is exactly the name (`getattr`, a registry, a config key) |
 | import, definition | an import or re-export; a `def` / `class` of the name |
 | text | prose in a string or a comment |
-| unindexed | a file the graph does not parse (docs, config, another language) |
-| graph-only | an edge into the symbol from a def where no searched name appears (an alias, a dynamic call) |
+| unindexed | a file in a language the graph does not parse (docs, config) |
+| graph-only | an edge into the symbol from a def with no code use of a searched name (an alias, a dynamic call) |
 
 A Python hit is credited to its innermost def, read from the source, so a call inside a nested function names
 `outer.inner`. Import aliases (`import x as y`) are searched too. The last line gives the number of open lines
 (unresolved calls, references, name strings and graph-only edges). Only `Open: 0` calls the caller list complete.
+
+A use is closed only when the graph or the text settles it. A code file the graph lacks (written since the build, or
+excluded from it) is read as code, so its uses are open, and a note names it. A module-level caller is listed as
+`path:<module>`.
 
 Options: `--tests` lists hits in test files. `--alias NAME` also searches another name. `--name` searches a plain
 word with no graph symbol (a flag, a config key). `--json` prints machine-readable output. `--limit N` sets the lines
