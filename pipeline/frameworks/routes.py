@@ -9,7 +9,9 @@ several shapes (an optional group, an alternation); :func:`regex_forms` lists th
 
 from __future__ import annotations
 
+import importlib
 import re
+from typing import Any
 
 _ANGLE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")  # <int:pk> / <pk>
 # :id / :id? / :id(\\d+) (Express) / :id{[0-9]+} (Hono): the name stays, a pattern after it goes
@@ -141,11 +143,16 @@ def finish(p: str) -> str:
 # resolver that serves them reads them. The textual rewrite it replaces left regex syntax in 126 of the 914 paths
 # found in Django 5.1.4 (its reverse() tests): "(?:foo|bar)(\w+)/" became "/(:foo|bar){param}/". The parser is
 # private (re._parser, Python 3.11+); any failure falls back to fragment(), and the Django plug-in marks the route.
-try:
-    from re import _constants as _rc
-    from re import _parser as _rp
-except ImportError:  # pragma: no cover - a Python without the private parser
-    _rp = _rc = None
+def _private_re(name: str) -> Any:
+    """``re._parser`` / ``re._constants`` (private, so not in the type stubs); None on a Python without them."""
+    try:
+        return importlib.import_module(f"re.{name}")
+    except ImportError:  # pragma: no cover - a Python without the private parser
+        return None
+
+
+_rp: Any = _private_re("_parser")
+_rc: Any = _private_re("_constants")
 
 WILDCARD = "{param}"  # a value the route matches but does not name (an unnamed group, \d+, .*, [a-z])
 FORMS_LIMIT = 4
@@ -223,7 +230,7 @@ class _RegexWalk:
             return [_W, ""] if lo == 0 else [_W]
         n = max(lo, 1)
         full = [f * n if len(f) * n <= _MAX_LITERAL else _W for f in forms]
-        return _dedup(full + [""]) if lo == 0 else _dedup(full)
+        return _dedup([*full, ""]) if lo == 0 else _dedup(full)
 
 
 def _dedup(forms) -> list[str]:

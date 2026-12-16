@@ -337,10 +337,12 @@ def test_django_regex_routes_compose_piece_by_piece(tmp_path: Path) -> None:
     assert got[("ANY", "/shops/{shop}/list/{page}/")] == got[("ANY", "/shops/{shop}/list/")] == {f"{v}:page:Function"}
     assert got[("ANY", "/inc{pk}/")] == {f"{v}:code:Function"}  # no "/" between "^inc" and its route
     node = graph.get_node("endpoint:ANY:/shops/{shop}/{pk}/edit/")
-    assert node.metadata["raw_path"] == "/shops/<int:shop>/(?P<pk>[0-9]+)/(?:edit|update)/$"
-    assert "regex" not in node.metadata
+    assert node is not None
+    meta = node.metadata or {}
+    assert meta["raw_path"] == "/shops/<int:shop>/(?P<pk>[0-9]+)/(?:edit|update)/$"
+    assert "regex" not in meta
     unread = [n for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT and "broken" in n.name]
-    assert [n.metadata.get("regex") for n in unread] == ["unparsed"]  # an invalid regex: kept, and marked
+    assert [(n.metadata or {}).get("regex") for n in unread] == ["unparsed"]  # an invalid regex: kept, and marked
 
 
 def test_class_views_serve_the_verbs_their_in_repo_bases_define(tmp_path: Path) -> None:
