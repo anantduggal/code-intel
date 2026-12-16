@@ -1,0 +1,85 @@
+"""The oracle grades a real deletion, even when the detector missed the declaration."""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from eval.dead.polyglot.declarations import Claim, locate, mentions
+from eval.dead.polyglot.deletion import Checks, grade
+
+
+@pytest.mark.parametrize(
+    ("file", "source", "line", "name", "expected"),
+    [
+        ("ui.tsx", "/* π */ export const Cart = () => <div/>;\nconst value = 1", 1, "Cart", "/* π */ \nconst value = 1"),
+        ("shop.ts", "@Injectable()\nexport class Shop {}\nexport const other = 2", 1, "Shop", "\nexport const other = 2"),
+        ("shop.ts", "class Shop { @Get()\norder() {} }", 2, "order", "class Shop {  }"),
+        ("cart.go", "package shop\nfunc (c Cart) add() {}\nfunc keep() {}", 2, "add", "package shop\n\nfunc keep() {}"),
+        ("Shop.java", "class Shop { void add() {}\nprivate void add(int n) {} }", 2, "add", "class Shop { void add() {}\n }"),
+    ],
+)
+def test_deletes_only_the_named_declaration(file: str, source: str, line: int, name: str, expected: str) -> None:
+    data = source.encode()
+    symbol = locate(Claim(file, line, name), data)
+    assert symbol is not None
+    assert (data[: symbol.start] + data[symbol.end :]).decode() == expected
+
+
+def test_ambiguous_or_partial_deletions_are_unmapped() -> None:
+    assert locate(Claim("value.ts", 1, "a"), b"export const a=1, b=2;") is None
+    assert locate(Claim("Shop.java", 1, "add"), b"class Shop { void add() {} void add(int n) {} }") is None
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source"),
+    [
+        (".go", "package shop\nvar key = `Cart`"),
+        (".ts", "const key = 'Cart'"),
+        (".java", 'class Shop { String key = "Cart"; }'),
+        (".yaml", "handler: Cart"),
+    ],
+)
+def test_possible_reflection_is_evidence(tmp_path: Path, suffix: str, source: str) -> None:
+    path = tmp_path / ("source" + suffix)
+    path.write_text(source)
+    assert mentions(path, "Cart")
+    assert not mentions(path, "Car")
+
+
+def _checks(*, library: bool = False) -> Checks:
+    # A compiler and a test stand-in with distinct failure modes. A reused workspace fails on the marker.
+    compile_step = "from pathlib import Path; Path('marker').touch(exist_ok=False); assert 'required' in Path('src.ts').read_text()"
+    test_step = "from pathlib import Path; assert 'covered' in Path('src.ts').read_text()"
+    return Checks(((sys.executable, "-c", compile_step),), (sys.executable, "-c", test_step), library=library)
+
+
+def test_verdicts_depend_on_clean_build_tests_and_string_references(tmp_path: Path) -> None:
+    path = tmp_path / "src.ts"
+    names = ["required", "covered", "spare", "registered"]
+    source = "".join(f"export function {name}() {{}}\n" for name in names)
+    path.write_text(source)
+    (tmp_path / "config.yaml").write_text("handler: registered")
+    claims = [Claim("src.ts", line, name) for line, name in enumerate(names, 1)]
+    result = list(grade(tmp_path, claims, _checks()))
+    assert [row.label for row in result] == ["alive", "alive", "dead", "unsure"]
+    assert path.read_text() == source
+    assert not (tmp_path / "marker").exists()
+    assert next(grade(tmp_path, [claims[2]], _checks(library=True))).label == "unused_export"
+
+
+def test_failure_before_any_deletion_invalidates_the_experiment(tmp_path: Path) -> None:
+    (tmp_path / "src.ts").write_text("function spare() {}")
+    with pytest.raises(RuntimeError, match="Baseline failed"):
+        list(grade(tmp_path, [Claim("src.ts", 1, "spare")], _checks()))
+
+
+def test_external_symlink_cannot_be_edited(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = tmp_path / "outer.ts"
+    target.write_text("function spare() {}")
+    (root / "src.ts").symlink_to(target)
+    with pytest.raises(ValueError, match="External symlink"):
+        list(grade(root, [Claim("src.ts", 1, "spare")], _checks()))
+    assert target.read_text() == "function spare() {}"
