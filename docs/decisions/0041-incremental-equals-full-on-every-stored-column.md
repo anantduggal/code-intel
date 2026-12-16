@@ -56,7 +56,7 @@ only contract it can rely on.
   `code-intel check --db INC --baseline FULL --repo REPO --strict`:
   - 17/39 equal at the base (`d5d1d2c`);
   - 37/39 on main at `b341218` (the gate's replay; Layer 1 alone 39/39);
-  - 39/39 under the every-column check at lane/fresh `b6d4c4a`, Layer 2 included.
+  - 39/39 under the every-column check with the fixes this record ships, Layer 2 included.
 - The every-column check found a bug the attribute check could not see: an emptied metadata dict stored as `"{}"`
   where a full build stores NULL (a Folder whose files stopped being all dead). The fix ships with this record.
 - Differential test (shop fixture): every step must pass every-column strict. The steps cover:

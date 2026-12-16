@@ -27,7 +27,7 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 @dataclass
 class _Session:
-    trees: dict[tuple[bytes, Language], Tree] = field(default_factory=dict)
+    trees: dict[tuple[bytes, Language | None], Tree] = field(default_factory=dict)
     hits: int = 0
     misses: int = 0
 

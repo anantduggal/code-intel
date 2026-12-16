@@ -33,6 +33,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.changes import changes_payload
 from code_intel.extras import MissingExtraError, has_module
+from code_intel.freshness.revisions import resolve_graph
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -41,6 +42,7 @@ from code_intel.mcp.descriptions import (
     SEARCH_DESCRIPTION,
 )
 from code_intel.mcp.envelope import Status, ref_error, tool_error
+from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
@@ -64,8 +66,6 @@ from code_intel.mcp.tools.list_features import register_list_features_tool
 from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
-from code_intel.freshness.revisions import resolve_graph
-from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query

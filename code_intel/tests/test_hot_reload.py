@@ -11,8 +11,21 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.freshness.revisions import CURRENT_FILE, RevisionStore, resolve_graph
-from code_intel.mcp.graph_state import GraphFollower, GraphState
+from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.tests.differential import INITIAL_FILES, Repo
+
+
+def _follower(mcp: object) -> GraphFollower:
+    """The follower behind a server built without a shared adapter (create_mcp_server's hot-reload path)."""
+    assert isinstance(mcp, FollowingFastMCP)
+    return mcp.graph_follower
+
+
+def _current_rev(db: Path) -> str:
+    cur = RevisionStore(db.parent).current()
+    assert cur is not None
+    return cur.rev
+
 
 DISCOUNT = "def apply_discount(total):\n    return total\n"
 
@@ -58,7 +71,7 @@ def test_server_picks_up_a_new_revision_without_restart(tmp_path: Path) -> None:
     db = tmp_path / ".code-intel" / "graph.db"
     _build(repo, db)
     mcp = create_mcp_server(db)
-    first = mcp.graph_follower.get()
+    first = _follower(mcp).get()
     assert "apply_discount" not in _names(mcp) and "Cart" in _names(mcp)
 
     repo.write("shop/cart/discount.py", DISCOUNT)
@@ -68,9 +81,9 @@ def test_server_picks_up_a_new_revision_without_restart(tmp_path: Path) -> None:
     assert "apply_discount" in _names(mcp)
     found = _call(mcp, "search", {"query": "apply_discount"})  # the 5-tool surface's search
     assert "apply_discount" in found and "shop/cart/discount.py" in found, found  # search indexes reloaded too
-    state = mcp.graph_follower.get()
-    assert state.rev == RevisionStore(db.parent).current().rev != first.rev
-    assert state.db_path == resolve_graph(db) and mcp.graph_follower.reloads == 1
+    state = _follower(mcp).get()
+    assert state.rev == _current_rev(db) != first.rev
+    assert state.db_path == resolve_graph(db) and _follower(mcp).reloads == 1
     # a request already holding the old state still reads its revision
     old = {row[0] for row in first.adapter.query("MATCH (n:CodeNode) RETURN n.name")}
     assert "apply_discount" not in old and "Cart" in old
@@ -88,7 +101,7 @@ def test_unchanged_current_does_not_reload(tmp_path: Path) -> None:
 
     follower = GraphFollower(db, load)
     states = {id(follower.get()) for _ in range(50)}
-    assert len(states) == 1 and loads == [RevisionStore(db.parent).current().rev]
+    assert len(states) == 1 and loads == [_current_rev(db)]
 
 
 def test_a_revision_that_fails_to_load_keeps_the_old_one(tmp_path: Path) -> None:
@@ -98,7 +111,7 @@ def test_a_revision_that_fails_to_load_keeps_the_old_one(tmp_path: Path) -> None
     db = tmp_path / ".code-intel" / "graph.db"
     _build(repo, db)
     mcp = create_mcp_server(db)
-    good = mcp.graph_follower.get().rev
+    good = _follower(mcp).get().rev
 
     # Point CURRENT at a revision whose database is missing (a torn copy, a deleted dir).
     store = RevisionStore(db.parent)
@@ -107,7 +120,7 @@ def test_a_revision_that_fails_to_load_keeps_the_old_one(tmp_path: Path) -> None
     (db.parent / CURRENT_FILE).write_text(json.dumps(record))
 
     assert "Cart" in _names(mcp)  # still serving the last good revision
-    assert mcp.graph_follower.get().rev == good and mcp.graph_follower.reloads == 0
+    assert _follower(mcp).get().rev == good and _follower(mcp).reloads == 0
 
     repo.write("shop/cart/discount.py", DISCOUNT)
     repo.commit("add discount")
@@ -130,11 +143,11 @@ def test_server_on_a_legacy_layout_moves_to_the_first_revision(tmp_path: Path) -
     (db.parent / CURRENT_FILE).unlink()
 
     mcp = create_mcp_server(db)
-    assert mcp.graph_follower.get().rev is None and "Cart" in _names(mcp)
+    assert _follower(mcp).get().rev is None and "Cart" in _names(mcp)
     repo.write("shop/cart/discount.py", DISCOUNT)
     repo.commit("add discount")
     _build(repo, db, "--incremental")
-    assert "apply_discount" in _names(mcp) and mcp.graph_follower.get().rev is not None
+    assert "apply_discount" in _names(mcp) and _follower(mcp).get().rev is not None
 
 
 def test_http_server_health_and_bridge_follow_the_revision(tmp_path: Path) -> None:
@@ -145,13 +158,16 @@ def test_http_server_health_and_bridge_follow_the_revision(tmp_path: Path) -> No
     repo = _shop(tmp_path)
     db = tmp_path / ".code-intel" / "graph.db"
     _build(repo, db)
-    count = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": "cypher", "arguments": {"query": "MATCH (n:CodeNode) WHERE n.name = 'apply_discount' RETURN count(n) AS c"}}}
-    search = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-              "params": {"name": "query", "arguments": {"query": "apply_discount"}}}
+    count = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "cypher", "arguments": {"query": "MATCH (n:CodeNode) WHERE n.name = 'apply_discount' RETURN count(n) AS c"}},
+    }
+    search = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "query", "arguments": {"query": "apply_discount"}}}
     with TestClient(create_serve_app(db), base_url="http://localhost") as client:
         rev1 = client.get("/health").json()["revision"]
-        assert rev1 == RevisionStore(db.parent).current().rev
+        assert rev1 == _current_rev(db)
         assert json.loads(client.post("/api/mcp", json=count).json()["result"]["content"][0]["text"]) == [{"c": 0}]
 
         repo.write("shop/cart/discount.py", DISCOUNT)
@@ -159,7 +175,7 @@ def test_http_server_health_and_bridge_follow_the_revision(tmp_path: Path) -> No
         _build(repo, db, "--incremental")
 
         rev2 = client.get("/health").json()["revision"]
-        assert rev2 != rev1 and rev2 == RevisionStore(db.parent).current().rev
+        assert rev2 != rev1 and rev2 == _current_rev(db)
         assert json.loads(client.post("/api/mcp", json=count).json()["result"]["content"][0]["text"]) == [{"c": 1}]
         hits = json.loads(client.post("/api/mcp", json=search).json()["result"]["content"][0]["text"])
         assert any(h["node_id"].startswith("shop/cart/discount.py:apply_discount") for h in hits)

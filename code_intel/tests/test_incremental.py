@@ -17,6 +17,13 @@ from code_intel.models import Edge, Node
 from pipeline.fingerprint import ChangedFileSet
 from pipeline.symbol_table import SymbolTable
 
+
+def _get(graph: KnowledgeGraph, node_id: str) -> Node:
+    """``graph.get_node`` for a node the test knows exists."""
+    node = graph.get_node(node_id)
+    assert node is not None, node_id
+    return node
+
 # ---------------------------------------------------------------------------
 # Test helpers
 # ---------------------------------------------------------------------------
@@ -1022,22 +1029,22 @@ class TestGlobalStagesRecomputed:
     def test_clear_layer2_removes_derived_state(self) -> None:
         g = KnowledgeGraph()
         g.add_node(_make_node("a.py:f:Function", name="f", kind=NodeKind.FUNCTION, file_path="a.py"))
-        g.get_node("a.py:f:Function").metadata = {"dead_status": "dead", "alive_reason": "x", "is_pydantic": False}
+        _get(g, "a.py:f:Function").metadata = {"dead_status": "dead", "alive_reason": "x", "is_pydantic": False}
         g.add_node(_make_node("community:0:Community", name="cart", kind=NodeKind.COMMUNITY, file_path=""))
         g.add_node(_make_node("process:p:Process", name="p", kind=NodeKind.PROCESS, file_path=""))
         g.add_edge(Edge("a.py:f:Function", "community:0:Community", EdgeType.MEMBER_OF))
         g.add_edge(Edge("a.py:f:Function", "process:p:Process", EdgeType.STEP_IN_PROCESS))
         assert g.clear_layer2() == (2, 2)
         assert g.node_count == 1 and g.edge_count == 0
-        assert g.get_node("a.py:f:Function").metadata == {"is_pydantic": False}
+        assert _get(g, "a.py:f:Function").metadata == {"is_pydantic": False}
 
     def test_clear_layer2_restores_none_where_layer2_created_the_metadata(self) -> None:
         """A Folder gets metadata only from the dead-code rollup; once cleared it is stored as a full build stores it."""
         g = KnowledgeGraph()
         g.add_node(_make_node("shop:shop:Folder", name="shop", kind=NodeKind.FOLDER, file_path="shop"))
-        g.get_node("shop:shop:Folder").metadata = {"dead_status": "dead", "dead_reason": "all files dead"}
+        _get(g, "shop:shop:Folder").metadata = {"dead_status": "dead", "dead_reason": "all files dead"}
         g.clear_layer2()
-        assert g.get_node("shop:shop:Folder").metadata is None
+        assert _get(g, "shop:shop:Folder").metadata is None
 
 
 # ---------------------------------------------------------------------------

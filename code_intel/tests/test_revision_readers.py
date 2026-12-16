@@ -23,20 +23,9 @@ from code_intel.tests.differential import Repo, build
 FILES = {
     "shop/__init__.py": "",
     "shop/orders.py": (
-        "def order_total(items):\n"
-        "    return sum(price(item) for item in items)\n"
-        "\n"
-        "\n"
-        "def price(item):\n"
-        "    return item * 2\n"
+        "def order_total(items):\n    return sum(price(item) for item in items)\n\n\ndef price(item):\n    return item * 2\n"
     ),
-    "shop/checkout.py": (
-        "from shop.orders import order_total\n"
-        "\n"
-        "\n"
-        "def checkout(items):\n"
-        "    return order_total(items)\n"
-    ),
+    "shop/checkout.py": ("from shop.orders import order_total\n\n\ndef checkout(items):\n    return order_total(items)\n"),
 }
 
 
@@ -86,8 +75,9 @@ def test_read_command_follows_current(published, args, takes_repo):
 
 def test_docs_follows_current(published, tmp_path):
     repo, db = published
-    res = CliRunner().invoke(cli, ["docs", "--repo", str(repo.path), "--db", str(db), "--out", str(tmp_path / "docs")],
-                             catch_exceptions=False)
+    res = CliRunner().invoke(
+        cli, ["docs", "--repo", str(repo.path), "--db", str(db), "--out", str(tmp_path / "docs")], catch_exceptions=False
+    )
     assert res.exit_code == 0, res.output
     assert (tmp_path / "docs" / "index.md").exists()
 

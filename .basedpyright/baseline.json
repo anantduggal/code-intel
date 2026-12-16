@@ -206,14 +206,6 @@
         ],
         "./code_intel/db.py": [
             {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 9,
-                    "endColumn": 35,
-                    "lineCount": 1
-                }
-            },
-            {
                 "code": "reportReturnType",
                 "range": {
                     "startColumn": 15,
@@ -1584,16 +1576,6 @@
                 }
             }
         ],
-        "./code_intel/tests/test_server_config.py": [
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 41,
-                    "endColumn": 50,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./code_intel/tests/test_serving_graph.py": [
             {
                 "code": "reportArgumentType",
@@ -2352,14 +2334,6 @@
                 "range": {
                     "startColumn": 19,
                     "endColumn": 24,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 9,
-                    "endColumn": 39,
                     "lineCount": 1
                 }
             }
@@ -3867,14 +3841,6 @@
             }
         ],
         "./search/build.py": [
-            {
-                "code": "reportMissingImports",
-                "range": {
-                    "startColumn": 9,
-                    "endColumn": 35,
-                    "lineCount": 1
-                }
-            },
             {
                 "code": "reportOptionalMemberAccess",
                 "range": {

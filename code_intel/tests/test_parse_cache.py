@@ -50,8 +50,7 @@ def _graph_fingerprint(db: Path) -> tuple[Counter, Counter]:
     g = load(db)
     nodes = Counter((n.id, n.kind, n.file_path, n.start_line, n.end_line) for n in g.iter_nodes())
     edges = Counter(
-        (e.source_id, e.target_id, e.type, round(e.confidence, 3), (e.metadata or {}).get("resolution_tier"))
-        for e in g.iter_edges()
+        (e.source_id, e.target_id, e.type, round(e.confidence, 3), (e.metadata or {}).get("resolution_tier")) for e in g.iter_edges()
     )
     return nodes, edges
 

@@ -189,7 +189,7 @@ def _step_non_source_edited(repo: Repo) -> None:
     repo.write(_WORKFLOW, "name: tests\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n")
 
 
-# Steps named dirty_* are left uncommitted: agents query a live working tree (ci-codequality 01:25).
+# Steps named dirty_* are left uncommitted: agents query a live working tree, not only the last commit.
 def _step_dirty_delete_function(repo: Repo) -> None:
     """Delete a function (and its call) in a file no earlier step touched, without committing."""
     repo.write("shop/checkout/receipt.py", "from shop.invoice.render import render_invoice\n\nRECEIPT_VERSION = 1\n")
@@ -275,8 +275,8 @@ class StepResult:
     full: KnowledgeGraph
     tracked: set[str]
     incremental_path_taken: bool
-    incremental_search: "SearchSidecars"
-    full_search: "SearchSidecars"
+    incremental_search: SearchSidecars
+    full_search: SearchSidecars
     db_diff: str = ""  # the databases themselves (incremental builds patch a copy): "" when every row is equal
     db_patched: bool = False  # the incremental build patched the database in place (not a full rewrite)
     diff: Layer1Diff = field(init=False)
@@ -300,7 +300,7 @@ class SearchSidecars:
     text_reprs: dict[str, str]
     bm25_doc_ids: list[str]
 
-    def diff(self, full: "SearchSidecars") -> dict[str, list[str]]:
+    def diff(self, full: SearchSidecars) -> dict[str, list[str]]:
         """Differences vs a full build: missing / stale / changed text, BM25 doc ID set."""
         inc_k, full_k = set(self.text_reprs), set(full.text_reprs)
         return {

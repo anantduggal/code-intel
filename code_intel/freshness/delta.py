@@ -33,9 +33,25 @@ STORAGE_FORMAT = 1
 
 
 def _node_row(n: Node) -> int:
-    return hash((n.name, n.kind, n.file_path, n.start_line, n.end_line, n.docstring, n.size_bytes, n.line_count,
-                 n.qualified_name, repr(n.decorators), n.parameters, n.is_async, n.is_test, n.source,
-                 repr(n.metadata)))
+    return hash(
+        (
+            n.name,
+            n.kind,
+            n.file_path,
+            n.start_line,
+            n.end_line,
+            n.docstring,
+            n.size_bytes,
+            n.line_count,
+            n.qualified_name,
+            repr(n.decorators),
+            n.parameters,
+            n.is_async,
+            n.is_test,
+            n.source,
+            repr(n.metadata),
+        )
+    )
 
 
 def _edge_row(e: Edge) -> int:
@@ -109,15 +125,18 @@ class StorageDelta:
 
     @property
     def empty(self) -> bool:
-        return not self.full and not (self.nodes_upsert or self.nodes_delete or self.edges_upsert
-                                      or self.edges_delete or self.search_dirty or self.search_delete)
+        return not self.full and not (
+            self.nodes_upsert or self.nodes_delete or self.edges_upsert or self.edges_delete or self.search_dirty or self.search_delete
+        )
 
     def summary(self) -> str:
         if self.full:
             return "full rewrite"
-        return (f"nodes +{len(self.nodes_upsert)}/-{len(self.nodes_delete)}, "
-                f"edges +{len(self.edges_upsert)}/-{len(self.edges_delete)}, "
-                f"search docs {len(self.search_dirty)} regenerate/{len(self.search_delete)} delete")
+        return (
+            f"nodes +{len(self.nodes_upsert)}/-{len(self.nodes_delete)}, "
+            f"edges +{len(self.edges_upsert)}/-{len(self.edges_delete)}, "
+            f"search docs {len(self.search_dirty)} regenerate/{len(self.search_delete)} delete"
+        )
 
 
 def compute_storage_delta(

@@ -62,9 +62,9 @@ def test_crash_before_publish_keeps_current_and_gc_cleans_up(tmp_path: Path) -> 
     store = RevisionStore(tmp_path / ".code-intel")
     first = _publish(store, "1" * 40, "one")
     store.stage()  # a build that died before publish
-    assert store.current().path == first
+    assert (cur := store.current()) is not None and cur.path == first
     assert store.gc() and not [p for p in store.graphs.iterdir() if p.name.startswith(".staging-")]
-    assert store.current().path == first
+    assert (cur := store.current()) is not None and cur.path == first
 
 
 def test_gc_keeps_newest_and_never_current(tmp_path: Path) -> None:
