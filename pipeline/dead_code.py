@@ -117,9 +117,31 @@ def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
     return None
 
 
+# Test files by layout, in every language: Python (tests/, test_*.py, *_test.py), Go (*_test.go), JS / TS (*.test.ts,
+# *.spec.tsx, __tests__/, test/). Why: the rule knew only Python's layout, so a TS function called only by its
+# spec file looked alive instead of "only reachable through test files".
+_TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?|__tests__|spec|specs)/"
+    r"|(^|/)test_[^/]*\.py$"
+    r"|_test\.(py|go)$"
+    r"|\.(test|spec)\.[cm]?[jt]sx?$"
+)
+
+
+def is_test_path(file_path: str) -> bool:
+    """True when *file_path* is test code by its location or name (see ``_TEST_PATH_RE``)."""
+    return bool(_TEST_PATH_RE.search(file_path))
+
+
+def _in_test_code(node: Node) -> bool:
+    """``is_test`` from the parser, else (languages whose parser does not set it, such as TS) the file's path.
+    Python keeps the parser's answer alone, so its results do not change."""
+    return node.is_test is True or (not node.file_path.endswith(".py") and is_test_path(node.file_path))
+
+
 def _classify_test(node: Node, graph: KnowledgeGraph) -> str | None:
     """DEAD-007: Test functions and fixtures are alive."""
-    if node.is_test is True:
+    if _in_test_code(node):
         return "alive_test: test function"
     return None
 
@@ -1331,6 +1353,50 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
     return roots
 
 
+_MARKER_FACTORIES = frozenset({"HookimplMarker", "HookspecMarker"})
+
+
+def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
+    """Functions decorated by a module-level name bound to a plugin marker: ``impl = pluggy.HookimplMarker("shop")``.
+
+    Why: the marker's name is the project's choice, so no pattern on the decorator text finds `@impl` (a planted
+    pluggy control was confirmed dead with `@hookimpl` patterns in place). The binding says what it is.
+    """
+    markers: dict[str, str] = {}
+    for node in graph.iter_nodes():
+        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+            continue
+        try:
+            text = (repo_path / node.file_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "Marker(" not in text:
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            continue
+        for stmt in tree.body:
+            if not (isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)):
+                continue
+            func = stmt.value.func
+            head = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if head in _MARKER_FACTORIES:
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        markers.setdefault(target.id, f"{head} at {node.file_path}:{stmt.lineno}")
+    if not markers:
+        return {}
+    roots: dict[str, str] = {}
+    for nid, node in symbol_by_id.items():
+        for dec in node.decorators or ():
+            head = dec.lstrip("@").split("(", 1)[0].strip().rsplit(".", 1)[-1]
+            if head in markers:
+                roots[nid] = f"alive_plugin: @{head} is a {markers[head]}"
+                break
+    return roots
+
+
 def _export_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[str, str]:
     """Symbols a module explicitly exports: ``__all__`` entries and ``import X as X`` re-exports (PEP 484)."""
     roots: dict[str, str] = {}
@@ -1598,6 +1664,8 @@ def detect_dead_code(
         alive_reasons.setdefault(nid, reason)
     for nid, reason in _registry_decorator_roots(symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
+    for nid, reason in _marker_decorator_roots(graph, symbol_by_id, repo_path).items():
+        alive_reasons.setdefault(nid, reason)
 
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks)
     from pipeline.frameworks.stage import framework_alive_roots
@@ -1639,7 +1707,7 @@ def detect_dead_code(
     # 6. Suspected detection
     test_node_ids: set[str] = set()
     for node in graph.iter_nodes():
-        if node.is_test is True or "/test_" in node.file_path or "/tests/" in node.file_path:
+        if _in_test_code(node) or "/test_" in node.file_path or "/tests/" in node.file_path:
             test_node_ids.add(node.id)
 
     suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids)

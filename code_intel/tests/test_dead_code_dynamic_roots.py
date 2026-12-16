@@ -145,3 +145,54 @@ def test_roots_and_decorators_from_code_intel_toml(tmp_path: Path) -> None:
     assert _status(graph, "shop/report.py:export_csv:Function") == "alive"
     assert _status(graph, "shop/report.py:on_refund:Function") == "alive"
     assert _status(graph, "shop/report.py:_old_report:Function") == "dead"
+
+
+def test_third_party_framework_registries_keep_handlers_alive(tmp_path: Path) -> None:
+    # the framework calls these; no call or read in the repo reaches them
+    source = (
+        "from flask import Blueprint\n"
+        "import pluggy\n"
+        "from django import template\n"
+        "from celery import Celery\n\n"
+        "bp = Blueprint('orders', __name__)\n"
+        "hookimpl = pluggy.HookimplMarker('shop')\n"
+        "register = template.Library()\n"
+        "worker = Celery('shop')\n\n\n"
+        "@bp.get('/orders')\ndef list_orders():\n    return []\n\n\n"
+        "@bp.errorhandler(404)\ndef order_missing(error):\n    return 'missing'\n\n\n"
+        "@hookimpl\ndef shop_configure(config):\n    return config\n\n\n"
+        "@register.filter\ndef money(value):\n    return value\n\n\n"
+        "@worker.task\ndef send_invoice(order_id):\n    return order_id\n\n\n"
+        "def _unused_helper():\n    return 1\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/_hooks.py": source})
+    for name in ("list_orders", "order_missing", "shop_configure", "money", "send_invoice"):
+        assert _status(graph, f"shop/_hooks.py:{name}:Function") == "alive", name
+    assert _status(graph, "shop/_hooks.py:_unused_helper:Function") == "dead"
+
+
+def test_pytest_hooks_in_conftest_are_alive(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {"tests/conftest.py": "def pytest_configure(config):\n    config.addinivalue_line('markers', 'slow')\n"},
+    )
+    assert _status(graph, "tests/conftest.py:pytest_configure:Function") == "alive"
+
+
+def test_a_plugin_marker_under_any_name_registers(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/markers.py": "import pluggy\n\nimpl = pluggy.HookimplMarker('shop')\n",
+            "shop/_plugin.py": "from shop.markers import impl\n\n\n@impl\ndef shop_ready(config):\n    return config\n",
+        },
+    )
+    assert _status(graph, "shop/_plugin.py:shop_ready:Function") == "alive"
+    assert "HookimplMarker at shop/markers.py:3" in _reason(graph, "shop/_plugin.py:shop_ready:Function")
+
+
+def test_mock_patch_is_not_a_route(tmp_path: Path) -> None:
+    # `patch` is an HTTP verb, but mock.patch takes a dotted target, not a path
+    source = "from unittest import mock\n\n\n@mock.patch('shop.orders.now')\ndef _old_check(now):\n    return now\n"
+    graph = build_python_graph(tmp_path, {"shop/_checks.py": source})
+    assert _status(graph, "shop/_checks.py:_old_check:Function") == "dead"
