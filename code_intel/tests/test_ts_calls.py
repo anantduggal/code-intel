@@ -334,6 +334,7 @@ def test_truth_scorer(tmp_path: Path, built) -> None:
     assert main(["--graph", str(db.parent), "--truth", str(truth)]) == 0
 
 
+
 def test_truth_scorer_judges_only_edges_whose_caller_the_truth_covers() -> None:
     """With `--under`, the truth lists only the calls made from those packages, but it names callee files in other
     packages too. An edge between two of those callee files was judged anyway, and the truth has no row for it: on
@@ -358,3 +359,64 @@ def test_truth_scorer_judges_only_edges_whose_caller_the_truth_covers() -> None:
     scoped = score(g, rows, "frontend/", caller_scope=lambda p: p.startswith("web/"))
     assert scoped["fn_precision"]["hit"] == 1 and scoped["fn_precision"]["n"] == 1
     assert scoped["fn_recall"] == unscoped["fn_recall"]
+
+# -- F7: JSX tags and hooks bind in the file's scope, never to the first definition of the name ----------------------
+
+_TWO_APPS = {
+    "package.json": '{"name": "shop-examples", "private": true}\n',
+    "examples/cart/src/index.tsx": """
+        export function Post() {
+          return <li />;
+        }
+        export function App() {
+          return <ul><Post /></ul>;
+        }
+    """,
+    "examples/orders/src/posts.tsx": """
+        export function Post() {
+          return <p />;
+        }
+        export function useOrders() {
+          return 1;
+        }
+    """,
+    "examples/orders/src/page.tsx": """
+        import { Post, useOrders } from "./posts";
+        export function Page() {
+          useOrders();
+          return <Post />;
+        }
+    """,
+    "examples/checkout/src/hooks.ts": """
+        export function useOrders() {
+          return 2;
+        }
+    """,
+}
+
+
+def test_jsx_and_hooks_bind_in_file_scope_not_to_the_first_name_match(tmp_path: Path) -> None:
+    """On TanStack query, main linked 82 of 262 resolved RENDERS edges (and 165 of 290 USES_HOOK) to a component or
+    hook of the same name in another app: the import resolver's name pick took the first definition. The binding
+    table must win: a local declaration, else the import, else no edge."""
+    be = tmp_path / "be"
+    be.mkdir()
+    (be / "keep.py").write_text("x = 1\n")
+    _git_repo(be)
+    fe = tmp_path / "examples"
+    _write(fe, _TWO_APPS)
+    _git_repo(fe)
+    db = tmp_path / "out" / "graph.db"
+    _build(be, fe, db)
+    g = load_graph(db.parent)
+    picks = set()
+    for e in g.iter_edges():
+        if e.type in (EdgeType.RENDERS, EdgeType.USES_HOOK, EdgeType.CALLS):
+            s, t = g.get_node(e.source_id), g.get_node(e.target_id)
+            if s is not None and t is not None:
+                picks.add((s.file_path.removeprefix("frontend/"), s.name, t.file_path.removeprefix("frontend/"), t.name))
+    assert ("examples/cart/src/index.tsx", "App", "examples/cart/src/index.tsx", "Post") in picks  # the local Post
+    assert ("examples/orders/src/page.tsx", "Page", "examples/orders/src/posts.tsx", "Post") in picks  # the imported one
+    assert ("examples/orders/src/page.tsx", "Page", "examples/orders/src/posts.tsx", "useOrders") in picks
+    wrong = {p for p in picks if p[3] in ("Post", "useOrders") and p[0].split("/")[1] != p[2].split("/")[1]}
+    assert not wrong, wrong  # nothing crosses into an app the file does not import

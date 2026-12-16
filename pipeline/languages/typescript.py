@@ -11,7 +11,9 @@ class TypeScriptPlugin(BaseLanguagePlugin):
     id = "typescript"
     display_name = "TypeScript / JavaScript"
     extensions = frozenset(_TS_EXTENSIONS)
-    maturity = "L2"
+    # L3: calls inside function bodies are traced (ts_calls.py). Against the TypeScript compiler on TanStack query
+    # v5.62.0: fn->fn recall 0.978 at precision 1.000 (decisions/0050).
+    maturity = "L3"
     grammar_module = "tree_sitter_typescript"
 
     def owns(self, rel_path: str) -> bool:
