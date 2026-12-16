@@ -10,7 +10,9 @@ question: 'If the behaviour of `ClientMixin._follow_redirect` (defined in `djang
 answer_spec: List the affected functions and methods as path:QualifiedName.
 scoring:
   metric: f1_at_k
-  k: 10
+  # k >= |truth| (18): at k 10, F1@k uses recall over all 18, so a perfect 18-item answer scored 0.71 in every arm
+  # and every run of full2, full2-ts and full2-base (diagnose_misses: 8 of 8 misses 'rank: beyond k')
+  k: 20
 truth:
   items:
   - django/test/client.py:Client._handle_redirects

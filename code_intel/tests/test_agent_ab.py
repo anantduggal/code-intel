@@ -351,10 +351,9 @@ def test_placebo_replies_validate_against_output_schema(tmp_path):
     async def go():
         params = StdioServerParameters(command=sys.executable, args=[str(AB / "placebo_server.py"), "--specs",
                                                                      str(specs)])
-        async with stdio_client(params) as (r, w):
-            async with ClientSession(r, w) as s:
-                await s.initialize()
-                return await s.call_tool("context", {}), await s.call_tool("plain", {})
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            return await s.call_tool("context", {}), await s.call_tool("plain", {})
 
     with_schema, plain = asyncio.run(go())
     assert not with_schema.isError, with_schema.content
@@ -425,3 +424,43 @@ def test_report_grep_hook_section():
     assert "## Grep hook (arm G" in md and "Fired on 6 of 6 Grep calls over 3 runs" in md
     assert data["grep_hook"]["chars_per_run_mean"] == pytest.approx(800.0)
     assert data["deltas"]["G-A"]["f1"]["mean"] == pytest.approx(0.3)
+
+
+def test_diagnose_misses_names_the_nested_def_gap(tmp_path):
+    """The miss diagnosis behind the S impact loss (full2-ts): code-intel credited a call inside a nested def to the
+    outer def, the agent copied it, and both the FN (nested) and the FP (outer) must be blamed on the graph. A run
+    with no code-intel call must never blame the graph."""
+    import diagnose_misses as dm
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "m.py").write_text(
+        "def target():\n    return 1\n\n"
+        "def outer():\n    def inner():\n        return target()\n    return inner\n\n"
+        "def direct():\n    return target()\n")
+    idx = dm.RepoIndex(tmp_path)
+    files = run.repo_files(tmp_path)
+    reply = ("## WILL BREAK (2)\n- outer [pkg/m.py:4] (depth: 1, path_confidence: 1.00)\n"
+             "- direct [pkg/m.py:9] (depth: 1, path_confidence: 1.00)\n")
+    raw = tmp_path / "raw.jsonl"
+    events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": run.MCP_PREFIX + "impact", "input": {"symbol": "target"}}]}},
+        # a tool with an outputSchema reaches the agent JSON-wrapped; the parser must read the markdown inside
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": json.dumps({"result": reply})}]}},
+    ]
+    raw.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    task = {"id": "t", "class": "impact", "scoring": {"metric": "f1_at_k", "k": 10},
+            "truth": {"items": ["pkg/m.py:outer.inner", "pkg/m.py:direct"]}}
+    answer = ["pkg/m.py:outer", "pkg/m.py:direct"]
+    row = {"task_id": "t", "arm": "S", "seed": 1, "f1": 0.5, "answer": answer,
+           "score": score_items(answer, task["truth"]["items"], files, k=10)}
+    d = dm.diagnose(row, task, idx, files, raw)
+    assert d["fn"] == [("pkg/m.py:outer.inner", "graph: nested def -> outer (outer)")]
+    assert d["fp"] == [("pkg/m.py:outer", "graph: nested def -> outer (for outer.inner)")]
+    assert d["stopped_early"]  # it answered from the reply and never grepped to check
+
+    raw.write_text("")  # the same answer with no code-intel call: the agent's miss, not the graph's
+    d = dm.diagnose(row, task, idx, files, raw)
+    assert d["fn"] == [("pkg/m.py:outer.inner", "agent: missed (no code-intel call)")]
+    assert d["fp"] == [("pkg/m.py:outer", "agent: added")] and not d["stopped_early"]
