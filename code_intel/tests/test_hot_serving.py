@@ -25,6 +25,35 @@ def test_reverse_closure_matches_live_bfs(tmp_path):
     assert _batch_bfs(db, "a", 1) == single
 
 
+
+def test_hub_answer_includes_a_nested_def_owner_like_the_live_query(tmp_path):
+    from code_intel.tests.graph_fixture import build_python_graph
+
+    graph = build_python_graph(tmp_path / "repo", {
+        "shop/cart.py": "def format_receipt(order):\n    return str(order)\n",
+        "shop/tools.py": (
+            "from shop.cart import format_receipt\n\n\n"
+            "def register_tools(app):\n"
+            "    @app.tool()\n"
+            "    def receipt_tool(order):\n"
+            "        return format_receipt(order)\n"
+            "    return receipt_tool\n\n\n"
+            "def print_receipt(order):\n"
+            "    return format_receipt(order)\n"
+        ),
+    }, dead_code=False)
+    target = "shop/cart.py:format_receipt:Function"
+    db = KuzuAdapter(tmp_path / "graph.db")
+    db.init_db()
+    db.bulk_load(graph)
+    reference = _batch_bfs(db, target, 3)
+    assert "shop/tools.py:register_tools:Function" in {s["id"] for syms in reference.values() for s in syms}
+    save_hubs(graph, tmp_path)
+    db.impact_hubs, db.process_names = load_hubs(tmp_path)
+    assert target in db.impact_hubs
+    for tier, symbols in _batch_bfs(db, target, 3).items():
+        assert sorted(symbols, key=lambda s: s["id"]) == sorted(reference[tier], key=lambda s: s["id"])
+
 def test_query_cache_belongs_to_one_server_and_excludes_literal_search(tmp_path, monkeypatch):
     import asyncio
 
