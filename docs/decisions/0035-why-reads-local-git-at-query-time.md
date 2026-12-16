@@ -1,6 +1,6 @@
 # 0035. `why` reads local git history at query time
 
-**Status:** Accepted (`code-intel why`, `code_intel/advanced/why.py`).
+**Status:** Accepted (`ac7dd61`).
 
 ## Context
 

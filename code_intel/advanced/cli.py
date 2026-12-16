@@ -4,6 +4,8 @@
     code-intel trace shop/api.py:create_order OrderService.place --json
     code-intel span checkout.place_order
     code-intel why Cart.total
+    code-intel tests-for Cart.total
+    code-intel tests-for --diff main...HEAD --command
 """
 
 from __future__ import annotations
@@ -121,7 +123,48 @@ def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s:
         sys.exit(2)
 
 
-COMMANDS = (trace_cmd, span_cmd, why_cmd)
+@click.command("tests-for")
+@click.argument("target", required=False, default="")
+@click.option("--diff", "diff", default=None, metavar="RANGE",
+              help="Select for the code a diff touches, read as `review` reads RANGE: HEAD (uncommitted changes), "
+                   "A (A against the working tree), A..B, or A...B (from the merge base, as a PR shows it)")
+@click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")
+@click.option("--repo", default=None, help="Repository root (default: the folder above .code-intel)")
+@click.option("--tests", "max_tests", default=25, show_default=True, help="Most tests listed")
+@click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
+              help="Answer size cap in tokens")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@click.option("--command", "command_only", is_flag=True, default=False,
+              help="Print only the command(s) that run the selected tests (for scripts and CI)")
+def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_tests: int, token_budget: int,
+                  as_json: bool, command_only: bool) -> None:
+    """Which tests exercise TARGET (a symbol, file or node id), or the code a diff changes (--diff RANGE)?
+
+    Ranked by hop distance: tests that reach it in the graph first (through pytest fixtures too), then tests that
+    hold an object of a class whose method reaches it ("may"), then tests named after it. Prints the pytest,
+    go test, cargo test or vitest command for the closest 25, and for all of them.
+    """
+    from code_intel.advanced.tests_for import format_tests_for, tests_for
+    from search.build import load_source_roots
+
+    if not target and diff is None:
+        raise click.UsageError("give a TARGET or --diff REF")
+    db_path = Path(db)
+    adapter = _open(db)
+    root = Path(repo) if repo else db_path.resolve().parent.parent
+    result = tests_for(adapter, target or None, diff=diff, repo=root, roots=load_source_roots(db_path.parent, root))
+    if as_json:
+        click.echo(json.dumps(result.as_dict(), indent=2))
+    elif command_only:  # every selected test: the safe set for CI
+        for command in result.commands:
+            click.echo(command)
+    else:
+        click.echo(format_tests_for(result, token_budget=token_budget, max_tests=max_tests))
+    if result.error and not result.hits:
+        sys.exit(2)
+
+
+COMMANDS = (trace_cmd, span_cmd, why_cmd, tests_for_cmd)
 
 
 def register_cli(group: click.Group) -> None:
