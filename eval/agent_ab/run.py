@@ -207,19 +207,33 @@ def ensure_ci_ref(cache: Path, ref: str) -> tuple[Path, str]:
     elif len(sha) != 40:
         raise SystemExit("--ci-ref with a remote SRC needs the full 40-character sha")
     root = ensure_source(cache, "ci-under-test", {"sha": sha, "url": src}, {})
-    if not (root / ".venv" / "bin" / "python").exists():
-        print(f"[prep] uv sync code-intel {sha[:12]} (its own lockfile)", flush=True)
-        subprocess.run(["uv", "sync", "--python", "3.12", "--frozen"], cwd=root, check=True)
+    ci_python(root, None)  # its own venv from its own lockfile (one sync path: see ci_python)
     return root, sha[:12]
 
 
+LOCK_STAMP = ".agent-ab-uv-lock.sha1"
+
+
 def ci_python(ci_root: Path, explicit: str | None) -> str:
+    """The interpreter of the code-intel under test, synced to its own uv.lock.
+
+    An existing .venv is re-synced when uv.lock changed since the harness last synced it. Without that check, a venv
+    synced before a dependency landed builds every graph with an ImportError: after main added pyarrow (bulk copy
+    into Kuzu), a week-old .venv failed every B/S/G graph build with "No module named 'pyarrow'". ``--inexact`` keeps
+    packages the lock does not name (a dev overlay's pytest), so a sync never removes a tool someone is using."""
     if explicit:
         return explicit
     venv = ci_root / ".venv" / "bin" / "python"
-    if not venv.exists():
-        print(f"[prep] uv sync in {ci_root}", flush=True)
-        subprocess.run(["uv", "sync", "--python", "3.12", "--frozen"], cwd=ci_root, check=True)
+    lock = ci_root / "uv.lock"
+    stamp = ci_root / ".venv" / LOCK_STAMP
+    want = hashlib.sha1(lock.read_bytes()).hexdigest() if lock.exists() else ""
+    have = stamp.read_text().strip() if stamp.exists() else ""
+    if not venv.exists() or (want and have != want):
+        why = "no .venv" if not venv.exists() else "uv.lock changed since the last sync"
+        print(f"[prep] uv sync in {ci_root} ({why})", flush=True)
+        subprocess.run(["uv", "sync", "--python", "3.12", "--frozen", "--inexact"], cwd=ci_root, check=True)
+        if want:
+            stamp.write_text(want + "\n")
     return str(venv)
 
 
