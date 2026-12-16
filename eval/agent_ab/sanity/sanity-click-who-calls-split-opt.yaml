@@ -5,6 +5,7 @@ repo: click
 class: who-calls
 smoke: true
 tier: sanity
+arms: [B, C, P, S]
 question: 'Before anything else, call the code-intel MCP tool `mcp__codeintel__context` for the symbol `split_opt`, and use
   what it returns. Then answer this question: Which functions or methods directly call `split_opt` (defined in `src/click/parser.py`)?
   Consider the whole repository: library code, tests, examples and docs.'

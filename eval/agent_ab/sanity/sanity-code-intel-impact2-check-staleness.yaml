@@ -4,6 +4,7 @@ id: sanity-code-intel-impact2-check-staleness
 repo: code-intel
 class: impact
 tier: sanity
+arms: [B, C, P, S]
 question: 'Before anything else, call the code-intel MCP tool `mcp__codeintel__impact` for the symbol `check_staleness`,
   and use what it returns. Then answer this question: If the behaviour of `check_staleness` (defined in `code_intel/mcp/staleness.py`)
   changed, which functions and methods in the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`)

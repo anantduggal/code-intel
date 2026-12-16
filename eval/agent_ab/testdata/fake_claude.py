@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """A stand-in for ``claude -p --output-format stream-json`` used by the harness tests: it replays a canned
-transcript. With an MCP server in --mcp-config it makes one code-intel call; it answers with FAKE_ANSWER (JSON)."""
+transcript. With an MCP server in --mcp-config it makes one code-intel call; it answers with FAKE_ANSWER (JSON).
+Like Claude Code, it runs the PostToolUse hooks for Grep in .claude/settings.local.json (the Grep result is
+FAKE_GREP_CONTENT) and, with --include-hook-events, reports each as a hook_response event."""
 import json
 import os
+import subprocess
 import sys
 
 argv = sys.argv[1:]
@@ -29,5 +32,26 @@ ev = [
      "usage": {"input_tokens": 15, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 1000,
                "output_tokens": 80}},
 ]
+grep_input = {"pattern": os.environ.get("FAKE_GREP_PATTERN", "subtotal"), "output_mode": "content"}
+grep_result = {"mode": "content", "content": os.environ.get("FAKE_GREP_CONTENT", ""), "numLines": 1}
+ev[1]["message"]["content"][0]["input"] = grep_input
+hook_evs = []
+settings = os.path.join(os.getcwd(), ".claude", "settings.local.json")
+if os.path.exists(settings) and "project" in ",".join(argv) + "local":
+    with open(settings) as fh:
+        groups = json.load(fh).get("hooks", {}).get("PostToolUse", [])
+    for g in groups:
+        if g.get("matcher") not in ("Grep", "*", "", None):
+            continue
+        for h in g.get("hooks", []):
+            payload = {"tool_name": "Grep", "tool_input": grep_input, "tool_response": grep_result, "cwd": os.getcwd(),
+                       "hook_event_name": "PostToolUse"}
+            p = subprocess.run(h["command"], shell=True, input=json.dumps(payload), capture_output=True, text=True,
+                               env={**os.environ, "CLAUDE_PROJECT_DIR": os.getcwd()}, check=False)
+            hook_evs.append({"type": "system", "subtype": "hook_response", "hook_event": "PostToolUse",
+                             "hook_name": "PostToolUse:Grep", "stdout": p.stdout, "stderr": p.stderr,
+                             "exit_code": p.returncode, "outcome": "success" if p.returncode == 0 else "error"})
+if "--include-hook-events" in argv:
+    ev[3:3] = hook_evs
 for e in ev:
     print(json.dumps(e))

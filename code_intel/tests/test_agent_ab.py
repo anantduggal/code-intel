@@ -237,11 +237,29 @@ def test_tool_search_flag_allows_deferred_mcp_tools():
     assert "ToolSearch" in b[b.index("--allowedTools") + 1].split(",")
 
 
-def test_sanity_tasks_force_one_code_intel_call():
+def test_sanity_tasks_force_one_tool_call():
     tasks = run.load_tasks([str(AB / "sanity" / "*.yaml")])
-    assert len(tasks) >= 2
+    assert len(tasks) >= 3
     for t in tasks:
-        assert t["tier"] == "sanity" and f"mcp__codeintel__{t['sanity_tool']}" in t["question"]
+        assert t["tier"] == "sanity"
+        if t["sanity_tool"] == "Grep":  # the Grep-hook gate: arm G, with arm A as the no-hook control
+            assert t["arms"] == ["A", "G"] and "Grep tool" in t["question"]
+        else:
+            assert t["arms"] == ["B", "C", "P", "S"] and f"mcp__codeintel__{t['sanity_tool']}" in t["question"]
+
+
+def test_sanity_gate_judges_each_arm_on_its_own_tasks():
+    import sanity_check
+
+    grep = {"sanity_tool": "Grep", "seed": 1, "task_id": "t"}
+    mcp = {"sanity_tool": "context", "seed": 1, "task_id": "t"}
+    assert sanity_check.verdict({**grep, "arm": "G", "tool_calls": {"Grep": 1},
+                                 "hook_events": {"PostToolUse": 1}}) == ""
+    assert "did not fire" in sanity_check.verdict({**grep, "arm": "G", "tool_calls": {"Grep": 1}})
+    assert "control" in sanity_check.verdict({**grep, "arm": "A", "hook_events": {"PostToolUse": 1}})
+    assert sanity_check.verdict({**grep, "arm": "A"}) == ""
+    assert sanity_check.verdict({**grep, "arm": "B"}) is None and sanity_check.verdict({**mcp, "arm": "G"}) is None
+    assert "returned an error" in sanity_check.verdict({**mcp, "arm": "P", "used_ci": True, "ci_errors": 1})
 
 
 def test_arm_s_runs_code_intel_setup_in_the_work_dir(tmp_path):
@@ -343,3 +361,67 @@ def test_placebo_replies_validate_against_output_schema(tmp_path):
     assert with_schema.content[0].text == "Symbol not found in the graph."
     assert with_schema.structuredContent == {"result": "Symbol not found in the graph."}
     assert not plain.isError and plain.content[0].text == "No results." and plain.structuredContent is None
+
+
+def test_arm_g_runs_the_grep_hook_from_setup(tmp_path):
+    """Arm G end to end on a tiny repo: graph build, hook index, `code-intel setup --grep-hook --no-mcp`, and the
+    fake agent runs the hook on its Grep: hook log + hook_response event, no MCP server, nothing for arm A."""
+    repo = tmp_path / "shop"
+    (repo / "src" / "shop").mkdir(parents=True)
+    (repo / "src" / "shop" / "cart.py").write_text(
+        "class Cart:\n    def total(self):\n        return self.subtotal()\n\n    def subtotal(self):\n        return 0\n")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com", "FAKE_ANSWER": '["src/shop/cart.py:Cart.total"]',
+           "FAKE_GREP_CONTENT": "src/shop/cart.py:3:        return self.subtotal()\n"}
+    for cmd in (["git", "init", "-q", str(repo)], ["git", "add", "-A"], ["git", "commit", "-q", "-m", "init"]):
+        subprocess.run(cmd, cwd=repo if cmd[1] != "init" else None, check=True, env=env)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, env=env, capture_output=True,
+                         text=True).stdout.strip()
+    fx = tmp_path / "fixtures.yaml"
+    fx.write_text(yaml.safe_dump({"shop": {"url": str(repo), "sha": sha, "describe": "a tiny shop library"}}))
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks" / "t.yaml").write_text(yaml.safe_dump({
+        "id": "shop-who-calls", "repo": "shop", "class": "who-calls", "question": "Who calls Cart.subtotal?",
+        "truth": {"items": ["src/shop/cart.py:Cart.total"], "source": "hand", "evidence": ["x"]}}))
+    out = tmp_path / "out"
+    cmd = [sys.executable, str(AB / "run.py"), "--tasks", str(tmp_path / "tasks" / "*.yaml"), "--fixtures", str(fx),
+           "--arms", "A,G", "--seeds", "1", "--out", str(out), "--cache", str(tmp_path / "cache"),
+           "--claude-bin", str(AB / "testdata" / "fake_claude.py")]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, check=False)
+    assert r.returncode == 0, r.stderr[-2000:] + r.stdout[-2000:]
+    assert "[prep] grep-hook index" in r.stdout
+    rows = {x["arm"]: x for x in map(json.loads, (out / "results.jsonl").read_text().splitlines())}
+    g, a = rows["G"], rows["A"]
+    assert not g.get("harness_error"), g.get("harness_error")
+    assert g["hook_calls"] == 1 and g["hook_annotated"] == 1 and g["hook_failures"] == 0
+    assert g["hook_events"] == {"PostToolUse": 1} and g["hook_errors"] == 0
+    assert g["hook_ctx_chars"] > 0 and not g["used_ci"] and g["mcp_status"] == {}
+    raw = (out / "raw" / "shop-who-calls__G__s1.jsonl").read_text()
+    assert "Cart.total -> calls Cart.subtotal" in raw  # the hook resolved the self. call through the graph
+    assert "hook_calls" not in a and not a.get("hook_events")
+
+
+def test_hook_problem_flags_a_g_run_whose_hook_never_ran():
+    row = {"has_init": True, "tool_calls": {"Grep": 2}, "hook_events": {}, "hook_calls": 0}
+    assert "never ran" in run.hook_problem("G", row)
+    assert run.hook_problem("A", row) == ""
+    assert run.hook_problem("G", {**row, "hook_events": {"PostToolUse": 2}}) == ""
+    assert run.hook_problem("G", {**row, "tool_calls": {"Read": 1}}) == ""
+
+
+def test_report_grep_hook_section():
+    rows = []
+    for i in range(3):
+        for arm in ("A", "G"):
+            g = arm == "G"
+            rows.append({"task_id": f"t{i}", "class": "who-calls", "arm": arm, "seed": 1, "model": "m",
+                         "ci_version": "v", "f1": 0.9 if g else 0.6, "answer_ok": True,
+                         "tokens": {"total_in": 1000, "output": 10}, "num_turns": 3, "first_turn_in": 100,
+                         "n_requests": 2, "used_ci": False, "n_ci_calls": 0, "ci_sequence": [],
+                         "tool_calls": {"Grep": 2}, **({"hook_calls": 2, "hook_annotated": 1, "hook_chars": 800,
+                                                       "hook_ms_p50": 3.0, "hook_ms_max": 9.0} if g else {})})
+    md, data = report.build(rows)
+    assert "## Grep hook (arm G" in md and "Fired on 6 of 6 Grep calls over 3 runs" in md
+    assert data["grep_hook"]["chars_per_run_mean"] == pytest.approx(800.0)
+    assert data["deltas"]["G-A"]["f1"]["mean"] == pytest.approx(0.3)
