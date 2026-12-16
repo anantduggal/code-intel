@@ -134,6 +134,30 @@ def test_why_of_removed_lines_comes_from_the_commit_that_added_them(shop):
                 if f.rule == "description-why"]
 
 
+def _commit_line_then_remove_it(shop, message: str):
+    import subprocess
+
+    _change(shop, "shop/pricing.py", "    return round(value, 2)", "    value = value or 0\n    return round(value, 2)")
+    subprocess.run(["git", "commit", "-q", "--amend", "-m", message], cwd=shop.path, check=True, capture_output=True)
+    _change(shop, "shop/pricing.py", "    value = value or 0\n", "")
+    return review(shop.path, "HEAD~1..HEAD")
+
+
+def test_why_quotes_the_reason_the_commit_message_states(shop):
+    # No "fix", no issue number: only the body says why. The why layer's reader finds that sentence.
+    report = _commit_line_then_remove_it(
+        shop, "Default missing prices\n\nFree items arrive with no price, so the value must default to 0 to avoid a "
+              "TypeError in round().")
+    [f] = [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+    assert "must default to 0 to avoid a TypeError" in f.message
+
+
+def test_why_ignores_lines_a_formatter_added(shop):
+    # A reformat moved the lines; it says nothing about why they exist, so it is not cited as their reason.
+    report = _commit_line_then_remove_it(shop, "style: run black (fix #7)")
+    assert not [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+
+
 # ── through the commands ─────────────────────────────────────────────────────
 
 
