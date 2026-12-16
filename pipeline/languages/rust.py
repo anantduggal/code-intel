@@ -255,7 +255,8 @@ class _RepoState:
     # workspace methods on types outside it (`impl SinkError for io::Error`): self type's last segment -> name -> items
     ext_impls: dict[str, dict[str, list[Item]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
     fn_uses: dict[str, list[Use]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> its body's uses
-    fn_macros: dict[str, list[tuple[str, list, bool]]] = field(default_factory=dict)  # name -> (crate root, rules, test)
+    # name -> (crate root, rules, generates a test, row separator of a table macro or None)
+    fn_macros: dict[str, list[tuple[str, list, bool, str | None]]] = field(default_factory=dict)
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -579,6 +580,55 @@ class RustPlugin(BaseLanguagePlugin):
             t = res.resolve(module, trait_path)
             if owner is not None and t is not None and t[0] == "item" and t[1].kind == "trait" and t[1] not in owner.traits:
                 owner.traits.append(t[1])
+        self._heritage(graph, st, res, type_item)
+
+    def _heritage(self, graph, st: _RepoState, res: Resolver, type_item) -> None:
+        """IMPLEMENTS from a type to each workspace trait it implements and from each impl method to the trait's
+        declaration of it; EXTENDS from a trait to its workspace supertraits.
+
+        A call through a generic or `dyn` receiver resolves to the trait's declaration (L3, as rust-analyzer does), so
+        without these edges nothing links `Sink::matched` to the impls a signature change breaks, and an impl method
+        looks uncalled. Impls of std or dependency traits (`Display`, `From`) have no declaration node: no edge."""
+        seen: set[tuple[str, str, EdgeType]] = set()
+
+        def add(src: str | None, dst: str | None, etype: EdgeType) -> None:
+            if src and dst and src != dst and (src, dst, etype) not in seen:
+                seen.add((src, dst, etype))
+                graph.add_edge(Edge(source_id=src, target_id=dst, type=etype, confidence=1.0,
+                                    metadata={"language": "rust", "is_direct": True}))
+
+        traits: dict[tuple, Item | None] = {}
+
+        def trait_of(module: Module, path) -> Item | None:
+            key = (id(module), tuple(path or ()))
+            if key not in traits:
+                t = res.resolve(module, tuple(path), ns="type") if path else None
+                traits[key] = t[1] if t is not None and t[0] == "item" and t[1].kind == "trait" else None
+            return traits[key]
+
+        for module, self_path, trait_path in st.impls:
+            tr = trait_of(module, trait_path)
+            owner = type_item(module, self_path, self_path[-1]) if self_path and tr is not None else None
+            if owner is not None:
+                add(owner.node_id, tr.node_id, EdgeType.IMPLEMENTS)
+        for method_id, module, _self_type, _self_path, trait_path in st.impl_links:
+            tr = trait_of(module, trait_path) if trait_path else None
+            item = st.items.get(method_id)
+            if tr is None or item is None or item.kind != "method":
+                continue
+            decl = next((m for m in tr.members.get(item.name, ()) if m.kind == "method" and m.owner_item is tr), None)
+            if decl is not None:
+                add(method_id, decl.node_id, EdgeType.IMPLEMENTS)
+        for item in st.items.values():
+            if item.kind != "trait" or not item.supertraits:
+                continue
+            for bound in item.supertraits:
+                path = re.sub(r"<.*", "", bound).strip().lstrip("?")
+                if not re.fullmatch(r"(?:\w+::)*\w+", path) or path in ("Sized", "Send", "Sync", "Copy", "Clone"):
+                    continue
+                sup = trait_of(item.module, tuple(path.split("::")))
+                if sup is not None:
+                    add(item.node_id, sup.node_id, EdgeType.EXTENDS)
 
 
 def _normpath(p: str) -> str:

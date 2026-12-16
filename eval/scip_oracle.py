@@ -307,6 +307,74 @@ class Truth:
     call_sites: list[tuple[str, int, str, str]]  # (path, line, caller symbol, callee symbol)
     imports: set[tuple[str, str]]
     notes: Counter
+    # (implementor, trait-side symbol): a type to its trait, an impl method to the trait's declaration of it
+    implementations: set[tuple[str, str]] = field(default_factory=set)
+
+
+_SCIP_TRAIT = 53  # SymbolInformation.Kind.Trait (a struct is 49)
+_IMPL = re.compile(r"impl#\[(?P<self>`[^`]*`|[^\]]*)\]\[(?P<trait>`[^`]*`|[^\]]*)\](?P<rest>.*)$")
+
+
+def _bare(name: str) -> str:
+    """`From<std::io::Error>` -> From; `&'a mut P` -> P; `grep::Sink` -> Sink."""
+    name = re.sub(r"^&(?:'\w+\s+)?(?:mut\s+)?", "", name.strip("`").strip())
+    return re.sub(r"<.*", "", name).rsplit("::", 1)[-1].strip()
+
+
+def _rust_implementations(defs: dict[str, Definition], notes: Counter) -> set[tuple[str, str]]:
+    """Implementation pairs read from rust-analyzer's impl symbols, which name both sides:
+    ``…/impl#[StandardSink][Sink]matched().`` is ``<StandardSink as Sink>::matched``. rust-analyzer's SCIP carries no
+    ``relationships``, so the trait's declaration is the one workspace definition ``…/Sink#matched().`` (the type,
+    ``…/StandardSink#``). A name with several workspace definitions is ambiguous and left out; std and dependency
+    traits have no definition, so they expect no edge."""
+    by_tail: dict[str, list[str]] = defaultdict(list)
+    for sym in defs:
+        if "impl#" in sym:
+            continue
+        tail = sym.rsplit("/", 1)[-1].rsplit(" ", 1)[-1]
+        by_tail[tail].append(sym)
+
+    def is_trait(sym: str) -> bool:
+        return defs[sym].kind == _SCIP_TRAIT
+
+    def one(tail: str, module: str, pkg: str, keep=None) -> str | None:
+        """The definition ending in ``tail``: in the impl's own module first, then its package, then anywhere."""
+        cands = [c for c in by_tail.get(tail, []) if keep is None or keep(c)]
+        for pick in ([c for c in cands if c.startswith(module)], [c for c in cands if c.startswith(pkg)], cands):
+            if len(pick) == 1:
+                return pick[0]
+            if len(pick) > 1:
+                notes["implementation_target_ambiguous"] += 1
+                return None
+        return None
+
+    def trait_method(sym: str) -> bool:  # `…/Sink#matched().` whose owner `…/Sink#` is a trait, not a struct
+        owner = sym[: sym.rindex("#") + 1]
+        return owner in defs and is_trait(owner)
+
+    out: set[tuple[str, str]] = set()
+    seen_types: set[tuple[str, str, str]] = set()
+    for sym in defs:
+        m = _IMPL.search(sym)
+        if m is None:
+            continue
+        module = sym[: sym.find(m.group(0))]
+        pkg = module.rsplit(" ", 1)[0]
+        trait, rest = _bare(m.group("trait")), m.group("rest")
+        if not trait:
+            continue
+        method = re.fullmatch(r"(\w+)\(\)\.", rest)
+        if method:
+            decl = one(f"{trait}#{method.group(1)}().", module, pkg, trait_method)
+            if decl is not None:
+                out.add((sym, decl))
+        key = (module, _bare(m.group("self")), trait)
+        if key not in seen_types:  # once per impl block, whatever it contains (methods, types, nothing)
+            seen_types.add(key)
+            ty, tr = one(f"{key[1]}#", module, pkg, lambda c: not is_trait(c)), one(f"{trait}#", module, pkg, is_trait)
+            if ty is not None and tr is not None:
+                out.add((ty, tr))
+    return out
 
 
 def _line_starts(text: str) -> list[int]:
@@ -416,7 +484,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
             sites.append((doc.path, occ.line, caller, occ.symbol))
     if not any(d.enclosing for d in defs.values()):
         notes["indexer_emits_no_enclosing_range"] += 1
-    return Truth(defs, calls, sites, imports, notes)
+    return Truth(defs, calls, sites, imports, notes, _rust_implementations(defs, notes))
 
 
 # -- language profiles --------------------------------------------------------------------------------------------
@@ -516,6 +584,13 @@ def score(truth: Truth, graph, *, symbol_kinds, def_filter, language: str) -> di
     expected = {(s, t) for s, t in truth.calls if s in sym2node and t in sym2node}
     calls = Score(len(produced & expected), len(expected), len(produced))
 
+    got_impl = set()
+    for e in graph.iter_edges():
+        if e.type == EdgeType.IMPLEMENTS and e.source_id in node2sym and e.target_id in node2sym:
+            got_impl.add((node2sym[e.source_id], node2sym[e.target_id]))
+    want_impl = {(s, t) for s, t in truth.implementations if s in sym2node and t in sym2node}
+    implements = Score(len(got_impl & want_impl), len(want_impl), len(got_impl))
+
     files = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
     got_imports = set()
     for e in graph.iter_edges():
@@ -532,6 +607,7 @@ def score(truth: Truth, graph, *, symbol_kinds, def_filter, language: str) -> di
         "definitions_excluding_cfg_gated_extras": {**defs_active.as_dict(), "cfg_gated_extras": len(gated)},
         "calls": calls.as_dict(),
         "imports": imports.as_dict(),
+        "implements": implements.as_dict(),
         "calls_expected_total": len(truth.calls),
         "calls_expected_between_unmatched_symbols": len(truth.calls) - len(expected),
         "calls_produced_with_unmatched_endpoint": unknown_endpoint,
@@ -545,6 +621,8 @@ def score(truth: Truth, graph, *, symbol_kinds, def_filter, language: str) -> di
             "extra_calls": sorted((sym2node[s], sym2node[t]) for s, t in produced - expected),
             "missed_imports": sorted(want_imports - got_imports),
             "extra_imports": sorted(got_imports - want_imports),
+            "missed_implements": sorted((sym2node[s], sym2node[t]) for s, t in want_impl - got_impl),
+            "extra_implements": sorted((sym2node[s], sym2node[t]) for s, t in got_impl - want_impl),
         },
     }
 

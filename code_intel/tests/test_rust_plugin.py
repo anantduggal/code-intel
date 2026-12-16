@@ -256,6 +256,17 @@ FILES = {
             thing.price()
         }
 
+        /// A supertrait from another crate: EXTENDS crosses the crate boundary.
+        pub trait Audited: Priced + std::fmt::Debug {
+            fn audit(&self) -> u32;
+        }
+
+        impl Audited for Cart {
+            fn audit(&self) -> u32 {
+                0
+            }
+        }
+
         pub fn handle(e: Event, unknown: &dyn std::any::Any) -> u32 {
             let ledger = Ledger::new();
             let owner = Owner::from(String::new());
@@ -547,6 +558,43 @@ def test_dead_code_skips_rust_until_its_roots_are_modelled(built) -> None:
     assert not [n.id for n in rust if n.metadata.get("dead_status") == "dead"]
     unused = _node(g, "crates/cart/src/stray.rs:unreachable:Function")  # no caller, yet not reported
     assert "dead_status" not in unused.metadata or unused.metadata["dead_status"] != "dead"
+
+
+def test_heritage_types_and_methods_to_their_traits(built) -> None:
+    """IMPLEMENTS type -> workspace trait and impl method -> the trait's declaration; EXTENDS trait -> supertrait.
+    Impls of std traits (`Display for Cart`, `From<u32> for Owner`) have no declaration node and make no edge."""
+    _repo, _db, g = built
+    lib, calls_rs = "crates/cart/src/lib.rs", "crates/orders/src/calls.rs"
+    edges = {(e.source_id, e.target_id): e for e in g.iter_edges() if e.type in (EdgeType.IMPLEMENTS, EdgeType.EXTENDS)}
+    expect = {
+        (f"{lib}:Cart:Class", f"{lib}:Priced:Interface"): EdgeType.IMPLEMENTS,
+        (f"{lib}:<Cart as Priced>.price:Method", f"{lib}:Priced.price:Method"): EdgeType.IMPLEMENTS,
+        (f"{lib}:Cart:Class", f"{calls_rs}:Audited:Interface"): EdgeType.IMPLEMENTS,  # impl in another crate
+        (f"{calls_rs}:<Cart as Audited>.audit:Method", f"{calls_rs}:Audited.audit:Method"): EdgeType.IMPLEMENTS,
+        (f"{calls_rs}:Audited:Interface", f"{lib}:Priced:Interface"): EdgeType.EXTENDS,
+    }
+    for pair, etype in expect.items():
+        assert pair in edges and edges[pair].type == etype, pair
+        assert edges[pair].metadata["language"] == "rust"
+    assert set(edges) == set(expect), sorted(set(edges) - set(expect))  # nothing for Display, From or Debug
+    res = CliRunner().invoke(cli, ["impact", f"{lib}:Priced.price:Method", "--db", str(_db), "--json"])
+    assert res.exit_code == 0 and "<Cart as Priced>.price" in res.output  # a signature change reaches the impl
+
+
+def test_scip_implementations_from_impl_symbols() -> None:
+    """rust-analyzer's impl symbols name both sides (`impl#[Cart][Priced]price().`): the oracle pairs them with the
+    workspace trait's declaration, never with a struct that shares the trait's name, and skips std traits."""
+    from collections import Counter
+
+    from eval import scip_oracle as so
+
+    pkg = "rust-analyzer cargo shop 0.1.0 "
+    kinds = {"Priced#": 53, "Priced#price().": 6, "Cart#": 49, "Debug#": 49,
+             "impl#[Cart][Priced]price().": 6, "impl#[Cart][`std::fmt::Debug`]fmt().": 6, "impl#[Cart][Debug]fmt().": 6}
+    defs = {pkg + "lib/" + tail: so.Definition(pkg + "lib/" + tail, "src/lib.rs", 0, "type", kind, tail, None)
+            for tail, kind in kinds.items()}
+    got = {(a.rsplit("/", 1)[-1], b.rsplit("/", 1)[-1]) for a, b in so._rust_implementations(defs, Counter())}
+    assert got == {("impl#[Cart][Priced]price().", "Priced#price()."), ("Cart#", "Priced#")}
 
 
 def test_orphan_file_keeps_a_path_module(built) -> None:
