@@ -25,9 +25,12 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
 2. **F-string reads.** The names in an f-string's `{interpolations}` are reads, nested format specs included. The
    literal text of a string is not.
 3. **getattr by prefix.** `getattr(x, "_handle_" + kind)`, `getattr(x, f"visit_{node.kind}")` and
-   `getattr(x, "do_%s" % cmd)` are stored as a read of `_handle_*` / `visit_*` / `do_*`. Every symbol whose name
-   starts with that prefix is kept alive, with the read recorded as its `dead_gap`. The prefix must be an
-   identifier of at least 2 characters.
+   `hasattr(x, "clean_%s" % name)` are stored as a read of the prefix. The prefix must be an identifier of at
+   least 2 characters. What the read reaches depends on the object:
+   - on `self`, `cls`, `self.__class__` or `type(self)` inside a class: methods with that prefix in the reader's
+     class, its in-repo bases and its in-repo subclasses (a base that dispatches to its subclasses' handlers);
+   - on any other object: every symbol with that prefix.
+   The read is recorded as the symbol's `dead_gap`. `setattr` with a prefix creates names and reads none.
 4. All three go through the same name-read rule as plain reads, so a read inside dead code still does not count.
 
 ## Alternatives
@@ -37,6 +40,10 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
   defines a used decorator.
 - **getattr with a computed name keeps everything alive.** This is safe, but on Django it would empty the confirmed
   tier. The literal prefix bounds the reach.
+- **A prefix reaches every same-prefix symbol in the repo, whatever the object.** The first version did this. On
+  Django (git-history parent 7e8cf74d), `setattr(cls, 'get_%s_display' % name, ...)` kept 79 unrelated `get_*`
+  methods alive, and `getattr(self, '_get_%s_permissions' % x)` in one backend kept 29 `_get_*` methods of other
+  classes alive.
 - **Ask users to whitelist these.** That stays available (`[dead_code] roots`), but the default has to be right on
   code nobody configured.
 

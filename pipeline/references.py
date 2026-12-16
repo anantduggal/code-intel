@@ -3,8 +3,9 @@
 A read is any load of a bare name or an attribute name (``foo``, ``x.foo``), including
 inside f-string interpolations (``f"{foo}"``), a string literal passed to ``getattr``/``hasattr``/``setattr``/``delattr``, an
 ``__all__`` entry, or the original name in ``from m import foo as bar``. A computed
-getattr name with a literal start (``getattr(self, "do_" + cmd)``) is stored as a read
-of ``do_*``: every name with that prefix may be reached.
+getattr/hasattr name with a literal start is stored as a read of ``do_*`` (any object:
+every name with that prefix may be reached) or ``self.do_*`` (``getattr(self, "do_" + cmd)``:
+only the reader's class, its bases and its subclasses).
 Definitions, assignment targets, parameters, keyword-argument names and plain
 imports are not reads.
 
@@ -144,6 +145,20 @@ def _string_prefix(node: Any) -> str | None:
     return None
 
 
+def _is_self(node: Any) -> bool:
+    """``self`` / ``cls`` / ``self.__class__`` / ``type(self)``: getattr on these reaches the reader's own class."""
+    if node.type == "identifier":
+        return _text(node) in ("self", "cls")
+    if node.type == "attribute":
+        obj, attr = node.child_by_field_name("object"), node.child_by_field_name("attribute")
+        return obj is not None and attr is not None and _text(attr) == "__class__" and _is_self(obj)
+    if node.type == "call":
+        fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+        inner = list(args.named_children) if args is not None else []
+        return fn is not None and _text(fn) == "type" and len(inner) == 1 and _is_self(inner[0])
+    return False
+
+
 def _reads(node: Any, store: bool) -> Iterator[tuple[str, int]]:  # noqa: C901 - one dispatch over node types
     t = node.type
     if t == "identifier":
@@ -240,10 +255,11 @@ def _reads(node: Any, store: bool) -> Iterator[tuple[str, int]]:  # noqa: C901 -
                     value = _string_value(positional[1])
                     if value:
                         yield value, _line(positional[1])
-                    else:
+                    elif _text(fn) in ("getattr", "hasattr"):  # setattr with a prefix creates names, reads none
                         prefix = _string_prefix(positional[1])
                         if prefix:
-                            yield prefix + "*", _line(positional[1])
+                            scope = "self." if _is_self(positional[0]) else ""
+                            yield f"{scope}{prefix}*", _line(positional[1])
         if args is not None:
             yield from _call_args(args) if args.type == "argument_list" else _reads(args, store=False)
         return

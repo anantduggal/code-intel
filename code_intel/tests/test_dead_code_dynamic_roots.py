@@ -91,6 +91,39 @@ def test_methods_reached_by_getattr_with_a_prefix_are_alive(tmp_path: Path) -> N
     assert _status(graph, "shop/router.py:Router._archive:Method") == "dead"
 
 
+def test_getattr_on_self_reaches_only_the_class_family(tmp_path: Path) -> None:
+    # the base dispatches on self: a subclass's method is reached, a same-prefix method of an unrelated class is not
+    source = (
+        "class Exporter:\n"
+        "    def run(self, fmt):\n"
+        "        return getattr(self, 'export_' + fmt)()\n\n\n"
+        "class CsvExporter(Exporter):\n"
+        "    def export_csv(self):\n"
+        "        return 'csv'\n\n\n"
+        "class Invoice:\n"
+        "    def export_pdf(self):\n"
+        "        return 'pdf'\n\n\n"
+        "CsvExporter().run('csv')\nInvoice()\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/export.py": source})
+    assert _status(graph, "shop/export.py:CsvExporter.export_csv:Method") == "alive"
+    assert _status(graph, "shop/export.py:Invoice.export_pdf:Method") == "dead"
+
+
+def test_setattr_with_a_prefix_keeps_nothing_alive(tmp_path: Path) -> None:
+    # setattr(cls, "get_%s_display" % name, ...) creates attributes; it reads no existing method
+    source = (
+        "class Field:\n"
+        "    def contribute(self, cls, name):\n"
+        "        setattr(cls, 'get_%s_display' % name, None)\n\n"
+        "    def get_old_display(self):\n"
+        "        return 1\n\n\n"
+        "Field().contribute(object, 'x')\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/fields.py": source})
+    assert _status(graph, "shop/fields.py:Field.get_old_display:Method") == "dead"
+
+
 def test_roots_and_decorators_from_code_intel_toml(tmp_path: Path) -> None:
     # a plug-in folder loaded by path and a third-party hook decorator: nothing in the code reveals either
     (tmp_path / ".code-intel.toml").write_text(

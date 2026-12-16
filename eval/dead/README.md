@@ -100,3 +100,17 @@ What the numbers say:
 - **Planted misses** are nested defs (not modelled yet) and `_UPPER` constants.
 - **Pooled recall is below vulture's** (0.50 against 1.00 and 0.75). vulture also finds module-level variables that
   code-intel does not model: ctypes handles and example-script variables.
+
+### Alive controls (planted, 15 per repo)
+Each control is live code that no call reaches: a registering decorator, a constant read only in an f-string,
+getattr with a computed name, a closure registration, dict dispatch (3 each). A control the confirmed tier flags is
+a false positive. The numbers are the same on click, rich and code-intel.
+
+| tool | registry decorator | f-string read | getattr prefix | closure registration | dict dispatch | flagged |
+|---|---|---|---|---|---|---|
+| ci-main | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 9/15 |
+| ci-lane before ADR 0071 | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 9/15 |
+| ci-lane | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/15 |
+| vulture-60 | 3/3 | 0/3 | 3/3 | 1/3 | 0/3 | 7/15 |
+
+Dead-plant recall stayed at 0.83 when the controls went to 0.
