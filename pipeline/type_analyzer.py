@@ -69,6 +69,8 @@ def analyze_types(
     for node in list(graph.iter_nodes()):  # snapshot: loop creates ExternalModule nodes
         if node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
             continue
+        if not node.file_path.endswith(".py"):  # annotations are read with the Python grammar only
+            continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
         if node.start_line is None or node.end_line is None:
