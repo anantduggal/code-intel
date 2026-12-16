@@ -164,7 +164,11 @@ def format_impact(
         parts.append(f"Tests that reach it: {shown}{more}")
     elif not seed_is_test:
         parts.append("Tests that reach it: none found in the graph")
-    top_files = rank_impact_files(tiers, callees, k=_TOP_FILES_K, exclude_files={seed_file} if seed_file else None)
+    # Callees join the ranked files only for a test seed: for a source seed they lower precision against
+    # the files that reference it (eval/impact_refs.py) and add nothing on co-change (ci-repos-code).
+    top_files = rank_impact_files(
+        tiers, callees if seed_is_test else [], k=_TOP_FILES_K, exclude_files={seed_file} if seed_file else None
+    )
     if top_files:
         parts.append(f"Files most likely to change with it (top {_TOP_FILES_K}): {', '.join(top_files)}")
 

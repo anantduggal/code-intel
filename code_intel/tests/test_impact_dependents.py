@@ -104,3 +104,10 @@ def test_no_dependents_is_never_called_safe(tmp_path) -> None:
     out = format_impact(LONELY, _adapter(tmp_path), 3, "")
     assert "safe" not in out.lower()
     assert "not tracked" in out
+
+
+def test_ranked_files_take_callees_only_for_a_test_seed(tmp_path) -> None:
+    adapter = _adapter(tmp_path)
+    assert "shop/core.py" in format_impact(TEST_TOTAL, adapter, 3, "").split("top 5): ", 1)[1]
+    source_line = format_impact(TOTAL, adapter, 3, "").split("top 5): ", 1)[1].splitlines()[0]
+    assert "shop/money.py" not in source_line  # a callee of a source seed is not ranked in
