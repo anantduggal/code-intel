@@ -36,12 +36,15 @@ def normalize_mount(mount: str) -> str:
 
 @dataclass(frozen=True)
 class RepoMount:
+    """One repository of the workspace: its config, its directory on disk, and its mount in graph paths."""
+
     spec: RepoSpec
     root: Path
     mount: str
 
     @property
     def name(self) -> str:
+        """The repo's name from the config."""
         return self.spec.name
 
 
@@ -59,6 +62,7 @@ class Workspace:
 
     @classmethod
     def from_config(cls, cfg: RepoConfig, check_dirs: bool = True) -> Workspace:
+        """Mount every configured repo (one repo at the root, several at ``<name>/`` unless set) and validate."""
         single = len(cfg.repos) == 1
         mounts = []
         for spec in cfg.repos:
@@ -69,6 +73,7 @@ class Workspace:
         return ws
 
     def validate(self, check_dirs: bool = True, strict_root: bool = True) -> None:
+        """Raise ConfigError for two root mounts, nested mounts, missing directories or (strict) a root-repo name clash."""
         roots = [r for r in self.repos if r.mount == ""]
         if len(roots) > 1:
             raise ConfigError(f"only one repo can be mounted at the root: {', '.join(r.name for r in roots)}")
@@ -94,9 +99,11 @@ class Workspace:
 
     @property
     def names(self) -> tuple[str, ...]:
+        """Repo names in config order."""
         return tuple(r.name for r in self.repos)
 
     def get(self, name: str) -> RepoMount:
+        """The repo called *name*; KeyError if there is none."""
         for r in self.repos:
             if r.name == name:
                 return r
@@ -128,6 +135,7 @@ class Workspace:
     # -- sidecar ---------------------------------------------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
+        """The ``workspace.json`` form (see from_dict)."""
         return {
             "schema": _SCHEMA,
             "repos": [
@@ -144,6 +152,7 @@ class Workspace:
         }
 
     def save_sidecar(self, out_dir: Path) -> Path:
+        """Write ``workspace.json`` into *out_dir* atomically; return its path."""
         path = out_dir / SIDECAR
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self.to_dict(), indent=1) + "\n")
@@ -152,6 +161,7 @@ class Workspace:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Workspace:
+        """Rebuild a workspace from its ``workspace.json`` form; ConfigError on an unknown schema."""
         if data.get("schema") != _SCHEMA:
             raise ConfigError(f"unsupported {SIDECAR} schema: {data.get('schema')!r}")
         repos = []

@@ -102,6 +102,7 @@ class PathFilter:
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
     def summary(self) -> dict[str, int]:
+        """Paths dropped so far, per pattern (``"<not included>"`` for include misses), sorted by pattern."""
         return dict(sorted(self.counts.items()))
 
 
@@ -118,6 +119,7 @@ class Scanner:
         self._cache: dict[Path, list[str]] = {}
 
     def files(self, root: Path) -> list[str]:
+        """Tracked files under *root*; git runs once per root, later calls reuse the list."""
         key = root.resolve()
         if key not in self._cache:
             self._cache[key] = tracked_files(key)
@@ -167,6 +169,7 @@ class ScanContext:
         return lambda p: base(p) and flt.keep(p, count=False)
 
     def excluded(self) -> dict[str, dict[str, int]]:
+        """Dropped-path counts per side (``be``/``fe``), only the sides that dropped something (for the build report)."""
         return {k: v for k, v in (("be", self.be.summary()), ("fe", self.fe.summary())) if v}
 
 
