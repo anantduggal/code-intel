@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 from collections import Counter, defaultdict
@@ -34,6 +35,7 @@ import tree_sitter_python
 from tree_sitter import Language, Parser
 
 PY = Language(tree_sitter_python.language())
+logger = logging.getLogger(__name__)
 
 
 def _shape(fn) -> str:
@@ -143,7 +145,8 @@ def _jedi_sites(src: Path, files: list[str]) -> list[dict]:
                 found = script.goto(line, col, follow_imports=True)
                 if not any(d.type in ("function", "class") for d in found):
                     found = list(found) + list(script.infer(line, col))
-            except Exception:  # noqa: BLE001 - Jedi raises internal errors on unusual code; skip the site
+            except Exception:  # noqa: BLE001 - Jedi raises internal errors on unusual code; the site is skipped
+                logger.debug("Jedi failed at %s:%d:%d", rel, line, col, exc_info=True)
                 continue
             defs = []
             for d in found:
