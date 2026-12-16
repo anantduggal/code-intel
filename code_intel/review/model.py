@@ -1,0 +1,161 @@
+"""Review findings and the JSON report (schema ``code-intel.review/1``).
+
+A finding is one problem a reviewer would raise, with where to anchor it in the diff and the graph facts behind
+it. ``Report.to_dict`` is the stable machine contract that PR integrations consume; see ``REPORT_SCHEMA``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+SCHEMA = "code-intel.review/1"
+SEVERITIES = ("error", "warning", "info")
+_SEV_RANK = {"error": 3, "warning": 2, "info": 1}
+
+# Rules, in the order a report lists them when severity and confidence tie.
+RULES: dict[str, str] = {
+    "broken-call": "a call site no longer matches the signature it calls",
+    "removed-still-referenced": "a removed or renamed symbol is still referenced",
+    "public-api-break": "a public symbol was removed or changed incompatibly",
+    "override-drift": "an override and the method it overrides no longer agree",
+    "untested-hub-change": "a widely used symbol changed and no test reaches it",
+    "logic-flip": "a condition was inverted in a symbol with callers",
+    "new-dead-code": "new or changed code that nothing reaches",
+}
+
+
+@dataclass
+class Evidence:
+    path: str
+    line: int | None
+    note: str
+    snippet: str = ""
+    side: str = "RIGHT"  # RIGHT = head (after), LEFT = base (before)
+    fact: str = ""  # the graph fact behind it, e.g. "CALLS edge (import_resolved, conf 1.00)"
+    in_diff: bool = False
+
+
+@dataclass
+class Finding:
+    rule: str
+    severity: str
+    confidence: float
+    title: str
+    message: str
+    path: str  # anchor: where a reviewer would leave the comment (a changed line when possible)
+    line: int | None
+    side: str = "RIGHT"
+    symbol: str = ""  # graph node id of the symbol the finding is about
+    evidence: list[Evidence] = field(default_factory=list)
+    facts: dict[str, Any] = field(default_factory=dict)
+    suggestion: str = ""
+    tests: list[str] = field(default_factory=list)  # test ids that reach the symbol (run these)
+    tags: list[str] = field(default_factory=list)
+    source: str = "graph"  # graph | llm
+
+    @property
+    def id(self) -> str:
+        key = f"{self.rule}|{self.symbol or self.path}|{self.title if not self.symbol else ''}"
+        return hashlib.sha1(key.encode()).hexdigest()[:12]
+
+    @property
+    def score(self) -> float:
+        fan_in = float(self.facts.get("callers", 0) or 0)
+        return _SEV_RANK.get(self.severity, 0) * 10 + self.confidence * 5 + min(fan_in, 50) / 50
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["id"] = self.id
+        d["confidence"] = round(self.confidence, 2)
+        return d
+
+
+@dataclass
+class ChangedSymbol:
+    id: str
+    name: str
+    kind: str
+    path: str
+    line: int | None
+    change: str  # added | removed | modified | moved
+    callers: int = 0
+    caller_files: int = 0
+    callers_outside_diff: int = 0
+    tests: list[str] = field(default_factory=list)
+    public: bool = False
+    hub: bool = False
+
+
+@dataclass
+class Report:
+    base: str
+    head: str
+    base_sha: str
+    head_sha: str
+    findings: list[Finding] = field(default_factory=list)
+    changed: list[ChangedSymbol] = field(default_factory=list)
+    files: list[dict[str, Any]] = field(default_factory=list)
+    stats: dict[str, Any] = field(default_factory=dict)
+    tests_to_run: list[str] = field(default_factory=list)
+    units: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
+
+    def ranked(self) -> list[Finding]:
+        order = list(RULES)
+        return sorted(self.findings, key=lambda f: (-f.score, order.index(f.rule) if f.rule in order else 99, f.path,
+                                                    f.line or 0))
+
+    def counts(self) -> dict[str, int]:
+        out = {s: 0 for s in SEVERITIES}
+        for f in self.findings:
+            out[f.severity] = out.get(f.severity, 0) + 1
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA,
+            "base": {"ref": self.base, "sha": self.base_sha},
+            "head": {"ref": self.head, "sha": self.head_sha},
+            "summary": {
+                "findings": len(self.findings),
+                "by_severity": self.counts(),
+                "changed_symbols": len(self.changed),
+                "files": len(self.files),
+                "verdict": self.verdict(),
+            },
+            "findings": [f.to_dict() for f in self.ranked()],
+            "changed_symbols": [asdict(c) for c in self.changed],
+            "files": self.files,
+            "tests_to_run": self.tests_to_run,
+            "units": self.units,
+            "stats": self.stats,
+            "notes": self.notes,
+        }
+
+    def verdict(self) -> str:
+        c = self.counts()
+        if c["error"]:
+            return "changes-requested"
+        if c["warning"]:
+            return "needs-attention"
+        return "no-blocking-findings"
+
+
+REPORT_SCHEMA: dict[str, Any] = {
+    "schema": "const 'code-intel.review/1'",
+    "base / head": "{ref, sha}; head.sha is 'WORKTREE' for uncommitted changes",
+    "summary": "{findings, by_severity{error,warning,info}, changed_symbols, files, verdict}",
+    "findings[]": (
+        "{id (stable across runs: rule+symbol), rule, severity, confidence 0-1, title, message, "
+        "path, line, side (RIGHT=head / LEFT=base; the anchor is on a changed line when one exists), symbol, "
+        "evidence[{path, line, note, snippet, side, fact, in_diff}], facts{...}, suggestion, tests[], tags[], "
+        "source (graph|llm)}; ranked most severe first"
+    ),
+    "changed_symbols[]": "{id, name, kind, path, line, change, callers, caller_files, callers_outside_diff, tests, public, hub}",
+    "files[]": "{path, old_path, status, added, removed}",
+    "tests_to_run": "test ids (pytest node ids for Python) that reach a changed symbol",
+    "units[]": "{id, symbols[], files[], changed_lines}: changed symbols that call each other (one area reviewer each)",
+}

@@ -1,0 +1,210 @@
+"""The textual side of a review: which lines changed, and where an unchanged line moved to.
+
+``git diff -U0 -M`` gives every hunk exactly; from it a review knows the removed lines (base side), the added lines
+(head side), and an exact base→head line map for every line outside a hunk.
+"""
+
+from __future__ import annotations
+
+import re
+from bisect import bisect_right
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from code_intel.review.snapshot import OWN_DIR, WORKTREE, git
+
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass
+class Hunk:
+    old_start: int
+    old_len: int
+    new_start: int
+    new_len: int
+    removed: dict[int, str] = field(default_factory=dict)  # base line -> text
+    added: dict[int, str] = field(default_factory=dict)  # head line -> text
+
+
+@dataclass
+class FileDiff:
+    old_path: str | None  # None for an added file
+    new_path: str | None  # None for a deleted file
+    hunks: list[Hunk] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        if self.old_path is None:
+            return "added"
+        if self.new_path is None:
+            return "deleted"
+        return "renamed" if self.old_path != self.new_path else "modified"
+
+    @property
+    def removed_lines(self) -> set[int]:
+        return {ln for h in self.hunks for ln in h.removed}
+
+    @property
+    def added_lines(self) -> set[int]:
+        return {ln for h in self.hunks for ln in h.added}
+
+    def map_line(self, old_line: int) -> int | None:
+        """Head line of base line *old_line*, or None when that line was removed or rewritten."""
+        if self.new_path is None:
+            return None
+        offset = 0
+        for h in self.hunks:
+            old_end = h.old_start + h.old_len - 1 if h.old_len else h.old_start  # -U0 pure add: old_start is the line before
+            if h.old_len and h.old_start <= old_line <= old_end:
+                return None
+            if (h.old_len and old_line > old_end) or (not h.old_len and old_line > h.old_start):
+                offset += h.new_len - h.old_len
+            else:
+                break
+        return old_line + offset
+
+    def hunk_for_old(self, old_line: int) -> Hunk | None:
+        for h in self.hunks:
+            if h.old_len and h.old_start <= old_line < h.old_start + h.old_len:
+                return h
+        return None
+
+
+@dataclass
+class Diff:
+    base: str
+    head: str
+    files: list[FileDiff] = field(default_factory=list)
+
+    def by_new(self) -> dict[str, FileDiff]:
+        return {f.new_path: f for f in self.files if f.new_path}
+
+    def by_old(self) -> dict[str, FileDiff]:
+        return {f.old_path: f for f in self.files if f.old_path}
+
+    def changed_paths(self) -> set[str]:
+        return {p for f in self.files for p in (f.old_path, f.new_path) if p}
+
+    def map_line(self, old_path: str, old_line: int) -> tuple[str | None, int | None]:
+        """(head path, head line) of a base location; an untouched file maps to itself."""
+        fd = self.by_old().get(old_path)
+        if fd is None:
+            return old_path, old_line
+        return fd.new_path, fd.map_line(old_line)
+
+
+def _unquote(p: str) -> str:
+    if p.startswith('"') and p.endswith('"'):
+        p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8")
+    return p
+
+
+def parse_unified(text: str, base: str = "", head: str = "") -> Diff:
+    """Parse ``git diff -U0`` output (also handles regular unified diffs)."""
+    diff = Diff(base, head)
+    cur: FileDiff | None = None
+    hunk: Hunk | None = None
+    old_no = new_no = 0
+    for raw in text.splitlines():
+        if raw.startswith("diff --git "):
+            cur = FileDiff(old_path=None, new_path=None)
+            diff.files.append(cur)
+            hunk = None
+            m = re.match(r'^diff --git (?:"?a/(.+?)"?) (?:"?b/(.+?)"?)$', raw)
+            if m:
+                cur.old_path, cur.new_path = _unquote(m.group(1)), _unquote(m.group(2))
+            continue
+        if cur is None:
+            continue
+        if hunk is None or not raw[:1] in ("+", "-", " ", "\\"):
+            if raw.startswith("new file mode"):
+                cur.old_path = None
+                continue
+            if raw.startswith("deleted file mode"):
+                cur.new_path = None
+                continue
+            if raw.startswith("rename from "):
+                cur.old_path = _unquote(raw[len("rename from "):])
+                continue
+            if raw.startswith("rename to "):
+                cur.new_path = _unquote(raw[len("rename to "):])
+                continue
+        if raw.startswith("--- ") and hunk is None:
+            p = _unquote(raw[4:].rstrip("\t"))
+            cur.old_path = None if p == "/dev/null" else (p.removeprefix("a/"))
+            continue
+        if raw.startswith("+++ ") and hunk is None:
+            p = _unquote(raw[4:].rstrip("\t"))
+            cur.new_path = None if p == "/dev/null" else (p.removeprefix("b/"))
+            continue
+        m = _HUNK.match(raw)
+        if m:
+            o, ol, n, nl = int(m.group(1)), int(m.group(2) or 1), int(m.group(3)), int(m.group(4) or 1)
+            hunk = Hunk(o, ol, n, nl)
+            cur.hunks.append(hunk)
+            old_no, new_no = o, n
+            continue
+        if hunk is None:
+            continue
+        if raw.startswith("-"):
+            hunk.removed[old_no] = raw[1:]
+            old_no += 1
+        elif raw.startswith("+"):
+            hunk.added[new_no] = raw[1:]
+            new_no += 1
+        elif raw.startswith(" "):
+            old_no += 1
+            new_no += 1
+    return diff
+
+
+def git_diff(repo: Path, base_sha: str, head: str) -> Diff:
+    """The diff base → head (a commit sha, or WORKTREE for the files on disk, untracked ones included)."""
+    args = ["diff", "--no-color", "--no-ext-diff", "-U0", "-M", "--end-of-options", base_sha]
+    if head != WORKTREE:
+        args.append(head)
+    diff = parse_unified(str(git(repo, *args)), base_sha, head)
+    if head == WORKTREE:
+        known = diff.changed_paths()
+        out = str(git(repo, "ls-files", "-z", "--others", "--exclude-standard"))
+        for rel in (f for f in out.split("\x00") if f):
+            if rel in known or rel.startswith(OWN_DIR) or not (repo / rel).is_file():
+                continue
+            try:
+                lines = (repo / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            h = Hunk(0, 0, 1, len(lines), added={i + 1: t for i, t in enumerate(lines)})
+            diff.files.append(FileDiff(None, rel, [h]))
+    return diff
+
+
+class LineIndex:
+    """Sorted ranges -> owner lookups (innermost symbol containing a line)."""
+
+    def __init__(self, spans: list[tuple[int, int, str]]):
+        self.spans = sorted(spans, key=lambda s: (s[0], -s[1]))
+        self.starts = [s[0] for s in self.spans]
+
+    def owners(self, line: int) -> list[str]:
+        i = bisect_right(self.starts, line)
+        return [sid for (a, b, sid) in self.spans[:i] if a <= line <= b]
+
+
+def diff_texts(files: dict[str, tuple[str | None, str | None]]) -> Diff:
+    """A :class:`Diff` from before/after texts by path (None = absent), without git (benchmarks, tests)."""
+    import difflib
+
+    chunks: list[str] = []
+    for path, (old, new) in sorted(files.items()):
+        a = [] if old is None else old.splitlines()
+        b = [] if new is None else new.splitlines()
+        chunks.append(f"diff --git a/{path} b/{path}")
+        if old is None:
+            chunks.append("new file mode 100644")
+        if new is None:
+            chunks.append("deleted file mode 100644")
+        chunks.append("--- /dev/null" if old is None else f"--- a/{path}")
+        chunks.append("+++ /dev/null" if new is None else f"+++ b/{path}")
+        chunks.extend(list(difflib.unified_diff(a, b, n=0, lineterm=""))[2:])
+    return parse_unified("\n".join(chunks) + "\n")

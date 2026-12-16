@@ -1,0 +1,484 @@
+"""The graph checks of ``code-intel review`` / ``code-intel pr``: both sides of a diff, over a small shop repository."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.review.engine import parse_range, review
+from code_intel.review.linemap import parse_unified
+from code_intel.review.model import SCHEMA
+from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
+from code_intel.review.snapshot import WORKTREE
+
+PYPROJECT = '[project]\nname = "shop"\nversion = "0.1"\n'
+
+INIT = 'from shop.pricing import apply_discount\n\n__all__ = ["apply_discount"]\n'
+
+PRICING = '''\
+def apply_discount(total, percent):
+    if percent > 0:
+        return total * (100 - percent) / 100
+    return total
+
+
+def round_price(value):
+    return round(value, 2)
+
+
+class Cart:
+    def __init__(self, items):
+        self.items = items
+
+    def total(self):
+        return round_price(sum(self.items))
+
+
+class Checkout:
+    def pay(self, cart, method):
+        return method
+
+
+class CardCheckout(Checkout):
+    def pay(self, cart, method):
+        return "card"
+'''
+
+ORDERS = '''\
+from shop.pricing import Cart, apply_discount, round_price
+
+
+def order_total(items, percent):
+    return round_price(apply_discount(Cart(items).total(), percent))
+
+
+def quote(items):
+    return apply_discount(Cart(items).total(), 5)
+
+
+def refund(items):
+    return round_price(-Cart(items).total())
+'''
+
+TESTS = '''\
+from shop.orders import order_total
+
+
+def test_order_total():
+    assert order_total([], 0) == 0
+'''
+
+
+@pytest.fixture
+def shop(git_repo):
+    repo = git_repo("shop")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", INIT)
+    repo.write("shop/pricing.py", PRICING)
+    repo.write("shop/orders.py", ORDERS)
+    repo.write("tests/test_orders.py", TESTS)
+    repo.commit("shop")
+    return repo
+
+
+def _change(repo, path: str, old: str, new: str) -> str:
+    p = repo.path / path
+    text = p.read_text()
+    assert old in text, old
+    p.write_text(text.replace(old, new, 1))
+    return repo.commit(f"edit {path}")
+
+
+def _by_rule(report, rule: str):
+    return [f for f in report.findings if f.rule == rule]
+
+
+# ── graph checks ──────────────────────────────────────────────────────────────
+
+
+def test_signature_change_flags_every_call_site_outside_the_diff(shop):
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "broken-call")
+    assert f.severity == "error" and f.confidence >= 0.9
+    assert f.path == "shop/pricing.py" and f.line == 7
+    sites = {(e.path, e.line) for e in f.evidence}
+    assert sites == {("shop/pricing.py", 16), ("shop/orders.py", 5), ("shop/orders.py", 13)}
+    assert all("missing required argument 'digits'" in e.note for e in f.evidence)
+    assert f.facts["sites_outside_diff"] == 2  # orders.py is not in the diff
+    assert "tests/test_orders.py::test_order_total" in f.tests
+
+
+def test_default_on_new_parameter_is_clean(shop):
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits=2):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    assert not _by_rule(report, "broken-call")
+    assert report.counts()["error"] == 0
+
+
+def test_rename_without_updating_references(shop):
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_amount(value):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "removed-still-referenced")
+    assert f.severity == "error"
+    assert "renamed to `round_amount`" in f.title
+    sites = {(e.path, e.line) for e in f.evidence}
+    assert ("shop/orders.py", 1) in sites  # the import
+    assert ("shop/orders.py", 5) in sites and ("shop/pricing.py", 16) in sites
+    assert f.facts["sites_outside_diff"] >= 3
+
+
+def test_rename_with_references_updated_is_clean(shop):
+    (shop.path / "shop/pricing.py").write_text(PRICING.replace("round_price", "round_amount"))
+    (shop.path / "shop/orders.py").write_text(ORDERS.replace("round_price", "round_amount"))
+    shop.commit("rename everywhere")
+    report = review(shop.path, "HEAD~1..HEAD")
+    assert report.counts()["error"] == 0, [f.title for f in report.findings]
+
+
+def test_removed_public_function_still_imported(shop):
+    text = PRICING.split("\n\n\ndef round_price")[1]
+    (shop.path / "shop/pricing.py").write_text("def round_price" + text)
+    shop.commit("drop apply_discount")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "removed-still-referenced")
+    assert f.symbol == "shop/pricing.py:apply_discount:Function"
+    paths = {e.path for e in f.evidence}
+    assert {"shop/__init__.py", "shop/orders.py"} <= paths
+    assert "public-api" in f.tags  # folded in, not a second finding
+    assert not _by_rule(report, "public-api-break")
+
+
+def test_removed_override_of_an_external_base_is_not_flagged(git_repo):
+    repo = git_repo("wrap")
+    repo.write("wrap.py", "import textwrap\n\n\nclass Wrapper(textwrap.TextWrapper):\n"
+               "    def _split(self, text):\n        return [text]\n\n    def lines(self, text):\n"
+               "        return self._split(text)\n")
+    repo.commit("wrap")
+    _change(repo, "wrap.py", "    def _split(self, text):\n        return [text]\n\n", "")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert not _by_rule(report, "removed-still-referenced")
+
+
+def test_new_unreachable_function_is_dead_code(shop):
+    _change(shop, "shop/orders.py", "def refund(items):", "def _legacy_rate():\n    return 1\n\n\ndef refund(items):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "new-dead-code")
+    assert f.symbol == "shop/orders.py:_legacy_rate:Function" and f.severity == "warning"
+
+
+def test_override_drift_across_the_class_hierarchy(shop):
+    _change(shop, "shop/pricing.py", "class Checkout:\n    def pay(self, cart, method):",
+            "class Checkout:\n    def pay(self, cart, method, currency):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "override-drift")
+    assert f.symbol == "shop/pricing.py:Checkout.pay:Method"
+    assert [e.path for e in f.evidence] == ["shop/pricing.py"] and "CardCheckout.pay" in f.evidence[0].note
+
+
+def test_inverted_condition_in_used_function(shop):
+    _change(shop, "shop/pricing.py", "    if percent > 0:", "    if percent <= 0:")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "logic-flip")
+    assert f.line == 2 and f.facts["callers"] == 2
+    assert f.severity == "warning"
+
+
+def test_body_only_change_has_no_blocking_findings(shop):
+    _change(shop, "shop/orders.py", "    return apply_discount(Cart(items).total(), 5)",
+            "    base = Cart(items).total()\n    return apply_discount(base, 5)")
+    report = review(shop.path, "HEAD~1..HEAD")
+    assert report.counts()["error"] == 0 and report.counts()["warning"] == 0, [f.title for f in report.findings]
+    [quote] = [c for c in report.changed if c.name == "quote"]
+    assert quote.change == "modified"
+
+
+def test_constructor_signature_change(shop):
+    _change(shop, "shop/pricing.py", "    def __init__(self, items):", "    def __init__(self, items, currency):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "broken-call")
+    assert f.symbol == "shop/pricing.py:Cart:Class"
+    assert {e.line for e in f.evidence} == {5, 9, 13}
+
+
+def test_worktree_review_and_untracked_files(shop):
+    (shop.path / "shop/promo.py").write_text("from shop.pricing import round_price\n\n\ndef promo(v):\n    return round_price(v, 1)\n")
+    report = review(shop.path, None, cache_dir=shop.path / ".code-intel" / "review-cache")
+    report = review(shop.path, None, cache_dir=shop.path / ".code-intel" / "review-cache")  # cache now on disk
+    assert report.head == WORKTREE
+    assert not any(f["path"].startswith(".code-intel/") for f in report.files)
+    [f] = _by_rule(report, "broken-call")
+    assert f.evidence[0].path == "shop/promo.py" and "takes 1 positional argument(s) but 2 were given" in f.evidence[0].note
+
+
+def test_report_json_schema_and_stable_ids(shop):
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    a = review(shop.path, "HEAD~1..HEAD").to_dict()
+    b = review(shop.path, "HEAD~1..HEAD").to_dict()
+    assert a["schema"] == SCHEMA
+    assert a["summary"]["verdict"] == "changes-requested"
+    assert [f["id"] for f in a["findings"]] == [f["id"] for f in b["findings"]]
+    f = a["findings"][0]
+    for key in ("id", "rule", "severity", "confidence", "title", "path", "line", "side", "evidence", "suggestion"):
+        assert key in f
+    json.dumps(a)
+
+
+def test_review_command_json_markdown_and_fail_on(shop):
+    from code_intel.cli import cli
+
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    runner = CliRunner()
+    res = runner.invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "json", "--no-cache"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["schema"] == SCHEMA and data["summary"]["by_severity"]["error"] == 1
+    md = runner.invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "markdown", "--no-cache"])
+    assert "broken-call" in md.output and "`shop/orders.py:5`" in md.output
+    res = runner.invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--fail-on", "error", "--no-cache"])
+    assert res.exit_code == 1 and "broken-call" in res.output
+
+
+def test_snapshot_cache_is_reused(shop, tmp_path):
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    cache = tmp_path / "cache"
+    review(shop.path, "HEAD~1..HEAD", cache_dir=cache)
+    assert len(list(cache.glob("*.pickle"))) == 2
+    again = review(shop.path, "HEAD~1..HEAD", cache_dir=cache)
+    assert len(_by_rule(again, "broken-call")) == 1
+
+
+# ── building blocks ───────────────────────────────────────────────────────────
+
+
+def test_parse_range(shop):
+    assert parse_range(shop.path, None) == ("HEAD", WORKTREE)
+    assert parse_range(shop.path, "main") == ("main", WORKTREE)
+    assert parse_range(shop.path, "HEAD~0..HEAD") == ("HEAD~0", "HEAD")
+    base, head = parse_range(shop.path, "main...HEAD")
+    assert head == "HEAD" and len(base) == 40
+    with pytest.raises(ValueError):
+        parse_range(shop.path, "--output=x")
+
+
+def test_diff_line_map():
+    d = parse_unified(
+        "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
+        "@@ -2,0 +3,2 @@\n+a\n+b\n"
+        "@@ -5,2 +7 @@\n-c\n-d\n+e\n"
+        "@@ -9 +10,0 @@\n-f\n"
+    )
+    [fd] = d.files
+    assert fd.status == "modified"
+    assert [fd.map_line(n) for n in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)] == [1, 2, 5, 6, None, None, 8, 9, None, 10]
+    assert fd.added_lines == {3, 4, 7} and fd.removed_lines == {5, 6, 9}
+
+
+def test_diff_added_and_deleted_files():
+    d = parse_unified(
+        "diff --git a/n.py b/n.py\nnew file mode 100644\n--- /dev/null\n+++ b/n.py\n@@ -0,0 +1 @@\n+x\n"
+        "diff --git a/o.py b/o.py\ndeleted file mode 100644\n--- a/o.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-y\n"
+    )
+    assert [(f.status, f.old_path, f.new_path) for f in d.files] == [("added", None, "n.py"), ("deleted", "o.py", None)]
+
+
+@pytest.mark.parametrize(
+    "params,call,problems",
+    [
+        ("(a, b)", CallSite(1, (), False, False, 1), ["missing required argument 'b'"]),
+        ("(a, b=1)", CallSite(1, (), False, False, 1), []),
+        ("(a)", CallSite(2, (), False, False, 1), ["takes 1 positional argument(s) but 2 were given"]),
+        ("(a, *rest)", CallSite(5, (), False, False, 1), []),
+        ("(a, *, key)", CallSite(1, (), False, False, 1), ["missing required keyword-only argument 'key'"]),
+        ("(a)", CallSite(1, ("zz",), False, False, 1), ["got an unexpected keyword argument 'zz'"]),
+        ("(a, **kw)", CallSite(1, ("zz",), False, False, 1), []),
+        ("(a, /, b)", CallSite(0, ("a", "b"), False, False, 1), ["positional-only argument 'a' passed by keyword",
+                                                                 "missing required argument 'a'"]),
+        ("(a, b)", CallSite(0, (), True, False, 1), []),  # f(*args): cannot tell
+        ("(a, b)", CallSite(1, ("a",), False, False, 1), ["got multiple values for argument 'a'",
+                                                           "missing required argument 'b'"]),
+    ],
+)
+def test_bind(params, call, problems):
+    assert bind(Signature.parse(params), call) == problems
+
+
+def test_breaking_changes():
+    old, new = Signature.parse("(a, b=1, *, c=2)"), Signature.parse("(b, a, d, *, c)")
+    out = breaking_changes(old, new)
+    assert "parameter 'b' lost its default" in out
+    assert "parameter 'c' lost its default" in out
+    assert "new required parameter 'd'" in out
+    assert "positional parameters reordered" in out
+    assert breaking_changes(Signature.parse("(a)"), Signature.parse("(a, b=None)")) == []
+
+
+def test_code_uses_skips_strings_comments_and_definitions():
+    from code_intel.review.checks import code_uses
+
+    lines = [
+        "from shop.pricing import (",
+        "    Cart,",
+        "    round_price,",
+        ")",
+        "# round_price(x) in a comment",
+        'DOC = "call round_price(x)"',
+        "def round_price(v):",
+        "    return pricing.round_price(v) + round_price(v)",
+        "round_price = None",
+    ]
+    assert code_uses(lines, "round_price", python=True) == [3, 8]
+    assert code_uses(["// round_price()", "x = api.round_price(1)"], "round_price", python=False) == [2]
+
+
+@pytest.mark.parametrize(
+    "old,new,flip",
+    [
+        ("    if x:", "    if not x:", True),
+        ("    if a and b:", "    if not (a and b):", True),
+        ("    if not (a or b):", "    if a or b:", True),
+        ("    if a is None:", "    if a is not None:", True),
+        ("    while n < 3:", "    while n >= 3:", True),
+        ("    return a == b", "    return a != b", True),
+        ("    if (a and b):", "    if a and b:", False),  # formatting only
+        ("    if a:", "    if b:", False),
+        ("    x = 1", "    x = 2", False),
+    ],
+)
+def test_is_flip(old, new, flip):
+    from code_intel.review.checks import _is_flip
+
+    assert _is_flip(old, new) is flip
+
+
+def test_renamed_override_falls_back_to_the_base(shop):
+    _change(shop, "shop/pricing.py", "class CardCheckout(Checkout):\n    def pay(self, cart, method):",
+            "class CardCheckout(Checkout):\n    def pay_card(self, cart, method):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "override-drift")
+    assert f.symbol == "shop/pricing.py:CardCheckout.pay:Method"
+    assert "no longer overrides `Checkout.pay`" in f.title
+    assert not _by_rule(report, "removed-still-referenced")  # pay still resolves (to the base): not "broken"
+
+
+def test_override_renamed_together_with_its_base_is_a_note(shop):
+    path = shop.path / "shop/pricing.py"
+    src = path.read_text().replace("    def pay(self, cart, method):\n        return method",
+                                   "    def pay(self, cart, method):\n        return self._pay(cart, method)\n\n"
+                                   "    def _pay(self, cart, method):\n        return method")
+    path.write_text(src.replace("    def pay(self, cart, method):\n        return \"card\"",
+                                "    def _pay(self, cart, method):\n        return \"card\""))
+    shop.commit("pay is a shim over _pay; the override moves to _pay")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "override-drift")
+    assert f.severity == "info" and "now overrides `Checkout._pay`" in f.title
+
+
+def test_new_public_function_without_callers_or_tests(shop):
+    _change(shop, "shop/orders.py", "def refund(items):", "def gift_wrap(items):\n    return items\n\n\ndef refund(items):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = _by_rule(report, "new-dead-code")
+    assert f.symbol == "shop/orders.py:gift_wrap:Function" and f.severity == "warning"
+
+
+def test_units_group_symbols_that_call_each_other(shop):
+    (shop.path / "shop/pricing.py").write_text(PRICING.replace("round(value, 2)", "round(value, 3)")
+                                               .replace("return method", "return str(method)"))
+    (shop.path / "shop/orders.py").write_text(ORDERS.replace("return round_price(-Cart", "return -round_price(Cart"))
+    shop.commit("touch both files")
+    report = review(shop.path, "HEAD~1..HEAD")
+    units = report.to_dict()["units"]
+    assert len(units) == 1  # refund calls round_price, and pricing's two changes share a file
+    assert set(units[0]["files"]) == {"shop/orders.py", "shop/pricing.py"}
+
+
+def test_report_context_outlives_the_scratch_folder(shop):
+    from code_intel.review.pack import pack_context
+
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    report = review(shop.path, "HEAD~1..HEAD")  # the scratch trees are gone once this returns
+    text = pack_context(report, report.context)
+    assert "shop/orders.py:5 in order_total [outside diff]: return round_price(" in text
+
+
+# ── inside `code-intel prepush` / `code-intel pr` (the diff report of code_intel.pr.report) ─────────────────
+
+
+@pytest.fixture(scope="module")
+def cart_pr(tmp_path_factory):
+    """feat-pr's shop repo, where the pull request adds a required parameter to ``cart_total``: the dependency
+    report lists its callers; only the graph checks can say that those calls now raise TypeError."""
+    from code_intel.db import KuzuAdapter
+    from code_intel.tests.graph_fixture import build_python_graph, write_repo
+    from code_intel.tests.review_fixture import BASE_FILES, CART_BASE
+    from code_intel.tests.review_fixture import git as g
+
+    root = tmp_path_factory.mktemp("cartpr")
+    write_repo(root, BASE_FILES)
+    g(root, "commit", "-q", "-m", "base")
+    g(root, "branch", "-q", "-M", "main")
+    g(root, "checkout", "-q", "-b", "feature")
+    head = {**BASE_FILES, "shop/cart.py": CART_BASE.replace("def cart_total(items):", "def cart_total(items, currency):")}
+    graph = build_python_graph(root, head)
+    g(root, "commit", "-q", "-am", "feature: totals per currency")
+    db = tmp_path_factory.mktemp("cartdb") / "graph.db"
+    adapter = KuzuAdapter(db)
+    adapter.init_db()
+    adapter.drop_and_recreate()
+    adapter.bulk_load(graph)
+    del adapter
+    return root, db
+
+
+def test_prepush_reports_graph_checks(cart_pr):
+    from code_intel.cli import cli
+
+    root, db = cart_pr
+    args = ["prepush", "--db", str(db), "--repo", str(root), "--committed"]
+    data = json.loads(CliRunner().invoke(cli, [*args, "--json"], catch_exceptions=False).output)
+    assert data["checks"]["schema"] == SCHEMA and data["counts"]["check_errors"] == 1
+    f = data["findings"][0]
+    assert f["rule"] == "broken-call" and f["path"] == "shop/cart.py"
+    assert {(e["path"], e["line"]) for e in f["evidence"]} == {("shop/checkout.py", 5), ("tests/test_cart.py", 5)}
+    text = CliRunner().invoke(cli, args, catch_exceptions=False).output
+    assert text.index("broken-call") < text.index("shop/checkout.py:5")
+    md = CliRunner().invoke(cli, [*args, "--markdown"], catch_exceptions=False).output
+    assert "#### Graph checks" in md and md.index("#### Graph checks") < md.index("#### Changed symbols")
+    gate = CliRunner().invoke(cli, [*args, "--fail-on", "error"])
+    assert gate.exit_code == 1 and "1 graph-check error(s)" in gate.output
+    off = json.loads(CliRunner().invoke(cli, [*args, "--json", "--no-checks"], catch_exceptions=False).output)
+    assert "findings" not in off and "check_errors" not in off["counts"]
+
+
+def test_pr_comment_carries_the_graph_checks(cart_pr, monkeypatch):
+    from code_intel.cli import cli
+
+    root, db = cart_pr
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    res = CliRunner().invoke(cli, ["pr", "--base", "main", "--head", "feature", "--db", str(db), "--repo", str(root)],
+                             catch_exceptions=False)
+    assert res.exit_code == 0, res.output
+    assert "#### Graph checks" in res.output and "broken-call" in res.output
+
+
+def test_checks_never_break_the_report(tmp_path):
+    from code_intel.review.findings import attach, failures, markdown_lines
+
+    report = {"counts": {}, "removed": []}
+    attach(report, tmp_path, "HEAD~1..HEAD", cache=False)  # not a git repository
+    assert report["findings"] == [] and "error" in report["checks"]
+    assert any("did not run" in x for x in failures(report, ("error",)))
+    assert "did not run" in "\n".join(markdown_lines(report, lambda p, n: f"{p}:{n}"))
+
+
+def test_removed_row_is_not_listed_twice(shop):
+    from code_intel.review.findings import _mark_covered
+
+    report = {"findings": [{"rule": "removed-still-referenced", "symbol": "shop/pricing.py:round_price:Function"}],
+              "removed": [{"name": "round_price"}, {"name": "other"}]}
+    _mark_covered(report)
+    assert [x.get("covered_by_checks", False) for x in report["removed"]] == [True, False]
+

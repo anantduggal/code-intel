@@ -1378,5 +1378,16 @@ _register_graph_commands()
 # `explore` (code_intel/explorer/command.py) replaces the static-only placeholder above.
 register_explorer(cli)
 
+
+def _register_review_command() -> None:
+    """Add ``code-intel review`` (the code-review engine): code_intel/review/cli.py. Its code lives in its own
+    package, so feature work there never edits this file."""
+    from code_intel.review.cli import register
+
+    register(cli)
+
+
+_register_review_command()
+
 if __name__ == "__main__":
     cli()

@@ -1,0 +1,228 @@
+"""Graph snapshots of a git ref (or the working tree) for review.
+
+A review compares two graphs: the code before the change and the code after it. Each side is built in memory
+from the files of one tree, with the stages a review reads (symbols, imports, calls, heritage, types, entry
+points, dead code) and without the slow, repo-global ones (communities, processes, coupling, KuzuDB, search
+indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched.
+
+Built snapshots are cached by tree id under ``<cache_dir>/<tree>.pickle``: the base side of a PR is built once.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import pickle
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Self
+
+from code_intel.graph import KnowledgeGraph
+
+logger = logging.getLogger(__name__)
+
+WORKTREE = "WORKTREE"  # pseudo-ref: the files on disk, staged or not
+OWN_DIR = ".code-intel/"  # code-intel's own output folder: never part of a reviewed tree
+_CACHE_VERSION = "review-snapshot-1"
+
+
+@dataclass
+class Snapshot:
+    """One side of a review: its graph plus the source text the checks quote."""
+
+    ref: str
+    sha: str  # commit sha, or WORKTREE
+    root: Path  # folder holding the files of this side (scratch for a ref, the repo for WORKTREE)
+    graph: KnowledgeGraph
+    files: list[str] = field(default_factory=list)
+    repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
+    _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
+
+    def lines(self, rel_path: str) -> list[str]:
+        """Source lines of a file of this side ([] when it is absent or unreadable)."""
+        if rel_path not in self._lines:
+            try:
+                self._lines[rel_path] = (self.root / rel_path).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                self._lines[rel_path] = self._from_git(rel_path)
+        return self._lines[rel_path]
+
+    def _from_git(self, rel_path: str) -> list[str]:
+        if self.repo is None or self.sha in (WORKTREE, "") or len(self.sha) < 40 or rel_path not in set(self.files):
+            return []
+        res = subprocess.run(["git", "show", f"{self.sha}:{rel_path}"], cwd=self.repo, capture_output=True,
+                             timeout=60, check=False)
+        return res.stdout.decode("utf-8", errors="replace").splitlines() if res.returncode == 0 else []
+
+    def line(self, rel_path: str, lineno: int | None) -> str:
+        ls = self.lines(rel_path)
+        if lineno is None or not (1 <= lineno <= len(ls)):
+            return ""
+        return ls[lineno - 1]
+
+
+def git(repo: Path, *args: str, check: bool = True, binary: bool = False) -> str | bytes:
+    """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first."""
+    res = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False, text=not binary, timeout=120)
+    if check and res.returncode != 0:
+        err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
+        raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
+    return res.stdout
+
+
+def resolve_ref(repo: Path, ref: str) -> str:
+    """The commit sha of *ref*; refuses option-looking refs (a ref is never passed through as an option)."""
+    if ref.startswith("-"):
+        raise ValueError(f"refusing ref that looks like an option: {ref!r}")
+    out = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}", check=False)
+    sha = str(out).strip()
+    if not sha:
+        raise ValueError(f"unknown git ref: {ref!r}")
+    return sha
+
+
+def tree_id(repo: Path, sha: str) -> str:
+    return str(git(repo, "rev-parse", f"{sha}^{{tree}}")).strip()
+
+
+def tracked_at(repo: Path, sha: str) -> list[str]:
+    out = str(git(repo, "ls-tree", "-r", "-z", "--name-only", sha))
+    return [f for f in out.split("\x00") if f]
+
+
+def extract(repo: Path, sha: str, dest: Path) -> None:
+    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks,
+    nothing outside *dest*)."""
+    proc = subprocess.Popen(["git", "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+    root = dest.resolve()
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+            for m in tar:
+                if not m.isfile():
+                    continue
+                target = (root / m.name).resolve()
+                if m.name.startswith("/") or root not in target.parents:
+                    continue
+                src = tar.extractfile(m)
+                if src is None:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+    finally:
+        proc.stdout.close()
+        if proc.wait(timeout=300) != 0:
+            raise RuntimeError(f"git archive {sha[:12]} failed")
+
+
+def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
+    """The review stages over the files under *root* (``files`` = tracked list; None lists them with git)."""
+    from pipeline.build import build_languages, legacy_plans
+    from pipeline.dead_code import detect_dead_code
+    from pipeline.entry_points import detect_entry_points
+    from pipeline.heritage import analyze_heritage
+    from pipeline.languages import load_plugins
+    from pipeline.scan import build_scan_context
+    from pipeline.type_analyzer import analyze_types
+
+    scan = build_scan_context(root)
+    if files is not None:
+        scan.scanner._cache[root.resolve()] = list(files)
+    plugins = load_plugins()
+    cfg = scan.config
+    disabled = set(getattr(cfg, "languages_disabled", ()) or ())
+    plans = legacy_plans(root, None, plugins, disabled=disabled, scan=scan, log=log)
+    lang = build_languages(plans)
+    graph, symtab = lang.graph, lang.symtab
+    graph = detect_entry_points(graph, root)
+    graph = analyze_heritage(graph, symtab, root)
+    graph = analyze_types(graph, symtab, root)
+    graph = detect_dead_code(graph, root)
+    return graph
+
+
+def _code_version() -> str:
+    """Changes when the review or pipeline code changes, so stale cached snapshots are not reused."""
+    h = hashlib.sha256(_CACHE_VERSION.encode())
+    pkg = Path(__file__).resolve().parents[2]
+    for sub in ("pipeline", "code_intel/review"):
+        for p in sorted((pkg / sub).rglob("*.py")):
+            st = p.stat()
+            h.update(f"{p.relative_to(pkg)}:{st.st_size}:{int(st.st_mtime)}".encode())
+    return h.hexdigest()[:12]
+
+
+class SnapshotBuilder:
+    """Builds (and caches) the snapshots of one repository."""
+
+    def __init__(self, repo: Path, cache_dir: Path | None = None, log: Callable[[str], None] = lambda _m: None):
+        self.repo = repo.resolve()
+        self.cache_dir = cache_dir
+        self.log = log
+        self._scratch = Path(tempfile.mkdtemp(prefix="code-intel-review-"))
+        self._version = _code_version()
+
+    def close(self) -> None:
+        shutil.rmtree(self._scratch, ignore_errors=True)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def at(self, ref: str) -> Snapshot:
+        if ref == WORKTREE:
+            files = sorted(set(tracked_worktree(self.repo)))
+            return Snapshot(ref, WORKTREE, self.repo, build_graph(self.repo, files, self.log), files)
+        sha = resolve_ref(self.repo, ref)
+        root = self._scratch / sha
+        if not root.exists():
+            root.mkdir(parents=True)
+            extract(self.repo, sha, root)
+        files = [f for f in tracked_at(self.repo, sha) if (root / f).is_file()]  # export-ignore'd files are absent
+        graph = self._cached(sha, root, files)
+        return Snapshot(ref, sha, root, graph, files, repo=self.repo)
+
+    def from_dir(self, root: Path, files: list[str], label: str = "TREE") -> Snapshot:
+        """A snapshot of a folder that is not a commit (a benchmark's mutated copy of a tree)."""
+        return Snapshot(label, label, root, build_graph(root, files, self.log), files)
+
+    def scratch(self) -> Path:
+        return self._scratch
+
+    def _cached(self, sha: str, root: Path, files: list[str]) -> KnowledgeGraph:
+        if self.cache_dir is None:
+            return build_graph(root, files, self.log)
+        key = f"{tree_id(self.repo, sha)}-{self._version}"
+        path = self.cache_dir / f"{key}.pickle"
+        if path.exists():
+            try:
+                with open(path, "rb") as f:
+                    return pickle.load(f)
+            except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError) as exc:
+                # a corrupt cache file, or one written by code whose classes changed: rebuild it
+                logger.info("review cache %s unreadable (%s); rebuilding", path, exc)
+        graph = build_graph(root, files, self.log)
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            with open(tmp, "wb") as f:
+                pickle.dump(graph, f, protocol=5)
+            tmp.replace(path)
+        except OSError as exc:
+            logger.info("review cache not written (%s)", exc)
+        return graph
+
+
+def tracked_worktree(repo: Path) -> list[str]:
+    """Tracked files plus untracked, non-ignored ones (a new file in a PR is usually not committed yet)."""
+    out = str(git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+    return [f for f in out.split("\x00") if f and not f.startswith(OWN_DIR) and (repo / f).is_file()]

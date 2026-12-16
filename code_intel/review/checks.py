@@ -1,0 +1,1116 @@
+"""Deterministic review checks over two graph snapshots and the diff between them.
+
+Every check reads facts, not guesses: the CALLS / IMPORTS / EXTENDS edges of the base and head graphs, the exact
+line map of the diff, the parameter lists the parser stored, and the dead-code and test flags of the build.
+Each finding carries the location of every site it is about (``path:line``) and the graph fact that put it there.
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import re
+from collections import defaultdict, deque
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+
+from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
+from code_intel.models import Edge, Node
+from code_intel.review.linemap import Diff, FileDiff
+from code_intel.review.model import ChangedSymbol, Evidence, Finding
+from code_intel.review.signatures import (
+    SIGNATURE_KEEPING_DECORATORS,
+    Signature,
+    bind,
+    breaking_changes,
+    call_sites,
+    decorator_base,
+    index_calls,
+    is_super_call,
+    receiver_is_class,
+)
+from code_intel.review.snapshot import Snapshot
+
+SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
+                          NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
+REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
+# A hub has at least this many distinct callers AND is in the top decile of fan-in (hub_threshold). The decile keeps
+# the rule relative: on click the p90 fan-in is 5, so a fixed bar of 8 would miss most of click's real hubs, while on
+# a large repo the decile alone would call a function with 2 callers a hub.
+HUB_MIN_CALLERS = 5
+# Reverse CALLS hops searched for tests that reach a symbol. Tests usually reach library code through 1-3 layers of
+# public API (test -> command -> parser -> helper); past 4 hops nearly every test reaches every hub, so the list
+# stops saying which tests to run.
+TEST_DEPTH = 4
+# Names too common to search for as text: a textual match says nothing.
+_COMMON_NAMES = frozenset({"get", "set", "run", "main", "call", "init", "load", "save", "read", "write", "open",
+                           "close", "update", "add", "remove", "delete", "create", "parse", "format", "process",
+                           "handle", "execute", "start", "stop", "reset", "clear", "copy", "value", "name", "data",
+                           "items", "keys", "values", "append", "extend", "pop", "join", "split", "send", "emit"})
+_RECEIVER_TIERS = {"receiver_method"}
+
+
+def is_test_path(path: str) -> bool:
+    p = PurePosixPath(path)
+    return (any(part in ("tests", "test", "testing") for part in p.parts[:-1]) or p.name.startswith("test_")
+            or p.name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
+            or p.name == "conftest.py")
+
+
+def qual_of(node_id: str) -> str:
+    parts = node_id.rsplit(":", 2)
+    return parts[1] if len(parts) == 3 else node_id
+
+
+def class_id_of(method: Node) -> str | None:
+    q = qual_of(method.id)
+    if "." not in q:
+        return None
+    return f"{method.file_path}:{q.rsplit('.', 1)[0]}:{NodeKind.CLASS}"
+
+
+def test_id(node: Node) -> str:
+    """A pytest-style node id: ``tests/test_x.py::TestCls::test_m``."""
+    return f"{node.file_path}::{qual_of(node.id).replace('.', '::')}"
+
+
+@dataclass
+class Index:
+    """Lookups over one snapshot's graph."""
+
+    snap: Snapshot
+    nodes: dict[str, Node] = field(default_factory=dict)
+    symbols: dict[str, Node] = field(default_factory=dict)
+    incoming: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    outgoing: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
+    by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
+    by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
+    _calls_ast: dict[str, object] = field(default_factory=dict)
+    _fan_in: dict[str, int] = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, snap: Snapshot) -> Index:
+        ix = cls(snap)
+        for n in snap.graph.iter_nodes():
+            ix.nodes[n.id] = n
+            if n.kind in SYMBOL_KINDS:
+                ix.symbols[n.id] = n
+                ix.by_file[n.file_path].append(n)
+                ix.by_qual[(qual_of(n.id), str(n.kind))].append(n)
+                ix.by_name[n.name].append(n)
+        for e in snap.graph.iter_edges():
+            if e.type in REF_EDGES:
+                ix.incoming[e.target_id].append(e)
+                ix.outgoing[e.source_id].append(e)
+        return ix
+
+    def callers(self, sid: str) -> list[Edge]:
+        return [e for e in self.incoming.get(sid, []) if e.type == EdgeType.CALLS and e.source_id != sid]
+
+    def fan_in(self, sid: str) -> int:
+        if sid not in self._fan_in:
+            self._fan_in[sid] = len({e.source_id for e in self.callers(sid)})
+        return self._fan_in[sid]
+
+    def caller_files(self, sid: str) -> set[str]:
+        return {self.file_of(e.source_id) for e in self.callers(sid)}
+
+    def file_of(self, nid: str) -> str:
+        n = self.nodes.get(nid)
+        return n.file_path if n is not None else nid.rsplit(":", 2)[0]
+
+    def calls_index(self, path: str):
+        if path not in self._calls_ast:
+            self._calls_ast[path] = index_calls("\n".join(self.snap.lines(path)))
+        return self._calls_ast[path]
+
+    def methods_of(self, class_id: str) -> dict[str, Node]:
+        cls = self.nodes.get(class_id)
+        if cls is None:
+            return {}
+        prefix = qual_of(class_id) + "."
+        return {n.name: n for n in self.by_file.get(cls.file_path, [])
+                if n.kind == NodeKind.METHOD and qual_of(n.id).startswith(prefix) and "." not in qual_of(n.id)[len(prefix):]}
+
+    def parents(self, class_id: str) -> list[str]:
+        return [e.target_id for e in self.outgoing.get(class_id, []) if e.type == EdgeType.EXTENDS
+                and e.target_id in self.symbols]
+
+    def children(self, class_id: str) -> list[str]:
+        return [e.source_id for e in self.incoming.get(class_id, []) if e.type == EdgeType.EXTENDS
+                and e.source_id in self.symbols]
+
+    def external_bases(self, class_id: str) -> list[str]:
+        """Dotted names of the bases of a class that are not symbols of this graph (stdlib, a dependency)."""
+        node = self.nodes.get(class_id)
+        if node is None or not any(e.type == EdgeType.EXTENDS and e.target_id not in self.symbols
+                                   for e in self.outgoing.get(class_id, [])):
+            return []
+        return [b for b in class_bases(node) if not any(p.name == b.rsplit(".", 1)[-1]
+                                                         for p in map(self.nodes.get, self.parents(class_id)) if p)]
+
+    def ancestors(self, class_id: str, limit: int = 10) -> list[str]:
+        out, todo, seen = [], list(self.parents(class_id)), {class_id}
+        while todo and len(out) < limit:
+            c = todo.pop(0)
+            if c in seen:
+                continue
+            seen.add(c)
+            out.append(c)
+            todo.extend(self.parents(c))
+        return out
+
+    def descendants(self, class_id: str, limit: int = 50) -> list[str]:
+        out, todo, seen = [], list(self.children(class_id)), {class_id}
+        while todo and len(out) < limit:
+            c = todo.pop(0)
+            if c in seen:
+                continue
+            seen.add(c)
+            out.append(c)
+            todo.extend(self.children(c))
+        return out
+
+    def is_test(self, n: Node | None) -> bool:
+        return n is not None and (bool(n.is_test) or is_test_path(n.file_path))
+
+    def tests_reaching(self, sid: str, depth: int = TEST_DEPTH, limit: int = 12) -> list[str]:
+        """Tests that call *sid* within *depth* reverse CALLS hops, nearest first."""
+        found: list[str] = []
+        seen = {sid}
+        q = deque([(sid, 0)])
+        while q and len(found) < limit:
+            cur, d = q.popleft()
+            if d >= depth:
+                continue
+            for e in self.callers(cur):
+                src = e.source_id
+                if src in seen:
+                    continue
+                seen.add(src)
+                n = self.nodes.get(src)
+                if self.is_test(n):
+                    if n is not None and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and n.name.startswith("test"):
+                        found.append(test_id(n))
+                    q.append((src, d + 1))  # fixtures and helpers lead to tests
+                else:
+                    q.append((src, d + 1))
+        return found
+
+    def hub_threshold(self) -> int:
+        fans = sorted(self.fan_in(s) for s in self.symbols if self.fan_in(s) > 0)
+        if not fans:
+            return HUB_MIN_CALLERS
+        p90 = fans[min(len(fans) - 1, int(len(fans) * 0.9))]
+        return max(HUB_MIN_CALLERS, p90)
+
+    def is_public(self, n: Node) -> bool:
+        reason = str((n.metadata or {}).get("alive_reason") or "")
+        return reason.startswith(("alive_public_api", "alive_exported"))
+
+
+def class_bases(node: Node) -> list[str]:
+    """Dotted base-class names from a class's stored source header (``class C(a.B, Generic[T]):`` → a.B, Generic)."""
+    src = node.source or ""
+    header = src.split("\n", 1)[0] if src.lstrip().startswith("class ") else ""
+    if not header:
+        return []
+    try:
+        cls = ast.parse(header.strip().rstrip(":") + ": pass").body[0]
+    except (SyntaxError, IndexError):
+        return ["?"]
+    out = []
+    for b in getattr(cls, "bases", []):
+        while isinstance(b, ast.Subscript):
+            b = b.value
+        out.append(ast.unparse(b) if isinstance(b, (ast.Name, ast.Attribute)) else "?")
+    return out
+
+
+# External bases that define no methods a subclass's own method could have been hiding (besides object's).
+_EMPTY_BASES = frozenset({"object", "ABC", "abc.ABC", "Generic", "typing.Generic", "t.Generic", "Protocol",
+                          "typing.Protocol", "t.Protocol", "te.Protocol", "typing_extensions.Protocol",
+                          "NamedTuple", "typing.NamedTuple", "t.NamedTuple", "TypedDict", "typing.TypedDict"})
+
+
+def _external_may_define(base: str, name: str) -> bool:
+    """An external base *base* could define a method *name* (unknown bases: assume it could)."""
+    import builtins
+
+    if base in _EMPTY_BASES:
+        return hasattr(object, name)
+    short = base.rsplit(".", 1)[-1]
+    builtin = getattr(builtins, short, None) if base == short or base.startswith("builtins.") else None
+    if isinstance(builtin, type):
+        return hasattr(builtin, name)
+    return True
+
+
+def _span(n: Node) -> tuple[int, int]:
+    a = n.start_line or 0
+    return a, max(a, n.end_line or a)
+
+
+def _touches(n: Node, lines: set[int]) -> bool:
+    a, b = _span(n)
+    return any(a <= ln <= b for ln in lines)
+
+
+def _word(name: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+
+
+def _ev_fact(e: Edge) -> str:
+    tier = (e.metadata or {}).get("resolution_tier")
+    t = str(e.type)
+    return f"{t} edge" + (f" ({tier}, conf {e.confidence:.2f})" if tier else f" (conf {e.confidence:.2f})")
+
+
+def _signature_checkable(n: Node, ix: Index) -> bool:
+    if not n.file_path.endswith(".py") or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+        return False
+    for d in n.decorators or []:
+        if decorator_base(d) not in SIGNATURE_KEEPING_DECORATORS:
+            return False
+    # an overloaded name has several signatures; binding a call to one of them would report calls that match another
+    return not any(decorator_base(d) in ("overload", "typing.overload") for m in ix.by_file.get(n.file_path, [])
+                   if m.name == n.name for d in (m.decorators or []))
+
+
+def _kind_of_method(n: Node) -> str:
+    bases = {decorator_base(d) for d in (n.decorators or [])}
+    if "staticmethod" in bases:
+        return "static"
+    if "classmethod" in bases:
+        return "class"
+    return "instance" if n.kind == NodeKind.METHOD else "function"
+
+
+_CTOR_SKIP_BASES = ("BaseModel", "NamedTuple", "TypedDict", "Enum", "IntEnum", "StrEnum", "Flag", "Protocol")
+_CTOR_SKIP_DECOS = ("dataclass", "dataclasses.dataclass", "attr.s", "attrs.define", "define", "frozen",
+                    "attr.attrs", "attrs.frozen", "pydantic.dataclasses.dataclass")
+
+
+def constructor_of(cls: Node, ix: Index) -> Node | None:
+    """The ``__init__`` that a call of *cls* binds to, when the class's own source makes that certain."""
+    if not cls.file_path.endswith(".py") or cls.kind != NodeKind.CLASS:
+        return None
+    if any(decorator_base(d) in _CTOR_SKIP_DECOS for d in (cls.decorators or [])):
+        return None
+    src = cls.source or ""
+    head = src.split(":", 1)[0] if src else ""
+    if any(b in head for b in _CTOR_SKIP_BASES) or "metaclass" in head:
+        return None
+    meths = ix.methods_of(cls.id)
+    if "__new__" in meths:
+        return None
+    return meths.get("__init__")
+
+
+@dataclass
+class Context:
+    base: Snapshot
+    head: Snapshot
+    diff: Diff
+    bix: Index
+    hix: Index
+    removed_by_file: dict[str, set[int]]  # base path -> removed lines
+    added_by_file: dict[str, set[int]]  # head path -> added lines
+    added_ids: set[str]
+    removed_ids: set[str]
+    modified_ids: set[str]  # in both, body touched
+    moved: dict[str, str]  # base id -> head id (same qualified name, another file)
+    renamed: dict[str, str]  # base id -> head id (same file and kind, different name, similar body)
+    hub_min: int
+
+    def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
+        lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)
+        return bool(lines) and line in lines
+
+    def changed_file(self, path: str) -> bool:
+        return path in self.added_by_file or path in self.removed_by_file
+
+    def anchor_head(self, n: Node) -> int | None:
+        """The def line if it changed, else the first changed line inside the symbol, else the def line."""
+        lines = self.added_by_file.get(n.file_path, set())
+        if n.start_line in lines:
+            return n.start_line
+        a, b = _span(n)
+        inside = sorted(ln for ln in lines if a <= ln <= b)
+        return inside[0] if inside else n.start_line
+
+
+def build_context(base: Snapshot, head: Snapshot, diff: Diff) -> Context:
+    bix, hix = Index.of(base), Index.of(head)
+    removed_by_file: dict[str, set[int]] = {}
+    added_by_file: dict[str, set[int]] = {}
+    for fd in diff.files:
+        if fd.old_path:
+            removed_by_file[fd.old_path] = fd.removed_lines if fd.new_path else set(range(1, 10**7))
+        if fd.new_path:
+            added_by_file[fd.new_path] = fd.added_lines if fd.old_path else set(range(1, 10**7))
+    bids, hids = set(bix.symbols), set(hix.symbols)
+    added, removed = hids - bids, bids - hids
+    modified: set[str] = set()
+    for sid in bids & hids:
+        hn, bn = hix.symbols[sid], bix.symbols[sid]
+        if _touches(hn, added_by_file.get(hn.file_path, set())) or _touches(bn, removed_by_file.get(bn.file_path, set())):
+            modified.add(sid)
+    moved: dict[str, str] = {}
+    for sid in removed:
+        bn = bix.symbols[sid]
+        cands = [n for n in hix.by_qual.get((qual_of(sid), str(bn.kind)), []) if n.id in added]
+        if len(cands) == 1:
+            moved[sid] = cands[0].id
+    renamed: dict[str, str] = {}
+    taken = set(moved.values())
+    for sid in sorted(removed - set(moved)):
+        bn = bix.symbols[sid]
+        best, best_r = None, 0.0
+        b_src = base.lines(bn.file_path)[(bn.start_line or 1) - 1:(bn.end_line or 0)]
+        new_path = diff.by_old().get(bn.file_path).new_path if bn.file_path in diff.by_old() else bn.file_path
+        b_parent = qual_of(sid).rsplit(".", 1)[0] if "." in qual_of(sid) else ""
+        for hn in hix.by_file.get(new_path or "", []):
+            if hn.id not in added or hn.id in taken or hn.kind != bn.kind:
+                continue
+            h_parent = qual_of(hn.id).rsplit(".", 1)[0] if "." in qual_of(hn.id) else ""
+            if h_parent != b_parent:
+                continue
+            h_src = head.lines(hn.file_path)[(hn.start_line or 1) - 1:(hn.end_line or 0)]
+            a = [ln.replace(bn.name, "\0") for ln in b_src[1:]] or [""]
+            b = [ln.replace(hn.name, "\0") for ln in h_src[1:]] or [""]
+            r = difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+            if (bn.parameters or "") == (hn.parameters or ""):
+                r += 0.1
+            if r > best_r:
+                best, best_r = hn.id, r
+        # 0.8 with the name blanked out: a rename keeps the body, so the bodies match almost line for line; two
+        # different short functions in one file (getters, small wrappers) score 0.4-0.7. Pairing a removal with an
+        # unrelated addition would report the wrong "renamed to", so the bar is high and unmatched removals are
+        # treated as plain removals (still checked for references).
+        if best is not None and best_r >= 0.8:
+            renamed[sid] = best
+            taken.add(best)
+    return Context(base, head, diff, bix, hix, removed_by_file, added_by_file, added, removed, modified, moved,
+                   renamed, hix.hub_threshold())
+
+
+# ---------------------------------------------------------------------------
+# Changed-symbol summary (blast radius per symbol)
+# ---------------------------------------------------------------------------
+
+
+def changed_symbols(ctx: Context) -> list[ChangedSymbol]:
+    out: list[ChangedSymbol] = []
+    diff_files = ctx.diff.changed_paths()
+
+    def summarize(n: Node, ix: Index, change: str, sid_for_callers: str | None) -> ChangedSymbol:
+        sid = sid_for_callers or n.id
+        callers = ix.callers(sid)
+        files = {ix.file_of(e.source_id) for e in callers}
+        outside = {e.source_id for e in callers if ix.file_of(e.source_id) not in diff_files}
+        return ChangedSymbol(n.id, n.name, str(n.kind), n.file_path, n.start_line, change,
+                             callers=len({e.source_id for e in callers}), caller_files=len(files),
+                             callers_outside_diff=len(outside), tests=ix.tests_reaching(sid, limit=5),
+                             public=ix.is_public(n), hub=ix.fan_in(sid) >= ctx.hub_min)
+
+    for sid in sorted(ctx.modified_ids):
+        n = ctx.hix.symbols[sid]
+        if n.kind == NodeKind.CLASS:
+            continue  # a class "changes" whenever a method does; its methods are listed instead
+        out.append(summarize(n, ctx.hix, "modified", None))
+    for sid in sorted(ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())):
+        out.append(summarize(ctx.hix.symbols[sid], ctx.hix, "added", None))
+    for sid in sorted(ctx.removed_ids):
+        change = "moved" if sid in ctx.moved else ("renamed" if sid in ctx.renamed else "removed")
+        out.append(summarize(ctx.bix.symbols[sid], ctx.bix, change, None))
+    return [c for c in out if not is_test_path(c.path)] + [c for c in out if is_test_path(c.path)]
+
+
+# ---------------------------------------------------------------------------
+# Check 1: removed / renamed symbols that are still referenced
+# ---------------------------------------------------------------------------
+
+
+def _resolves_in_head(ctx: Context, src_id: str, name: str, etype: EdgeType, line: int | None) -> bool:
+    """The head graph resolves a reference of *name* from *src_id* (to a moved, re-exported or inherited symbol)."""
+    for e in ctx.hix.outgoing.get(src_id, []):
+        if e.type != etype:
+            continue
+        tgt = ctx.hix.nodes.get(e.target_id)
+        if tgt is None:
+            continue
+        if tgt.name == name or (etype == EdgeType.IMPORTS and tgt.kind == NodeKind.FILE):
+            if etype == EdgeType.CALLS and line is not None and (e.metadata or {}).get("call_line") not in (line, None):
+                continue
+            # ``from pkg import name`` resolved to pkg's file: fine only if pkg's head file still binds name
+            if etype == EdgeType.IMPORTS and tgt.kind == NodeKind.FILE and not _file_binds(ctx, tgt.file_path, name):
+                continue
+            return True
+    return False
+
+
+def _file_binds(ctx: Context, path: str, name: str) -> bool:
+    """The head version of *path* still binds *name* (defines, imports or assigns it)."""
+    if any(n.name == name for n in ctx.hix.by_file.get(path, [])):
+        return True
+    w = re.escape(name)
+    rx = re.compile(rf"^\s*(?:from\s+\S+\s+import\b.*(?<![\w.]){w}\b|import\b.*(?<![\w.]){w}\b|{w}\s*(?::[^=]*)?=|(?:async\s+)?def\s+{w}\b|class\s+{w}\b)")
+    return any(rx.search(ln) for ln in ctx.head.lines(path))
+
+
+def _inherited_in_head(ctx: Context, bn: Node) -> bool:
+    if bn.kind != NodeKind.METHOD:
+        return False
+    cid = class_id_of(bn)
+    if cid is None or cid not in ctx.hix.symbols:
+        return False
+    for anc in [cid, *ctx.hix.ancestors(cid)]:
+        if anc != cid and bn.name in ctx.hix.methods_of(anc):
+            return True
+        if any(_external_may_define(b, bn.name) for b in ctx.hix.external_bases(anc)):
+            return True  # a base outside the graph (stdlib, a dependency) may define it
+    meths = ctx.hix.methods_of(cid)
+    return "__getattr__" in meths or "__getattribute__" in meths
+
+
+def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
+    if e.type == EdgeType.CALLS:
+        return (e.metadata or {}).get("call_line")
+    src = ctx.bix.nodes.get(e.source_id)
+    if src is None:
+        return None
+    lines = ctx.base.lines(src.file_path)
+    a, b = (1, len(lines)) if src.kind == NodeKind.FILE else _span(src)
+    rx = _word(name)
+    for i in range(max(a, 1), min(b, len(lines)) + 1):
+        if rx.search(lines[i - 1]):
+            return i
+    return None
+
+
+def _overridden_base(ctx: Context, bn: Node) -> Node | None:
+    """The in-graph ancestor method that a removed method *bn* used to override (it now takes the calls)."""
+    if bn.kind != NodeKind.METHOD:
+        return None
+    cid = class_id_of(bn)
+    if cid is None or cid not in ctx.hix.symbols:
+        return None
+    for anc in ctx.hix.ancestors(cid):
+        m = ctx.hix.methods_of(anc).get(bn.name)
+        if m is not None:
+            return m
+    return None
+
+
+def check_removed_overrides(ctx: Context) -> list[Finding]:
+    """A removed or renamed override: calls through the base type silently run the base implementation now."""
+    out: list[Finding] = []
+    for sid in sorted(ctx.removed_ids):
+        bn = ctx.bix.symbols[sid]
+        if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
+            continue
+        base_m = _overridden_base(ctx, bn)
+        if base_m is None or not (sid in ctx.renamed or ctx.bix.callers(base_m.id) or ctx.bix.callers(sid)):
+            continue
+        renamed = sid in ctx.renamed
+        new_name = ctx.hix.symbols[ctx.renamed[sid]].name if renamed else ""
+        cls = qual_of(class_id_of(bn) or "")
+        # The base hierarchy renamed the hook too (click 4f776f2: Parameter.consume_value became a deprecated shim
+        # over _consume_value, and Option.consume_value became Option._consume_value): the override still
+        # overrides, under its new name. Measured on click's last 30 merged commits this was the only override
+        # warning that was not a behaviour change, so it is a note, not a warning.
+        retargeted = None
+        if renamed and class_id_of(bn) in ctx.hix.symbols:
+            retargeted = next((m for anc in ctx.hix.ancestors(class_id_of(bn))
+                               if (m := ctx.hix.methods_of(anc).get(new_name)) is not None), None)
+        if retargeted is not None:
+            anchor = ctx.hix.symbols[ctx.renamed[sid]]
+            out.append(Finding(
+                rule="override-drift", severity="info", confidence=0.6,
+                title=(f"`{qual_of(sid)}` was renamed to `{new_name}` together with the base: it now overrides "
+                       f"`{qual_of(retargeted.id)}`"),
+                message=(f"Code that still calls `{bn.name}` on a `{cls}` reaches `{qual_of(base_m.id)}`; check that "
+                         f"it forwards to `{new_name}`."),
+                path=anchor.file_path, line=anchor.start_line, side="RIGHT", symbol=sid,
+                evidence=[Evidence(retargeted.file_path, retargeted.start_line, "the base method it overrides now",
+                                   ctx.head.line(retargeted.file_path, retargeted.start_line).strip()[:160], "RIGHT",
+                                   "EXTENDS chain + same method name",
+                                   ctx.in_diff(retargeted.file_path, retargeted.start_line))],
+                facts={"base": retargeted.id, "old_base": base_m.id},
+                tests=ctx.bix.tests_reaching(sid, limit=8),
+            ))
+            continue
+        src = ctx.hix.symbols.get(base_m.id, base_m)
+        body = " ".join(ctx.head.lines(src.file_path)[(src.start_line or 1):(src.end_line or 0)])
+        abstract = "NotImplementedError" in body or any("abstractmethod" in d for d in (src.decorators or []))
+        anchor = ctx.hix.symbols[ctx.renamed[sid]] if renamed else None
+        out.append(Finding(
+            rule="override-drift", severity="error" if abstract else "warning",
+            confidence=0.85 if renamed else 0.7,
+            title=(f"`{qual_of(sid)}` was renamed to `{new_name}`: it no longer overrides `{qual_of(base_m.id)}`"
+                   if renamed else f"override `{qual_of(sid)}` was removed: `{cls}` now uses `{qual_of(base_m.id)}`"),
+            message=(f"Calls of `{bn.name}` on a `{cls}` now run `{qual_of(base_m.id)}`"
+                     + (" which raises NotImplementedError / is abstract." if abstract else ".")),
+            path=anchor.file_path if anchor else bn.file_path, line=anchor.start_line if anchor else bn.start_line,
+            side="RIGHT" if anchor else "LEFT", symbol=sid,
+            evidence=[Evidence(src.file_path, src.start_line, "the base method that takes the calls now",
+                               ctx.head.line(src.file_path, src.start_line).strip()[:160], "RIGHT",
+                               "EXTENDS chain + same method name", ctx.in_diff(src.file_path, src.start_line))],
+            facts={"callers": ctx.bix.fan_in(base_m.id) + ctx.bix.fan_in(sid), "base": base_m.id},
+            suggestion=f"Keep the method name `{bn.name}` (or rename the base method and every override together).",
+            tests=ctx.bix.tests_reaching(sid, limit=8),
+        ))
+    return out
+
+
+def check_removed_references(ctx: Context) -> list[Finding]:
+    findings: list[Finding] = []
+    for sid in sorted(ctx.removed_ids):
+        bn = ctx.bix.symbols[sid]
+        if ctx.bix.is_test(bn) or bn.name.startswith("__") and bn.name.endswith("__"):
+            continue
+        if _inherited_in_head(ctx, bn):
+            continue
+        new_id = ctx.moved.get(sid) or ctx.renamed.get(sid)
+        new_name = ctx.hix.symbols[new_id].name if new_id else None
+        sites: list[Evidence] = []
+        site_conf: list[float] = []
+        seen_sites: set[tuple[str, int]] = set()
+        for e in ctx.bix.incoming.get(sid, []):
+            if e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + "."):
+                continue  # a symbol's own members
+            src_b = ctx.bix.nodes.get(e.source_id)
+            if src_b is None or e.source_id in ctx.removed_ids:
+                continue
+            src_h_id = e.source_id if e.source_id in ctx.hix.nodes else ctx.moved.get(e.source_id) or ctx.renamed.get(e.source_id)
+            if src_h_id is None:
+                continue  # the referencing code is gone too
+            bline = _base_ref_line(ctx, e, bn.name)
+            if bline is None:
+                continue
+            hpath, hline = ctx.diff.map_line(src_b.file_path, bline)
+            if hpath is None:
+                continue
+            if hline is None:
+                # the referencing line was edited: still broken only if its new text keeps the old name
+                fd = ctx.diff.by_old().get(src_b.file_path)
+                h = fd.hunk_for_old(bline) if fd else None
+                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if _word(bn.name).search(t)), None)
+                if hit is None:
+                    continue
+                hline, conf = hit, 0.8
+            else:
+                conf = 0.95
+            text = ctx.head.line(hpath, hline)
+            if not _word(bn.name).search(text):
+                continue
+            hline_owner = src_h_id
+            if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None):
+                continue
+            tier = (e.metadata or {}).get("resolution_tier")
+            if tier in _RECEIVER_TIERS:
+                conf -= 0.1
+                if len(ctx.hix.by_name.get(bn.name, [])) > 0:
+                    conf -= 0.15  # another symbol of that name may now take the call
+            key = (hpath, hline)
+            if key in seen_sites:
+                continue
+            seen_sites.add(key)
+            site_conf.append(conf)
+            sites.append(Evidence(hpath, hline, f"still references `{bn.name}`", text.strip()[:160], "RIGHT",
+                                  f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline)))
+        sites.extend(_text_references(ctx, bn, seen_sites))
+        if not sites:
+            continue
+        graph_sites = [s for s in sites if not s.fact.startswith("text")]
+        conf = max(site_conf) if site_conf else 0.55
+        outside = [s for s in sites if not ctx.changed_file(s.path)]
+        what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
+        title = f"`{qual_of(sid)}` was {what} but {len(sites)} reference(s) still use `{bn.name}`"
+        anchor_path, anchor_line, side = bn.file_path, bn.start_line, "LEFT"
+        if new_id:
+            hn = ctx.hix.symbols[new_id]
+            anchor_path, anchor_line, side = hn.file_path, hn.start_line, "RIGHT"
+        f = Finding(
+            rule="removed-still-referenced",
+            severity="error" if graph_sites else "warning",
+            confidence=conf,
+            title=title,
+            message=(f"{len(sites)} site(s) still use `{bn.name}`"
+                     + (f", {len(outside)} of them in files this change does not touch" if outside else "")
+                     + ". They will fail at import or call time."),
+            path=anchor_path, line=anchor_line, side=side, symbol=sid,
+            evidence=sites[:20],
+            facts={"callers": ctx.bix.fan_in(sid), "sites": len(sites), "sites_outside_diff": len(outside),
+                   "change": what, **({"new_symbol": new_id} if new_id else {})},
+            suggestion=(f"Update the remaining references to `{new_name}`, or keep `{bn.name} = {new_name}` as an alias."
+                        if sid in ctx.renamed else
+                        f"Update the remaining references, or keep `{bn.name}` (a deprecated alias) until they move."),
+            tests=ctx.bix.tests_reaching(sid, limit=8),
+        )
+        findings.append(f)
+    return findings
+
+
+def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:
+    """References the graph did not resolve: the name used as code (a call, an attribute, an import) in files that
+    imported its module in the base graph, when no head symbol of that name could satisfy it."""
+    name = bn.name
+    if len(name) < 4 or name in _COMMON_NAMES or name in BUILTIN_BLOCKLIST or ctx.hix.by_name.get(name):
+        return []
+    importers: set[str] = {bn.file_path}
+    file_id = f"{bn.file_path}:{PurePosixPath(bn.file_path).name}:{NodeKind.FILE}"
+    for e in ctx.bix.incoming.get(file_id, []) + ctx.bix.incoming.get(bn.id, []):
+        if e.type == EdgeType.IMPORTS:
+            importers.add(ctx.bix.file_of(e.source_id))
+    out: list[Evidence] = []
+    for path in sorted(importers):
+        hpath = ctx.diff.by_old()[path].new_path if path in ctx.diff.by_old() else path
+        if not hpath:
+            continue
+        lines = ctx.head.lines(hpath)
+        for i in code_uses(lines, name, python=hpath.endswith(".py")):
+            if (hpath, i) in seen:
+                continue
+            out.append(Evidence(hpath, i, f"still uses `{name}`", lines[i - 1].strip()[:160], "RIGHT",
+                                "text: identifier in a file that imported its module (the graph did not resolve it)",
+                                ctx.in_diff(hpath, i)))
+            seen.add((hpath, i))
+            if len(out) >= 10:
+                return out
+    return out
+
+
+def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
+    """Lines where *name* is used as code: called, read as an attribute, or imported (not defined, not in a string
+    or comment). Python is tokenized; other languages use a line regex that skips comment lines."""
+    hits: list[int] = []
+    if python:
+        import io
+        import tokenize
+
+        try:
+            toks = list(tokenize.generate_tokens(io.StringIO("\n".join(lines) + "\n").readline))
+        except (tokenize.TokenError, SyntaxError, IndentationError):
+            toks = []
+        for k, t in enumerate(toks):
+            if t.type != tokenize.NAME or t.string != name:
+                continue
+            j = k - 1
+            while j >= 0 and toks[j].type in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+                j -= 1
+            prev = toks[j] if j >= 0 else None
+            nxt = toks[k + 1] if k + 1 < len(toks) else None
+            line_text = lines[t.start[0] - 1].lstrip() if t.start[0] <= len(lines) else ""
+            if prev is not None and prev.type == tokenize.NAME and prev.string in ("def", "class"):
+                continue
+            called = nxt is not None and nxt.string == "("
+            attr = prev is not None and prev.string == "."
+            imported = line_text.startswith(("from ", "import ")) or (
+                prev is not None and prev.string in (",", "(") and _in_import(toks, k))
+            if (called or attr or imported) and t.start[0] not in hits:
+                hits.append(t.start[0])
+        return hits
+    rx = re.compile(rf"(?:\.{re.escape(name)}\b|(?<![\w.$]){re.escape(name)}\s*\(|\bimport\b.*(?<![\w.$]){re.escape(name)}\b)")
+    for i, text in enumerate(lines, 1):
+        s = text.lstrip()
+        if s.startswith(("//", "#", "*", "/*", "function ", "def ", "class ", "func ")):  # comments, definitions
+            continue
+        if rx.search(text):
+            hits.append(i)
+    return hits
+
+
+def _in_import(toks: list, k: int) -> bool:
+    """Token *k* sits inside a parenthesised ``from x import (a, b)`` list."""
+    import tokenize
+
+    depth = 0
+    for j in range(k - 1, max(-1, k - 400), -1):
+        t = toks[j]
+        if t.string == ")":
+            depth += 1
+        elif t.string == "(":
+            if depth == 0:
+                return any(toks[x].type == tokenize.NAME and toks[x].string == "import" for x in range(max(0, j - 3), j))
+            depth -= 1
+        elif t.type == tokenize.NEWLINE:
+            return False
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Check 2: call sites that no longer bind to the signature they call
+# ---------------------------------------------------------------------------
+
+
+def _target_signature(ctx: Context, tgt: Node) -> tuple[Signature | None, Node | None, str]:
+    """(signature as called, the def it comes from, mode) for a CALLS target in head."""
+    ix = ctx.hix
+    if tgt.kind == NodeKind.CLASS:
+        init = constructor_of(tgt, ix)
+        if init is None or not _signature_checkable(init, ix):
+            return None, None, ""
+        sig = Signature.parse(init.parameters)
+        return (sig.drop_first() if sig else None), init, "ctor"
+    if not _signature_checkable(tgt, ix):
+        return None, None, ""
+    sig = Signature.parse(tgt.parameters)
+    if sig is None:
+        return None, None, ""
+    return sig, tgt, _kind_of_method(tgt)
+
+
+def check_call_bindings(ctx: Context) -> list[Finding]:
+    """Bind every call that might have changed: calls of a symbol whose signature changed, and calls on changed
+    lines. One finding per called symbol, listing every site that would raise ``TypeError``."""
+    ix = ctx.hix
+    sig_changed: set[str] = set()
+    for sid in ctx.modified_ids:
+        hn, bn = ix.symbols[sid], ctx.bix.symbols[sid]
+        if (hn.parameters or "") != (bn.parameters or ""):
+            sig_changed.add(sid)
+            if hn.name == "__init__":
+                cid = class_id_of(hn)
+                if cid:
+                    sig_changed.add(cid)
+    candidates: dict[str, list[Edge]] = defaultdict(list)
+    for sid in sig_changed:
+        candidates[sid].extend(ix.callers(sid))
+    for path, lines in ctx.added_by_file.items():
+        if not path.endswith(".py"):
+            continue
+        for n in ix.by_file.get(path, []):
+            for e in ix.outgoing.get(n.id, []):
+                if e.type == EdgeType.CALLS and (e.metadata or {}).get("call_line") in lines:
+                    candidates[e.target_id].append(e)
+        file_id = f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"
+        for e in ix.outgoing.get(file_id, []):
+            if e.type == EdgeType.CALLS and (e.metadata or {}).get("call_line") in lines:
+                candidates[e.target_id].append(e)
+    findings: list[Finding] = []
+    for tid, edges in sorted(candidates.items()):
+        tgt = ix.nodes.get(tid)
+        if tgt is None or tgt.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
+            continue
+        sig, def_node, mode = _target_signature(ctx, tgt)
+        if sig is None or def_node is None:
+            continue
+        bad: list[Evidence] = []
+        seen: set[tuple[str, int]] = set()
+        for e in edges:
+            line = (e.metadata or {}).get("call_line")
+            path = ix.file_of(e.source_id)
+            if not line or not path.endswith(".py") or (path, line) in seen:
+                continue
+            seen.add((path, line))
+            cix = ix.calls_index(path)
+            if not getattr(cix, "ok", False):
+                continue
+            for site, node in call_sites(cix, line, tgt.name, ctx.head.lines(path)):
+                if is_super_call(node) and mode == "instance":
+                    s = sig.drop_first()
+                elif mode == "instance":
+                    cls = ix.nodes.get(class_id_of(def_node) or "")
+                    s = sig if (cls is not None and receiver_is_class(node, cls.name)) else sig.drop_first()
+                elif mode == "class":
+                    s = sig.drop_first()
+                else:
+                    s = sig
+                problems = bind(s, site)
+                if problems:
+                    bad.append(Evidence(path, line, "; ".join(problems), site.text, "RIGHT",
+                                        f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line)))
+        if not bad:
+            continue
+        outside = [b for b in bad if not ctx.changed_file(b.path)]
+        changed_sig = def_node.id in sig_changed or tid in sig_changed
+        bsig = ctx.bix.symbols.get(def_node.id)
+        old = Signature.parse(bsig.parameters) if bsig is not None else None
+        what = f"`{qual_of(tid)}`" + (" (constructor)" if mode == "ctor" else "")
+        anchor = def_node if changed_sig else None
+        if anchor is not None:
+            path, line = anchor.file_path, ctx.anchor_head(anchor)
+        else:
+            first_in = next((b for b in bad if b.in_diff), bad[0])
+            path, line = first_in.path, first_in.line
+        conf = 0.95
+        if all("receiver_method" in b.fact for b in bad):
+            conf = 0.8
+        findings.append(Finding(
+            rule="broken-call",
+            severity="error",
+            confidence=conf,
+            title=f"{len(bad)} call(s) of {what} no longer match its signature",
+            message=(f"{what} takes `{sig.render()}`"
+                     + (f" (was `{(old.drop_first() if old and mode in ('instance', 'class', 'ctor') else old).render()}`)" if old and changed_sig else "")
+                     + f"; {len(bad)} call site(s) would raise TypeError"
+                     + (f", {len(outside)} in files this change does not touch." if outside else ".")),
+            path=path, line=line, side="RIGHT", symbol=tid,
+            evidence=bad[:20],
+            facts={"callers": ix.fan_in(tid), "broken_sites": len(bad), "sites_outside_diff": len(outside),
+                   "signature": sig.render(), "signature_changed": changed_sig},
+            suggestion=("Update the call sites listed, or give the new parameter a default so existing calls keep "
+                        "working." if changed_sig else "Fix the call to match the signature."),
+            tests=ix.tests_reaching(tid, limit=8),
+        ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 3: public API changes
+# ---------------------------------------------------------------------------
+
+
+def check_public_api(ctx: Context) -> list[Finding]:
+    out: list[Finding] = []
+    for sid in sorted(ctx.removed_ids):
+        bn = ctx.bix.symbols[sid]
+        if not ctx.bix.is_public(bn) or bn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
+            continue
+        if sid in ctx.moved and ctx.hix.is_public(ctx.hix.symbols[ctx.moved[sid]]):
+            continue
+        if _inherited_in_head(ctx, bn):
+            continue
+        what = f"renamed to `{ctx.hix.symbols[ctx.renamed[sid]].name}`" if sid in ctx.renamed else "removed"
+        out.append(Finding(
+            rule="public-api-break", severity="warning", confidence=0.8,
+            title=f"public `{qual_of(sid)}` was {what}",
+            message=(f"`{qual_of(sid)}` is public API ({(bn.metadata or {}).get('alive_reason', '')}); code outside this "
+                     "repository that uses it breaks."),
+            path=bn.file_path, line=bn.start_line, side="LEFT", symbol=sid,
+            facts={"callers": ctx.bix.fan_in(sid), "public_reason": (bn.metadata or {}).get("alive_reason")},
+            suggestion="Keep a deprecated alias for a release, and note the break in the changelog.",
+            tags=["breaking"],
+        ))
+    for sid in sorted(ctx.modified_ids):
+        hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
+        if not (ctx.bix.is_public(bn) or ctx.hix.is_public(hn)) or (hn.parameters or "") == (bn.parameters or ""):
+            continue
+        if not hn.file_path.endswith(".py") or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+            continue
+        old, new = Signature.parse(bn.parameters), Signature.parse(hn.parameters)
+        if old is None or new is None:
+            continue
+        breaks = breaking_changes(old, new)
+        if not breaks:
+            continue
+        out.append(Finding(
+            rule="public-api-break", severity="warning", confidence=0.85,
+            title=f"public `{qual_of(sid)}` changed incompatibly: {breaks[0]}",
+            message=f"`{qual_of(sid)}{old.render()}` → `{new.render()}`: " + "; ".join(breaks) + ".",
+            path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid,
+            facts={"callers": ctx.hix.fan_in(sid), "breaks": breaks, "old": old.render(), "new": new.render()},
+            suggestion="Give new parameters defaults and keep old names working (accept and warn), or note the break.",
+            tags=["breaking"],
+        ))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Check 4: override drift (cross-file contract)
+# ---------------------------------------------------------------------------
+
+
+def check_override_drift(ctx: Context) -> list[Finding]:
+    ix, bix = ctx.hix, ctx.bix
+    out: list[Finding] = []
+    for sid in sorted(ctx.modified_ids):
+        hn, bn = ix.symbols[sid], bix.symbols[sid]
+        if hn.kind != NodeKind.METHOD or not hn.file_path.endswith(".py") or hn.name.startswith("__"):
+            continue
+        if (hn.parameters or "") == (bn.parameters or ""):
+            continue
+        new, old = Signature.parse(hn.parameters), Signature.parse(bn.parameters)
+        if new is None or old is None:
+            continue
+        cid = class_id_of(hn)
+        if cid is None or cid not in ix.symbols:
+            continue
+        related: list[tuple[str, Node]] = []
+        for anc in ix.ancestors(cid):
+            m = ix.methods_of(anc).get(hn.name)
+            if m is not None:
+                related.append(("overrides", m))
+                break
+        for desc in ix.descendants(cid):
+            m = ix.methods_of(desc).get(hn.name)
+            if m is not None:
+                related.append(("overridden by", m))
+        drift: list[Evidence] = []
+        for rel, m in related:
+            if m.id in ctx.modified_ids and (m.parameters or "") != (bix.symbols.get(m.id, m).parameters or ""):
+                continue  # updated in the same change
+            ms = Signature.parse(m.parameters)
+            if ms is None or ms.has_varargs or ms.has_varkw:
+                continue
+            was = [p.name for p in old.params if p.kind not in ("varargs", "varkw")]
+            now = [p.name for p in new.params if p.kind not in ("varargs", "varkw")]
+            theirs = [p.name for p in ms.params if p.kind not in ("varargs", "varkw")]
+            if was == theirs and now != theirs:
+                drift.append(Evidence(m.file_path, m.start_line, f"{rel} `{qual_of(m.id)}{ms.render()}` (unchanged)",
+                                      ctx.head.line(m.file_path, m.start_line).strip()[:160], "RIGHT",
+                                      "EXTENDS chain + same method name", ctx.in_diff(m.file_path, m.start_line)))
+        if drift:
+            out.append(Finding(
+                rule="override-drift", severity="warning", confidence=0.8,
+                title=f"`{qual_of(sid)}` now takes `{new.render()}` but {len(drift)} related override(s) still take `{old.render()}`",
+                message="Callers that go through the base type will pass arguments the other implementations do not accept.",
+                path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=drift,
+                facts={"callers": ix.fan_in(sid), "related": len(drift)},
+                suggestion="Change the overrides in the same change, or keep the old parameters accepted.",
+                tests=ix.tests_reaching(sid, limit=8),
+            ))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Check 5: hub changes with no test, and inverted conditions in used code
+# ---------------------------------------------------------------------------
+
+_FLIP_PAIRS = [("==", "!="), ("<=", ">"), (">=", "<"), (" is not ", " is "), (" not in ", " in "), (" and ", " or "),
+               ("True", "False"), ("any(", "all("), ("&&", "||"), ("===", "!==")]
+_COND_START = re.compile(r"^\s*(if|elif|while|return|assert|and|or|\w+\s*=)\b|\bif\b|\bwhile\b|&&|\|\|")
+
+
+def _is_flip(old: str, new: str) -> bool:
+    """*new* is *old* with its condition inverted: one ``not`` more or less (parentheses aside), or one comparison /
+    boolean operator swapped for its opposite."""
+    a, b = " ".join(old.split()), " ".join(new.split())
+    if a == b or not _COND_START.search(a):
+        return False
+    n_a, n_b = len(re.findall(r"\bnot\b", a)), len(re.findall(r"\bnot\b", b))
+
+    def bare(x: str) -> str:
+        return re.sub(r"[()\s]", "", re.sub(r"\bnot\b", "", x))
+
+    if abs(n_a - n_b) == 1 and bare(a) == bare(b):
+        return True
+    for x, y in _FLIP_PAIRS:
+        if a.replace(x, "\0") == b.replace(y, "\0") or a.replace(y, "\0") == b.replace(x, "\0"):
+            return True
+    return False
+
+
+def _flips(fd: FileDiff, lo: int, hi: int) -> list[tuple[int, str, str]]:
+    """Rewritten lines inside [lo, hi] whose only change inverts a condition (hunks that replace line for line)."""
+    out = []
+    for h in fd.hunks:
+        if not h.removed or len(h.removed) != len(h.added):
+            continue
+        for (_, old), (ln, new) in zip(sorted(h.removed.items()), sorted(h.added.items())):
+            if lo <= ln <= hi and _is_flip(old, new):
+                out.append((ln, old.strip(), new.strip()))
+    return out
+
+
+def check_hub_changes(ctx: Context) -> list[Finding]:
+    ix = ctx.hix
+    out: list[Finding] = []
+    tests_in_diff = {p for p in ctx.added_by_file if is_test_path(p)} | {p for p in ctx.removed_by_file if is_test_path(p)}
+    by_new = ctx.diff.by_new()
+    for sid in sorted(ctx.modified_ids):
+        n = ix.symbols[sid]
+        if n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or ix.is_test(n):
+            continue
+        fan = ix.fan_in(sid)
+        tests = ix.tests_reaching(sid, limit=12)
+        touched_tests = [t for t in tests if t.split("::", 1)[0] in tests_in_diff]
+        fd = by_new.get(n.file_path)
+        a, b = _span(n)
+        flips = _flips(fd, a, b) if fd else []
+        files = ix.caller_files(sid)
+        if flips and fan >= 2:
+            ln, old, new = flips[0]
+            conf = 0.6 if not touched_tests else 0.35
+            out.append(Finding(
+                rule="logic-flip", severity="warning" if not touched_tests else "info", confidence=conf,
+                title=f"condition inverted in `{qual_of(sid)}` ({fan} callers in {len(files)} files)",
+                message=(f"`{old}` → `{new}`. {fan} caller(s) depend on the old behaviour"
+                         + ("; no test that reaches it changed in this diff." if not touched_tests
+                            else f"; {len(touched_tests)} test(s) that reach it changed too.")),
+                path=n.file_path, line=ln, side="RIGHT", symbol=sid,
+                evidence=[Evidence(ix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "caller",
+                                   ctx.head.line(ix.file_of(e.source_id), (e.metadata or {}).get("call_line")).strip()[:160],
+                                   "RIGHT", f"{_ev_fact(e)} from {qual_of(e.source_id)}")
+                          for e in ix.callers(sid)[:6]],
+                facts={"callers": fan, "caller_files": len(files), "tests": len(tests), "tests_changed": len(touched_tests)},
+                suggestion=("Confirm the inversion is intended and add a test for the branch that changed."
+                            if not tests else "Run the tests listed; add a case for the branch that changed."),
+                tests=tests,
+            ))
+            continue
+        if fan >= ctx.hub_min and not tests:
+            out.append(Finding(
+                rule="untested-hub-change", severity="warning", confidence=0.7,
+                title=f"`{qual_of(sid)}` has {fan} callers in {len(files)} files and no test reaches it",
+                message=f"A change here reaches {fan} call sites; no test calls it within {TEST_DEPTH} hops.",
+                path=n.file_path, line=ctx.anchor_head(n), side="RIGHT", symbol=sid,
+                evidence=[Evidence(ix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "caller", "", "RIGHT",
+                                   f"{_ev_fact(e)} from {qual_of(e.source_id)}") for e in ix.callers(sid)[:6]],
+                facts={"callers": fan, "caller_files": len(files), "hub_threshold": ctx.hub_min},
+                suggestion=f"Add a test that calls `{n.name}` directly.",
+            ))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Check 6: new dead code
+# ---------------------------------------------------------------------------
+
+
+def check_new_dead_code(ctx: Context) -> list[Finding]:
+    ix, bix = ctx.hix, ctx.bix
+    out: list[Finding] = []
+    renamed_or_moved = set(ctx.renamed.values()) | set(ctx.moved.values())
+    for sid, n in sorted(ix.symbols.items()):
+        if ix.is_test(n) or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
+            continue
+        meta = n.metadata or {}
+        status = meta.get("dead_status")
+        is_new = sid in ctx.added_ids and sid not in renamed_or_moved
+        was = (bix.symbols.get(sid).metadata or {}).get("dead_status") if sid in bix.symbols else None
+        lost = [e for e in bix.callers(sid) if e.source_id in ctx.removed_ids or e.source_id in ctx.modified_ids]
+        newly_dead = status == "dead" and sid in bix.symbols and was != "dead" and bool(lost)
+        if is_new and status == "dead":
+            conf, sev, why = 0.9, "warning", "is new and nothing calls, imports or exports it"
+        elif newly_dead:
+            conf, sev, why = 0.85, "warning", "lost its last caller in this change"
+        elif is_new and status == "suspected":
+            conf, sev, why = 0.5, "info", f"is new and only suspected live ({meta.get('dead_reason', '')})"
+        elif is_new and not ix.incoming.get(sid) and str(meta.get("alive_reason", "")).startswith("alive_public_api") \
+                and not n.name.startswith("_") and n.kind != NodeKind.METHOD:
+            conf, sev, why = 0.6, "warning", "is new public API with no caller and no test in this repository"
+        else:
+            continue
+        if n.kind == NodeKind.METHOD and sid not in ctx.added_ids and not newly_dead:
+            continue
+        if newly_dead:
+            ev = [Evidence(bix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "former caller", "", "LEFT",
+                           f"base {_ev_fact(e)} from {qual_of(e.source_id)}") for e in lost[:6]]
+        else:
+            ev = []
+        out.append(Finding(
+            rule="new-dead-code", severity=sev, confidence=conf,
+            title=f"`{qual_of(sid)}` {why}",
+            message=f"Nothing in the graph reaches `{qual_of(sid)}` ({meta.get('dead_reason') or status or 'no callers'}).",
+            path=n.file_path, line=n.start_line, side="RIGHT", symbol=sid, evidence=ev,
+            facts={"callers": 0, "dead_status": status, "dead_reason": meta.get("dead_reason")},
+            suggestion="Call it from where it is needed, or delete it." if not newly_dead
+            else "Delete it too, or keep it on purpose (and say why).",
+        ))
+    return out
+
+
+ALL_CHECKS = (check_call_bindings, check_removed_references, check_removed_overrides, check_public_api,
+              check_override_drift, check_hub_changes, check_new_dead_code)
+
+
+def run_checks(ctx: Context, checks: Iterable = ALL_CHECKS) -> list[Finding]:
+    out: list[Finding] = []
+    for check in checks:
+        out.extend(check(ctx))
+    return out

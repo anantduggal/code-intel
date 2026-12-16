@@ -1,0 +1,234 @@
+"""Review a diff with the code graph: ``review(repo, "main...HEAD")`` → a ranked, de-duplicated :class:`Report`.
+
+Steps: resolve the range → build the base and head graph snapshots (cached by tree) → ``git diff -U0`` →
+deterministic checks (:mod:`code_intel.review.checks`) → merge findings about the same symbol → rank.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from code_intel.review.checks import (
+    ALL_CHECKS,
+    build_context,
+    changed_symbols,
+    is_test_path,
+    run_checks,
+)
+from code_intel.review.linemap import Diff, git_diff
+from code_intel.review.model import SEVERITIES, Finding, Report
+from code_intel.review.snapshot import (
+    WORKTREE,
+    Snapshot,
+    SnapshotBuilder,
+    git,
+    resolve_ref,
+)
+
+_SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
+
+
+def parse_range(repo: Path, spec: str | None) -> tuple[str, str]:
+    """(base ref, head ref) of a range spec.
+
+    ``A..B`` → A, B. ``A...B`` → merge-base(A, B), B (what a PR shows). ``A`` → A vs the working tree.
+    None → HEAD vs the working tree (uncommitted changes).
+    """
+    if not spec:
+        return "HEAD", WORKTREE
+    if spec.startswith("-"):
+        raise ValueError(f"refusing range that looks like an option: {spec!r}")
+    if "..." in spec:
+        a, b = spec.split("...", 1)
+        a, b = a or "HEAD", b or "HEAD"
+        mb = str(git(repo, "merge-base", "--end-of-options", resolve_ref(repo, a), resolve_ref(repo, b))).strip()
+        return mb, b
+    if ".." in spec:
+        a, b = spec.split("..", 1)
+        return a or "HEAD", b or "HEAD"
+    return spec, WORKTREE
+
+
+def _merge(findings: list[Finding]) -> list[Finding]:
+    """One finding per (rule, symbol); a public-API note folds into an error about the same symbol."""
+    by_key: dict[tuple[str, str], Finding] = {}
+    order: list[tuple[str, str]] = []
+    for f in findings:
+        key = (f.rule, f.symbol or f"{f.path}:{f.line}")
+        if key in by_key:
+            g = by_key[key]
+            seen = {(e.path, e.line) for e in g.evidence}
+            g.evidence.extend(e for e in f.evidence if (e.path, e.line) not in seen)
+            g.confidence = max(g.confidence, f.confidence)
+            if _SEV_RANK[f.severity] > _SEV_RANK[g.severity]:
+                g.severity = f.severity
+            continue
+        by_key[key] = f
+        order.append(key)
+    out = [by_key[k] for k in order]
+    errors = {f.symbol: f for f in out if f.severity == "error" and f.symbol}
+    kept: list[Finding] = []
+    for f in out:
+        host = errors.get(f.symbol)
+        if f.rule == "public-api-break" and host is not None and host is not f:
+            host.tags = sorted(set(host.tags) | {"public-api", *f.tags})
+            host.message += f" It is also public API: {f.title.split(' was ', 1)[-1] if ' was ' in f.title else f.title}."
+            continue
+        kept.append(f)
+    return kept
+
+
+def review(
+    repo: Path,
+    spec: str | None = None,
+    *,
+    base: str | None = None,
+    head: str | None = None,
+    cache_dir: Path | None = None,
+    checks=ALL_CHECKS,
+    log: Callable[[str], None] = lambda _m: None,
+) -> Report:
+    """Review the change *spec* (or *base* → *head*) of the git repository at *repo*."""
+    repo = repo.resolve()
+    t0 = time.perf_counter()
+    if base is None or head is None:
+        base, head = parse_range(repo, spec)
+    base_sha = resolve_ref(repo, base)
+    head_sha = WORKTREE if head == WORKTREE else resolve_ref(repo, head)
+    timings: dict[str, float] = {}
+    with SnapshotBuilder(repo, cache_dir=cache_dir, log=log) as sb:
+        t = time.perf_counter()
+        diff: Diff = git_diff(repo, base_sha, head_sha)
+        timings["diff_s"] = round(time.perf_counter() - t, 3)
+        report = Report(base, head, base_sha, head_sha)
+        report.files = _files(diff)
+        if not diff.files:
+            report.notes.append("no changes in range")
+            report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
+            return report
+        t = time.perf_counter()
+        bsnap = sb.at(base_sha)
+        timings["base_graph_s"] = round(time.perf_counter() - t, 3)
+        t = time.perf_counter()
+        hsnap = sb.at(head_sha)
+        timings["head_graph_s"] = round(time.perf_counter() - t, 3)
+        review_snapshots(bsnap, hsnap, diff, checks=checks, report=report, timings=timings)
+        report.stats["elapsed_s"] = round(time.perf_counter() - t0, 3)
+    return report
+
+
+def review_snapshots(
+    bsnap: Snapshot,
+    hsnap: Snapshot,
+    diff: Diff,
+    *,
+    checks=ALL_CHECKS,
+    report: Report | None = None,
+    timings: dict[str, float] | None = None,
+) -> Report:
+    """Run the checks on two built snapshots and their diff (the engine without git: benchmarks call this)."""
+    report = report or Report(bsnap.ref, hsnap.ref, bsnap.sha, hsnap.sha)
+    timings = timings if timings is not None else {}
+    if not report.files:
+        report.files = _files(diff)
+    t = time.perf_counter()
+    ctx = build_context(bsnap, hsnap, diff)
+    report.context = ctx
+    report.findings = _merge(run_checks(ctx, checks))
+    report.changed = changed_symbols(ctx)
+    tests: list[str] = []
+    for c in report.changed:
+        for tid in c.tests:
+            if tid not in tests:
+                tests.append(tid)
+    report.tests_to_run = tests[:40]
+    report.units = units(ctx, report)
+    timings["checks_s"] = round(time.perf_counter() - t, 3)
+    report.stats = {
+        "timings": timings,
+        "base_graph": {"nodes": bsnap.graph.node_count, "edges": bsnap.graph.edge_count},
+        "head_graph": {"nodes": hsnap.graph.node_count, "edges": hsnap.graph.edge_count},
+        "hub_threshold": ctx.hub_min,
+        "symbols": {"added": len(ctx.added_ids), "removed": len(ctx.removed_ids),
+                    "modified": len(ctx.modified_ids), "moved": len(ctx.moved), "renamed": len(ctx.renamed)},
+        "test_files_changed": sum(1 for f in report.files if is_test_path(f["path"])),
+    }
+    non_py = sorted({f["path"] for f in report.files if not f["path"].endswith(".py")})
+    if any(p.endswith((".ts", ".tsx", ".js", ".jsx", ".go")) for p in non_py):
+        report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
+                            "indexed language")
+    return report
+
+
+UNIT_MAX_LINES = 300
+
+
+def units(ctx, report: Report) -> list[dict]:
+    """Review units: changed (non-test) symbols linked by CALLS on either side, plus the symbols of one file, as
+    connected components; a component over ``UNIT_MAX_LINES`` changed lines is split by file."""
+    syms = [c for c in report.changed if not is_test_path(c.path)]
+    ids = {c.id for c in syms}
+    parent = {i: i for i in ids}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    for ix in (ctx.bix, ctx.hix):
+        for sid in ids:
+            for e in ix.callers(sid):
+                if e.source_id in ids:
+                    union(sid, e.source_id)
+    by_file: dict[str, str] = {}
+    for c in syms:
+        if c.path in by_file:
+            union(c.id, by_file[c.path])
+        by_file.setdefault(c.path, c.id)
+    lines_of: dict[str, int] = {}
+    for c in syms:
+        node = (ctx.hix.symbols.get(c.id) or ctx.bix.symbols.get(c.id))
+        a, b = (node.start_line or 0), (node.end_line or node.start_line or 0)
+        added = ctx.added_by_file.get(c.path, set())
+        removed = ctx.removed_by_file.get(c.path, set())
+        lines_of[c.id] = sum(1 for ln in added if a <= ln <= b) + sum(1 for ln in removed if a <= ln <= b)
+    groups: dict[str, list] = {}
+    for c in syms:
+        groups.setdefault(find(c.id), []).append(c)
+    out: list[dict] = []
+    for members in sorted(groups.values(), key=lambda g: (-len(g), g[0].path)):
+        chunks = [members]
+        if sum(min(lines_of[m.id], 10**6) for m in members) > UNIT_MAX_LINES and len({m.path for m in members}) > 1:
+            per: dict[str, list] = {}
+            for m in members:
+                per.setdefault(m.path, []).append(m)
+            chunks = list(per.values())
+        for chunk in chunks:
+            out.append({"id": f"u{len(out) + 1}", "symbols": [m.id for m in chunk],
+                        "files": sorted({m.path for m in chunk}),
+                        "changed_lines": min(sum(lines_of[m.id] for m in chunk), 10**6)})
+    return out
+
+
+def _files(diff: Diff) -> list[dict]:
+    return [{"path": f.new_path or f.old_path, "old_path": f.old_path, "status": f.status,
+             "added": sum(len(h.added) for h in f.hunks), "removed": sum(len(h.removed) for h in f.hunks)}
+            for f in diff.files]
+
+
+def filter_report(report: Report, min_severity: str = "info", max_findings: int | None = None) -> Report:
+    floor = _SEV_RANK[min_severity]
+    kept = [f for f in report.ranked() if _SEV_RANK[f.severity] >= floor]
+    if max_findings is not None and len(kept) > max_findings:
+        report.notes.append(f"{len(kept) - max_findings} lower-ranked finding(s) not shown")
+        kept = kept[:max_findings]
+    report.findings = kept
+    return report

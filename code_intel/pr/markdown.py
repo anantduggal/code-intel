@@ -99,7 +99,12 @@ def _render(r: dict[str, Any], links: _Links, title: str, footer: str, limit: in
         lines += ["", " · ".join(flags)]
     lines.append("")
 
-    removed = [x for x in r.get("removed", []) if x["referenced_by"]]
+    # graph checks first: they say what will fail; the sections below say who depends on what changed
+    from code_intel.review.findings import markdown_lines
+
+    lines += markdown_lines(r, links.loc, limit)
+    # a removed definition the checks already report (with exact lines) is not listed twice
+    removed = [x for x in r.get("removed", []) if x["referenced_by"] and not x.get("covered_by_checks")]
     if removed:
         lines += ["#### ⚠️ Removed, but still referenced", ""]
         rows = [[f"`{x['name']}`", f"`{x['file_path']}:{x['old_line']}` (old)",

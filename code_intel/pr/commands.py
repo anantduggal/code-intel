@@ -26,7 +26,8 @@ def _transport() -> Any:
     return None
 
 
-FAIL_ON = ("none", "removed-referenced", "will-break-outside", "new-dead", "untested-hub")
+# error / warning: findings of the graph checks (code_intel.review.findings) at that severity or worse
+FAIL_ON = ("none", "removed-referenced", "will-break-outside", "new-dead", "untested-hub", "error", "warning")
 
 
 def _git(repo: str, *args: str) -> str:
@@ -64,7 +65,9 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
         "new-dead": (c.get("new_dead", 0), "new dead symbols"),
         "untested-hub": (c.get("untested_hubs", 0), "hubs changed with no test reaching them"),
     }
-    return [f"{n} {what}" for key, (n, what) in checks.items() if key in fail_on and n]
+    from code_intel.review.findings import failures as check_failures
+
+    return [f"{n} {what}" for key, (n, what) in checks.items() if key in fail_on and n] + check_failures(report, fail_on)
 
 
 @click.command("pr")
@@ -84,9 +87,12 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
 @click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
 @click.option("--fail-on", "fail_on", multiple=True, type=click.Choice(FAIL_ON), help="Exit 1 when the report has these")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print the report as JSON instead")
+@click.option("--checks/--no-checks", default=True, show_default=True,
+              help="Also run the graph checks on both sides of the diff: broken calls, removed-but-used symbols, "
+                   "API breaks, override drift, flipped conditions, new dead code (docs/review.md)")
 def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo: str, post: bool, token: str | None,
        gh_repo: str | None, api_url: str | None, server_url: str, output: Path | None, note: str, depth: int,
-       fail_on: tuple[str, ...], as_json: bool) -> None:
+       fail_on: tuple[str, ...], as_json: bool, checks: bool) -> None:
     """The pull-request report: changed symbols, blast radius, callers outside the diff, dead code, hubs, tests.
 
     In GitHub Actions it reads the pull request from the event; locally pass --base/--head (a dry run unless
@@ -116,6 +122,10 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
     except DiffError as exc:
         click.echo(f"Error: {exc}\n(fetch both commits: actions/checkout with fetch-depth: 0)", err=True)
         sys.exit(1)
+    if checks:
+        from code_intel.review.findings import attach
+
+        attach(report, repo, f"{base}...{head}")
     built = _graph_sha(db)
     if built and head_sha and built != head_sha and not as_json:
         click.echo(f"Warning: the graph was built at {built[:8]}, not the head {head_sha[:8]}.", err=True)
@@ -174,8 +184,11 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
 @click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
 @click.option("--fail-on", "fail_on", multiple=True, type=click.Choice(FAIL_ON), help="Exit 1 when the report has these")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@click.option("--checks/--no-checks", default=True, show_default=True,
+              help="Also run the graph checks on both sides of the diff: broken calls, removed-but-used symbols, "
+                   "API breaks, override drift, flipped conditions, new dead code (docs/review.md)")
 def prepush(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown: bool, limit: int, depth: int,
-           fail_on: tuple[str, ...], as_json: bool) -> None:
+            fail_on: tuple[str, ...], as_json: bool, checks: bool) -> None:
     """Before you push: this branch against main, as the pull-request comment will show it.
 
     Diffs the merge base of BASE and this branch against the working tree (or HEAD with --committed). Use it as a
@@ -199,6 +212,10 @@ def prepush(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
     report["spec"] = f"{base}...HEAD" + (" + working tree" if uncommitted else "")
+    if checks:
+        from code_intel.review.findings import attach
+
+        attach(report, repo, spec)  # same range: merge base vs the working tree, or merge base..HEAD
     if as_json:
         click.echo(json.dumps(report, indent=2, default=str))
     elif as_markdown:
@@ -207,6 +224,10 @@ def prepush(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown
         note = staleness_note(db, repo)
         if note:
             click.echo(note, err=True)
+        if checks:
+            from code_intel.review.findings import text as checks_text
+
+            click.echo(checks_text(report, limit), nl=False)  # what to fix first, then who depends on it
         render_report(Out(), report, limit)
     failed = failures(report, fail_on)
     if failed:
