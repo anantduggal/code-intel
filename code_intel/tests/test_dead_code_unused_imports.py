@@ -34,7 +34,7 @@ def test_an_import_nothing_reads_is_dead_with_its_line_and_evidence(tmp_path: Pa
     graph = build_python_graph(tmp_path, {"shop/cart.py": cart})
     assert _dead_imports(graph, "shop/cart.py") == {"json": 1, "Decimal": 3}
     node = next(n for n in graph.iter_nodes() if n.kind == "File" and n.file_path == "shop/cart.py")
-    assert "`json` is never read in this file, and no module imports it from here" in str(node.metadata["dead_imports"])
+    assert "`json` is never read in this file, and no module imports it from here" in str((node.metadata or {})["dead_imports"])
 
 
 def test_a_reexport_is_alive_and_its_unused_neighbour_is_not(tmp_path: Path) -> None:
@@ -108,7 +108,7 @@ def test_an_import_shadowed_by_a_local_import_of_the_same_name_is_not_reported(t
     graph = build_python_graph(tmp_path, {"shop/screen.py": source})
     assert _dead_imports(graph, "shop/screen.py") == {"Panel": 3}
     node = next(n for n in graph.iter_nodes() if n.kind == "File" and n.file_path == "shop/screen.py")
-    assert ["Group", 3, "Group", "tc,shadowed"] in node.metadata["unread_imports"]
+    assert ["Group", 3, "Group", "tc,shadowed"] in (node.metadata or {})["unread_imports"]
 
 
 def test_a_functions_own_unread_import_is_dead_even_when_the_name_is_read_elsewhere(tmp_path: Path) -> None:
