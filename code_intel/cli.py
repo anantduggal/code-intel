@@ -1169,16 +1169,21 @@ def check(db: str, baseline: str | None, repo: str | None, tolerance: float, fro
 @click.option("--include-tests", is_flag=True, default=False, help="Also write pages for test folders")
 @click.option("--no-git", is_flag=True, default=False, help="Leave out owners and recent changes (no git log)")
 @click.option("--frontend", default="", help="Frontend repo root the graph mounted at frontend/ (for its docstrings and history)")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Print the list of pages written as JSON")
+@click.option("--dry-run", is_flag=True, default=False, help="List the pages that would be added, changed or removed; write nothing")
+@click.option("--check", is_flag=True, default=False, help="Like --dry-run, but exit 1 when the pages on disk are out of date (for CI)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print the result as JSON")
 def docs(
     repo: str, db: str | None, out: str, modules: tuple[str, ...], include_tests: bool, no_git: bool, frontend: str,
-    as_json: bool,
+    dry_run: bool, check: bool, as_json: bool,
 ) -> None:
     """Write Markdown docs for the indexed repo: one page per module plus an index. No LLM, no network.
 
     Each module page has the module's purpose (its docstring), entry points, public API, key types, most-called
     functions, a Mermaid call map, dependencies, tests, dead code, change coupling, owners and recent commits.
     A docs.json next to the pages lists every fact they state, for `eval/docs_facts.py` to check.
+
+    Every page is regenerated in memory and only the ones that differ are written, so a rerun on an unchanged repo
+    writes nothing. `--dry-run` lists what would change; `--check` also exits 1 when something would.
     """
     from code_intel.synthesis.module_docs import DocsOptions, generate_docs, load_graph
 
@@ -1191,22 +1196,38 @@ def docs(
             err=True,
         )
         sys.exit(1)
-    out_dir = Path(out) if Path(out).is_absolute() else repo_path / out
+    out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
     opts = DocsOptions(
-        include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None
+        include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
+        dry_run=dry_run or check,
     )
     result = generate_docs(load_graph(db_path), repo_path, out_dir, opts)
     if as_json:
         click.echo(json.dumps(result.to_json(), indent=2))
-        return
-    facts = sum(len(p.facts) for p in result.pages)
-    click.echo(f"Wrote {len(result.pages)} pages ({len(result.pages) - 1} modules + index) to {out_dir}")
-    click.echo(f"  Index:    {out_dir / 'index.md'}")
-    click.echo(f"  Facts:    {result.manifest_path} ({facts} checkable facts)")
-    if result.removed:
-        click.echo(f"  Removed {len(result.removed)} stale page(s)")
+        sys.exit(1 if check and result.stale else 0)
     if not result.pages[1:]:
         click.echo("  No module pages: no source files matched (check --module, or pass --include-tests).", err=True)
+    if opts.dry_run:
+        verb = "would be"
+        if not result.stale:
+            click.echo(f"Up to date: {len(result.pages)} pages in {out_dir}")
+            return
+    else:
+        verb = "were"
+        facts = sum(len(p.facts) for p in result.pages)
+        click.echo(f"Wrote {len(result.added) + len(result.changed)} of {len(result.pages)} pages ({len(result.pages) - 1} modules + index) to {out_dir}")
+        click.echo(f"  Index:    {out_dir / 'index.md'}")
+        click.echo(f"  Facts:    {result.manifest_path} ({facts} checkable facts)")
+    unchanged = len(result.pages) - len(result.added) - len(result.changed)
+    click.echo(f"  {len(result.added)} {verb} added, {len(result.changed)} changed, {len(result.removed)} removed; {unchanged} unchanged")
+    if opts.dry_run:
+        for label, rels in (("added", result.added), ("changed", result.changed), ("removed", result.removed)):
+            for rel in rels:
+                click.echo(f"    {label:8s}{rel}")
+    if check and result.stale:
+        click.echo(f"Error: the docs in {out_dir} are out of date.", err=True)
+        click.echo(f"  Next: code-intel docs --repo {repo} --out {out}", err=True)
+        sys.exit(1)
 
 
 @cli.command()

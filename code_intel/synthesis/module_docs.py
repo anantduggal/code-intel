@@ -66,6 +66,7 @@ class DocsOptions:
     call_map_size: int = 12  # symbols drawn in a module's call map
     max_commits: int = 5000  # git log depth for owners / recent changes
     frontend_root: Path | None = None  # source root of paths under frontend/
+    dry_run: bool = False  # compute every page and report what would change; write nothing
 
 
 @dataclass
@@ -83,13 +84,25 @@ class DocsResult:
     pages: list[PageInfo]
     manifest_path: Path
     removed: list[str]
+    added: list[str] = field(default_factory=list)
+    changed: list[str] = field(default_factory=list)
+    dry_run: bool = False
+
+    @property
+    def stale(self) -> bool:
+        """True when the pages on disk differ from what the graph says (something was, or would be, written)."""
+        return bool(self.added or self.changed or self.removed)
 
     def to_json(self) -> dict[str, Any]:
         return {
             "out_dir": str(self.out_dir),
             "manifest": str(self.manifest_path),
+            "dry_run": self.dry_run,
             "pages": [{"module": p.module, "page": p.page, "files": p.files, "symbols": p.symbols, "facts": len(p.facts)} for p in self.pages],
+            "added": self.added,
+            "changed": self.changed,
             "removed": self.removed,
+            "unchanged": len(self.pages) - len(self.added) - len(self.changed),
         }
 
 
@@ -434,6 +447,11 @@ class _Index:
         return refs - inside
 
 
+def calls_traced(n: Node) -> bool:
+    """False for symbols of a language plug-in below L3 (``calls_traced: False``): absent CALLS edges mean nothing."""
+    return not (n.metadata and n.metadata.get("calls_traced") is False)
+
+
 def _loc(n: Node) -> str:
     return f"{n.file_path}:{n.start_line}" if n.start_line else n.file_path
 
@@ -520,13 +538,18 @@ def _write_module_page(
     top = opts.top
     sym_ids = {s.id for s in mod.symbols}
     file_paths = {f.file_path for f in mod.files}
-    callables = [s for s in mod.symbols if s.kind in CALLABLE_KINDS]
+    callables = [s for s in mod.symbols if s.kind in CALLABLE_KINDS and calls_traced(s)]
+    untraced = [s for s in mod.symbols if not calls_traced(s)]
     types = [s for s in mod.symbols if s.kind in TYPE_KINDS]
 
     def link_mod(m: str) -> str:
         return w.link(m) if m in documented else _code(m or "(root)")
 
     w.add(f"# {mod.title}", "")
+    if untraced:
+        langs = ", ".join(sorted({str((s.metadata or {}).get("language") or "this language") for s in untraced}))
+        w.add(f"_Calls are not traced for {langs} yet, so callers, the call map and test reach leave out its "
+              f"{len(untraced)} symbol(s)._", "")
     purpose, origin = _module_purpose(mod, sources, idx)
     if purpose:
         where = "module docstring" if posixpath.basename(origin) in ("__init__.py", "doc.go", "index.ts", "index.js") or len(mod.files) == 1 else "docstring of the most-used file"
@@ -553,8 +576,9 @@ def _write_module_page(
             m = idx.module_of(e.target_id)
             if m is not None and m != mod.path:
                 ext_out[m] += 1
-    dead = [s for s in mod.symbols if (s.metadata or {}).get("dead_status") == "dead"]
-    suspected = [s for s in mod.symbols if (s.metadata or {}).get("dead_status") == "suspected"]
+    # dead code rests on "no CALLS edge", which says nothing where calls are not traced (decisions/0006)
+    dead = [s for s in mod.symbols if (s.metadata or {}).get("dead_status") == "dead" and calls_traced(s)]
+    suspected = [s for s in mod.symbols if (s.metadata or {}).get("dead_status") == "suspected" and calls_traced(s)]
     reached = [s for s in callables if s.id in idx.reached_by_tests]
     kinds = Counter(str(s.kind) for s in mod.symbols)
     w.add(
@@ -565,7 +589,7 @@ def _write_module_page(
         f"| Calls in from other modules | {sum(ext_in.values())} from {len(ext_in)} module(s) |",
         f"| Calls out to other modules | {sum(ext_out.values())} to {len(ext_out)} module(s) |",
     )
-    if not mod.is_test:
+    if not mod.is_test and (callables or not untraced):
         pct = f" ({100 * len(reached) / len(callables):.0f}%)" if callables else ""
         w.add(f"| Callables reached from tests (static estimate) | {len(reached)} of {len(callables)}{pct} |")
     w.add(f"| Dead / suspected | {len(dead)} / {len(suspected)} |", "")
@@ -600,6 +624,12 @@ def _write_module_page(
         w.add("")
     public = [s for s in mod.symbols if str((s.metadata or {}).get("alive_reason", "")).startswith(("alive_public_api", "alive_exported"))]
     public = [s for s in public if s.kind != NodeKind.METHOD]
+    # untraced symbols get no liveness verdict, so their own visibility decides (a plug-in sets it; else the name)
+    public += sorted(
+        (s for s in untraced if s.kind != NodeKind.METHOD
+         and (s.metadata or {}).get("visibility", "private" if s.name.startswith("_") else "public") == "public"),
+        key=lambda s: (s.file_path, s.start_line or 0, s.id),
+    )
     if public:
         public.sort(key=lambda s: (-len(idx.distinct_callers(s.id)), s.name))
         shown = public[: top * 2]
@@ -744,7 +774,7 @@ def _write_module_page(
 
 def _call_map(mod: Module, idx: _Index, size: int, w: _PageWriter) -> list[str]:
     """Mermaid flowchart: the module's most connected symbols grouped by file, plus the busiest external links."""
-    cands = [s for s in mod.symbols if s.kind in CALLABLE_KINDS or s.kind == NodeKind.CLASS]
+    cands = [s for s in mod.symbols if (s.kind in CALLABLE_KINDS or s.kind == NodeKind.CLASS) and calls_traced(s)]
     if not cands:
         return []
     ids = {s.id for s in mod.symbols}
@@ -837,7 +867,7 @@ def _write_index(
     )
     kinds = Counter(str(n.kind) for n in idx.symbols.values())
     non_test = [m for m in idx.modules.values() if not m.is_test]
-    callables = [n for n in idx.symbols.values() if n.kind in CALLABLE_KINDS and not is_test_path(n.file_path)]
+    callables = [n for n in idx.symbols.values() if n.kind in CALLABLE_KINDS and calls_traced(n) and not is_test_path(n.file_path)]
     reached = sum(1 for n in callables if n.id in idx.reached_by_tests)
     dead = sum(1 for n in idx.symbols.values() if (n.metadata or {}).get("dead_status") == "dead")
     suspected = sum(1 for n in idx.symbols.values() if (n.metadata or {}).get("dead_status") == "suspected")
@@ -1006,41 +1036,57 @@ def generate_docs(graph: KnowledgeGraph, repo_root: Path, out_dir: Path, opts: D
     pages.insert(0, PageInfo("", iw.page, len(idx.source_files), len(idx.symbols), iw.facts))
 
     manifest_path = out_dir / MANIFEST_NAME
-    previous: set[str] = set()
+    old_manifest: dict[str, Any] = {}
     if manifest_path.exists():
         try:
-            previous = {p["page"] for p in json.loads(manifest_path.read_text()).get("pages", [])}
-        except (ValueError, KeyError, TypeError):
-            previous = set()
-    removed: list[str] = []
-    for stale in sorted(previous - set(writes)):
-        target = out_dir / stale
-        if target.is_file() and target.suffix == ".md":
-            target.unlink()
-            removed.append(stale)
-
+            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except ValueError:
+            old_manifest = {}
+    try:
+        previous = {p["page"] for p in old_manifest.get("pages", [])}
+    except (KeyError, TypeError):
+        previous = set()
+    removed = [rel for rel in sorted(previous - set(writes)) if (out_dir / rel).is_file() and rel.endswith(".md")]
+    added: list[str] = []
+    changed: list[str] = []
     for rel, text in writes.items():
         target = out_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists() or target.read_text(encoding="utf-8") != text:
-            tmp = target.with_suffix(target.suffix + ".tmp")
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, target)
+        if not target.exists():
+            added.append(rel)
+        elif target.read_text(encoding="utf-8") != text:
+            changed.append(rel)
+    added.sort()
+    changed.sort()
 
-    manifest = {
+    body = {
         "generator": "code-intel docs",
         "version": MANIFEST_VERSION,
         "repo": repo_root.name,
-        "commit": head,
-        "graph": {"nodes": graph.node_count, "edges": graph.edge_count},
         "pages": [{"module": p.module, "page": p.page, "files": p.files, "symbols": p.symbols, "facts": p.facts} for p in pages],
     }
-    text = json.dumps(manifest, indent=1, sort_keys=False, default=str) + "\n"
-    tmp = manifest_path.with_suffix(".json.tmp")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, manifest_path)
-    return DocsResult(out_dir, pages, manifest_path, removed)
+    # "commit" is the source commit the pages were last regenerated at. It moves only when a page or a fact moves,
+    # so an unchanged docs folder stays byte-identical across commits (decisions/0008).
+    same_facts = {k: v for k, v in old_manifest.items() if k not in ("commit", "graph")} == body
+    result = DocsResult(out_dir, pages, manifest_path, removed, added, changed, dry_run=opts.dry_run)
+    if opts.dry_run:
+        return result
+
+    for rel in removed:
+        (out_dir / rel).unlink()
+    for rel in added + changed:
+        target = out_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(writes[rel], encoding="utf-8")
+        os.replace(tmp, target)
+    if result.stale or not same_facts:
+        manifest = {**body, "commit": head}
+        text = json.dumps(manifest, indent=1, sort_keys=False, default=str) + "\n"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = manifest_path.with_suffix(".json.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, manifest_path)
+    return result
 
 
 def load_graph(db: Path) -> KnowledgeGraph:

@@ -13,6 +13,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.synthesis.module_docs import DocsOptions, generate_docs, is_test_path
 from code_intel.tests.graph_fixture import build_python_graph
@@ -228,3 +229,70 @@ def test_cli_docs_json_and_missing_graph(shop, tmp_path):
     missing = CliRunner().invoke(cli, ["docs", "--repo", str(tmp_path / "nowhere")])
     assert missing.exit_code == 1
     assert "Build it first: code-intel build" in missing.output
+
+
+def test_dry_run_writes_nothing_and_reports_each_change(shop, tmp_path):
+    root, graph = shop
+    out = tmp_path / "docs"
+    dry = generate_docs(graph, root, out, DocsOptions(dry_run=True))
+    assert dry.dry_run and not out.exists()
+    assert dry.added == ["index.md", "modules/payments.md", "modules/shop.md"] and not dry.changed and not dry.removed
+    generate_docs(graph, root, out)
+    assert not generate_docs(graph, root, out, DocsOptions(dry_run=True)).stale
+    (out / "modules" / "shop.md").write_text("edited by hand\n")
+    drift = generate_docs(graph, root, out, DocsOptions(dry_run=True, only=("shop",)))
+    # the index lists the modules, so narrowing to shop/ changes it too
+    assert drift.changed == ["index.md", "modules/shop.md"] and drift.removed == ["modules/payments.md"] and not drift.added
+    assert (out / "modules" / "shop.md").read_text() == "edited by hand\n"  # dry run: untouched
+    assert (out / "modules" / "payments.md").is_file()
+
+
+def test_manifest_keeps_its_commit_while_no_page_changes(shop, tmp_path):
+    """A merge that changes no page must leave docs.json byte-identical, or a commit-on-diff CI job commits on
+    every merge (decisions/0008)."""
+    root, graph = shop
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    manifest = json.loads((out / "docs.json").read_text())
+    head = manifest["commit"]
+    manifest["commit"] = "0" * 40  # as if the pages were last regenerated at an earlier commit
+    (out / "docs.json").write_text(json.dumps(manifest, indent=1) + "\n")
+    before = (out / "docs.json").read_bytes()
+    result = generate_docs(graph, root, out)
+    assert not result.stale and (out / "docs.json").read_bytes() == before
+    (out / "modules" / "shop.md").write_text("stale\n")
+    result = generate_docs(graph, root, out)
+    assert result.changed == ["modules/shop.md"]
+    assert json.loads((out / "docs.json").read_text())["commit"] == head
+
+
+def test_cli_check_exits_1_only_when_stale(shop, tmp_path):
+    root, graph = shop
+    db = root / ".code-intel" / "graph.db"
+    db.parent.mkdir(parents=True)
+    KnowledgeGraph.serialize(graph, SymbolTable(), db.parent / "graph.pickle")
+    out = tmp_path / "cli-docs"
+    stale = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", str(out), "--check"])
+    assert stale.exit_code == 1 and "3 would be added" in stale.output and not out.exists()
+    assert "Next: code-intel docs" in stale.output
+    assert CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", str(out)]).exit_code == 0
+    fresh = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", str(out), "--check", "--json"])
+    assert fresh.exit_code == 0
+    data = json.loads(fresh.output)
+    assert data["dry_run"] and data["unchanged"] == 3 and not (data["added"] or data["changed"] or data["removed"])
+
+
+def test_symbols_whose_calls_are_not_traced_make_no_call_claims(shop, tmp_path):
+    """A plug-in below L3 marks its symbols calls_traced=False (decisions/0006): they have no CALLS edges, so a page
+    must not list them as untested or count them in test reach."""
+    root, graph = shop
+    for n in graph.iter_nodes():
+        if n.file_path == "payments/gateway.py" and n.kind != NodeKind.FILE:
+            n.metadata = {**(n.metadata or {}), "calls_traced": False, "language": "cobol"}
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out, DocsOptions(git=False))
+    page = (out / "modules" / "payments.md").read_text()
+    assert "Calls are not traced for cobol yet" in page
+    assert "Public callables no test reaches" not in page
+    assert "reached from tests" not in page and "## Dead code" not in page
+    assert "`charge`" in page  # still listed in the API
