@@ -1,0 +1,552 @@
+"""SCIP index -> expected definitions, call edges and import edges: a ground-truth oracle that is not code-intel.
+
+Any SCIP indexer works (rust-analyzer ``scip``, scip-clang, scip-java, scip-dotnet, scip-ruby, scip-python ...). The
+index is read with a small built-in protobuf decoder (no dependency). What the oracle derives:
+
+  definitions  every Definition occurrence of a global (non-``local``) symbol, with its descriptor class
+               (``method`` ``type`` ``term`` ``macro`` ``namespace`` ...), SCIP kind and display name
+  calls        every reference to a method-class symbol that sits in call position in the source text (the token after
+               the name is ``(``, a turbofish ``::<..>(`` or, for a macro symbol, ``!``), attributed to the innermost
+               enclosing definition. A function passed by value (``map(Foo::new)``) is a reference, not a call.
+  imports      every reference inside an import statement (``use`` in Rust, ``#include`` / ``import`` elsewhere) whose
+               name is a leaf of the import tree, as (importing file, file that defines the symbol)
+
+Scoring code-intel against it (``python -m eval.scip_oracle --index X.scip --graph DIR --repo ROOT``):
+
+  definitions  a graph symbol matches a SCIP definition when the file is the same, the name is the same and the
+               SCIP definition line lies in the node's span
+  calls        a CALLS edge (caller node, callee node) matches an expected (caller symbol, callee symbol) pair through
+               that mapping; recall over expected pairs between matched symbols, precision over the graph's edges
+               between matched symbols (edges touching a symbol the oracle has no definition for are reported apart)
+  imports      (file, file) pairs, first-party only
+
+Only first-party symbols count: those with a definition occurrence in a document of the index.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# -- protobuf wire format ------------------------------------------------------------------------------------------
+
+
+def _varint(buf: bytes, i: int) -> tuple[int, int]:
+    shift = result = 0
+    while True:
+        b = buf[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if b < 0x80:
+            return result, i
+        shift += 7
+
+
+def _fields(buf: bytes):
+    """Yield (field number, wire type, value) for one message; value is int (varint) or bytes (length-delimited)."""
+    i, n = 0, len(buf)
+    while i < n:
+        key, i = _varint(buf, i)
+        num, wt = key >> 3, key & 7
+        if wt == 0:
+            v, i = _varint(buf, i)
+            yield num, wt, v
+        elif wt == 2:
+            ln, i = _varint(buf, i)
+            yield num, wt, buf[i : i + ln]
+            i += ln
+        elif wt == 1:
+            yield num, wt, buf[i : i + 8]
+            i += 8
+        elif wt == 5:
+            yield num, wt, buf[i : i + 4]
+            i += 4
+        else:  # groups are not used by SCIP
+            raise ValueError(f"unsupported wire type {wt}")
+
+
+def _ints(wt: int, v) -> list[int]:
+    if wt == 0:
+        return [_signed32(v)]
+    out, i = [], 0
+    while i < len(v):
+        x, i = _varint(v, i)
+        out.append(_signed32(x))
+    return out
+
+
+def _signed32(x: int) -> int:
+    x &= 0xFFFFFFFFFFFFFFFF
+    return x - (1 << 64) if x >= 1 << 63 else x
+
+
+# -- SCIP model ----------------------------------------------------------------------------------------------------
+
+DEFINITION, IMPORT = 0x1, 0x2
+
+
+@dataclass
+class Occurrence:
+    line: int  # 0-based
+    col: int
+    end_line: int
+    end_col: int
+    symbol: str
+    roles: int
+    enclosing: tuple[int, int, int, int] | None = None  # enclosing_range, when the indexer emits it
+
+    @property
+    def is_definition(self) -> bool:
+        return bool(self.roles & DEFINITION)
+
+
+@dataclass
+class SymbolInfo:
+    symbol: str
+    kind: int = 0
+    display_name: str = ""
+    enclosing_symbol: str = ""
+    relationships: list[tuple[str, int]] = field(default_factory=list)  # (symbol, flags bit0 ref, 1 impl, 2 typedef, 3 def)
+
+
+@dataclass
+class Document:
+    path: str
+    language: str = ""
+    occurrences: list[Occurrence] = field(default_factory=list)
+    symbols: list[SymbolInfo] = field(default_factory=list)
+
+
+@dataclass
+class ScipIndex:
+    tool: str = ""
+    version: str = ""
+    project_root: str = ""
+    documents: list[Document] = field(default_factory=list)
+    external_symbols: list[SymbolInfo] = field(default_factory=list)
+
+
+def _range(vals: list[int]) -> tuple[int, int, int, int]:
+    if len(vals) == 3:
+        return vals[0], vals[1], vals[0], vals[2]
+    if len(vals) == 4:
+        return vals[0], vals[1], vals[2], vals[3]
+    raise ValueError(f"bad SCIP range {vals}")
+
+
+def _occurrence(buf: bytes) -> Occurrence:
+    rng: list[int] = []
+    enc: list[int] = []
+    symbol, roles = "", 0
+    for num, wt, v in _fields(buf):
+        if num == 1:
+            rng.extend(_ints(wt, v))
+        elif num == 2:
+            symbol = v.decode("utf-8", "replace")
+        elif num == 3:
+            roles = v
+        elif num == 7:
+            enc.extend(_ints(wt, v))
+    sl, sc, el, ec = _range(rng)
+    return Occurrence(sl, sc, el, ec, symbol, roles, _range(enc) if enc else None)
+
+
+def _symbol_info(buf: bytes) -> SymbolInfo:
+    info = SymbolInfo("")
+    for num, _wt, v in _fields(buf):
+        if num == 1:
+            info.symbol = v.decode("utf-8", "replace")
+        elif num == 5:
+            info.kind = v
+        elif num == 6:
+            info.display_name = v.decode("utf-8", "replace")
+        elif num == 8:
+            info.enclosing_symbol = v.decode("utf-8", "replace")
+        elif num == 4:
+            sym, flags = "", 0
+            for rn, _rwt, rv in _fields(v):
+                if rn == 1:
+                    sym = rv.decode("utf-8", "replace")
+                elif 2 <= rn <= 5 and rv:
+                    flags |= 1 << (rn - 2)
+            info.relationships.append((sym, flags))
+    return info
+
+
+def _document(buf: bytes) -> Document:
+    doc = Document("")
+    for num, _wt, v in _fields(buf):
+        if num == 1:
+            doc.path = v.decode("utf-8", "replace")
+        elif num == 4:
+            doc.language = v.decode("utf-8", "replace")
+        elif num == 2:
+            doc.occurrences.append(_occurrence(v))
+        elif num == 3:
+            doc.symbols.append(_symbol_info(v))
+    return doc
+
+
+def load_index(path: str | Path) -> ScipIndex:
+    data = Path(path).read_bytes()
+    index = ScipIndex()
+    for num, _wt, v in _fields(data):
+        if num == 1:
+            for mn, _mwt, mv in _fields(v):
+                if mn == 2:
+                    for tn, _twt, tv in _fields(mv):
+                        if tn == 1:
+                            index.tool = tv.decode()
+                        elif tn == 2:
+                            index.version = tv.decode()
+                elif mn == 3:
+                    index.project_root = mv.decode()
+        elif num == 2:
+            index.documents.append(_document(v))
+        elif num == 3:
+            index.external_symbols.append(_symbol_info(v))
+    return index
+
+
+# -- symbol grammar ------------------------------------------------------------------------------------------------
+
+
+def is_local(symbol: str) -> bool:
+    return symbol.startswith("local ")
+
+
+def descriptor_class(symbol: str) -> str:
+    """The SCIP descriptor suffix class of a global symbol's last descriptor.
+
+    ``().`` method · ``#`` type · ``.`` term · ``!`` macro · ``/`` namespace · ``[..]`` type-parameter ·
+    ``(..)`` parameter · ``:`` meta. Backtick-escaped names are handled.
+    """
+    s = re.sub(r"`(?:[^`]|``)*`", "x", symbol)
+    if s.endswith(")."):
+        return "method"
+    if s.endswith("#"):
+        return "type"
+    if s.endswith("!"):
+        return "macro"
+    if s.endswith("/"):
+        return "namespace"
+    if s.endswith("]"):
+        return "type_parameter"
+    if s.endswith(")"):
+        return "parameter"
+    if s.endswith(":"):
+        return "meta"
+    if s.endswith("."):
+        return "term"
+    return "unknown"
+
+
+def descriptor_name(symbol: str) -> str:
+    """The bare name of a global symbol's last descriptor (``Foo#bar().`` -> ``bar``)."""
+    s = symbol.rstrip("./#!:")
+    if s.endswith(")"):  # method disambiguator "(+1)" or a parameter "(x)"
+        depth, i = 0, len(s) - 1
+        while i >= 0:
+            depth += {")": 1, "(": -1}.get(s[i], 0)
+            if depth == 0:
+                break
+            i -= 1
+        s = s[:i]
+    s = s.rstrip("./#!:")
+    m = re.search(r"`((?:[^`]|``)*)`$", s)
+    if m:
+        return m.group(1).replace("``", "`")
+    m = re.search(r"([A-Za-z0-9_$+\-]+)$", s)
+    return m.group(1) if m else s
+
+
+# -- expected edges ------------------------------------------------------------------------------------------------
+
+_CALL_AFTER = re.compile(r"\s*(?:::\s*<[^;{}()]*>\s*)?\(")
+_MACRO_AFTER = re.compile(r"\s*!")
+
+
+@dataclass
+class Definition:
+    symbol: str
+    path: str
+    line: int  # 0-based
+    cls: str
+    kind: int
+    name: str
+    enclosing: tuple[int, int, int, int] | None
+
+
+@dataclass
+class Truth:
+    definitions: dict[str, Definition]
+    calls: set[tuple[str, str]]
+    call_sites: list[tuple[str, int, str, str]]  # (path, line, caller symbol, callee symbol)
+    imports: set[tuple[str, str]]
+    notes: Counter
+
+
+def _line_starts(text: str) -> list[int]:
+    starts = [0]
+    for m in re.finditer("\n", text):
+        starts.append(m.end())
+    return starts
+
+
+def _import_spans(text: str, language: str) -> list[tuple[int, int]]:
+    """Byte-free (offset) spans of import statements, found by text scanning (not by code-intel's parser)."""
+    spans = []
+    if language in ("rust", ""):
+        for m in re.finditer(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?use\s", text):
+            depth, i = 0, m.end()
+            while i < len(text):
+                ch = text[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                elif ch == ";" and depth <= 0:
+                    break
+                i += 1
+            spans.append((m.start(), i))
+    return spans
+
+
+def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
+    notes: Counter = Counter()
+    infos: dict[str, SymbolInfo] = {}
+    for doc in index.documents:
+        for si in doc.symbols:
+            infos[si.symbol] = si
+    defs: dict[str, Definition] = {}
+    for doc in index.documents:
+        for occ in doc.occurrences:
+            if occ.is_definition and occ.symbol and not is_local(occ.symbol) and occ.symbol not in defs:
+                si = infos.get(occ.symbol)
+                defs[occ.symbol] = Definition(occ.symbol, doc.path, occ.line, descriptor_class(occ.symbol),
+                                              si.kind if si else 0, (si.display_name if si and si.display_name else
+                                                                     descriptor_name(occ.symbol)), occ.enclosing)
+    callables = {"method", "macro"}
+    calls: set[tuple[str, str]] = set()
+    sites: list[tuple[str, int, str, str]] = []
+    imports: set[tuple[str, str]] = set()
+    for doc in index.documents:
+        try:
+            text = (repo / doc.path).read_text(errors="replace")
+        except OSError:
+            notes["document_missing"] += 1
+            continue
+        starts = _line_starts(text)
+        spans = _import_spans(text, language)
+
+        def offset(line: int, col: int) -> int:
+            return starts[line] + col if line < len(starts) else len(text)
+
+        # enclosing definitions of this document, innermost first by span size
+        encl = [(d.enclosing, d.symbol) for d in defs.values() if d.path == doc.path and d.enclosing is not None
+                and d.cls in ("method", "term", "type", "macro")]
+        encl.sort(key=lambda e: (e[0][2] - e[0][0], e[0][3] - e[0][1]))
+
+        def enclosing_symbol(line: int, col: int) -> str | None:
+            for (sl, sc, el, ec), sym in encl:
+                if (sl, sc) <= (line, col) <= (el, ec) and defs[sym].cls == "method":
+                    return sym
+            for (sl, sc, el, ec), sym in encl:
+                if (sl, sc) <= (line, col) <= (el, ec):
+                    return sym
+            return None
+
+        for occ in doc.occurrences:
+            if occ.is_definition or not occ.symbol or is_local(occ.symbol) or occ.symbol not in defs:
+                continue
+            start, end = offset(occ.line, occ.col), offset(occ.end_line, occ.end_col)
+            if any(a <= start < b for a, b in spans):
+                tail = text[end : end + 3].lstrip()
+                if not tail.startswith("::"):
+                    target = defs[occ.symbol].path
+                    if target != doc.path:
+                        imports.add((doc.path, target))
+                continue
+            target_def = defs[occ.symbol]
+            if target_def.cls not in callables:
+                continue
+            after = text[end : end + 200]
+            in_call = bool(_MACRO_AFTER.match(after)) if target_def.cls == "macro" else bool(_CALL_AFTER.match(after))
+            if not in_call:
+                notes["fn_reference_not_call"] += 1
+                continue
+            caller = enclosing_symbol(occ.line, occ.col)
+            if caller is None:
+                notes["call_without_enclosing_definition"] += 1
+                continue
+            calls.add((caller, occ.symbol))
+            sites.append((doc.path, occ.line, caller, occ.symbol))
+    if not any(d.enclosing for d in defs.values()):
+        notes["indexer_emits_no_enclosing_range"] += 1
+    return Truth(defs, calls, sites, imports, notes)
+
+
+# -- scoring against a code-intel graph ----------------------------------------------------------------------------
+
+SCORED_DEFINITION_CLASSES = frozenset({"method", "type", "macro"})
+
+
+@dataclass
+class Score:
+    hits: int
+    expected: int
+    produced: int
+
+    @property
+    def recall(self) -> float:
+        return self.hits / self.expected if self.expected else 1.0
+
+    @property
+    def precision(self) -> float:
+        return self.hits / self.produced if self.produced else 1.0
+
+    def as_dict(self) -> dict:
+        return {"recall": round(self.recall, 4), "precision": round(self.precision, 4), "hits": self.hits,
+                "expected": self.expected, "produced": self.produced}
+
+
+def match_definitions(truth: Truth, nodes, *, kinds: frozenset[str] | None = None,
+                      def_filter=None) -> tuple[dict[str, str], dict[str, str], list[Definition], list]:
+    """Map SCIP symbol -> graph node id and back. Returns (sym->node, node->sym, unmatched defs, unmatched nodes)."""
+    by_file_name: dict[tuple[str, str], list] = defaultdict(list)
+    for n in nodes:
+        by_file_name[(n.file_path, n.name)].append(n)
+    sym2node: dict[str, str] = {}
+    node2sym: dict[str, str] = {}
+    unmatched = []
+    for d in truth.definitions.values():
+        if def_filter is not None and not def_filter(d):
+            continue
+        cands = [n for n in by_file_name.get((d.path, d.name), [])
+                 if (n.start_line or 0) <= d.line + 1 <= (n.end_line or n.start_line or 0) and n.id not in node2sym]
+        if not cands:
+            unmatched.append(d)
+            continue
+        best = min(cands, key=lambda n: ((n.end_line or 0) - (n.start_line or 0), abs((n.start_line or 0) - d.line - 1)))
+        sym2node[d.symbol] = best.id
+        node2sym[best.id] = d.symbol
+    extra = [n for n in nodes if n.id not in node2sym]
+    return sym2node, node2sym, unmatched, extra
+
+
+def score(truth: Truth, graph, *, symbol_kinds, def_filter, language: str) -> dict:
+    from code_intel.constants import EdgeType, NodeKind
+
+    nodes = [n for n in graph.iter_nodes() if n.kind in symbol_kinds and (n.metadata or {}).get("language") == language]
+    sym2node, node2sym, missed_defs, extra_nodes = match_definitions(truth, nodes, def_filter=def_filter)
+    scored_defs = [d for d in truth.definitions.values() if def_filter is None or def_filter(d)]
+    defs = Score(len(sym2node), len(scored_defs), len(nodes))
+    # the indexer sees one configuration (host target, default features): items behind other cfg gates are not in it
+    gated = [n for n in extra_nodes if any(not re.fullmatch(r"cfg\s*\(\s*test\s*\)", c)
+                                           for c in (n.metadata or {}).get("cfg", []))]
+    defs_active = Score(len(sym2node), len(scored_defs), len(nodes) - len(gated))
+
+    produced = set()
+    unknown_endpoint = 0
+    for e in graph.iter_edges():
+        if e.type != EdgeType.CALLS or e.source_id not in {n.id for n in nodes} and e.source_id not in node2sym:
+            continue
+        s, t = node2sym.get(e.source_id), node2sym.get(e.target_id)
+        if s is None or t is None:
+            unknown_endpoint += 1
+            continue
+        produced.add((s, t))
+    expected = {(s, t) for s, t in truth.calls if s in sym2node and t in sym2node}
+    calls = Score(len(produced & expected), len(expected), len(produced))
+
+    files = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
+    got_imports = set()
+    for e in graph.iter_edges():
+        if e.type == EdgeType.IMPORTS:
+            src, dst = graph.get_node(e.source_id), graph.get_node(e.target_id)
+            if src is not None and dst is not None and dst.kind == NodeKind.FILE and src.file_path != dst.file_path \
+                    and (src.metadata is None or True):
+                if src.file_path.endswith(_LANG_EXT.get(language, ("",))):
+                    got_imports.add((src.file_path, dst.file_path))
+    want_imports = {(a, b) for a, b in truth.imports if a in files and b in files}
+    imports = Score(len(got_imports & want_imports), len(want_imports), len(got_imports))
+    return {
+        "definitions": defs.as_dict(),
+        "definitions_excluding_cfg_gated_extras": {**defs_active.as_dict(), "cfg_gated_extras": len(gated)},
+        "calls": calls.as_dict(),
+        "imports": imports.as_dict(),
+        "calls_expected_total": len(truth.calls),
+        "calls_expected_between_unmatched_symbols": len(truth.calls) - len(expected),
+        "calls_produced_with_unmatched_endpoint": unknown_endpoint,
+        "missed_definitions": Counter(d.cls for d in missed_defs),
+        "extra_nodes": Counter(n.kind.value for n in extra_nodes),
+        "notes": dict(truth.notes),
+        "_detail": {
+            "missed_definitions": [(d.path, d.line + 1, d.name, d.cls) for d in missed_defs],
+            "extra_nodes": [n.id for n in extra_nodes],
+            "missed_calls": sorted((sym2node[s], sym2node[t]) for s, t in expected - produced),
+            "extra_calls": sorted((sym2node[s], sym2node[t]) for s, t in produced - expected),
+            "missed_imports": sorted(want_imports - got_imports),
+            "extra_imports": sorted(got_imports - want_imports),
+        },
+    }
+
+
+_LANG_EXT = {"rust": (".rs",), "c": (".c", ".h"), "cpp": (".cc", ".cpp", ".cxx", ".hpp", ".hh", ".h"),
+             "java": (".java",), "kotlin": (".kt",)}
+
+
+def _rust_def_filter(d: Definition) -> bool:
+    # functions, methods, macros and types; trait/impl associated types, fields and variants are not symbols here
+    if d.cls not in SCORED_DEFINITION_CLASSES:
+        return d.cls == "term" and d.kind in (8, 82, 77)  # SCIP Constant / StaticVariable / StaticDataMember
+    if d.cls == "type" and d.kind in (3, 12, 58):  # AssociatedType, EnumMember (variants), TypeParameter
+        return False
+    return True
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--index", required=True, help="SCIP index file")
+    ap.add_argument("--repo", required=True, help="repository root the index was built from")
+    ap.add_argument("--graph", help="code-intel graph directory (the build's --db parent)")
+    ap.add_argument("--language", default="rust")
+    ap.add_argument("--detail", help="write missed/extra lists as JSON here")
+    ap.add_argument("--summary", action="store_true", help="print index statistics only")
+    args = ap.parse_args(argv)
+    index = load_index(args.index)
+    truth = build_truth(index, Path(args.repo), args.language)
+    stats = {
+        "tool": f"{index.tool} {index.version}",
+        "documents": len(index.documents),
+        "definitions": Counter(d.cls for d in truth.definitions.values()),
+        "definition_kinds": Counter(d.kind for d in truth.definitions.values()),
+        "expected_calls": len(truth.calls),
+        "expected_imports": len(truth.imports),
+        "notes": dict(truth.notes),
+    }
+    if args.summary or not args.graph:
+        print(json.dumps(stats, indent=1, default=str))
+        return 0
+    from code_intel.constants import NodeKind
+    from code_intel.graph_diff import load_graph
+
+    graph = load_graph(Path(args.graph))
+    kinds = {NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.ENUM, NodeKind.INTERFACE,
+             NodeKind.TYPE_ALIAS, NodeKind.CONSTANT}
+    result = score(truth, graph, symbol_kinds=kinds, def_filter=_rust_def_filter if args.language == "rust" else None,
+                   language=args.language)
+    detail = result.pop("_detail")
+    if args.detail:
+        Path(args.detail).write_text(json.dumps(detail, indent=1))
+    print(json.dumps({"index": stats["tool"], **result}, indent=1, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
