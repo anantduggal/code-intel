@@ -1401,7 +1401,7 @@
                 "code": "reportReturnType",
                 "range": {
                     "startColumn": 11,
-                    "endColumn": 59,
+                    "endColumn": 73,
                     "lineCount": 1
                 }
             },
