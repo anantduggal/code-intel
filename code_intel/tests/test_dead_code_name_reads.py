@@ -1,5 +1,7 @@
-"""A symbol with no callers is only *possibly* dead (``suspected``) when its name is read somewhere in the repo
-outside its own definition: as a value, an attribute, a getattr string or an ``__all__`` entry (vulture's rule)."""
+"""A symbol with no callers is kept ALIVE when its name is read in live code outside its own definition: as a
+value, an attribute, a getattr string or an ``__all__`` entry. A read inside a dead function body does not count. The read is recorded as
+``dead_gap`` (a call-graph gap to report), not shown as "possibly dead": on click 8.1.8 nearly all of the 51 symbols
+that tier listed were alive (ADR 0007: that tier needs precision >= 0.60)."""
 
 from __future__ import annotations
 
@@ -32,7 +34,7 @@ def _status(graph, node_id: str) -> tuple[str | None, str | None]:
     return meta.get("dead_status"), meta.get("dead_reason")
 
 
-def test_value_read_demotes_dead_to_suspected_with_a_location(tmp_path: Path) -> None:
+def test_value_read_keeps_the_symbol_alive_with_the_read_as_a_gap(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,
         {
@@ -40,9 +42,10 @@ def test_value_read_demotes_dead_to_suspected_with_a_location(tmp_path: Path) ->
             "shop/registry.py": "from shop import orders\n\nHANDLERS = {'discount': orders.apply_discount}\n",
         },
     )
-    status, reason = _status(graph, "shop/orders.py:apply_discount:Function")
-    assert status == "suspected"
-    assert "shop/registry.py:3" in reason
+    status, _ = _status(graph, "shop/orders.py:apply_discount:Function")
+    meta = graph.get_node("shop/orders.py:apply_discount:Function").metadata
+    assert status == "alive"
+    assert "shop/registry.py:3" in meta["dead_gap"] and "shop/registry.py:3" in meta["alive_reason"]
 
 
 def test_a_name_read_only_inside_its_own_definition_stays_dead(tmp_path: Path) -> None:
@@ -55,10 +58,11 @@ def test_getattr_string_and_all_entries_are_reads(tmp_path: Path) -> None:
         tmp_path,
         {
             "shop/orders.py": ORDERS + "\n\n__all__ = ['Receipt']\n",
-            "shop/view.py": "def show(receipt):\n    return getattr(receipt, 'render')()\n",
+            # module-level, so the read is live code (a getattr inside an uncalled function would itself be dead)
+            "shop/view.py": "from shop.orders import Receipt\n\nRENDER = getattr(Receipt(), 'render')\n",
         },
     )
-    assert _status(graph, "shop/orders.py:Receipt.render:Method")[0] == "suspected"
+    assert _status(graph, "shop/orders.py:Receipt.render:Method")[0] == "alive"
     assert _status(graph, "shop/orders.py:Receipt:Class")[0] != "dead"
 
 
@@ -72,6 +76,30 @@ def test_callees_of_a_possibly_alive_symbol_are_not_confirmed_dead(tmp_path: Pat
     )
     assert _status(graph, "shop/orders.py:dispatched:Function")[0] in ("suspected", "alive")
     assert _status(graph, "shop/orders.py:only_called_by_suspect:Function")[0] != "dead"
+
+
+def test_a_read_from_dead_code_keeps_nothing_alive(tmp_path: Path) -> None:
+    # an unused module: its helper is only read by a sibling that nobody uses (planted unused_module shape, which
+    # the read-anywhere rule missed 6/6 on every fixture)
+    legacy = (
+        "def _format_line(item):\n"
+        "    return str(item)\n"
+        "\n\n"
+        "def render_legacy(items):\n"
+        "    fmt = _format_line\n"
+        "    return [fmt(i) for i in items]\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/legacy.py": legacy})
+    assert _status(graph, "shop/legacy.py:render_legacy:Function")[0] == "dead"
+    assert _status(graph, "shop/legacy.py:_format_line:Function")[0] == "dead"
+
+    # once the reader is alive (here: its own name is read from live module-level code) the read counts again
+    graph = build_python_graph(
+        tmp_path / "live",
+        {"shop/legacy.py": legacy, "shop/registry.py": "from shop import legacy\n\nRENDERERS = [legacy.render_legacy]\n"},
+    )
+    assert _status(graph, "shop/legacy.py:render_legacy:Function")[0] == "alive"
+    assert _status(graph, "shop/legacy.py:_format_line:Function")[0] != "dead"
 
 
 def test_definitions_stores_params_and_keywords_are_not_reads() -> None:

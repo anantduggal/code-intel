@@ -611,18 +611,18 @@ class TestScopedDeadCode:
         adapter.bulk_load(graph)
         return adapter
 
-    def test_dead_code_compact_default(self, tmp_path):
-        """include=None returns compact: counts only, no symbol lists."""
+    def test_dead_code_default_lists_confirmed(self, tmp_path):
+        """include=None lists the confirmed-dead symbols (the answer) and only counts the possibly-dead tier.
+
+        Before, the default printed counts and named nothing, so an agent had to know to pass include=["all"].
+        """
         adapter = self._build_dead_code_graph(tmp_path / "db_dc_compact")
         output = format_dead_code(adapter, None, "", include=None)
 
-        # Compact summary line
-        assert "Confirmed: 2" in output
-        assert "Possibly dead: 3" in output
-
-        # Should NOT have individual symbol listings
-        assert "dead_func_0" not in output
+        assert "2 confirmed in 1 files" in output
+        assert "dead_func_0" in output and "dead.py" in output
         assert "suspect_func_0" not in output
+        assert "3 possibly dead" in output
 
     def test_dead_code_include_all(self, tmp_path):
         """include=['all'] returns full output with symbol lists."""
@@ -630,8 +630,8 @@ class TestScopedDeadCode:
         output = format_dead_code(adapter, None, "", include=["all"])
 
         # Full output has section headers and symbol names
-        assert "## Confirmed Dead" in output
-        assert "## Possibly Dead" in output
+        assert "## Confirmed dead" in output
+        assert "## Possibly dead" in output
         assert "dead_func_0" in output
         assert "suspect_func_0" in output
 
@@ -641,7 +641,7 @@ class TestScopedDeadCode:
         output = format_dead_code(adapter, None, "", include=["confirmed"])
 
         # Confirmed expanded
-        assert "## Confirmed Dead" in output
+        assert "## Confirmed dead" in output
         assert "dead_func_0" in output
 
         # Possibly dead NOT expanded (compact)
@@ -652,12 +652,10 @@ class TestScopedDeadCode:
         adapter = self._build_dead_code_graph(tmp_path / "db_dc_poss")
         output = format_dead_code(adapter, None, "", include=["possibly_dead"])
 
-        # Possibly dead expanded
-        assert "## Possibly Dead" in output
+        # Possibly dead expanded; the confirmed list is the answer and is always shown
+        assert "## Possibly dead" in output
         assert "suspect_func_0" in output
-
-        # Confirmed NOT expanded (compact)
-        assert "dead_func_0" not in output
+        assert "dead_func_0" in output
 
 
 class TestToolDescriptions:

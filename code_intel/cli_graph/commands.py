@@ -155,15 +155,23 @@ def where(name: str, limit: int, db: str, repo: str, as_json: bool) -> None:
 @click.option("--possibly", is_flag=True, default=False, help="Also list possibly-dead (suspected) symbols")
 @click.option("--tests", "include_tests", is_flag=True, default=False, help="Include symbols in test files")
 @click.option("--limit", default=50, show_default=True, help="Rows shown per tier")
+@click.option("--language", default=None, help="Only this language (python, typescript, javascript, go, rust, java)")
+@click.option("--kind", default=None, type=click.Choice(["function", "method", "class", "constant"]),
+              help="Only this kind of symbol")
 @_common
-def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, db: str, repo: str, as_json: bool) -> None:
-    """Unreachable code, optionally under PATH (a file or folder prefix)."""
+def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, language: str | None, kind: str | None,
+         db: str, repo: str, as_json: bool) -> None:
+    """Unreachable code, optionally under PATH (a file or folder prefix), with the evidence for each verdict."""
     from code_intel.cli_graph.queries import dead_data
     from code_intel.cli_graph.render import Out, render_dead
+    from code_intel.mcp.tools.dead_code import BadArgument
 
     adapter = open_graph(db)
-    data = dead_data(adapter, path.rstrip("/") if path and path.endswith("/") and len(path) > 1 else path,
-                     include_tests=include_tests)
+    try:
+        data = dead_data(adapter, path.rstrip("/") if path and path.endswith("/") and len(path) > 1 else path,
+                         include_tests=include_tests, language=language, kind=kind)
+    except BadArgument as exc:
+        raise click.BadParameter(str(exc), param_hint="--language") from exc
     if as_json:
         _emit_json(data)
         return

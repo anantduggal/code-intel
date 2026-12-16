@@ -10,7 +10,6 @@ import json
 from typing import Any
 
 from code_intel.cli_graph.resolve import caller_counts
-from code_intel.mcp.tools.dead_code import _query_dead_symbols
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _batch_bfs,
@@ -150,18 +149,16 @@ def _dead_status(adapter: Any, ids: list[str]) -> dict[str, str]:
     return out
 
 
-def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False) -> dict[str, Any]:
-    """Dead code under ``path``: confirmed (no inbound edge, no exemption) and possibly dead (suspected/deprecated)."""
-    syms = _query_dead_symbols(adapter, path)
-    if not include_tests:
-        syms = [s for s in syms if not _is_test_path(s["file_path"] or "")]
-    keep = ("id", "name", "kind", "file_path", "start_line", "dead_reason", "dead_detail")
-    confirmed = sorted(({k: s.get(k) for k in keep} for s in syms if s["dead_status"] == "dead"),
-                       key=lambda s: (s["file_path"], s["start_line"] or 0))
-    possibly = sorted(({**{k: s.get(k) for k in keep}, "status": s["dead_status"]} for s in syms if s["dead_status"] != "dead"),
-                      key=lambda s: (s["file_path"], s["start_line"] or 0))
-    return {"path": path or "", "confirmed": confirmed, "possibly": possibly,
-            "counts": {"confirmed": len(confirmed), "possibly": len(possibly)}}
+def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False, *,
+              language: str | None = None, kind: str | None = None) -> dict[str, Any]:
+    """Dead code under ``path``: the MCP tool's data core (one answer for the tool, the CLI and the PR comment)."""
+    from code_intel.mcp.tools.dead_code import dead_code_data
+
+    data = dead_code_data(adapter, path, language=language, kind=kind, include_tests=include_tests)
+    keep = ("id", "name", "kind", "file_path", "start_line", "dead_reason", "dead_detail", "dead_evidence")
+    return {"path": data["path"], "confirmed": [{k: s.get(k) for k in keep} for s in data["confirmed"]],
+            "possibly": [{**{k: s.get(k) for k in keep}, "status": s["status"]} for s in data["possibly"]],
+            "counts": {"confirmed": data["counts"]["confirmed"], "possibly": data["counts"]["possibly"]}}
 
 
 def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, Any]]:
