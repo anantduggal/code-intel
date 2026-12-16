@@ -1,0 +1,41 @@
+---
+name: code-intel-localize
+description: Find where a fix belongs - given an issue, bug report, stack trace, failing test or feature request, rank the existing functions and methods whose code must change. Anchors from the issue text (names, messages, paths, frames) are searched first, then followed through the code graph one or two hops to where the behaviour is produced, and confirmed by reading.
+---
+
+# Localize an issue: anchors, then the graph, then read
+
+The issue names things (a class, an error message, a setting, a file, a stack frame). Those are anchors, and
+grep or `where` finds them exactly. The fix is often not at the anchor but one or two calls away: where the
+behaviour the issue describes is produced. The graph walks those hops; reading confirms them.
+
+## Steps
+
+1. **Anchors.** From the issue, list: identifiers (code font, `CamelCase`, `snake_case`, dotted paths), quoted
+   error text, file paths and line numbers, stack frames (innermost first), and the behaviour in 3-6 words.
+2. **Find each anchor**, one call per kind:
+   - an identifier: `code-intel where <name>` (every definition, its caller count);
+   - error text, a setting, a string: Grep the literal (the graph adds nothing for text);
+   - a stack frame or `path:line`: read that function;
+   - if the `search` tool is available, call it with the issue's title and its key sentence.
+3. **Follow the behaviour, 1-2 hops.** For the 2-4 best anchor defs:
+   - an entry point or API (what the user calls): read its body and follow the call that produces the behaviour
+     (`code-intel impact <def> --depth 1`, "Calls into");
+   - a low-level helper: who uses it the way the issue describes (`code-intel sites <def>`);
+   - never stop at a call site: open the function it calls before ranking the caller.
+4. **Confirm by reading** each candidate's body: would changing THIS code change the behaviour the issue reports?
+5. **Rank up to 10**, as `path:Qualified.name` (`Class.method`): the def whose body must change first; then the
+   other defs a fix would also touch (an override, a sibling method doing the same thing, the caller passing the
+   wrong value). Existing code only: a function the fix would add does not count.
+
+## Graph gap or real absence
+- `where` finds no definition: the name may be dynamic (a setting, a string key), in an unindexed language, or not
+  exist. Grep it before concluding.
+- The anchor is in a test or a doc: follow it to the code it exercises or documents.
+- A method that overrides (or is overridden by) the anchor can be where the behaviour lives: check the class's
+  parents and subclasses (`code-intel sites <Class>` lists them).
+
+## Before you answer (gate)
+- [ ] Every identifier the issue names was located (or shown not to exist).
+- [ ] Top 1 was read and explains the reported behaviour.
+- [ ] Each candidate is a def that exists at this commit, written as `path:Qualified.name`.

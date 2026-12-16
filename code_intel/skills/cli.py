@@ -1,0 +1,103 @@
+"""CLI for the agent skill pack: ``code-intel sites`` and the ``--skills`` option of ``code-intel setup``.
+
+Registered by one call at the end of code_intel/cli.py, so this feature's code stays here. ``--skills`` is attached to
+the existing ``setup`` command (the way ``--review`` is), so ``setup`` itself does not know about the pack.
+"""
+
+from __future__ import annotations
+
+import functools
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import click
+
+
+@click.command("sites")
+@click.argument("symbol")
+@click.option("--alias", "aliases", multiple=True, help="Also search this name (an import alias, a re-export); repeatable")
+@click.option("--tests", "include_tests", is_flag=True, default=False, help="List hits in test files too")
+@click.option("--limit", default=40, show_default=True, help="Lines shown per section")
+@click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
+@click.option("--db", default=".code-intel/graph.db", show_default=True, help="Graph database path")
+@click.option("--repo", default=".", show_default=True, help="Repository root to search")
+@click.option(
+    "--name",
+    "name_only",
+    is_flag=True,
+    default=False,
+    help="SYMBOL is a plain word, not a graph symbol (a flag key, a config key, a name in another language)",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+def sites(
+    symbol: str,
+    aliases: tuple[str, ...],
+    include_tests: bool,
+    limit: int,
+    pick: int | None,
+    db: str,
+    repo: str,
+    name_only: bool,
+    as_json: bool,
+) -> None:
+    """Every use of SYMBOL: the graph's call edges joined with a word search of the source, every hit classified.
+
+    Calls the graph resolves to SYMBOL, calls it resolves to another symbol of the same name, calls it cannot resolve
+    (read those), imports, definitions, other references, strings and comments, files the graph does not index, and
+    graph calls with no text match. Use it for "who calls X", before renaming or removing X, and before changing X's
+    signature. SYMBOL: a name, Class.method, path:name, file:line or a node id.
+    """
+    from code_intel.cli_graph.commands import _emit_json, _note, _resolve_or_exit, open_graph
+    from code_intel.skills.sites import find_sites, render
+
+    adapter = open_graph(db)
+    node_id = f"name:{symbol}" if name_only else _resolve_or_exit(adapter, symbol, pick, as_json)
+    result = find_sites(adapter, node_id, Path(repo).resolve(), aliases=list(aliases))
+    if as_json:
+        _emit_json(result.as_dict())
+        return
+    _note(db, repo, as_json)
+    click.echo(render(result, include_tests=include_tests, limit=limit), nl=False)
+
+
+def register(cli: click.Group) -> None:
+    """Add ``code-intel sites`` to the main CLI, and ``--skills`` to ``code-intel setup``."""
+    if "sites" not in cli.commands:
+        cli.add_command(sites)
+    setup = cli.commands.get("setup")
+    if setup is not None and setup.callback is not None and not any(p.name == "skills" for p in setup.params):
+        _add_skills_option(setup, setup.callback)
+
+
+def _add_skills_option(setup: click.Command, inner: Callable[..., Any]) -> None:
+    setup.params.append(
+        click.Option(
+            ["--skills"],
+            is_flag=True,
+            default=False,
+            help="Also install the code-intel skill pack (call sites, impact, localize, change, safe delete, why) and its "
+            "always-loaded index: .claude/skills + CLAUDE.md for Claude Code, .agents/skills + AGENTS.md or a "
+            "Cursor rule for the others",
+        )
+    )
+
+    @functools.wraps(inner)
+    def callback(*args: Any, skills: bool = False, **kwargs: Any) -> Any:
+        refused = False
+        if skills:
+            from code_intel.skills.install import install_skills
+
+            repo = Path(kwargs.get("repo") or ".")
+            dry = bool(kwargs.get("dry_run"))
+            agents = [a.strip().lower() for a in str(kwargs.get("agents") or "claude").split(",") if a.strip()]
+            for ch in install_skills(repo, agents, dry_run=dry, remove=bool(kwargs.get("remove"))):
+                click.echo(("[dry-run] " if dry else "") + ch.line(repo.resolve()))
+                refused = refused or ch.action == "refused"
+        result = inner(*args, **kwargs)  # the MCP registration and the rules block, as without --skills
+        if refused:
+            sys.exit(1)
+        return result
+
+    setup.callback = callback

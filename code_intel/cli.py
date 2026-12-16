@@ -1090,5 +1090,15 @@ def _register_freshness_commands() -> None:
 
 _register_freshness_commands()
 
+
+def _register_skills_commands() -> None:
+    """Add `code-intel sites` and `code-intel setup --skills` (the agent skill pack): code_intel/skills/cli.py."""
+    from code_intel.skills.cli import register
+
+    register(cli)
+
+
+_register_skills_commands()
+
 if __name__ == "__main__":
     cli()
