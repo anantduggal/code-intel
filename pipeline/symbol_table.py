@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from code_intel.models import Node
+from code_intel.profiling import count_work
 
 
 class SymbolTable:
@@ -14,6 +15,16 @@ class SymbolTable:
     def __init__(self) -> None:
         self._symbols: dict[str, Node] = {}
         self._by_name: dict[str, list[Node]] = {}
+        self._by_file: dict[str, list[str]] = {}
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        if "_by_file" not in state:
+            # Older graphs have no file index. Only currently visible definitions
+            # can be removed, even when the bare-name bucket includes overloads.
+            self._by_file = {}
+            for qualified, node in self._symbols.items():
+                self._by_file.setdefault(node.file_path, []).append(qualified)
 
     def add(self, node: Node) -> None:
         """Register a node by its qualified_name. Last-write-wins.
@@ -23,7 +34,8 @@ class SymbolTable:
         if node.qualified_name is None:
             return
         self._symbols[node.qualified_name] = node
-        bare = node.qualified_name.rsplit(":", 1)[-1] if ":" in node.qualified_name else node.qualified_name
+        self._by_file.setdefault(node.file_path, []).append(node.qualified_name)
+        bare = node.qualified_name.rsplit(":", 1)[-1]
         self._by_name.setdefault(bare, []).append(node)
 
     def get(self, qualified_name: str) -> Node | None:
@@ -53,6 +65,7 @@ class SymbolTable:
         if not self._symbols and not self._by_name:
             self._symbols = other._symbols
             self._by_name = other._by_name
+            self._by_file = other._by_file
             return
         for _qname, node in other.items():
             self.add(node)
@@ -63,14 +76,29 @@ class SymbolTable:
 
     def remove_for_files(self, file_paths: set[str]) -> int:
         """Remove all symbols whose node's file_path is in file_paths. Returns count removed."""
-        to_remove = [qname for qname, node in self._symbols.items() if node.file_path in file_paths]
-        for qname in to_remove:
-            node = self._symbols.pop(qname)
-            # Clean up _by_name reverse index
-            bare = qname.rsplit(":", 1)[-1] if ":" in qname else qname
-            if bare in self._by_name:
-                entries = self._by_name[bare]
-                entries[:] = [n for n in entries if n is not node]
-                if not entries:
-                    del self._by_name[bare]
-        return len(to_remove)
+        removed: dict[str, set[int]] = {}
+        checked = 0
+        for path in file_paths:
+            names = self._by_file.pop(path, ())
+            checked += len(names)
+            for name in names:
+                node = self._symbols.get(name)
+                if node is not None and node.file_path == path:
+                    del self._symbols[name]
+                    removed.setdefault(name.rsplit(":", 1)[-1], set()).add(id(node))
+
+        # Distinct overloads can compare equal. Retain the original identity
+        # semantics and order while filtering each affected bucket just once.
+        count_work("qualified_names_checked", checked)
+        return self._prune_names(removed)
+
+    def _prune_names(self, removed: dict[str, set[int]]) -> int:
+        checked = 0
+        for bare, identities in removed.items():
+            entries = self._by_name[bare]
+            checked += len(entries)
+            entries[:] = [node for node in entries if id(node) not in identities]
+            if not entries:
+                del self._by_name[bare]
+        count_work("bare_name_entries_checked", checked)
+        return sum(map(len, removed.values()))
