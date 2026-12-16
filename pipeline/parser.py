@@ -202,8 +202,8 @@ def _extract_symbols(
 # classes: before 2026-12-16 they were not extracted, so their calls were credited to the File and they had no
 # node at all (click: getchar, raw_terminal; rich: ColorBox under ``if __name__``).
 _MODULE_BLOCKS = frozenset({
-    "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause", "finally_clause",
-    "with_statement", "block",
+    "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause", "except_group_clause",
+    "finally_clause", "with_statement", "for_statement", "while_statement", "block",
 })
 
 

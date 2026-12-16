@@ -100,3 +100,19 @@ def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path) 
                 for s in syms}
     assert affected[TOOL]["depth"] == 1
     assert affected[OUTER]["depth"] == 2 and affected[OUTER]["via"] == "DEFINES"
+
+
+def test_defs_under_except_star_and_module_loops_are_module_functions(tmp_path: Path) -> None:
+    g = build_python_graph(tmp_path, {"shop/compat.py": (
+        "try:\n"
+        "    from fastjson import loads\n"
+        "except* ImportError:\n"
+        "    def loads(text):\n"
+        "        return text\n"
+        "\n"
+        "for _name in ('a',):\n"
+        "    def make_widget():\n"
+        "        return _name\n"
+    )}, dead_code=False)
+    assert g.get_node("shop/compat.py:loads:Function") is not None
+    assert g.get_node("shop/compat.py:make_widget:Function") is not None

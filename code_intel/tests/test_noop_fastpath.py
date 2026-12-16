@@ -96,6 +96,15 @@ def test_a_tool_version_bump_rebuilds(built, monkeypatch: pytest.MonkeyPatch) ->
     _assert_rebuilds(repo, db)
 
 
+
+def test_a_graph_format_bump_rebuilds(built, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A parser change at the same tool version (e.g. nested defs as nodes) must not no-op onto an old-shape graph.
+    import pipeline
+
+    repo, db = built
+    monkeypatch.setattr(pipeline, "GRAPH_FORMAT", pipeline.GRAPH_FORMAT + 1)
+    _assert_rebuilds(repo, db)
+
 def test_a_dirty_worktree_rebuilds(built) -> None:
     repo, db = built
     path = repo.path / "shop" / "cart" / "cart.py"
