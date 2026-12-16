@@ -48,7 +48,8 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   removed-but-used symbols, API breaks, override drift, logic flips and new dead code, each with `path:line`
   evidence. The same findings appear in the pull-request comment ([Code review](docs/review.md)).
 - **See it:** `code-intel explore` opens a 3D map of the graph in the browser. You can drill into a community, search
-  a name, and overlay a symbol's blast radius or the dead code ([Graph explorer](docs/explorer.md)).
+  a name, and overlay a symbol's blast radius, the dead code, or what a diff changes and may break: your uncommitted
+  work, or any ref such as `main...HEAD` ([Graph explorer](docs/explorer.md)).
 - **Semantic search on your machine:** with an open model, `search` also finds code from a description whose words
   are not in the code. No API key, and no network at build or query time:
   `pip install 'fastembed>=0.10,<0.11' && code-intel models pull`. On click, concept recall@10 goes from 0.800 to
