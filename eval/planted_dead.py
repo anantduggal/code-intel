@@ -66,18 +66,17 @@ def _build(repo: Path, db: Path) -> dict[str, tuple[str, str, str]]:
     exe = Path(sys.executable).parent / "code-intel"
     cmd = [str(exe)] if exe.exists() else [sys.executable, "-m", "code_intel.cli"]
     subprocess.run([*cmd, "build", "--repo", str(repo), "--db", str(db)], check=True, capture_output=True, text=True)
-    import kuzu
+    from code_intel.db import KuzuAdapter
 
-    conn = kuzu.Connection(kuzu.Database(str(db), read_only=True))
-    res = conn.execute(
-        "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'Constant'] "
-        "RETURN n.id, n.kind, n.name, n.metadata"
-    )
-    out: dict[str, tuple[str, str, str]] = {}
-    while res.has_next():
-        nid, kind, name, meta = res.get_next()
-        out[nid] = ((json.loads(meta) if meta else {}).get("dead_status", ""), kind, name)
-    return out
+    graph = KuzuAdapter(db)
+    graph.init_db(read_only=True)
+    try:
+        rows = graph.query(
+            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'Constant'] RETURN n.id, n.kind, n.name, n.metadata"
+        )
+    finally:
+        graph.close()
+    return {nid: ((json.loads(meta) if meta else {}).get("dead_status", ""), kind, name) for nid, kind, name, meta in rows}
 
 
 def _package_dir(repo: Path) -> Path:
@@ -104,7 +103,10 @@ def _append(path: Path, text: str) -> None:
 def plant(repo: Path, before: dict[str, tuple[str, str, str]]) -> list[tuple[str, str]]:
     """Write the planted code into ``repo``; return [(symbol id, shape)]."""
     pkg = _package_dir(repo)
-    rel = lambda p: p.relative_to(repo).as_posix()
+
+    def rel(p: Path) -> str:
+        return p.relative_to(repo).as_posix()
+
     public_mods = sorted(p for p in pkg.glob("*.py") if not p.stem.startswith("_"))
     if len(public_mods) < 2:
         raise SystemExit(f"need two public modules in {rel(pkg)}")
@@ -123,7 +125,9 @@ def plant(repo: Path, before: dict[str, tuple[str, str, str]]) -> list[tuple[str
     def sym(path: Path, qual: str, kind: str, shape: str) -> None:
         planted.append((f"{rel(path)}:{qual}:{kind}", shape))
 
-    _append(mod_a, '''
+    _append(
+        mod_a,
+        """
 import functools as _planted_functools
 
 _PLANTED_LIMIT = 7
@@ -163,7 +167,8 @@ class _PlantedLedger:
     @classmethod
     def from_rows(cls, rows):
         return cls(rows)
-''')
+""",
+    )
     sym(mod_a, "_PLANTED_LIMIT", "Constant", "private constant")
     sym(mod_a, "_planted_unused_total", "Function", "private module function (reads a dead constant)")
     sym(mod_a, "_planted_chain_head", "Function", "dead chain head")
@@ -183,12 +188,18 @@ class _PlantedLedger:
     b_rel = rel(mod_b)
     b_text = mod_b.read_text(encoding="utf-8")
     alike_fn = sorted(
-        name for nid, (status, kind, name) in before.items()
-        if kind == "Function" and status == "alive" and name.startswith("_") and not name.startswith("__")
-        and not nid.startswith(b_rel + ":") and name not in b_text
+        name
+        for nid, (status, kind, name) in before.items()
+        if kind == "Function"
+        and status == "alive"
+        and name.startswith("_")
+        and not name.startswith("__")
+        and not nid.startswith(b_rel + ":")
+        and name not in b_text
     )
     alike_m = sorted(
-        name for nid, (status, kind, name) in before.items()
+        name
+        for nid, (status, kind, name) in before.items()
         if kind == "Method" and status == "alive" and not name.startswith("_") and len(name) > 3
     )
     text_b = ""
@@ -210,7 +221,9 @@ class _PlantedLedger:
     sym(mod_b, "_planted_format_row", "Function", "private helper used only by dead code")
     _append(mod_b, text_b)
 
-    _append(mod_p, '''
+    _append(
+        mod_p,
+        """
 def planted_private_module_helper(value):
     return value
 
@@ -218,14 +231,17 @@ def planted_private_module_helper(value):
 class PlantedPrivateCache:
     def lookup_planted(self, key):
         return key
-''')
+""",
+    )
     sym(mod_p, "planted_private_module_helper", "Function", "public name in a private module")
     sym(mod_p, "PlantedPrivateCache", "Class", "public class in a private module")
     sym(mod_p, "PlantedPrivateCache.lookup_planted", "Method", "method of a dead class in a private module")
 
     script = repo / "scripts" / "planted_maintenance.py"
     script.parent.mkdir(parents=True, exist_ok=True)
-    _append(script, '''
+    _append(
+        script,
+        """
 def rebuild_planted_index(paths):
     return sorted(paths)
 
@@ -233,7 +249,8 @@ def rebuild_planted_index(paths):
 class PlantedTool:
     def run_planted(self):
         return 0
-''')
+""",
+    )
     sym(script, "rebuild_planted_index", "Function", "public function in a script outside the package")
     sym(script, "PlantedTool", "Class", "class in a script")
     sym(script, "PlantedTool.run_planted", "Method", "method in a script")
@@ -241,7 +258,7 @@ class PlantedTool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--src", required=True, help="subject checkout (read only; it is copied)")
     ap.add_argument("--keep", help="keep the scratch copy and graphs in this directory")
     ap.add_argument("--json", action="store_true")
@@ -268,15 +285,19 @@ def main() -> int:
     for nid, shape in planted:
         status = after.get(nid, ("missing",))[0]
         rows.append({"symbol": nid, "shape": shape, "status": status, "caught": status in ("dead", "suspected")})
-    flips = sorted(
-        (nid, b[0], after[nid][0]) for nid, b in before.items() if nid in after and after[nid][0] != b[0]
-    )
+    flips = sorted((nid, b[0], after[nid][0]) for nid, b in before.items() if nid in after and after[nid][0] != b[0])
     caught = sum(r["caught"] for r in rows)
     confirmed = sum(r["status"] == "dead" for r in rows)
     report = {
-        "src": str(src), "library_mode": _public_api_mode(src), "planted": len(rows), "caught": caught,
-        "confirmed_dead": confirmed, "recall": round(caught / len(rows), 3) if rows else None,
-        "original_symbols": len(before), "flips": [list(f) for f in flips], "rows": rows,
+        "src": str(src),
+        "library_mode": _public_api_mode(src),
+        "planted": len(rows),
+        "caught": caught,
+        "confirmed_dead": confirmed,
+        "recall": round(caught / len(rows), 3) if rows else None,
+        "original_symbols": len(before),
+        "flips": [list(f) for f in flips],
+        "rows": rows,
     }
     if args.json:
         print(json.dumps(report, indent=1))
@@ -284,8 +305,10 @@ def main() -> int:
         print(f"planted-dead control: {src} (library mode: {report['library_mode']})")
         for r in rows:
             print(f"  {'ok  ' if r['caught'] else 'MISS'} {r['status']:9s} {r['symbol']}  [{r['shape']}]")
-        print(f"  planted recall {caught}/{len(rows)} = {report['recall']} (confirmed dead {confirmed}, "
-              f"suspected {caught - confirmed}); original symbols {len(before)}, status flips {len(flips)}")
+        print(
+            f"  planted recall {caught}/{len(rows)} = {report['recall']} (confirmed dead {confirmed}, "
+            f"suspected {caught - confirmed}); original symbols {len(before)}, status flips {len(flips)}"
+        )
         for nid, b, a in flips[:20]:
             print(f"  FLIP {nid}: {b} -> {a}")
     return 0 if caught == len(rows) and not flips else 1

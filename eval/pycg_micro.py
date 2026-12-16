@@ -104,7 +104,7 @@ def _in_program(name: str, modules: set[str]) -> bool:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--bench", required=True, help="the micro-benchmark's snippets/ directory")
     ap.add_argument("--out", help="write per-case rows (JSON)")
     ap.add_argument("--exclude-tier", action="append", default=[], help="leave out CALLS edges of this tier")
@@ -125,16 +125,20 @@ def main() -> None:
             modules = {_module(str(p.relative_to(case))) for p in case.rglob("*.py")}
             truth = {(a, b) for a, bs in truth_raw.items() for b in bs if _in_program(a, modules) and _in_program(b, modules)}
             try:
-                pred = {(a, b) for a, b in _edges(_build(case, Path(tmp) / "case"), exclude)
-                        if _in_program(a, modules) and _in_program(b, modules)}
+                pred = {
+                    (a, b)
+                    for a, b in _edges(_build(case, Path(tmp) / "case"), exclude)
+                    if _in_program(a, modules) and _in_program(b, modules)
+                }
             except Exception as exc:  # noqa: BLE001 - a case the pipeline cannot build counts as all-missed
                 pred = set()
                 rows.append({"case": f"{category}/{case.name}", "error": f"{type(exc).__name__}: {exc}"[:200]})
             tp[category] += len(truth & pred)
             fp[category] += len(pred - truth)
             fn[category] += len(truth - pred)
-            rows.append({"case": f"{category}/{case.name}", "tp": sorted(truth & pred), "fp": sorted(pred - truth),
-                         "fn": sorted(truth - pred)})
+            rows.append(
+                {"case": f"{category}/{case.name}", "tp": sorted(truth & pred), "fp": sorted(pred - truth), "fn": sorted(truth - pred)}
+            )
 
     def pr(t: int, f: int, n: int) -> str:
         p = t / (t + f) if t + f else 1.0
