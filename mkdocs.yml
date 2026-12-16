@@ -55,6 +55,7 @@ nav:
   - Call paths (trace): trace.md
   - Span names (span): span.md
   - Why code is the way it is (why): why.md
+  - Tests for a symbol (tests_for): tests-for.md
   - Configuration: configuration.md
   - Frameworks, flags and API calls: frameworks.md
   - Intent layer (optional): intent.md

@@ -183,6 +183,38 @@ def register_advanced_tools(
         mcp.add_tool(why, name="why")  # type: ignore[attr-defined]
         registered.append("why")
 
+    if "tests_for" in names:
+        from code_intel.advanced.tests_for import format_tests_for
+        from code_intel.advanced.tests_for import tests_for as run_tests_for
+
+        async def tests_for(
+            target: str = "",
+            diff: str | None = None,
+            max_tests: int = 25,
+            token_budget: int = DEFAULT_TOKEN_BUDGET,
+        ) -> str:
+            """Which tests exercise this code? Ranked tests for a symbol, a file or a diff, with the command to run them.
+
+            Ranked by hop distance from the code: tests that reach it in the graph first (pytest fixtures included),
+            then tests that hold an object of a class whose method reaches it (marked "may"), then tests named after
+            it. Python, Go, Rust and JS/TS; the pytest / go test / cargo test / vitest command comes for the closest
+            25 and for all of them.
+
+            Args:
+                target: A symbol ("parse_args", "Cart.total", "path/file.py:name"), a file path or a node id.
+                diff: Instead (or as well): the code a diff touches, read as `review` reads a range -- "HEAD" for
+                    uncommitted changes, "main" (main against the working tree), "A..B", or "main...HEAD" (a PR).
+                max_tests: Most tests listed (default 25); the commands cover all of them.
+                token_budget: Answer size cap in tokens (default 1500).
+
+            Related: impact (everything that depends on it) | trace (how a test reaches it) | why (its history)
+            """
+            result = run_tests_for(adapter, target or None, diff=diff, repo=repo_path, roots=_roots())
+            return staleness_header + format_tests_for(result, token_budget=token_budget, max_tests=max_tests)
+
+        mcp.add_tool(tests_for, name="tests_for")  # type: ignore[attr-defined]
+        registered.append("tests_for")
+
     if registered:
         logger.info("Advanced tools served: %s", ", ".join(registered))
     return registered
