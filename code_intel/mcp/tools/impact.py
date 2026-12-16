@@ -336,7 +336,9 @@ def _batch_callees(adapter: KuzuAdapter | ServingGraph, symbol_id: str, limit: i
                                       "start_line": start_line, "confidence": 0.0, "score": 0.0})
         entry["confidence"] = max(entry["confidence"], conf)
         entry["score"] += conf
-    ranked = sorted(best.values(), key=lambda c: (-c["score"], c["file_path"] or "", c["start_line"] or 0))
+    # id last: two callees can share file and line (or both lack a line), and then storage order would decide
+    # which of them survives the limit
+    ranked = sorted(best.values(), key=lambda c: (-c["score"], c["file_path"] or "", c["start_line"] or 0, c["id"]))
     return ranked[:limit]
 
 

@@ -102,3 +102,31 @@ def test_tests_to_run_are_nearest_first(tmp_path):
         assert listed[:2] == ["tests/test_discounts.py", "tests/test_pricing.py"]  # depth 1, then alphabetical
     finally:
         adapter.close()
+
+
+def test_callees_that_tie_on_file_and_line_keep_one_order():
+    """Two callees on the same line (or both without a line) tie on (score, file, line): the id decides, not the row
+    order Kuzu returns them in, so the same one survives the limit in every build."""
+    from code_intel.mcp.tools.impact import _batch_callees
+
+    rows = [("shop/a.py:f:Function", "f", "Function", "shop/a.py", 3, 1.0),
+            ("shop/a.py:g:Function", "g", "Function", "shop/a.py", 3, 1.0),
+            ("shop/a.py:h:Function", "h", "Function", "shop/a.py", None, 1.0)]
+
+    class Rows:
+        def __init__(self, order):
+            self.order = order
+
+        def query(self, cypher, params=None):
+            return [] if "DEFINES" in cypher or "CONTAINS" in cypher else list(self.order)
+
+    import code_intel.mcp.tools.impact as impact
+
+    original = impact._seed_members
+    impact._seed_members = lambda adapter, symbol_id: []
+    try:
+        one = [c["id"] for c in _batch_callees(Rows(rows), "shop/b.py:main:Function", limit=2)]
+        two = [c["id"] for c in _batch_callees(Rows(rows[::-1]), "shop/b.py:main:Function", limit=2)]
+    finally:
+        impact._seed_members = original
+    assert one == two == ["shop/a.py:h:Function", "shop/a.py:f:Function"]
