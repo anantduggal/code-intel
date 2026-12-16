@@ -116,7 +116,7 @@ def parse_unified(text: str, base: str = "", head: str = "") -> Diff:
             continue
         if cur is None:
             continue
-        if hunk is None or not raw[:1] in ("+", "-", " ", "\\"):
+        if hunk is None or raw[:1] not in ("+", "-", " ", "\\"):
             if raw.startswith("new file mode"):
                 cur.old_path = None
                 continue

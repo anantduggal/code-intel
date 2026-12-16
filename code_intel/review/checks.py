@@ -570,7 +570,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
-        if ctx.bix.is_test(bn) or bn.name.startswith("__") and bn.name.endswith("__"):
+        if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
             continue
         if _inherited_in_head(ctx, bn):
             continue

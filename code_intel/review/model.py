@@ -116,7 +116,7 @@ class Report:
                                                     f.line or 0))
 
     def counts(self) -> dict[str, int]:
-        out = {s: 0 for s in SEVERITIES}
+        out = dict.fromkeys(SEVERITIES, 0)
         for f in self.findings:
             out[f.severity] = out.get(f.severity, 0) + 1
         return out

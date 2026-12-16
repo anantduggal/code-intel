@@ -103,7 +103,7 @@ def candidates(ix: Index, kind: str) -> list[str]:
         if any(p in n.file_path for p in ("/docs/", "examples/", "docs/", "/scripts/", "benchmarks/")):
             continue
         fan = ix.fan_in(sid)
-        if kind == "signature" and fan >= 1 and _has_outside_caller(ix, sid) and _signature_checkable(n, ix) or kind == "delete" and fan >= 1 and _module_level(n) or kind == "rename" and fan >= 1 and _has_outside_caller(ix, sid) or kind == "invert" and fan >= 3:
+        if (kind == "signature" and fan >= 1 and _has_outside_caller(ix, sid) and _signature_checkable(n, ix)) or (kind == "delete" and fan >= 1 and _module_level(n)) or (kind == "rename" and fan >= 1 and _has_outside_caller(ix, sid)) or (kind == "invert" and fan >= 3):
             out.append(sid)
         elif kind == "unreachable" and _module_level(n) and fan >= 1:
             out.append(sid)  # an anchor: the new helper goes right after this function
@@ -222,7 +222,7 @@ def mutate(src: str, n, kind: str, rng: random.Random) -> tuple[str, int, int, s
         body = [f"def {name}(value):", '    """Normalize a value for display."""',
                 "    if value is None:", '        return ""', "    return str(value).strip()"]
         insert_at = end  # after the anchor function
-        new_lines = lines[:insert_at] + ["", ""] + body + lines[insert_at:]
+        new_lines = [*lines[:insert_at], "", "", *body, *lines[insert_at:]]
         start = insert_at + 3
         return "\n".join(new_lines) + "\n", start, start + len(body) - 1, f"added unused {'private' if private else 'public'} helper {name}", name
     return None

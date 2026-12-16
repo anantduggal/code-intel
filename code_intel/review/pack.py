@@ -43,7 +43,7 @@ def _hunk(ctx: Context, path: str, start: int | None, end: int | None, limit: in
             continue
         out += [f"  -{t}" for _, t in rem] + [f"  +{t}" for _, t in add]
         if len(out) >= limit:
-            return out[:limit] + ["  …"]
+            return [*out[:limit], "  …"]
     return out
 
 
