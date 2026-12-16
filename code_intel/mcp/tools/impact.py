@@ -278,15 +278,23 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
     if not target_ids:
         return []
     if isinstance(adapter, ServingGraph):
-        return adapter.dependents(target_ids, _DEPENDENT_EDGE_WEIGHTS)
+        # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
+        # def's DEFINES of a nested def is kept, so served and database answers stay identical.
+        return [
+            d for d in adapter.dependents(target_ids, {**_DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
+            if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", d["kind"], d["target_id"].rsplit(":", 1)[-1])
+        ]
+    # DEFINES rides in the IN list and is narrowed here to a def's nested defs. Spelling that rule as an OR in the
+    # WHERE made each caller query ~1.6x slower (p50 1.54 -> 2.66 ms over 300 code-intel targets); the IN list plus
+    # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
     rows = adapter.query(
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-        "WHERE target.id IN $target_ids AND (r.type IN $types OR (r.type = 'DEFINES' "
-        "AND caller.kind IN ['Function', 'Method'] AND target.kind = 'Function')) "
+        "WHERE target.id IN $target_ids AND r.type IN $types "
         "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, "
         "r.confidence, target.id, r.type, caller.is_test",
-        {"target_ids": target_ids, "types": list(_DEPENDENT_EDGE_WEIGHTS)},
+        {"target_ids": target_ids, "types": [*_DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
     )
+    rows = [r for r in rows if r[7] != "DEFINES" or is_dependent_edge(r[7], r[2], r[6].rsplit(":", 1)[-1])]
     return [
         {
             "id": r[0],
