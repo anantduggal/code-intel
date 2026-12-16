@@ -9,6 +9,13 @@ block of trigger rules into the file that agent always loads.
 | Codex | ``.codex/config.toml`` (Codex reads it for trusted projects) | ``AGENTS.md`` |
 | Cursor | ``.cursor/mcp.json`` | ``.cursor/rules/code-intel.mdc`` |
 
+``--grep-hook`` (opt-in, Claude Code only) adds a PostToolUse hook in ``.claude/settings.local.json``. After every
+Grep it adds the graph's view of the hits to the agent's context: the symbol each hit is in, the callee each call
+resolves to, and the resolved callers of an identifier in the pattern. It reaches agents through the tool they
+already use (``code_intel/agent/grep_hook.py``). The file is the personal settings file, because the command holds
+this machine's interpreter and install paths. ``--no-mcp`` leaves the MCP registration and the rules alone, so with
+``--grep-hook`` only the hook is set up.
+
 Why the rules block: agents default to grep. A tool the agent never calls adds nothing and still costs its definition
 tokens on every request. In our agent A/B runs, a connected server was never called, even with a steering note in
 the system prompt. Short trigger rules in always-loaded context aim the agent at the graph exactly for the structural
@@ -28,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import tempfile
 import tomllib
@@ -83,7 +91,7 @@ def served_tools(env: dict[str, str] | None = None) -> list[str]:
     return sorted(enabled_tools(env))
 
 
-def rules_block(tools: Iterable[str], db: str) -> str:
+def rules_block(tools: Iterable[str], db: str, grep_hook: bool = False) -> str:
     """The managed rules block (markers included) for the tools that are served."""
     on = set(tools)
     lines = [
@@ -99,6 +107,8 @@ def rules_block(tools: Iterable[str], db: str) -> str:
         tool = next((c for c in cands if c in on), None)
         if tool:
             lines.append("- " + text.format(tool=tool))
+    if grep_hook:
+        lines.append(HOOK_RULE)
     lines += [
         "- If a result says it is partial, unresolved or a lower bound, treat it as incomplete and confirm with "
         "Grep or Read.",
@@ -111,6 +121,73 @@ def rules_block(tools: Iterable[str], db: str) -> str:
     if block.count("\n") > MAX_BLOCK_LINES:
         raise ValueError(f"rules block is {block.count(chr(10))} lines (max {MAX_BLOCK_LINES})")
     return block
+
+
+HOOK_SETTINGS = Path(".claude") / "settings.local.json"
+HOOK_RULE = ("- Grep results in this repository come with code-intel annotations (the symbol each hit is in, the callee "
+             "each call resolves to, resolved callers of names in the pattern). They come from the same graph: use them "
+             "instead of re-reading files to find out which method a call reaches.")
+
+
+def hook_command(python: str, index_ref: str, inside_repo: bool) -> str:
+    """The hook's shell command. ``-I -S``: isolated, no site-packages; the hook is standard library only."""
+    from code_intel.agent import grep_hook
+
+    script = str(Path(grep_hook.__file__).resolve())
+    idx = f'"$CLAUDE_PROJECT_DIR/{index_ref}"' if inside_repo else shlex.quote(index_ref)
+    return f"{shlex.quote(python)} -I -S {shlex.quote(script)} --index {idx}"
+
+
+def _is_our_hook(h: object) -> bool:
+    c = h.get("command", "") if isinstance(h, dict) else ""
+    return isinstance(c, str) and "grep_hook.py" in c and "--index" in c
+
+
+def apply_claude_hook(path: Path, command: str | None, dry_run: bool) -> Change:
+    """Set (or with ``command=None`` remove) our PostToolUse Grep hook; every other setting and hook is kept."""
+    data: dict = {}
+    exists = path.exists()
+    if exists:
+        try:
+            data = json.loads(path.read_text() or "{}")
+        except json.JSONDecodeError as e:
+            return Change(path, "refused", f"not valid JSON ({e.msg}, line {e.lineno}); fix or remove it first")
+        if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+            return Change(path, "refused", "not a settings object with a 'hooks' object")
+    hooks = dict(data.get("hooks") or {})
+    groups = hooks.get("PostToolUse") or []
+    ours = [(g, h) for g in groups if isinstance(g, dict) for h in (g.get("hooks") or []) if _is_our_hook(h)]
+    if command is not None and len(ours) == 1 and ours[0][1].get("command") == command and \
+            ours[0][0].get("matcher") == "Grep":
+        return Change(path, "unchanged")
+    if command is None and not ours:
+        return Change(path, "absent")
+    kept = []
+    for g in groups:
+        if isinstance(g, dict) and any(_is_our_hook(h) for h in g.get("hooks") or []):
+            rest = [h for h in g["hooks"] if not _is_our_hook(h)]
+            if rest:
+                kept.append({**g, "hooks": rest})
+        else:
+            kept.append(g)
+    if command is not None:
+        kept.append({"matcher": "Grep", "hooks": [{"type": "command", "command": command, "timeout": 10}]})
+    if kept:
+        hooks["PostToolUse"] = kept
+    else:
+        hooks.pop("PostToolUse", None)
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    if command is None and not data:
+        if not dry_run:
+            path.unlink()
+        return Change(path, "removed", "the file held only the code-intel hook")
+    _write(path, json.dumps(data, indent=2) + "\n", dry_run)
+    if command is None:
+        return Change(path, "removed", "PostToolUse Grep hook")
+    return Change(path, "updated" if exists else "created", "PostToolUse Grep hook")
 
 
 def server_entry(python: str, db: str) -> dict:
@@ -248,9 +325,45 @@ CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools inste
                  "---\n\n")
 
 
+def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -> list[Change]:
+    from code_intel.agent.grep_index import build_index, default_index, index_is_fresh
+
+    db_abs = (Path(db) if Path(db).is_absolute() else repo / db).resolve()
+    index = default_index(db_abs)
+    settings = repo / HOOK_SETTINGS
+    if remove:
+        out = [apply_claude_hook(settings, None, dry_run)]
+        if index.exists():
+            if not dry_run:
+                index.unlink()
+            out.append(Change(index, "removed", "grep-hook index"))
+        return out
+    if not (db_abs.parent / "graph.pickle").exists():
+        return [Change(settings, "refused", f"no graph at {db_abs}: run `code-intel build` first, then setup again")]
+    out = []
+    if index_is_fresh(index, db_abs):
+        out.append(Change(index, "unchanged", "grep-hook index"))
+    else:
+        existed = index.exists()
+        if not dry_run:
+            info = build_index(db_abs, repo, index, python=python)
+            detail = f"grep-hook index: {info['defs']} defs, {info['calls']} calls, {info['build_s']} s"
+        else:
+            detail = "grep-hook index"
+        out.append(Change(index, "updated" if existed else "created", detail))
+    inside = index.is_relative_to(repo)
+    ref = str(index.relative_to(repo)) if inside else str(index)
+    out.append(apply_claude_hook(settings, hook_command(python, ref, inside), dry_run))
+    return out
+
+
 def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = None, dry_run: bool = False,
-              remove: bool = False, env: dict[str, str] | None = None) -> tuple[list[Change], str]:
-    """Apply (or with ``remove`` undo) the setup in ``repo``. Returns the changes and the rules block."""
+              remove: bool = False, env: dict[str, str] | None = None, grep_hook: bool = False,
+              no_mcp: bool = False) -> tuple[list[Change], str]:
+    """Apply (or with ``remove`` undo) the setup in ``repo``. Returns the changes and the rules block.
+
+    ``grep_hook`` adds the Claude Code Grep hook (``--remove`` always takes it out). ``no_mcp`` leaves the MCP
+    registrations and the rules blocks untouched."""
     repo = repo.resolve()
     agents = [a.strip().lower() for a in agents if a.strip()]
     bad = [a for a in agents if a not in AGENTS]
@@ -262,9 +375,15 @@ def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = N
     db_ref = db
     if dbp.is_absolute() and dbp.resolve().is_relative_to(repo):
         db_ref = str(dbp.resolve().relative_to(repo))
+    if grep_hook and "claude" not in agents:
+        raise ValueError("--grep-hook is a Claude Code hook: include claude in --agents")
+    if no_mcp and not grep_hook and not remove:
+        raise ValueError("--no-mcp with nothing else to set up: add --grep-hook")
     entry = None if remove else server_entry(python or sys.executable, db_ref)
-    block = None if remove else rules_block(served_tools(env), db_ref)
+    block = None if remove else rules_block(served_tools(env), db_ref, grep_hook=grep_hook)
     changes: list[Change] = []
+    if no_mcp:
+        agents = []  # MCP registrations and rules untouched
     if "claude" in agents:
         changes.append(apply_json_server(repo / ".mcp.json", entry, dry_run, with_type=True))
         changes.append(apply_text_block(repo / "CLAUDE.md", block, dry_run))
@@ -275,8 +394,10 @@ def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = N
         changes.append(apply_json_server(repo / ".cursor" / "mcp.json", entry, dry_run, with_type=False))
         changes.append(apply_text_block(repo / ".cursor" / "rules" / "code-intel.mdc", block, dry_run,
                                         header=CURSOR_HEADER))
+    if grep_hook or (remove and ("claude" in agents or no_mcp)):
+        changes += _setup_hook(repo, db, python or sys.executable, dry_run, remove)
     if remove and not dry_run:  # folders setup created and that are now empty
-        for d in (repo / ".codex", repo / ".cursor" / "rules", repo / ".cursor"):
+        for d in (repo / ".codex", repo / ".cursor" / "rules", repo / ".cursor", repo / ".claude"):
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
     return changes, block or ""

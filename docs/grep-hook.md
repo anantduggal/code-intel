@@ -1,0 +1,51 @@
+# Grep hook: code-graph answers inside the agent's own Grep results
+
+```bash
+code-intel build --repo . --db .code-intel/graph.db
+code-intel setup --agents claude --grep-hook             # MCP server + rules + the hook
+code-intel setup --agents claude --grep-hook --no-mcp    # the hook alone
+code-intel setup --agents claude --remove                # takes all of it out again
+```
+
+Coding agents grep. In our agent A/B runs they rarely called a code-intel MCP tool unprompted, even with
+registration and rules. The Grep hook doesn't wait for them to adopt one: it adds the graph's answers to the result
+of the tool they already use.
+
+`--grep-hook` (opt-in, Claude Code only) writes a PostToolUse hook for `Grep` into `.claude/settings.local.json`.
+That is the personal settings file, because the command holds this machine's interpreter and install paths. Every
+other setting and hook in the file is kept.
+
+After each Grep, the agent's context also gets:
+- **per hit line:** the symbol the hit is in, and the callee the graph resolves for a call on that line. So
+  `self.fail(` in `Choice.convert` shows as `-> calls ParamType.fail`, not `Context.fail`.
+- **per identifier in the pattern:** its definitions, and the callers the graph resolved for each, including calls
+  through `self`, `super()` and subclasses.
+
+## Cost
+
+- **Build time:** no change. `code-intel build` is untouched. The hook reads a small SQLite index
+  (`grep_hook.sqlite`, next to the graph), which `setup` builds once: 0.07 s and 0.8 MB for click, 2.6 s and 35 MB
+  for Django.
+- **Latency per Grep**, replaying 674 real agent Grep calls (`eval/agent_ab/grep_hook_bench.py`):
+  - in-process work: 2.6 ms at p50, 9.6 ms at p95;
+  - wall time including interpreter start: 42 ms at p50 on a machine at load 29, of which about 35 ms is the start.
+
+  The hook imports only the standard library (`python -I -S`), never code_intel or Kuzu.
+- **Tokens:** about 250 per annotated Grep. 82% of the replayed calls got an annotation, and output is capped at
+  3,000 characters.
+
+## Correctness and freshness
+
+- A hit gets graph data only if its file still matches the index: same size and mtime, or else the same sha1.
+- In a file edited since the build, a hit gets only its enclosing symbol, from a fresh parse, and is marked as such.
+  It never gets stale callees.
+- After `code-intel build` rewrites the graph, the next Grep starts a background refresh of the index (at most one
+  per 10 minutes) and says the counts may lag until it is done.
+- The hook is silent when it has nothing to add, and on any error. It always exits 0, so it can't break a Grep.
+
+## Measuring it
+
+Arm G of the agent A/B harness (`eval/agent_ab`) is arm A's tools plus this hook, with no MCP server. G − A is the
+hook's effect on answer quality, tokens and turns. The report's "Grep hook" section shows whether the hook fired,
+its latency, and how much context it added. `CODE_INTEL_HOOK_LOG=<file>` makes the hook log one JSON line per call;
+it is off by default.
