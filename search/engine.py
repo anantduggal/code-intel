@@ -173,6 +173,7 @@ class SearchEngine:
         names: list[str] = []
         lists: list[list[str]] = []
         weights: list[float] = []
+        literal_hits: list[str] = []
         long_query = len(query.split()) >= self.long_query_words
         meta_weight = self.long_meta_weight if long_query and self.body is not None else 1.0
         if mode in ("bm25", "hybrid") and meta_weight > 0:
@@ -184,7 +185,6 @@ class SearchEngine:
                 names.append("body")
                 lists.append([d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
                 weights.append(1.0)
-            literal_hits: list[str] = []
             if self.literal is not None and looks_like_literal(query):
                 literal_hits = self.literal.search(query, top_k=depth, allow=allowed)
                 names.append("literal")
@@ -210,7 +210,10 @@ class SearchEngine:
         if allowed is not None:
             pinned = [d for d in pinned if d in allowed]
         linked: list[str] = []
-        if self.entity_mode != "off" and self.symbols is not None and mode != "semantic" and is_natural_language(query):
+        # Verbatim code is answered by the literal list, as for the semantic list: linking the names in a pasted line
+        # and expanding them took one rich literal query off hit@1 (0.988 -> 0.975).
+        if (self.entity_mode != "off" and self.symbols is not None and mode != "semantic" and is_natural_language(query)
+                and not literal_hits):
             linked = [d for d in self._entity_linker().link(query, allowed) if d not in pinned]
             if self.entity_mode == "rrf" and linked:
                 names.append("entity")
