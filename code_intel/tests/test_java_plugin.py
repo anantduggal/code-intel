@@ -14,7 +14,15 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
-from pipeline.languages.java import JavaImport, JavaPlugin, annotation_name, erase, external_package, is_test_path, parse_import
+from pipeline.languages.java import (
+    JavaImport,
+    JavaPlugin,
+    annotation_name,
+    erase,
+    external_package,
+    is_test_path,
+    parse_import,
+)
 
 needs_grammar = pytest.mark.skipif(importlib.util.find_spec("tree_sitter_java") is None,
                                    reason="tree-sitter-java not installed")
@@ -121,6 +129,123 @@ FILES = {
             OrderService service;
             List<Cart<?>> carts;
             State state = State.OPEN;
+        }
+    """,
+    f"{MAIN}/pricing/Pricing.java": """
+        package com.example.shop.pricing;
+
+        import com.example.shop.cart.Cart;
+        import com.example.shop.cart.Item;
+        import static com.example.shop.pricing.Discounts.percent;
+
+        public class Pricing extends BasePricing implements Rule {
+            private final Discounts discounts = new Discounts();
+            private Item lastItem;
+            static final double RATE = Discounts.rate();
+
+            public Pricing() { this(0); }
+
+            public Pricing(int floor) { super(floor); }
+
+            public double total(Cart<?> cart, int qty) {
+                double sum = base(qty);
+                sum += discounts.apply(sum);
+                sum += percent(qty);
+                var d = Discounts.create();
+                d.apply(1);
+                lastItem.sku();
+                helper();
+                this.helper();
+                Runnable r = () -> helper();
+                new Thread(new Runnable() { public void run() { check(); } });
+                for (Item it : cart.items()) { it.sku(); }
+                unknownThing.go();
+                return sum + discounts.chain().apply(2.0);
+            }
+
+            private void helper() { }
+
+            public boolean check() { return true; }
+
+            void audit() {
+                Rule rule = this;
+                rule.weight();
+                super.base(2);
+            }
+        }
+    """,
+    f"{MAIN}/pricing/BasePricing.java": """
+        package com.example.shop.pricing;
+
+        public abstract class BasePricing {
+            protected BasePricing(int floor) { }
+
+            protected double base(int qty) { return qty; }
+        }
+    """,
+    f"{MAIN}/pricing/Rule.java": """
+        package com.example.shop.pricing;
+
+        public interface Rule {
+            boolean check();
+
+            default int weight() { return 1; }
+        }
+    """,
+    f"{MAIN}/pricing/Discounts.java": """
+        package com.example.shop.pricing;
+
+        public class Discounts {
+            public static double rate() { return 0.1; }
+
+            public static Discounts create() { return new Discounts(); }
+
+            public static double percent(int qty) { return qty / 100.0; }
+
+            public double apply(double amount) { return amount; }
+
+            public double apply(int units) { return units; }
+
+            public Discounts chain() { return this; }
+        }
+    """,
+    f"{MAIN}/pricing/Overloads.java": """
+        package com.example.shop.pricing;
+
+        import java.util.List;
+
+        public class Overloads<T extends CharSequence> {
+            T label;
+            void take(int x) { }
+            void take(double x) { }
+            void take(Object x) { }
+            void take(String s) { }
+            void name(StringBuilder sb) { }
+            void name(CharSequence cs) { }
+            <B extends Appendable> void out(B buf) { }
+            void out(StringBuffer buf) { }
+            void many(int... xs) { }
+            void many(int a, int b) { }
+            void tie(List<String> a) { }
+            void tie(Object[] a) { }
+
+            void run(Object o, CharSequence cs, StringBuilder sb, List<String> names, Appendable app) {
+                take(1);
+                take(1L);
+                take(o);
+                take("s");
+                take(label);
+                name(cs);
+                name(sb);
+                out(app);
+                many(1, 2);
+                many(1, 2, 3);
+                tie(names);
+            }
+
+            void unknown() {
+                tie(mystery());
+            }
         }
     """,
     f"{MAIN}/orders/package-info.java": "/** Orders. */\npackage com.example.shop.orders;\n",
@@ -281,11 +406,11 @@ def test_tests_generated_files_and_package_info(built) -> None:
 
 
 @needs_grammar
-def test_dead_code_leaves_untraced_java_alone(built) -> None:
+def test_dead_code_leaves_java_alone_until_its_roots_are_known(built) -> None:
     _repo_path, _db, g = built
     java = [n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "java" and n.kind != NodeKind.EXTERNAL_MODULE]
-    assert java and all(n.metadata["calls_traced"] is False for n in java)
-    assert not any("dead_status" in n.metadata for n in java)  # no CALLS yet: nothing is called dead
+    assert java and all(n.metadata["calls_traced"] is True and n.metadata["dead_code_roots"] is False for n in java)
+    assert not any("dead_status" in n.metadata for n in java)  # entry points/overrides not modelled yet (L4)
 
 
 @needs_grammar
@@ -410,3 +535,75 @@ def test_parse_import(src: str, expected: JavaImport) -> None:
 ])
 def test_external_package(name: str, static: bool, on_demand: bool, package: str) -> None:
     assert external_package(JavaImport(name, static, on_demand, 1)) == package
+
+
+PRICING = "com.example.shop.pricing:"
+
+
+def _calls(g) -> dict[tuple[str, str], dict]:
+    out = {}
+    for e in g.iter_edges():
+        if e.type == EdgeType.CALLS and (e.metadata or {}).get("language") == "java":
+            s, t = g.get_node(e.source_id), g.get_node(e.target_id)
+            out[(s.qualified_name, t.qualified_name)] = {**e.metadata, "confidence": e.confidence}
+    return out
+
+
+@needs_grammar
+def test_call_matrix(built) -> None:
+    _repo_path, _db, g = built
+    calls = _calls(g)
+    p, total = PRICING, PRICING + "Pricing.total"
+    expect = {
+        (p + "Pricing.Pricing()", p + "Pricing.Pricing(int)"): ("same_file", "constructor"),  # this(...)
+        (p + "Pricing.Pricing(int)", p + "BasePricing.BasePricing"): ("import_resolved", "constructor"),  # super(...)
+        (p + "Pricing.RATE", p + "Discounts.rate"): ("import_resolved", "static"),  # constant initializer
+        (total, p + "BasePricing.base"): ("receiver_method", "bare"),  # inherited, implicit this
+        (total, p + "Discounts.apply(double)"): ("receiver_method", "receiver"),  # field receiver, double argument
+        (total, p + "Discounts.apply(int)"): ("receiver_method", "receiver"),  # var typed by create()'s return, 1
+        (total, p + "Discounts.percent"): ("import_resolved", "static_import"),
+        (total, p + "Discounts.create"): ("import_resolved", "static"),
+        (total, p + "Discounts.chain"): ("receiver_method", "receiver"),
+        (total, "com.example.shop.cart:Item.sku"): ("receiver_method", "receiver"),  # interface-typed field, for-each
+        (total, p + "Pricing.helper"): ("same_file", "bare"),  # bare, this., inside a lambda
+        (total, p + "Pricing.check"): ("same_file", "bare"),  # bare call inside an anonymous Runnable
+        (p + "Pricing.audit", p + "Rule.weight"): ("receiver_method", "receiver"),  # interface default method
+        (p + "Pricing.audit", p + "BasePricing.base"): ("receiver_method", "receiver"),  # super.base(...)
+    }
+    for pair, (tier, via) in expect.items():
+        got = calls.get(pair)
+        assert got is not None, pair
+        assert (got["resolution_tier"], got["via"]) == (tier, via), (pair, got)
+    assert calls[(total, p + "Pricing.helper")]["sites"] == 3
+    from_total = {t for (s, t) in calls if s == total}
+    assert from_total == {t for (s, t) in expect if s == total}  # nothing for Thread, Runnable, unknownThing
+    # the implicit constructor of Discounts is not a symbol: `new Discounts()` links nothing
+    assert not any(t.endswith("Discounts.Discounts") for (_s, t) in calls)
+
+
+@needs_grammar
+def test_java_symbols_join_communities_once_calls_exist(built) -> None:
+    _repo_path, _db, g = built
+    members = {e.source_id for e in g.iter_edges() if e.type == EdgeType.MEMBER_OF}
+    assert f"{MAIN}/pricing/Pricing.java:Pricing.total:Method" in members
+
+
+@needs_grammar
+def test_overload_resolution_follows_java(built) -> None:
+    """JLS 15.12.2 as modelled: widening before boxing, fixed arity before varargs, the most specific overload,
+    JDK supertypes known exactly, a type variable typed by its bound, and no edge for a tie unknown types leave."""
+    _repo_path, _db, g = built
+    o = PRICING + "Overloads."
+    calls = _calls(g)
+    from_run = {t for (s, t) in calls if s == o + "run"}
+    assert from_run == {o + "take(int)",  # take(1)
+                        o + "take(double)",  # take(1L): widening long -> double beats boxing to Object
+                        o + "take(Object)",  # take(o), and take(label): T's bound CharSequence is not a String
+                        o + "take(String)",
+                        o + "name(CharSequence)",  # a CharSequence is not a StringBuilder
+                        o + "name(StringBuilder)",  # the most specific of the two
+                        o + "out(B)",  # an Appendable is not a StringBuffer; B extends Appendable takes it
+                        o + "many(int,int)",  # many(1, 2): fixed arity wins over varargs
+                        o + "many(int...)",  # many(1, 2, 3)
+                        o + "tie(List)"}
+    assert not any(s == o + "unknown" for (s, _t) in calls)  # tie(mystery()): List vs Object[] stays tied

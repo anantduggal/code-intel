@@ -22,3 +22,31 @@
 (field_declaration) @definition.field
 
 (constant_declaration) @definition.field
+
+; call sites and the declarations that type their receivers (L3)
+
+(method_invocation) @site.call
+
+(object_creation_expression) @site.new
+
+(explicit_constructor_invocation) @site.ctor
+
+(local_variable_declaration) @decl.local
+
+(formal_parameter) @decl.param
+
+(spread_parameter) @decl.param
+
+(catch_formal_parameter) @decl.catch
+
+(enhanced_for_statement) @decl.foreach
+
+(lambda_expression) @decl.lambda
+
+(resource) @decl.resource
+
+(instanceof_expression) @decl.instanceof
+
+(static_initializer) @unit.init
+
+(class_body (block) @unit.init)
