@@ -1325,7 +1325,7 @@ def _public_api_mode(repo_path: Path) -> bool:
     """``[tool.code-intel.dead-code] public-api``: true/false, or "auto" (default) = this repo is a library.
 
     A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg) and
-    declares no console or GUI scripts.
+    declares no console or GUI scripts in any of them.
     """
     pyproject = repo_path / "pyproject.toml"
     data: dict = {}
@@ -1345,12 +1345,16 @@ def _public_api_mode(repo_path: Path) -> bool:
         return False
     if project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
         return False
-    setup_cfg = repo_path / "setup.cfg"
-    if setup_cfg.is_file():
+    # setup.py too: Django declared django-admin there until 2019, then in setup.cfg; checking only setup.cfg
+    # made the same project a library at some commits and an app at others (git-history oracle, 3 Django parents)
+    for name in ("setup.cfg", "setup.py"):
+        path = repo_path / name
+        if not path.is_file():
+            continue
         try:
-            text = setup_cfg.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            text = ""
+            continue
         if "console_scripts" in text or "gui_scripts" in text:
             return False
     return True
