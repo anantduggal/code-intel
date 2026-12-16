@@ -32,7 +32,7 @@ from click.testing import CliRunner
 from code_intel.constants import EdgeType
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph
-from pipeline.invariants import Layer1Diff, Violation, check_invariants, diff_layer1
+from pipeline.invariants import Layer1Diff, Violation, check_invariants, diff_layer1, strict_violations
 
 INITIAL_FILES: dict[str, str] = {
     "shop/__init__.py": "",
@@ -250,12 +250,14 @@ class StepResult:
     coupling_missing: Counter = field(init=False)
     coupling_stale: Counter = field(init=False)
     violations: list[Violation] = field(init=False)
+    strict: list[Violation] = field(init=False)  # `check --strict`: every stored column, Layer 2 included
 
     def __post_init__(self) -> None:
         self.diff = diff_layer1(self.incremental, self.full)
         inc_c, full_c = _coupling(self.incremental), _coupling(self.full)
         self.coupling_missing, self.coupling_stale = full_c - inc_c, inc_c - full_c
         self.violations = check_invariants(self.incremental, baseline=self.full, tracked_files=self.tracked)
+        self.strict = strict_violations(self.incremental, self.full)
 
 
 @dataclass

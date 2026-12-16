@@ -147,20 +147,39 @@ def test_strict_is_exact_where_count_bands_are_not() -> None:
     conf._edges = [Edge(e.source_id, e.target_id, e.type, 0.5, e.metadata) if e.type == EdgeType.CALLS else e
                    for e in conf.iter_edges()]
     assert "edge_count_band:CALLS" not in _checks(conf, baseline=base)
-    assert _strict(conf, base) == {"strict_missing_edges", "strict_stale_edges"}
+    assert _strict(conf, base) == {"strict_missing_edges", "strict_stale_edges", "strict_stored_edges"}
 
     span = _shop_graph()
     span.get_node("shop/cart.py:total:Function").end_line = 3
-    assert _strict(span, base) == {"strict_missing_nodes", "strict_stale_nodes"}
+    assert _strict(span, base) == {"strict_missing_nodes", "strict_stale_nodes", "strict_stored_columns"}
 
     attrs = _shop_graph()
     attrs.get_node("shop/cart.py:total:Function").parameters = "(self, cart)"
-    assert _strict(attrs, base) == {"strict_node_attrs"}
+    assert _strict(attrs, base) == {"strict_node_attrs", "strict_stored_columns"}
 
-    dead = _shop_graph()  # dead-code status is global analysis: reported, not failed
+    dead = _shop_graph()  # Layer-2 metadata is a stored column too: it fails, and the report says which counts moved
     dead.get_node("shop/cart.py:total:Function").metadata = {"dead_status": "dead"}
-    assert strict_violations(dead, base) == []
+    assert _strict(dead, base) == {"strict_stored_columns"}
     assert layer2_report(dead, base) == {"dead_status:dead": (1, 0)}
+
+
+def test_strict_compares_every_stored_column() -> None:
+    """Codex 01:13: File.size_bytes / line_count went stale and the key attributes never looked at them."""
+    base = _shop_graph()
+    sized = _shop_graph()
+    node = sized.get_node("shop/cart.py:total:Function")
+    node.size_bytes, node.line_count = 999, 42
+    [v] = strict_violations(sized, base)
+    assert v.check == "strict_stored_columns" and v.count == 1
+    assert "'size_bytes': 1" in v.message and "'line_count': 1" in v.message
+    assert v.examples == ["shop/cart.py:total:Function [size_bytes, line_count]"]
+
+    reordered = _shop_graph()  # the database stores metadata as JSON text, so key order is a difference
+    n = reordered.get_node("shop/cart.py:total:Function")
+    n.metadata = {"b": 1, "a": 2}
+    base2 = _shop_graph()
+    base2.get_node("shop/cart.py:total:Function").metadata = {"a": 2, "b": 1}
+    assert _strict(reordered, base2) == {"strict_stored_columns"}
 
 
 def test_strict_compares_coupling_exactly_and_reports_layer2() -> None:
@@ -173,12 +192,12 @@ def test_strict_compares_coupling_exactly_and_reports_layer2() -> None:
         return g
 
     assert strict_violations(coupled(3), coupled(3)) == []
-    assert _strict(coupled(4), coupled(3)) == {"strict_coupling"}
+    assert _strict(coupled(4), coupled(3)) == {"strict_coupling", "strict_stored_edges"}
 
-    split = _shop_graph()
+    split = _shop_graph()  # a Layer-2 split is a stored difference now; layer2_report explains it
     split.add_node(Node(id="community:1:Community", name="cart2", kind=NodeKind.COMMUNITY, file_path=""))
     split.add_edge(Edge("shop/cart.py:total:Function", "community:1:Community", EdgeType.MEMBER_OF))
-    assert strict_violations(split, _shop_graph()) == []
+    assert _strict(split, _shop_graph()) == {"strict_stored_extra_nodes", "strict_stored_edges"}
     assert layer2_report(split, _shop_graph()) == {"edges:MEMBER_OF": (2, 1), "nodes:Community": (2, 1)}
 
 

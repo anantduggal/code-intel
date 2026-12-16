@@ -69,6 +69,14 @@ def test_attrs_detects_changed_fields(base: KnowledgeGraph) -> None:
     assert len(d.edges_changed) == 2
 
 
+def test_all_columns_sees_what_attrs_does_not(base: KnowledgeGraph) -> None:
+    sized = [_fn("place_order"), _fn("checkout"), _fn("total", "shop/cart.py")]
+    sized[2].size_bytes, sized[2].line_count = 120, 7  # what a stale File row looked like (Codex 01:13)
+    after = _graph(sized, [(e.source_id, e.target_id, e.type) for e in base.iter_edges()])
+    assert diff_graphs(base, after, attrs=True).nodes_changed == []
+    assert diff_graphs(base, after, all_columns=True).nodes_changed == [sized[2].id]
+
+
 def test_ignore_kinds_and_types(base: KnowledgeGraph) -> None:
     a = _fn("place_order")
     folder = Node(id="shop:shop:Folder", name="shop", kind=NodeKind.FOLDER, file_path="shop")

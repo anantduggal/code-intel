@@ -5,6 +5,7 @@ Refactors gate on this ("graph-diff 0"): build a repo before and after a change,
     python -m code_intel.graph_diff BEFORE AFTER            # text report, exit 1 if they differ
     python -m code_intel.graph_diff BEFORE AFTER --json     # machine-readable report
     python -m code_intel.graph_diff BEFORE AFTER --attrs    # also compare node fields and edge confidence/metadata
+    python -m code_intel.graph_diff BEFORE AFTER --all-columns  # every stored node column (incremental == full)
     python -m code_intel.graph_diff BEFORE AFTER --max-ratio 0.005   # pass if at most 0.5 % of items differ
 
 BEFORE / AFTER are ``graph.pickle`` files or directories that hold one (the ``--db`` parent, e.g. ``.code-intel``).
@@ -95,8 +96,8 @@ def _value(v: Any) -> Any:
     return getattr(v, "value", v)
 
 
-def _node_sig(node: Any) -> tuple[str, ...]:
-    return tuple(json.dumps(_value(getattr(node, f, None)), sort_keys=True, default=str) for f in _NODE_FIELDS)
+def _node_sig(node: Any, fields: tuple[str, ...] = _NODE_FIELDS) -> tuple[str, ...]:
+    return tuple(json.dumps(_value(getattr(node, f, None)), sort_keys=True, default=str) for f in fields)
 
 
 def _edge_key(edge: Any) -> EdgeKey:
@@ -114,8 +115,17 @@ def diff_graphs(
     attrs: bool = False,
     ignore_kinds: frozenset[str] = frozenset(),
     ignore_types: frozenset[str] = frozenset(),
+    all_columns: bool = False,
 ) -> GraphDiff:
-    """Diff graph *a* (before) against graph *b* (after)."""
+    """Diff graph *a* (before) against graph *b* (after).
+
+    ``all_columns`` compares every column the database stores for a node (size, line count, source, docstring,
+    parameters, flags too) and implies ``attrs``.
+    """
+    from pipeline.invariants import STORED_NODE_COLUMNS
+
+    attrs = attrs or all_columns
+    fields = STORED_NODE_COLUMNS if all_columns else _NODE_FIELDS
     out = GraphDiff()
     na = {n.id: n for n in a.iter_nodes() if str(_value(n.kind)) not in ignore_kinds}
     nb = {n.id: n for n in b.iter_nodes() if str(_value(n.kind)) not in ignore_kinds}
@@ -124,7 +134,7 @@ def diff_graphs(
     out.nodes_only_a = sorted(na.keys() - nb.keys())
     out.nodes_only_b = sorted(nb.keys() - na.keys())
     if attrs:
-        out.nodes_changed = sorted(i for i in na.keys() & nb.keys() if _node_sig(na[i]) != _node_sig(nb[i]))
+        out.nodes_changed = sorted(i for i in na.keys() & nb.keys() if _node_sig(na[i], fields) != _node_sig(nb[i], fields))
 
     def edges(g: KnowledgeGraph) -> tuple[Counter[EdgeKey], dict[EdgeKey, Counter[str]]]:
         keys: Counter[EdgeKey] = Counter()
@@ -185,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("before", help="graph.pickle, or a directory containing one")
     ap.add_argument("after", help="graph.pickle, or a directory containing one")
     ap.add_argument("--attrs", action="store_true", help="also compare node fields and edge confidence/metadata")
+    ap.add_argument("--all-columns", action="store_true",
+                    help="compare every stored node column (size, line count, source, ...); implies --attrs")
     ap.add_argument("--json", action="store_true", help="print a JSON report")
     ap.add_argument("--samples", type=int, default=10, help="sample ids per category (default 10)")
     ap.add_argument("--ignore-kind", action="append", default=[], help="node kind to leave out (repeatable)")
@@ -196,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         load_graph(args.before),
         load_graph(args.after),
         attrs=args.attrs,
+        all_columns=args.all_columns,
         ignore_kinds=frozenset(args.ignore_kind),
         ignore_types=frozenset(args.ignore_type),
     )

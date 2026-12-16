@@ -204,6 +204,7 @@ def test_incremental_equals_full(replay: list[StepResult]) -> None:
     for step in replay:
         assert step.diff.empty, (step.name, step.diff.summary())
         assert step.violations == [], (step.name, [str(v) for v in step.violations])
+        assert step.strict == [], (step.name, [str(v) for v in step.strict])  # every stored column
 
 
 def test_non_source_commit_refreshes_file_rows(replay: list[StepResult]) -> None:
