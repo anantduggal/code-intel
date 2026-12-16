@@ -1,0 +1,55 @@
+# 0071. Code reached without a call: which dynamic patterns keep a symbol alive
+
+**Status:** Accepted. Extends [0070](0070-dead-code-oracle-design.md).
+
+## Context
+
+Dead code is decided from the call graph plus the names read in the source. Some live code is reached by neither:
+- a function is registered by a decorator and then called by iterating the registry;
+- a constant is read only inside an f-string;
+- a method is reached by `getattr` with a computed name.
+
+main confirmed each of these dead. Running code-intel on code-intel found the first two (`@register_invariant`, and
+`SENTINEL_PREFIX`, read only by a module-level f-string). The planted oracle has 3 alive controls of each shape, and
+main confirmed all 9 dead on click, rich and code-intel.
+
+The opposite mistake is just as easy: keep everything a pattern might reach, and recall collapses. Each rule below
+therefore needs evidence in the code itself, and a truly unused neighbour must stay dead (each test checks one).
+
+## Decision
+
+1. **Registering decorators.** A function is alive when its decorator is an in-repo function, or a decorator
+   factory, whose body stores one of its parameters in a container: `REGISTRY[name] = fn`, `HOOKS.append(fn)`,
+   `.add`, `.register`, `.setdefault`, `.update`, or `setattr(ns, name, fn)`. A decorator that only wraps
+   (`functools.wraps`) registers nothing. Matching is by the decorator's bare name, which errs toward alive.
+2. **F-string reads.** The names in an f-string's `{interpolations}` are reads, nested format specs included. The
+   literal text of a string is not.
+3. **getattr by prefix.** `getattr(x, "_handle_" + kind)`, `getattr(x, f"visit_{node.kind}")` and
+   `getattr(x, "do_%s" % cmd)` are stored as a read of `_handle_*` / `visit_*` / `do_*`. Every symbol whose name
+   starts with that prefix is kept alive, with the read recorded as its `dead_gap`. The prefix must be an
+   identifier of at least 2 characters.
+4. All three go through the same name-read rule as plain reads, so a read inside dead code still does not count.
+
+## Alternatives
+
+- **Every decorated function is alive** (vulture's default for unknown decorators). Every `@functools.cache` or
+  `@property` helper would then hide its deadness. Inspecting the decorator's body costs one parse per file that
+  defines a used decorator.
+- **getattr with a computed name keeps everything alive.** This is safe, but on Django it would empty the confirmed
+  tier. The literal prefix bounds the reach.
+- **Ask users to whitelist these.** That stays available (`[dead_code] roots`), but the default has to be right on
+  code nobody configured.
+
+## Evidence
+
+- Tests: `code_intel/tests/test_dead_code_dynamic_roots.py`. Each pattern is alive, and its unused neighbour is dead.
+- Planted alive controls (`python -m eval.dead.planted run --repo click|rich|code-intel`): see
+  `eval/dead/README.md` for the confirmed-tier counts before and after.
+
+## Consequences
+
+- `name_reads` on File nodes gains f-string reads and `prefix*` keys. `pr/diff.py` looks names up exactly, so the
+  star keys never match a removed symbol. The extra f-string reads make "removed but still used" findings more
+  complete.
+- Dispatch through a dict of strings (`HANDLERS = {"refund": "_handle_refund"}` with `getattr(self, HANDLERS[k])`)
+  is not covered: the string is read as a value, not as a getattr argument.

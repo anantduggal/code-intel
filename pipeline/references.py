@@ -1,8 +1,10 @@
 """Pipeline stage: record where each name is *read* in every Python file.
 
-A read is any load of a bare name or an attribute name (``foo``, ``x.foo``), a
-string literal passed to ``getattr``/``hasattr``/``setattr``/``delattr``, an
-``__all__`` entry, or the original name in ``from m import foo as bar``.
+A read is any load of a bare name or an attribute name (``foo``, ``x.foo``), including
+inside f-string interpolations (``f"{foo}"``), a string literal passed to ``getattr``/``hasattr``/``setattr``/``delattr``, an
+``__all__`` entry, or the original name in ``from m import foo as bar``. A computed
+getattr name with a literal start (``getattr(self, "do_" + cmd)``) is stored as a read
+of ``do_*``: every name with that prefix may be reached.
 Definitions, assignment targets, parameters, keyword-argument names and plain
 imports are not reads.
 
@@ -15,6 +17,7 @@ definition is only *possibly* dead. Reads are stored per file on the File node
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -115,6 +118,32 @@ def _string_value(node: Any) -> str | None:
     return _text(parts[0])
 
 
+_IDENT_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]+")
+
+
+def _string_prefix(node: Any) -> str | None:
+    """The literal start of a computed attribute name: ``"_handle_" + kind``, ``f"_handle_{kind}"`` or
+    ``"_handle_%s" % kind`` -> ``_handle_``. getattr dispatch by prefix (cmd.Cmd's ``do_``, visitor ``visit_``)
+    reaches every method with that prefix, so the prefix is stored as a read of ``prefix*``."""
+    head = None
+    if node.type == "binary_operator" and node.child_by_field_name("operator") is not None:
+        op = _text(node.child_by_field_name("operator"))
+        left = node.child_by_field_name("left")
+        value = _string_value(left) if left is not None else None
+        if op == "+" and value:
+            head = value
+        elif op == "%" and value and "%" in value:
+            head = value.split("%", 1)[0]
+    elif node.type == "string":
+        parts = node.named_children
+        content = [c for c in parts if c.type in ("string_content", "interpolation")]
+        if len(content) >= 2 and content[0].type == "string_content" and content[1].type == "interpolation":
+            head = _text(content[0])
+    if head and _IDENT_PREFIX.fullmatch(head):
+        return head
+    return None
+
+
 def _reads(node: Any, store: bool) -> Iterator[tuple[str, int]]:  # noqa: C901 - one dispatch over node types
     t = node.type
     if t == "identifier":
@@ -211,6 +240,10 @@ def _reads(node: Any, store: bool) -> Iterator[tuple[str, int]]:  # noqa: C901 -
                     value = _string_value(positional[1])
                     if value:
                         yield value, _line(positional[1])
+                    else:
+                        prefix = _string_prefix(positional[1])
+                        if prefix:
+                            yield prefix + "*", _line(positional[1])
         if args is not None:
             yield from _call_args(args) if args.type == "argument_list" else _reads(args, store=False)
         return
@@ -218,7 +251,14 @@ def _reads(node: Any, store: bool) -> Iterator[tuple[str, int]]:  # noqa: C901 -
         for child in node.named_children:
             yield from _reads(child, store=True)
         return
-    if t in ("string", "comment", "keyword_identifier"):
+    if t == "string":
+        # an f-string reads the names in its {interpolations}: `TAG = f"{PREFIX}-tag"` reads PREFIX (a module-level
+        # constant read only this way was reported dead at main 81a8c9a); the literal text is not a read
+        for child in node.named_children:
+            if child.type == "interpolation":
+                yield from _reads(child, store=False)
+        return
+    if t in ("comment", "keyword_identifier"):
         return
     for child in node.children:
         yield from _reads(child, store=False)
