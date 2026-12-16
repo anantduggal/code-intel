@@ -60,6 +60,7 @@ nav:
   - Frameworks, flags and API calls: frameworks.md
   - Intent layer (optional): intent.md
   - Serving the graph: serving.md
+  - Keeping the graph fresh: freshness.md
   - Graph explorer: explorer.md
   - Reference:
       - CLI: reference/cli.md
