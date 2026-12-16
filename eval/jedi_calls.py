@@ -4,12 +4,17 @@
 For each edge, ask Jedi where the callee name at the call site goes (``goto`` following imports, plus
 ``infer``, which follows a local alias to its value) and compare with the edge's callee:
 
-  AGREE     Jedi finds a definition with the callee's name in the callee's file
-  DISAGREE  Jedi resolves the name somewhere else (another file, the stdlib, a builtin)
+  AGREE     Jedi finds the callee's definition: same file and name, and (in ``edges``) a line inside the
+            callee node's span, so ``A.render`` and ``B.render`` in one file are told apart
+  DISPATCH  Jedi finds ``Base.m`` and the edge goes to an override ``Sub.m``, Sub reaching Base through the
+            graph's EXTENDS edges. Jedi never follows overrides, so a correct dispatch edge would otherwise
+            read as DISAGREE; it counts as correct
+  DISAGREE  Jedi resolves the name somewhere else (another file or class, the stdlib, a builtin)
   UNKNOWN   Jedi resolves nothing, or the callee name is not on the call line
 
-Precision per tier is agree / (agree + disagree); UNKNOWN edges are reported, not counted. Jedi never
-runs the subject code; its cache goes under $TMPDIR. Calibrate it on the hand labels first.
+Precision per tier is (agree + dispatch) / (agree + dispatch + disagree); UNKNOWN edges are reported, not
+counted. An empty Jedi answer is retried once in a fresh session (inference state persists inside one).
+Jedi never runs the subject code; its cache goes under $TMPDIR. Calibrate it on the hand labels first.
 
 Usage (from the repo root; the subject checkout must be at the sha the graph was built from):
     uv run --extra dev python eval/jedi_calls.py calibrate --repo click --src <checkout>
@@ -28,7 +33,7 @@ from collections import Counter
 from pathlib import Path
 
 LABELS = Path(__file__).resolve().parent / "labels"
-VERDICTS = ("AGREE", "DISAGREE", "UNKNOWN")
+VERDICTS = ("AGREE", "DISPATCH", "DISAGREE", "UNKNOWN")
 
 
 class Oracle:
@@ -53,8 +58,21 @@ class Oracle:
             self._scripts[rel] = self._jedi.Script(text, path=str(self.src / rel), project=self.project)
         return self._scripts[rel]
 
-    def judge(self, caller_file: str, line: int, callee_qual: str, callee_kind: str, callee_file: str) -> tuple[str, str]:
-        """Verdict and where Jedi went, for a call at ``caller_file:line`` bound to ``callee_qual``."""
+    def _ask(self, caller_file: str, line: int, col: int, fresh: bool = False) -> list:
+        script = self._script(caller_file)
+        if fresh:
+            script = self._jedi.Script("\n".join(self._lines[caller_file]) + "\n",
+                                       path=str(self.src / caller_file), project=self.project)
+        return list(script.goto(line, col, follow_imports=True)) + list(script.infer(line, col))
+
+    def judge(
+        self, caller_file: str, line: int, callee_qual: str, callee_kind: str, callee_file: str,
+        callee_span: tuple[int, int] | None = None, is_override=None,
+    ) -> tuple[str, str]:
+        """Verdict and where Jedi went, for a call at ``caller_file:line`` bound to ``callee_qual``.
+
+        ``callee_span`` (start, end lines of the callee node) makes AGREE class-exact; ``is_override(rel, line,
+        name)`` says whether the Jedi definition at rel:line is a base-class method the callee overrides."""
         parts = callee_qual.split(".")
         leaf = parts[-1]
         want = {leaf}
@@ -72,7 +90,9 @@ class Oracle:
         if m is None:
             return "UNKNOWN", "callee name not on the call line"
         try:
-            found = list(script.goto(line, m.start(), follow_imports=True)) + list(script.infer(line, m.start()))
+            found = self._ask(caller_file, line, m.start())
+            if not found:
+                found = self._ask(caller_file, line, m.start(), fresh=True)
         except Exception as exc:  # noqa: BLE001 - Jedi raises internal errors on unusual code
             return "UNKNOWN", f"jedi error {type(exc).__name__}"
         # ``f = Cls.method`` then ``f()``: goto stops at the local alias and infer yields the descriptor's
@@ -90,19 +110,28 @@ class Oracle:
         if not found:
             return "UNKNOWN", "jedi found no definition"
         seen = []
+        own_name = parts[-1]  # the callee's own name: its definition line must sit in the callee's span
+        dispatch = None
         for d in found:
             rel = os.path.relpath(str(d.module_path), str(self.src)) if d.module_path else "<builtin>"
             seen.append(f"{rel}:{d.line}:{d.name}")
             if rel == callee_file and d.name in want:
-                return "AGREE", seen[-1]
+                exact = callee_span is None or d.name != own_name or callee_span[0] <= (d.line or 0) <= callee_span[1]
+                if exact:
+                    return "AGREE", seen[-1]
+            if dispatch is None and is_override is not None and d.name == parts[-1] and is_override(rel, d.line, d.name):
+                dispatch = seen[-1]
+        if dispatch is not None:
+            return "DISPATCH", dispatch
         return "DISAGREE", "; ".join(seen[:3])
 
 
 def _report(tally: Counter, key_name: str) -> None:
     for key in sorted({k for k, _ in tally}):
-        a, d, u = (tally[(key, v)] for v in VERDICTS)
-        prec = f"{a / (a + d):.3f}" if a + d else "n/a"
-        print(f"  {key_name}={key:16s} edges={a + d + u:5d} agree={a:5d} disagree={d:4d} unknown={u:4d} precision={prec}")
+        a, x, d, u = (tally[(key, v)] for v in VERDICTS)
+        prec = f"{(a + x) / (a + x + d):.3f}" if a + x + d else "n/a"
+        print(f"  {key_name}={key:16s} edges={a + x + d + u:5d} agree={a:5d} dispatch={x:4d} disagree={d:4d} "
+              f"unknown={u:4d} precision={prec}")
 
 
 def calibrate(args: argparse.Namespace) -> None:
@@ -129,6 +158,48 @@ def grade_edges(args: argparse.Namespace) -> None:
 
     oracle = Oracle(Path(args.src))
     conn = kuzu.Connection(open_database(args.db, read_only=True))
+    spans: dict[str, tuple[int, int]] = {}
+    methods_at: dict[str, list[tuple[int, int, str]]] = {}
+    res = conn.execute("MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] "
+                       "RETURN n.id, n.kind, n.file_path, n.start_line, n.end_line")
+    while res.has_next():
+        nid, kind, fp, start, end = res.get_next()
+        spans[nid] = (start or 0, end or 0)
+        if kind == "Method":
+            methods_at.setdefault(fp, []).append((start or 0, end or 0, nid))
+    parents: dict[str, set[str]] = {}
+    res = conn.execute("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'EXTENDS' RETURN a.id, b.id")
+    while res.has_next():
+        a_id, b_id = res.get_next()
+        parents.setdefault(a_id, set()).add(b_id)
+
+    def class_of(method_id: str) -> str:
+        fp, qual, _ = method_id.rsplit(":", 2)
+        return f"{fp}:{qual.rsplit('.', 1)[0]}:Class"
+
+    def reaches(sub: str, base: str) -> bool:
+        stack, seen = [sub], {sub}
+        while stack:
+            for p in parents.get(stack.pop(), ()):
+                if p == base:
+                    return True
+                if p not in seen:
+                    seen.add(p)
+                    stack.append(p)
+        return False
+
+    def override_check(dst_id: str):
+        if not dst_id.endswith(":Method"):
+            return None
+        sub = class_of(dst_id)
+
+        def is_override(rel: str, line: int, name: str) -> bool:
+            for start, end, mid in methods_at.get(rel, ()):
+                if mid.rsplit(":", 2)[1].rsplit(".", 1)[-1] == name and start <= (line or 0) <= min(end, start + 40):
+                    return mid != dst_id and reaches(sub, class_of(mid))
+            return False
+        return is_override
+
     res = conn.execute(
         "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' "
         "RETURN a.id, a.file_path, b.id, b.kind, b.file_path, r.metadata"
@@ -144,7 +215,8 @@ def grade_edges(args: argparse.Namespace) -> None:
         if not callee_file or callee_file.startswith("<"):
             verdict, where = "UNKNOWN", "callee outside the repo"
         else:
-            verdict, where = oracle.judge(caller_file, line, qual, kind, callee_file)
+            verdict, where = oracle.judge(caller_file, line, qual, kind, callee_file,
+                                          callee_span=spans.get(dst_id), is_override=override_check(dst_id))
         tally[(tier, verdict)] += 1
         if out:
             out.write(json.dumps({"source": src_id, "target": dst_id, "tier": tier, "line": line,
@@ -153,10 +225,9 @@ def grade_edges(args: argparse.Namespace) -> None:
         out.close()
     print(f"CALLS graded by jedi: {args.db}")
     _report(tally, "tier")
-    a = sum(v for (_, k), v in tally.items() if k == "AGREE")
-    d = sum(v for (_, k), v in tally.items() if k == "DISAGREE")
-    u = sum(v for (_, k), v in tally.items() if k == "UNKNOWN")
-    print(f"  all edges={a + d + u} agree={a} disagree={d} unknown={u} precision={a / (a + d):.3f}" if a + d else "  no edges")
+    a, x, d, u = (sum(v for (_, k), v in tally.items() if k == verdict) for verdict in VERDICTS)
+    print(f"  all edges={a + x + d + u} agree={a} dispatch={x} disagree={d} unknown={u} "
+          f"precision={(a + x) / (a + x + d):.3f}" if a + x + d else "  no edges")
 
 
 def main() -> None:
