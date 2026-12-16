@@ -38,7 +38,8 @@ KuzuDB fits: an embedded, columnar graph database with Cypher and a bulk `COPY`.
   one process failed. Bounded to 64 GiB (about 40x the largest graph built, Django at 1.5 GB), 400 open at once
   work (`code_intel/tests/test_db_open.py`).
 - Measured on a branch, not merged yet: loading each table as one Arrow table with a single `COPY` cut Django's bulk
-  load from 13.4-14.8 s to 0.66-0.84 s, with identical rows.
+  load from 13.4-14.8 s to 0.66-0.84 s, with identical rows. Typed Arrow `COPY` landed in de04b55; see
+  [0009](0009-arrow-and-private-graph-writes.md).
 
 ## Consequences
 
