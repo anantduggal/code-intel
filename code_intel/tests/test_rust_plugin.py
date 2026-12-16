@@ -522,3 +522,20 @@ def test_scip_oracle_decodes_and_scores(tmp_path: Path, built) -> None:
     assert truth.calls == {(place, cart_add)}
     assert truth.imports == {("crates/orders/src/lib.rs", "crates/cart/src/lib.rs")}
     assert main(["--index", str(index), "--repo", str(repo_path), "--graph", str(db.parent)]) == 0
+
+
+def test_scip_typed_ranges_decode(tmp_path: Path) -> None:
+    """Newer indexers leave the packed range empty and send typed range submessages (fields 8-11)."""
+    from eval.scip_oracle import load_index
+
+    single = _field(1, 29) + _field(2, 17) + _field(3, 32)  # line 29, cols 17-32
+    multi = _field(1, 29) + _field(3, 33) + _field(4, 1)  # 29:0 - 33:1 (zero start col omitted)
+    occ = _field(8, single) + _field(2, "semanticdb maven pkg 1.0 Widget#") + _field(3, 1) + _field(11, multi)
+    plain = _occ([3, 4, 9], "semanticdb maven pkg 1.0 Widget#")
+    doc = _field(1, "src/Widget.java") + _field(2, occ) + _field(2, plain)
+    path = tmp_path / "typed.scip"
+    path.write_bytes(_field(2, doc))
+    first, second = load_index(path).documents[0].occurrences
+    assert (first.line, first.col, first.end_line, first.end_col) == (29, 17, 29, 32)
+    assert first.enclosing == (29, 0, 33, 1) and first.is_definition
+    assert (second.line, second.col, second.end_line, second.end_col, second.enclosing) == (3, 4, 3, 9, None)

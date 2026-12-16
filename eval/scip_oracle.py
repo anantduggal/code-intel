@@ -140,9 +140,21 @@ def _range(vals: list[int]) -> tuple[int, int, int, int]:
     raise ValueError(f"bad SCIP range {vals}")
 
 
+def _typed_range(buf: bytes, multi_line: bool) -> list[int]:
+    """A typed range submessage (newer indexers, e.g. scip-java 0.14): single-line {1 line, 2 start col, 3 end col},
+    multi-line {1 start line, 2 start col, 3 end line, 4 end col}; proto3 omits zero subfields."""
+    vals = [0, 0, 0, 0] if multi_line else [0, 0, 0]
+    for num, wt, v in _fields(buf):
+        if wt == 0 and 1 <= num <= len(vals):
+            vals[num - 1] = v
+    return vals
+
+
 def _occurrence(buf: bytes) -> Occurrence:
     rng: list[int] = []
     enc: list[int] = []
+    typed_rng: list[int] = []
+    typed_enc: list[int] = []
     symbol, roles = "", 0
     for num, wt, v in _fields(buf):
         if num == 1:
@@ -153,7 +165,12 @@ def _occurrence(buf: bytes) -> Occurrence:
             roles = v
         elif num == 7:
             enc.extend(_ints(wt, v))
-    sl, sc, el, ec = _range(rng)
+        elif num in (8, 9) and wt == 2:
+            typed_rng = _typed_range(v, num == 9)
+        elif num in (10, 11) and wt == 2:
+            typed_enc = _typed_range(v, num == 11)
+    sl, sc, el, ec = _range(rng or typed_rng)
+    enc = enc or typed_enc
     return Occurrence(sl, sc, el, ec, symbol, roles, _range(enc) if enc else None)
 
 
