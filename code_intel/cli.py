@@ -70,7 +70,7 @@ from pipeline.ts_parser import parse_ts_repo
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
-from search.build import write_search_indexes
+from search.build import default_source_roots, write_search_indexes
 from search.embeddings import build_embedding_index
 from search.text_repr import generate_text_representations
 
@@ -457,7 +457,9 @@ def _try_incremental_build(
 
     # Write updated dict and rebuild BM25 + symbol index fully (D-07)
     _log("Rebuilding BM25 index...")
-    write_search_indexes(graph, output_dir, existing_text_reprs, build_bm25=build_bm25_index)
+    write_search_indexes(graph, output_dir, existing_text_reprs, build_bm25=build_bm25_index,
+        source_roots=default_source_roots(repo_path, frontend_root),
+    )
 
     # Rebuild embedding index fully (D-08)
     _log("Rebuilding embedding index...")
@@ -660,7 +662,9 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
     text_reprs = generate_text_representations(graph)
 
     _log("Building BM25 + symbol indexes...")
-    write_search_indexes(graph, output_dir, text_reprs, build_bm25=build_bm25_index)
+    write_search_indexes(graph, output_dir, text_reprs, build_bm25=build_bm25_index,
+        source_roots=default_source_roots(repo_path, frontend_root),
+    )
 
     _log("Building embedding index...")
     try:

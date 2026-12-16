@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -180,4 +181,110 @@ def generate_text_representations(graph: KnowledgeGraph) -> dict[str, str]:
             result[node.id] = text
 
     logger.info("Generated %d text representations", len(result))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Body records: graph header + metadata text + source body (a SEPARATE index)
+# ---------------------------------------------------------------------------
+
+#: Kinds whose source body is added to their body record.
+BODY_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
+
+#: Body text is cut at this many characters (bodies past it are rare; see the eval's body census).
+BODY_MAX_CHARS = 4000
+
+_HEADER_MIN_CONFIDENCE = 0.8
+_HEADER_NEIGHBOURS = 3
+
+
+def resolve_source_path(file_path: str, source_roots: dict[str, Path]) -> Path | None:
+    """Map a graph ``file_path`` to a file on disk using the longest matching prefix in ``source_roots``."""
+    for prefix in sorted(source_roots, key=len, reverse=True):
+        if file_path.startswith(prefix):
+            return source_roots[prefix] / file_path[len(prefix) :]
+    return None
+
+
+def generate_body_representations(graph: KnowledgeGraph, source_roots: dict[str, Path]) -> dict[str, str]:
+    """Searchable records that add context and source to each symbol, for a second BM25 index.
+
+    A record is a header built from the graph (file, enclosing class, signature, top callers and callees,
+    community), then the symbol's metadata representation, then its source lines (``BODY_MAX_CHARS`` at most).
+    Nodes without a body keep their metadata representation.
+
+    These are kept apart from the metadata records on purpose: folding bodies into the record that carries a
+    symbol's name makes every caller that mentions the name look like a match for it, and exact-name ranking gets
+    worse. Fusing the two indexes keeps both signals.
+    """
+    from code_intel.constants import EdgeType
+
+    meta = generate_text_representations(graph)
+    callers: dict[str, list[tuple[float, str]]] = {}
+    callees: dict[str, list[tuple[float, str]]] = {}
+    community: dict[str, str] = {}
+    for edge in graph.iter_edges():
+        if edge.type == EdgeType.CALLS and edge.confidence >= _HEADER_MIN_CONFIDENCE:
+            callees.setdefault(edge.source_id, []).append((edge.confidence, edge.target_id))
+            callers.setdefault(edge.target_id, []).append((edge.confidence, edge.source_id))
+        elif edge.type == EdgeType.MEMBER_OF:
+            community[edge.source_id] = edge.target_id
+
+    def name_of(node_id: str) -> str:
+        node = graph.get_node(node_id)
+        return node.name if node else node_id.rsplit(":", 2)[-2] if node_id.count(":") >= 2 else node_id
+
+    # A class's own record skips the lines of its methods: they have records of their own, and repeating them would
+    # make the class compete with its methods for every string and name inside them.
+    method_spans: dict[str, list[tuple[int, int]]] = {}
+    for n in graph.iter_nodes():
+        if n.kind == NodeKind.METHOD and n.start_line is not None and n.end_line is not None and n.id.count(":") >= 2:
+            key = n.id.rsplit(":", 2)[1]
+            if "." in key:
+                owner = f"{n.file_path}:{key.rsplit('.', 1)[0]}:{NodeKind.CLASS.value}"
+                method_spans.setdefault(owner, []).append((n.start_line, n.end_line))
+
+    lines_cache: dict[str, list[str]] = {}
+
+    def body_of(node: Node) -> str:
+        if node.start_line is None or node.end_line is None:
+            return ""
+        if node.file_path not in lines_cache:
+            path = resolve_source_path(node.file_path, source_roots)
+            try:
+                lines_cache[node.file_path] = path.read_text(errors="replace").splitlines() if path else []
+            except OSError:
+                lines_cache[node.file_path] = []
+        lines = lines_cache[node.file_path]
+        skip = method_spans.get(node.id, []) if node.kind == NodeKind.CLASS else []
+        kept = [
+            lines[i - 1]
+            for i in range(node.start_line, min(node.end_line, len(lines)) + 1)
+            if not any(lo <= i <= hi for lo, hi in skip)
+        ]
+        return "\n".join(kept)[:BODY_MAX_CHARS]
+
+    result: dict[str, str] = {}
+    for node_id, text in meta.items():
+        node = graph.get_node(node_id)
+        if node is None or node.kind not in BODY_KINDS:
+            result[node_id] = text
+            continue
+        header = [f"file {node.file_path}"]
+        key = node_id.rsplit(":", 2)[1] if node_id.count(":") >= 2 else node.name
+        if node.kind == NodeKind.METHOD and "." in key:
+            header.append("class " + key.rsplit(".", 1)[0])
+        if node.parameters:
+            header.append(f"def {node.name}{node.parameters}")
+        top_callers = [name_of(i) for _, i in sorted(callers.get(node_id, []), reverse=True)[:_HEADER_NEIGHBOURS]]
+        top_callees = [name_of(i) for _, i in sorted(callees.get(node_id, []), reverse=True)[:_HEADER_NEIGHBOURS]]
+        if top_callers:
+            header.append("called by " + ", ".join(top_callers))
+        if top_callees:
+            header.append("calls " + ", ".join(top_callees))
+        if node_id in community:
+            header.append("community " + name_of(community[node_id]))
+        result[node_id] = "\n".join(part for part in (" | ".join(header), text, body_of(node)) if part)
+
+    logger.info("Generated %d body representations", len(result))
     return result

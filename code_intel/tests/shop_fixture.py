@@ -190,5 +190,5 @@ def build_shop_repo(root: Path, extra_files: dict[str, str] | None = None) -> tu
     index_dir = root / ".code-intel"
     index_dir.mkdir(exist_ok=True)
     KnowledgeGraph.serialize(graph, SymbolTable(), index_dir / "graph.pickle")
-    write_search_indexes(graph, index_dir, generate_text_representations(graph))
+    write_search_indexes(graph, index_dir, generate_text_representations(graph), source_roots={"": root})
     return root, index_dir, graph

@@ -6,7 +6,8 @@
    first.  Without this, a symbol competes with every caller that mentions it, and loses more often the bigger the
    repo is.
 2. **Retrieval.** Each available retriever returns a ranked list ``FUSION_DEPTH`` deep: BM25 over the metadata
-   records and, when an embedding provider is configured, semantic search.
+   records (name, path, signature, docstring), BM25 over the body records (graph header + metadata + source) and,
+   when an embedding provider is configured, semantic search.
 3. **Fusion.** Standard weighted reciprocal rank fusion (``search.hybrid.rrf_fuse``).
 4. **Filtering and the cut** to ``top_k``.
 """
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from search.bm25 import BM25Index
+from search.build import BODY_INDEX_FILE
 from search.hybrid import FUSION_DEPTH, SearchResult, rrf_fuse
 from search.symbols import SymbolIndex, load_symbol_index
 
@@ -36,6 +38,7 @@ class SearchEngine:
     text_reprs: dict[str, str] = field(default_factory=dict)
     symbols: SymbolIndex | None = None
     semantic: SemanticSearch | None = None
+    body: BM25Index | None = None
 
     def search(self, query: str, top_k: int = 10, mode: str = "bm25", include_tests: bool = True) -> list[SearchResult]:
         """Search with ``mode`` = ``"bm25"`` (lexical), ``"hybrid"`` (lexical + semantic) or ``"semantic"``."""
@@ -52,6 +55,10 @@ class SearchEngine:
             names.append("meta")
             lists.append([d for d, _ in self.meta.search(query, top_k=depth)])
             weights.append(1.0)
+            if self.body is not None:
+                names.append("body")
+                lists.append([d for d, _ in self.body.search(query, top_k=depth)])
+                weights.append(1.0)
         if mode in ("hybrid", "semantic"):
             assert self.semantic is not None
             names.append("semantic")
@@ -95,13 +102,15 @@ class SearchEngine:
 def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = None, semantic: SemanticSearch | None = None) -> SearchEngine:
     """Load every search artifact in ``index_dir`` (a ``.code-intel`` directory) into one engine.
 
-    ``bm25_index.json`` is required.  The symbol index and text representations are optional: an index built by an
-    older version still searches, just without the parts it lacks.
+    ``bm25_index.json`` is required.  The symbol index, body index and text representations are optional: an index
+    built by an older version still searches, just without the parts it lacks.
     """
     index_dir = Path(index_dir)
     meta = BM25Index.load(index_dir / "bm25_index.json")
+    body_path = index_dir / BODY_INDEX_FILE
+    body = BM25Index.load(body_path) if body_path.exists() else None
     text_reprs: dict[str, str] = {}
     repr_path = index_dir / "text_representations.json"
     if repr_path.exists():
         text_reprs = json.loads(repr_path.read_text())
-    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=load_symbol_index(index_dir), semantic=semantic)
+    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=load_symbol_index(index_dir), semantic=semantic, body=body)

@@ -11,8 +11,21 @@ from typing import Any
 from code_intel.graph import KnowledgeGraph
 from search.bm25 import build_bm25_index
 from search.symbols import SYMBOLS_FILE, SymbolIndex
+from search.text_repr import generate_body_representations
 
 logger = logging.getLogger(__name__)
+
+BODY_INDEX_FILE = "bm25_body.json"
+
+
+def default_source_roots(repo_root: str | Path | None, frontend_root: str | Path | None = None) -> dict[str, Path]:
+    """Graph ``file_path`` prefix -> directory on disk. Frontend files carry the ``frontend/`` prefix in the graph."""
+    roots: dict[str, Path] = {}
+    if repo_root is not None:
+        roots[""] = Path(repo_root)
+    if frontend_root is not None:
+        roots["frontend/"] = Path(frontend_root)
+    return roots
 
 
 def write_search_indexes(
@@ -20,18 +33,23 @@ def write_search_indexes(
     output_dir: str | Path,
     text_reprs: dict[str, str],
     build_bm25: Callable[[dict[str, str]], Any] = build_bm25_index,
+    source_roots: dict[str, Path] | None = None,
 ) -> None:
     """Write the lexical search artifacts for ``graph``.
 
-    - ``bm25_index.json``: BM25 over the per-node text representations (``text_reprs``).
+    - ``bm25_index.json``: BM25 over the per-node metadata representations (``text_reprs``).
     - ``text_representations.json``: those representations (result snippets).
     - ``symbols.json``: identity, location and filter fields for every node, plus exact-name lookup.
+    - ``bm25_body.json`` (when ``source_roots`` is given): BM25 over body records -- graph header + metadata + source.
+      Rebuilt in full on every build, because a header lists callers that other files' changes can alter.
 
     The embedding index is built separately because it needs an embedding provider.  ``build_bm25`` is injectable so
-    callers (and their tests) control how the keyword index is built.
+    callers (and their tests) control how the keyword indexes are built.
     """
     output_dir = Path(output_dir)
     build_bm25(text_reprs).save(output_dir / "bm25_index.json")
     with open(output_dir / "text_representations.json", "w") as f:
         json.dump(text_reprs, f)
     SymbolIndex.from_graph(graph).save(output_dir / SYMBOLS_FILE)
+    if source_roots:
+        build_bm25(generate_body_representations(graph, source_roots)).save(output_dir / BODY_INDEX_FILE)
