@@ -277,6 +277,8 @@ class StepResult:
     incremental_path_taken: bool
     incremental_search: "SearchSidecars"
     full_search: "SearchSidecars"
+    db_diff: str = ""  # the databases themselves (incremental builds patch a copy): "" when every row is equal
+    db_patched: bool = False  # the incremental build patched the database in place (not a full rewrite)
     diff: Layer1Diff = field(init=False)
     coupling_missing: Counter = field(init=False)
     coupling_stale: Counter = field(init=False)
@@ -339,6 +341,42 @@ def build(repo: Path, db: Path, *, incremental: bool) -> str:
     return res.output
 
 
+def stored_db_rows(db: Path) -> tuple[Counter, Counter]:
+    """Every row the database at ``db`` holds: nodes and edges with all their columns, as comparable tuples.
+
+    The pickles say what a build meant to store; this reads what the database holds. An incremental build patches a
+    copy of the previous revision's database (KuzuAdapter.apply_delta), so only the database itself can show that the
+    patch landed exactly. Edges are a multiset: a duplicate row is a difference.
+    """
+    from code_intel.db import KuzuAdapter
+
+    def row(value: dict) -> tuple:
+        return tuple(sorted((k, json.dumps(v, sort_keys=True, default=str)) for k, v in value.items()
+                            if not k.startswith("_")))
+
+    adapter = KuzuAdapter(db)
+    adapter.init_db(read_only=True)
+    try:
+        nodes = Counter(row(r[0]) for r in adapter.query("MATCH (n:CodeNode) RETURN n"))
+        edges = Counter((r[0], r[1], row(r[2])) for r in adapter.query(
+            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) RETURN a.id, b.id, r"))
+    finally:
+        adapter.close()
+    return nodes, edges
+
+
+def stored_db_diff(a: Path, b: Path, examples: int = 3) -> str:
+    """'' when the two databases hold the same rows, else a short account of the first differences."""
+    (na, ea), (nb, eb) = stored_db_rows(a), stored_db_rows(b)
+    parts = []
+    for label, x, y in (("nodes", na, nb), ("edges", ea, eb)):
+        extra, missing = x - y, y - x
+        if extra or missing:
+            parts.append(f"{label}: {sum(extra.values())} only in the first, {sum(missing.values())} only in the second, "
+                         f"e.g. {list(extra)[:examples]} vs {list(missing)[:examples]}")
+    return "; ".join(parts)
+
+
 def load(db: Path) -> KnowledgeGraph:
     graph, _ = KnowledgeGraph.deserialize(resolve_graph(db).parent / "graph.pickle")
     return graph
@@ -385,6 +423,8 @@ def run_replay(workdir: Path, steps: list[tuple[str, Callable[[Repo], None]]] | 
                 incremental_path_taken="Incremental build complete" in out,
                 incremental_search=load_search(inc_db),
                 full_search=load_search(full_db),
+                db_diff=stored_db_diff(inc_db, full_db),
+                db_patched="Database: patched" in out,
             )
         )
         prev = sha

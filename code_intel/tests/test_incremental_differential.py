@@ -205,6 +205,19 @@ def test_incremental_equals_full(replay: list[StepResult]) -> None:
         assert step.diff.empty, (step.name, step.diff.summary())
         assert step.violations == [], (step.name, [str(v) for v in step.violations])
         assert step.strict == [], (step.name, [str(v) for v in step.strict])  # every stored column
+        assert step.db_diff == "", (step.name, step.db_diff)  # and the database rows themselves
+
+
+
+def test_one_file_steps_patch_the_database(replay: list[StepResult]) -> None:
+    """A one-file change patches the previous revision's database copy (StorageDelta + apply_delta), no rewrite.
+
+    11 of the 18 steps patch at this commit; the others change several files of this ~30-file fixture, where
+    apply_delta rewrites by design (files_changed x 20 > files). test_incremental_equals_full checks that every
+    patched database holds exactly the full build's rows.
+    """
+    patched = {step.name for step in replay if step.db_patched}
+    assert {"comment_only", "dirty_delete_function", "external_type_added"} <= patched, sorted(patched)
 
 
 def test_non_source_commit_refreshes_file_rows(replay: list[StepResult]) -> None:

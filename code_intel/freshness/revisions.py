@@ -24,6 +24,7 @@ import contextlib
 import json
 import os
 import shutil
+import sys
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -39,6 +40,39 @@ DEFAULT_KEEP = 3
 # The database itself is rebuilt by every build; everything else (pickle, manifest,
 # search sidecars, embedding and enrichment caches) seeds the next build.
 _NOT_SEEDED = ("graph.db", "graph.db.wal", "graph.db.lock", ".lock")
+_DB_FILES = ("graph.db", "graph.db.wal")  # seeded together, or the copy is not the database the pickle describes
+
+
+def clone_or_copy(src: Path, dst: Path) -> str:
+    """Copy ``src`` to the new path ``dst``; a copy-on-write clone where the file system has one.
+
+    An incremental build patches a private copy of the published database (KuzuAdapter.apply_delta), so every
+    incremental build starts with this copy: about 750 MB on Django. APFS ``clonefile`` and Linux ``FICLONE`` (btrfs,
+    XFS, bcachefs) share the blocks until they change, so the copy costs milliseconds. Elsewhere it is a plain copy.
+    Returns "clone" or "copy".
+    """
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            import ctypes.util
+
+            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+            if libc.clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0:
+                return "clone"
+        except (OSError, AttributeError):
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            import fcntl
+
+            with open(src, "rb") as s, open(dst, "xb") as d:
+                fcntl.ioctl(d.fileno(), 0x40049409, s.fileno())  # FICLONE
+            return "clone"
+        except OSError:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(dst)
+    shutil.copy2(src, dst)
+    return "copy"
 
 
 class BuildLocked(RuntimeError):
@@ -96,8 +130,11 @@ class RevisionStore:
 
     # -- writing ------------------------------------------------------------
 
-    def stage(self, seed_from: Path | None = None) -> Path:
-        """Create a staging directory, seeded with the previous state's files except the database."""
+    def stage(self, seed_from: Path | None = None, seed_db: bool = False) -> Path:
+        """Create a staging directory, seeded with the previous state's files.
+
+        The database is copied only with ``seed_db`` (incremental builds patch it; a full build writes a new one).
+        """
         self.graphs.mkdir(parents=True, exist_ok=True)
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
@@ -111,6 +148,10 @@ class RevisionStore:
                     shutil.copytree(item, staging / item.name)
                 else:
                     shutil.copy2(item, staging / item.name)
+            if seed_db:
+                for name in _DB_FILES:
+                    if (seed_from / name).is_file():
+                        clone_or_copy(seed_from / name, staging / name)
         return staging
 
     def publish(self, staging: Path, sha: str = "") -> Revision:
