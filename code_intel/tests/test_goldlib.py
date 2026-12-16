@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "eval" / "tool_golden"))
 
-import goldlib  # noqa: E402
+import goldlib
 
 SRC = ("class ParamType:\n"
        "    def fail(self, msg):\n"
