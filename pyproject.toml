@@ -55,6 +55,8 @@ all = [
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
+    # Parallel test runs: `pytest -n 4` (CI uses -n auto). Modules stay whole on one worker (--dist loadfile).
+    "pytest-xdist>=3.6",
     # eval/jedi_calls.py grades CALLS edges against Jedi (MIT); never needed at runtime
     "jedi>=0.19",
     "code-intel[all]",
@@ -74,3 +76,5 @@ exclude = ["code_intel/tests", "code_intel/explorer/frontend"]
 
 [tool.pytest.ini_options]
 testpaths = ["code_intel/tests"]
+# Only used with -n N (pytest-xdist): keep every test module on one worker, so module-scoped fixtures build once.
+addopts = "--dist loadfile"
