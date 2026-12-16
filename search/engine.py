@@ -61,6 +61,11 @@ ENTITY_WEIGHT = 1.0
 LONG_TEST_PENALTY = 0.0
 #: Members of a linked class or file are fused as one more list, in body-list order (func@10 0.50 -> 0.60).
 EXPAND_MEMBERS = True
+#: A pasted traceback's frames are linked exactly (the function of that name in the frame's file), innermost first.
+#: Linked by name alone, the outer frames filled the 10 links before the one that failed, and a frame's ``handle``
+#: linked a namesake elsewhere or nothing. SWE-bench Lite Django, n=102: func@10 0.54 -> 0.57 (3 tasks won, none
+#: lost), file@5 0.72 -> 0.73.
+LINK_TRACEBACK = True
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _COMPOUND = re.compile(r"[_.0-9]|[a-z][A-Z]")
@@ -100,6 +105,7 @@ class SearchEngine:
     #: Optional graph hook: id -> ids one CALLS / EXTENDS / IMPLEMENTS hop away. When set, neighbours of linked
     #: definitions are fused as one more list, in body-list order.
     neighbours: Callable[[str], Iterable[str]] | None = None
+    link_traceback: bool = LINK_TRACEBACK
     _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
     _linker: EntityLinker | None = field(default=None, repr=False)
 
@@ -271,7 +277,7 @@ class SearchEngine:
     def _entity_lists(self, query: str, allowed: set[str] | None, pinned: list[str], lists: _RankedLists) -> tuple[list[str], list[str]]:
         """Link the names an issue-like query mentions and add the lists they lead to; return (linked, pinned)."""
         linker = self._entity_linker()
-        linked = [d for d in linker.link(query, allowed) if d not in pinned]
+        linked = [d for d in linker.link(query, allowed, traceback=self.link_traceback) if d not in pinned]
         if self.entity_mode == "rrf" and linked:
             lists.add("entity", linked, self.entity_weight)
         elif self.entity_mode == "pin":

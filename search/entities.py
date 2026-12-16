@@ -28,6 +28,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cached_property
 
 from search.symbols import SymbolIndex
 
@@ -71,6 +72,24 @@ def mentioned_names(text: str) -> list[str]:
     return out
 
 
+#: A CPython traceback frame (``File "/x/django/db/models/query.py", line 12, in filter``) with the source line that
+#: follows it, or a pytest one (``django/db/models/query.py:12: in filter``).
+_FRAME = re.compile(r'File "([^"\n]+)", line (\d+), in ([\w<>]+)[^\n]*(?:\n[ \t]+[^\n]*)?')
+_PYTEST_FRAME = re.compile(r"^([\w./\\-]+\.py):(\d+): in (\w+)[^\n]*$", re.MULTILINE)
+
+
+def traceback_frames(text: str) -> list[tuple[str, int, str]]:
+    """(path, line, function) of every traceback frame in ``text``, innermost first (the reverse of print order)."""
+    frames = [(m.start(), m.group(1), int(m.group(2)), m.group(3)) for m in _FRAME.finditer(text)]
+    frames += [(m.start(), m.group(1), int(m.group(2)), m.group(3)) for m in _PYTEST_FRAME.finditer(text)]
+    return [(path, line, name) for _, path, line, name in sorted(frames, reverse=True)]
+
+
+def without_frames(text: str) -> str:
+    """``text`` with traceback frames and their source lines removed: they are linked exactly, not by name."""
+    return _PYTEST_FRAME.sub("", _FRAME.sub("", text))
+
+
 def mentioned_paths(text: str) -> list[str]:
     return list(dict.fromkeys(m.group(1) for m in _PATH.finditer(text)))
 
@@ -84,6 +103,24 @@ class EntityLinker:
     def __post_init__(self) -> None:
         self._files = {e.file_path: e.id for e in self.symbols.entries.values() if e.kind == "File"}
 
+    @cached_property
+    def _definitions_by_file(self) -> dict[str, list[str]]:
+        """Non-test definitions per file in source order; built on first use, since plain linking never needs it."""
+        by_file: dict[str, list[tuple[int, str]]] = {}
+        for e in self.symbols.entries.values():
+            if e.kind != "File" and not e.is_test:
+                by_file.setdefault(e.file_path, []).append((e.start_line or 0, e.id))
+        return {path: [i for _, i in sorted(rows)] for path, rows in by_file.items()}
+
+    def members(self, node_id: str) -> list[str]:
+        """The non-test definitions inside a class (its methods) or a file, in source order; [] for anything else."""
+        e = self.symbols.get(node_id)
+        if e is None or e.kind not in ("Class", "File"):
+            return []
+        inside = self._definitions_by_file.get(e.file_path, [])
+        prefix = f"{e.file_path}:{e.key}."
+        return list(inside) if e.kind == "File" else [i for i in inside if i.startswith(prefix)]
+
     def _definitions(self, name: str) -> list[str]:
         """The non-test definitions spelled exactly ``name``, or none when more than ``max_definitions`` share it."""
         ids = [
@@ -92,6 +129,25 @@ class EntityLinker:
             if not (e := self.symbols.entries[i]).is_test and e.kind != "File" and name in (e.name, e.key)
         ]
         return ids if 0 < len(ids) <= self.max_definitions else []
+
+    def _repo_file(self, path: str) -> str | None:
+        """The repo path an absolute or site-packages path ends with (``/venv/.../django/x.py`` -> ``django/x.py``)."""
+        parts = path.replace("\\", "/").split("/")
+        for i in range(len(parts)):
+            candidate = "/".join(parts[i:])
+            if candidate in self._files:
+                return candidate
+        return None
+
+    def _frame(self, path: str, line: int, name: str) -> list[str]:
+        """The definitions a traceback frame names: ``name`` inside the frame's file, the one spanning ``line`` first."""
+        file_path = self._repo_file(path)
+        if file_path is None or name.startswith("<"):
+            return []
+        entries = self.symbols.entries
+        ids = [d for d in self.members(self._files[file_path]) if entries[d].key.rsplit(".", 1)[-1] == name]
+        spanning = [d for d in ids if (entries[d].start_line or 0) <= line <= (entries[d].end_line or 0)]
+        return (spanning or ids)[: self.max_definitions]
 
     def _file(self, path: str) -> str | None:
         """The File id for a repo path, also when only its first letter was capitalised (start of a sentence)."""
@@ -108,9 +164,19 @@ class EntityLinker:
             out.append(("file", "/".join(parts[:n]) + ".py"))
         return out
 
-    def link(self, text: str, allowed: set[str] | None = None) -> list[str]:
-        """Definitions (and files) that ``text`` names, in order of first mention, at most ``max_linked``."""
+    def link(self, text: str, allowed: set[str] | None = None, traceback: bool = True) -> list[str]:
+        """Definitions (and files) that ``text`` names, in order of first mention, at most ``max_linked``.
+
+        With ``traceback``, the frames of a pasted traceback are linked first, innermost first, each to the function
+        of that name in the frame's file. By name alone, the outer frames (``execute_from_command_line``...) used up
+        ``max_linked`` before the frame that failed, and a frame's ``handle`` or ``run_from_argv`` linked a namesake
+        in another file, or nothing.
+        """
         linked = _Linked(self.max_linked, allowed)
+        if traceback:
+            for frame in traceback_frames(text):
+                linked.add(self._frame(*frame))
+            text = without_frames(text)
         for path in mentioned_paths(text):
             linked.add([self._files[p] for p in (path, path.lstrip("./")) if p in self._files][:1])
         for name in mentioned_names(text):
