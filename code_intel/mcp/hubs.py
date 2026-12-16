@@ -7,7 +7,7 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.tools.impact import _DEPENDENT_EDGE_WEIGHTS, _traverse
+from code_intel.mcp.tools.impact import _traverse, dependent_weight, is_dependent_edge
 
 _FILE = "hot_graph.json"
 _LIMIT = 8
@@ -23,7 +23,9 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
             proc = graph.get_node(e.target_id)
             if proc:
                 processes[e.source_id][e.target_id] = proc.name
-        elif e.type.value in _DEPENDENT_EDGE_WEIGHTS and graph.get_node(e.source_id):
+        elif (src := graph.get_node(e.source_id)) and is_dependent_edge(
+                e.type.value, src.kind.value, e.target_id.rsplit(":", 1)[-1]):
+            # the same rule as the cold query, so a nested def's owner (DEFINES) is in the hub's answer too
             incoming = reverse[e.target_id]
             key = e.source_id, e.type.value
             if key not in incoming or incoming[key] < e.confidence:
@@ -36,7 +38,7 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
                 yield {
                     "id": source, "name": node.name, "kind": node.kind.value,
                     "file_path": node.file_path, "start_line": node.start_line,
-                    "confidence": confidence * _DEPENDENT_EDGE_WEIGHTS[kind],
+                    "confidence": confidence * dependent_weight(kind),
                     "target_id": target, "via": kind, "is_test": bool(node.is_test),
                 }
 

@@ -51,6 +51,17 @@ _DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
 # is such a nesting; a class's or file's DEFINES never count (members are seeds, see _seed_members).
 _NESTED_DEF_WEIGHT = 0.9
 
+
+def is_dependent_edge(edge_type: str, source_kind: str, target_kind: str) -> bool:
+    """Whether an edge's source depends on its target. The one rule for cold queries and the hot hubs."""
+    return edge_type in _DEPENDENT_EDGE_WEIGHTS or (
+        edge_type == "DEFINES" and source_kind in ("Function", "Method") and target_kind == "Function")
+
+
+def dependent_weight(edge_type: str) -> float:
+    """The weight a path through a dependent edge carries (see ``is_dependent_edge``)."""
+    return _DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
+
 # Downstream tier: what the symbol itself calls (depth 1), ranked after every caller.
 _TIER_CALLEES = "CALLS INTO (downstream)"
 _TIER_EXERCISED = "EXERCISED BY THIS TEST"
@@ -283,7 +294,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
             "kind": r[2],
             "file_path": r[3],
             "start_line": r[4],
-            "confidence": (1.0 if r[5] is None else r[5]) * _DEPENDENT_EDGE_WEIGHTS.get(r[7], _NESTED_DEF_WEIGHT),
+            "confidence": (1.0 if r[5] is None else r[5]) * dependent_weight(r[7]),
             "target_id": r[6],
             "via": r[7],
             "is_test": bool(r[8]),
