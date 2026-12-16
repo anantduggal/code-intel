@@ -1,6 +1,6 @@
 # 0066. TypeScript framework plug-ins read routes from the syntax tree
 
-**Status:** Proposed (Express, NestJS and Next.js plug-ins, `pipeline/frameworks/ts_*.py`). Applies
+**Status:** Proposed (Express, NestJS and Next.js plug-ins, `pipeline/frameworks/ts_*.py`). Extends
 [0065](0065-framework-plugins.md) to TypeScript and JavaScript.
 
 ## Context
@@ -54,34 +54,50 @@ TS/JS differs from Python in four ways that shape the design:
 
 ## Evidence
 
-Measured on the branch that introduced this record, with `eval/score_routes.py` against hand-listed routes of
-pinned public apps (`eval/labels/routes/`; each file's header names the app, its tag and how it was built).
+Measured with main at `aa3a1d3` (before) and this branch at `5154f11` (after). Every app is a pinned public clone
+built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --frontend <clone> --db <out>/graph.db`.
 
-| App | Routes | Before | After (precision / recall, strict) | Handler accuracy |
-|---|---|---|---|---|
-| expressjs/express v5.1.0 `examples/` | 61 | 0 | 1.00 / 1.00 | no named handlers |
-| nestjs/nest v11.2.14 `sample/` | 52 | 0 | 1.00 / 1.00 | 1.00 |
-| vercel/next-learn bb25584 | 35 | 0 | 1.00 / 1.00 | 1.00 |
+- **Routes:** scored against hand-listed routes (`eval/labels/routes/`; each file's header names the app, its tag and
+  how it was built). The scorer runs the plug-ins of the checkout it is run from over the built graph, so each side
+  is scored from its own checkout (main's has no TS/JS plug-in and no `--frontend` option; leave it out there).
 
-- **Dead code** (TS/JS functions, methods and classes reported dead; no symbol went from alive to dead):
+  ```bash
+  python eval/score_routes.py --graph <out> --repo <clone> --frontend <clone> \
+      --truth eval/labels/routes/<label file> --under <prefix>
+  ```
 
-  | App | Before | After | Now alive as |
+  | App | Label file | `--under` | Routes | Before (recall) | After (precision / recall, strict) | Handler accuracy |
+  |---|---|---|---|---|---|---|
+  | expressjs/express v5.1.0 `examples/` | `express-examples.tsv` | `frontend/examples/` | 61 | 0 | 1.00 / 1.00 | no named handlers |
+  | nestjs/nest v11.2.14 `sample/` | `nest-samples.tsv` | `frontend/sample/` | 52 | 0 | 1.00 / 1.00 | 1.00 |
+  | vercel/next-learn bb25584 | `next-learn.tsv` | `frontend/` | 35 | 0 | 1.00 / 1.00 | 1.00 |
+
+- **Dead code:** `code-intel dead <scope> --json --db <out>/graph.db --repo <clone>`, the confirmed count (test
+  files excluded, the command's default). No symbol confirmed dead after was alive before.
+
+  | App | Scope | Before | After |
   |---|---|---|---|
-  | Express `examples/` | 51 | 43 | 8 middleware and handlers (most handlers are inline functions, with no symbol) |
-  | Nest `sample/` | 331 | 186 | 52 route handlers, 93 Nest-managed classes and the methods Nest calls |
-  | immich v2.7.5 `server/` | 3,076 | 2,588 | 257 route handlers, 231 Nest-managed classes and methods |
+  | Express v5.1.0 examples | `frontend/examples` | 9 | 1 |
+  | Nest v11.2.14 samples | `frontend/sample` | 295 | 89 |
+  | immich v2.7.5 `server/` (sparse checkout) | `frontend/server` | 2,855 | 2,318 |
 
-  The dead count left on immich comes mostly from its imports, which the build does not resolve yet (see below).
-- **next-learn before the walker fix:** a pnpm workspace that lists `.` (the root is itself a package) indexed no
-  TS/JS file. 56 graph nodes became 535.
+  What stays dead on immich comes mostly from its imports, which the build does not resolve yet (see below).
+- **next-learn and the walker fix:** its pnpm workspace lists `.` (the root is itself a package), and the build
+  indexed no TS/JS file: the build's node count goes from 56 to 563. Of the 26 symbols then reported dead, 15 are
+  imported through the app's `@/` tsconfig alias, which the import resolver does not follow in this layout; 9 are
+  really unused (the tutorial's starter app, whose calls sit in code the reader is told to uncomment later); 2 are
+  components used only as JSX elements in their own file. None of the three is a missing framework root.
 - **Labels the extractor corrected:** the Nest labels first missed `09-babel-example`, a JavaScript app.
-- **A large real app (immich v2.7.5 `server/`, 567 `.ts` files):** 244 NestJS endpoints. 41 routes sit under
-  controllers whose path is an enum imported through a tsconfig `paths` alias that the build's import resolver does
-  not resolve yet; they are marked `prefix_dynamic` rather than given a wrong path. The `exclude` list is imported
-  the same way, so its two routes keep the `/api` prefix they are excluded from. A test covers both with imports
-  the resolver follows.
-- **Cost:** on that app, replacing the Python node visit with queries took the framework endpoint pass from 0.275 s
-  to 0.137 s, and the alive pass from 0.108 s to 0.008 s (best of 3 runs over the same built graph).
+- **immich, a large real app:** the controllers whose path is an enum imported through a tsconfig `paths` alias
+  that the import resolver does not resolve yet have their routes marked `prefix_dynamic`, not given a wrong path.
+  The `exclude` list of `setGlobalPrefix` is imported the same way, so the routes it names keep the `/api` prefix.
+  `test_nest_enum_paths_prefix_exclusions_and_unreadable_paths` covers both with imports the resolver follows.
+- **Cost:** on immich, `code-intel build ... --profile <out>/profile.json`, three runs per side, alternating, on a
+  shared machine. The framework endpoint stage (`entry_points`) went from 0.018-0.026 s to 0.27-0.86 s, and the
+  alive stage (`dead_code`) from 0.030-0.059 s to 0.18-0.28 s. The whole build took 3.2-5.1 s before and 3.8-5.2 s
+  after, inside its run-to-run spread. The query engine (decision 6) was chosen because, during development, a Python
+  visit of every node was the slowest part of both stages; that version is not in the history, so no number is
+  given for it.
 
 ## Consequences
 
