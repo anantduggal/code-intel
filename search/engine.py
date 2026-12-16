@@ -11,7 +11,9 @@
    words, punctuation), the literal retriever adds the symbols whose source contains it verbatim, at weight 2:
    it is a short, precise list, and an exact phrase match is stronger evidence than shared words.
 3. **Fusion.** Standard weighted reciprocal rank fusion (``search.hybrid.rrf_fuse``).
-4. **Filtering and the cut** to ``top_k``.
+Filters (``include_tests``, ``kinds``, ``scope``) are applied *before* ranking: every retriever only sees allowed
+documents, so a filter never cuts the list short while other matches exist (filtering after the top-k cut left 18-27
+of 30 scoped queries with fewer than 10 results).
 """
 
 from __future__ import annotations
@@ -19,8 +21,11 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import numpy as np
 
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
@@ -46,46 +51,94 @@ class SearchEngine:
     semantic: SemanticSearch | None = None
     body: BM25Index | None = None
     literal: LiteralIndex | None = None
+    _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
 
-    def search(self, query: str, top_k: int = 10, mode: str = "bm25", include_tests: bool = True) -> list[SearchResult]:
-        """Search with ``mode`` = ``"bm25"`` (lexical), ``"hybrid"`` (lexical + semantic) or ``"semantic"``."""
+    @property
+    def can_filter(self) -> bool:
+        """True when filters are applied before ranking (needs the symbol index)."""
+        return self.symbols is not None
+
+    def _allowed(
+        self, include_tests: bool, kinds: Iterable[str] | None, scope: str | None
+    ) -> tuple[set[str], np.ndarray | None, np.ndarray | None] | None:
+        kind_set = {k.lower() for k in kinds} if kinds else set()
+        if include_tests and not kind_set and scope is None:
+            return None
+        if self.symbols is None:
+            raise ValueError("filters need the symbol index (symbols.json): rebuild the index")
+        key = (include_tests, tuple(sorted(kind_set)), scope)
+        if key not in self._filters:
+            allowed = {
+                e.id
+                for e in self.symbols.entries.values()
+                if (include_tests or not e.is_test)
+                and (not kind_set or e.kind.lower() in kind_set)
+                and (scope is None or e.repo == scope)
+            }
+            if len(self._filters) >= 16:
+                self._filters.pop(next(iter(self._filters)))
+            self._filters[key] = (
+                allowed,
+                self.meta.mask(allowed),
+                self.body.mask(allowed) if self.body is not None else None,
+            )
+        return self._filters[key]
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 10,
+        mode: str = "bm25",
+        include_tests: bool = True,
+        kinds: Iterable[str] | None = None,
+        scope: str | None = None,
+    ) -> list[SearchResult]:
+        """Search with ``mode`` = ``"bm25"`` (lexical), ``"hybrid"`` (lexical + semantic) or ``"semantic"``.
+
+        ``include_tests=False`` drops test code, ``kinds`` keeps only those node kinds (e.g. ``["Class"]``), and
+        ``scope`` keeps only nodes whose repo is ``scope`` -- all before ranking.
+        """
         if mode not in ("bm25", "hybrid", "semantic"):
             raise ValueError(f"Unknown search mode: {mode!r}. Must be 'hybrid', 'bm25', or 'semantic'.")
         if mode in ("hybrid", "semantic") and self.semantic is None:
             raise ValueError(f"mode={mode!r} needs an embedding provider")
         depth = max(top_k, FUSION_DEPTH)
+        flt = self._allowed(include_tests, kinds, scope)
+        allowed, meta_mask, body_mask = flt if flt is not None else (None, None, None)
 
         names: list[str] = []
         lists: list[list[str]] = []
         weights: list[float] = []
         if mode in ("bm25", "hybrid"):
             names.append("meta")
-            lists.append([d for d, _ in self.meta.search(query, top_k=depth)])
+            lists.append([d for d, _ in self.meta.search(query, top_k=depth, allow=meta_mask)])
             weights.append(1.0)
             if self.body is not None:
                 names.append("body")
-                lists.append([d for d, _ in self.body.search(query, top_k=depth)])
+                lists.append([d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
                 weights.append(1.0)
             if self.literal is not None and looks_like_literal(query):
                 names.append("literal")
-                lists.append(self.literal.search(query, top_k=depth))
+                lists.append(self.literal.search(query, top_k=depth, allow=allowed))
                 weights.append(LITERAL_WEIGHT)
         if mode in ("hybrid", "semantic"):
             assert self.semantic is not None
             names.append("semantic")
-            lists.append([d for d, _ in self.semantic(query, depth)])
+            # the vector index has no mask: over-fetch, then filter
+            hits = [d for d, _ in self.semantic(query, depth if allowed is None else depth * 5)]
+            lists.append([d for d in hits if allowed is None or d in allowed][:depth])
             weights.append(1.0)
 
         pinned = self.symbols.exact(query) if (self.symbols is not None and mode != "semantic") else []
+        if allowed is not None:
+            pinned = [d for d in pinned if d in allowed]
         fused = rrf_fuse(lists, weights=weights)
         by_id = {doc_id: (score, ranks) for doc_id, score, ranks in fused}
 
-        ordered: list[str] = list(dict.fromkeys(pinned)) + [d for d, _, _ in fused if d not in set(pinned)]
-        if not include_tests and self.symbols is not None:
-            ordered = [d for d in ordered if not self._is_test(d)]
+        pinned_set = set(pinned)
+        ordered: list[str] = list(dict.fromkeys(pinned)) + [d for d, _, _ in fused if d not in pinned_set]
 
         results: list[SearchResult] = []
-        pinned_set = set(pinned)
         for doc_id in ordered[:top_k]:
             score, ranks = by_id.get(doc_id, (0.0, [None] * len(lists)))
             rank_of = dict(zip(names, ranks))
@@ -104,10 +157,6 @@ class SearchEngine:
             )
         return results
 
-    def _is_test(self, doc_id: str) -> bool:
-        assert self.symbols is not None
-        entry = self.symbols.get(doc_id)
-        return bool(entry and entry.is_test)
 
 
 def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = None, semantic: SemanticSearch | None = None) -> SearchEngine:

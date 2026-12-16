@@ -88,6 +88,7 @@ def format_query_results(
     mode: str | None = None,
     fallback: bool = False,
     scope: ScopeType = None,
+    prefiltered: bool = False,
 ) -> str:
     """Format query results as structured markdown.
 
@@ -106,12 +107,13 @@ def format_query_results(
         fallback: True when hybrid was requested but fell back to BM25.
         scope: Repo filter. When set, only results matching that repo are shown.
             When None, results spanning multiple repos are partitioned into sections.
+        prefiltered: True when the search already applied ``scope`` before ranking (then no post-filter here).
 
     Returns:
         Markdown string ready to return from the MCP tool.
     """
     # Apply scope filtering (post-BM25 filter by node_id prefix)
-    if scope is not None:
+    if scope is not None and not prefiltered:
         results = filter_results_by_scope(results, scope, node_id_attr="node_id")
 
     parts: list[str] = []

@@ -46,7 +46,7 @@ from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
 from search.build import BODY_INDEX_FILE, load_source_roots
-from search.engine import SearchEngine
+from search.engine import SearchEngine, load_search_engine
 from search.hybrid import SearchResult
 from search.literal import LiteralIndex
 from search.symbols import load_symbol_index
@@ -243,8 +243,10 @@ def register_tools(
         scope: str | None = None,
         include_hints: bool = True,
         include: list[str] | None = None,
+        kinds: list[str] | None = None,
+        include_tests: bool = True,
     ) -> str:
-        """Search the codebase by name, path, docstring, or concept.
+        """Search the codebase by name, path, docstring, source text, or concept.
 
         Args:
             query: Natural language or symbol name (e.g. "authentication", "handle_upload").
@@ -256,6 +258,11 @@ def register_tools(
             include_hints: Set false to suppress Next Steps section.
             include: Sections to expand. Default compact numbered list.
                 Use ["all"] for full output, or selective tags: snippets, process_groups, rank_detail.
+            kinds: Keep only these node kinds, e.g. ["Class"] or ["Function", "Method"].
+            include_tests: Set false to leave test code out.
+
+        An exact symbol name ranks that symbol first; a pasted string (error message, log line) finds the code
+        that contains it.
 
         Output: Numbered results with symbol ID, kind, file:line, score. Process-grouped when available.
 
@@ -270,7 +277,17 @@ def register_tools(
             return staleness_header + error
 
         assert search_engine is not None
-        results = search_engine.search(query, top_k=top_k, mode=effective_mode)
+        try:
+            results = search_engine.search(
+                query,
+                top_k=top_k,
+                mode=effective_mode,
+                include_tests=include_tests,
+                kinds=kinds,
+                scope=scope if search_engine.can_filter else None,
+            )
+        except ValueError as exc:
+            return staleness_header + str(exc)
 
         # Optional process grouping via Cypher
         process_groups = _build_process_groups(results, adapter)
@@ -281,7 +298,7 @@ def register_tools(
         return warning + format_query_results(
             results, process_groups, staleness_header,
             include_hints=include_hints, include=include,
-            mode=effective_mode, fallback=fallback, scope=scope,
+            mode=effective_mode, fallback=fallback, scope=scope, prefiltered=search_engine.can_filter,
         )
 
     @mcp.tool()
@@ -600,14 +617,7 @@ def create_serve_app(db_path: Path, verbose: bool = False) -> FastAPI:
     _adapter = _KA(db_path)
     _adapter.init_db()
 
-    _bm25_path = db_path.parent / "bm25_index.json"
-    _bm25 = BM25Index.load(_bm25_path) if _bm25_path.exists() else None
-
-    _text_repr_path = db_path.parent / "text_representations.json"
-    _text_reprs: dict[str, str] = {}
-    if _text_repr_path.exists():
-        with open(_text_repr_path) as _f:
-            _text_reprs = json.load(_f)
+    _engine = load_search_engine(db_path.parent, db_path.parent.parent) if (db_path.parent / "bm25_index.json").exists() else None
 
     @app.post("/api/mcp")
     async def api_mcp_bridge(req: dict[str, Any]) -> dict[str, Any]:
@@ -636,11 +646,14 @@ def create_serve_app(db_path: Path, verbose: bool = False) -> FastAPI:
                 rows = _query_as_dicts(query_str)
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
             elif tool_name == "query":
-                if _bm25 is None:
+                if _engine is None:
                     content = [{"type": "text", "text": "Search index not available."}]
                 else:
-                    raw = _bm25.search(tool_args.get("query", ""), top_k=tool_args.get("top_k", 10))
-                    results = [{"node_id": doc_id, "score": score, "snippet": _text_reprs.get(doc_id, "")[:200]} for doc_id, score in raw]
+                    hits = _engine.search(tool_args.get("query", ""), top_k=tool_args.get("top_k", 10))
+                    results = [
+                        {"node_id": r.node_id, "score": r.score, "snippet": r.text_snippet, "sources": list(r.sources)}
+                        for r in hits
+                    ]
                     content = [{"type": "text", "text": json.dumps(results, default=str)}]
             elif tool_name == "context":
                 symbol_id = tool_args.get("symbol_id", "")
