@@ -40,7 +40,7 @@ With no cache it builds in full. A fork's token cannot comment: the action then 
 the job summary and still passes, so a fork's pull request is never red over a permission it cannot have.
 
 Inputs: `install` (what to `pip install`, default this repository), `python-version`, `build-args`, `fail-on`,
-`review`, `review-event`, `github-token` and `graph-dir`.
+`review`, `review-event`, `docs`, `docs-dir`, `docs-branch`, `github-token` and `graph-dir`.
 
 ## The review
 
@@ -59,6 +59,46 @@ each one sits on the line it is about:
 `review: "false"` turns it off. `review-event: request-changes` blocks the merge while a new finding is an error;
 the default is a plain comment. Locally, `code-intel pr --base main --head HEAD --review` prints where each finding
 would go, without posting.
+
+## Committed docs (opt-in)
+
+A repository that keeps its code docs in its own tree, rather than building a site from the code on every push, can
+let the same action keep them current. With `docs: commit-pr`, each push to the default branch:
+
+1. builds the graph (the same step the comment uses, so the docs cost no second build);
+2. runs `code-intel docs --check`: when no page would change, it stops there and commits nothing;
+3. otherwise regenerates the pages into `docs-dir` (default `docs/code-intel`) and commits only that folder to
+   `docs-branch` (default `code-intel/docs`), rebuilt from the new commit and force-pushed;
+4. opens a pull request from that branch, or leaves the open one, which now shows the new pages.
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: write           # to push the docs branch
+  pull-requests: write
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: anantduggal/code-intel/.github/actions/code-intel-pr@main
+        with:
+          docs: commit-pr
+```
+
+For the action's token to open that pull request, the repository must allow it: Settings → Actions → General →
+"Allow GitHub Actions to create and approve pull requests". Without it the branch is still pushed and the step fails
+on the pull request. The docs branch belongs to the action: an edit pushed to it by hand is replaced on the next run.
+
+It never pushes to the default branch: a person merges the docs pull request. That merge changes no page, so the
+push it makes stops at the check, and docs never open a pull request about themselves. The pages are the ones
+`code-intel docs` writes: every line is copied from the code or computed from the graph. Off by default; this
+repository does not use it, because its site is built from the code on every push to `main`. Why it is built this
+way: [decision 0026](decisions/0026-committed-docs-pull-request.md).
 
 ## Locally
 
