@@ -106,8 +106,8 @@ def _extract_notion_content(notion: NotionClient, page_id: str) -> str:
     """
     try:
         page = _notion_get_page(notion, page_id)
-    except Exception:
-        logger.warning("Failed to retrieve Notion page %s", page_id)
+    except Exception as exc:  # noqa: BLE001 - best effort: a page that cannot be read adds no context
+        logger.warning("Failed to retrieve Notion page %s: %s", page_id, exc)
         return ""
 
     title = _extract_page_title(page)
@@ -129,8 +129,8 @@ def _extract_notion_content(notion: NotionClient, page_id: str) -> str:
                 if text.strip():
                     sections.append(text)
                     found_paragraph = True
-    except Exception:
-        logger.warning("Failed to extract blocks from Notion page %s", page_id)
+    except Exception as exc:  # noqa: BLE001 - best effort: keep the sections read so far
+        logger.warning("Failed to extract blocks from Notion page %s: %s", page_id, exc)
 
     content = "\n\n".join(sections)
     return _smart_truncate(content, _MAX_CONTENT_BYTES)
@@ -268,7 +268,7 @@ def enrich_with_notion_docs(
                 no_match += 1
                 logger.debug("No Notion page found for PR #%s: %s", pr_key, pr_title or linear_issue_id)
 
-        except Exception:
+        except Exception:  # noqa: BLE001 - one PR must not stop the batch; it is counted in `errors`
             logger.warning("Error processing PR #%s for Notion enrichment", pr_key, exc_info=True)
             errors += 1
 

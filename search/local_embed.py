@@ -137,7 +137,7 @@ def load_local_embedder(env: Mapping[str, str] | None = None) -> LocalEmbedder |
             local_files_only=env.get(DOWNLOAD_ENV, "") != "1",
             threads=threads,
         )
-    except Exception as exc:  # fastembed raises ValueError / OSError variants for a missing model
+    except Exception as exc:  # noqa: BLE001 - fastembed raises ValueError / OSError variants for a missing model
         logger.info("Local embeddings off: model %s not available locally (%s); run `code-intel models pull`",
                     spec.name, str(exc).splitlines()[0][:200])
         return None

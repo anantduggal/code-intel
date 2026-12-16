@@ -201,8 +201,8 @@ def _map_changed_files_to_symbols(adapter: KuzuAdapter, file_paths: list[str]) -
                 if sid not in seen:
                     seen.add(sid)
                     symbol_ids.append(sid)
-        except Exception:
-            # File may not exist in the graph (deleted, non-Python, etc.)
+        except Exception:  # noqa: BLE001 - a file missing from the graph (deleted, non-Python) has no symbols
+            logger.debug("No graph symbols for %s", file_path, exc_info=True)
             continue
 
     return symbol_ids[:50]

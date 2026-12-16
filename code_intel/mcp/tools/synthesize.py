@@ -51,8 +51,8 @@ def register_synthesize_tool(mcp: FastMCP, adapter: KuzuAdapter) -> None:
                 from code_intel.intent.store import IntentStore
 
                 intent_store = IntentStore()
-            except Exception:
-                logger.warning("IntentStore init failed, continuing without intent data")
+            except Exception as exc:  # noqa: BLE001 - optional store: synthesis runs without it
+                logger.warning("IntentStore init failed (%s), continuing without intent data", exc)
 
         repo_path = Path.cwd()
 
@@ -76,8 +76,8 @@ def register_synthesize_tool(mcp: FastMCP, adapter: KuzuAdapter) -> None:
         if os.getenv("PINECONE_API_KEY"):
             try:
                 feature_store = FeatureStore()
-            except Exception:
-                logger.warning("FeatureStore init failed, continuing without Pinecone")
+            except Exception as exc:  # noqa: BLE001 - optional store: the doc is still written locally
+                logger.warning("FeatureStore init failed (%s), continuing without Pinecone", exc)
 
         try:
             output_path = write_feature_doc(result, ctx, output_dir, index, feature_store)

@@ -59,7 +59,7 @@ def _truth(src: Path, symbols: list[tuple[str, str, str, int]]) -> dict[str, set
             continue
         try:
             refs = script.get_references(*hit, scope="project")
-        except Exception:  # noqa: BLE001 - Jedi raises internal errors on unusual code
+        except Exception:  # noqa: BLE001, S112 - Jedi raises internal errors on unusual code; skip that symbol
             continue
         files = set()
         for r in refs:
