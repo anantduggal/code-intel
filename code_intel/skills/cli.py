@@ -72,19 +72,21 @@ def register(cli: click.Group) -> None:
 
 
 def _add_skills_option(setup: click.Command, inner: Callable[..., Any]) -> None:
+    """Wrap ``setup``'s callback: with ``--skills``, install the pack first, then run setup unchanged."""
     setup.params.append(
         click.Option(
             ["--skills"],
             is_flag=True,
             default=False,
             help="Also install the code-intel skill pack (call sites, impact, localize, change, safe delete, why) and its "
-            "always-loaded index: .claude/skills + CLAUDE.md for Claude Code, .agents/skills + AGENTS.md or a "
-            "Cursor rule for the others",
+            "always-loaded index: .claude/skills + CLAUDE.md for Claude Code, .agents/skills + AGENTS.md for Codex, "
+            "Cursor and others",
         )
     )
 
     @functools.wraps(inner)
     def callback(*args: Any, skills: bool = False, **kwargs: Any) -> Any:
+        """``setup`` as before; with ``--skills``, the pack and its index first, and exit 1 if a file was refused."""
         refused = False
         if skills:
             from code_intel.skills.install import install_skills
@@ -96,7 +98,7 @@ def _add_skills_option(setup: click.Command, inner: Callable[..., Any]) -> None:
                 click.echo(("[dry-run] " if dry else "") + ch.line(repo.resolve()))
                 refused = refused or ch.action == "refused"
         result = inner(*args, **kwargs)  # the MCP registration and the rules block, as without --skills
-        if refused:
+        if refused:  # after setup ran, so one foreign file does not cost the user the rest of the install
             sys.exit(1)
         return result
 
