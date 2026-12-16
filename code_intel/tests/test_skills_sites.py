@@ -172,6 +172,13 @@ def test_cli_json_carries_callers_and_counts(shop: tuple[Path, Path]) -> None:
     assert data["callers"] == ["shop/api.py:handle"] and data["counts"]["calls-target"] == 1
 
 
+def test_cli_path_line_means_the_def_holding_that_line(shop: tuple[Path, Path]) -> None:
+    root, db = shop  # the skills tell agents to pass a call line on, to get its caller's own sites
+    run = CliRunner().invoke(cli, ["sites", "shop/cart.py:19", "--db", str(db), "--repo", str(root)])
+    assert run.exit_code == 0, run.output
+    assert run.output.startswith("sites of ") and "checkout" in run.output.splitlines()[0]
+
+
 def test_cli_name_mode_searches_a_word_with_no_graph_symbol(shop: tuple[Path, Path]) -> None:
     root, db = shop
     run = CliRunner().invoke(cli, ["sites", "--name", "items", "--db", str(db), "--repo", str(root)])
