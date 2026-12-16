@@ -306,12 +306,7 @@ class CallTracer:
                 self.macros_of_crate[item.module.crate.root][item.name].append(item)
         self.file_of = {id(item): nid.rsplit(":", 2)[0] for nid, item in st.items.items()}
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
-        # cfg twins (`#[cfg(unix)] fn f` + `#[cfg(windows)] fn f`): a call may reach either, so each gets the edge
-        groups: dict[tuple, list] = defaultdict(list)
-        for nid, item in st.items.items():  # cfg twins share a symbol; the plug-in suffixes the later ones `#line`
-            if item.kind in _CALLABLE:  # (the trait's arguments are in the id: From<u32> and From<String> differ)
-                groups[(_TWIN_SUFFIX.sub("", nid), item.self_text)].append(item)
-        self.twins = {id(i): g for g in groups.values() if len(g) > 1 for i in g}
+        self.twins = _twins(st)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
         # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs)
         self.refs: dict[str, set[str]] = defaultdict(set)
@@ -345,6 +340,7 @@ class CallTracer:
         scoped: list[tuple[int, Frame, dict]] = []  # bindings of closures, arms and loops, undone at their end
         cache: dict = {}
         base = frame
+        on_use = {"call": self.on_call, "macro": self.on_macro, "ref": self.on_ref}  # events that bind nothing
         for start, neg_end, name, node in events:
             while scoped and scoped[-1][0] <= start:
                 _end, fr, saved = scoped.pop()
@@ -363,17 +359,13 @@ class CallTracer:
             if caller is not None and (name == "body" or name == "macro"):
                 frame = self.push(caller, -neg_end, frame)
             if name == "mdef":
-                if spans is not None:  # not in a re-parsed token tree (its byte offsets are not the file's)
-                    self.on_macro_def(node, src, line0)
+                self.on_macro_def(node, src, line0, spans)
                 continue
             if frame is None:
                 continue
-            if name == "call":
-                self.on_call(node, src, line0, frame, cache)
-            elif name == "macro":
-                self.on_macro(node, src, line0, frame, cache)
-            elif name == "ref":
-                self.on_ref(node, src, frame)
+            handler = on_use.get(name)
+            if handler is not None:
+                handler(node, src, line0, frame, cache)
             elif name == "let":
                 pending.append((node.end_byte, node, frame))
             elif name == "letc":
@@ -468,7 +460,7 @@ class CallTracer:
         tree = self.p._grammar.parse(synthetic)
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
 
-    def on_ref(self, node, src: bytes, frame: Frame) -> None:
+    def on_ref(self, node, src: bytes, _line0: int, frame: Frame, _cache) -> None:
         """A function named as a value (`.map(Error::regex)`, `.or_else(default_fn)`): used, not called here."""
         if node.type == "identifier":
             name = _t(node, src)
@@ -483,12 +475,13 @@ class CallTracer:
             if target.node_id and target.node_id != caller:
                 self.refs[caller].add(target.node_id)
 
-    def on_macro_def(self, node, src: bytes, line0: int) -> None:
+    def on_macro_def(self, node, src: bytes, line0: int, spans) -> None:
         """Each rule's transcriber of a `macro_rules!`, walked as a body of the macro. ripgrep's `message!` calls
         `crate::messages::messages()`: nothing else does. Its calls are recorded as uses (dead_code_refs), not
         CALLS edges: rust-analyzer indexes no reference in a macro definition, and the expansion sites are where
-        the call happens."""
-        caller = self.macro_at.get((self.path, node.start_byte))
+        the call happens. A definition in a re-parsed token tree (no ``spans``) is skipped: its byte offsets are
+        not the file's."""
+        caller = self.macro_at.get((self.path, node.start_byte)) if spans is not None else None
         if caller is None or caller not in self.st.items:
             return
         for rule in node.named_children:
@@ -1610,6 +1603,17 @@ def _scope_end(let_condition) -> int:
     return let_condition.end_byte
 
 
+def _twins(st) -> dict[int, list]:
+    """cfg twins (`#[cfg(unix)] fn f` + `#[cfg(windows)] fn f`), by item id: a call may reach any of them, so each
+    gets the edge. Twins share a symbol, and the plug-in suffixes the later ones `#line`; a trait's arguments are in
+    the id, so `From<u32>` and `From<String>` impls are not twins."""
+    groups: dict[tuple, list] = defaultdict(list)
+    for nid, item in st.items.items():
+        if item.kind in _CALLABLE:
+            groups[(_TWIN_SUFFIX.sub("", nid), item.self_text)].append(item)
+    return {id(i): g for g in groups.values() if len(g) > 1 for i in g}
+
+
 def _t(node, src: bytes) -> str:
     return src[node.start_byte:node.end_byte].decode("utf-8", "replace")
 
@@ -1619,30 +1623,43 @@ def _transcriber(body: bytes) -> bytes:
     ``$( ... ),*`` -> its contents (the separator and the repetition operator dropped)."""
     out = bytearray()
     stack: list[bool] = []  # one entry per open paren: True for a `$(` repetition
-    i, n = 0, len(body)
-    while i < n:
-        c = body[i:i + 1]
-        if c == b"$" and body[i + 1:i + 2] == b"(":
-            stack.append(True)
-            out += b" "
-            i += 2
-            continue
-        if c == b"$":
-            m = re.match(rb"\$([A-Za-z_]\w*)", body[i:])
-            if m:
-                out += b"crate" if m.group(1) == b"crate" else b"__ci_" + m.group(1)
-                i += m.end()
-                continue
-        if c == b"(":
-            stack.append(False)
-        elif c == b")" and stack and stack.pop():  # the end of a `$(` repetition (a plain `)` is copied below)
-            out += b" "
-            m = re.match(rb"\s*[^\s*+?()\[\]{}]?\s*[*+?]", body[i + 1:])
-            i += 1 + (m.end() if m else 0)
-            continue
-        out += c
-        i += 1
+    i = 0
+    while i < len(body):
+        text, i = _transcribe_at(body, i, stack)
+        out += text
     return bytes(out)
+
+
+_PLAIN = re.compile(rb"[^$()]+")
+_METAVARIABLE = re.compile(rb"\$([A-Za-z_]\w*)")
+_REPETITION_END = re.compile(rb"\)\s*[^\s*+?()\[\]{}]?\s*[*+?]")  # `)`, an optional separator, `*` `+` or `?`
+
+
+def _transcribe_at(body: bytes, i: int, stack: list[bool]) -> tuple[bytes, int]:
+    """The text to write for the token at ``i`` of a transcriber, and where the next token starts."""
+    plain = _PLAIN.match(body, i)
+    if plain is not None:
+        return plain.group(), plain.end()
+    c = body[i : i + 1]
+    if c == b"$":
+        return _transcribe_dollar(body, i, stack)
+    if c == b"(":
+        stack.append(False)
+    elif stack and stack.pop():  # the `)` that ends a `$(` repetition (a plain `)` is copied)
+        end = _REPETITION_END.match(body, i)
+        return b" ", end.end() if end is not None else i + 1
+    return c, i + 1
+
+
+def _transcribe_dollar(body: bytes, i: int, stack: list[bool]) -> tuple[bytes, int]:
+    """``$(`` opens a repetition, ``$crate`` is the crate, ``$x`` a placeholder name; another ``$`` is copied."""
+    if body[i + 1 : i + 2] == b"(":
+        stack.append(True)
+        return b" ", i + 2
+    m = _METAVARIABLE.match(body, i)
+    if m is None:
+        return b"$", i + 1
+    return (b"crate" if m.group(1) == b"crate" else b"__ci_" + m.group(1)), m.end()
 
 
 def trace_calls(plugin, graph, st, ctx) -> dict[str, int]:
