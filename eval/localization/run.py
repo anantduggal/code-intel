@@ -64,8 +64,39 @@ def _git(*args: str | Path) -> None:
     subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
 
 
-def checkout_and_build(repos: Path, work: Path, repo: str, sha: str, timeout: float | None = None) -> tuple[Path, Path]:
-    """(index dir, source root) of ``repo`` at ``sha``: a detached worktree built once with ``code-intel build``.
+#: Languages ``code-intel build --repo`` does not parse in the repository itself yet: only in a ``--frontend``
+#: repository, mounted at MOUNT. Until the build parses every language it finds, such a task builds an empty stub
+#: as the repository and its checkout as the frontend, and its result paths drop MOUNT again.
+FRONTEND_LANGUAGES = frozenset({"tsjs", "typescript", "javascript"})
+MOUNT = "frontend/"
+
+
+def unmounted(node_id: str, root: Path) -> str:
+    """``node_id`` without the frontend MOUNT when that is the build's prefix, not a real directory: its path exists
+    in ``root`` only without it (a repository's own ``frontend/x.ts`` stays; mounted, it is ``frontend/frontend/x.ts``)."""
+    path = node_id.partition(":")[0]
+    if path.startswith(MOUNT) and not (root / path).exists() and (root / path[len(MOUNT) :]).exists():
+        return node_id[len(MOUNT) :]
+    return node_id
+
+
+def _build_command(src: Path, db: Path, frontend: bool) -> list[str]:
+    build = [sys.executable, "-m", "code_intel.cli", "build", "--db", str(db)]
+    if not frontend:
+        return [*build, "--repo", str(src)]
+    stub = src.parent / "stub"
+    if not (stub / ".git").exists():
+        stub.mkdir(parents=True, exist_ok=True)
+        _git("-C", stub, "init", "-q")
+        _git("-C", stub, "-c", "user.name=eval", "-c", "user.email=eval@localhost", "commit", "-q", "--allow-empty", "-m", "stub")
+    return [*build, "--repo", str(stub), "--frontend", str(src)]
+
+
+def checkout_and_build(
+    repos: Path, work: Path, repo: str, sha: str, timeout: float | None = None, frontend: bool = False
+) -> tuple[Path, Path]:
+    """(index dir, source root) of ``repo`` at ``sha``: a detached worktree built once with ``code-intel build``
+    (``frontend``: as the frontend of an empty stub, see FRONTEND_LANGUAGES).
 
     The graph database is deleted after the build. Scoring reads only the search indexes (and graph.pickle for a
     rebuild), and the database is the largest artifact: 47 of 128 MB on a Django build, which adds up over hundreds of
@@ -75,7 +106,7 @@ def checkout_and_build(repos: Path, work: Path, repo: str, sha: str, timeout: fl
     if not (src / ".code-intel" / "symbols.json").exists():
         if not src.exists():
             _git("-C", repos / repo.replace("/", "__"), "worktree", "add", "--detach", src, sha)
-        cmd = [sys.executable, "-m", "code_intel.cli", "build", "--repo", str(src), "--db", str(db)]
+        cmd = _build_command(src, db, frontend)
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         # search_manifest.json is the build's last search artifact. A crash after it, at interpreter exit (seen as
         # SIGSEGV with tqdm installed beside bm25s), leaves a complete index: say so and use it.
@@ -165,7 +196,8 @@ def run_tasks(args: argparse.Namespace, tasks: list[dict[str, Any]], sets: dict[
             if args.graphs is not None:
                 index_dir, src = index_from_graph(args.graphs, args.sources, args.work, sha, args.rebuild)
             else:
-                index_dir, src = checkout_and_build(args.repos, args.work, task["repo"], sha, args.build_timeout)
+                frontend = task.get("language") in FRONTEND_LANGUAGES
+                index_dir, src = checkout_and_build(args.repos, args.work, task["repo"], sha, args.build_timeout, frontend)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:  # no checkout or build: a counted miss
             print(f"{task['instance_id']}: {exc.cmd[:3]} failed: {exc.stderr!r:.300}", file=sys.stderr)
             results[task["instance_id"]] = TaskResult("build failed", metrics.Gold(), {}, BUILD_FAILED, [], 0.0)
@@ -175,6 +207,7 @@ def run_tasks(args: argparse.Namespace, tasks: list[dict[str, Any]], sets: dict[
         for name, value in sets.items():
             setattr(engine, name, value)
         ids, seconds = rank(engine, task["problem_statement"], args.mode)
+        ids = [unmounted(i, src) for i in ids]
         ranks = metrics.gold_ranks(gold, metrics.fold(ids))
         results[task["instance_id"]] = TaskResult(source, gold, ranks, metrics.task_metrics(ranks), ids[:20], seconds)
     return results

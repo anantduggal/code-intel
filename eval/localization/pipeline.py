@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import metrics
-from run import TOP_K, code_commit
+from run import TOP_K, code_commit, unmounted
 
 NAME = "code-intel-retrieval"
 #: The answer's length: the agents are asked for at most 10, and the scorer reads the first 10.
@@ -53,9 +53,10 @@ def candidates(repo: Path, issue: str, depth: int = TOP_K) -> list:
     return engine.search(issue, top_k=depth)
 
 
-def answer(results: list, size: int = ANSWER) -> list[str]:
-    """``path:Qualified.name`` of the first ``size`` functions, methods and classes, as the scorer folds them."""
-    return metrics.fold(r.node_id for r in results)["func"][:size]
+def answer(results: list, repo: Path, size: int = ANSWER) -> list[str]:
+    """``path:Qualified.name`` of the first ``size`` functions, methods and classes, as the scorer folds them, with
+    paths relative to ``repo`` (a TS/JS repository built as a ``--frontend`` has its paths mounted: see run.py)."""
+    return metrics.fold(unmounted(r.node_id, repo) for r in results)["func"][:size]
 
 
 def version() -> str:
@@ -83,7 +84,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arm", required=True, choices=("R",), help="R only: the re-rank arm is another pipeline")
     args = ap.parse_args(argv)
     issue = issue_text(Path(args.prompt_file).read_text())
-    ranked = answer(candidates(Path(args.repo), issue))
+    repo = Path(args.repo)
+    ranked = answer(candidates(repo, issue), repo)
     usage = {"model": None, "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
     Path(args.out).write_text(json.dumps({"answer": ranked, "llm_calls": 0, "usage": usage}))
     return 0
