@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -189,6 +190,32 @@ def test_a_task_whose_code_cannot_be_checked_out_counts_as_a_miss(tmp_path):
     result = json.loads(out.read_text())
     assert result["tasks"]["gone-1"]["gold_source"] == "build failed"
     assert result["summary"]["file@5"] == {"mean": 0.0, "hits": 0, "n": 1}
+
+
+def test_a_build_slower_than_its_timeout_counts_as_a_miss(tmp_path):
+    run = _load("run")
+    clone = tmp_path / "clones" / "example__tiny"
+    clone.mkdir(parents=True)
+    (clone / "tiny.py").write_text("def f():\n    return 1\n")
+    git = ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "tiny"]):
+        subprocess.run([*git, *args], check=True)
+    sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    tasks = tmp_path / "tasks.jsonl"
+    row = {
+        "instance_id": "slow-1",
+        "repo": "example/tiny",
+        "base_commit": sha,
+        "problem_statement": "f returns 1",
+        "edit_functions": ["tiny.py:f"],
+    }
+    tasks.write_text(json.dumps(row))
+    out = tmp_path / "result.json"
+    argv = ["--tasks", str(tasks), "--repos", str(tmp_path / "clones"), "--work", str(tmp_path / "work")]
+    assert run.main([*argv, "--build-timeout", "0.01", "--out", str(out)]) == 0  # no interpreter starts in 10 ms
+    result = json.loads(out.read_text())
+    assert result["tasks"]["slow-1"]["gold_source"] == "build failed"
+    assert result["summary"]["func@10"] == {"mean": 0.0, "hits": 0, "n": 1}
 
 
 _SHOP_ISSUE = (
