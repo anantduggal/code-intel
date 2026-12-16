@@ -65,6 +65,9 @@ FRAMEWORK_READ_FILE_RE = re.compile(
 # `_repr_mimebundle_` human-alive and oracle-dead before this rule.
 DUCK_PROTOCOL_RE = re.compile(r"^(_repr_\w+_|_ipython_\w+|_rich_\w*|__rich\w*__|_repr_html_|__getstate__|__setstate__|"
                               r"__reduce\w*__|__array\w*__|__dataframe__|__fspath__|__json__|__html__|__pt_repr__)$")
+# module-level names pytest looks up itself (markers, plugins, collection control); deleting one changes which tests
+# run or how, which a test run on another platform cannot see (rich's Windows-only pytestmark)
+PYTEST_MAGIC_NAMES = frozenset({"pytestmark", "pytest_plugins", "collect_ignore", "collect_ignore_glob"})
 IGNORED_PATH_RE = re.compile(r"^\.(github|gitlab|circleci|azure-pipelines)/|^\.pre-commit-config|^\.readthedocs")
 CHANGELOG_RE = re.compile(r"(^|/)(CHANGES|CHANGELOG|HISTORY|NEWS|RELEASE)[^/]*$", re.IGNORECASE)
 DOC_SUFFIXES = (".rst", ".md", ".txt", ".html")
@@ -536,7 +539,11 @@ class Workspace:
         proc = subprocess.run(["git", "grep", "-l", "-w", "-I", *sum((["-e", p] for p in pats), []), "--",
                                f"{self.fx.tests}/"], cwd=self.root, capture_output=True, text=True, errors="replace",
                               env=git_env())
-        files = sorted(f for f in proc.stdout.splitlines() if f.endswith(".py"))
+        files = sorted(f for f in proc.stdout.split("\n") if f.endswith(".py"))
+        # selection runs after the deletion, so the symbol's own file no longer names it: add it back when it is a
+        # test file (rich's tests/test_windows_renderer.py::pytestmark was graded by an unrelated file's tests)
+        own = [sym.file] if sym.file.startswith(f"{self.fx.tests}/") and Path(sym.file).name.startswith("test_") else []
+        files = own + [f for f in files if f not in own]
         if self.fx.runner == "django":
             labels = sorted({f.split("/")[1] for f in files if f.count("/") >= 2})
             return tuple(labels[:6])
@@ -609,7 +616,10 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
             and sym.name.endswith("__"):
         checks["dynamic"] = "skipped: dunder"
         return done("alive", f"dunder {sym.name} is called by the language", [f"{sym.file}:{sym.line}"])
-    if sym.kind == "method" and DUCK_PROTOCOL_RE.match(sym.name):
+    if sym.kind in ("constant", "variable") and sym.name in PYTEST_MAGIC_NAMES and "." not in sym.qualname:
+        checks["dynamic"] = "skipped: pytest reads it by name"
+        return done("alive", f"pytest reads module-level {sym.name} by name", [f"{sym.file}:{sym.line}"])
+    if sym.kind in ("method", "nested") and DUCK_PROTOCOL_RE.match(sym.name):
         checks["dynamic"] = "skipped: duck-typed protocol name"
         return done("unsure", f"{sym.name} is a protocol hook an outside framework looks up by name",
                     [f"{sym.file}:{sym.line}"])
@@ -666,6 +676,9 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
                 checks["tests_tail"] = tail
                 if new_fails:
                     test_failures = new_fails
+                elif re.search(r"\bno tests ran\b|^\s*\d+ skipped in\b", tail.strip().splitlines()[-1] if tail.strip()
+                               else "no tests ran"):
+                    static["unsure"].append(f"the selected tests did not run ({tail.strip()[-60:]})")
     finally:
         ws.restore()
 

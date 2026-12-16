@@ -52,6 +52,10 @@ def grade_repo(repo: str, tools: tuple[str, ...] = BASELINE_TOOLS, run_tests: bo
     samples: dict[tuple[str, str], list[str]] = {}
     flags_by_tool = {}
     for tool in tools:
+        if repo == "django" and tool in CODE_INTEL_TOOLS:
+            # a Django build is ~16 min of CPU; builds of that size run only at a 1-min load <= 20 (shared machine)
+            from eval.dead.planted import _wait_for_load
+            print(f"  load before {tool}: {_wait_for_load():.1f}", flush=True)
         flags = run_tool(tool, fx.checkout, tag, index)
         flags_by_tool[tool] = flags
         for tier in ("confirmed", "possibly"):
