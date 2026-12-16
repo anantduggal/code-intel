@@ -44,10 +44,15 @@ def _edge_row(e: Edge) -> int:
 
 @dataclass
 class StorageFingerprint:
-    """One hash per stored node row and per stored edge row (key ``(source, target, type)``)."""
+    """One hash per stored node row and per stored edge row (key ``(source, target, type)``), plus node names.
+
+    Names are kept apart because a neighbour's search header shows them: a name change under the same id
+    dirties the node's callers and callees even though no edge changed.
+    """
 
     nodes: dict[str, int] = field(default_factory=dict)
     edges: dict[EdgeKey, int] = field(default_factory=dict)
+    names: dict[str, str] = field(default_factory=dict)
 
 
 def _stored_edges(graph: KnowledgeGraph) -> dict[EdgeKey, Edge]:
@@ -69,7 +74,16 @@ def storage_fingerprint(graph: KnowledgeGraph) -> StorageFingerprint:
     return StorageFingerprint(
         nodes={n.id: _node_row(n) for n in graph.iter_nodes()},
         edges={k: _edge_row(e) for k, e in _stored_edges(graph).items()},
+        names={n.id: n.name for n in graph.iter_nodes()},
     )
+
+
+def _method_owner(node_id: str, kind: NodeKind | str, file_path: str | None) -> str | None:
+    """The Class whose body record skips this method's lines (search/text_repr.py's ``method_spans``)."""
+    if kind not in (NodeKind.METHOD, NodeKind.METHOD.value) or node_id.count(":") < 2:
+        return None
+    key = node_id.rsplit(":", 2)[1]
+    return f"{file_path}:{key.rsplit('.', 1)[0]}:{NodeKind.CLASS.value}" if "." in key else None
 
 
 @dataclass(frozen=True)
@@ -85,7 +99,7 @@ class StorageDelta:
     nodes_delete: tuple[str, ...] = ()
     edges_upsert: tuple[Edge, ...] = ()
     edges_delete: tuple[EdgeKey, ...] = ()
-    search_dirty: frozenset[str] = frozenset()
+    search_dirty: frozenset[str] = frozenset()  # writers needing graph order iterate graph.iter_nodes() filtered by it
     search_delete: frozenset[str] = frozenset()
     files_changed: tuple[str, ...] = ()
 
@@ -117,13 +131,19 @@ def compute_storage_delta(
     Returns the delta and the new fingerprint, which a resident watcher keeps as the next build's ``before``.
     """
     after_nodes: dict[str, int] = {}
+    after_names: dict[str, str] = {}
     nodes_upsert: list[Node] = []
+    renamed: set[str] = set()  # same id, new name
     by_file: dict[str, list[str]] = {}
     for n in graph.iter_nodes():
         h = _node_row(n)
         after_nodes[n.id] = h
+        after_names[n.id] = n.name
         if before.nodes.get(n.id) != h:
             nodes_upsert.append(n)
+            old_name = before.names.get(n.id)
+            if old_name is not None and old_name != n.name:
+                renamed.add(n.id)
         if n.file_path:
             by_file.setdefault(n.file_path, []).append(n.id)
     nodes_delete = tuple(sorted(before.nodes.keys() - after_nodes.keys()))
@@ -141,6 +161,17 @@ def compute_storage_delta(
         dirty.update((e.source_id, e.target_id))
     for s, t, _ in edges_delete:
         dirty.update((s, t))
+    for n in nodes_upsert:  # a class's body record skips its methods' lines
+        owner = _method_owner(n.id, n.kind, n.file_path)
+        if owner:
+            dirty.add(owner)
+    for node_id in nodes_delete:
+        owner = _method_owner(node_id, node_id.rsplit(":", 1)[-1], node_id.rsplit(":", 2)[0])
+        if owner:
+            dirty.add(owner)
+    if renamed:  # headers name the top callers and callees
+        dirty.update(t for (s, t, _) in stored if s in renamed)
+        dirty.update(s for (s, t, _) in stored if t in renamed)
     groups = {n.id for n in nodes_upsert if n.kind in (NodeKind.COMMUNITY, NodeKind.PROCESS)}
     groups.update(i for i in nodes_delete if i.endswith((f":{NodeKind.COMMUNITY.value}", f":{NodeKind.PROCESS.value}")))
     if groups:  # a member's body record names its community
@@ -159,4 +190,4 @@ def compute_storage_delta(
         search_delete=frozenset(nodes_delete),
         files_changed=files,
     )
-    return delta, StorageFingerprint(nodes=after_nodes, edges=after_edges)
+    return delta, StorageFingerprint(nodes=after_nodes, edges=after_edges, names=after_names)
