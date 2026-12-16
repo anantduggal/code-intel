@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterator
+from typing import Any
 
 import kuzu
 
@@ -37,8 +39,13 @@ def _open(db_path: str) -> kuzu.Database:
 
 
 def main(db_path: str) -> None:
-    db = _open(db_path)
-    conn = kuzu.Connection(db)
+    """Print one JSON row per symbol, and per import nothing reads, of the graph at *db_path*."""
+    conn = kuzu.Connection(_open(db_path))
+    for row in [*_symbol_rows(conn), *_import_rows(conn)]:
+        print(json.dumps(row))
+
+
+def _symbol_rows(conn: kuzu.Connection) -> Iterator[dict[str, Any]]:
     res = conn.execute(
         "MATCH (n:CodeNode) WHERE n.kind IN $kinds RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.metadata",
         {"kinds": list(SYMBOL_KINDS)},
@@ -47,23 +54,31 @@ def main(db_path: str) -> None:
     while res.has_next():
         nid, name, kind, file_path, start, end, meta = res.get_next()
         m = json.loads(meta) if meta else {}
-        qual = nid.rsplit(":", 2)[1] if nid.count(":") >= 2 else name
-        print(
-            json.dumps(
-                {
-                    "id": nid,
-                    "name": name,
-                    "kind": kind,
-                    "file": file_path,
-                    "qualname": qual,
-                    "start": start,
-                    "end": end,
-                    "status": m.get("dead_status", ""),
-                    "detail": m.get("dead_detail", ""),
-                    "reason": m.get("dead_reason") or m.get("alive_reason", ""),
-                }
-            )
-        )
+        yield {
+            "id": nid,
+            "name": name,
+            "kind": kind,
+            "file": file_path,
+            "qualname": nid.rsplit(":", 2)[1] if nid.count(":") >= 2 else name,
+            "start": start,
+            "end": end,
+            "status": m.get("dead_status", ""),
+            "detail": m.get("dead_detail", ""),
+            "reason": m.get("dead_reason") or m.get("alive_reason", ""),
+            "evidence": m.get("dead_evidence", ""),
+        }
+
+
+def _import_rows(conn: kuzu.Connection) -> Iterator[dict[str, Any]]:
+    """Imports nothing reads, from their File node (``dead_imports``: symbol, line, bound name, evidence); arms older
+    than that have none."""
+    res = conn.execute("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.metadata CONTAINS 'dead_imports' RETURN n.file_path, n.metadata")
+    assert not isinstance(res, list)
+    while res.has_next():
+        file_path, meta = res.get_next()
+        for symbol, line, bound, evidence in (json.loads(meta) if meta else {}).get("dead_imports") or []:
+            row = {"id": f"{file_path}:{bound}@{line}:Import", "name": symbol, "kind": "Import", "file": file_path}
+            yield row | {"qualname": bound, "start": line, "end": line, "status": "dead", "detail": "", "reason": evidence}
 
 
 if __name__ == "__main__":
