@@ -27,6 +27,7 @@ from pathlib import Path
 import kuzu
 
 from code_intel.db import open_database
+from code_intel.models import is_nested_def
 
 SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
 LABELS = Path(__file__).resolve().parent / "labels"
@@ -61,11 +62,15 @@ def main() -> None:
         "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' "
         "RETURN a.qualified_name, a.id, b.qualified_name, b.id, r.metadata"
     )
+    # callee -> [(caller qualified name, tier)] for callers that are nested defs (``outer.inner``)
+    nested_callers: dict[str, list[tuple[str, str]]] = {}
     while res.has_next():
         src, src_id, dst, dst_id, meta = res.get_next()
         tier = (json.loads(meta) if meta else {}).get("resolution_tier", "")
         # Labels name symbols by qualified name; module callers (File nodes) have none, so by node id.
         edges[(src or src_id, dst or dst_id)] = tier
+        if src and is_nested_def(src_id, src_id.rsplit(":", 1)[-1]):
+            nested_callers.setdefault(dst or dst_id, []).append((src, tier))
 
     out: dict[str, object] = {"repo": args.repo, "dead_symbols_now": dead_now}
 
@@ -95,6 +100,10 @@ def main() -> None:
         wrong_gone = 0
         for r in call_rows:
             tier = edges.get((r["caller"], r["callee"]))
+            if not tier and any(s.startswith(r["caller"] + ".") for s, _ in nested_callers.get(r["callee"], ())):
+                # The call sits in a def nested in the labelled caller: the edge now comes from that def (since
+                # 2026-12-16), so the labelled edge is kept, not gone.
+                tier = "moved to its nested def"
             fate[tier or "gone"] += 1
             if tier:
                 remaining.append(r)
