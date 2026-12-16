@@ -1027,39 +1027,7 @@ def languages(as_json: bool) -> None:
         state = "ok" if r["available"] else ("error: " + r["error"] if r["error"] else "grammar not installed")
         click.echo(f"{r['id']:12s} {r['maturity'] or '-':3s} {' '.join(r['extensions']) or '-':40s} {state:22s} {r['source']}")
 
-@cli.command()
-@click.option("--repo", default=".", show_default=True, type=click.Path(file_okay=False, path_type=Path),
-              help="Repository to set up (the agents start the server here)")
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph the server serves (from `code-intel build`)")
-@click.option("--agents", default="claude,codex,cursor", show_default=True,
-              help="Comma list from claude, codex, cursor")
-@click.option("--python", "python_exe", default=None, help="Interpreter that runs the server (default: this one)")
-@click.option("--dry-run", is_flag=True, default=False, help="Show what would change; write nothing")
-@click.option("--remove", is_flag=True, default=False, help="Take the server entries and the rules blocks out again")
-@click.option("--show-rules", is_flag=True, default=False, help="Also print the rules block")
-def setup(repo: Path, db: str, agents: str, python_exe: str | None, dry_run: bool, remove: bool, show_rules: bool) -> None:
-    """Connect this repository's graph to coding agents: register the MCP server and write the trigger rules.
-
-    Claude Code: .mcp.json + a managed block in CLAUDE.md. Codex: .codex/config.toml (trusted projects) + AGENTS.md.
-    Cursor: .cursor/mcp.json + .cursor/rules/code-intel.mdc. Idempotent; only the managed parts are ever rewritten.
-    """
-    from code_intel.agent.setup import run_setup
-
-    try:
-        changes, block = run_setup(repo, db, agents.split(","), python=python_exe, dry_run=dry_run, remove=remove)
-    except ValueError as e:
-        raise click.UsageError(str(e)) from e
-    root = repo.resolve()
-    for ch in changes:
-        click.echo(("[dry-run] " if dry_run else "") + ch.line(root))
-    db_path = Path(db) if Path(db).is_absolute() else root / db
-    if not remove and not db_path.exists():
-        click.echo(f"note: no graph at {db_path} yet; build it with: code-intel build --repo {root} --db {db}")
-    if show_rules and block:
-        click.echo("\n" + block, nl=False)
-    if any(ch.action == "refused" for ch in changes):
-        sys.exit(1)
-
+cli.add_command(__import__("code_intel.agent.setup_cli", fromlist=["setup"]).setup)  # `code-intel setup`
 
 def _register_graph_commands() -> None:
     """Add the commands for people (impact, callers, where, dead, diff-impact, pr, prepush): cli_graph/commands.py.

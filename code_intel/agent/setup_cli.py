@@ -1,0 +1,53 @@
+"""The ``code-intel setup`` command. It lives here and not inline in ``code_intel/cli.py``: cli.py registers it with
+one line, ``cli.add_command(...)``, so lanes that add commands do not edit the same lines."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import click
+
+DEFAULT_DB_PATH = ".code-intel/graph.db"  # the same default as `code-intel build`
+
+
+@click.command()
+@click.option("--repo", default=".", show_default=True, type=click.Path(file_okay=False, path_type=Path),
+              help="Repository to set up (the agents start the server here)")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph the server serves (from `code-intel build`)")
+@click.option("--agents", default="claude,codex,cursor", show_default=True,
+              help="Comma list from claude, codex, cursor")
+@click.option("--python", "python_exe", default=None, help="Interpreter that runs the server (default: this one)")
+@click.option("--dry-run", is_flag=True, default=False, help="Show what would change; write nothing")
+@click.option("--remove", is_flag=True, default=False, help="Take the server entries and the rules blocks out again")
+@click.option("--show-rules", is_flag=True, default=False, help="Also print the rules block")
+@click.option("--grep-hook", is_flag=True, default=False,
+              help="Claude Code: annotate every Grep result with the graph (enclosing symbol, resolved callee, callers)")
+@click.option("--no-mcp", is_flag=True, default=False, help="Leave MCP registrations and rules alone (with --grep-hook)")
+def setup(repo: Path, db: str, agents: str, python_exe: str | None, dry_run: bool, remove: bool, show_rules: bool,
+          grep_hook: bool, no_mcp: bool) -> None:
+    """Connect this repository's graph to coding agents: register the MCP server and write the trigger rules.
+
+    Claude Code: .mcp.json + a managed block in CLAUDE.md. Codex: .codex/config.toml (trusted projects) + AGENTS.md.
+    Cursor: .cursor/mcp.json + .cursor/rules/code-intel.mdc. Idempotent; only the managed parts are ever rewritten.
+    --grep-hook (opt-in): a Claude Code PostToolUse hook in .claude/settings.local.json that adds the graph's view of
+    each Grep hit (stdlib only, ~3 ms of work per Grep plus interpreter start).
+    """
+    from code_intel.agent.setup import run_setup
+
+    try:
+        changes, block = run_setup(repo, db, agents.split(","), python=python_exe, dry_run=dry_run, remove=remove,
+                                   grep_hook=grep_hook, no_mcp=no_mcp)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    root = repo.resolve()
+    for ch in changes:
+        click.echo(("[dry-run] " if dry_run else "") + ch.line(root))
+    db_path = Path(db) if Path(db).is_absolute() else root / db
+    if not remove and not db_path.exists():
+        click.echo(f"note: no graph at {db_path} yet; build it with: code-intel build --repo {root} --db {db}")
+    if show_rules and block:
+        click.echo("\n" + block, nl=False)
+    if any(ch.action == "refused" for ch in changes):
+        sys.exit(1)
+
