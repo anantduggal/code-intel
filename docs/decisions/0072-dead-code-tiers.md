@@ -15,7 +15,7 @@ The confirmed list mixed both kinds, and the second kind did most of the damage:
 - Mixing them is what made "confirmed" disagree with every other tool. vulture, Skylos, ruff and knip report only the
   first kind.
 - It is also where code-intel disagreed with a public, labelled dead-code benchmark (skylos-groundtruth, DEV rounds
-  py-2026-12 and py-2026-12-r2). Of the 106 symbols code-intel confirmed only through dead code, 104 are labelled
+  py-2026-12 and py-2026-12-r2). Of the 75 symbols code-intel finds dead only through dead code, 74 are labelled
   alive. The benchmark's rubric agrees with code-intel in principle: a reference from code that is itself clearly
   dead does not make an element alive, but only when the evidence shows that the referring code is dead. The
   labelers' evidence is a search for the name, which seldom shows that. Both kinds are dead. They differ in how
