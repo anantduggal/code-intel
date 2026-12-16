@@ -560,6 +560,12 @@ def cli() -> None:
     pass
 
 
+# Advanced graph tools (trace, span, ...) register themselves: code_intel/advanced/cli.py
+from code_intel.advanced.cli import register_cli as _register_advanced_cli  # noqa: E402
+
+_register_advanced_cli(cli)
+
+
 @cli.command()
 @click.option("--repo", default=".", show_default=True, help="Repository root path")
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Output KuzuDB path")

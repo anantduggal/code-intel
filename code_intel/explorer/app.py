@@ -30,6 +30,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.extras import MissingExtraError, has_module
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.envelope import Status, ref_error, tool_error
@@ -497,11 +498,14 @@ def register_tools(
         except Exception:
             logger.warning("Failed to initialize feature store -- query_feature skipped", exc_info=True)
 
+    # -- Advanced tools (trace, ...): opt-in via CODE_INTEL_TOOLS or [mcp] tools in .code-intel.toml --
+    advanced = register_advanced_tools(mcp, adapter, repo_path=repo_path, staleness_header=staleness_header)
+
     # -- Register resources --
     register_resources(mcp, adapter, repo_path or "", db_path)
 
     # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
-    prune_tools(mcp, enabled_tools())
+    prune_tools(mcp, enabled_tools() | set(advanced))
     compact_tools(mcp)
 
 
@@ -595,7 +599,7 @@ def create_mcp_server(
         allowed_hosts=allowed_hosts if allowed_hosts is not None else list(LOOPBACK_HOST_HEADERS),
         allowed_origins=allowed_origins if allowed_origins is not None else list(LOOPBACK_ORIGINS),
     )
-    served = enabled_tools()
+    served = enabled_tools() | set(enabled_advanced_tools(repo_path))
     if not _intent_tools_status()[0]:
         served = served - {"query_intent", "link_doc", "query_feature"}
     mcp = FastMCP(name=_MCP_NAME, instructions=surface_instructions(served), stateless_http=True, transport_security=transport_security)

@@ -17,6 +17,8 @@ import os
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from code_intel.advanced import ADVANCED_TOOLS
+
 logger = logging.getLogger(__name__)
 
 ENV_VAR = "CODE_INTEL_TOOLS"
@@ -38,6 +40,7 @@ OPTIONAL_TOOLS: tuple[str, ...] = (
     "query_intent",
     "link_doc",
     "query_feature",
+    *ADVANCED_TOOLS,  # trace, ...: code_intel/advanced (group name "advanced")
 )
 
 
@@ -51,6 +54,8 @@ def enabled_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
             out.update(CORE_TOOLS)
         elif name == "all":
             out.update(CORE_TOOLS + OPTIONAL_TOOLS)
+        elif name == "advanced":
+            out.update(ADVANCED_TOOLS)
         elif name in CORE_TOOLS or name in OPTIONAL_TOOLS:
             out.add(name)
         else:

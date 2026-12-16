@@ -1,4 +1,4 @@
-"""The tools a server registers, the surface lists and the README table agree, with and without optional vendors."""
+"""The tools a server registers, the surface lists and the docs agree, with and without optional vendors."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.advanced import ADVANCED_TOOLS
 from code_intel.mcp.surface import CORE_TOOLS, OPTIONAL_TOOLS
 from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
 
@@ -58,8 +59,16 @@ def test_vendor_tools_register_when_their_vendor_is_there(tmp_path, monkeypatch)
 
 
 def test_readme_documents_every_tool_and_no_others():
+    # The advanced tools (trace, span, ...) each have their own page, docs/<tool>.md, and the README may list them
+    # too. Only the docs lane edits the README, so a new advanced tool must not need a README change to pass.
     text = README.read_text()
     section = text[text.index("## MCP server"):]
     section = section[: section.index("\n## ", 4)]
     listed = set(re.findall(r"^\| `([a-z_]+)` \|", section, flags=re.M))
-    assert listed == set(CORE_TOOLS) | set(OPTIONAL_TOOLS)
+    assert set(CORE_TOOLS) | (set(OPTIONAL_TOOLS) - set(ADVANCED_TOOLS)) <= listed <= set(CORE_TOOLS) | set(OPTIONAL_TOOLS)
+
+
+def test_every_advanced_tool_has_a_docs_page():
+    docs = README.parent / "docs"
+    missing = [name for name in ADVANCED_TOOLS if not (docs / f"{name.replace('_', '-')}.md").is_file()]
+    assert not missing, f"advanced tools without a docs/<tool>.md page: {missing}"

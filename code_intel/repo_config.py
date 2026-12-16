@@ -48,6 +48,7 @@ _SECTION_KEYS: dict[str, frozenset[str]] = {
     "typescript": frozenset({"layers", "workspaces"}),
     "flags": frozenset({"providers"}),
     "api_clients": frozenset({"styles", "client_objects"}),
+    "mcp": frozenset({"tools"}),  # opt-in MCP tools by name or group (code_intel/advanced/mcp.py)
 }
 _REPO_KEYS = frozenset({"name", "path", "mount", "languages", "role", "display_name", "include", "exclude"})
 

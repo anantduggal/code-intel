@@ -1,0 +1,13 @@
+"""Advanced graph tools: questions the core tools do not answer in one call.
+
+Each tool is a core function (plain data in, plain data out), a formatter with a token budget, an MCP tool and a
+CLI command. They are opt-in on the MCP server (see ``code_intel.advanced.mcp``) so the default tool surface stays
+small; the CLI commands are always available.
+
+- ``trace``: the call paths from one symbol to another, shortest first.
+"""
+
+from __future__ import annotations
+
+#: Every advanced tool, in the order the server registers them.
+ADVANCED_TOOLS: tuple[str, ...] = ("trace",)

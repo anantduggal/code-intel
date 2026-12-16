@@ -1,0 +1,258 @@
+"""Turn what a person or an agent types into graph node ids.
+
+Accepted forms, tried in order:
+
+- a full node id, ``path:name:Kind`` (``shop/cart.py:Cart.total:Method``);
+- ``path:name`` (``shop/cart.py:checkout``) or ``path::name``;
+- a file path (``shop/cart.py``), which names the File node;
+- a qualified name, ``Class.method`` (``Cart.total``);
+- a bare name (``checkout``), exact first, then case-insensitive.
+
+A name can match several symbols. The candidates are ranked: production code before tests, functions and methods
+before classes and other kinds, shorter paths first. Callers decide what to do with more than one.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from code_intel.constants import NodeKind
+from code_intel.db import KuzuAdapter
+
+#: Kinds a person means when they type a symbol name (not processes, communities, folders or flags).
+SYMBOL_KINDS: tuple[str, ...] = (
+    NodeKind.FUNCTION.value,
+    NodeKind.METHOD.value,
+    NodeKind.CLASS.value,
+    NodeKind.INTERFACE.value,
+    NodeKind.COMPONENT.value,
+    NodeKind.HOOK.value,
+    NodeKind.ENDPOINT.value,
+    NodeKind.CONSTANT.value,
+    NodeKind.TYPE_ALIAS.value,
+    NodeKind.ENUM.value,
+    NodeKind.WORKFLOW.value,
+    NodeKind.ACTIVITY.value,
+    NodeKind.FILE.value,
+)
+_KIND_RANK = {k: i for i, k in enumerate(SYMBOL_KINDS)}
+_KINDS = frozenset(k.value for k in NodeKind)
+_NODE_COLUMNS = "n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test"
+#: Most candidates kept for one name.
+MAX_CANDIDATES = 8
+
+
+@dataclass(frozen=True)
+class NodeInfo:
+    id: str
+    name: str
+    kind: str
+    file_path: str
+    start_line: int | None
+    end_line: int | None
+    is_test: bool
+
+    @property
+    def qualified(self) -> str:
+        """``Class.method`` for a method, the plain name otherwise (taken from the id)."""
+        return qualified_name(self.id, self.file_path, self.name)
+
+    @property
+    def location(self) -> str:
+        return f"{self.file_path}:{self.start_line}" if self.start_line else self.file_path
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id, "name": self.qualified, "kind": self.kind, "file": self.file_path,
+            "line": self.start_line, "end_line": self.end_line, "is_test": self.is_test,
+        }
+
+
+@dataclass
+class Resolution:
+    """What a query resolved to: ranked candidates (possibly none)."""
+
+    query: str
+    candidates: list[NodeInfo] = field(default_factory=list)
+    total: int = 0  # matches before the cut at MAX_CANDIDATES
+    how: str = ""  # "id", "path:name", "file", "qualified", "name", "name (case-insensitive)", "nearest: ..."
+    suggestions: list[str] = field(default_factory=list)  # near-miss ids when nothing matched
+
+    @property
+    def found(self) -> bool:
+        return bool(self.candidates)
+
+    @property
+    def ambiguous(self) -> bool:
+        return self.total > 1
+
+    @property
+    def best(self) -> NodeInfo | None:
+        return self.candidates[0] if self.candidates else None
+
+
+def qualified_name(node_id: str, file_path: str | None, name: str) -> str:
+    """The middle part of a ``path:qualified:Kind`` id, or ``name`` when the id has another shape."""
+    left, _, kind = node_id.rpartition(":")
+    if kind in _KINDS and file_path and left.startswith(file_path + ":"):
+        return left[len(file_path) + 1 :] or name
+    return name
+
+
+def _row_to_info(row: list[Any]) -> NodeInfo:
+    start, end = row[4], row[5]
+    return NodeInfo(
+        id=row[0],
+        name=row[1] or "",
+        kind=row[2] or "",
+        file_path=row[3] or "",
+        start_line=int(start) if isinstance(start, (int, float)) and start == start else None,
+        end_line=int(end) if isinstance(end, (int, float)) and end == end else None,
+        is_test=bool(row[6]),
+    )
+
+
+def node_infos(adapter: KuzuAdapter, ids: list[str]) -> dict[str, NodeInfo]:
+    """Node rows for ``ids`` in one query."""
+    if not ids:
+        return {}
+    rows = adapter.query(f"MATCH (n:CodeNode) WHERE n.id IN $ids RETURN {_NODE_COLUMNS}", {"ids": list(ids)})
+    return {r[0]: _row_to_info(r) for r in rows}
+
+
+def _rank(info: NodeInfo) -> tuple[Any, ...]:
+    return (info.is_test, _KIND_RANK.get(info.kind, len(_KIND_RANK)), len(info.file_path), info.file_path,
+            info.start_line or 0)
+
+
+def _ranked(query: str, rows: list[list[Any]], how: str) -> Resolution:
+    infos = sorted({r[0]: _row_to_info(r) for r in rows}.values(), key=_rank)
+    return Resolution(query=query, candidates=infos[:MAX_CANDIDATES], total=len(infos), how=how)
+
+
+def _match(adapter: KuzuAdapter, where: str, params: dict[str, Any]) -> list[list[Any]]:
+    return adapter.query(
+        f"MATCH (n:CodeNode) WHERE ({where}) AND n.kind IN $kinds RETURN {_NODE_COLUMNS}",
+        {**params, "kinds": list(SYMBOL_KINDS)},
+    )
+
+
+def resolve(adapter: KuzuAdapter, query: str) -> Resolution:
+    """Resolve ``query`` to ranked graph nodes (see the module docstring for the accepted forms)."""
+    q = query.strip()
+    if not q:
+        return Resolution(query=query)
+
+    rows = adapter.query(f"MATCH (n:CodeNode) WHERE n.id = $id RETURN {_NODE_COLUMNS}", {"id": q})
+    if rows:
+        return _ranked(query, rows, "id")
+
+    # path:name or path::name (a path has a slash or an extension; a Kind suffix would have matched as an id)
+    if ":" in q:
+        path, _, name = q.replace("::", ":").rpartition(":")
+        if path and name and ("/" in path or "." in path.rsplit("/", 1)[-1]):
+            path = path.rstrip(":")
+            rows = _match(
+                adapter,
+                "(n.file_path = $path OR ends_with(n.file_path, $slash_path)) AND "
+                "(n.name = $name OR n.id CONTAINS $qual)",
+                {"path": path, "slash_path": "/" + path, "name": name, "qual": f":{name}:"},
+            )
+            if rows:
+                return _ranked(query, rows, "path:name")
+
+    # a file path
+    if "/" in q or "." in q.rsplit("/", 1)[-1]:
+        rows = adapter.query(
+            f"MATCH (n:CodeNode) WHERE n.kind = 'File' AND (n.file_path = $path OR ends_with(n.file_path, $slash)) "
+            f"RETURN {_NODE_COLUMNS}",
+            {"path": q.rstrip("/"), "slash": "/" + q.rstrip("/")},
+        )
+        if rows:
+            return _ranked(query, rows, "file")
+
+    # Class.method (or any dotted qualified name)
+    if "." in q:
+        rows = _match(adapter, "n.id CONTAINS $qual", {"qual": f":{q}:"})
+        if rows:
+            return _ranked(query, rows, "qualified")
+
+    rows = _match(adapter, "n.name = $name", {"name": q})
+    if rows:
+        return _ranked(query, rows, "name")
+    rows = _match(adapter, "lower(n.name) = $name", {"name": q.lower()})
+    if rows:
+        return _ranked(query, rows, "name (case-insensitive)")
+
+    # Not found. A dotted name whose last part names exactly one method is that method (``Command.main`` when
+    # only ``BaseCommand.main`` exists); anything else gets suggestions, never a guess.
+    tail = q.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+    if "." in q and tail:
+        rows = _match(adapter, "n.name = $name AND n.kind = 'Method'", {"name": tail})
+        if len(rows) == 1:
+            res = _ranked(query, rows, f"nearest: the only method named {tail}")
+            return res
+        if rows:
+            return Resolution(query=query, suggestions=sorted({r[0] for r in rows})[:5])
+    if len(tail) >= 3:
+        rows = _match(adapter, "lower(n.name) CONTAINS $part", {"part": tail.lower()})
+        return Resolution(query=query, suggestions=[c.id for c in _ranked(query, rows, "").candidates[:5]])
+    return Resolution(query=query)
+
+
+def members(adapter: KuzuAdapter, node: NodeInfo) -> list[str]:
+    """What a class or file stands for in a path: a class's methods; a file's symbols and their methods."""
+    if node.kind not in (NodeKind.CLASS.value, NodeKind.INTERFACE.value, NodeKind.FILE.value):
+        return []
+    out: list[str] = []
+    frontier = [node.id]
+    for _ in range(2 if node.kind == NodeKind.FILE.value else 1):
+        rows = adapter.query(
+            "MATCH (a:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
+            "RETURN m.id, m.kind",
+            {"ids": frontier},
+        )
+        out.extend(r[0] for r in rows)
+        frontier = [r[0] for r in rows if r[1] in (NodeKind.CLASS.value, NodeKind.INTERFACE.value)]
+        if not frontier:
+            break
+    return out
+
+
+def edge_line(metadata: Any) -> int | None:
+    """The call-site line recorded on a CALLS edge (``call_line`` / ``source_line``), if any."""
+    if not metadata:
+        return None
+    try:
+        meta = json.loads(metadata) if isinstance(metadata, str) else dict(metadata)
+    except (TypeError, ValueError):
+        return None
+    line = meta.get("call_line") or meta.get("source_line") or meta.get("line")
+    return int(line) if isinstance(line, (int, float)) else None
+
+
+def describe_candidates(res: Resolution, limit: int = 5) -> str:
+    """One line per candidate, for an ambiguity or a not-found note."""
+    return "\n".join(f"- `{c.id}` ({c.kind}, {c.location})" for c in res.candidates[:limit])
+
+
+def not_found_text(label: str, res: Resolution) -> str:
+    """What to say when ``res`` matched nothing: the accepted forms, and near misses when there are any."""
+    text = f"No symbol matches {label} `{res.query}`."
+    if res.suggestions:
+        return text + " Did you mean: " + ", ".join(f"`{s}`" for s in res.suggestions) + "?"
+    return text + " Try a name, `Class.method`, `path:name`, a file path or a node id (search finds candidates)."
+
+
+def resolution_note(label: str, res: Resolution) -> str:
+    """A one-line caveat when a query matched several symbols or only a near one; empty otherwise."""
+    if not res.found:
+        return ""
+    if res.how.startswith("nearest"):
+        return f"{label} `{res.query}` not found; using `{res.best.qualified}` ({res.how[len('nearest: '):]})."
+    if res.ambiguous:
+        more = f", first {len(res.candidates)} used" if res.total > len(res.candidates) else ""
+        return f"{label} `{res.query}` matched {res.total} symbols{more}; pass an id to pick one."
+    return ""
