@@ -11,11 +11,12 @@ import {
   fetchDegrees,
   fetchEdgesTouching,
   fetchNodeConnections,
+  fetchNodeInfo,
   useGraphData,
 } from "@/hooks/useGraphData";
 import { getRepoColor } from "@/lib/colors";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
-import type { CommunitySummary, GraphData, GraphEdge, GraphNode, NodeConnection, View } from "@/lib/types";
+import type { CommunitySummary, FocusRequest, GraphData, GraphEdge, GraphNode, NodeConnection, View } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilterPanel } from "./FilterPanel";
@@ -36,6 +37,8 @@ interface Props {
   onDrill: (communityId: string, name?: string) => void;
   initialNodeId: string | null;
   onSelectedNodeChange: (id: string | null) => void;
+  /** Select this node (from search); it is pulled into the view when it is not on screen. */
+  focusRequest?: FocusRequest | null;
 }
 
 /** Splice nodes/edges into live data, skipping ones already present. */
@@ -49,7 +52,7 @@ function mergeInto(d: GraphData, nodes: GraphNode[], edges: GraphEdge[]): GraphD
   return { ...d, nodes: [...d.nodes, ...freshNodes], edges: [...d.edges, ...freshEdges] };
 }
 
-export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeChange }: Props) {
+export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeChange, focusRequest }: Props) {
   const { data, loading, error, totalCount, totals, reload, setData } = useGraphData(view);
   const mode = view.kind;
   const [communities, setCommunities] = useState<CommunitySummary[]>([]);
@@ -83,11 +86,11 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     if (!data || framedRef.current) return;
     framedRef.current = true;
     const n = initialNodeId ? data.nodes.find((x) => x.id === initialNodeId) : undefined;
-    if (initialNodeId && !n) {
-      placeAndSelect({ id: initialNodeId, name: initialNodeId.split(":").slice(-2, -1)[0] ?? initialNodeId, kind: initialNodeId.split(":").pop() ?? "", file_path: initialNodeId.split(":")[0], type: "", direction: "in" }, null);
-    }
+    if (initialNodeId && !n) void placeById(initialNodeId);
     setCameraTarget(n ? computeNodeFocusTarget(n, []) : computeCameraTarget(data.nodes));
     if (n) select(n, false);
+    // A tiny community (an isolate) says little on its own: bring in the node's neighbours.
+    if (n && mode === "community" && data.nodes.length < 3) void expandNeighbors(n);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
 
@@ -255,6 +258,24 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     },
     [select, setData],
   );
+
+  /** Pull a node in by id (search hit, deep link) when it is not on screen. */
+  const placeById = useCallback(
+    async (id: string) => {
+      const info = await fetchNodeInfo(id).catch(() => null);
+      if (!info) return;
+      await placeAndSelect({ id, name: info.name, kind: info.kind, file_path: info.file_path, type: "", direction: "in" }, null);
+    },
+    [placeAndSelect],
+  );
+
+  useEffect(() => {
+    if (!focusRequest || !dataRef.current) return;
+    const n = dataRef.current.nodes.find((x) => x.id === focusRequest.id);
+    if (n) select(n);
+    else void placeById(focusRequest.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusRequest]);
 
   const navigateToConnection = useCallback((c: NodeConnection) => void placeAndSelect(c, selectedRef.current), [placeAndSelect]);
 

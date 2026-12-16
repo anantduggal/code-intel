@@ -25,12 +25,17 @@ nothing to build time or to the MCP tools.
 - **Node detail.** Click a node. The right panel lists its callers, callees, imports, type uses and subclasses
   (click one to jump to it, even when it is outside the view). It also shows the file and line, the docstring, the
   community and the dead-code status. Double-click a node to pull in its 1-hop neighbours.
+- **Search.** Press `/` or Cmd/Ctrl+K for the header search. It resolves a name through the server's search engine
+  (exact names first) and falls back to a plain name match when the graph has no search index. Arrow keys and Enter
+  pick a hit, and the explorer jumps into its community with the hit selected.
 - **Links.** The URL holds the view: `#/community/<id>?node=<symbol id>`. Back and forward work.
 
 ## How it reads the graph
 
 - The page sends `tools/call` requests to `POST /api/mcp`. Most are `cypher` queries, which pass the same read-only
   validator as the agent's `cypher` tool. The bridge caps each query at 1000 rows, so the page pages with `SKIP`.
+- The search box uses the bridge's `query` branch: the same engine as the agent's `query` tool, about 25 ms per
+  search on django.
 - No graph data leaves the machine, and the fonts are bundled: the page fetches nothing from third parties.
 - On django 5.1 (50k nodes, 135k edges) the galaxy loads in about 0.8 s. A community's first page takes about
   1.2 s, each further page about 0.3 s, and a node's detail panel about 50 ms.

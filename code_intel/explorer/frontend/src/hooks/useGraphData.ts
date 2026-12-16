@@ -1,6 +1,6 @@
 // The single data brain: the only module that talks to cypher(). Every view is laid out before it is returned.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { cypher, cypherAll, cypherString } from "@/api/rpc";
+import { callTool, cypher, cypherAll, cypherString } from "@/api/rpc";
 import { getRepoColor, lightenTowardWhite, regionsFor, stellarColor } from "@/lib/colors";
 import { computeLayout } from "@/lib/layout";
 import type {
@@ -11,6 +11,7 @@ import type {
   GraphTotals,
   NodeConnection,
   NodeInfo,
+  SearchHit,
   View,
 } from "@/lib/types";
 
@@ -301,6 +302,51 @@ export async function fetchDegrees(ids: string[]): Promise<Map<string, number>> 
 
 export function connectionNode(c: NodeConnection, degree = 0): GraphNode {
   return memberNode({ id: c.id, name: c.name, kind: c.kind, file_path: c.file_path, start_line: 0, degree });
+}
+
+/**
+ * Name resolution for the search box: the server's search engine (exact-name pinning + BM25) through the bridge's
+ * `query` branch; a cypher name match when the graph has no search index. Hits come back with their community.
+ */
+export async function searchSymbols(text: string, limit = 12): Promise<SearchHit[]> {
+  const q = text.trim();
+  if (!q) return [];
+  let ids: string[] = [];
+  try {
+    const hits = await callTool<{ node_id: string }[]>("query", { query: q, top_k: limit });
+    if (Array.isArray(hits)) ids = hits.map((h) => h.node_id);
+  } catch {
+    /* no search index: fall back to cypher */
+  }
+  if (ids.length === 0) {
+    const rows = await cypher<{ id: string }>(
+      `MATCH (n:CodeNode) WHERE lower(n.name) CONTAINS lower(${cypherString(q)}) ` +
+        `RETURN n.id AS id ORDER BY size(n.name), id LIMIT ${limit}`,
+    );
+    ids = rows.map((r) => r.id);
+  }
+  if (ids.length === 0) return [];
+  const rows = await cypher<{
+    id: string; name: string; kind: string; file_path: string; start_line: number | null; cid: string | null; cname: string | null;
+  }>(
+    `MATCH (n:CodeNode) WHERE n.id IN ${idList(ids)} OPTIONAL MATCH (n)-${MEMBER_OF}->(c:CodeNode) ` +
+      "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
+      "c.id AS cid, c.name AS cname",
+  );
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return ids.flatMap((id) => {
+    const r = byId.get(id);
+    if (!r) return [];
+    return [{
+      id: r.id,
+      name: r.name,
+      kind: r.kind,
+      file_path: r.file_path,
+      start_line: r.start_line,
+      communityId: r.kind === "Community" ? r.id : r.cid,
+      communityName: r.kind === "Community" ? r.name : r.cname,
+    }];
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

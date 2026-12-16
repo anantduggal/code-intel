@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronLeft } from "lucide-react";
 import { GraphWorkspace } from "@/components/GraphWorkspace";
+import { SearchBox } from "@/components/SearchBox";
 import { fetchCommunities } from "@/hooks/useGraphData";
 import { decodeHash, encodeHash } from "@/lib/hash";
-import type { View } from "@/lib/types";
+import type { FocusRequest, SearchHit, View } from "@/lib/types";
 
 export function App() {
   const initial = useRef(decodeHash(window.location.hash));
@@ -11,6 +12,7 @@ export function App() {
   const [nodeId, setNodeId] = useState<string | null>(initial.current.nodeId);
   const [communityName, setCommunityName] = useState<string | undefined>();
   const skipHashWrite = useRef(false);
+  const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
 
   // state -> hash
   useEffect(() => {
@@ -58,6 +60,21 @@ export function App() {
     setView({ kind: "galaxy" });
   }, []);
 
+  /** A search hit: drill to its community with it selected, or select it in place when it is already in view. */
+  const onPick = useCallback(
+    (h: SearchHit) => {
+      if (h.kind === "Community") return handleDrill(h.id, h.name);
+      const here = view.kind === "community" && view.communityId === h.communityId;
+      if (h.communityId && !here) {
+        setNodeId(h.id);
+        setView({ kind: "community", communityId: h.communityId, communityName: h.communityName ?? undefined });
+        return;
+      }
+      setFocusRequest({ id: h.id, nonce: Date.now() });
+    },
+    [view, handleDrill],
+  );
+
   const workspaceKey = view.kind === "community" ? view.communityId : "galaxy";
 
   return (
@@ -66,7 +83,7 @@ export function App() {
         <span className="status-dot size-2 rounded-full bg-green-300" />
         <span className="text-[13.5px] font-semibold tracking-tight">Code Intelligence</span>
         <span className="text-muted-foreground/50">/</span>
-        <nav className="flex min-w-0 items-center gap-1.5 text-[13px]">
+        <nav className="flex max-w-[30vw] min-w-0 items-center gap-1.5 text-[13px]">
           <button className={view.kind === "galaxy" ? "text-foreground" : "text-muted-foreground hover:text-foreground"} onClick={goGalaxy}>
             All Communities
           </button>
@@ -77,7 +94,9 @@ export function App() {
             </>
           )}
         </nav>
-        <div className="flex-1" />
+        <div className="flex flex-1 justify-center px-4">
+          <SearchBox onPick={onPick} />
+        </div>
         {view.kind === "community" && (
           <button className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-white/6 hover:text-foreground" onClick={goGalaxy}>
             <ChevronLeft className="size-3.5" /> Back to galaxy
@@ -91,6 +110,7 @@ export function App() {
           onDrill={handleDrill}
           initialNodeId={nodeId}
           onSelectedNodeChange={setNodeId}
+          focusRequest={focusRequest}
         />
       </main>
     </div>

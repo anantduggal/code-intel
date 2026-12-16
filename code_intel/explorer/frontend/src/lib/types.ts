@@ -69,3 +69,19 @@ export interface GraphTotals {
   edges: number;
   communities: number;
 }
+
+export interface SearchHit {
+  id: string;
+  name: string;
+  kind: string;
+  file_path: string;
+  start_line: number | null;
+  communityId: string | null;
+  communityName: string | null;
+}
+
+/** Ask the open view to select a node (bumping nonce re-asks for the same id). */
+export interface FocusRequest {
+  id: string;
+  nonce: number;
+}

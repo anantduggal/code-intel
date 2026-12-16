@@ -151,3 +151,29 @@ def test_explore_serves_the_explorer_with_the_bridge(db, monkeypatch):
     assert "opened" not in seen
     routes = {getattr(r, "path", "") for r in seen["app"].routes}
     assert {"/api/mcp", "/explorer"} <= routes
+
+
+def _tool(client: TestClient, name: str, arguments: dict) -> dict:
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    return client.post("/api/mcp", json=body).json()
+
+
+def test_search_box_queries(db):
+    """The search box asks the bridge's `query` branch first; with no search index it falls back to a cypher name
+    match, then resolves the hits with their community."""
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        no_index = _tool(client, "query", {"query": "cart", "top_k": 12})
+        text = no_index["result"]["content"][0]["text"]
+        with pytest.raises(json.JSONDecodeError):  # the frontend treats a non-JSON answer as "no engine"
+            json.loads(text)
+        hits = _rows(client, f"MATCH (n:CodeNode) WHERE lower(n.name) CONTAINS lower({_lit('Total')}) "
+                             "RETURN n.id AS id ORDER BY size(n.name), id LIMIT 12")
+        ids = [h["id"] for h in hits]
+        assert ids == ["shop/cart.py:cart_total:Function", "shop/orders.py:order_total:Function"]
+        resolved = _rows(client, f"MATCH (n:CodeNode) WHERE n.id IN [{', '.join(_lit(i) for i in ids)}] "
+                                 f"OPTIONAL MATCH (n)-{MEMBER_OF}->(c:CodeNode) RETURN n.id AS id, n.name AS name, "
+                                 "n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, c.id AS cid, c.name AS cname")
+        assert {r["id"]: r["cname"] for r in resolved} == {ids[0]: "shop/cart", ids[1]: "shop/orders"}
+        needle = _lit("it's")
+        quoted = _rows(client, f"MATCH (n:CodeNode) WHERE lower(n.name) CONTAINS lower({needle}) RETURN n.id AS id LIMIT 12")
+        assert quoted == [{"id": "shop/odd.py:it's_odd:Function"}]
