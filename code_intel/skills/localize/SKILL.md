@@ -26,9 +26,10 @@ behaviour the issue describes is produced. The graph walks those hops; reading c
    - a low-level helper: who uses it the way the issue describes (`code-intel sites <def>`);
    - never stop at a call site: open the function it calls before ranking the caller.
 4. **Confirm by reading** each candidate's body: would changing THIS code change the behaviour the issue reports?
-5. **Rank up to 10**, as `path:Qualified.name` (`Class.method`): the def whose body must change first; then the
-   other defs a fix would also touch (an override, a sibling method doing the same thing, the caller passing the
-   wrong value). Existing code only: a function the fix would add does not count.
+5. **Rank up to 10**, as `path:Qualified.name` (`Class.method`, Go `Type.Method`, Rust `Type.method`; a method
+   overloaded in its file adds its parameter types, `Counter.add(String)`): the def whose body must change first;
+   then the other defs a fix would also touch (an override, a sibling method doing the same thing, the caller passing
+   the wrong value). Existing code only: a function the fix would add does not count.
 
 ## Graph gap or real absence
 - `where` finds no definition: the name may be dynamic (a setting, a string key), in an unindexed language, or not
@@ -40,4 +41,4 @@ behaviour the issue describes is produced. The graph walks those hops; reading c
 ## Before you answer (gate)
 - [ ] Every identifier the issue names was located (or shown not to exist).
 - [ ] Top 1 was read and explains the reported behaviour.
-- [ ] Each candidate is a def that exists at this commit, written as `path:Qualified.name`.
+- [ ] Each candidate is a def that exists at this commit, written as `path:Qualified.name` (types if overloaded).
