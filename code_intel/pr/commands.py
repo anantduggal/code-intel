@@ -1,4 +1,4 @@
-"""``code-intel pr`` (the pull-request comment) and ``code-intel review`` (the same report, locally, before you push).
+"""``code-intel pr`` (the pull-request comment) and ``code-intel prepush`` (the same report, locally, before you push).
 
 ``pr`` reads the pull request from ``$GITHUB_EVENT_PATH`` (or ``--base``/``--head``), builds the diff report on the
 graph, renders the sticky comment and, with ``--post``, creates or edits it in place. Without ``--post`` it is a
@@ -92,10 +92,10 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
     In GitHub Actions it reads the pull request from the event; locally pass --base/--head (a dry run unless
     --post). The comment is sticky: each push edits the same comment.
     """
-    from code_intel.review.diff import DiffError
-    from code_intel.review.github import GitHub, GitHubError, read_event
-    from code_intel.review.markdown import MARKER, render_markdown
-    from code_intel.review.report import build_report
+    from code_intel.pr.diff import DiffError
+    from code_intel.pr.github import GitHub, GitHubError, read_event
+    from code_intel.pr.markdown import MARKER, render_markdown
+    from code_intel.pr.report import build_report
 
     event = None
     if event_path and Path(event_path).exists():
@@ -163,7 +163,7 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
         sys.exit(1)
 
 
-@click.command("review")
+@click.command("prepush")
 @click.option("--base", default=None, help="Compare against (default: origin's default branch, else main)")
 @click.option("--db", default=_DEFAULT_DB, show_default=True, help="Graph built at this checkout")
 @click.option("--repo", default=".", show_default=True, help="Repository root")
@@ -174,7 +174,7 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
 @click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
 @click.option("--fail-on", "fail_on", multiple=True, type=click.Choice(FAIL_ON), help="Exit 1 when the report has these")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
-def review(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown: bool, limit: int, depth: int,
+def prepush(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown: bool, limit: int, depth: int,
            fail_on: tuple[str, ...], as_json: bool) -> None:
     """Before you push: this branch against main, as the pull-request comment will show it.
 
@@ -182,9 +182,9 @@ def review(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown:
     pre-push hook with --fail-on removed-referenced.
     """
     from code_intel.cli_graph.render import Out, render_report
-    from code_intel.review.diff import DiffError
-    from code_intel.review.markdown import render_markdown
-    from code_intel.review.report import build_report
+    from code_intel.pr.diff import DiffError
+    from code_intel.pr.markdown import render_markdown
+    from code_intel.pr.report import build_report
 
     base = base or default_base(repo)
     merge_base = _git(repo, "merge-base", base, "HEAD")
@@ -202,7 +202,7 @@ def review(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown:
     if as_json:
         click.echo(json.dumps(report, indent=2, default=str))
     elif as_markdown:
-        click.echo(render_markdown(report, footer=f"code-intel review · {report['spec']}"))
+        click.echo(render_markdown(report, footer=f"code-intel prepush · {report['spec']}"))
     else:
         note = staleness_note(db, repo)
         if note:
@@ -214,4 +214,6 @@ def review(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown:
         sys.exit(1)
 
 
-COMMANDS = (pr, review)
+# `prepush`, not `review`: `code-intel review` is the code-review engine's command (ranked findings for a diff).
+# This is the pull-request comment's report, read locally before pushing; one name per job keeps both discoverable.
+COMMANDS = (pr, prepush)

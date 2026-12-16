@@ -1,6 +1,6 @@
 """One report for a diff: what changed, what it can break, and what to check before merging.
 
-It is the single source for ``code-intel diff-impact``, ``code-intel review`` and the pull-request comment, so the
+It is the single source for ``code-intel diff-impact``, ``code-intel prepush`` and the pull-request comment, so the
 three always agree. Input: a graph built at the diff's new side, plus the diff itself. Output: a JSON-ready dict.
 
 Sections:
@@ -28,7 +28,7 @@ from code_intel.cli_graph.queries import (
     sort_affected,
 )
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _is_test_path
-from code_intel.review.diff import (
+from code_intel.pr.diff import (
     FileDiff,
     line_in_diff,
     map_hunks_to_symbols,

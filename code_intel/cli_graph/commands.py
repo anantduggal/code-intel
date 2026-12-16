@@ -183,8 +183,8 @@ def diff_impact(spec: str | None, depth: int, limit: int, db: str, repo: str, as
     (working tree against HEAD). Build the graph at the diff's new side.
     """
     from code_intel.cli_graph.render import Out, render_report
-    from code_intel.review.diff import DiffError
-    from code_intel.review.report import build_report
+    from code_intel.pr.diff import DiffError
+    from code_intel.pr.report import build_report
 
     adapter = open_graph(db)
     try:
@@ -203,8 +203,8 @@ COMMANDS = (impact, callers, where, dead, diff_impact)
 
 
 def register(group: click.Group) -> None:
-    """Add the human graph commands, plus ``pr`` and ``review`` (code_intel/review), to the top-level CLI group."""
-    from code_intel.review.commands import COMMANDS as REVIEW_COMMANDS
+    """Add the human graph commands, plus ``pr`` and ``prepush`` (code_intel/pr), to the top-level CLI group."""
+    from code_intel.pr.commands import COMMANDS as REVIEW_COMMANDS
 
     for cmd in (*COMMANDS, *REVIEW_COMMANDS):
         if cmd.name not in group.commands:

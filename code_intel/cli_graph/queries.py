@@ -1,7 +1,7 @@
 """Data for the human CLI: plain dicts built on the MCP tool cores (impact BFS, dead-code query, diff mapping).
 
 Each function returns JSON-ready data; ``render.py`` turns it into terminal tables and ``--json`` prints it as is.
-Nothing here formats text, so the PR comment and ``code-intel review`` reuse the same numbers.
+Nothing here formats text, so the PR comment and ``code-intel prepush`` reuse the same numbers.
 """
 
 from __future__ import annotations

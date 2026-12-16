@@ -8,7 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.review.diff import FileDiff, map_hunks_to_symbols, parse_unified_diff
+from code_intel.pr.diff import FileDiff, map_hunks_to_symbols, parse_unified_diff
 from code_intel.tests.review_fixture import build_head_db, make_shop_pr_repo
 
 

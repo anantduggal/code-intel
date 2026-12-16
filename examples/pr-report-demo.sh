@@ -2,7 +2,7 @@
 # Local simulation of the pull-request report: no GitHub, no fork, no token.
 # Makes a throwaway repo with a `main` and a `feature` branch, builds the graph at the head, writes the
 # pull_request event GitHub would send, and runs `code-intel pr` as the Action does (a dry run: it prints the
-# sticky comment instead of posting it). Then `code-intel review`, the same report as a pre-push check.
+# sticky comment instead of posting it). Then `code-intel prepush`, the same report as a pre-push check.
 #
 #   bash examples/pr-report-demo.sh [workdir]
 set -euo pipefail
@@ -77,5 +77,5 @@ JSON
 echo "== code-intel pr --event event.json   (what the Action would post on PR #42)"
 GITHUB_EVENT_PATH="$work/event.json" code-intel pr --db .code-intel/graph.db --note "local simulation" || true
 echo
-echo "== code-intel review --fail-on removed-referenced   (the same report, before you push)"
-code-intel review --db .code-intel/graph.db --fail-on removed-referenced || echo "(exit $?: the pre-push gate caught it)"
+echo "== code-intel prepush --fail-on removed-referenced   (the same report, before you push)"
+code-intel prepush --db .code-intel/graph.db --fail-on removed-referenced || echo "(exit $?: the pre-push gate caught it)"

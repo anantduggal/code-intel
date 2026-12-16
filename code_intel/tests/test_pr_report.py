@@ -13,7 +13,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.review.markdown import MARKER
+from code_intel.pr.markdown import MARKER
 from code_intel.tests.review_fixture import build_head_db, git, make_shop_pr_repo
 
 
@@ -73,11 +73,11 @@ def write_event(tmp_path, root, *, head_repo: str = "octo/shop"):
 def invoke_pr(shop, event, fake: FakeGitHub | None, monkeypatch, *extra: str, env: dict | None = None):
     root, db = shop
     if fake is not None:
-        monkeypatch.setattr("code_intel.review.commands._transport", lambda: httpx.MockTransport(fake.handler))
+        monkeypatch.setattr("code_intel.pr.commands._transport", lambda: httpx.MockTransport(fake.handler))
     else:
         def _no_network():
             raise AssertionError("a dry run must not reach GitHub")
-        monkeypatch.setattr("code_intel.review.commands._transport", _no_network)
+        monkeypatch.setattr("code_intel.pr.commands._transport", _no_network)
     return CliRunner().invoke(
         cli, ["pr", "--event", str(event), "--db", str(db), "--repo", str(root), *extra],
         env={"GITHUB_TOKEN": "t0ken", "GITHUB_API_URL": "https://api.github.test", "GITHUB_STEP_SUMMARY": "",
@@ -144,23 +144,23 @@ def test_pr_json_and_local_base_head_without_an_event(shop, monkeypatch):
     assert {c["name"] for c in report["changed"]} == {"price_of", "legacy_discount"}
 
 
-def test_review_compares_the_branch_with_main(shop):
+def test_prepush_compares_the_branch_with_main(shop):
     root, db = shop
-    res = CliRunner().invoke(cli, ["review", "--db", str(db), "--repo", str(root), "--json"], catch_exceptions=False)
+    res = CliRunner().invoke(cli, ["prepush", "--db", str(db), "--repo", str(root), "--json"], catch_exceptions=False)
     assert res.exit_code == 0, res.output
     report = json.loads(res.output)
     assert report["spec"].startswith("main...HEAD")
     assert {c["name"] for c in report["changed"]} == {"price_of", "legacy_discount"}
-    md = CliRunner().invoke(cli, ["review", "--db", str(db), "--repo", str(root), "--markdown"], catch_exceptions=False)
+    md = CliRunner().invoke(cli, ["prepush", "--db", str(db), "--repo", str(root), "--markdown"], catch_exceptions=False)
     assert MARKER in md.output and "Suggested tests" in md.output
-    gate = CliRunner().invoke(cli, ["review", "--db", str(db), "--repo", str(root), "--fail-on", "new-dead"])
+    gate = CliRunner().invoke(cli, ["prepush", "--db", str(db), "--repo", str(root), "--fail-on", "new-dead"])
     assert gate.exit_code == 1
 
 
 def test_removed_symbol_still_referenced_is_reported(tmp_path):
     """A deleted function whose name another file still reads: the head graph has no node for it, the diff does."""
     from code_intel.db import KuzuAdapter
-    from code_intel.review.report import build_report
+    from code_intel.pr.report import build_report
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
     from code_intel.tests.review_fixture import BASE_FILES
     from code_intel.tests.review_fixture import git as g

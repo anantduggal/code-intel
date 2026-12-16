@@ -1,4 +1,4 @@
-"""The diff report as GitHub-flavoured markdown: the sticky pull-request comment (and ``code-intel review --markdown``).
+"""The diff report as GitHub-flavoured markdown: the sticky pull-request comment (and ``code-intel prepush --markdown``).
 
 The comment starts with a hidden marker so each push finds and edits the same comment instead of adding one.
 Locations link to the head commit when the repository and sha are known. The body stays under GitHub's 65,536

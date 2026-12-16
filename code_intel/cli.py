@@ -1261,7 +1261,7 @@ def setup(repo: Path, db: str, agents: str, python_exe: str | None, dry_run: boo
 
 
 def _register_graph_commands() -> None:
-    """Add the commands for people (impact, callers, where, dead, diff-impact, pr, review): cli_graph/commands.py.
+    """Add the commands for people (impact, callers, where, dead, diff-impact, pr, prepush): cli_graph/commands.py.
 
     In a function so the import sits after every @cli.command without an E402 noqa, and so those modules load
     only once the core CLI exists (they import nothing from here).
