@@ -166,6 +166,12 @@ class TaskResult:
     seconds: float
 
 
+def constructors_as_class(task: dict[str, Any]) -> bool:
+    """LocAgent's sets write a constructor's gold as its class (``Form``). The multi-language sets, whose rows carry a
+    ``language``, write it as the method it is (``Form.__init__``, their rule A11R-2), so a class is not its constructor."""
+    return "language" not in task
+
+
 def task_gold(task: dict[str, Any], index_dir: Path) -> tuple[metrics.Gold, str]:
     """The set's own gold when it has one, else the gold derived from the task's patch.
 
@@ -174,7 +180,7 @@ def task_gold(task: dict[str, Any], index_dir: Path) -> tuple[metrics.Gold, str]
     edit_functions, gold_files = list(task.get("edit_functions") or []), list(task.get("gold_files") or [])
     if not (edit_functions or gold_files):
         return metrics.gold_from_patch(task.get("patch") or "", definitions_from(index_dir)), "patch"
-    gold = metrics.gold_from_edit_functions(edit_functions)
+    gold = metrics.gold_from_edit_functions(edit_functions, constructors_as_class(task))
     gold.files = list(dict.fromkeys([*gold.files, *gold_files]))
     return gold, "edit_functions"
 
@@ -213,7 +219,7 @@ def run_tasks(args: argparse.Namespace, tasks: list[dict[str, Any]], sets: dict[
             setattr(engine, name, value)
         ids, seconds = rank(engine, task["problem_statement"], args.mode)
         ids = [unmounted(i, src) for i in ids]
-        ranks = metrics.gold_ranks(gold, metrics.fold(ids))
+        ranks = metrics.gold_ranks(gold, metrics.fold(ids, constructors_as_class(task)))
         results[task["instance_id"]] = TaskResult(source, gold, ranks, metrics.task_metrics(ranks), ids[:20], seconds)
     return results
 

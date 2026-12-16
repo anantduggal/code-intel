@@ -52,6 +52,13 @@ def test_fold_keeps_first_occurrence_and_folds_constructors():
     assert ranked["func"] == ["a/x.py:C", "a/y.py:f", "a/x.py:C.run"]
 
 
+def test_multi_language_golds_keep_a_constructor_apart_from_its_class():
+    gold = metrics.gold_from_edit_functions(["a/x.py:C.__init__", "a/x.py:C"], constructors_as_class=False)
+    assert gold.funcs == ["a/x.py:C.__init__", "a/x.py:C"]
+    ranked = metrics.fold(["a/x.py:C:Class", "a/x.py:C.__init__:Method"], constructors_as_class=False)
+    assert ranked["func"] == ["a/x.py:C", "a/x.py:C.__init__"]
+
+
 def test_fold_writes_rust_trait_impls_and_containers_as_the_golds_do():
     ranked = metrics.fold(
         [
@@ -59,6 +66,9 @@ def test_fold_writes_rust_trait_impls_and_containers_as_the_golds_do():
             "src/lib.rs:<Foo<T> as a::Trait<U>>.m:Method",
             "src/lib.rs:Fill:Interface",
             "src/kind.rs:Kind:Enum",
+            "web/ui.tsx:useCounter:Hook",
+            "web/ui.tsx:Button:Component",
+            "web/ui.tsx:Size:TypeAlias",  # no gold entity
             "src/lib.rs:ArrayVec.push:Method",
         ]
     )
@@ -67,9 +77,18 @@ def test_fold_writes_rust_trait_impls_and_containers_as_the_golds_do():
         "src/lib.rs:Foo.m",
         "src/lib.rs:Fill",
         "src/kind.rs:Kind",
+        "web/ui.tsx:useCounter",
+        "web/ui.tsx:Button",
         "src/lib.rs:ArrayVec.push",
     ]
-    assert ranked["module"] == ["src/lib.rs:ArrayVec", "src/lib.rs:Foo", "src/lib.rs:Fill", "src/kind.rs:Kind"]
+    assert ranked["module"] == [
+        "src/lib.rs:ArrayVec",
+        "src/lib.rs:Foo",
+        "src/lib.rs:Fill",
+        "src/kind.rs:Kind",
+        "web/ui.tsx:useCounter",
+        "web/ui.tsx:Button",
+    ]
 
 
 def test_acc_at_k_needs_min_gold_k_hits_and_skips_an_empty_gold():
@@ -305,7 +324,7 @@ def test_the_retrieval_pipeline_answers_folded_functions_with_no_llm_call(tmp_pa
     assert not any(doc["usage"][k] for k in ("input_tokens", "cached_input_tokens", "output_tokens"))
     assert doc["answer"][0] == "shop/orders.py:OrderService.cancel"
     assert len(doc["answer"]) <= pipeline.ANSWER
-    assert all(":" in item and not item.endswith(".__init__") for item in doc["answer"])
+    assert all(":" in item for item in doc["answer"])
     assert pipeline.main(["--version"]) == 0
     assert len(capsys.readouterr().out.strip().splitlines()) == 1
     with pytest.raises(SystemExit):  # the re-rank arm is another pipeline
