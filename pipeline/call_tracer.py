@@ -121,6 +121,10 @@ def trace_calls(
         if edge is not None:
             graph.add_edge(edge)
 
+    dispatched = _add_override_dispatch(graph, classes, class_method_index)
+
+    logger.info(
+        "Override dispatch: %d edges", dispatched)
     logger.info(
         "Call tracing complete: %d calls extracted, %d resolved (same_file=%d, import_resolved=%d, receiver_method=%d, global_fuzzy=%d), %d recursive self-calls, %d bare names bound locally or to an external import, %d skipped",
         stats.total,
@@ -135,6 +139,68 @@ def trace_calls(
     )
 
     return graph
+
+
+_DISPATCH_TIER = "override_dispatch"
+
+
+def _add_override_dispatch(
+    graph: KnowledgeGraph,
+    classes: _ClassResolver,
+    class_method_index: dict[tuple[str, str], str],
+) -> int:
+    """A call bound to ``B.m`` on a receiver whose type is declared as C (``self`` in C, ``x: C``) also reaches
+    every in-repo override of ``m`` in C's descendants: one ``override_dispatch`` CALLS edge each (confidence 0.6).
+
+    Whole-graph and idempotent: old dispatch edges are dropped and derived again from the marked edges
+    (``dispatch_from``) and the current class hierarchy, so an override added in a file the caller's file never
+    references is picked up by an incremental build too. Dunders never dispatch.
+    """
+    graph.remove_edges(
+        [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == _DISPATCH_TIER]
+    )
+    children: dict[str, set[str]] = {}
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.CLASS:
+            for base in classes._bases(node.id):
+                children.setdefault(base, set()).add(node.id)
+    descendants: dict[str, list[str]] = {}
+
+    def below(class_id: str) -> list[str]:
+        if class_id not in descendants:
+            out, seen, stack = [], {class_id}, [class_id]
+            while stack:
+                for child in sorted(children.get(stack.pop(), ())):
+                    if child not in seen:
+                        seen.add(child)
+                        out.append(child)
+                        stack.append(child)
+            descendants[class_id] = out
+        return descendants[class_id]
+
+    added: list[Edge] = []
+    seen_edges: set[tuple[str, str, int]] = set()
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        meta = edge.metadata or {}
+        origin = meta.get("dispatch_from")
+        if not origin:
+            continue
+        name = edge.target_id.rsplit(":", 2)[1].rsplit(".", 1)[-1]
+        if name.startswith("__") and name.endswith("__"):
+            continue
+        for sub in below(origin):
+            override = class_method_index.get((sub, name))
+            key = (edge.source_id, override or "", meta.get("call_line") or 0)
+            if override is None or override == edge.target_id or key in seen_edges:
+                continue
+            seen_edges.add(key)
+            extra = {k: v for k, v in meta.items() if k != "dispatch_from"}
+            extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=edge.target_id)
+            added.append(Edge(source_id=edge.source_id, target_id=override, type=EdgeType.CALLS,
+                              confidence=0.6, metadata=extra))
+    for edge in added:
+        graph.add_edge(edge)
+    return len(added)
 
 
 # ---------------------------------------------------------------------------
@@ -705,7 +771,7 @@ def _collect_receiver_hints(
             elif outer is not None and target in outer:
                 found = outer[target]
             else:
-                return ("annotation", target)  # bound nowhere here: a class alias (``_Cart = Cart``)
+                return ("classref", target)  # bound nowhere here: a class alias (``_Cart = Cart``)
             return deref(found, depth + 1) if found is not None and depth < 4 else None
         if hint[0] == "one_of":
             parts = [deref(_unpack(x), depth + 1) for x in hint[1].split(_SEP)]
@@ -877,6 +943,8 @@ class _ClassResolver:
         if how == "annotation":
             if ctx_class is not None and text.strip("'\"") in _SELF_TYPES:
                 return ctx_class
+            return self.class_ref(text, file_path)
+        if how == "classref":  # the class object itself (``_Cart = Cart``)
             return self.class_ref(text, file_path)
         if how in ("constructor", "call_attr"):
             cls_id, fn, owner = self._callee(how, text, file_path, ctx_class, scope, depth)
@@ -1546,7 +1614,7 @@ def _resolve_tier3(
                 target_id=method_id,
                 type=EdgeType.CALLS,
                 confidence=0.8,
-                metadata=_build_edge_metadata(call, "receiver_method"),
+                metadata={**_build_edge_metadata(call, "receiver_method"), "dispatch_from": call.enclosing_class_id},
             )
 
     # super().method() -- the bases of the enclosing class
@@ -1577,12 +1645,16 @@ def _resolve_tier3(
         if resolved_class_id is not None:
             method_id = classes.lookup(resolved_class_id, method_name)
             if method_id is not None:
+                meta = _build_edge_metadata(call, "receiver_method")
+                raw, _ = classes.attr_hint(call.enclosing_class_id, attr_name)
+                if raw is None or (raw[0] == "annotation" and not _is_type_of(raw[1])):
+                    meta["dispatch_from"] = resolved_class_id  # a declared attribute type, not an exact one
                 return Edge(
                     source_id=call.caller_node_id,
                     target_id=method_id,
                     type=EdgeType.CALLS,
                     confidence=0.8,
-                    metadata=_build_edge_metadata(call, "receiver_method"),
+                    metadata=meta,
                 )
 
     # x.method() where the local x has a known type (annotation, constructor, factory)
@@ -1593,12 +1665,15 @@ def _resolve_tier3(
         if class_id is not None:
             method_id = classes.lookup(class_id, call.call_name)
             if method_id is not None:
+                meta = _build_edge_metadata(call, "receiver_method")
+                if call.receiver_hint[0] == "annotation":  # declared (x: T, except T as x): may be a subclass
+                    meta["dispatch_from"] = class_id
                 return Edge(
                     source_id=call.caller_node_id,
                     target_id=method_id,
                     type=EdgeType.CALLS,
                     confidence=0.8,
-                    metadata=_build_edge_metadata(call, "receiver_method"),
+                    metadata=meta,
                 )
 
     return None

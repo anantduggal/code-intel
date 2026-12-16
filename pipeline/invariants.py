@@ -24,7 +24,9 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 
 # "scip": an edge an external compiler-grade index resolved (precise mode, `code-intel build --scip`; code_intel/scip)
-CALL_RESOLUTION_TIERS = frozenset({"same_file", "import_resolved", "receiver_method", "global_fuzzy", "scip"})
+CALL_RESOLUTION_TIERS = frozenset(
+    {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip"}
+)
 
 # Node kinds that are not tied to a source file.
 _FILELESS_KINDS = frozenset(
