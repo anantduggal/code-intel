@@ -1,4 +1,5 @@
-"""Just enough of the GitHub REST API for the pull-request report: read the event, upsert one comment, post a review.
+"""Just enough of the GitHub API for the pull-request report: read the event, upsert one comment, post a review, and
+(GraphQL, the only API that has them) read, resolve and reopen the review's threads.
 
 Uses httpx (a core dependency). ``transport`` lets tests swap in ``httpx.MockTransport``; nothing here runs unless a
 command is asked to post.
@@ -15,6 +16,25 @@ from typing import Any
 import httpx
 
 DEFAULT_API = "https://api.github.com"
+
+#: A pull request's review threads, each with its comments in order (the first is the one that opened the thread).
+_THREADS = """
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id isResolved comments(first: 100) { nodes { databaseId body } } }
+      }
+    }
+  }
+}"""
+
+
+def graphql_url(api_url: str) -> str:
+    """The GraphQL endpoint next to a REST root: api.github.com/graphql, or <host>/api/graphql on GitHub Enterprise."""
+    api = api_url.rstrip("/")
+    return api[: -len("/v3")] + "/graphql" if api.endswith("/api/v3") else api + "/graphql"
 
 
 class GitHubError(RuntimeError):
@@ -60,8 +80,10 @@ class GitHub:
     def __init__(self, token: str, repo: str, api_url: str | None = None, transport: httpx.BaseTransport | None = None,
                  timeout: float = 30.0) -> None:
         self.repo = repo
+        api = (api_url or os.environ.get("GITHUB_API_URL") or DEFAULT_API).rstrip("/")
+        self._graphql = os.environ.get("GITHUB_GRAPHQL_URL") or graphql_url(api)
         self._client = httpx.Client(
-            base_url=(api_url or os.environ.get("GITHUB_API_URL") or DEFAULT_API).rstrip("/"),
+            base_url=api,
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "code-intel-pr"},
             timeout=timeout, transport=transport,
@@ -121,6 +143,41 @@ class GitHub:
     def list_review_comments(self, number: int) -> list[dict[str, Any]]:
         """Every inline review comment on the pull request (paginated)."""
         return self._paged(f"/repos/{self.repo}/pulls/{number}/comments")
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        """Run a GraphQL query or mutation; GitHub reports its errors in the body of a 200, raised here."""
+        data = self._request("POST", self._graphql, json={"query": query, "variables": variables}) or {}
+        if data.get("errors"):
+            raise GitHubError(200, "; ".join(str(e.get("message", e)) for e in data["errors"]))
+        return data.get("data") or {}
+
+    def review_threads(self, number: int) -> list[dict[str, Any]]:
+        """Every review thread on the pull request: ``id``, ``resolved``, ``comment_id`` (the REST id of its first
+        comment, which replies attach to) and ``bodies`` (every comment's text, in order)."""
+        owner, name = self.repo.split("/", 1)
+        out: list[dict[str, Any]] = []
+        after = None
+        while True:
+            data = self.graphql(_THREADS, {"owner": owner, "name": name, "number": number, "after": after})
+            conn = data["repository"]["pullRequest"]["reviewThreads"]
+            for n in conn["nodes"]:
+                comments = n["comments"]["nodes"]
+                out.append({"id": n["id"], "resolved": n["isResolved"],
+                            "comment_id": comments[0]["databaseId"] if comments else None,
+                            "bodies": [c.get("body") or "" for c in comments]})
+            if not conn["pageInfo"]["hasNextPage"]:
+                return out
+            after = conn["pageInfo"]["endCursor"]
+
+    def reply_to_review_comment(self, number: int, comment_id: int, body: str) -> dict[str, Any]:
+        """Reply in the thread that review comment ``comment_id`` opened."""
+        return self._request("POST", f"/repos/{self.repo}/pulls/{number}/comments/{comment_id}/replies",
+                             json={"body": body})
+
+    def set_thread_resolved(self, thread_id: str, resolved: bool) -> None:
+        mutation = "resolveReviewThread" if resolved else "unresolveReviewThread"
+        self.graphql(f"mutation($id: ID!) {{ {mutation}(input: {{threadId: $id}}) {{ thread {{ isResolved }} }} }}",
+                     {"id": thread_id})
 
     def close(self) -> None:
         self._client.close()

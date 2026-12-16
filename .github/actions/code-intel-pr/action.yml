@@ -45,6 +45,11 @@ inputs:
   graph-dir:
     description: Where the graph lives (cached between runs)
     default: .code-intel
+  resolve-fixed:
+    description: >-
+      With review: reply "fixed in <sha>" to the thread of a finding a later push no longer has and resolve it, and
+      reopen it if the finding comes back. Never touches a thread a person resolved or reopened.
+    default: "true"
 
 outputs:
   comment-file:
@@ -150,6 +155,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         REVIEW: ${{ inputs.review }}
         REVIEW_EVENT: ${{ inputs.review-event }}
+        RESOLVE_FIXED: ${{ inputs.resolve-fixed }}
       run: |
         out="$RUNNER_TEMP/code-intel-pr.md"
         fail=""
@@ -157,6 +163,7 @@ runs:
         review=()
         # Through env, not an inline expression in the script: click's Choice rejects anything but comment / request-changes.
         [ "$REVIEW" = "true" ] && review=(--review --review-event "$REVIEW_EVENT")
+        [ "$REVIEW" = "true" ] && [ "$RESOLVE_FIXED" != "true" ] && review+=(--keep-fixed)
         code-intel pr --post --db "${{ inputs.graph-dir }}/graph.db" --output "$out" $fail "${review[@]}" \
           --note "${{ steps.build.outputs.mode }} build in ${{ steps.build.outputs.seconds }} s"
         echo "comment-file=$out" >> "$GITHUB_OUTPUT"

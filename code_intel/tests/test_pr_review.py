@@ -77,8 +77,9 @@ def _findings(root) -> list[dict]:
     ]
 
 
-def run_pr(shop, tmp_path, monkeypatch, fake, *extra, findings=True, real_checks=False):
-    """`pr --review` with these findings injected (and the graph checks off), or with the real checks."""
+def run_pr(shop, tmp_path, monkeypatch, fake, *extra, findings=True, real_checks=False, only=None, checks=None):
+    """`pr --review` with these findings injected (and the graph checks off), or with the real checks. *only* keeps
+    the findings with those ids (a later push that fixed the others); *checks* is the report's checks section."""
     root, db = shop
     import code_intel.pr.report as report_mod
 
@@ -87,7 +88,9 @@ def run_pr(shop, tmp_path, monkeypatch, fake, *extra, findings=True, real_checks
     def with_findings(*a, **kw):
         report = real(*a, **kw)
         if findings:
-            report["findings"] = _findings(root)
+            report["findings"] = [f for f in _findings(root) if only is None or f["id"] in only]
+        if checks is not None:
+            report["checks"] = checks
         return report
 
     if not real_checks:
@@ -99,7 +102,8 @@ def run_pr(shop, tmp_path, monkeypatch, fake, *extra, findings=True, real_checks
         monkeypatch.setattr("code_intel.pr.commands._transport", lambda: pytest.fail("a dry run must not call GitHub"))
     return CliRunner().invoke(
         cli, ["pr", "--event", str(write_event(tmp_path, root)), "--db", str(db), "--repo", str(root), "--review", *extra],
-        env={"GITHUB_TOKEN": "t0ken", "GITHUB_API_URL": "https://api.github.test", "GITHUB_STEP_SUMMARY": ""},
+        env={"GITHUB_TOKEN": "t0ken", "GITHUB_API_URL": "https://api.github.test", "GITHUB_STEP_SUMMARY": "",
+             "GITHUB_GRAPHQL_URL": None},
         catch_exceptions=False,
     )
 
