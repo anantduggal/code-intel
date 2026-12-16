@@ -1,0 +1,157 @@
+"""eval/localization: LocAgent-compatible gold, folding and Acc@k, patch-derived gold, and a run on the shop fixture."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from code_intel.tests.shop_fixture import build_shop_repo
+
+_EVAL_DIR = Path(__file__).resolve().parents[2] / "eval" / "localization"
+
+
+def _load(name: str):
+    if str(_EVAL_DIR) not in sys.path:
+        sys.path.insert(0, str(_EVAL_DIR))
+    spec = importlib.util.spec_from_file_location(name, _EVAL_DIR / f"{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+metrics = _load("metrics")
+
+
+def test_gold_strips_init_to_its_class_and_dedupes():
+    gold = metrics.gold_from_edit_functions(["a/x.py:C.__init__", "a/x.py:C.run", "a/x.py:C", "a/y.py:f"])
+    assert gold.files == ["a/x.py", "a/y.py"]
+    assert gold.modules == ["a/x.py:C", "a/y.py:f"]
+    assert gold.funcs == ["a/x.py:C", "a/x.py:C.run", "a/y.py:f"]
+
+
+def test_fold_keeps_first_occurrence_and_folds_constructors():
+    ranked = metrics.fold(
+        [
+            "a/x.py:C.__init__:Method",
+            "a/y.py:f:Function",
+            "a/x.py:C:Class",  # the same function as C.__init__: counted once, at rank 1
+            "a/z.py:z.py:File",
+            "a/x.py:C.run:Method",
+        ]
+    )
+    assert ranked["file"] == ["a/x.py", "a/y.py", "a/z.py"]
+    assert ranked["module"] == ["a/x.py:C", "a/y.py:f"]
+    assert ranked["func"] == ["a/x.py:C", "a/y.py:f", "a/x.py:C.run"]
+
+
+def test_acc_at_k_needs_min_gold_k_hits_and_skips_an_empty_gold():
+    assert metrics.acc_at_k([1, 7], 5) == 0.0
+    assert metrics.acc_at_k([1, 7], 1) == 1.0  # one slot, one gold item in it
+    assert metrics.acc_at_k([None], 10) == 0.0
+    assert metrics.acc_at_k([], 10) is None
+    assert metrics.all_gold_at_k([1, 11], 10) == 0.0
+    assert metrics.reciprocal_rank([None, 4]) == 0.25
+
+
+def test_paired_bootstrap_is_seeded_and_paired():
+    a, b = [1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]
+    assert metrics.paired_bootstrap(a, b) == metrics.paired_bootstrap(a, b)
+    assert metrics.paired_bootstrap(a, a) == (0.0, 0.0, 0.0)
+    with pytest.raises(ValueError):
+        metrics.paired_bootstrap(a, b[:2])
+
+
+_PATCH = """diff --git a/pkg/m.py b/pkg/m.py
+--- a/pkg/m.py
++++ b/pkg/m.py
+@@ -1,3 +1,4 @@
+ import os
++import sys
+
+ X = 1
+@@ -10,6 +11,6 @@ class K:
+     def a(self):
+-        return 1
++        return 2
+
+     def b(self):
+         pass
+@@ -19,3 +20,6 @@
+ def top():
+     x = 1
++    y = 2
+     return x
++def added():
++    pass
+diff --git a/pkg/new.py b/pkg/new.py
+--- /dev/null
++++ b/pkg/new.py
+@@ -0,0 +1,2 @@
++def fresh():
++    pass
+"""
+
+
+def test_gold_from_a_patch_takes_existing_innermost_definitions():
+    defs = {"pkg/m.py": [("K", 9, 16), ("K.a", 10, 11), ("K.b", 13, 14), ("top", 19, 21)]}
+    gold = metrics.gold_from_patch(_PATCH, lambda path: defs.get(path, []))
+    # line 11 is deleted inside K.a (the innermost, not K; its replacement line adds nothing); a line is inserted
+    # between two lines of top; the import at the top, the function added after the end of top and the new file
+    # count for nothing
+    assert gold.funcs == ["pkg/m.py:K.a", "pkg/m.py:top"]
+    assert gold.files == ["pkg/m.py"]
+
+
+def test_a_run_on_the_shop_fixture(tmp_path):
+    run = _load("run")
+    sources = tmp_path / "sources"
+    root, index_dir, _ = build_shop_repo(sources / "abc123")
+    graphs = tmp_path / "graphs" / "abc123"
+    graphs.mkdir(parents=True)
+    shutil.copy(index_dir / "graph.pickle", graphs / "graph.pickle")
+    tasks = tmp_path / "tasks.jsonl"
+    rows = [
+        {
+            "instance_id": "shop-1",
+            "repo": "example/shop",
+            "base_commit": "abc123",
+            "problem_statement": "Cancelling an order that already shipped succeeds: OrderService.cancel should refuse it "
+            "and tell the customer that a shipped order cannot be cancelled any more.",
+            "edit_functions": ["shop/orders.py:OrderService.cancel"],
+        },
+        {
+            "instance_id": "shop-2",
+            "repo": "example/shop",
+            "base_commit": "abc123",
+            "problem_statement": "find_order raises KeyError for a missing order but callers expect None back; return None "
+            "when the order store has no order with that id instead of raising.",
+            "patch": "--- a/shop/orders.py\n+++ b/shop/orders.py\n@@ -20,4 +20,4 @@\n     order = store.get(order_id)\n"
+            '     if order is None:\n-        raise KeyError("order not found in the order store")\n+        return None\n'
+            "     return order\n",
+        },
+    ]
+    tasks.write_text("\n".join(json.dumps(r) for r in rows))
+    out = tmp_path / "result.json"
+    args = ["--tasks", str(tasks), "--graphs", str(tmp_path / "graphs"), "--sources", str(sources)]
+    assert run.main([*args, "--work", str(tmp_path / "work"), "--out", str(out)]) == 0
+    result = json.loads(out.read_text())
+    assert result["tasks"]["shop-1"]["gold_source"] == "edit_functions"
+    assert result["tasks"]["shop-2"]["gold"]["funcs"] == ["shop/orders.py:find_order"]
+    assert result["tasks"]["shop-2"]["gold_source"] == "patch"
+    for task in result["tasks"].values():
+        assert task["metrics"]["func@10"] == 1.0
+    assert result["summary"]["func@10"] == {"mean": 1.0, "hits": 2, "n": 2}
+    again = tmp_path / "again.json"
+    assert run.main([*args, "--work", str(tmp_path / "work"), "--out", str(again), "--baseline", str(out)]) == 0
+
+    def ranks(path: Path) -> dict:
+        return {k: v["ranks"] for k, v in json.loads(path.read_text())["tasks"].items()}
+
+    assert ranks(again) == ranks(out)  # the second run reuses the indexes and ranks the same
