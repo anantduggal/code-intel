@@ -249,7 +249,7 @@ def test_sanity_tasks_force_one_tool_call():
 
 
 def test_sanity_gate_judges_each_arm_on_its_own_tasks():
-    import sanity_check
+    import sanity_check  # pyright: ignore[reportMissingImports]  # on sys.path at run time (eval/agent_ab, see the top)
 
     grep = {"sanity_tool": "Grep", "seed": 1, "task_id": "t"}
     mcp = {"sanity_tool": "context", "seed": 1, "task_id": "t"}
@@ -339,6 +339,7 @@ def test_placebo_replies_validate_against_output_schema(tmp_path):
 
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
+    from mcp.types import TextContent
 
     out_schema = {"properties": {"result": {"title": "Result", "type": "string"}}, "required": ["result"],
                   "title": "contextOutput", "type": "object"}
@@ -357,9 +358,11 @@ def test_placebo_replies_validate_against_output_schema(tmp_path):
 
     with_schema, plain = asyncio.run(go())
     assert not with_schema.isError, with_schema.content
-    assert with_schema.content[0].text == "Symbol not found in the graph."
+    first, plain_first = with_schema.content[0], plain.content[0]
+    assert isinstance(first, TextContent) and first.text == "Symbol not found in the graph."
     assert with_schema.structuredContent == {"result": "Symbol not found in the graph."}
-    assert not plain.isError and plain.content[0].text == "No results." and plain.structuredContent is None
+    assert not plain.isError and plain.structuredContent is None
+    assert isinstance(plain_first, TextContent) and plain_first.text == "No results."
 
 
 def test_arm_g_runs_the_grep_hook_from_setup(tmp_path):
@@ -430,7 +433,7 @@ def test_diagnose_misses_names_the_nested_def_gap(tmp_path):
     """The miss diagnosis behind the S impact loss (full2-ts): code-intel credited a call inside a nested def to the
     outer def, the agent copied it, and both the FN (nested) and the FP (outer) must be blamed on the graph. A run
     with no code-intel call must never blame the graph."""
-    import diagnose_misses as dm
+    import diagnose_misses as dm  # pyright: ignore[reportMissingImports]  # on sys.path at run time (eval/agent_ab, see the top)
 
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "m.py").write_text(

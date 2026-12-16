@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "tool_golden"))
 import run  # noqa: E402
-from goldlib import RepoIndex, parse_items  # noqa: E402
+from goldlib import RepoIndex, parse_items  # noqa: E402  # pyright: ignore[reportMissingImports]  # tool_golden, on sys.path
 from score import parse_item  # noqa: E402
 
 
@@ -90,7 +90,7 @@ def diagnose(row: dict, task: dict, idx: RepoIndex, files: set[str], raw: Path) 
     # disagree with the score: the lenient grader accepts `path:method` for `path:Class.method`, and a strict
     # re-match here would report misses that cost nothing (init-genai-client s1: 2 of 3 "misses" were that)
     sc = row.get("score") or {}
-    graded = sc.get("at_k") if k and sc.get("at_k") else sc.get("lenient") or {}
+    graded = (sc.get("at_k") if k and sc.get("at_k") else sc.get("lenient")) or {}  # same value: at_k is truthy
     missed, extra = list(graded.get("missed") or []), list(graded.get("false_pos") or [])
     answer = []
     for x in row.get("answer") or []:

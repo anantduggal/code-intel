@@ -18,6 +18,7 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.symbol_table import SymbolTable
 
 HOOK = Path(gh.__file__)
 TYPES = (
@@ -57,7 +58,7 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
     db = repo / ".code-intel" / "graph.db"
     db.parent.mkdir()
     db.write_text("")
-    KnowledgeGraph.serialize(g, None, db.parent / "graph.pickle")
+    KnowledgeGraph.serialize(g, SymbolTable(), db.parent / "graph.pickle")
     return repo, db
 
 
