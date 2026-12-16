@@ -73,6 +73,7 @@ def resolve_imports(
     file_index = _build_file_index(graph)
     suffix_index = _build_suffix_index(file_index)
     root_packages = _build_root_packages(graph)
+    source_root_packages = _build_source_root_packages(file_index, root_packages)
 
     # Pass 1a: build re-export map (replaces per-import _follow_reexport I/O)
     reexport_map = _build_reexport_map(graph, file_index, symbol_table, repo_path)
@@ -120,6 +121,7 @@ def resolve_imports(
             graph,
             repo_path,
             reexport_map,
+            source_root_packages,
         )
         for edge in edges:
             pair = (edge.source_id, edge.target_id)
@@ -182,6 +184,29 @@ def _build_root_packages(graph: KnowledgeGraph) -> set[str]:
         if node.kind == NodeKind.FILE and "/" not in node.file_path and node.file_path.endswith(".py"):
             roots.add(node.file_path.removesuffix(".py"))
     return roots
+
+
+_SOURCE_ROOT_DIRS = ("src", "lib")
+
+
+def _build_source_root_packages(file_index: dict[str, str], root_packages: set[str]) -> dict[str, str]:
+    """Map top-level package name -> source root for the src layout.
+
+    A top-level ``src/`` or ``lib/`` folder that is not itself a package holds
+    packages imported without that prefix (``src/shop/tax.py`` is ``shop.tax``).
+    A package of the same name at the repo root wins.
+    """
+    found: dict[str, str] = {}
+    for source_root in _SOURCE_ROOT_DIRS:
+        if file_index.get(source_root, "").endswith("__init__.py"):
+            continue  # src/ is itself a package: imported as ``src.x``
+        prefix = source_root + "."
+        for module_path in file_index:
+            if module_path.startswith(prefix):
+                top = module_path[len(prefix):].split(".", 1)[0]
+                if top not in root_packages:
+                    found.setdefault(top, source_root)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +596,7 @@ def _resolve_import(
     graph: KnowledgeGraph,
     repo_path: Path,
     reexport_map: ReExportMap | None = None,
+    source_root_packages: dict[str, str] | None = None,
 ) -> list[Edge]:
     """Resolve a single RawImport into IMPORTS edges."""
     edges: list[Edge] = []
@@ -585,6 +611,10 @@ def _resolve_import(
 
     # Determine if this is an internal or external import
     root_pkg = resolved_module.split(".")[0] if resolved_module else ""
+    if source_root_packages and root_pkg not in root_packages and root_pkg in source_root_packages:
+        # src layout: ``shop.tax`` lives at src/shop/tax.py, indexed as ``src.shop.tax``
+        resolved_module = f"{source_root_packages[root_pkg]}.{resolved_module}"
+        root_pkg = source_root_packages[root_pkg]
     is_internal = root_pkg in root_packages
 
     if not is_internal:
