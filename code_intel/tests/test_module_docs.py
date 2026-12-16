@@ -123,13 +123,11 @@ def shop(tmp_path: Path) -> tuple[Path, KnowledgeGraph]:
 
 
 def _facts_module():
+    # eval/docs_facts.py is a script that imports its siblings by bare name (`jedi_calls`), as it does when run.
+    # A real import (not exec from a file spec) registers it in sys.modules, which its dataclasses need.
     if str(_EVAL_DIR) not in sys.path:
         sys.path.insert(0, str(_EVAL_DIR))
-    spec = importlib.util.spec_from_file_location("docs_facts", _EVAL_DIR / "docs_facts.py")
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return importlib.import_module("docs_facts")
 
 
 def test_pages_index_and_manifest(shop, tmp_path):
@@ -431,7 +429,9 @@ def _commit_change(root: Path, path: str, message: str, date: str, author: str =
     subprocess.run(["git", "commit", "-q", "-m", message], cwd=root, check=True, env=env)
 
 
-def test_history_says_why_each_change_was_made_and_leaves_mechanical_commits_out(shop, tmp_path):
+@pytest.fixture
+def rounded_history(shop, tmp_path):
+    """The shop fixture after a reasoned fix (PR #34, issue #12) and a formatting pass: its page and its docs.json."""
     root, graph = shop
     _commit_change(root, "shop/cart.py",
                    "fix(cart): totals round half up (#34)\n\nTotals now round half up because the old rounding "
@@ -439,15 +439,33 @@ def test_history_says_why_each_change_was_made_and_leaves_mechanical_commits_out
     _commit_change(root, "shop/cart.py", "style: reformat the cart", "2026-02-02T10:00:00+00:00")
     out = tmp_path / "docs"
     generate_docs(graph, root, out)
-    page = (out / "modules/shop.md").read_text()
+    return (out / "modules/shop.md").read_text(), json.loads((out / "docs.json").read_text())
+
+
+def test_a_change_row_gives_its_pr_its_issues_and_the_reason_its_message_states(rounded_history):
+    page, _ = rounded_history
     row = next(line for line in page.splitlines() if "totals round half up" in line)
-    assert "PR #34" in row and "#12" in row and "over-charged some carts by a cent" in row
+    assert "PR #34" in row
+    assert "#12" in row
+    assert "over-charged some carts by a cent" in row
+
+
+def test_mechanical_commits_are_left_out_of_the_history(rounded_history):
+    page, _ = rounded_history
     assert "reformat the cart" not in page  # folded, as `code-intel why` folds it
-    assert "Introduced in" in page and "add the shop" in page
-    facts = json.loads((out / "docs.json").read_text())
-    cited = [f for p in facts["pages"] if p["page"] == "modules/shop.md" for f in p["facts"] if f["t"] == "history"]
-    assert {f["role"] for f in cited} == {"introduced", "changed"}
-    assert all(len(f["sha"]) == 40 for f in cited)
+
+
+def test_a_full_history_names_the_commit_that_introduced_the_module(rounded_history):
+    page, _ = rounded_history
+    introduced = next(line for line in page.splitlines() if line.startswith("Introduced in"))
+    assert "add the shop" in introduced
+
+
+def test_each_cited_commit_is_a_history_fact_with_its_role_and_full_sha(rounded_history):
+    _, manifest = rounded_history
+    cited = [f for p in manifest["pages"] if p["page"] == "modules/shop.md" for f in p["facts"] if f["t"] == "history"]
+    assert sorted({f["role"] for f in cited}) == ["changed", "introduced"]
+    assert {len(f["sha"]) for f in cited} == {40}
 
 
 def test_a_commit_elsewhere_leaves_a_module_history_unchanged(shop, tmp_path):
@@ -505,18 +523,33 @@ def test_a_change_merged_through_a_pull_request_shows_that_pr(shop, tmp_path):
     assert 7 in cited.values() and None in cited.values()  # the first commit was committed directly
 
 
-def test_the_history_grader_catches_a_wrong_commit_a_misquoted_reason_and_a_false_first_commit(shop, tmp_path):
-    """eval/docs_facts.py grades history facts from git itself, so a wrong claim fails rather than passing."""
+@pytest.fixture
+def graded_history(shop, tmp_path):
+    """The grader, the shop checkout's folders, and the history facts the shop page cites after a reasoned fix."""
     root, graph = shop
     _commit_change(root, "shop/cart.py", "fix(cart): keep line order\n\nLines keep their order because receipts "
                    "list items as they were added.", "2026-02-01T10:00:00+00:00")
     result = generate_docs(graph, root, tmp_path / "docs")
     facts = _facts_module()
-    folders = facts.tracked_source_files(root)
     cited = [f for p in result.pages for f in p.facts if f["t"] == "history" and f["module"] == "shop"]
-    assert cited and all(facts.check_commit(f, root, folders)[0] for f in cited)
+    return facts, root, facts.tracked_source_files(root), cited
+
+
+def test_the_history_grader_accepts_every_commit_the_pages_cite(graded_history):
+    """eval/docs_facts.py grades history facts from git itself."""
+    facts, root, folders, cited = graded_history
+    assert cited
+    assert [why for f in cited for ok, why in [facts.check_commit(f, root, folders)] if not ok] == []
+
+
+@pytest.mark.parametrize("wrong", [
+    pytest.param({"sha": "0" * 40}, id="an unknown commit"),
+    pytest.param({"reason": "because totals were wrong"}, id="a misquoted reason"),
+    pytest.param({"role": "introduced"}, id="a false first commit"),  # "add the shop" came first
+    pytest.param({"module": "payments"}, id="the wrong folder"),
+])
+def test_the_history_grader_rejects_a_wrong_claim(graded_history, wrong):
+    """A claim the page did not earn fails rather than passing."""
+    facts, root, folders, cited = graded_history
     changed = next(f for f in cited if f["role"] == "changed" and f["reason"])
-    assert not facts.check_commit({**changed, "sha": "0" * 40}, root, folders)[0]
-    assert not facts.check_commit({**changed, "reason": "because totals were wrong"}, root, folders)[0]
-    assert not facts.check_commit({**changed, "role": "introduced"}, root, folders)[0]  # "add the shop" came first
-    assert not facts.check_commit({**changed, "module": "payments"}, root, folders)[0]
+    assert not facts.check_commit({**changed, **wrong}, root, folders)[0]
