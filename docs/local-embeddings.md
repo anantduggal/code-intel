@@ -25,7 +25,8 @@ code-intel serve                           # `search` is now hybrid: exact names
 | `CODE_INTEL_MODEL_DOWNLOAD` | unset | `1` lets `build` download a missing model; otherwise only `models pull` does |
 | `CODE_INTEL_EMBED_THREADS` | all cores | onnxruntime threads |
 
-Without fastembed or without the model files, `build` skips this step quietly, and search stays lexical, exactly as
+Without fastembed or without the model files, `build` skips this step with a one-line note that names the missing
+piece (`Next: code-intel models pull`), and search stays lexical, exactly as
 before.
 
 ## What is embedded, and why

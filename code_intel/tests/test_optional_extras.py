@@ -216,7 +216,9 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
         env_extra={"PINECONE_API_KEY": "test-not-a-real-key", "CODE_INTEL_TOOLS": "all"},
     )
     assert out["build_exit"] == 0, out["build_out"]
-    assert "pip install 'code-intel[embeddings]'" in out["build_out"]  # embedding stage skipped with a hint
+    # no semantic index: the build's note names the local model's step (no API key). The note's wording and the
+    # absence of a warning are pinned in test_cli_touches; this test checks the build runs without vendor SDKs.
+    assert "code-intel models pull" in out["build_out"]
     assert out["loaded"] == []
 
     tools = set(out["tools"])
