@@ -64,6 +64,7 @@ nav:
       - CLI: reference/cli.md
       - MCP tools: reference/mcp-tools.md
       - Languages: reference/languages.md
+      - Java: java.md
       - Rust: rust.md
   - Benchmarks:
       - Accuracy and build: benchmarks.md
