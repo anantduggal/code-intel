@@ -7,7 +7,7 @@ import random
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.community import CallGraph, _build_call_graph, _run_leiden, detect_communities
+from pipeline.community import CallGraph, _build_call_graph, _run_leiden, community_id, detect_communities
 from pipeline.dead_code import strongly_connected_components
 
 
@@ -101,3 +101,27 @@ def test_detect_communities_end_to_end(tmp_path) -> None:
     assert len(orders) == 1 and len(cart) == 1 and orders != cart
     # cart_0 is the only symbol with in-degree 5 (four cart callers + orders_0): top of its community
     assert g.get_node(cart.pop()).metadata["top_symbols"][0] == "cart_0"
+
+
+def _communities(g: KnowledgeGraph) -> dict[str, tuple[str, frozenset[str]]]:
+    members: dict[str, set[str]] = {}
+    for e in g.iter_edges():
+        if e.type == EdgeType.MEMBER_OF:
+            members.setdefault(e.target_id, set()).add(e.source_id)
+    return {cid: (g.get_node(cid).name, frozenset(m)) for cid, m in members.items()}
+
+
+def test_adding_a_symbol_leaves_every_other_community_untouched(tmp_path) -> None:
+    """Community ids come from their members, so one new community does not renumber the rest.
+
+    With positional ids, a one-function edit on Django left the partition unchanged but moved 6026 community ids, and
+    the storage delta of the edit held 5669 Community rows: the database was rewritten instead of patched.
+    """
+    before = _communities(detect_communities(_two_clusters(), tmp_path))
+    grown = _two_clusters()
+    # sorts before every other symbol, so a positional numbering would have shifted all three ids
+    grown.add_node(Node(id="shop/aaa.py:added:Function", name="added", kind=NodeKind.FUNCTION, file_path="shop/aaa.py"))
+    after = _communities(detect_communities(grown, tmp_path))
+    assert set(after) - set(before) == {community_id(["shop/aaa.py:added:Function"])}
+    assert {cid: after[cid] for cid in before} == before  # same ids, names and members
+    assert all(cid == community_id(members) for cid, (_name, members) in after.items())

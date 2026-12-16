@@ -13,9 +13,11 @@ Community detection:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -88,33 +90,26 @@ def detect_communities(
     # Read existing community state from graph (membership-aware)
     existing_by_members: dict[frozenset[str], str] = {}  # member_set → community_id
     existing_members = graph.get_members_by_community()
-    for community_id, members in existing_members.items():
-        existing_by_members[members] = community_id
+    for existing_id, members in existing_members.items():
+        existing_by_members[members] = existing_id
     # Track which existing communities are still valid (matched by new partitions)
     matched_existing: set[str] = set()
 
     # Load AGENTS.md intents
     intents = _load_agents_intents(repo_path)
 
-    # Find the next available community index (to avoid ID collisions)
-    max_existing_index = -1
-    for node in graph.iter_nodes():
-        if node.kind == NodeKind.COMMUNITY and node.id.startswith("community:"):
-            parts = node.id.split(":")
-            if len(parts) >= 2 and parts[1].isdigit():
-                max_existing_index = max(max_existing_index, int(parts[1]))
-    community_index = max_existing_index + 1
-
-    # Process Leiden partitions — match against existing or create new
+    # Process Leiden partitions — match against existing or create new. In a content order (by smallest member), not
+    # Leiden's output order: labels are disambiguated first come, first served, so a new community must not reorder
+    # the others.
     leiden_count = 0
     reused_count = 0
     created_count = 0
 
-    for partition_indices in partitions:
-        member_ids = [vertex_ids[vi] for vi in partition_indices if vertex_ids[vi] in symbol_by_id]
-        if not member_ids:
-            continue
-
+    memberships = [
+        sorted(vertex_ids[vi] for vi in partition_indices if vertex_ids[vi] in symbol_by_id)
+        for partition_indices in partitions
+    ]
+    for member_ids in sorted((m for m in memberships if m), key=lambda m: m[0]):
         member_set = frozenset(member_ids)
 
         # Check if an existing community has this exact membership
@@ -133,7 +128,7 @@ def detect_communities(
             metadata = _build_community_metadata(members, call_graph, intents, label)
 
             community_node = Node(
-                id=f"community:{community_index}:Community",
+                id=community_id(member_ids),
                 name=label,
                 kind=NodeKind.COMMUNITY,
                 file_path="",
@@ -152,7 +147,6 @@ def detect_communities(
                     )
                 )
 
-            community_index += 1
             created_count += 1
 
         leiden_count += 1
@@ -175,7 +169,7 @@ def detect_communities(
             metadata = _build_community_metadata([node], None, intents, label)
 
             community_node = Node(
-                id=f"community:{community_index}:Community",
+                id=community_id([symbol_id]),
                 name=label,
                 kind=NodeKind.COMMUNITY,
                 file_path="",
@@ -193,15 +187,13 @@ def detect_communities(
                 )
             )
 
-            community_index += 1
-
         isolated_count += 1
 
     # Remove dissolved communities (existing but not matched by any new partition)
     dissolved_count = 0
-    for community_id in existing_members:
-        if community_id not in matched_existing:
-            graph.remove_community(community_id)
+    for existing_id in existing_members:
+        if existing_id not in matched_existing:
+            graph.remove_community(existing_id)
             dissolved_count += 1
     # Communities whose MEMBER_OF edges were all removed are not in existing_members.
     orphaned, _ = graph.remove_orphan_layer2_nodes()
@@ -302,6 +294,19 @@ def _run_leiden(call_graph: CallGraph, resolution: float) -> list[list[int]]:
 
 
 _used_labels: set[str] = set()
+
+
+def community_id(member_ids: Iterable[str]) -> str:
+    """The id of the community with exactly these members: a hash of the sorted member ids.
+
+    Ids were positional ("community:7857:Community"), so adding one community renumbered every later one. On Django 5.1.4
+    a one-function edit left the partition unchanged (9557 of 9557 member sets) yet moved 6026 ids, and the storage
+    delta of that edit held 5669 Community rows and 6026 MEMBER_OF edges: the database was rewritten, not patched. The
+    member set is what identifies a community, so the id comes from it, and full and incremental builds of one graph
+    get the same ids (decision 0041). 64 bits: ten thousand communities collide with odds of about 1 in 10^11.
+    """
+    digest = hashlib.blake2b("\n".join(sorted(member_ids)).encode(), digest_size=8).hexdigest()
+    return f"community:{digest}:Community"
 
 
 def _label_community(
