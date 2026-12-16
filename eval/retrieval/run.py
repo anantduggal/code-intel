@@ -48,13 +48,23 @@ def legacy_retriever(index_dir: Path) -> tuple[Retriever, int]:
     return retrieve, len(test_ids)
 
 
-def engine_retriever(index_dir: Path, repo_root: Path) -> tuple[Retriever, int]:
+def engine_retriever(index_dir: Path, repo_root: Path, semantic: bool = False) -> tuple[Retriever, int]:
+    """The engine as the search tool runs it: hybrid with the local embedding index when ``semantic``."""
     from search.engine import load_search_engine
+    from search.local_embed import load_local_semantic
 
     engine = load_search_engine(index_dir, repo_root)
+    mode = "bm25"
+    if semantic:
+        found = load_local_semantic(index_dir)
+        if found is None:
+            raise SystemExit(f"--semantic: no usable local embedding index in {index_dir}")
+        engine.semantic, spec = found
+        engine.semantic_weight = spec.semantic_weight
+        mode = "hybrid"
 
     def retrieve(q: str, top_k: int, include_tests: bool) -> list[str]:
-        return [r.node_id for r in engine.search(q, top_k=top_k, include_tests=include_tests)]
+        return [r.node_id for r in engine.search(q, top_k=top_k, include_tests=include_tests, mode=mode)]
 
     return retrieve, 0
 
@@ -134,6 +144,7 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=10)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--baseline", type=Path, default=None)
+    ap.add_argument("--semantic", action="store_true", help="engine: hybrid with the local embedding index")
     args = ap.parse_args()
 
     repo = args.repo.resolve()
@@ -143,14 +154,14 @@ def main() -> None:
     if args.retriever == "legacy":
         retrieve, _ = legacy_retriever(index_dir)
     else:
-        retrieve, _ = engine_retriever(index_dir, repo)
+        retrieve, _ = engine_retriever(index_dir, repo, semantic=args.semantic)
     load_ms = round((time.perf_counter() - t0) * 1000)
     result = evaluate(retrieve, sets, args.top_k)
     result["meta"] = {
         "repo": repo.name,
         "repo_sha": _git_sha(repo),
         "code_intel_sha": _git_sha(Path(__file__).resolve().parents[2]),
-        "retriever": args.retriever,
+        "retriever": args.retriever + ("+semantic" if args.semantic else ""),
         "load_ms": load_ms,
         "query_counts": {k: len(v.queries) for k, v in sets.items()},
     }
