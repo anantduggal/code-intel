@@ -23,10 +23,20 @@ After each Grep, the agent's context also gets:
 
 ## Cost
 
+These numbers were measured on code-intel bdc870b, with graphs of click 8.1.8 (934813e), rich 13.9.4 (43d3b04),
+code-intel itself (d5d1d2c) and Django 5.1.4 (2d4add1). They come from one replay:
+
+```bash
+python eval/agent_ab/grep_hook_bench.py --runs <agent-ab batch dir> --cache <agent-ab cache> --ci bdc870b6f44e --out <dir>
+```
+
+That command replays every Grep call in the batch's transcripts through the hook, one process per call, and writes
+`grep_hook_summary.json`.
+
 - **Build time:** no change. `code-intel build` is untouched. The hook reads a small SQLite index
   (`grep_hook.sqlite`, next to the graph), which `setup` builds once: 0.07 s and 0.8 MB for click, 2.6 s and 35 MB
   for Django.
-- **Latency per Grep**, replaying 674 real agent Grep calls (`eval/agent_ab/grep_hook_bench.py`):
+- **Latency per Grep**, from 674 real agent Grep calls (batch full1, 43 tasks):
   - in-process work: 2.6 ms at p50, 9.6 ms at p95;
   - wall time including interpreter start: 42 ms at p50 on a machine at load 29, of which about 35 ms is the start.
 
@@ -42,6 +52,13 @@ After each Grep, the agent's context also gets:
 - After `code-intel build` rewrites the graph, the next Grep starts a background refresh of the index (at most one
   per 10 minutes) and says the counts may lag until it is done.
 - The hook is silent when it has nothing to add, and on any error. It always exits 0, so it can't break a Grep.
+- It knows only what the graph knows. Two known gaps:
+  - A call inside a nested function is credited to the outer function. Nested defs are 2.5–5.8% of the defs in
+    click, rich, code-intel and Django.
+  - A call through a receiver the graph cannot type (`_adapter.init_db()` on a module-level variable) has no callee
+    and no caller entry.
+
+  The identifier block says "dynamic calls may be missing" for this reason.
 
 ## Measuring it
 
