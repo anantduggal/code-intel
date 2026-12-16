@@ -1,0 +1,48 @@
+# Always-fresh graphs
+
+code-intel keeps the graph current as the code changes, without blocking the agents and servers that read it.
+
+## Build, publish, serve
+
+`code-intel build [--incremental]` is the only writer. Each build writes a new **revision** and publishes it atomically:
+
+```
+.code-intel/
+  CURRENT                    # {"rev", "sha", "published_at", "layer2"?}, replaced atomically
+  graphs/<rev>/              # graph.db, graph.pickle, manifest.json, search indexes
+  graphs/.staging-*/         # a build in progress (never read)
+  build.lock                 # one build at a time
+  freshness.jsonl            # one record per publish (see "Freshness SLO")
+```
+
+- `<rev>` is `<UTC timestamp>-<commit sha12>`. The 3 newest revisions are kept, and CURRENT is never removed.
+- A build that fails publishes nothing, and the previous revision stays current.
+- A second build while one is running exits with code **3** ("another build is running"). A post-merge hook or a watcher can treat that as "already catching up".
+- Servers (`code-intel serve`, `code-intel mcp-stdio`) open the graph read-only, so builds never wait for them.
+- Each server checks CURRENT on every request, which costs one `stat` (about 5 µs). When CURRENT has moved, the server loads the new revision and swaps it in. Requests already running finish on the revision they started with. No restart is needed.
+- A state directory from before revisions (files directly in `.code-intel/`) is read as it is, and the first build migrates it.
+
+## Incremental builds
+
+`--incremental` reuses the stored graph and re-reads only what changed since it was built:
+
+- files changed between the graph's commit and HEAD;
+- **uncommitted edits**: files that differ from HEAD now, and files that differed when the stored graph was built, because the graph holds those edits. A full build reads the working tree, and so does an incremental one;
+- the files that depend on them (importers, callers, subclasses, type users).
+
+The result equals a full build of the same tree, column for column. `code-intel check --db INC --baseline FULL --strict` checks that, and so do the differential test and the real-history replays. When nothing changed (same commit, same tool version and configuration, and a clean worktree now and at the last build), the build returns at once and touches nothing.
+
+## Freshness SLO
+
+```
+code-intel status [--repo .] [--db .code-intel/graph.db] [--json] [--max-lag SECONDS]
+```
+
+`code-intel status` shows:
+- the published revision against HEAD;
+- how many commits behind it is, and how long the oldest commit missing from the graph has waited;
+- the Layer-2 state (`complete` or `pending`);
+- whether a build is running;
+- the p50/p95 time from commit to queryable graph, and of build time, over the last 20 updates.
+
+Exit codes: **1** when there is no graph, and **4** with `--max-lag` when the graph is behind for longer than that. CI jobs and monitors can enforce the SLO with them.
