@@ -1,0 +1,149 @@
+"""Declared type facts for Python, read at parse time (no type checker).
+
+The call tracer types a method call's receiver from facts the source declares:
+  * a function's return annotation (``def f() -> Console``), so ``x = f()`` makes ``x`` a ``Console``;
+  * a class's attribute table, so ``self.console.print()`` resolves. It is built from annotations in the
+    class body (``x: T``), ``x = T(...)`` there, and assignments to ``self.x`` in any method of the class:
+    ``self.x: T = ...``, ``self.x = T(...)``, ``self.x = a.b(...)``, ``self.x = param`` with an annotated
+    parameter, and either side of ``self.x = a or b``.
+
+A fact is a hint ``[how, text]`` that the tracer resolves in the declaring file's scope:
+  * ``annotation``: type text;
+  * ``constructor``: ``T(...)``, which may also call a function and use its return type;
+  * ``call_attr``: ``a.b(...)``, a module function, a classmethod factory or a method with a return type.
+An attribute assigned hints that disagree gets no entry (pyright's rule: unknown means no edge).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+_SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
+
+
+def _text(node: Any) -> str:
+    return node.text.decode("utf-8", errors="replace")
+
+
+def return_annotation(func_node: Any) -> str | None:
+    """The ``-> T`` text of a function_definition, if any."""
+    ret = func_node.child_by_field_name("return_type")
+    return _text(ret) if ret is not None else None
+
+
+def call_hint(value: Any | None) -> list[str] | None:
+    """``T(...)`` -> constructor T; ``a.b(...)`` -> call_attr a.b (``a`` a plain name); else None."""
+    if value is None or value.type != "call":
+        return None
+    fn = value.child_by_field_name("function")
+    if fn is None:
+        return None
+    if fn.type == "identifier":
+        return ["constructor", _text(fn)]
+    if fn.type == "attribute":
+        obj = fn.child_by_field_name("object")
+        if obj is not None and obj.type == "identifier":
+            return ["call_attr", _text(fn)]
+    return None
+
+
+def _param_annotations(func_node: Any) -> tuple[str | None, dict[str, str]]:
+    """(first parameter name, {annotated parameter: type text})."""
+    params = func_node.child_by_field_name("parameters")
+    first = None
+    annotated: dict[str, str] = {}
+    for p in params.named_children if params is not None else ():
+        name = None
+        if p.type == "identifier":
+            name = _text(p)
+        elif p.type in ("typed_parameter", "typed_default_parameter", "default_parameter"):
+            n = p.child_by_field_name("name")
+            if n is None:
+                n = next((c for c in p.named_children if c.type == "identifier"), None)
+            name = _text(n) if n is not None and n.type == "identifier" else None
+            ann = p.child_by_field_name("type")
+            if name and ann is not None:
+                annotated[name] = _text(ann)
+        if first is None and name is not None:
+            first = name
+    return first, annotated
+
+
+def _value_hints(value: Any | None, params: dict[str, str], self_name: str | None) -> list[list[str]]:
+    if value is None:
+        return []
+    if value.type in ("boolean_operator", "conditional_expression"):  # ``a or b``, ``a if c else b``: either side
+        sides = ((value.child_by_field_name("left"), value.child_by_field_name("right")) if value.type == "boolean_operator"
+                 else (value.named_children[0], value.named_children[-1]))
+        out: list[list[str]] = []
+        for side in sides:
+            out.extend(_value_hints(side, params, self_name))
+        return out
+    if value.type == "identifier" and _text(value) in params:
+        return [["annotation", params[_text(value)]]]
+    hint = call_hint(value)
+    if hint is not None and hint[0] == "call_attr" and self_name and hint[1].startswith(self_name + "."):
+        hint = ["call_attr", "self." + hint[1][len(self_name) + 1:]]
+    return [hint] if hint is not None else []
+
+
+def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
+    """Attribute name -> hint for one class (its own body and methods; bases are the tracer's job)."""
+    found: dict[str, list[list[str]]] = {}
+
+    def add(name: str, hints: list[list[str]]) -> None:
+        if hints:
+            found.setdefault(name, []).extend(hints)
+
+    body = cls_node.child_by_field_name("body")
+    for stmt in body.named_children if body is not None else ():
+        inner = stmt.child_by_field_name("definition") if stmt.type == "decorated_definition" else stmt
+        if inner is None:
+            continue
+        if inner.type == "expression_statement" and inner.named_children:
+            assign = inner.named_children[0]
+            if assign.type == "assignment":
+                left, ann = assign.child_by_field_name("left"), assign.child_by_field_name("type")
+                if left is not None and left.type == "identifier":
+                    if ann is not None:
+                        add(_text(left), [["annotation", _text(ann)]])
+                    else:
+                        right = assign.child_by_field_name("right")
+                        if right is not None and right.type in ("identifier", "attribute"):
+                            add(_text(left), [["annotation", f"type[{_text(right)}]"]])  # ``x = Cls``: holds the class
+                        else:
+                            add(_text(left), _value_hints(right, {}, None))
+        elif inner.type == "function_definition":
+            decorators = [_text(c) for c in stmt.children if c.type == "decorator"] if stmt.type == "decorated_definition" else []
+            if any(d.startswith("@staticmethod") or d.startswith("@classmethod") for d in decorators):
+                continue
+            self_name, params = _param_annotations(inner)
+            if not self_name:
+                continue
+            stack = [inner.child_by_field_name("body")]
+            while stack:
+                node = stack.pop()
+                if node is None:
+                    continue
+                if node.type == "assignment":
+                    left = node.child_by_field_name("left")
+                    if (left is not None and left.type == "attribute"
+                            and (obj := left.child_by_field_name("object")) is not None
+                            and obj.type == "identifier" and _text(obj) == self_name
+                            and (attr := left.child_by_field_name("attribute")) is not None):
+                        ann = node.child_by_field_name("type")
+                        if ann is not None:
+                            add(_text(attr), [["annotation", _text(ann)]])
+                        else:
+                            add(_text(attr), _value_hints(node.child_by_field_name("right"), params, self_name))
+                for child in node.children:
+                    if child.type not in _SCOPES:
+                        stack.append(child)
+
+    table: dict[str, list[str]] = {}
+    for name, hints in found.items():
+        annotated = [h for h in hints if h[0] == "annotation"]
+        distinct = {tuple(h) for h in (annotated or hints)}  # a declared type wins over inferred ones
+        if len(distinct) == 1:
+            table[name] = list(next(iter(distinct)))
+    return table

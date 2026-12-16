@@ -26,6 +26,7 @@ from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
+from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class RawCall:
     local_imports: frozenset[str] = frozenset()  # Names bound by imports inside the caller
     receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
     file_defs: frozenset[str] = frozenset()  # Non-method def/class names anywhere in the file, never imported there
+    scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
 
 
 # ---------------------------------------------------------------------------
@@ -303,8 +305,12 @@ def _extract_calls_from_file(
     calls: list[RawCall] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
 
+    # Known types of module-level names (``_console = Console()``): module calls use them, and so do
+    # functions for names they don't bind themselves
+    module_hints = _collect_receiver_hints(tree.root_node)
+
     # Build a map of function/class nodes in this file for caller ID construction
-    _extract_from_children(tree.root_node.children, calls, file_path, file_node_id, graph)
+    _extract_from_children(tree.root_node.children, calls, file_path, file_node_id, graph, module_hints=module_hints)
 
     file_defs = _unimported_file_defs(tree.root_node)
     if file_defs:
@@ -312,11 +318,11 @@ def _extract_calls_from_file(
             raw.file_defs = file_defs
 
     # Receiver types for calls made at module scope (e.g. ``__main__`` blocks)
-    module_calls = [c for c in calls if c.caller_node_id == file_node_id and c.call_type == "attribute"]
-    if module_calls:
-        hints = _collect_receiver_hints(tree.root_node)
-        for raw in module_calls:
-            raw.receiver_hint = raw.receiver_hint or hints.get(raw.receiver or "")
+    for raw in calls:
+        if raw.caller_node_id == file_node_id and raw.scope_hints is None:
+            raw.scope_hints = module_hints
+            if raw.call_type == "attribute" and raw.receiver_hint is None:
+                raw.receiver_hint = module_hints.get(raw.receiver or "")
 
     return calls
 
@@ -372,6 +378,7 @@ def _extract_from_children(
     graph: KnowledgeGraph,
     class_name: str | None = None,
     class_node_id: str | None = None,
+    module_hints: dict[str, tuple[str, str]] | None = None,
 ) -> None:
     """Walk top-level children to find function/class definitions and extract calls."""
     for child in children:
@@ -413,13 +420,15 @@ def _extract_from_children(
                 _walk_for_calls(body, out, caller_id, file_path, enclosing_class_id, aliases)
                 if len(out) > start:
                     local_names, local_imports = _collect_local_bindings(actual)
-                    hints = None
+                    # the function's own hints, then module-level ones for names it doesn't bind
+                    scope = {k: v for k, v in (module_hints or {}).items() if k not in local_names}
+                    scope.update(_collect_receiver_hints(actual, outer=module_hints))
                     for raw in out[start:]:
                         raw.local_names, raw.local_imports = local_names, local_imports
-                        if raw.call_type == "attribute" and raw.receiver not in (None, "self", "cls"):
-                            if hints is None:
-                                hints = _collect_receiver_hints(actual)
-                            raw.receiver_hint = hints.get(raw.receiver)
+                        raw.scope_hints = scope
+                        if (raw.call_type == "attribute" and raw.receiver_hint is None
+                                and raw.receiver not in (None, "self", "cls")):
+                            raw.receiver_hint = scope.get(raw.receiver)
 
             # Decorators run when the ``def`` executes: the enclosing class body or module calls them
             dec_owner = (_existing(graph, class_node_id) if class_name else None) or file_node_id
@@ -450,6 +459,7 @@ def _extract_from_children(
                     graph,
                     class_name=full_cls_name,
                     class_node_id=cls_node_id,
+                    module_hints=module_hints,
                 )
 
         else:
@@ -534,14 +544,32 @@ _TARGET_GROUPS = frozenset({
 })
 
 
-def _collect_receiver_hints(scope_node: Any) -> dict[str, tuple[str, str]]:
+_SEP, _SUB = "\x1f", "\x1e"  # pack several hints / a nested hint into one hint text
+
+
+def _pack(hint: tuple[str, str]) -> str:
+    return f"{hint[0]}{_SUB}{hint[1]}"
+
+
+def _unpack(text: str) -> tuple[str, str]:
+    how, _, rest = text.partition(_SUB)
+    return how, rest
+
+
+def _collect_receiver_hints(
+    scope_node: Any, outer: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, tuple[str, str]]:
     """Known types of local names in a function (or module) scope, as unresolved text.
 
     Returns name -> (how, text), how being ``annotation`` (``x: T`` parameter or
     assignment), ``constructor`` (``x = T(...)``, ``with T(...) as x``) or
     ``call_attr`` (``x = A.b(...)``: a module-qualified constructor or a
     classmethod factory, decided at resolution). An unannotated name keeps a
-    type only if every assignment to it agrees (``None`` assignments ignored).
+    type only if every assignment to it agrees (``None`` assignments ignored):
+    one hint, or several packed as ``one_of`` that must resolve to the same class.
+    ``x = y`` takes y's hint (``outer``'s for a name this scope doesn't bind); a y
+    bound nowhere is a class alias (``_Cart = Cart``). ``for x in it`` takes the
+    element type of ``it`` (``elem``).
     """
     declared: dict[str, tuple[str, str]] = {}
     seen: dict[str, set[tuple[str, str] | None]] = {}
@@ -550,18 +578,18 @@ def _collect_receiver_hints(scope_node: Any) -> dict[str, tuple[str, str]]:
         return n.text.decode("utf-8", errors="replace")
 
     def call_hint(value: Any | None) -> tuple[str, str] | None:
-        if value is None or value.type != "call":
+        hint = _declared_call_hint(value)
+        return (hint[0], hint[1]) if hint is not None else None
+
+    def value_hint(value: Any | None) -> tuple[str, str] | None:
+        if value is None:
             return None
-        fn = value.child_by_field_name("function")
-        if fn is None:
-            return None
-        if fn.type == "identifier":
-            return ("constructor", text(fn))
-        if fn.type == "attribute":
-            obj = fn.child_by_field_name("object")
-            if obj is not None and obj.type == "identifier":
-                return ("call_attr", text(fn))
-        return None
+        if value.type == "identifier":
+            return ("alias", text(value))  # ``x = y``: x takes y's type
+        if (value.type == "attribute" and (obj := value.child_by_field_name("object")) is not None
+                and obj.type == "identifier" and obj.text == b"self"):
+            return ("self_attr", text(value.child_by_field_name("attribute")))  # ``x = self.cart``
+        return call_hint(value)
 
     def note(name_node: Any | None, hint: tuple[str, str] | None) -> None:
         if name_node is not None and name_node.type == "identifier":
@@ -577,8 +605,13 @@ def _collect_receiver_hints(scope_node: Any) -> dict[str, tuple[str, str]]:
                 unknown_targets(c)
 
     params = scope_node.child_by_field_name("parameters") if scope_node.type == "function_definition" else None
+    param_names: set[str] = set()
     if params is not None:
         for p in params.named_children:
+            pname = p if p.type == "identifier" else p.child_by_field_name("name") or next(
+                (c for c in p.named_children if c.type == "identifier"), None)
+            if pname is not None and pname.type == "identifier":
+                param_names.add(text(pname))
             if p.type in ("typed_parameter", "typed_default_parameter"):
                 name = p.child_by_field_name("name")
                 if name is None:
@@ -601,11 +634,39 @@ def _collect_receiver_hints(scope_node: Any) -> dict[str, tuple[str, str]]:
                         declared[text(left)] = ("annotation", text(ann))
                     elif right is not None and right.type == "none":
                         pass
+                    elif right is not None and right.type == "conditional_expression":
+                        # ``a if c else b``: both branches (None aside) must agree on a class
+                        for branch in (right.named_children[0], right.named_children[-1]):
+                            if branch.type != "none":
+                                note(left, value_hint(branch))
                     else:
-                        note(left, call_hint(right))
+                        note(left, value_hint(right))
+                elif (left is not None and left.type in ("pattern_list", "tuple_pattern")
+                        and (inner := call_hint(right)) is not None):
+                    # ``a, b = f()``: element i of f's ``tuple[...]`` return type
+                    for i, item in enumerate(left.named_children):
+                        if item.type == "identifier":
+                            note(item, ("call_item", f"{i}|{inner[0]}|{inner[1]}"))
+                        else:
+                            unknown_targets(item)
                 else:
                     unknown_targets(left)
-            elif t in ("augmented_assignment", "for_statement"):
+            elif t == "for_statement":
+                left, right = child.child_by_field_name("left"), child.child_by_field_name("right")
+                inner = None
+                if right is not None and right.type == "identifier":
+                    inner = ("name", text(right))
+                elif right is not None and right.type == "attribute" and (
+                        (obj := right.child_by_field_name("object")) is not None and obj.type == "identifier"
+                        and obj.text in (b"self", b"cls")):
+                    inner = ("self_attr", text(right.child_by_field_name("attribute")))
+                elif right is not None:
+                    inner = call_hint(right)
+                if left is not None and left.type == "identifier" and inner is not None:
+                    note(left, ("elem", _pack(inner)))
+                else:
+                    unknown_targets(left)
+            elif t == "augmented_assignment":
                 unknown_targets(child.child_by_field_name("left"))
             elif t == "named_expression":
                 note(child.child_by_field_name("name"), None)
@@ -615,6 +676,9 @@ def _collect_receiver_hints(scope_node: Any) -> dict[str, tuple[str, str]]:
                 value = child.named_children[0] if child.named_children else None
                 if child.parent is not None and child.parent.type == "with_item":
                     note(target, call_hint(value))
+                elif (child.parent is not None and child.parent.type == "except_clause" and value is not None
+                        and value.type in ("identifier", "attribute")):
+                    note(target, ("annotation", text(value)))  # ``except E as e``
                 else:
                     unknown_targets(alias)
             visit(child)
@@ -624,26 +688,89 @@ def _collect_receiver_hints(scope_node: Any) -> dict[str, tuple[str, str]]:
         visit(body)
     hints = dict(declared)
     for name, found in seen.items():
-        if name in hints or len(found) != 1:
+        if name in hints or not found or None in found:
             continue
-        only = next(iter(found))
-        if only is not None:
-            hints[name] = only
-    return hints
+        if len(found) == 1:
+            hints[name] = next(iter(found))
+        else:  # several assignments: kept only if they all resolve to one class
+            hints[name] = ("one_of", _SEP.join(_pack(h) for h in sorted(found)))
+    bound = set(declared) | set(seen) | param_names
+
+    def deref(hint: tuple[str, str], depth: int = 0) -> tuple[str, str] | None:
+        """Resolve ``x = y`` (one_of members too); unknown y -> None."""
+        if hint[0] == "alias":
+            target = hint[1]
+            if target in bound:
+                found = hints.get(target)
+            elif outer is not None and target in outer:
+                found = outer[target]
+            else:
+                return ("annotation", target)  # bound nowhere here: a class alias (``_Cart = Cart``)
+            return deref(found, depth + 1) if found is not None and depth < 4 else None
+        if hint[0] == "one_of":
+            parts = [deref(_unpack(x), depth + 1) for x in hint[1].split(_SEP)]
+            if any(x is None for x in parts):
+                return None
+            return ("one_of", _SEP.join(_pack(x) for x in parts))
+        if hint[0] == "elem":
+            how, rest = _unpack(hint[1])
+            if how != "name":
+                return hint
+            target = (hints.get(rest) if rest in bound else (outer or {}).get(rest))
+            target = deref(target, depth + 1) if target is not None and depth < 4 else None
+            return ("elem", _pack(target)) if target is not None else None
+        return hint
+
+    out: dict[str, tuple[str, str]] = {}
+    for name, hint in hints.items():
+        resolved = deref(hint)
+        if resolved is not None:
+            out[name] = resolved
+    return out
+
+
+_TYPE_WRAPPERS = frozenset({"Optional", "Union", "ClassVar", "Final", "Type", "type", "Annotated"})
+_SELF_TYPES = frozenset({"Self", "typing.Self", "typing_extensions.Self", "t.Self"})
+
+
+def _split_top_level(text: str) -> list[str]:
+    """Split ``A, B[C, D], E`` at commas outside brackets."""
+    parts, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        parts.append("".join(cur).strip())
+    return parts
 
 
 def _normalize_annotation(ann: str) -> str | None:
-    """``Optional[T]``, ``T | None``, ``"T"``, ``Union[T, None]`` -> ``T``; ``T[X]`` -> ``T``; else None."""
+    """The one class an annotation names, or None.
+
+    ``Optional[T]``, ``t.Optional["T"]``, ``T | None``, ``Union[T, None]``, ``ClassVar[T]``, ``Final[T]``,
+    ``Type[T]``, ``Annotated[T, ...]`` -> ``T``; ``T[X]`` -> ``T``. Two or more classes -> None.
+    """
     ann = ann.strip().strip("'\"").strip()
-    for wrapper in ("Optional[", "typing.Optional[", "Union[", "typing.Union["):
-        if ann.startswith(wrapper) and ann.endswith("]"):
-            parts = [x.strip() for x in ann[len(wrapper):-1].split(",")]
-            parts = [x for x in parts if x != "None"]
-            if len(parts) != 1:
-                return None
-            ann = parts[0]
+    for _ in range(4):
+        m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.S)
+        if m is None or m.group(1).rsplit(".", 1)[-1] not in _TYPE_WRAPPERS:
+            break
+        args = [a.strip().strip("'\"").strip() for a in _split_top_level(m.group(2))]
+        if m.group(1).rsplit(".", 1)[-1] == "Annotated":
+            args = args[:1]
+        args = [a for a in args if a != "None"]
+        if len(args) != 1:
+            return None
+        ann = args[0]
     if "|" in ann:
-        parts = [x.strip() for x in ann.split("|") if x.strip() != "None"]
+        parts = [x.strip().strip("'\"") for x in ann.split("|") if x.strip() != "None"]
         if len(parts) != 1:
             return None
         ann = parts[0]
@@ -651,6 +778,52 @@ def _normalize_annotation(ann: str) -> str | None:
     if not ann or not all(part.isidentifier() for part in ann.split(".")):
         return None
     return ann
+
+
+_ELEMENT_CONTAINERS = frozenset({
+    "list", "List", "set", "Set", "frozenset", "FrozenSet", "Sequence", "MutableSequence", "Iterable", "Iterator",
+    "Generator", "Collection", "AbstractSet", "MutableSet", "deque", "Deque", "Reversible", "KeysView",
+})
+
+
+def _element_type(ann: str) -> str | None:
+    """What iterating an ``ann`` yields: ``list[T]``, ``Iterator[T]``, ``Generator[T, ...]``, ``tuple[T, ...]``."""
+    ann = ann.strip().strip("'\"").strip()
+    for _ in range(3):  # unwrap Optional[...] / X | None around the container
+        m = re.match(r"^(?:[\w.]*\.)?Optional\[(.*)\]$", ann, re.S)
+        if m is not None:
+            ann = m.group(1).strip().strip("'\"")
+            continue
+        parts = [p.strip() for p in _split_top_level(ann.replace("|", ",")) if p.strip() != "None"] if "|" in ann else None
+        if parts is not None and len(parts) == 1:
+            ann = parts[0]
+            continue
+        break
+    m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.S)
+    if m is None:
+        return None
+    base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
+    if base in _ELEMENT_CONTAINERS and args:
+        return args[0]
+    if base in ("tuple", "Tuple") and len(args) == 2 and args[1] == "...":
+        return args[0]
+    return None
+
+
+def _is_type_of(ann: str) -> bool:
+    """``type[T]`` / ``Type[T]`` / ``t.Type[T]``: the attribute holds a class, so calling it constructs T."""
+    return re.match(r"^(?:[\w.]*\.)?(?:type|Type)\[", ann.strip().strip("'\"")) is not None
+
+
+def _tuple_item(ann: str, index: int) -> str | None:
+    """Element ``index`` of a ``tuple[A, B]`` / ``Tuple[A, B]`` annotation (not ``tuple[A, ...]``)."""
+    m = re.match(r"^(?:[\w.]*\.)?(?:tuple|Tuple)\[(.*)\]$", ann.strip().strip("'\""), re.S)
+    if m is None:
+        return None
+    items = _split_top_level(m.group(1))
+    if "..." in items or index >= len(items):
+        return None
+    return items[index]
 
 
 class _ClassResolver:
@@ -668,6 +841,7 @@ class _ClassResolver:
         self.same_file = same_file_index
         self.methods = class_method_index
         self._method_cache: dict[tuple[str, str], str | None] = {}
+        self._attr_cache: dict[tuple[str, str], str | None] = {}
 
     def class_ref(self, ann: str, file_path: str) -> str | None:
         name = _normalize_annotation(ann)
@@ -687,22 +861,176 @@ class _ClassResolver:
             return target
         return None
 
-    def from_hint(self, hint: tuple[str, str], file_path: str) -> str | None:
-        how, ann = hint
-        if how in ("annotation", "constructor"):
-            return self.class_ref(ann, file_path)
-        # call_attr ``A.b(...)``: module-qualified constructor, or a classmethod factory on class A
-        cid = self.class_ref(ann, file_path)
-        if cid is not None:
-            return cid
-        head, _, attr = ann.rpartition(".")
-        owner = self.class_ref(head, file_path)
-        if owner is None:
+    def from_hint(
+        self,
+        hint: tuple[str, str],
+        file_path: str,
+        ctx_class: str | None = None,
+        scope: dict[str, tuple[str, str]] | None = None,
+        depth: int = 0,
+    ) -> str | None:
+        """The class a hint names, in ``file_path``'s scope. ``ctx_class`` is the enclosing class (for
+        ``self``/``cls``/``Self``); ``scope`` types the head of ``x.m()`` hints. Unknown -> None."""
+        if depth > 4:
             return None
-        method = self.graph.get_node(self.lookup(owner, attr) or "")
-        if method is not None and "@classmethod" in (method.decorators or []):
+        how, text = hint[0], hint[1]
+        if how == "annotation":
+            if ctx_class is not None and text.strip("'\"") in _SELF_TYPES:
+                return ctx_class
+            return self.class_ref(text, file_path)
+        if how in ("constructor", "call_attr"):
+            cls_id, fn, owner = self._callee(how, text, file_path, ctx_class, scope, depth)
+            if cls_id is not None:
+                return cls_id
+            return self._returns(fn, owner)
+        if how == "self_attr":
+            return self.attr_type(ctx_class, text, depth + 1) if ctx_class is not None else None
+        if how == "one_of":
+            found = {self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in text.split(_SEP)}
+            return found.pop() if len(found) == 1 else None
+        if how == "elem":
+            ann, where = self._declared_text(_unpack(text), file_path, ctx_class, scope, depth)
+            item = _element_type(ann) if ann else None
+            return self.class_ref(item, where) if item else None
+        if how == "call_item":
+            index, inner_how, inner_text = text.split("|", 2)
+            cls_id, fn, owner = self._callee(inner_how, inner_text, file_path, ctx_class, scope, depth)
+            ret = ((fn.metadata or {}).get("return_type") if fn is not None else None) or ""
+            item = _tuple_item(ret, int(index))
+            if item is None:
+                return None
+            if owner is not None and item.strip("'\"") in _SELF_TYPES:
+                return owner
+            return self.class_ref(item, fn.file_path)
+        return None
+
+    def _declared_text(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[str | None, str]:
+        """The declared type text behind a hint, and the file it is to be read in: an annotation,
+        a callee's return annotation, or a ``self.<attr>`` annotation."""
+        how, text = hint
+        if how == "annotation":
+            return text, file_path
+        if how == "self_attr" and ctx_class is not None:
+            raw, where = self.attr_hint(ctx_class, text)
+            return (raw[1], where) if raw is not None and raw[0] == "annotation" else (None, file_path)
+        if how in ("constructor", "call_attr"):
+            _, fn, _ = self._callee(how, text, file_path, ctx_class, scope, depth)
+            ret = (fn.metadata or {}).get("return_type") if fn is not None else None
+            return (ret, fn.file_path) if ret else (None, file_path)
+        return None, file_path
+
+    def _callee(
+        self, how: str, text: str, file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[str | None, Node | None, str | None]:
+        """What ``text(...)`` calls: (class it constructs, or function/method node + owning class)."""
+        if how == "constructor":
+            cls_id = self.class_ref(text, file_path)
+            if cls_id is not None:
+                return cls_id, None, None
+            if text == "cls" and ctx_class is not None:
+                return ctx_class, None, None
+            target = self.imports.get((file_path, text)) or self.same_file.get((file_path, text))
+            node = self.graph.get_node(target) if target else None
+            return None, (node if node is not None and node.kind == NodeKind.FUNCTION else None), None
+        cls_id = self.class_ref(text, file_path)  # module-qualified constructor ``mod.Cls(...)``
+        if cls_id is not None:
+            return cls_id, None, None
+        head, _, attr = text.rpartition(".")
+        owner = None
+        if head in ("self", "cls"):
+            owner = ctx_class
+        elif "." not in head:
+            owner = self.class_ref(head, file_path)
+            if owner is None and scope and head in scope:
+                owner = self.from_hint(scope[head], file_path, ctx_class, scope, depth + 1)
+        if owner is not None:
+            method = self.graph.get_node(self.lookup(owner, attr) or "")
+            if method is None and head in ("self", "cls"):
+                # ``self.cart_class()``: an attribute holding a class (``x: type[T] = T`` / ``x = T``)
+                raw, where = self.attr_hint(owner, attr)
+                if raw is not None and raw[0] == "annotation" and _is_type_of(raw[1]):
+                    return self.class_ref(raw[1], where), None, None
+            return None, method, owner
+        module_id = self.imports.get((file_path, head)) if "." not in head else None
+        if module_id is not None and module_id.endswith(f":{NodeKind.FILE}"):
+            node = self.graph.get_node(f"{module_id.rsplit(':', 2)[0]}:{attr}:{NodeKind.FUNCTION}")
+            return None, node, None
+        return None, None, None
+
+    def _returns(self, fn: Node | None, owner: str | None) -> str | None:
+        """The class ``fn(...)`` returns: its return annotation; ``Self``/the owner; an unannotated classmethod."""
+        if fn is None:
+            return None
+        ret = (fn.metadata or {}).get("return_type")
+        if ret:
+            name = _normalize_annotation(ret)
+            if owner is not None and name is not None:
+                owner_name = owner.rsplit(":", 2)[1].rsplit(".", 1)[-1]
+                if name in _SELF_TYPES or name == owner_name:
+                    return owner
+            return self.class_ref(ret, fn.file_path)
+        if owner is not None and "@classmethod" in (fn.decorators or []):
             return owner
         return None
+
+    def _bases(self, class_id: str) -> list[str]:
+        node = self.graph.get_node(class_id)
+        out = []
+        for base in ((node.metadata or {}).get("base_classes") if node is not None else None) or ():
+            if "=" in base:  # metaclass=..., keyword arguments
+                continue
+            bid = self.class_ref(base, class_id.rsplit(":", 2)[0])
+            if bid is not None:
+                out.append(bid)
+        return out
+
+    def lookup_bases(self, class_id: str, method_name: str) -> str | None:
+        """``super().m()``: ``m`` on the bases of ``class_id``, in order."""
+        for base in self._bases(class_id):
+            found = self.lookup(base, method_name)
+            if found is not None:
+                return found
+        return None
+
+    def attr_hint(self, class_id: str, attr: str) -> tuple[list[str] | None, str]:
+        """The raw ``self.<attr>`` hint on ``class_id`` or its nearest base, with the declaring file."""
+        order, seen, i = [class_id], {class_id}, 0
+        while i < len(order) and i < 32:
+            cid = order[i]
+            i += 1
+            node = self.graph.get_node(cid)
+            hint = ((node.metadata or {}).get("attr_types") or {}).get(attr) if node is not None else None
+            if hint:
+                return hint, cid.rsplit(":", 2)[0]
+            for bid in self._bases(cid):
+                if bid not in seen:
+                    seen.add(bid)
+                    order.append(bid)
+        # ``self.options`` where ``options`` is a ``@property`` (or cached_property) with a return type
+        prop = self.graph.get_node(self.lookup(class_id, attr) or "")
+        if prop is not None and (prop.metadata or {}).get("return_type") and any(
+                d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in ("property", "cached_property") for d in prop.decorators or ()):
+            return ["annotation", prop.metadata["return_type"]], prop.file_path
+        return None, class_id.rsplit(":", 2)[0]
+
+    def attr_type(self, class_id: str, attr: str, depth: int = 0) -> str | None:
+        """The class of ``self.<attr>`` on ``class_id``: its attribute table, a base's, or a typed property."""
+        key = (class_id, attr)
+        if key in self._attr_cache:
+            return self._attr_cache[key]
+        self._attr_cache[key] = None  # cycle guard
+        found = None
+        if depth <= 4:
+            hint, where = self.attr_hint(class_id, attr)
+            if hint:
+                owner = next((c for c in [class_id] if c.rsplit(":", 2)[0] == where), class_id)
+                found = self.from_hint((hint[0], hint[1]), where, ctx_class=owner, depth=depth + 1)
+        self._attr_cache[key] = found
+        return found
 
     def lookup(self, class_id: str, method_name: str) -> str | None:
         """Method ``method_name`` on ``class_id`` or its bases (breadth-first, depth-bounded)."""
@@ -718,13 +1046,8 @@ class _ClassResolver:
             found = self.methods.get((cid, method_name))
             if found is not None:
                 break
-            node = self.graph.get_node(cid)
-            bases = (node.metadata or {}).get("base_classes") if node is not None else None
-            for base in bases or ():
-                if "=" in base:  # metaclass=..., keyword arguments
-                    continue
-                bid = self.class_ref(base, cid.rsplit(":", 2)[0])
-                if bid is not None and bid not in seen:
+            for bid in self._bases(cid):
+                if bid not in seen:
                     seen.add(bid)
                     order.append(bid)
         self._method_cache[key] = found
@@ -914,6 +1237,22 @@ def _parse_call_node(
     )
 
 
+def _except_binding(node: Any, name: bytes) -> tuple[str, str] | None:
+    """``except E as name:`` around ``node`` (same function): name is an E inside that block."""
+    cur = node.parent
+    while cur is not None and cur.type not in _SCOPE_NODES:
+        if cur.type == "except_clause":
+            pattern = next((c for c in cur.named_children if c.type == "as_pattern"), None)
+            alias = pattern.child_by_field_name("alias") if pattern is not None else None
+            if alias is not None and alias.named_children and alias.named_children[0].text == name:
+                value = pattern.named_children[0]
+                if value.type in ("identifier", "attribute"):
+                    return ("annotation", value.text.decode("utf-8", errors="replace"))
+                return None
+        cur = cur.parent
+    return None
+
+
 def _parse_callee(
     func_node: Any,
     call_line: int,
@@ -946,9 +1285,24 @@ def _parse_callee(
 
         method_name = attr.text.decode("utf-8", errors="replace")
 
-        # Check for chained call: foo().bar() -- skip outer, inner found by recursion
+        # Chained call: ``super().m()``, ``T(...).m()``, ``f(...).m()``, ``a.f(...).m()``. The inner call is
+        # found separately by recursion; the outer one is typed by what the inner returns.
         if obj.type == "call":
-            return None
+            inner = obj.child_by_field_name("function")
+            if inner is not None and inner.type == "identifier" and inner.text == b"super":
+                return RawCall(
+                    caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
+                    call_line=call_line, call_type="super_method", arg_count=arg_count, receiver="super",
+                    attr_chain=None, enclosing_class_id=enclosing_class_id,
+                )
+            hint = _declared_call_hint(obj)
+            if hint is None:
+                return None
+            return RawCall(
+                caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
+                call_line=call_line, call_type="attribute", arg_count=arg_count, receiver="<call>",
+                attr_chain=None, enclosing_class_id=enclosing_class_id, receiver_hint=(hint[0], hint[1]),
+            )
 
         # self.method()
         if obj.type == "identifier" and obj.text.decode("utf-8", errors="replace") == "self":
@@ -995,6 +1349,7 @@ def _parse_callee(
                 receiver=receiver_name,
                 attr_chain=None,
                 enclosing_class_id=enclosing_class_id,
+                receiver_hint=_except_binding(func_node, obj.text),
             )
 
     return None
@@ -1031,6 +1386,20 @@ def _resolve_call(
         stats.resolved += 1
         stats.self_calls += 1
         return None
+
+    # ``cls(...)`` in a classmethod (or ``__new__``): a constructor call on the enclosing class
+    if simple and call.call_name == "cls" and call.enclosing_class_id:
+        caller = graph.get_node(call.caller_node_id)
+        if caller is not None and ("@classmethod" in (caller.decorators or []) or caller.name in ("__new__", "__init_subclass__")):
+            stats.resolved += 1
+            stats.receiver_method += 1
+            return Edge(
+                source_id=call.caller_node_id,
+                target_id=call.enclosing_class_id,
+                type=EdgeType.CALLS,
+                confidence=0.8,
+                metadata=_build_edge_metadata(call, "receiver_method"),
+            )
 
     if local:
         stats.scope_bound += 1
@@ -1180,12 +1549,24 @@ def _resolve_tier3(
                 metadata=_build_edge_metadata(call, "receiver_method"),
             )
 
+    # super().method() -- the bases of the enclosing class
+    if call.call_type == "super_method" and call.enclosing_class_id:
+        method_id = classes.lookup_bases(call.enclosing_class_id, call.call_name)
+        if method_id is not None:
+            return Edge(
+                source_id=call.caller_node_id,
+                target_id=method_id,
+                type=EdgeType.CALLS,
+                confidence=0.8,
+                metadata=_build_edge_metadata(call, "receiver_method"),
+            )
+
     # self.client.method() -- resolve self.client's type, then look up method
     if call.call_type == "self_attr_method" and call.enclosing_class_id and call.attr_chain:
         attr_name = call.attr_chain[0]  # "client"
         method_name = call.attr_chain[1]  # "method"
 
-        resolved_class_id = _resolve_self_attr_type(
+        resolved_class_id = classes.attr_type(call.enclosing_class_id, attr_name) or _resolve_self_attr_type(
             call.enclosing_class_id,
             attr_name,
             class_method_index,
@@ -1206,7 +1587,9 @@ def _resolve_tier3(
 
     # x.method() where the local x has a known type (annotation, constructor, factory)
     if call.call_type == "attribute" and call.receiver_hint is not None:
-        class_id = classes.from_hint(call.receiver_hint, call.caller_file)
+        class_id = classes.from_hint(
+            call.receiver_hint, call.caller_file, ctx_class=call.enclosing_class_id, scope=call.scope_hints,
+        )
         if class_id is not None:
             method_id = classes.lookup(class_id, call.call_name)
             if method_id is not None:
