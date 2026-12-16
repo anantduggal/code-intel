@@ -29,6 +29,9 @@ class PythonPlugin(BaseLanguagePlugin):
 
     def trace_calls(self, graph, symtab, ctx):
         from pipeline.call_tracer import trace_calls
+        from pipeline.references import collect_name_reads
 
         ctx.log("Tracing calls...")
-        return trace_calls(graph, symtab, ctx.root)
+        graph = trace_calls(graph, symtab, ctx.root)
+        # Names each file reads (dead code demotes a symbol whose name is read to "suspected")
+        return collect_name_reads(graph, ctx.root)

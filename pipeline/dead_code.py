@@ -618,6 +618,51 @@ def _detect_dead_sccs(
 # ---------------------------------------------------------------------------
 
 
+def _name_read_demotions(
+    graph: KnowledgeGraph,
+    symbol_by_id: dict[str, Node],
+    dead_candidates: set[str],
+    callers_of: dict[str, set[str]],
+) -> dict[str, str]:
+    """Dead candidates whose bare name is read outside their own definition -> reason.
+
+    Uses the ``name_reads`` that pipeline/references.py stores on File nodes (no-op
+    without them). A read anywhere counts (vulture's rule): a dead ``foo`` stays
+    confirmed only if no ``foo`` / ``x.foo`` / ``getattr(x, "foo")`` / ``__all__``
+    entry exists outside its own span, so self-recursion does not count. Callees of a
+    demoted symbol are demoted too: if the caller may be alive, so may they.
+    """
+    reads: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE and node.metadata and node.metadata.get("name_reads"):
+            for name, lines in node.metadata["name_reads"].items():
+                reads[name].extend((node.file_path, line) for line in lines)
+    if not reads:
+        return {}
+
+    demoted: dict[str, str] = {}
+    for nid in sorted(dead_candidates):
+        node = symbol_by_id[nid]
+        bare = node.name.rsplit(".", 1)[-1]
+        start, end = node.start_line or 0, node.end_line or node.start_line or 0
+        for file_path, line in sorted(reads.get(bare, ())):
+            if file_path == node.file_path and start <= line <= end:
+                continue
+            demoted[nid] = f"name '{bare}' is read at {file_path}:{line} (unresolved)"
+            break
+
+    changed = True
+    while changed:
+        changed = False
+        for nid in sorted(dead_candidates - demoted.keys()):
+            via = next((c for c in sorted(callers_of.get(nid, ())) if c in demoted), None)
+            if via is not None:
+                demoted[nid] = f"reached from possibly-alive {symbol_by_id[via].name}"
+                changed = True
+    logger.info("Name-read rule: %d dead symbols demoted to suspected", len(demoted))
+    return demoted
+
+
 def _detect_suspected(
     symbol_ids: set[str],
     dead_candidates: set[str],
@@ -1015,6 +1060,11 @@ def detect_dead_code(
     scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons, callers_of)
     dead_candidates.update(scc_dead)
 
+    # 5b. Name-read rule: a dead verdict is only "possibly dead" if the symbol's
+    # name is read anywhere outside its own definition (unresolved liveness signal)
+    name_read_suspects = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
+    dead_candidates -= name_read_suspects.keys()
+
     # 6. Suspected detection
     test_node_ids: set[str] = set()
     for node in graph.iter_nodes():
@@ -1051,6 +1101,11 @@ def detect_dead_code(
             else:
                 node.metadata["dead_reason"] = "transitively dead: all callers dead"
                 node.metadata["dead_detail"] = "orphaned_chain"
+        elif nid in name_read_suspects:
+            node.metadata["dead_status"] = "suspected"
+            node.metadata["dead_confidence"] = 0.6
+            node.metadata["dead_reason"] = name_read_suspects[nid]
+            node.metadata["dead_detail"] = "name_read"
         elif nid in suspected:
             node.metadata["dead_status"] = "suspected"
             node.metadata["dead_confidence"] = 0.7

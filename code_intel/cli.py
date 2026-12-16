@@ -41,6 +41,7 @@ from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, _
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
 from pipeline.api_client_mapper import map_api_clients
 from pipeline.call_tracer import trace_calls
+from pipeline.references import collect_name_reads
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -386,6 +387,7 @@ def _try_incremental_build(
         _log("Re-resolving Python imports and calls...")
         graph = resolve_imports(graph, symbol_table, repo_path, changed_files=all_py_reprocess)
         graph = trace_calls(graph, symbol_table, repo_path, changed_files=all_py_reprocess)
+        graph = collect_name_reads(graph, repo_path, changed_files=all_py_reprocess)
     if run_ts_stages and frontend_root:
         _log("Re-resolving TypeScript imports...")
         graph = resolve_ts_imports(graph, symbol_table, frontend_root, changed_files=all_ts_reprocess)
