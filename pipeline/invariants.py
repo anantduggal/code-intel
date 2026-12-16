@@ -13,9 +13,12 @@ edge loss.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -250,3 +253,120 @@ def diff_layer1(candidate: KnowledgeGraph, full: KnowledgeGraph) -> Layer1Diff:
     ce, fe = layer1_edges(candidate), layer1_edges(full)
     cn, fn = layer1_nodes(candidate), layer1_nodes(full)
     return Layer1Diff(missing_edges=fe - ce, stale_edges=ce - fe, missing_nodes=fn - cn, stale_nodes=cn - fn)
+
+
+# ---------------------------------------------------------------------------
+# Strict comparison (exact, for gates) and search-sidecar ghosts
+# ---------------------------------------------------------------------------
+
+# Node metadata written by global (Layer-2) analysis, compared in the Layer-2 report instead.
+_GLOBAL_META_PREFIXES = ("dead_", "alive_")
+
+
+def _digest(value: object) -> str:
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+    return hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
+
+
+def node_key_attrs(node) -> tuple:
+    """Attributes the query tools return for a node, beyond its id, kind, path and span."""
+    meta = {k: v for k, v in (node.metadata or {}).items() if not k.startswith(_GLOBAL_META_PREFIXES)}
+    return (
+        node.name,
+        node.qualified_name,
+        node.parameters,
+        tuple(node.decorators or ()),
+        node.is_async,
+        node.is_test,
+        _digest(node.docstring),
+        _digest(node.source),
+        _digest(meta),
+    )
+
+
+def _coupling_pairs(graph: KnowledgeGraph) -> Counter:
+    return Counter(
+        (*sorted((e.source_id, e.target_id)), (e.metadata or {}).get("co_change_count"))
+        for e in graph.iter_edges()
+        if e.type == EdgeType.COUPLED_WITH
+    )
+
+
+def _edge_example(k: tuple) -> str:
+    src, tgt, etype, conf, tier = k
+    return f"{src} -[{etype} {conf} {tier}]-> {tgt}"
+
+
+def strict_violations(graph: KnowledgeGraph, baseline: KnowledgeGraph, *, examples: int = 5) -> list[Violation]:
+    """Exact comparison against a baseline of the same commit (normally a full build).
+
+    Fails on any difference in Layer-1 nodes (id, kind, path, span), their key attributes,
+    the Layer-1 edge multiset (with confidence and resolution tier), and co-change coupling
+    (pairs and counts; deterministic from git history). Layer-2 differences are reported by
+    :func:`layer2_report`, not here.
+    """
+    out: list[Violation] = []
+    d = diff_layer1(graph, baseline)
+    for check, keys in (("strict_missing_nodes", d.missing_nodes), ("strict_stale_nodes", d.stale_nodes)):
+        if keys:
+            kinds = dict(Counter(k[1] for k in keys))
+            out.append(Violation(check, f"Layer-1 nodes (id, kind, path, span) by kind {kinds}", len(keys),
+                                 sorted(k[0] for k in keys)[:examples]))
+    for check, c in (("strict_missing_edges", d.missing_edges), ("strict_stale_edges", d.stale_edges)):
+        if c:
+            types = dict(Counter(k[2] for k in c.elements()))
+            out.append(Violation(check, f"Layer-1 edges (source, target, type, confidence, tier) by type {types}",
+                                 sum(c.values()), [_edge_example(k) for k in sorted(c)[:examples]]))
+
+    base_nodes = {n.id: n for n in baseline.iter_nodes() if n.kind not in LAYER2_NODE_KINDS}
+    changed = sorted(
+        n.id for n in graph.iter_nodes()
+        if n.id in base_nodes and n.kind not in LAYER2_NODE_KINDS
+        and node_key_attrs(n) != node_key_attrs(base_nodes[n.id])
+    )
+    if changed:
+        out.append(Violation("strict_node_attrs", "node attributes (name, signature, decorators, flags, "
+                             "docstring, source, metadata) differ", len(changed), changed[:examples]))
+
+    gc, bc = _coupling_pairs(graph), _coupling_pairs(baseline)
+    if gc != bc:
+        diff = (bc - gc) + (gc - bc)
+        out.append(Violation("strict_coupling", "COUPLED_WITH pairs or co-change counts differ",
+                             sum(diff.values()), [f"{a} ~ {b} ({n})" for a, b, n in sorted(diff, key=str)[:examples]]))
+    return out
+
+
+def layer2_report(graph: KnowledgeGraph, baseline: KnowledgeGraph) -> dict[str, tuple[int, int]]:
+    """Layer-2 counts (candidate, baseline) that differ: communities, processes, memberships, dead status."""
+    def counts(g: KnowledgeGraph) -> Counter:
+        c: Counter = Counter()
+        for n in g.iter_nodes():
+            if n.kind in LAYER2_NODE_KINDS:
+                c[f"nodes:{n.kind.value}"] += 1
+            status = (n.metadata or {}).get("dead_status")
+            if status:
+                c[f"dead_status:{status}"] += 1
+        for e in g.iter_edges():
+            if e.type in (EdgeType.MEMBER_OF, EdgeType.STEP_IN_PROCESS):
+                c[f"edges:{e.type.value}"] += 1
+        return c
+
+    gc, bc = counts(graph), counts(baseline)
+    return {k: (gc[k], bc[k]) for k in sorted(set(gc) | set(bc)) if gc[k] != bc[k]}
+
+
+def search_ghosts(graph: KnowledgeGraph, index_dir: Path) -> Violation | None:
+    """Search sidecars (text representations, BM25 documents) must only name nodes of this graph."""
+    ids: set[str] = set()
+    text_path, bm25_path = index_dir / "text_representations.json", index_dir / "bm25_index.json"
+    if text_path.exists():
+        ids |= set(json.loads(text_path.read_text()))
+    if bm25_path.exists():
+        ids |= set(json.loads(bm25_path.read_text()).get("doc_ids", []))
+    node_ids = {n.id for n in graph.iter_nodes()}
+    ghosts = sorted(ids - node_ids)
+    if not ghosts:
+        return None
+    return Violation("search_ghosts", "search results that are not nodes of the graph", len(ghosts), ghosts[:5])
