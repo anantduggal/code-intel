@@ -80,6 +80,9 @@ code-intel build --incremental --repo . >/dev/null && code-intel prepush --fail-
 `bash examples/pr-report-demo.sh` runs the whole flow without GitHub. It creates a throwaway two-commit repository,
 writes a fake `pull_request` event, and prints the comment the action would post and the `prepush` tables.
 
+Why it works this way (one edited comment, a review per push for new findings only, anchors only on changed lines):
+[decision 0025](decisions/0025-pull-request-feedback.md).
+
 ## How "removed but still referenced" works
 
 The head commit's graph has no node for a deleted function, so its callers cannot be followed. The report matches the
