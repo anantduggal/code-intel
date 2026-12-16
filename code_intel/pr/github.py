@@ -88,6 +88,9 @@ class GitHub:
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "code-intel-pr"},
             timeout=timeout, transport=transport,
         )
+        # One run reads the comments once: `code-intel pr` looks for the marked comment before rendering (the last
+        # report's state is in it) and again to edit it. A client lives for one run, so the answer cannot go stale.
+        self._found: dict[tuple[int, str], dict[str, Any] | None] = {}
 
     def _request(self, method: str, path: str, **kw: Any) -> Any:
         resp = self._client.request(method, path, **kw)
@@ -100,7 +103,12 @@ class GitHub:
         return resp.json() if resp.content else None
 
     def find_comment(self, number: int, marker: str) -> dict[str, Any] | None:
-        """The first comment on the pull request whose body carries ``marker`` (paginated)."""
+        """The first comment on the pull request whose body carries ``marker`` (paginated; listed once per client)."""
+        if (number, marker) not in self._found:
+            self._found[number, marker] = self._find_comment(number, marker)
+        return self._found[number, marker]
+
+    def _find_comment(self, number: int, marker: str) -> dict[str, Any] | None:
         page = 1
         while True:
             batch = self._request("GET", f"/repos/{self.repo}/issues/{number}/comments",
@@ -116,9 +124,12 @@ class GitHub:
         """Edit the marked comment in place, or create it. Returns (``updated`` | ``created``, comment)."""
         existing = self.find_comment(number, marker)
         if existing is not None:
-            return "updated", self._request("PATCH", f"/repos/{self.repo}/issues/comments/{existing['id']}",
-                                            json={"body": body})
-        return "created", self._request("POST", f"/repos/{self.repo}/issues/{number}/comments", json={"body": body})
+            action, comment = "updated", self._request("PATCH", f"/repos/{self.repo}/issues/comments/{existing['id']}",
+                                                        json={"body": body})
+        else:
+            action, comment = "created", self._request("POST", f"/repos/{self.repo}/issues/{number}/comments", json={"body": body})
+        self._found[number, marker] = comment
+        return action, comment
 
     def create_review(self, number: int, commit_id: str, body: str, comments: list[dict[str, Any]],
                       event: str = "COMMENT") -> dict[str, Any]:

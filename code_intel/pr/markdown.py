@@ -1,6 +1,7 @@
 """The diff report as GitHub-flavoured markdown: the sticky pull-request comment (and ``code-intel prepush --markdown``).
 
-The comment starts with a hidden marker so each push finds and edits the same comment instead of adding one.
+The comment starts with a hidden marker so each push finds and edits the same comment instead of adding one, then
+(from ``code-intel pr``) a hidden state line the next push compares against (:mod:`code_intel.pr.since`).
 Locations link to the head commit when the repository and sha are known. The body stays under GitHub's 65,536
 character limit: lists are cut at a display limit and the details section is the first thing dropped.
 """
@@ -63,19 +64,23 @@ def render_markdown(
     footer: str = "",
     limit: int = 15,
     details: bool = True,
+    state: str = "",
+    since: str | None = None,
 ) -> str:
-    """The sticky comment body for one diff report."""
-    body = _render(report, _Links(repo, head_sha, server_url), title, footer, limit, details)
+    """The sticky comment body for one diff report. *state*: the hidden line for the next push; *since*: the line
+    saying what moved since the last report (both from :mod:`code_intel.pr.since`)."""
+    top = [MARKER, *([state] if state else []), f"### {title}", "", *([since, ""] if since else [])]
+    body = _render(report, _Links(repo, head_sha, server_url), top, footer, limit, details)
     if len(body) > GITHUB_LIMIT and details:
-        body = _render(report, _Links(repo, head_sha, server_url), title, footer, limit, False)
+        body = _render(report, _Links(repo, head_sha, server_url), top, footer, limit, False)
     if len(body) > GITHUB_LIMIT:
         body = body[: GITHUB_LIMIT - 200] + "\n\n…(truncated: GitHub's comment size limit)\n"
     return body
 
 
-def _render(r: dict[str, Any], links: _Links, title: str, footer: str, limit: int, details: bool) -> str:
+def _render(r: dict[str, Any], links: _Links, top: list[str], footer: str, limit: int, details: bool) -> str:
     c = r["counts"]
-    lines: list[str] = [MARKER, f"### {title}", ""]
+    lines: list[str] = list(top)
     if not r["changed"] and not r.get("removed"):
         lines += [("No changed functions, methods or classes found in the graph for this diff "
                    f"({c['files']} files changed)."), ""]
