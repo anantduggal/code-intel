@@ -19,12 +19,24 @@ import type {
   View,
 } from "@/lib/types";
 
+// Sizes measured on django 5.1 (50k nodes; 9,541 communities, the largest 3,451 members).
 export const GALAXY_LIMIT = 6000;
+/**
+ * Communities under 3 members are not drawn as stars: on django 9,287 of the 9,541 are singletons or pairs
+ * (27% of members). As stars they would be 37x the 254 that carry structure, a speckle that hides it. Their
+ * members stay reachable through search and the detail panel.
+ */
 export const GALAXY_MIN_MEMBERS = 3;
 export const GALAXY_EDGE_LIMIT = 5000;
+/**
+ * A drill shows the hubs first and streams the rest: the first 300 (degree order) arrive in 0.7-1.2 s on django
+ * (2 runs), each further page of 400 in 0.2-0.3 s. Only 14 django communities have more than 300 members.
+ */
 export const COMMUNITY_FIRST_PAGE = 300;
 export const REVEAL_MEMBER_LIMIT = 400;
+/** Auto-streaming stops at 1200 (8 django communities are bigger); "Load more" goes on from there. */
 export const COMMUNITY_NODE_LIMIT = 1200;
+/** Members bloomed around a focused star in the galaxy: its hubs, enough to read the star's shape. */
 export const BLOOM_MEMBER_LIMIT = 60;
 const CONNECTION_LIMIT = 500;
 const EDGE_TOUCH_LIMIT = 5000;
