@@ -1,6 +1,6 @@
 # 0065. Framework plug-ins state what a framework calls on the code's behalf
 
-**Status:** Proposed (framework plug-in registry, `pipeline/frameworks/`). Extends
+**Status:** Accepted (framework plug-in registry, `pipeline/frameworks/`; `6e3004d` to `e5710c8`). Extends
 [0012](0012-dead-code-roots-before-dead-code.md): framework plug-ins are how a language's framework roots get
 modelled.
 
@@ -70,11 +70,16 @@ Measured on the branch that introduced this record.
   | encode/rest-framework-tutorial f6a1ab5 | 12 | 0 | 0.83 / 0.83 (1.00 / 1.00 when `ANY` matches any method) |
 
   Before, the FastAPI template's 23 handlers were found at the unprefixed path (`/items/`, not `/api/v1/items/`).
-- **Dead code:** on the Flask examples, dead goes from 3 to 0 and suspected from 3 to 1. All 5 flips are route
-  handlers or request hooks.
+- **Dead code:** on the Flask 3.1.3 examples, dead goes from 3 to 0 and possibly dead from 3 to 1. All 5 flips are
+  route handlers or request hooks. Measured with the code just before (`f9f7803`) and with `e5710c8`:
+  `code-intel build --repo <flask clone> --db <out>/graph.db`, then
+  `code-intel dead examples --possibly --json --db <out>/graph.db --repo <flask clone>`.
 - **No change on repos without web frameworks:** `python -m code_intel.graph_diff MAIN LANE --attrs` on click 8.1.8
   and rich 13.9.4 shows no difference.
-- **Base classes by simple name:** this would have marked 6 click classes as Django management commands.
+- **Base classes by simple name:** a repository's own `BaseCommand` and its subclasses (click has both) would be
+  taken for Django management commands whenever the repository also uses Django.
+  `test_a_base_class_named_like_djangos_counts_only_when_it_is_djangos` pins that only a base resolving to Django's
+  counts.
 - **Unbounded include expansion:** on Django 5.1.4 it gave 43,526 routes and stalled process detection. The bound
   gives 947; see `test_django_include_cycle_is_bounded`.
 
