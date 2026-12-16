@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import logging
 import textwrap
+from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
@@ -17,7 +19,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
 from code_intel.scip.decode import DEFINITION, Document, Occurrence, ScipIndex
-from code_intel.scip.overlay import apply_scip_overlay
+from code_intel.scip.overlay import OverlayStats, apply_scip_overlay
 from pipeline.build import POST_CALLS
 from pipeline.invariants import CALL_RESOLUTION_TIERS
 
@@ -199,88 +201,88 @@ def _calls(g) -> dict[tuple[str, str], Edge]:
     return {(e.source_id, e.target_id): e for e in g.get_edges(edge_type=EdgeType.CALLS)}
 
 
-def test_the_index_wins_where_it_resolves_a_site(git_repo) -> None:
-    repo, g = _shop(git_repo)
-    assert (CHECKOUT, CART_TOTAL) not in _calls(g)  # the plug-in alone cannot type `cart`
-    # a wrong plug-in edge at that site: `total` linked to Invoice.total
-    g.add_edge(Edge(CHECKOUT, INVOICE_TOTAL, EdgeType.CALLS, 0.8, {"call_line": 10, "resolution_tier": "receiver_method"}))
+@dataclass
+class _Overlaid:
+    """A graph after the overlay, with its CALLS edges from before and the overlay's stats."""
+
+    graph: KnowledgeGraph
+    before: dict[tuple[str, str], Edge]
+    stats: OverlayStats
+
+    @property
+    def after(self) -> dict[tuple[str, str], Edge]:
+        """The CALLS edges now, by (caller, callee)."""
+        return _calls(self.graph)
+
+
+def _overlay(g: KnowledgeGraph, index: ScipIndex, root: Path) -> _Overlaid:
     before = _calls(g)
-
-    stats = apply_scip_overlay(g, _index(), repo.path)
-    after = _calls(g)
-
-    added = after[(CHECKOUT, CART_TOTAL)]  # what the plug-in missed
-    assert added.metadata["resolution_tier"] == "scip" and added.confidence == 1.0 and added.metadata["call_line"] == 10
-    assert (CHECKOUT, INVOICE_TOTAL) not in after  # what it got wrong at that site
-    confirmed = after[(RECEIPT, CART_TOTAL)]  # what it got right (cart = Cart(); cart.total()): now proven, old tier kept
-    assert (RECEIPT, CART_TOTAL) in before and confirmed is before[(RECEIPT, CART_TOTAL)]
-    assert confirmed.metadata["resolution_tier"] == "scip"
-    assert confirmed.metadata["tree_sitter_tier"] == "receiver_method" and confirmed.confidence == 1.0
-    assert after[(RECEIPT, CART)].metadata["resolution_tier"] == "scip"  # Cart() -> the class, the graph's convention
-    assert after[(FILE, AUDIT)].metadata["resolution_tier"] == "scip"  # a decorator runs in the enclosing scope
-    assert (CHECKOUT, AUDIT) not in after
-    assert not any(t == CART_SIZE for _s, t in after)  # `@size.setter` is not a call to size
-    # count() in the getter belongs to the graph's one Cart.size node, though that node spans the setter
-    assert after[(CART_SIZE, COUNT)].metadata["resolution_tier"] == "scip" and (CART, COUNT) not in after
-    # count() in the real add, after an @overload stub the index records as add's only definition
-    assert after[(BASKET_ADD, COUNT)].metadata["resolution_tier"] == "scip" and (BASKET, COUNT) not in after
-    assert (stats.added, stats.replaced, stats.kept) == (1, 1, 1) and stats.confirmed == 5 and stats.call_sites == 7
-    assert all(e.metadata.get("resolution_tier") in CALL_RESOLUTION_TIERS for e in after.values())
+    return _Overlaid(g, before, apply_scip_overlay(g, index, root))
 
 
-def test_a_name_the_file_binds_keeps_the_plugin_edge(git_repo) -> None:
-    """`from shop.tools import price` then `def price()`: Python calls the local def, scip-python the import."""
+@pytest.fixture
+def shop(git_repo) -> _Overlaid:
+    """The shop, with one wrong plug-in edge added at checkout's `cart.total()` (to Invoice.total), overlaid."""
     repo, g = _shop(git_repo)
-    assert _calls(g)[(QUOTE, LOCAL_PRICE)].metadata["resolution_tier"] == "same_file"
-    stats = apply_scip_overlay(g, _index(), repo.path)
-    after = _calls(g)
-    assert after[(QUOTE, LOCAL_PRICE)].metadata["resolution_tier"] == "same_file" and (QUOTE, TOOLS_PRICE) not in after
-    assert (LOCAL_PRICE, TOOLS_PRICE) not in after  # the `def price():` line is not a call
-    assert stats.kept == 1
+    g.add_edge(Edge(CHECKOUT, INVOICE_TOTAL, EdgeType.CALLS, 0.8, {"call_line": 10, "resolution_tier": "receiver_method"}))
+    return _overlay(g, _index(), repo.path)
 
 
-def test_in_java_the_index_settles_overloads(tmp_path: Path) -> None:
-    """scip-java is javac: where the plug-in picked another overload, even through the file's own scope, the index's
-    choice replaces it. The kept rule is for names that Python can bind twice. The graph is written by hand, so no
-    Java grammar is needed."""
-    src = "class Orders {\n    void add(int n) { }\n    void add(long n) { }\n    void run() {\n        add(1);\n    }\n}\n"
-    (tmp_path / "Orders.java").write_text(src)
-    path = "Orders.java"
-    g = KnowledgeGraph()
-    file, cls, add_int, add_long, run = (
-        Node(f"{path}:{path}:File", path, NodeKind.FILE, path),
-        Node(f"{path}:Orders:Class", "Orders", NodeKind.CLASS, path, 1, 7),
-        Node(f"{path}:Orders.add(int):Method", "add", NodeKind.METHOD, path, 2, 2),
-        Node(f"{path}:Orders.add(long):Method", "add", NodeKind.METHOD, path, 3, 3),
-        Node(f"{path}:Orders.run():Method", "run", NodeKind.METHOD, path, 4, 6),
-    )
-    for n in (file, cls, add_int, add_long, run):
-        g.add_node(n)
-    g.add_edge(Edge(run.id, add_long.id, EdgeType.CALLS, 1.0, {"call_line": 5, "resolution_tier": "same_file"}))
-    lines = src.splitlines()
+def test_a_call_the_plugin_could_not_type_is_added(shop: _Overlaid) -> None:
+    assert (CHECKOUT, CART_TOTAL) not in shop.before  # `def checkout(cart)`: nothing says what `cart` is
+    added = shop.after[(CHECKOUT, CART_TOTAL)]
+    assert added.metadata["resolution_tier"] == "scip" and added.confidence == 1.0 and added.metadata["call_line"] == 10
 
-    def occ(line: int, word: str, symbol: str, end: int | None = None) -> Occurrence:
-        col = lines[line].index(word)
-        enclosing = (line, 0, end, len(lines[end])) if end is not None else None
-        return Occurrence(
-            line, col, line, col + len(word), "semanticdb maven . . " + symbol, DEFINITION if end is not None else 0, enclosing
-        )
 
-    doc = Document(
-        path,
-        "java",
-        [
-            occ(0, "Orders", "Orders#", 6),
-            occ(1, "add", "Orders#add().", 1),
-            occ(2, "add", "Orders#add(+1).", 2),
-            occ(3, "run", "Orders#run().", 5),
-            occ(4, "add", "Orders#add()."),
-        ],
-    )
-    stats = apply_scip_overlay(g, ScipIndex("scip-java", "0", "", [doc]), tmp_path)
-    after = _calls(g)
-    assert after[(run.id, add_int.id)].metadata["resolution_tier"] == "scip" and (run.id, add_long.id) not in after
-    assert (stats.replaced, stats.kept) == (1, 0)
+def test_a_receiver_guess_the_index_contradicts_is_replaced(shop: _Overlaid) -> None:
+    assert (CHECKOUT, INVOICE_TOTAL) in shop.before and (CHECKOUT, INVOICE_TOTAL) not in shop.after
+
+
+def test_a_call_the_plugin_got_right_is_confirmed_and_keeps_its_old_tier(shop: _Overlaid) -> None:
+    confirmed = shop.after[(RECEIPT, CART_TOTAL)]  # cart = Cart(); cart.total()
+    assert confirmed is shop.before[(RECEIPT, CART_TOTAL)]
+    assert confirmed.metadata["resolution_tier"] == "scip" and confirmed.confidence == 1.0
+    assert confirmed.metadata["tree_sitter_tier"] == "receiver_method"
+
+
+def test_a_call_to_a_class_reaches_the_class(shop: _Overlaid) -> None:
+    assert shop.after[(RECEIPT, CART)].metadata["resolution_tier"] == "scip"  # Cart(): the graph's convention
+
+
+def test_a_decorator_is_called_from_the_scope_around_it(shop: _Overlaid) -> None:
+    assert shop.after[(FILE, AUDIT)].metadata["resolution_tier"] == "scip" and (CHECKOUT, AUDIT) not in shop.after
+
+
+def test_a_property_setter_line_is_not_a_call(shop: _Overlaid) -> None:
+    assert not any(t == CART_SIZE for _s, t in shop.after)  # in `@size.setter` the callable is size.setter
+
+
+def test_a_getter_call_belongs_to_its_property_though_the_graph_node_spans_the_setter(shop: _Overlaid) -> None:
+    assert shop.after[(CART_SIZE, COUNT)].metadata["resolution_tier"] == "scip" and (CART, COUNT) not in shop.after
+
+
+def test_a_call_after_an_overload_stub_belongs_to_the_real_definition(shop: _Overlaid) -> None:
+    # the index records only the @overload stub as add's definition; the graph spans the real one
+    assert shop.after[(BASKET_ADD, COUNT)].metadata["resolution_tier"] == "scip" and (BASKET, COUNT) not in shop.after
+
+
+def test_the_stats_count_each_outcome_and_every_tier_is_known(shop: _Overlaid) -> None:
+    s = shop.stats
+    assert (s.call_sites, s.confirmed, s.added, s.replaced, s.kept) == (7, 5, 1, 1, 1)
+    assert all(e.metadata.get("resolution_tier") in CALL_RESOLUTION_TIERS for e in shop.after.values())
+
+
+def test_a_name_the_file_binds_keeps_the_plugin_edge(shop: _Overlaid) -> None:
+    """`from shop.tools import price` then `def price()`: Python calls the local def, scip-python the import."""
+    assert shop.before[(QUOTE, LOCAL_PRICE)].metadata["resolution_tier"] == "same_file"
+    assert shop.after[(QUOTE, LOCAL_PRICE)].metadata["resolution_tier"] == "same_file" and (QUOTE, TOOLS_PRICE) not in shop.after
+    assert (LOCAL_PRICE, TOOLS_PRICE) not in shop.after  # the `def price():` line is not a call
+    assert shop.stats.kept == 1
+
+
+# -- Java: graphs written by hand, so no Java grammar is needed ------------------------------------------------------
+
+JAVA = "semanticdb maven . . "
 
 
 def _hand_graph(tmp_path: Path, path: str, src: str, nodes: list[Node], edges: list[Edge]) -> KnowledgeGraph:
@@ -305,12 +307,45 @@ def _hand_occ(
     return Occurrence(line, col, line, col + len(word), symbol, role, enclosing)
 
 
-def test_java_constructor_calls_reach_the_constructor(tmp_path: Path) -> None:
-    """scip-java names a constructor `<init>`; the graph names it after its class. A call reaches the constructor node,
-    never the class. A class that declares none gets an implicit constructor at its own name: no node, no edge. A call
-    in a constant's initializer belongs to the constant, as in the Java plug-in, but a method of the same name stays
-    the callee of `EMPTY()`. In `new ArrayList<Box<Cart>>()`, `Box` followed by `<Cart>>(` is a type argument, not a
-    call."""
+def _plugin_edge(caller: str, callee: str, line: int, **meta: object) -> Edge:
+    return Edge(caller, callee, EdgeType.CALLS, 1.0, {"call_line": line, "resolution_tier": "same_file", **meta})
+
+
+def test_in_java_the_index_settles_overloads(tmp_path: Path) -> None:
+    """scip-java is javac: where the plug-in picked another overload, even through the file's own scope, the index's
+    choice replaces it. The kept rule is for names that Python can bind twice."""
+    src = "class Orders {\n    void add(int n) { }\n    void add(long n) { }\n    void run() {\n        add(1);\n    }\n}\n"
+    p = "Orders.java"
+    add_int, add_long, run = f"{p}:Orders.add(int):Method", f"{p}:Orders.add(long):Method", f"{p}:Orders.run():Method"
+    nodes = [
+        Node(f"{p}:Orders:Class", "Orders", NodeKind.CLASS, p, 1, 7),
+        Node(add_int, "add", NodeKind.METHOD, p, 2, 2),
+        Node(add_long, "add", NodeKind.METHOD, p, 3, 3),
+        Node(run, "run", NodeKind.METHOD, p, 4, 6),
+    ]
+    g = _hand_graph(tmp_path, p, src, nodes, [_plugin_edge(run, add_long, 5)])
+    sym = JAVA + "Orders#"
+    occs = [
+        _hand_occ(src, 0, "Orders", sym, end=6),
+        _hand_occ(src, 1, "add", sym + "add().", end=1),
+        _hand_occ(src, 2, "add", sym + "add(+1).", end=2),
+        _hand_occ(src, 3, "run", sym + "run().", end=5),
+        _hand_occ(src, 4, "add", sym + "add()."),
+    ]
+    overlaid = _overlay(g, ScipIndex("scip-java", "0", "", [Document(p, "java", occs)]), tmp_path)
+    assert overlaid.after[(run, add_int)].metadata["resolution_tier"] == "scip" and (run, add_long) not in overlaid.after
+    assert (overlaid.stats.replaced, overlaid.stats.kept) == (1, 0)
+
+
+JC = "Checkout.java"
+J_CART, J_CART_SIZED, J_CART_EMPTY = f"{JC}:Cart:Class", f"{JC}:Cart.Cart(int):Method", f"{JC}:Cart.Cart():Method"
+J_RECEIPT, J_BOX, J_RUN = f"{JC}:Receipt:Class", f"{JC}:Box:Class", f"{JC}:Checkout.run:Method"
+J_EMPTY, J_EMPTY_METHOD = f"{JC}:Checkout.EMPTY:Constant", f"{JC}:Checkout.EMPTY:Method"
+
+
+@pytest.fixture
+def java_checkout(tmp_path: Path) -> _Overlaid:
+    """Constructors, a class without one, a constant and a method of one name, and a type argument, overlaid."""
     src = textwrap.dedent("""\
         class Cart {
             Cart(int size) { }
@@ -329,56 +364,78 @@ def test_java_constructor_calls_reach_the_constructor(tmp_path: Path) -> None:
             }
         }
         """)
-    p = "Checkout.java"
-    cart, size_ctor, empty_ctor = f"{p}:Cart:Class", f"{p}:Cart.Cart(int):Method", f"{p}:Cart.Cart():Method"
-    receipt, box, empty, run = f"{p}:Receipt:Class", f"{p}:Box:Class", f"{p}:Checkout.EMPTY:Constant", f"{p}:Checkout.run:Method"
-    empty_method = f"{p}:Checkout.EMPTY:Method"
     nodes = [
-        Node(cart, "Cart", NodeKind.CLASS, p, 1, 4),
-        Node(size_ctor, "Cart", NodeKind.METHOD, p, 2, 2, metadata={"constructor": True}),
-        Node(empty_ctor, "Cart", NodeKind.METHOD, p, 3, 3, metadata={"constructor": True}),
-        Node(receipt, "Receipt", NodeKind.CLASS, p, 5, 5),
-        Node(box, "Box", NodeKind.CLASS, p, 6, 6),
-        Node(f"{p}:Checkout:Class", "Checkout", NodeKind.CLASS, p, 7, 16),
-        Node(empty, "EMPTY", NodeKind.CONSTANT, p, 8, 8),  # before the method: the first of a shared name
-        Node(empty_method, "EMPTY", NodeKind.METHOD, p, 9, 9),
-        Node(run, "run", NodeKind.METHOD, p, 10, 15),
+        Node(J_CART, "Cart", NodeKind.CLASS, JC, 1, 4),
+        Node(J_CART_SIZED, "Cart", NodeKind.METHOD, JC, 2, 2, metadata={"constructor": True}),
+        Node(J_CART_EMPTY, "Cart", NodeKind.METHOD, JC, 3, 3, metadata={"constructor": True}),
+        Node(J_RECEIPT, "Receipt", NodeKind.CLASS, JC, 5, 5),
+        Node(J_BOX, "Box", NodeKind.CLASS, JC, 6, 6),
+        Node(f"{JC}:Checkout:Class", "Checkout", NodeKind.CLASS, JC, 7, 16),
+        Node(J_EMPTY, "EMPTY", NodeKind.CONSTANT, JC, 8, 8),  # before the method: the first of a shared name
+        Node(J_EMPTY_METHOD, "EMPTY", NodeKind.METHOD, JC, 9, 9),
+        Node(J_RUN, "run", NodeKind.METHOD, JC, 10, 15),
     ]
-    g = _hand_graph(tmp_path, p, src, nodes, [])
-    sym = "semanticdb maven . . "
     o = _hand_occ
-    doc = Document(
-        p,
-        "java",
-        [
-            o(src, 0, "Cart", sym + "Cart#", end=3),
-            o(src, 1, "Cart", sym + "Cart#`<init>`().", end=1),
-            o(src, 2, "Cart", sym + "Cart#`<init>`(+1).", end=2),
-            o(src, 2, "this", sym + "Cart#`<init>`()."),
-            o(src, 4, "Receipt", sym + "Receipt#", end=4),
-            o(src, 4, "Receipt", sym + "Receipt#`<init>`().", definition=True),  # implicit: at the class's name, no range
-            o(src, 5, "Box", sym + "Box#", end=5),
-            o(src, 6, "Checkout", sym + "Checkout#", end=15),
-            o(src, 7, "EMPTY", sym + "Checkout#EMPTY.", end=7),
-            o(src, 7, "Cart", sym + "Cart#`<init>`(+1).", after="new "),
-            o(src, 8, "EMPTY", sym + "Checkout#EMPTY().", end=8),
-            o(src, 9, "run", sym + "Checkout#run().", end=14),
-            o(src, 10, "Cart", sym + "Cart#`<init>`().", after="new "),
-            o(src, 11, "Receipt", sym + "Receipt#`<init>`().", after="new "),
-            o(src, 12, "Box", sym + "Box#"),
-            o(src, 12, "Cart", sym + "Cart#", after="Box<"),
-            o(src, 13, "EMPTY", sym + "Checkout#EMPTY()."),
-        ],
-    )
-    stats = apply_scip_overlay(g, ScipIndex("scip-java", "0", "", [doc]), tmp_path)
-    assert set(_calls(g)) == {(empty_ctor, size_ctor), (empty, empty_ctor), (run, size_ctor), (run, empty_method)}
-    assert (stats.added, stats.implicit_constructor, stats.unmapped_callee) == (4, 1, 0)
+    occs = [
+        o(src, 0, "Cart", JAVA + "Cart#", end=3),
+        o(src, 1, "Cart", JAVA + "Cart#`<init>`().", end=1),
+        o(src, 2, "Cart", JAVA + "Cart#`<init>`(+1).", end=2),
+        o(src, 2, "this", JAVA + "Cart#`<init>`()."),
+        o(src, 4, "Receipt", JAVA + "Receipt#", end=4),
+        o(src, 4, "Receipt", JAVA + "Receipt#`<init>`().", definition=True),  # implicit: at the class's name, no range
+        o(src, 5, "Box", JAVA + "Box#", end=5),
+        o(src, 6, "Checkout", JAVA + "Checkout#", end=15),
+        o(src, 7, "EMPTY", JAVA + "Checkout#EMPTY.", end=7),
+        o(src, 7, "Cart", JAVA + "Cart#`<init>`(+1).", after="new "),
+        o(src, 8, "EMPTY", JAVA + "Checkout#EMPTY().", end=8),
+        o(src, 9, "run", JAVA + "Checkout#run().", end=14),
+        o(src, 10, "Cart", JAVA + "Cart#`<init>`().", after="new "),
+        o(src, 11, "Receipt", JAVA + "Receipt#`<init>`().", after="new "),
+        o(src, 12, "Box", JAVA + "Box#"),
+        o(src, 12, "Cart", JAVA + "Cart#", after="Box<"),
+        o(src, 13, "EMPTY", JAVA + "Checkout#EMPTY()."),
+    ]
+    g = _hand_graph(tmp_path, JC, src, nodes, [])
+    return _overlay(g, ScipIndex("scip-java", "0", "", [Document(JC, "java", occs)]), tmp_path)
 
 
-def test_java_edges_stand_for_every_call_of_their_pair(tmp_path: Path) -> None:
-    """The Java plug-in writes one edge per (caller, callee), at its first call, with a `sites` count. Any call of the
-    pair confirms it; an added pair gets one edge too. A rival edge stands for every call of its pair, so it goes only
-    when the index makes none of them: run() calls add(long) once and add(int) twice, check() only add(int)."""
+def test_java_constructor_calls_reach_the_constructor_not_the_class(java_checkout: _Overlaid) -> None:
+    """scip-java names a constructor `<init>`; the graph names it after its class."""
+    assert (J_RUN, J_CART_SIZED) in java_checkout.after and (J_CART_EMPTY, J_CART_SIZED) in java_checkout.after  # this(0)
+    assert not any(t == J_CART for _s, t in java_checkout.after)
+
+
+def test_java_new_of_a_class_without_constructors_links_nothing(java_checkout: _Overlaid) -> None:
+    """Its implicit constructor, defined at the class's own name, has no node: counted apart, not as unmapped."""
+    assert not any(t == J_RECEIPT for _s, t in java_checkout.after)
+    assert (java_checkout.stats.implicit_constructor, java_checkout.stats.unmapped_callee) == (1, 0)
+
+
+def test_java_calls_in_a_constants_initializer_belong_to_the_constant(java_checkout: _Overlaid) -> None:
+    """As in the Java plug-in, but a method of the constant's name stays the callee of `EMPTY()`."""
+    assert (J_EMPTY, J_CART_EMPTY) in java_checkout.after and (J_RUN, J_EMPTY_METHOD) in java_checkout.after
+
+
+def test_java_type_arguments_are_not_calls(java_checkout: _Overlaid) -> None:
+    """In `new ArrayList<Box<Cart>>()`, `Box` followed by `<Cart>>(` is a type argument."""
+    assert not any(t == J_BOX for _s, t in java_checkout.after)
+
+
+def test_java_overlay_adds_these_four_edges_and_nothing_else(java_checkout: _Overlaid) -> None:
+    expected = {(J_CART_EMPTY, J_CART_SIZED), (J_EMPTY, J_CART_EMPTY), (J_RUN, J_CART_SIZED), (J_RUN, J_EMPTY_METHOD)}
+    assert set(java_checkout.after) == expected and java_checkout.stats.added == 4
+
+
+JO = "Orders.java"
+J_ADD_INT, J_ADD_LONG, J_TOTAL = f"{JO}:Orders.add(int):Method", f"{JO}:Orders.add(long):Method", f"{JO}:Orders.total:Method"
+J_ORDERS_RUN, J_ORDERS_CHECK = f"{JO}:Orders.run:Method", f"{JO}:Orders.check:Method"
+
+
+@pytest.fixture
+def java_pairs(tmp_path: Path) -> _Overlaid:
+    """The Java plug-in writes one edge per (caller, callee), at its first call, with a `sites` count. Here it linked
+    every add(..) of run() and check() to add(long), and missed check()'s total(). In fact run() calls add(long) once
+    and add(int) twice, check() only add(int)."""
     src = textwrap.dedent("""\
         class Orders {
             void add(int n) { }
@@ -398,24 +455,20 @@ def test_java_edges_stand_for_every_call_of_their_pair(tmp_path: Path) -> None:
             }
         }
         """)
-    p = "Orders.java"
-    add_int, add_long, total = f"{p}:Orders.add(int):Method", f"{p}:Orders.add(long):Method", f"{p}:Orders.total:Method"
-    run, check = f"{p}:Orders.run:Method", f"{p}:Orders.check:Method"
     nodes = [
-        Node(f"{p}:Orders:Class", "Orders", NodeKind.CLASS, p, 1, 17),
-        Node(add_int, "add", NodeKind.METHOD, p, 2, 2),
-        Node(add_long, "add", NodeKind.METHOD, p, 3, 3),
-        Node(total, "total", NodeKind.METHOD, p, 4, 4),
-        Node(run, "run", NodeKind.METHOD, p, 5, 11),
-        Node(check, "check", NodeKind.METHOD, p, 12, 16),
+        Node(f"{JO}:Orders:Class", "Orders", NodeKind.CLASS, JO, 1, 17),
+        Node(J_ADD_INT, "add", NodeKind.METHOD, JO, 2, 2),
+        Node(J_ADD_LONG, "add", NodeKind.METHOD, JO, 3, 3),
+        Node(J_TOTAL, "total", NodeKind.METHOD, JO, 4, 4),
+        Node(J_ORDERS_RUN, "run", NodeKind.METHOD, JO, 5, 11),
+        Node(J_ORDERS_CHECK, "check", NodeKind.METHOD, JO, 12, 16),
     ]
-
-    def plugin(src_id: str, dst: str, line: int, sites: int) -> Edge:
-        return Edge(src_id, dst, EdgeType.CALLS, 1.0, {"call_line": line, "resolution_tier": "same_file", "sites": sites})
-
-    # the plug-in linked every add(..) of run() and check() to add(long), and missed check()'s total()
-    g = _hand_graph(tmp_path, p, src, nodes, [plugin(run, total, 6, 2), plugin(run, add_long, 8, 3), plugin(check, add_long, 13, 1)])
-    sym = "semanticdb maven . . Orders#"
+    plugin = [
+        _plugin_edge(J_ORDERS_RUN, J_TOTAL, 6, sites=2),
+        _plugin_edge(J_ORDERS_RUN, J_ADD_LONG, 8, sites=3),
+        _plugin_edge(J_ORDERS_CHECK, J_ADD_LONG, 13, sites=1),
+    ]
+    sym = JAVA + "Orders#"
     o = _hand_occ
     occs = [
         o(src, 0, "Orders", sym, end=16),
@@ -427,16 +480,37 @@ def test_java_edges_stand_for_every_call_of_their_pair(tmp_path: Path) -> None:
     ]
     occs += [o(src, line, "total", sym + "total().") for line in (5, 6, 13, 14)]
     occs += [o(src, line, "add", sym + ("add(+1)." if line == 8 else "add().")) for line in (7, 8, 9, 12)]
-    stats = apply_scip_overlay(g, ScipIndex("scip-java", "0", "", [Document(p, "java", occs)]), tmp_path)
-    edges = [e for e in g.iter_edges() if e.type == EdgeType.CALLS]
-    pairs = {(e.source_id, e.target_id): e for e in edges}
-    assert len(edges) == len(pairs) == 5  # one edge per pair, none duplicated
-    assert pairs[(run, total)].metadata["resolution_tier"] == "scip" and pairs[(run, total)].metadata["sites"] == 2
-    assert pairs[(run, add_long)].metadata["resolution_tier"] == "scip"  # right for add(2L): stays
-    assert (pairs[(run, add_int)].metadata["call_line"], pairs[(run, add_int)].metadata["sites"]) == (8, 2)
-    assert (check, add_long) not in pairs and pairs[(check, add_int)].metadata["sites"] == 1
-    assert (pairs[(check, total)].metadata["call_line"], pairs[(check, total)].metadata["sites"]) == (14, 2)
-    assert (stats.call_sites, stats.confirmed, stats.added, stats.replaced, stats.kept) == (8, 3, 5, 1, 0)
+    g = _hand_graph(tmp_path, JO, src, nodes, plugin)
+    return _overlay(g, ScipIndex("scip-java", "0", "", [Document(JO, "java", occs)]), tmp_path)
+
+
+def test_java_any_call_of_a_pair_confirms_its_one_edge(java_pairs: _Overlaid) -> None:
+    edge = java_pairs.after[(J_ORDERS_RUN, J_TOTAL)]
+    assert edge.metadata["resolution_tier"] == "scip" and edge.metadata["sites"] == 2
+
+
+def test_java_a_rival_overload_stays_while_the_index_makes_its_call(java_pairs: _Overlaid) -> None:
+    assert java_pairs.after[(J_ORDERS_RUN, J_ADD_LONG)].metadata["resolution_tier"] == "scip"  # right for add(2L)
+
+
+def test_java_a_rival_overload_goes_when_the_index_never_makes_its_call(java_pairs: _Overlaid) -> None:
+    assert (J_ORDERS_CHECK, J_ADD_LONG) not in java_pairs.after and java_pairs.stats.replaced == 1
+
+
+def test_java_an_added_pair_gets_one_edge_at_its_first_call_counting_them_all(java_pairs: _Overlaid) -> None:
+    def where(caller: str, callee: str) -> tuple[int, int]:
+        meta = java_pairs.after[(caller, callee)].metadata
+        return meta["call_line"], meta["sites"]
+
+    assert where(J_ORDERS_RUN, J_ADD_INT) == (8, 2)
+    assert where(J_ORDERS_CHECK, J_ADD_INT) == (13, 1)
+    assert where(J_ORDERS_CHECK, J_TOTAL) == (14, 2)
+
+
+def test_java_no_pair_ends_with_two_edges(java_pairs: _Overlaid) -> None:
+    assert len(java_pairs.graph.get_edges(edge_type=EdgeType.CALLS)) == len(java_pairs.after) == 5
+    s = java_pairs.stats
+    assert (s.call_sites, s.confirmed, s.added, s.replaced, s.kept) == (8, 3, 5, 1, 0)
 
 
 def test_python_module_level_calls_stay_with_the_file(tmp_path: Path) -> None:
@@ -446,11 +520,11 @@ def test_python_module_level_calls_stay_with_the_file(tmp_path: Path) -> None:
     p = "rates.py"
     file, compute = f"{p}:{p}:File", f"{p}:compute:Function"
     nodes = [Node(compute, "compute", NodeKind.FUNCTION, p, 1, 2), Node(f"{p}:RATE:Constant", "RATE", NodeKind.CONSTANT, p, 3, 3)]
-    g = _hand_graph(tmp_path, p, src, nodes, [Edge(file, compute, EdgeType.CALLS, 1.0, {"call_line": 3, "resolution_tier": "same_file"})])
+    g = _hand_graph(tmp_path, p, src, nodes, [_plugin_edge(file, compute, 3)])
     sym = "scip-python python rates 0 rates/"
     occs = [_hand_occ(src, 0, "compute", sym + "compute().", end=1), _hand_occ(src, 2, "compute", sym + "compute().", after="= ")]
-    stats = apply_scip_overlay(g, ScipIndex("scip-python", "0", "", [Document(p, "python", occs)]), tmp_path)
-    assert set(_calls(g)) == {(file, compute)} and (stats.confirmed, stats.added) == (1, 0)
+    overlaid = _overlay(g, ScipIndex("scip-python", "0", "", [Document(p, "python", occs)]), tmp_path)
+    assert set(overlaid.after) == {(file, compute)} and (overlaid.stats.confirmed, overlaid.stats.added) == (1, 0)
 
 
 def test_without_enclosing_ranges_callers_come_from_the_graph(git_repo) -> None:

@@ -39,7 +39,8 @@ In Java files (`.java`) the overlay follows the Java graph:
 - **A type's occurrence is never a call.** In Java the call is the constructor's occurrence.
 
 The `sites` rule keys on the edge's own metadata, so it applies to any plug-in that writes edges that way. The
-other three are declared per file extension, as 0055's Python-only rules are.
+other three are fields of the overlay's one table of languages, a row per file extension, where 0055's Python-only
+rules are too: a language differs from another in data, not in code.
 
 ## Alternatives
 
