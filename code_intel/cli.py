@@ -573,26 +573,15 @@ def _try_incremental_build(
     adapter.bulk_load(graph)
 
     # Step 21: Search indexes (D-06/D-07/D-08)
+    # Text representations are regenerated from the final graph, as a full build does.
+    # Merging only changed files' entries into the old file kept ghosts: re-detected
+    # communities and processes stayed searchable under old IDs, new folders were missing,
+    # and cascade files kept stale text. Generation already covered the whole graph.
     _log("Updating search indexes...")
     stage("search_text")
-    text_repr_path = output_dir / "text_representations.json"
-    existing_text_reprs: dict[str, str] = {}
-    if text_repr_path.exists():
-        with open(text_repr_path) as f:
-            existing_text_reprs = json.load(f)
+    existing_text_reprs = generate_text_representations(graph)
 
-    # Delete entries for removed node IDs
-    for nid in removed_ids:
-        existing_text_reprs.pop(nid, None)
-
-    # Generate text representations only for new/modified nodes
-    new_text_reprs = generate_text_representations(graph)
-    for nid, text in new_text_reprs.items():
-        node = graph.get_node(nid)
-        if node and node.file_path in all_changed_paths:
-            existing_text_reprs[nid] = text
-
-    # Write updated dict and rebuild BM25 + symbol index fully (D-07)
+    # Write the text sidecar and rebuild BM25 + symbol index fully (D-07)
     _log("Rebuilding BM25 index...")
     stage("search_index")
     write_search_indexes(graph, output_dir, existing_text_reprs, build_bm25=build_bm25_index,

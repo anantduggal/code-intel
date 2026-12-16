@@ -18,6 +18,7 @@ Edit classes, each a known way an incremental build can drift:
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from collections import Counter
@@ -210,6 +211,8 @@ class StepResult:
     full: KnowledgeGraph
     tracked: set[str]
     incremental_path_taken: bool
+    incremental_search: "SearchSidecars"
+    full_search: "SearchSidecars"
     diff: Layer1Diff = field(init=False)
     coupling_missing: Counter = field(init=False)
     coupling_stale: Counter = field(init=False)
@@ -220,6 +223,31 @@ class StepResult:
         inc_c, full_c = _coupling(self.incremental), _coupling(self.full)
         self.coupling_missing, self.coupling_stale = full_c - inc_c, inc_c - full_c
         self.violations = check_invariants(self.incremental, baseline=self.full, tracked_files=self.tracked)
+
+
+@dataclass
+class SearchSidecars:
+    """What search serves from: text representations and the BM25 document IDs."""
+
+    text_reprs: dict[str, str]
+    bm25_doc_ids: list[str]
+
+    def diff(self, full: "SearchSidecars") -> dict[str, list[str]]:
+        """Differences vs a full build: missing / stale / changed text, BM25 doc ID set."""
+        inc_k, full_k = set(self.text_reprs), set(full.text_reprs)
+        return {
+            "missing_text": sorted(full_k - inc_k),
+            "stale_text": sorted(inc_k - full_k),
+            "changed_text": sorted(k for k in inc_k & full_k if self.text_reprs[k] != full.text_reprs[k]),
+            "missing_docs": sorted(set(full.bm25_doc_ids) - set(self.bm25_doc_ids)),
+            "stale_docs": sorted(set(self.bm25_doc_ids) - set(full.bm25_doc_ids)),
+        }
+
+
+def load_search(db: Path) -> SearchSidecars:
+    text = json.loads((db.parent / "text_representations.json").read_text())
+    docs = json.loads((db.parent / "bm25_index.json").read_text())["doc_ids"]
+    return SearchSidecars(text, docs)
 
 
 def _coupling(graph: KnowledgeGraph) -> Counter:
@@ -282,6 +310,8 @@ def run_replay(workdir: Path, steps: list[tuple[str, Callable[[Repo], None]]] | 
                 full=load(full_db),
                 tracked=repo.tracked(),
                 incremental_path_taken="Incremental build complete" in out,
+                incremental_search=load_search(inc_db),
+                full_search=load_search(full_db),
             )
         )
         prev = sha

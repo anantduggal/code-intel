@@ -206,3 +206,46 @@ def test_incremental_equals_full(replay: list[StepResult]) -> None:
     for step in replay:
         assert step.diff.empty, (step.name, step.diff.summary())
         assert step.violations == [], (step.name, [str(v) for v in step.violations])
+
+
+
+def _is_layer2_id(node_id: str) -> bool:
+    return node_id.endswith(":Community") or node_id.endswith(":Process")
+
+
+def _search_drift(replay, keep) -> list:
+    drift = []
+    for r in replay:
+        d = {k: [i for i in v if keep(i)] for k, v in r.incremental_search.diff(r.full_search).items()}
+        if any(d.values()):
+            drift.append((r.name, {k: v[:3] for k, v in d.items() if v}))
+    return drift
+
+
+def test_search_index_matches_full(replay) -> None:
+    """Search serves what a full build would, for every Layer-1 node: same text, same BM25 docs.
+
+    Before: only changed files' entries were refreshed, so new folders were missing and
+    cascade files kept stale text.
+    """
+    assert _search_drift(replay, lambda i: not _is_layer2_id(i)) == []
+
+
+def test_search_index_has_no_ghosts(replay) -> None:
+    """Every text representation and BM25 document is a node of the graph it was built with.
+
+    Before: re-detected communities stayed searchable under their old IDs, and `context`
+    on such a hit answered "Symbol Not Found".
+    """
+    ghosts = []
+    for r in replay:
+        ids = {n.id for n in r.incremental.iter_nodes()}
+        g = sorted((set(r.incremental_search.text_reprs) | set(r.incremental_search.bm25_doc_ids)) - ids)
+        if g:
+            ghosts.append((r.name, g[:3]))
+    assert ghosts == []
+
+
+@pytest.mark.xfail(strict=True, reason="layer2_membership_lost: communities are not re-detected on small deltas")
+def test_search_index_layer2_matches_full(replay) -> None:
+    assert _search_drift(replay, _is_layer2_id) == []
