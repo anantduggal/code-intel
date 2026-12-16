@@ -57,28 +57,25 @@ def _shape(fn) -> str:
 
 
 def _load_graph(db: str):
-    import kuzu
+    from code_intel.db import KuzuAdapter  # opens through open_database (bounded address-space reservation)
 
-    from code_intel.db import (
-        open_database,  # bounded address-space reservation (main 39f503e)
-    )
-
-    conn = kuzu.Connection(open_database(db, read_only=True))
-    res = conn.execute(
-        "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'File'] "
-        "RETURN n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line"
-    )
+    graph = KuzuAdapter(db)
+    graph.init_db(read_only=True)
+    try:
+        nodes = graph.query(
+            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'File'] "
+            "RETURN n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line"
+        )
+        calls = graph.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' RETURN a.id, b.id")
+    finally:
+        graph.close()
     by_file: dict[str, list[tuple[int, int, str, str, str]]] = defaultdict(list)
-    while res.has_next():
-        nid, kind, name, fp, start, end = res.get_next()
+    for nid, kind, name, fp, start, end in nodes:
         if kind != "File":
             by_file[fp].append((start or 0, end or 0, nid, kind, name))
     for spans in by_file.values():
         spans.sort()
-    edges = set()
-    res = conn.execute("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' RETURN a.id, b.id")
-    while res.has_next():
-        edges.add(tuple(res.get_next()))
+    edges = {(a_id, b_id) for a_id, b_id in calls}
     return by_file, edges
 
 
@@ -146,7 +143,7 @@ def _jedi_sites(src: Path, files: list[str]) -> list[dict]:
                 found = script.goto(line, col, follow_imports=True)
                 if not any(d.type in ("function", "class") for d in found):
                     found = list(found) + list(script.infer(line, col))
-            except Exception:  # noqa: BLE001, S112 - Jedi raises internal errors on unusual code; skip the site
+            except Exception:  # noqa: BLE001 - Jedi raises internal errors on unusual code; skip the site
                 continue
             defs = []
             for d in found:
@@ -182,7 +179,8 @@ def _source_scopes(src: Path, rel: str, where: dict[str, str] | None = None) -> 
         if node.type in ("function_definition", "class_definition"):
             name = node.child_by_field_name("name")
             if name is not None:
-                q = f"{qual}.{name.text.decode()}" if qual else name.text.decode()
+                short = (name.text or b"").decode()
+                q = f"{qual}.{short}" if qual else short
                 kind = "Class" if node.type == "class_definition" else ("Method" if in_class else "Function")
                 nid = f"{rel}:{q}:{kind}"
                 out.append((node.start_point[0] + 1, node.end_point[0] + 1, nid))
@@ -196,8 +194,9 @@ def _source_scopes(src: Path, rel: str, where: dict[str, str] | None = None) -> 
                     stack.extend((c, q, node.type == "class_definition", inner_def, False) for c in body.children)
                 continue
         for c in node.children:  # a decorator wrapper keeps "directly in a class body"; any other statement ends it
-            stack.append((c, qual, in_class and node.type == "decorated_definition", in_def,
-                          blocked or (not qual and node.type in _MODULE_BLOCKS)))
+            stack.append(
+                (c, qual, in_class and node.type == "decorated_definition", in_def, blocked or (not qual and node.type in _MODULE_BLOCKS))
+            )
     return out
 
 
@@ -227,7 +226,10 @@ def _impact(pairs, up_g: dict[str, set[str]], depth: int) -> tuple[int, int, int
     up_j: dict[str, set[str]] = defaultdict(set)
     for caller, target in pairs:
         up_j[target].add(caller)
-    test_node = lambda nid: _is_test_path(nid.split(":", 1)[0])
+
+    def test_node(nid: str) -> bool:
+        return _is_test_path(nid.split(":", 1)[0])
+
     n = tot = got = complete = t_tot = t_got = 0
     for target in sorted(up_j):
         if test_node(target):
@@ -244,7 +246,7 @@ def _impact(pairs, up_g: dict[str, set[str]], depth: int) -> tuple[int, int, int
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--db", required=True)
     ap.add_argument("--src", required=True)
     ap.add_argument("--include-tests", action="store_true", help="count call sites in tests for call-site recall")
@@ -279,8 +281,7 @@ def main() -> None:
     scopes: dict[str, list[tuple[int, int, str]]] = {}
     for r in sites:
         rel, line = r["file"], r["line"]
-        target = next((t for drel, dline, name in r["defs"]
-                       if (t := _definition_id(by_file.get(drel, ()), dline, name))), None)
+        target = next((t for drel, dline, name in r["defs"] if (t := _definition_id(by_file.get(drel, ()), dline, name))), None)
         in_graph = target is not None
         if target is None:
             for drel, dline, name in r["defs"]:
@@ -305,22 +306,30 @@ def main() -> None:
     by_shape = Counter(v[1] for v in graded.values())
     hit_shape = Counter(graded[k][1] for k in hit)
     print(f"CALLS recall vs Jedi: {args.db}")
-    print(f"  true (caller, callee) pairs {len(graded)}; in graph {len(hit)}; recall {len(hit) / max(len(graded), 1):.3f}; "
-          f"missed {len(graded) - len(hit)}")
+    print(
+        f"  true (caller, callee) pairs {len(graded)}; in graph {len(hit)}; recall {len(hit) / max(len(graded), 1):.3f}; "
+        f"missed {len(graded) - len(hit)}"
+    )
     for shape, n in by_shape.most_common():
         print(f"    {shape:10s} {hit_shape[shape]:5d}/{n:<5d} {hit_shape[shape] / n:.3f}")
     nodes = {nid for spans in by_file.values() for _, _, nid, _, _ in spans}
-    nodeless = {k for k in graded if k[0] not in nodes and not k[0].endswith(":File") or k[1] not in nodes}
-    print(f"    {'node-less':12s} {len(nodeless & hit):5d}/{len(nodeless):<5d} (caller or callee has no graph node: "
-          f"always a miss; counted, not dropped)")
+    nodeless = {k for k in graded if (k[0] not in nodes and not k[0].endswith(":File")) or k[1] not in nodes}
+    print(
+        f"    {'node-less':12s} {len(nodeless & hit):5d}/{len(nodeless):<5d} (caller or callee has no graph node: "
+        f"always a miss; counted, not dropped)"
+    )
     for bucket in ("in a def", "under if/try"):
         sel = {k for k in graded if where.get(k[0]) == bucket}
-        print(f"    {bucket:12s} {len(sel & hit):5d}/{len(sel):<5d} {len(sel & hit) / max(len(sel), 1):.3f} "
-              f"(caller {'nested in a def' if bucket == 'in a def' else 'a module def inside a module-level if/try/with'})")
+        print(
+            f"    {bucket:12s} {len(sel & hit):5d}/{len(sel):<5d} {len(sel & hit) / max(len(sel), 1):.3f} "
+            f"(caller {'nested in a def' if bucket == 'in a def' else 'a module def inside a module-level if/try/with'})"
+        )
     loose_graded = {k for k, t in lenient.items() if args.include_tests or not t}
-    print(f"  lenient (old metric: caller = innermost extracted symbol, node-less callees dropped): "
-          f"{len(loose_graded & edges)}/{len(loose_graded)} = "
-          f"{len(loose_graded & edges) / max(len(loose_graded), 1):.3f}")
+    print(
+        f"  lenient (old metric: caller = innermost extracted symbol, node-less callees dropped): "
+        f"{len(loose_graded & edges)}/{len(loose_graded)} = "
+        f"{len(loose_graded & edges) / max(len(loose_graded), 1):.3f}"
+    )
 
     # Impact recall: each called non-test definition's upstream set (depth D) in Jedi's call graph vs the graph's
     up_g: dict[str, set[str]] = defaultdict(set)
@@ -329,9 +338,11 @@ def main() -> None:
             up_g[b].add(a)
     for label, pairs in (("impact recall", truth), ("lenient impact", lenient)):
         got, tot, complete, n, t_got, t_tot = _impact(pairs, up_g, args.depth)
-        print(f"  {label} (depth {args.depth}, micro) {got}/{tot} = {got / max(tot, 1):.3f}; targets with complete "
-              f"upstream {complete}/{n} = {complete / max(n, 1):.3f}; affected tests {t_got}/{t_tot} = "
-              f"{t_got / max(t_tot, 1):.3f}")
+        print(
+            f"  {label} (depth {args.depth}, micro) {got}/{tot} = {got / max(tot, 1):.3f}; targets with complete "
+            f"upstream {complete}/{n} = {complete / max(n, 1):.3f}; affected tests {t_got}/{t_tot} = "
+            f"{t_got / max(t_tot, 1):.3f}"
+        )
     if args.misses:
         with open(args.misses, "w", encoding="utf-8") as f:
             f.write("caller\tcallee\tsite\tshape\n")

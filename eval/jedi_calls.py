@@ -32,6 +32,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 LABELS = Path(__file__).resolve().parent / "labels"
 VERDICTS = ("AGREE", "DISPATCH", "DISAGREE", "UNKNOWN")
@@ -60,7 +61,7 @@ class Oracle:
         return self._scripts[rel]
 
     def _ask(self, caller_file: str, line: int, col: int, fresh: bool = False) -> list:
-        script = self._script(caller_file)
+        script: Any = self._script(caller_file)  # a jedi.Script (jedi is a dev extra, imported lazily)
         if fresh:
             script = self._jedi.Script("\n".join(self._lines[caller_file]) + "\n",
                                        path=str(self.src / caller_file), project=self.project)
@@ -151,6 +152,14 @@ def calibrate(args: argparse.Namespace) -> None:
           f"jedi DISAGREE on a correct edge: {right_disagree} of {sum(v for (label, _), v in tally.items() if label == 'correct')}")
 
 
+def _rows(conn: Any, cypher: str) -> list[list[Any]]:
+    """Every row of one read query (``execute`` returns a list of results only for several statements)."""
+    res = conn.execute(cypher)
+    if isinstance(res, list):
+        raise TypeError("one Cypher statement at a time")
+    return res.get_all()
+
+
 def grade_edges(args: argparse.Namespace) -> None:
     import kuzu
 
@@ -160,17 +169,13 @@ def grade_edges(args: argparse.Namespace) -> None:
     conn = kuzu.Connection(open_database(args.db, read_only=True))
     spans: dict[str, tuple[int, int]] = {}
     methods_at: dict[str, list[tuple[int, int, str]]] = {}
-    res = conn.execute("MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] "
-                       "RETURN n.id, n.kind, n.file_path, n.start_line, n.end_line")
-    while res.has_next():
-        nid, kind, fp, start, end = res.get_next()
+    for nid, kind, fp, start, end in _rows(conn, "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] "
+                                                 "RETURN n.id, n.kind, n.file_path, n.start_line, n.end_line"):
         spans[nid] = (start or 0, end or 0)
         if kind == "Method":
             methods_at.setdefault(fp, []).append((start or 0, end or 0, nid))
     parents: dict[str, set[str]] = {}
-    res = conn.execute("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'EXTENDS' RETURN a.id, b.id")
-    while res.has_next():
-        a_id, b_id = res.get_next()
+    for a_id, b_id in _rows(conn, "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'EXTENDS' RETURN a.id, b.id"):
         parents.setdefault(a_id, set()).add(b_id)
 
     def class_of(method_id: str) -> str:
