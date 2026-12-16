@@ -5,6 +5,7 @@ Shared by every Python plug-in through ``py_index(ctx)`` so each file's imports 
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any
 
 from code_intel.constants import NodeKind
@@ -120,6 +121,37 @@ class PyIndex:
         module = imp.module if imp.attr is None else f"{imp.module}.{imp.attr}"
         mf = self.ctx.py_module_file(module, file_path)
         return (mf, var) if mf else None
+
+    def lineage(self, cls: Node, limit: int = 16) -> list[Node]:
+        """The class, then the in-repo classes it derives from, nearest first (breadth-first, cycle-safe).
+
+        Each base is resolved through the imports of the file that names it. The context's name-only fallback
+        would also take an unrelated in-repo class of the same simple name, and with it methods the view lacks.
+        """
+        memo = self.__dict__.setdefault("_lineage", {})
+        if cls.id in memo:
+            return memo[cls.id]
+        out: list[Node] = []
+        seen = {cls.id}
+        queue = deque([cls])
+        while queue and len(out) < limit:
+            c = queue.popleft()
+            out.append(c)
+            for _name, written in self.ctx.base_refs(c):
+                parent = self.resolve(c.file_path, written)
+                if parent is not None and parent.kind == NodeKind.CLASS and parent.id not in seen:
+                    seen.add(parent.id)
+                    queue.append(parent)
+        memo[cls.id] = out
+        return out
+
+    def inherited_members(self, cls: Node) -> dict[str, Node]:
+        """Simple name -> the member a class has: its own, else the nearest in-repo base's (own ones first)."""
+        out: dict[str, Node] = {}
+        for c in self.lineage(cls):
+            for m in self.ctx.members(c):
+                out.setdefault(m.name.rsplit(".", 1)[-1], m)
+        return out
 
     def handler(self, file_path: str, ref: str) -> Node | None:
         """Resolve a view/handler reference; ``Cls.as_view`` style refs resolve to the class."""

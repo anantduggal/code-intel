@@ -343,6 +343,36 @@ def test_django_regex_routes_compose_piece_by_piece(tmp_path: Path) -> None:
     assert [n.metadata.get("regex") for n in unread] == ["unparsed"]  # an invalid regex: kept, and marked
 
 
+def test_class_views_serve_the_verbs_their_in_repo_bases_define(tmp_path: Path) -> None:
+    # A view deriving from the repo's own base view served "ANY": only the verbs it defined itself were read.
+    files = {
+        "shop/__init__.py": "",
+        "shop/base.py": (
+            "from django.views import View\n\n\n"
+            "class ShopView(View):\n"
+            "    def get(self, request, pk):\n        return pk\n\n"
+            "    def options(self, request, pk):\n        return pk\n"
+        ),
+        "shop/legacy.py": "class ShopView:\n    def delete(self, request, pk):\n        return pk\n",  # same name
+        "shop/views.py": (
+            "from shop.base import ShopView\n\n\n"
+            "class OrderView(ShopView):\n"
+            "    def post(self, request, pk):\n        return pk\n"
+        ),
+        "shop/urls.py": (
+            "from django.urls import path\nfrom shop.views import OrderView\n\n"
+            'urlpatterns = [path("orders/<int:pk>/", OrderView.as_view())]\n'
+        ),
+        "shop/settings.py": 'ROOT_URLCONF = "shop.urls"\n',
+    }
+    graph = build_python_graph(tmp_path, files)
+    got = {k: v for k, v in _routes(graph).items() if k[1] == "/orders/{pk}/"}
+    assert got == {
+        ("GET", "/orders/{pk}/"): {"shop/base.py:ShopView.get:Method"},  # inherited: routed to the base's method
+        ("POST", "/orders/{pk}/"): {"shop/views.py:OrderView.post:Method"},
+    }  # no DELETE from the unrelated shop/legacy.py ShopView; no inherited OPTIONS
+
+
 @pytest.mark.parametrize(
     ("pattern", "want"),
     [
