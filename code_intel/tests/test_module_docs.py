@@ -158,7 +158,9 @@ def test_module_page_content(shop, tmp_path):
     assert "| `checkout.py` |" in page and "Turn a cart into a paid order." in page
     assert "`compute_total` | `shop/checkout.py:5`" in page  # most-called, cited at its def line
     assert "## Call map" in page and "```mermaid" in page and '["checkout()"]' in page
-    assert "**Called from:** `tests` (2), [payments](payments.md) (1)" in page
+    # tests (3): test_checkout -> checkout, test_service -> BaseService and -> BaseService.run (the call on the
+    # constructed receiver ``BaseService().run()``, resolved since declared-type receivers)
+    assert "**Called from:** `tests` (3), [payments](payments.md) (1)" in page
     assert "`unused_helper` (`shop/checkout.py:21`)" in page  # dead code, with path:line
     assert "`tests/test_checkout.py`" in page  # the test file that calls into the module
     assert "Dana Shop (1 commits, last 2026-01-02)" in page

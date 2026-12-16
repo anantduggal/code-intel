@@ -299,7 +299,9 @@ def _compute_cascade_set(
 
 def _build_inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = ()) -> str:
     """Digest of what a build reads besides the repo's commit: tool version, config file, patterns, options."""
+    # a change in graph shape (pipeline.GRAPH_FORMAT) is a change of input, like a new tool version
     import code_intel
+    from pipeline import GRAPH_FORMAT
 
     source = getattr(scan.config, "source", None) if scan.config is not None else None
     try:
@@ -307,7 +309,7 @@ def _build_inputs_digest(scan: ScanContext, frontend_root: Path | None, no_langu
     except OSError:
         config_bytes = b"unreadable"
     h = hashlib.sha256()
-    for part in (code_intel.__version__, scan.fingerprint() or "", str(source or ""),
+    for part in (code_intel.__version__, f"graph-format-{GRAPH_FORMAT}", scan.fingerprint() or "", str(source or ""),
                  str(frontend_root.resolve()) if frontend_root else "", ",".join(sorted(no_language))):
         h.update(part.encode() + b"\0")
     h.update(config_bytes)
