@@ -258,6 +258,7 @@ def test_a_typescript_task_is_built_as_a_frontend_and_scored_on_its_own_paths(tm
         "language": "tsjs",
         "problem_statement": "DefaultEnvironment getLogGroupName returns an empty log group name",
         "edit_functions": ["src/env.ts:DefaultEnvironment.getLogGroupName"],
+        "gold_files": ["src/env.ts", "src/index.ts"],  # index.ts: edited outside every function, gold at file level
     }
     tasks.write_text(json.dumps(row))
     out = tmp_path / "result.json"
@@ -265,7 +266,7 @@ def test_a_typescript_task_is_built_as_a_frontend_and_scored_on_its_own_paths(tm
     assert run.main([*argv, "--out", str(out)]) == 0
     task = json.loads(out.read_text())["tasks"]["web-1"]
     assert task["gold_source"] != "build failed"
-    assert task["ranks"]["file"] == [1]  # the gold file, by its path in the repository, not "frontend/src/env.ts"
+    assert task["ranks"]["file"] == [1, None]  # by its path in the repository, not "frontend/src/env.ts"
     assert task["ranks"]["func"][0] <= 2
     (clone / "frontend").mkdir()
     (clone / "frontend" / "app.ts").write_text("export const app = 1;\n")
