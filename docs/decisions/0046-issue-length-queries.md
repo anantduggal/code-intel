@@ -4,7 +4,7 @@
 list tests last", "feat(search): fuse the callers and callees of the names a query mentions", "fix(search): a pasted
 code line is answered by the literal list", "perf(search): issue-length queries score each distinct term once" and
 "fix(search): link a dotted module path to its file").
-Extends [0002](0002-bm25s.md).
+Extends [0010](0010-live-bm25-postings.md).
 
 ## Context
 
@@ -33,7 +33,8 @@ The neighbours are stored at build time in `neighbours.npz`, a CSR over `symbols
 database. Text that occurs verbatim in the source keeps its literal answer, with no entity lists added. Each part
 can be turned off with a `SearchEngine` field.
 
-Following 0002, the speed work changes no score. A distinct term is scored once and added once per occurrence, in
+Following [0002](0002-bm25s.md), the speed work changes no score, and it reads the live postings of
+[0010](0010-live-bm25-postings.md) as before. A distinct term is scored once and added once per occurrence, in
 query order, so float32 sums match bit for bit. The length norm is computed once. Matched terms are gathered through
 a slot array. The literal scan skips a file when its longest line is shorter than some piece of the query, since such
 a file can't contain it.
