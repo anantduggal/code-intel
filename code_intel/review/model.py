@@ -20,7 +20,7 @@ RULES: dict[str, str] = {
     "removed-still-referenced": "a removed or renamed symbol is still referenced",
     "public-api-break": "a public symbol was removed or changed incompatibly",
     "override-drift": "an override and the method it overrides no longer agree",
-    "untested-hub-change": "a widely used symbol changed and no test reaches it",
+    "untested-hub-change": "a widely used symbol changed and code-intel's test selection finds no test for it (a note)",
     "logic-flip": "a condition was inverted in a symbol with callers",
     "new-dead-code": "new or changed code that nothing reaches",
     "description-contradiction": "a claim of the description (no behaviour change, non-breaking, docs/tests only, "
@@ -164,6 +164,6 @@ REPORT_SCHEMA: dict[str, Any] = {
     ),
     "changed_symbols[]": "{id, name, kind, path, line, change, callers, caller_files, callers_outside_diff, tests, public, hub}",
     "files[]": "{path, old_path, status, added, removed}",
-    "tests_to_run": "test ids (pytest node ids for Python) that reach a changed symbol",
+    "tests_to_run": "test ids (pytest node ids for Python) that code-intel's test selection finds for the changed symbols, closest first; the first 40 (stats.tests_selected counts them all)",
     "units[]": "{id, symbols[], files[], changed_lines}: changed symbols that call each other (one area reviewer each)",
 }

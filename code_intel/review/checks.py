@@ -10,10 +10,11 @@ from __future__ import annotations
 import ast
 import difflib
 import re
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
 
 from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.models import Edge, Node
@@ -32,6 +33,10 @@ from code_intel.review.signatures import (
 )
 from code_intel.review.snapshot import Snapshot
 
+if TYPE_CHECKING:
+    from code_intel.advanced.graphview import MemoryView
+    from code_intel.advanced.tests_for import SelectedTest
+
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
@@ -39,10 +44,6 @@ REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEM
 # the rule relative: on click the p90 fan-in is 5, so a fixed bar of 8 would miss most of click's real hubs, while on
 # a large repo the decile alone would call a function with 2 callers a hub.
 HUB_MIN_CALLERS = 5
-# Reverse CALLS hops searched for tests that reach a symbol. Tests usually reach library code through 1-3 layers of
-# public API (test -> command -> parser -> helper); past 4 hops nearly every test reaches every hub, so the list
-# stops saying which tests to run.
-TEST_DEPTH = 4
 # Names too common to search for as text: a textual match says nothing.
 _COMMON_NAMES = frozenset({"get", "set", "run", "main", "call", "init", "load", "save", "read", "write", "open",
                            "close", "update", "add", "remove", "delete", "create", "parse", "format", "process",
@@ -89,6 +90,8 @@ class Index:
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     _calls_ast: dict[str, object] = field(default_factory=dict)
     _fan_in: dict[str, int] = field(default_factory=dict)
+    _view: MemoryView | None = None
+    _selected: dict[str, list[SelectedTest]] = field(default_factory=dict)
 
     @classmethod
     def of(cls, snap: Snapshot) -> Index:
@@ -176,28 +179,31 @@ class Index:
     def is_test(self, n: Node | None) -> bool:
         return n is not None and (bool(n.is_test) or is_test_path(n.file_path))
 
-    def tests_reaching(self, sid: str, depth: int = TEST_DEPTH, limit: int = 12) -> list[str]:
-        """Tests that call *sid* within *depth* reverse CALLS hops, nearest first."""
-        found: list[str] = []
-        seen = {sid}
-        q = deque([(sid, 0)])
-        while q and len(found) < limit:
-            cur, d = q.popleft()
-            if d >= depth:
-                continue
-            for e in self.callers(cur):
-                src = e.source_id
-                if src in seen:
-                    continue
-                seen.add(src)
-                n = self.nodes.get(src)
-                if self.is_test(n):
-                    if n is not None and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and n.name.startswith("test"):
-                        found.append(test_id(n))
-                    q.append((src, d + 1))  # fixtures and helpers lead to tests
-                else:
-                    q.append((src, d + 1))
-        return found
+    def selected_tests(self, sid: str) -> list[SelectedTest]:
+        """The tests code-intel's test selection (:mod:`code_intel.advanced.tests_for`) finds for *sid*, ranked: call
+        paths first (``depth`` hops), then paths through an object of a class (``may``), then tests named after it.
+
+        It follows fixtures, heritage, imports and class names read in code, not only reverse calls. Against
+        per-test coverage on click and rich it finds 86.5% / 82.2% of the tests that run a function, where reverse
+        CALLS within 4 hops found 5.8% / 12.4% (ADR 0036). The view over this snapshot's graph is built once; each
+        symbol's answer is cached."""
+        if sid not in self._selected:
+            from code_intel.advanced.graphview import MemoryView
+            from code_intel.advanced.tests_for import select_tests
+
+            if self._view is None:
+                self._view = MemoryView(self.snap.graph)
+            targets = list(self._view.infos([sid]).values())
+            self._selected[sid] = select_tests(self._view, targets, read_text=self._read) if targets else []
+        return self._selected[sid]
+
+    def _read(self, path: str) -> str | None:
+        lines = self.snap.lines(path)
+        return "\n".join(lines) if lines else None
+
+    def tests_reaching(self, sid: str, limit: int = 12) -> list[str]:
+        """Test ids (pytest node ids for Python) that exercise *sid*, closest first (:meth:`selected_tests`)."""
+        return [h.node_id for h in self.selected_tests(sid)[:limit]]
 
     def hub_threshold(self) -> int:
         fans = sorted(self.fan_in(s) for s in self.symbols if self.fan_in(s) > 0)
@@ -1044,15 +1050,23 @@ def check_hub_changes(ctx: Context) -> list[Finding]:
             ))
             continue
         if fan >= ctx.hub_min and not tests:
+            # `tests` is the whole test selection (calls, fixtures, heritage, imports, names), so this fires only when
+            # none of it finds a test. Still a note, not a warning. Against per-test coverage on click 8.1.7 (199
+            # functions with a caller, 17 that no test runs), "the selection finds no test" was right for 9 of 27;
+            # reverse CALLS within 4 hops, the search used before, was right for 15 of 152. Every hub of click (14) and
+            # rich (34) is run by a test: the selection flagged none of them, reverse CALLS flagged 3 click hubs.
+            # (eval/review/untested_truth.py)
             out.append(Finding(
-                rule="untested-hub-change", severity="warning", confidence=0.7,
-                title=f"`{qual_of(sid)}` has {fan} callers in {len(files)} files and no test reaches it",
-                message=f"A change here reaches {fan} call sites; no test calls it within {TEST_DEPTH} hops.",
+                rule="untested-hub-change", severity="info", confidence=0.4,
+                title=f"`{qual_of(sid)}` has {fan} callers in {len(files)} files and no test that code-intel can find",
+                message=(f"A change here reaches {fan} call sites, and code-intel's test selection (call paths, "
+                         "fixtures, class heritage, imports, test names) finds no test for it. A test can still run "
+                         "it in a way no static link shows: a CLI runner, dynamic dispatch, a plug-in."),
                 path=n.file_path, line=ctx.anchor_head(n), side="RIGHT", symbol=sid,
                 evidence=[Evidence(ix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "caller", "", "RIGHT",
                                    f"{_ev_fact(e)} from {qual_of(e.source_id)}") for e in ix.callers(sid)[:6]],
                 facts={"callers": fan, "caller_files": len(files), "hub_threshold": ctx.hub_min},
-                suggestion=f"Add a test that calls `{n.name}` directly.",
+                suggestion=f"Check that a test exercises `{n.name}`; if none does, add one that calls it directly.",
             ))
     return out
 

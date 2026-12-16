@@ -138,12 +138,17 @@ def review_snapshots(
     report.context = ctx
     report.findings = _merge(run_checks(ctx, checks))
     report.changed = changed_symbols(ctx)
-    tests: list[str] = []
+    # Every changed symbol's selected tests, each at its best rank across symbols (call paths first, then paths
+    # through an object, then names), so the first ids are the closest tests of the whole change.
+    best: dict[str, tuple] = {}
     for c in report.changed:
-        for tid in c.tests:
-            if tid not in tests:
-                tests.append(tid)
-    report.tests_to_run = tests[:40]
+        ix = ctx.bix if c.change in ("removed", "moved", "renamed") else ctx.hix
+        for h in ix.selected_tests(c.id):
+            key = (*h.rank(), h.node_id)
+            if h.node_id not in best or key < best[h.node_id]:
+                best[h.node_id] = key
+    report.tests_to_run = [tid for tid, _ in sorted(best.items(), key=lambda kv: kv[1])][:40]
+    selected = len(best)
     report.units = units(ctx, report)
     timings["checks_s"] = round(time.perf_counter() - t, 3)
     report.stats = {
@@ -154,6 +159,7 @@ def review_snapshots(
         "symbols": {"added": len(ctx.added_ids), "removed": len(ctx.removed_ids),
                     "modified": len(ctx.modified_ids), "moved": len(ctx.moved), "renamed": len(ctx.renamed)},
         "test_files_changed": sum(1 for f in report.files if is_test_path(f["path"])),
+        "tests_selected": selected,  # tests_to_run lists the first 40
     }
     non_py = sorted({f["path"] for f in report.files if not f["path"].endswith(".py")})
     if any(p.endswith((".ts", ".tsx", ".js", ".jsx", ".go")) for p in non_py):
