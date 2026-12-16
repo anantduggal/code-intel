@@ -42,10 +42,11 @@ from __future__ import annotations
 import re
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
+from urllib.parse import unquote, urlparse
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -72,10 +73,33 @@ _DEF_BEFORE = re.compile(r"\b(?:def|class|function|fn)\s+$")
 _BOUND_TIERS = frozenset({"same_file", "import_resolved"})
 # a name as source spells it (`<init>` and other synthetic names are not)
 _WORD = re.compile(r"[A-Za-z_$][\w$]*")
-# JVM indexers name a constructor `<init>`, a method of its class; the graph names it after the class
-_CONSTRUCTOR = "<init>"
+# what may precede a type's occurrence that is a call: anything (Python's `Cart()`), or `new` (TS's `new api.Cart()`)
+_ANYWHERE = re.compile("")
+_AFTER_NEW = re.compile(r"\bnew\s+(?:[\w$]+\s*\.\s*)*$")
 # a new edge's `caller_scope`, as the plug-ins write it for calls outside any function
 _CALLER_SCOPE = {NodeKind.FILE: "module", NodeKind.CLASS: "class_body"}
+
+
+@dataclass(frozen=True)
+class _Constructors:
+    """How an indexer names a constructor (a method of its class), and what the graph makes of one."""
+
+    name: str  # the indexer's name: `<init>` (scip-java), `<constructor>` (scip-typescript)
+    # the graph's name for a constructor node: the class's own (Java, so overloads map by position) or a fixed one
+    graph_name: str | None = None
+    # `new T()` reaches T's class node, as Python's `T()` does (TS), rather than T's constructor node (Java)
+    calls_reach_class: bool = False
+    # the indexer defines constructors no source declares (`<init>` at the class's own name): counted apart, not as
+    # unmapped callees
+    implicit: bool = False
+
+    def is_constructor(self, symbol: str) -> bool:
+        """Does ``symbol`` name a constructor (``Cart#`<init>`().``)?"""
+        return descriptor_name(symbol) == self.name
+
+    def class_of(self, symbol: str) -> str:
+        """The class symbol a constructor symbol belongs to (``Cart#`<init>`().`` -> ``Cart#``)."""
+        return symbol[: symbol.rindex(f"`{self.name}`")]
 
 
 @dataclass(frozen=True)
@@ -84,6 +108,18 @@ class _Language:
 
     # graph files an index document of this language is expected to cover (the coverage report)
     covers: tuple[str, ...] = ()
+    # node kinds a call can come from and go to besides functions, methods and classes (TS: components and hooks)
+    symbols: tuple[NodeKind, ...] = ()
+    # the index definitions (by SCIP descriptor) that can be graph symbols: functions, methods and types, and in TS
+    # terms, since `const total = (cart) => ...` is the plug-in's Function `total`
+    defines: tuple[str, ...] = ("method", "type")
+    # the edge types the plug-in writes for a call: TS's links a JSX tag with RENDERS and a hook with USES_HOOK
+    call_edges: tuple[EdgeType, ...] = (EdgeType.CALLS,)
+    # the plug-in writes one edge per (caller, callee), at its first call: Java's with a `sites` count, TS's across
+    # its call edge types. Such an edge stands for every call of its pair (`_Merge`)
+    one_edge_per_pair: bool = False
+    counts_sites: bool = False
+    constructors: _Constructors | None = None
     # `@name` applies a callable; Java and Kotlin annotations are not calls
     decorators_call: bool = False
     # a name can be bound twice in a file (a conditional import, an import shadowed by a later `def`): the plug-in
@@ -91,39 +127,58 @@ class _Language:
     # scope (`_BOUND_TIERS`) stands against the index. Not in Java: names are not rebound, and scip-java is javac,
     # whose overload choice is the answer (test_in_java_the_index_settles_overloads)
     names_rebind: bool = False
-    # a type's own occurrence is never a call: in `new List<Pair<A, B>>()` the call is the constructor's occurrence,
-    # and `Pair` followed by `>(` is a type argument. Python's `Cart()` is a call through the class's occurrence
-    types_call: bool = True
-    # constructors no source declares (`<init>` at the class's own name) are counted apart, not as unmapped callees
-    implicit_constructors: bool = False
-    # what a call can belong to besides functions, methods and classes (the plug-ins' conventions): in Java, a call in
-    # a constant's initializer belongs to the constant, and one in an interface or enum body to that type. Python has
-    # Constant nodes too, but its calls at module level belong to the file
+    # a type's occurrence is a call only after this (None: never). Python's `Cart()` calls through the class's
+    # occurrence. In Java the call is the constructor's occurrence, and `Pair` in `new List<Pair<A, B>>()` is a type
+    # argument. In TS a class is called only with `new`, and `Api` in `use<S extends Api<T>>(` is a type argument
+    type_call_after: re.Pattern[str] | None = _ANYWHERE
+    # what a call can belong to besides symbols (the plug-ins' conventions), never what it can reach: in Java, a call
+    # in a constant's initializer belongs to the constant, and one in an interface or enum body to that type. Python
+    # has Constant nodes too, but its calls at module level belong to the file
     extra_callers: tuple[NodeKind, ...] = ()
 
 
 _PYTHON = _Language(covers=(".py",), decorators_call=True, names_rebind=True)
-_TYPESCRIPT = _Language(covers=(".ts", ".tsx"), decorators_call=True)
+# one plug-in parses TS and JS; scip-typescript indexes JS where the project allows it
+_TYPESCRIPT = _Language(
+    covers=(".ts", ".tsx"),
+    symbols=(NodeKind.COMPONENT, NodeKind.HOOK),
+    defines=("method", "type", "term"),
+    call_edges=(EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK),
+    one_edge_per_pair=True,
+    type_call_after=_AFTER_NEW,
+    decorators_call=True,
+    constructors=_Constructors("<constructor>", graph_name="constructor", calls_reach_class=True),
+)
+_JAVASCRIPT = replace(_TYPESCRIPT, covers=(".js", ".jsx"))
 _LANGUAGES: dict[str, _Language] = {
     ".py": _PYTHON,
     ".pyi": _PYTHON,
     ".java": _Language(
         covers=(".java",),
-        types_call=False,
-        implicit_constructors=True,
+        one_edge_per_pair=True,
+        counts_sites=True,
+        type_call_after=None,
+        constructors=_Constructors("<init>", implicit=True),
         extra_callers=(NodeKind.INTERFACE, NodeKind.ENUM, NodeKind.CONSTANT),
     ),
     ".ts": _TYPESCRIPT,
     ".tsx": _TYPESCRIPT,
-    ".js": _Language(covers=(".js", ".jsx")),
+    **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs"), _JAVASCRIPT),
     ".rs": _Language(covers=(".rs",)),
     ".go": _Language(covers=(".go",)),
 }
+# every edge type some plug-in writes for a call
+_CALL_EDGE_TYPES = tuple(dict.fromkeys(t for lang in _LANGUAGES.values() for t in lang.call_edges))
 _OTHER = _Language()
 
 
 def _language(path: str) -> _Language:
     return _LANGUAGES.get(PurePosixPath(path).suffix, _OTHER)
+
+
+def writes_one_edge_per_pair(path: str) -> bool:
+    """Does the plug-in of ``path``'s language write one call edge per (caller, callee)? Precise mode keeps it so."""
+    return _language(path).one_edge_per_pair
 
 
 @dataclass
@@ -143,6 +198,7 @@ class OverlayStats:
     replaced: int = 0
     kept: int = 0  # sites where the index disagreed with a name the plug-in bound in the file: the plug-in's edge stays
     seconds: float = 0.0
+    placed_at: str = ""  # the graph path prefix of the index's project ("" for an index of the repository's top)
 
     @property
     def coverage(self) -> float:
@@ -156,8 +212,9 @@ class OverlayStats:
 
     def summary(self) -> str:
         """The one line a build prints: outcomes, coverage, and what to do about a partial or stale index."""
+        at = f" at {self.placed_at}" if self.placed_at else ""
         line = (
-            f"Precise mode ({self.tool or 'SCIP'}, {Path(self.index).name}): {self.call_sites} call sites, "
+            f"Precise mode ({self.tool or 'SCIP'}, {Path(self.index).name}{at}): {self.call_sites} call sites, "
             f"{self.confirmed} edges confirmed, {self.added} added, {self.replaced} replaced, {self.kept} kept; "
             f"covers {self.covered}/{self.files_expected} files ({self.coverage:.0%}) in {self.seconds:.2f} s"
         )
@@ -170,20 +227,72 @@ class OverlayStats:
         return line
 
 
-def apply_scip_overlay(graph: KnowledgeGraph, index: ScipIndex | str | Path, repo_root: str | Path) -> OverlayStats:
+def apply_scip_overlay(
+    graph: KnowledgeGraph,
+    index: ScipIndex | str | Path,
+    repo_root: str | Path,
+    mounts: Mapping[Path, str] | None = None,
+) -> OverlayStats:
     """Lay ``index``'s call edges (a decoded index, or the path of a .scip file) over ``graph`` in place, and report
-    what changed."""
+    what changed. ``mounts`` names the repositories the graph holds (root folder -> path prefix in the graph, as
+    ``--frontend`` mounts one at ``frontend/``); by default ``repo_root`` alone, unprefixed."""
     t0 = time.perf_counter()
     name = "index" if isinstance(index, ScipIndex) else str(index)
     if not isinstance(index, ScipIndex):
         index = load_index(index)
-    stats = OverlayStats(name, tool=" ".join(x for x in (index.tool, index.version) if x))
     symbols = _GraphSymbols.of(graph)
-    sources = _fresh_sources(index, symbols.files, Path(repo_root), stats)
+    place = _Placement.of(index, Path(repo_root), mounts or {Path(repo_root): ""}, symbols.files)
+    index = place.apply(index)
+    stats = OverlayStats(name, tool=" ".join(x for x in (index.tool, index.version) if x), placed_at=place.prefix)
+    sources = _fresh_sources(index, symbols.files, place, stats)
     definitions = _IndexDefinitions.of(index, sources, symbols)
     _Merge(graph, _call_sites(sources, symbols, definitions, stats), stats).run()
     stats.seconds = time.perf_counter() - t0
     return stats
+
+
+class _Placement(NamedTuple):
+    """Where an index's documents sit: their graph paths start with ``prefix``, their sources are in ``folder``."""
+
+    prefix: str
+    folder: Path
+
+    @classmethod
+    def of(cls, index: ScipIndex, repo_root: Path, mounts: Mapping[Path, str], files: Mapping[str, str]) -> _Placement:
+        """Where the index's documents are graph files: under the folder the indexer records, in the repository the
+        graph mounts that holds it (an index of ``--frontend``'s repository, or of one package of it, lands under
+        ``frontend/``); else at that repository's top, or the root repository's, where indexers are documented to
+        run. The recorded folder is a hint, not a fact: scip-java's aggregate step records the folder it ran in. So
+        the place where the most documents are graph files wins, in that order on a tie."""
+        places = [*cls._recorded(index.project_root, mounts), cls("", repo_root)]
+        return max(places, key=lambda place: sum(place.prefix + d.path in files for d in index.documents))
+
+    @classmethod
+    def _recorded(cls, project_root: str, mounts: Mapping[Path, str]) -> list[_Placement]:
+        """The folder the indexer recorded and the top of the deepest mounted repository that holds it (none for a
+        folder not here, as for an index made on another machine)."""
+        project = _local_folder(project_root)
+        for root, mount in sorted(((r.resolve(), m) for r, m in mounts.items()), key=lambda rm: -len(rm[0].parts)):
+            if project is not None and project.is_relative_to(root):
+                inside = project.relative_to(root).as_posix()
+                return [cls(mount + ("" if inside == "." else inside + "/"), project), cls(mount, root)]
+        return []
+
+    def apply(self, index: ScipIndex) -> ScipIndex:
+        """The index with its documents' paths as the graph's."""
+        if not self.prefix:
+            return index
+        return replace(index, documents=[replace(d, path=self.prefix + d.path) for d in index.documents])
+
+    def source(self, path: str) -> Path:
+        """The file a placed document was indexed from."""
+        return self.folder / path.removeprefix(self.prefix)
+
+
+def _local_folder(uri: str) -> Path | None:
+    """The folder a ``file://`` URI names, resolved (``/tmp`` and ``/private/tmp`` are one folder on macOS)."""
+    parsed = urlparse(uri)
+    return Path(unquote(parsed.path)).resolve() if parsed.scheme == "file" and parsed.path else None
 
 
 class _Span(NamedTuple):
@@ -221,10 +330,13 @@ class _GraphSymbols:
         """Read once from the graph's nodes."""
         symbols = cls()
         for n in graph.iter_nodes():
+            language = _language(n.file_path)
             if n.kind == NodeKind.FILE:
                 symbols.files[n.file_path] = n.id
-            elif n.kind in _SYMBOL_KINDS or n.kind in _language(n.file_path).extra_callers:
-                symbols._add(n, is_symbol=n.kind in _SYMBOL_KINDS)
+            elif n.kind in _SYMBOL_KINDS or n.kind in language.symbols:
+                symbols._add(n, is_symbol=True)
+            elif n.kind in language.extra_callers:
+                symbols._add(n, is_symbol=False)
         return symbols
 
     def _add(self, n: Node, *, is_symbol: bool) -> None:
@@ -247,24 +359,26 @@ class _GraphSymbols:
 
         A JVM constructor (``Cart#`<init>`().``) is named after its class and maps by position, like an overload, to a
         constructor node, never to the class. So a class's implicit default constructor, which no source declares and
-        the indexer defines at the class's own name, maps to nothing."""
-        constructor = descriptor_name(occ.symbol) == _CONSTRUCTOR
-        if occ.enclosing and not constructor:
+        the indexer defines at the class's own name, maps to nothing. A TS constructor is the graph's
+        ``Cart.constructor``, by qualified name."""
+        constructors = _language(path).constructors
+        by_position = constructors is not None and constructors.graph_name is None and constructors.is_constructor(occ.symbol)
+        if occ.enclosing and not by_position:
             node = self.by_qualified_name.get((path, qualified_name))
             if node is not None:
                 return node
-        candidates = self.by_name.get((path, _defined_name(occ.symbol)), [])
-        if constructor:
+        candidates = self.by_name.get((path, _defined_name(occ.symbol, constructors)), [])
+        if by_position:
             candidates = [s for s in candidates if s.node in self.constructors]
         return _innermost(candidates, occ.line + 1)
 
 
-def _defined_name(symbol: str) -> str:
-    """A definition's name as the graph spells it: a JVM constructor takes its class's."""
-    name = descriptor_name(symbol)
-    if name == _CONSTRUCTOR:
-        return descriptor_name(symbol[: symbol.rindex(f"`{_CONSTRUCTOR}`")])
-    return name
+def _defined_name(symbol: str, constructors: _Constructors | None) -> str:
+    """A definition's name as the graph spells it: a constructor's is the graph's name for constructors, or its
+    class's (Java)."""
+    if constructors is None or not constructors.is_constructor(symbol):
+        return descriptor_name(symbol)
+    return constructors.graph_name or descriptor_name(constructors.class_of(symbol))
 
 
 class _Source(NamedTuple):
@@ -272,15 +386,15 @@ class _Source(NamedTuple):
     lines: list[str]
 
 
-def _fresh_sources(index: ScipIndex, files: dict[str, str], repo_root: Path, stats: OverlayStats) -> list[_Source]:
+def _fresh_sources(index: ScipIndex, files: dict[str, str], place: _Placement, stats: OverlayStats) -> list[_Source]:
     """The index's documents for graph files that have not changed since indexing, with their source lines. Reports
     coverage and stale documents in ``stats``."""
     in_graph = [d for d in index.documents if d.path in files]
     stats.documents, stats.documents_in_graph = len(index.documents), len(in_graph)
-    _report_coverage(index, files, stats)
+    _report_coverage(index, files, place.prefix, stats)
     fresh: list[_Source] = []
     for doc in in_graph:
-        lines = _read_lines(repo_root / doc.path)
+        lines = _read_lines(place.source(doc.path))
         if lines is None or _is_stale(doc, lines):
             stats.stale.append(doc.path)
         else:
@@ -289,12 +403,12 @@ def _fresh_sources(index: ScipIndex, files: dict[str, str], repo_root: Path, sta
     return fresh
 
 
-def _report_coverage(index: ScipIndex, files: dict[str, str], stats: OverlayStats) -> None:
-    """Which graph files of the index's languages it has a document for: an index made in an incomplete environment
-    does not fail, it resolves less."""
+def _report_coverage(index: ScipIndex, files: dict[str, str], prefix: str, stats: OverlayStats) -> None:
+    """Which graph files of the index's languages in its project (under ``prefix``) it has a document for: an index
+    made in an incomplete environment does not fail, it resolves less."""
     covers = {ext for d in index.documents for ext in _language(d.path).covers}
     indexed = {d.path for d in index.documents}
-    expected = sorted(p for p in files if PurePosixPath(p).suffix in covers)
+    expected = sorted(p for p in files if p.startswith(prefix) and PurePosixPath(p).suffix in covers)
     stats.files_expected = len(expected)
     stats.uncovered = [p for p in expected if p not in indexed]
 
@@ -307,9 +421,10 @@ def _read_lines(path: Path) -> list[str] | None:
 
 
 def _named_definitions(doc: Document) -> Iterator[Occurrence]:
-    """The document's definitions of functions, methods and types (not locals)."""
+    """The document's definitions that can be graph symbols (``_Language.defines``; not locals)."""
+    defines = _language(doc.path).defines
     for occ in doc.occurrences:
-        if occ.is_definition and occ.symbol and not is_local(occ.symbol) and descriptor_class(occ.symbol) in ("method", "type"):
+        if occ.is_definition and occ.symbol and not is_local(occ.symbol) and descriptor_class(occ.symbol) in defines:
             yield occ
 
 
@@ -319,7 +434,7 @@ def _is_stale(doc: Document, lines: list[str]) -> bool:
     for occ in _named_definitions(doc):
         name = descriptor_name(occ.symbol)
         if not _WORD.fullmatch(name):
-            continue  # `<init>` (scip-java constructors) and the like are not spelled in the source
+            continue  # `<init>`, `<constructor>` and the like are not spelled in the source
         if occ.line >= len(lines) or not re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", lines[occ.line]):
             return True
     return False
@@ -354,6 +469,7 @@ class _IndexDefinitions:
 def _definitions(doc: Document, symbols: _GraphSymbols, node_of: dict[str, str]) -> list[_Span]:
     """The document's definitions with the lines their bodies cover, in source order, recording each symbol's graph
     node in ``node_of``. Empty if the indexer records no body ranges: callers then come from the graph's spans."""
+    constructors = _language(doc.path).constructors
     out: list[_Span] = []
     around: list[tuple[int, str]] = []  # (end line, qualified name) of the definitions around this one
     for occ in sorted(_named_definitions(doc), key=lambda o: (o.line, o.col)):
@@ -361,24 +477,35 @@ def _definitions(doc: Document, symbols: _GraphSymbols, node_of: dict[str, str])
         end = occ.enclosing[2] + 1 if occ.enclosing else line
         while around and around[-1][0] < line:
             around.pop()
-        name = _defined_name(occ.symbol)
+        name = _defined_name(occ.symbol, constructors)
         qualified_name = f"{around[-1][1]}.{name}" if around else name
         node = symbols.node_for(doc.path, occ, qualified_name)
-        if node is not None:
-            node_of.setdefault(occ.symbol, node)
+        callee = _callee_node(occ.symbol, node, node_of, constructors)
+        if callee is not None:
+            node_of.setdefault(occ.symbol, callee)
         out.append(_Span(line, end, end - line, node))
         if occ.enclosing:
             around.append((end, qualified_name))
     return out if any(s.end > s.start for s in out) else []
 
 
+def _callee_node(symbol: str, node: str | None, node_of: dict[str, str], constructors: _Constructors | None) -> str | None:
+    """The node a call of a definition reaches: the definition's own, but a TS constructor's calls reach its class,
+    where the plug-in sends ``new T()`` (the class is defined before its constructor, so it is mapped already). Calls
+    in the constructor's body still belong to the constructor's node."""
+    if constructors is not None and constructors.calls_reach_class and constructors.is_constructor(symbol):
+        return node_of.get(constructors.class_of(symbol))
+    return node
+
+
 def _implicit_constructors(doc: Document) -> set[str]:
     """JVM constructors no source declares: the indexer defines a class's implicit default constructor at the class's
     own name (the same position as the class's definition)."""
-    if not _language(doc.path).implicit_constructors:
+    constructors = _language(doc.path).constructors
+    if constructors is None or not constructors.implicit:
         return set()
     types = {(o.line, o.col) for o in doc.occurrences if o.is_definition and descriptor_class(o.symbol) == "type"}
-    return {o.symbol for o in doc.occurrences if o.is_definition and (o.line, o.col) in types and descriptor_name(o.symbol) == _CONSTRUCTOR}
+    return {o.symbol for o in doc.occurrences if o.is_definition and (o.line, o.col) in types and constructors.is_constructor(o.symbol)}
 
 
 def _call_sites(
@@ -409,10 +536,10 @@ def _call_sites(
 
 def _is_call(occ: Occurrence, lines: list[str], language: _Language) -> bool:
     """Is this reference a call: its name followed by arguments, or (where decorators call) applied as ``@name``?"""
-    if not language.types_call and descriptor_class(occ.symbol) == "type":
-        return False
     text = lines[occ.line] if occ.line < len(lines) else ""
     before = text[: occ.col]
+    if descriptor_class(occ.symbol) == "type" and not (language.type_call_after and language.type_call_after.search(before)):
+        return False
     if _DEF_BEFORE.search(before):
         return False  # `def file(` of a property setter, `def process(` shadowing an import: a definition
     after = text[occ.end_col :] + "\n" + "\n".join(lines[occ.line + 1 : occ.line + 2])
@@ -425,21 +552,21 @@ def _is_call(occ: Occurrence, lines: list[str], language: _Language) -> bool:
 class _Merge:
     """Settles each index call against the plug-in's edges: confirmed, added, replaced or kept (module docstring).
 
-    Most plug-ins write one edge per call site. The Java plug-in writes one per (caller, callee), at its first site,
-    with a `sites` count. Such an edge stands for every call of its pair: any site of the pair confirms it, an added
-    pair follows the same convention, and a rival goes only if the index never makes its call."""
+    Most plug-ins write one edge per call site. The Java and TS plug-ins write one per (caller, callee), at its first
+    call (Java's with a `sites` count). Such an edge stands for every call of its pair: any call of the pair confirms
+    it, wherever the plug-in placed it (TS puts a chained call on the line its expression starts), an added pair
+    follows the same convention, and a rival goes only if the index never makes its call."""
 
     def __init__(self, graph: KnowledgeGraph, sites: dict[tuple[str, int], set[str]], stats: OverlayStats) -> None:
         self.graph, self.sites, self.stats = graph, sites, stats
         self.at_site: dict[tuple[str, int], list[Edge]] = defaultdict(list)  # the plug-in's edges by (caller, line)
         self.of_pair: dict[tuple[str, str], Edge] = {}  # its edges that stand for every call of their pair
-        for e in graph.get_edges(edge_type=EdgeType.CALLS):
-            meta = e.metadata or {}
-            if meta.get("call_line") is not None:
-                self.at_site[(e.source_id, meta["call_line"])].append(e)
-            if "sites" in meta:
+        for e in _call_edges(graph):
+            line = (e.metadata or {}).get("call_line")
+            if line is not None:
+                self.at_site[(e.source_id, line)].append(e)
+            if _language_of(graph, e.source_id).one_edge_per_pair:
                 self.of_pair.setdefault((e.source_id, e.target_id), e)
-        self.pair_exts = {PurePosixPath(n.file_path).suffix for src, _t in self.of_pair if (n := graph.get_node(src)) is not None}
         self.index_pairs = {(caller, callee) for (caller, _line), callees in sites.items() for callee in callees}
         self.added_pairs: dict[tuple[str, str], Edge] = {}
         self.drop: dict[int, Edge] = {}  # by identity: two calls to one callee are two edges
@@ -459,7 +586,9 @@ class _Merge:
             _confirm(match)
             self.stats.confirmed += 1
         elif (caller, callee) in self.added_pairs:  # another site of a pair added above
-            self.added_pairs[(caller, callee)].metadata["sites"] += 1
+            meta = self.added_pairs[(caller, callee)].metadata
+            if "sites" in meta:
+                meta["sites"] += 1
             self.stats.added += 1
         else:
             self._add_or_keep(caller, line, callee, self._rivals(here, callee, callees))
@@ -482,24 +611,38 @@ class _Merge:
         if language.names_rebind and any((e.metadata or {}).get("resolution_tier") in _BOUND_TIERS for e in rivals):
             self.stats.kept += 1
             return
-        self._add(caller_node, caller, line, callee)
+        self._add(caller_node, caller, language, line, callee)
         for e in rivals:
-            if "sites" not in (e.metadata or {}) or (caller, e.target_id) not in self.index_pairs:
+            if not language.one_edge_per_pair or (caller, e.target_id) not in self.index_pairs:
                 self.drop.setdefault(id(e), e)
 
-    def _add(self, caller_node: Node | None, caller: str, line: int, callee: str) -> None:
+    def _add(self, caller_node: Node | None, caller: str, language: _Language, line: int, callee: str) -> None:
+        """A CALLS edge in the caller's plug-in's convention (the TS plug-in's own edge for a call it cannot tell is
+        a hook's or a component's is CALLS too)."""
         meta = {"call_line": line, "source_line": line, "resolution_tier": TIER, "via": "scip"}
         scope = _CALLER_SCOPE.get(caller_node.kind) if caller_node is not None else None
         if scope is not None:
             meta["caller_scope"] = scope
-        pairwise = caller_node is not None and PurePosixPath(caller_node.file_path).suffix in self.pair_exts
-        if pairwise:
+        if language.counts_sites:
             meta["sites"] = 1
         edge = Edge(caller, callee, EdgeType.CALLS, 1.0, meta)
         self.graph.add_edge(edge)
-        if pairwise:
+        if language.one_edge_per_pair:
             self.added_pairs[(caller, callee)] = edge
         self.stats.added += 1
+
+
+def _call_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
+    """The plug-ins' edges for calls: of the types the caller's plug-in writes for one."""
+    for edge_type in _CALL_EDGE_TYPES:
+        for e in graph.get_edges(edge_type=edge_type):
+            if edge_type in _language_of(graph, e.source_id).call_edges:
+                yield e
+
+
+def _language_of(graph: KnowledgeGraph, node_id: str) -> _Language:
+    node = graph.get_node(node_id)
+    return _language(node.file_path) if node is not None else _OTHER
 
 
 def _confirm(edge: Edge) -> None:

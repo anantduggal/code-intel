@@ -38,6 +38,12 @@ the index. It is not independent: scip-java is javac, and the overlay takes its 
     uv run python -m eval.oracle.java_scip --index index.scip --repo commons-lang --graph plain
     uv run python -m eval.oracle.java_scip --index index.scip --repo commons-lang --graph precise
 
+TypeScript, whose plug-in parses the `--frontend` repository: an index of it, or of one package of it (scip-typescript
+run in the package's folder), lands where the graph mounts that folder:
+
+    scip-typescript index --cwd query/packages/query-core --output query-core.scip    # Apache-2.0
+    uv run python eval/precise_mode.py index --repo empty --frontend query --scip query-core.scip --out query-core.json
+
 Naming, PyCG's micro-benchmark rules: module = path without .py, '/' -> '.', '.__init__' dropped; a definition is
 module + its enclosing classes and functions + its name; a call to class C is C.__init__ when C defines one; calls in
 a class body or at top level belong to the module. The label sheets name symbols `module:Qualified.name` and a call to
@@ -246,13 +252,19 @@ def precise_graph(root: Path, index: Path) -> tuple[KnowledgeGraph, OverlayStats
     return g, apply_scip_overlay(g, index, root)
 
 
-def languages_graph(root: Path) -> KnowledgeGraph:
-    """The language phases' graph of ``root`` through every installed plug-in (Java, Go, Rust ...), as a build makes
-    it before precise mode's overlay."""
+def languages_graph(root: Path, frontend: Path | None = None) -> KnowledgeGraph:
+    """The language phases' graph of ``root`` (and of a ``--frontend`` repository) through every installed plug-in
+    (Java, TypeScript, Go, Rust ...), as a build makes it before precise mode's overlay."""
     from pipeline.build import build_languages, legacy_plans
     from pipeline.languages import load_plugins
 
-    return build_languages(legacy_plans(root, None, load_plugins(), disabled=set())).graph
+    return build_languages(legacy_plans(root, frontend, load_plugins(), disabled=set())).graph
+
+
+def _mounted_file(mounts: dict[Path, str], path: str) -> Path:
+    """The file a graph path names: in the repository mounted at the longest prefix of it."""
+    root, mount = max(((r, m) for r, m in mounts.items() if path.startswith(m)), key=lambda rm: len(rm[1]))
+    return root / path.removeprefix(mount)
 
 
 # -- any language: what the overlay does to a repository's graph ---------------------------------------------------
@@ -266,8 +278,8 @@ class _EdgeChanges:
     """What the overlay did to a graph's CALLS edges (``plain`` before, ``after`` after), with each edge's source line,
     so it can be checked by reading the source."""
 
-    def __init__(self, g: KnowledgeGraph, root: Path, plain: list[Edge], after: list[Edge]) -> None:
-        self.g, self.root, self.plain, self.after = g, root, plain, after
+    def __init__(self, g: KnowledgeGraph, mounts: dict[Path, str], plain: list[Edge], after: list[Edge]) -> None:
+        self.g, self.mounts, self.plain, self.after = g, mounts, plain, after
         old, now = {id(e) for e in plain}, {id(e) for e in after}
         self.added = [e for e in after if id(e) not in old]
         self.replaced = [e for e in plain if id(e) not in now]
@@ -297,44 +309,63 @@ class _EdgeChanges:
             return f"call linked from another caller ({self._kind(other)} in the plug-in)"
         return f"new pair {self._kind(e.source_id)} -> {self._kind(e.target_id)}"
 
-    def pairs_with_more_than_one_edge(self) -> int:
-        """A plug-in that writes one edge per caller and callee (``sites``) must still have one per pair afterwards."""
-        pairwise_files = {self._file(e.source_id) for e in self.plain if "sites" in (e.metadata or {})} - {None}
-        per_pair = Counter((e.source_id, e.target_id) for e in self.after if self._file(e.source_id) in pairwise_files)
-        return sum(1 for c in per_pair.values() if c > 1)
+    def pairs_with_more_than_one_edge(self) -> dict[str, int]:
+        """Where a plug-in writes one edge per caller and callee (Java, TS), the overlay must not add a second: pairs
+        with more than one edge, before and after (other stages may have made some before)."""
+        from code_intel.scip.overlay import writes_one_edge_per_pair
+
+        def count(edges: list[Edge]) -> int:
+            """Pairs with more than one edge, in files of such plug-ins."""
+            pairs = Counter((e.source_id, e.target_id) for e in edges if writes_one_edge_per_pair(self._file(e.source_id) or ""))
+            return sum(1 for c in pairs.values() if c > 1)
+
+        return {"plain": count(self.plain), "precise": count(self.after)}
 
     def where(self, e: Edge) -> dict:
         """An edge as a row to check by hand: caller, callee, file:line, and that line's source."""
         path, line = self._file(e.source_id) or "", _call_line(e)
         if path not in self._lines:
-            self._lines[path] = _read_lines(self.root / path) or []
+            self._lines[path] = _read_lines(_mounted_file(self.mounts, path)) or []
         lines = self._lines[path]
         text = lines[line - 1].strip() if 0 < line <= len(lines) else ""
         return {"caller": e.source_id, "callee": e.target_id, "at": f"{path}:{line}", "source": text}
+
+
+def _call_like_edges(g: KnowledgeGraph) -> list[Edge]:
+    """The edges plug-ins write for calls: CALLS, and the TS plug-in's RENDERS (a JSX tag) and USES_HOOK."""
+    from code_intel.constants import EdgeType
+
+    return [e for t in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) for e in g.get_edges(edge_type=t)]
+
+
+def _repositories(args: argparse.Namespace) -> tuple[Path, Path | None, dict[Path, str]]:
+    """The root repository, the ``--frontend`` one if given, and where the graph mounts each."""
+    root: Path = args.repo.resolve()
+    frontend: Path | None = args.frontend.resolve() if args.frontend else None
+    return root, frontend, {root: "", **({frontend: "frontend/"} if frontend else {})}
 
 
 def run_index(args: argparse.Namespace) -> dict:
     """Lay one SCIP index over one repository's graph and report what changed: the timings, the coverage and the
     outcomes; the added edges by cause (:meth:`_EdgeChanges.cause`); every replaced edge with its source line; and a
     seeded sample of new pairs, each to be checked by reading the source."""
-    from code_intel.constants import EdgeType
     from code_intel.scip.overlay import apply_scip_overlay
 
-    root: Path = args.repo.resolve()
+    root, frontend, mounts = _repositories(args)
     t0 = time.perf_counter()
-    g = languages_graph(root)
+    g = languages_graph(root, frontend)
     t1 = time.perf_counter()
     index = load_index(args.scip)
     t2 = time.perf_counter()
-    plain = list(g.get_edges(edge_type=EdgeType.CALLS))
-    stats = apply_scip_overlay(g, index, root)
+    plain = _call_like_edges(g)
+    stats = apply_scip_overlay(g, index, root, mounts)
     t3 = time.perf_counter()
-    changes = _EdgeChanges(g, root, plain, list(g.get_edges(edge_type=EdgeType.CALLS)))
+    changes = _EdgeChanges(g, mounts, plain, _call_like_edges(g))
     causes = [(e, changes.cause(e)) for e in changes.added]
     new_pairs = [e for e, cause in causes if cause.startswith("new pair ")]
     sample = random.Random(args.seed).sample(new_pairs, min(args.sample, len(new_pairs)))
     report = {
-        "repo": root.name,
+        "repo": (frontend or root).name,
         "index": {"tool": f"{index.tool} {index.version}".strip(), "documents": len(index.documents)},
         "seconds": {"graph": round(t1 - t0, 2), "read_index": round(t2 - t1, 2), "overlay": round(t3 - t2, 2)},
         "overlay": stats.summary(),
@@ -665,7 +696,8 @@ def main() -> None:
     for x in (p, q):
         x.add_argument("--scip-python", default="scip-python", help="the indexer's command line")
     r = sub.add_parser("index", help="any language: what one index does to one repository's graph, by cause")
-    r.add_argument("--repo", type=Path, required=True, help="the repository root the index was built at")
+    r.add_argument("--repo", type=Path, required=True, help="the repository root")
+    r.add_argument("--frontend", type=Path, help="a TS/JS repository, mounted at frontend/ as `build --frontend` does")
     r.add_argument("--scip", type=Path, required=True, help="the SCIP index")
     r.add_argument("--sample", type=int, default=30, help="new pairs to list for checking by reading the source")
     r.add_argument("--seed", type=int, default=0)

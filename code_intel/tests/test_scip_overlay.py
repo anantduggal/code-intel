@@ -215,9 +215,9 @@ class _Overlaid:
         return _calls(self.graph)
 
 
-def _overlay(g: KnowledgeGraph, index: ScipIndex, root: Path) -> _Overlaid:
+def _overlay(g: KnowledgeGraph, index: ScipIndex, root: Path, mounts: dict[Path, str] | None = None) -> _Overlaid:
     before = _calls(g)
-    return _Overlaid(g, before, apply_scip_overlay(g, index, root))
+    return _Overlaid(g, before, apply_scip_overlay(g, index, root, mounts))
 
 
 @pytest.fixture
