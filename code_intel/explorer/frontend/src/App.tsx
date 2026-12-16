@@ -4,7 +4,7 @@ import { GraphWorkspace } from "@/components/GraphWorkspace";
 import { SearchBox } from "@/components/SearchBox";
 import { fetchCommunities } from "@/hooks/useGraphData";
 import { decodeHash, encodeHash } from "@/lib/hash";
-import type { FocusRequest, SearchHit, View } from "@/lib/types";
+import type { FocusRequest, Overlay, SearchHit, View } from "@/lib/types";
 
 export function App() {
   const initial = useRef(decodeHash(window.location.hash));
@@ -13,6 +13,8 @@ export function App() {
   const [communityName, setCommunityName] = useState<string | undefined>();
   const skipHashWrite = useRef(false);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
+  // Outlives the workspace, which is keyed by view: an overlay open in the galaxy stays open in a drilled community.
+  const [overlay, setOverlay] = useState<Overlay>(null);
 
   // state -> hash
   useEffect(() => {
@@ -111,6 +113,8 @@ export function App() {
           initialNodeId={nodeId}
           onSelectedNodeChange={setNodeId}
           focusRequest={focusRequest}
+          overlay={overlay}
+          onOverlayChange={setOverlay}
         />
       </main>
     </div>

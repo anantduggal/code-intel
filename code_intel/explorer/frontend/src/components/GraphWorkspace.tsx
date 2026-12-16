@@ -21,7 +21,7 @@ import {
 } from "@/hooks/useGraphData";
 import { DEAD_COLORS, IMPACT_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
-import type { ChangesResult, CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, View } from "@/lib/types";
+import type { ChangesResult, CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, Overlay, View } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilterPanel } from "./FilterPanel";
@@ -78,6 +78,9 @@ interface Props {
   onSelectedNodeChange: (id: string | null) => void;
   /** Select this node (from search); it is pulled into the view when it is not on screen. */
   focusRequest?: FocusRequest | null;
+  /** The overlay open in the view before this one: opened again here once this view's data is in. */
+  overlay?: Overlay;
+  onOverlayChange?: (o: Overlay) => void;
 }
 
 /** Splice nodes/edges into live data, skipping ones already present. */
@@ -91,7 +94,7 @@ function mergeInto(d: GraphData, nodes: GraphNode[], edges: GraphEdge[]): GraphD
   return { ...d, nodes: [...d.nodes, ...freshNodes], edges: [...d.edges, ...freshEdges] };
 }
 
-export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeChange, focusRequest }: Props) {
+export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeChange, focusRequest, overlay, onOverlayChange }: Props) {
   const { data, loading, error, totalCount, totals, reload, setData } = useGraphData(view);
   const mode = view.kind;
   const [communities, setCommunities] = useState<CommunitySummary[]>([]);
@@ -115,6 +118,8 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const [changes, setChanges] = useState<ChangesState | null>(null);
   const changesRef = useRef<ChangesState | null>(null);
   changesRef.current = changes;
+  // The overlay to open again (see Props.overlay); cleared once it is.
+  const carried = useRef<Overlay>(overlay ?? null);
 
   const dataRef = useRef<GraphData | null>(null);
   dataRef.current = data;
@@ -440,12 +445,6 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     else void loadDead();
   }, [loadDead]);
 
-  // The overlay follows a drill (and the way back out): galaxy counts mean nothing inside a community, so an open
-  // overlay reloads for the new view instead of showing an empty panel.
-  useEffect(() => {
-    if (deadRef.current) void loadDead();
-  }, [loadDead]);
-
   /**
    * Changes overlay: what a diff changes (white) and what it may break (the diff_impact tool's tiers). Stars take
    * the colour of their most severe member, white when a member changed; a community view pulls its own in.
@@ -477,10 +476,23 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     else void loadChanges("");
   }, [loadChanges]);
 
-  // Like the dead-code overlay, an open changes overlay follows a drill: it reloads for the new view, same ref.
+  // An overlay open when the view changed opens again for this view (galaxy counts mean nothing inside a community,
+  // so it reloads rather than carrying data over), once this view's data is in: pulling members in needs it.
   useEffect(() => {
-    if (changesRef.current) void loadChanges(changesRef.current.ref);
-  }, [loadChanges]);
+    const o = carried.current;
+    if (!data || !o) return;
+    carried.current = null;
+    if (o.kind === "dead") void loadDead();
+    else void loadChanges(o.ref);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
+
+  // Tell App which overlay is open, so the next view opens it too. Not before the carried one has opened: that
+  // would report "none" and lose it.
+  useEffect(() => {
+    if (carried.current) return;
+    onOverlayChange?.(dead ? { kind: "dead" } : changes ? { kind: "changes", ref: changes.ref } : null);
+  }, [dead, changes, onOverlayChange]);
 
   const changesTint = useMemo(() => {
     const r = changes?.result;
