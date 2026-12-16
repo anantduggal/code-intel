@@ -42,13 +42,14 @@ def test_new_folder_deleted_file_and_scope() -> None:
     graph = _walk("shop/cart/cart.py", "shop/products/pricing.py")
     graph.add_node(Node(id="shop/products/pricing.py:price:Function", name="price", kind=NodeKind.FUNCTION,
                         file_path="shop/products/pricing.py"))
-    graph.get_node("shop/cart/cart.py:cart.py:File").line_count = 42  # enriched by a later stage
+    graph.get_node("shop/cart/cart.py:cart.py:File").line_count = 42  # what the stored graph had
     # Out of scope (a sibling tree the walk does not cover): must be left alone.
     graph.add_node(_folder("frontend"))
     graph.add_node(_folder("frontend/src"))
     graph.add_edge(Edge(_folder("frontend").id, _folder("frontend/src").id, EdgeType.CONTAINS))
     # pricing.py deleted, invoice/render.py added in a new folder.
     walk = _walk("shop/cart/cart.py", "shop/invoice/render.py")
+    walk.get_node("shop/cart/cart.py:cart.py:File").line_count = 57  # the file grew; the walk reads it from disk
     graph.remove_nodes_for_files({"shop/products/pricing.py"})
 
     stats = sync_file_structure(graph, walk, in_scope=_in_backend_tree)
@@ -57,7 +58,9 @@ def test_new_folder_deleted_file_and_scope() -> None:
     assert graph.get_node("shop/products:products:Folder") is None
     assert graph.get_node("frontend/src:src:Folder") is not None
     assert ("frontend:frontend:Folder", "frontend/src:src:Folder") in {(e.source_id, e.target_id) for e in graph.iter_edges()}
-    assert graph.get_node("shop/cart/cart.py:cart.py:File").line_count == 42
+    # The walk owns File size_bytes/line_count, as in a full build (file_walker counts them), so a kept file takes
+    # the walk's value; an edit that only grows a file (YAML, docs) otherwise leaves both stale.
+    assert graph.get_node("shop/cart/cart.py:cart.py:File").line_count == 57
     contains = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CONTAINS}
     assert ("shop:shop:Folder", "shop/invoice:invoice:Folder") in contains
     assert ("shop/invoice:invoice:Folder", "shop/invoice/render.py:render.py:File") in contains
