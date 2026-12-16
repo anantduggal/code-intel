@@ -1123,6 +1123,12 @@ def generate_docs(
         writes[w.page] = _summarize(info, w.text(), old_text, old_facts.get(w.page), summarizer)
         pages.append(info)
     iw = _write_index(repo_root.name, head, idx, sources, mods, opts)
+    stamp = head  # the commit the index names and docs.json records; the two always agree
+    kept_commit = _commit_to_keep(old_manifest, head, writes, iw.page, out_dir)
+    if kept_commit:  # the second render runs only when no module page changed, the one case it can save a commit in
+        kept = _write_index(repo_root.name, kept_commit, idx, sources, mods, opts)
+        if _same_on_disk(out_dir, {kept.page: kept.text()}):
+            iw, stamp = kept, kept_commit
     writes[iw.page] = iw.text()
     pages.insert(0, PageInfo("", iw.page, len(idx.source_files), len(idx.symbols), iw.facts))
 
@@ -1164,13 +1170,33 @@ def generate_docs(
         tmp.write_text(writes[rel], encoding="utf-8")
         os.replace(tmp, target)
     if result.stale or not same_facts:
-        manifest = {**body, "commit": head}
+        manifest = {**body, "commit": stamp}
         text = json.dumps(manifest, indent=1, sort_keys=False, default=str) + "\n"
         out_dir.mkdir(parents=True, exist_ok=True)
         tmp = manifest_path.with_suffix(".json.tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, manifest_path)
     return result
+
+
+def _same_on_disk(out_dir: Path, texts: dict[str, str]) -> bool:
+    """True when every page in *texts* is already on disk with exactly that text."""
+    return all((out_dir / rel).is_file() and (out_dir / rel).read_text(encoding="utf-8") == text for rel, text in texts.items())
+
+
+def _commit_to_keep(old_manifest: dict[str, Any], head: str, pages: dict[str, str], index_page: str, out_dir: Path) -> str | None:
+    """The commit the index already names, when HEAD moved but no module page did; None: stamp HEAD.
+
+    That is a merge that touched no documented code, or the merge of the docs commit itself. Stamping HEAD there would
+    change index.md on every commit, and a commit-the-docs job would then open a docs pull request after every merge,
+    its own included (decisions/0008).
+    """
+    prev = old_manifest.get("commit")
+    if not (head and isinstance(prev, str) and prev and prev != head):
+        return None
+    listed = old_manifest.get("pages")
+    listed_pages = {e.get("page") for e in listed} if isinstance(listed, list) else set()
+    return prev if listed_pages == {*pages, index_page} and _same_on_disk(out_dir, pages) else None
 
 
 def load_graph(db: Path) -> KnowledgeGraph:
