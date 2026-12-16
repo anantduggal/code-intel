@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import hmac
-import inspect
 import json
 import logging
 import os
@@ -55,7 +54,6 @@ from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.feature_flag import register_feature_flag_tool
-from code_intel.mcp.tools.impact import format_impact
 from code_intel.mcp.tools.impact_answer import format_impact_answer
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool

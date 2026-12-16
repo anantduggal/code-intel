@@ -15,11 +15,8 @@ from __future__ import annotations
 
 import json
 import os
-import textwrap
 from pathlib import Path
-from unittest.mock import patch
 
-import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -1105,7 +1102,7 @@ class TestEdgeCreation:
         """_patch_unresolved_targets returns (resolved_count, total_count)."""
         from pipeline.ts_import_resolver import _patch_unresolved_targets
 
-        frontend = _make_frontend_fixture(tmp_path)
+        _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
         suffix_index = {"Foo": ["frontend/packages/app/src/components/Foo.tsx"]}
 

@@ -97,7 +97,7 @@ def test_tests_to_run_are_nearest_first(tmp_path):
     adapter = _build(tmp_path, 0)
     try:
         out = format_impact_answer(TARGET, adapter, 3, "", symbols=None)
-        line = next(l for l in out.splitlines() if l.startswith("Tests to run"))
+        line = next(row for row in out.splitlines() if row.startswith("Tests to run"))
         listed = line.split(": ", 1)[1].split(", ")
         assert listed[:2] == ["tests/test_discounts.py", "tests/test_pricing.py"]  # depth 1, then alphabetical
     finally:

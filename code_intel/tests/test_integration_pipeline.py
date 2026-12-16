@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 import textwrap
-from pathlib import Path
 
 import pytest
 
@@ -221,7 +220,7 @@ def test_pipeline_feature_flag_detection(
 
     # Check GATES edge exists from flag to enclosing component
     gates_edges = [e for e in graph.edges() if e.type == EdgeType.GATES]
-    flag_node_id = f"flag:pipeline-test-flag:FeatureFlag"
+    flag_node_id = "flag:pipeline-test-flag:FeatureFlag"
     flag_gates = [e for e in gates_edges if e.source_id == flag_node_id]
     assert len(flag_gates) >= 1, (
         f"No GATES edge from {flag_node_id}. "

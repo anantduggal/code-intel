@@ -11,7 +11,6 @@ Plus backward-compatible fields:
   - resolution_tier: str (which tier resolved the call)
 """
 
-import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter

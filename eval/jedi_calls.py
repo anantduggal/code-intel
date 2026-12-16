@@ -118,8 +118,8 @@ def calibrate(args: argparse.Namespace) -> None:
                     print(f"{sheet.name}\t{r['label']}\t{verdict}\t{r['caller_file']}:{r['line']}\t{r['callee']}\t{where}")
     print(f"[{args.repo}] human label x jedi verdict: {dict(sorted(tally.items()))}")
     wrong_agree, right_disagree = tally[("wrong", "AGREE")], tally[("correct", "DISAGREE")]
-    print(f"  jedi AGREE on a wrong edge: {wrong_agree} of {sum(v for (l, _), v in tally.items() if l == 'wrong')}; "
-          f"jedi DISAGREE on a correct edge: {right_disagree} of {sum(v for (l, _), v in tally.items() if l == 'correct')}")
+    print(f"  jedi AGREE on a wrong edge: {wrong_agree} of {sum(v for (label, _), v in tally.items() if label == 'wrong')}; "
+          f"jedi DISAGREE on a correct edge: {right_disagree} of {sum(v for (label, _), v in tally.items() if label == 'correct')}")
 
 
 def grade_edges(args: argparse.Namespace) -> None:

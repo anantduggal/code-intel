@@ -16,7 +16,6 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import feature_flag_hints
-from code_intel.mcp.scope import build_scope_clause
 
 logger = logging.getLogger(__name__)
 

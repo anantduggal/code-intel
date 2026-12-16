@@ -22,7 +22,6 @@ from code_intel.extras import require
 from code_intel.synthesis.assembler import AssembledContext
 from code_intel.synthesis.prompts import (
     FULL_SCHEMA,
-    LARGE_THRESHOLD,
     SMALL_SCHEMA,
     SMALL_THRESHOLD,
     SYSTEM_PROMPT,
@@ -108,7 +107,6 @@ def synthesize_feature(
         schema = FULL_SCHEMA
         schema_name = "full"
 
-    is_large = symbol_count > LARGE_THRESHOLD
 
     # Format context for LLM
     context_text = format_context_for_llm(ctx)

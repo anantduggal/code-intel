@@ -12,13 +12,11 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import patch
 
-import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.diff_impact import (
-    _MAX_CHANGED_SYMBOLS,
     _merge_bfs_results,
     _rank_symbols_by_callers,
     format_diff_impact,

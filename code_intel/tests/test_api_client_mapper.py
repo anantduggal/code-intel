@@ -19,7 +19,7 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge, Node
+from code_intel.models import Node
 from pipeline.api_client_mapper import (
     _build_endpoint_index,
     _classify_target,
