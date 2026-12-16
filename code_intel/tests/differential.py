@@ -189,6 +189,29 @@ def _step_non_source_edited(repo: Repo) -> None:
     repo.write(_WORKFLOW, "name: tests\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n")
 
 
+# Steps named dirty_* are left uncommitted: agents query a live working tree (ci-codequality 01:25).
+def _step_dirty_delete_function(repo: Repo) -> None:
+    """Delete a function (and its call) in a file no earlier step touched, without committing."""
+    repo.write("shop/checkout/receipt.py", "from shop.invoice.render import render_invoice\n\nRECEIPT_VERSION = 1\n")
+
+
+def _step_dirty_second_file(repo: Repo) -> None:
+    """Still dirty: one more source file and a non-source file."""
+    text = (repo.path / "shop/marketing/banner.py").read_text()  # moved there by the rename step
+    repo.write("shop/marketing/banner.py", text + '\n\ndef banner_color():\n    return "red"\n')
+    repo.write("docs/orders.md", "# Orders\n\nHow orders flow.\n")
+
+
+def _step_dirty_reverted(repo: Repo) -> None:
+    """Throw the edits away: same HEAD, clean tree, but the stored graph still holds them."""
+    repo.git("checkout", "--", ".")
+
+
+def _step_after_dirty(repo: Repo) -> None:
+    text = (repo.path / "shop/widget/dark_mode.py").read_text()
+    repo.write("shop/widget/dark_mode.py", text + "\n\nDARK_MODE_DEFAULT = False\n")
+
+
 STEPS: list[tuple[str, Callable[[Repo], None]]] = [
     ("add_module", _step_add_module),
     ("ambiguity", _step_ambiguity),
@@ -204,6 +227,10 @@ STEPS: list[tuple[str, Callable[[Repo], None]]] = [
     ("external_type_removed", _step_external_type_removed),
     ("non_source_added", _step_non_source_added),
     ("non_source_edited", _step_non_source_edited),
+    ("dirty_delete_function", _step_dirty_delete_function),
+    ("dirty_second_file", _step_dirty_second_file),
+    ("dirty_reverted", _step_dirty_reverted),
+    ("after_dirty", _step_after_dirty),
 ]
 
 
@@ -228,6 +255,10 @@ class Repo:
 
     def changed(self, old: str, new: str) -> set[str]:
         out = self.git("diff", "--name-only", "--no-renames", old, new)
+        return {line for line in out.splitlines() if line}
+
+    def dirty(self) -> set[str]:
+        out = self.git("diff", "--name-only", "--no-renames", "HEAD")
         return {line for line in out.splitlines() if line}
 
     def tracked(self) -> set[str]:
@@ -328,12 +359,18 @@ def run_replay(workdir: Path, steps: list[tuple[str, Callable[[Repo], None]]] | 
 
     results: list[StepResult] = []
     so_far: set[str] = set()
+    prev_dirty: set[str] = set()
     for i, (name, apply) in enumerate(steps or STEPS, start=1):
         apply(repo)
-        sha = repo.commit(name)
+        if name.startswith("dirty_"):  # left uncommitted: the builds read the working tree
+            sha = repo.git("rev-parse", "HEAD")
+            dirty = repo.dirty()
+            changed, prev_dirty = dirty | prev_dirty, dirty
+        else:
+            sha = repo.commit(name)
+            changed, prev_dirty = repo.changed(prev, sha) | prev_dirty, set()
         out = build(repo.path, inc_db, incremental=True)
         full_db = workdir / f"full_{i}" / "graph.db"
-        changed = repo.changed(prev, sha)
         so_far |= changed
         build(repo.path, full_db, incremental=False)
         results.append(

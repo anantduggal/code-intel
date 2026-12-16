@@ -58,6 +58,9 @@ class BuildManifest:
     # Absolute roots of the repositories the graph was built from; the MCP tools run git there.
     repo_root: str | None = None
     frontend_root: str | None = None
+    # Graph paths (frontend ones under "frontend/") whose working-tree text differed from HEAD when this graph was
+    # built: the graph holds their uncommitted edits, so the next incremental build must read them again.
+    dirty_files: list[str] = field(default_factory=list)
 
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""
@@ -256,6 +259,43 @@ def compute_changed_files(
     return cfs
 
 
+def worktree_changed_paths(repo_path: Path | None) -> list[str]:
+    """Tracked paths whose working-tree text differs from HEAD, staged or not (untracked files are not scanned)."""
+    if repo_path is None or not Path(repo_path).exists():
+        return []
+    try:
+        out = subprocess.run(
+            ["git", "diff", "--name-only", "--no-renames", "HEAD"], cwd=repo_path, capture_output=True, text=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return sorted({line for line in out.splitlines() if line})
+
+
+def merge_worktree_changes(
+    changes: ChangedFileSet, dirty: set[str], keep: Callable[[str], bool], root: Path, in_graph: set[str]
+) -> int:
+    """Add ``dirty`` paths not already in ``changes``: modified, added or removed by what is on disk and in the graph.
+
+    Returns how many paths were added.
+    """
+    known = {*changes.added, *changes.modified, *changes.removed, *(p for pair in changes.renamed for p in pair)}
+    n = 0
+    for path in sorted(dirty - known):
+        if not keep(path):
+            continue
+        on_disk = (root / path).is_file()
+        if on_disk:
+            (changes.modified if path in in_graph else changes.added).append(path)
+        elif path in in_graph:
+            changes.removed.append(path)
+        else:
+            continue
+        n += 1
+    return n
+
+
 def extract_symbol_names(symbol_table: SymbolTable) -> list[str]:
     """Extract sorted list of all qualified_name strings from a SymbolTable."""
     return sorted(qname for qname, _node in symbol_table.items())
@@ -290,6 +330,8 @@ def create_manifest(
         pickle_checksum=None,  # Phase 45 will populate this
         repo_root=str(be_repo.resolve()),
         frontend_root=str(fe_repo.resolve()) if fe_repo and fe_repo.exists() else None,
+        dirty_files=worktree_changed_paths(be_repo)
+        + [f"frontend/{p}" for p in (worktree_changed_paths(fe_repo) if fe_repo and fe_repo.exists() else [])],
     )
 
 

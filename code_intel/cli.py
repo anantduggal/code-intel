@@ -57,6 +57,8 @@ from pipeline.fingerprint import (
     _is_ts_source,
     compute_changed_files,
     create_manifest,
+    merge_worktree_changes,
+    worktree_changed_paths,
 )
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
@@ -158,8 +160,10 @@ def _backfill_cross_references(store: IntentStore, enrichment_state: EnrichmentS
     return updated
 
 
-def _changed_by_full_build_languages(repo_path: Path, old_sha: str, new_sha: str, scan: ScanContext) -> list[str]:
-    """Changed root-repo files owned by a language plug-in other than python/typescript (full builds only)."""
+def _changed_by_full_build_languages(
+    repo_path: Path, old_sha: str, new_sha: str, scan: ScanContext, dirty: set[str] = frozenset()
+) -> list[str]:
+    """Changed root-repo files (committed or ``dirty``) owned by a language plug-in other than python/typescript."""
     from pipeline.languages import load_plugins
 
     plugins = [p for p in load_plugins() if p.id not in ("python", "typescript")]
@@ -168,7 +172,7 @@ def _changed_by_full_build_languages(repo_path: Path, old_sha: str, new_sha: str
     owned = scan.source_predicate("be", lambda rel: any(p.owns(rel) for p in plugins))
     changes = compute_changed_files(repo_path, old_sha, new_sha, owned)
     paths = {*changes.added, *changes.modified, *changes.removed, *(p for pair in changes.renamed for p in pair)}
-    return sorted(p for p in paths if owned(p))
+    return sorted(p for p in paths | set(dirty) if owned(p))
 
 
 def _build_embeddings(text_reprs: dict[str, str], output_dir: Path, log: Callable[[str], None]) -> None:
@@ -342,7 +346,15 @@ def _try_incremental_build(
     stage("git_diff")
     be_head = _git_rev_parse(repo_path)
     be_changes = compute_changed_files(repo_path, manifest.be_commit_sha, be_head, scan.source_predicate("be", _is_python_source))
-    other = _changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan)
+    # Uncommitted edits: a full build reads the working tree, so re-read every file that is dirty now or was dirty
+    # when the stored graph was built (the graph holds those edits).
+    be_dirty = set(worktree_changed_paths(repo_path)) | {p for p in manifest.dirty_files if not p.startswith("frontend/")}
+    graph_files = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path}
+    if be_dirty:
+        n_dirty = merge_worktree_changes(be_changes, be_dirty, scan.source_predicate("be", _is_python_source), repo_path,
+                                         graph_files)
+        _log(f"{n_dirty} uncommitted (or previously uncommitted) source file(s) to re-read")
+    other = _changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan, be_dirty)
     if other:
         _log(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]}) -- falling back to full build")
         return False
@@ -352,6 +364,12 @@ def _try_incremental_build(
     if frontend_root and frontend_root.exists() and manifest.fe_commit_sha:
         fe_head = _git_rev_parse(frontend_root)
         fe_changes = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, scan.source_predicate("fe", _is_ts_source))
+        fe_dirty = set(worktree_changed_paths(frontend_root)) | {
+            p.removeprefix("frontend/") for p in manifest.dirty_files if p.startswith("frontend/")}
+        if fe_dirty:
+            fe_files = {p.removeprefix("frontend/") for p in graph_files if p.startswith("frontend/")}
+            merge_worktree_changes(fe_changes, fe_dirty, scan.source_predicate("fe", _is_ts_source), frontend_root,
+                                   fe_files)
 
     # Step 5: Check commit count (D-14)
     be_commit_count = _git_commit_count_between(repo_path, manifest.be_commit_sha, be_head)
@@ -444,7 +462,7 @@ def _try_incremental_build(
 
     # Step 14: Re-parse changed Python files
     all_py_reprocess = (be_changed_paths | {f for f in cascade_files if f.endswith(".py")}) - be_gone_paths
-    if run_py_stages or be_head != manifest.be_commit_sha:
+    if run_py_stages or be_head != manifest.be_commit_sha or be_dirty:  # sizes of non-source files too
         _log("Refreshing tracked files and folders...")
         stage("walk")
         fresh_walk = walk_repo(repo_path, **scan.walk_kwargs("be", repo_path))
