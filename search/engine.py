@@ -29,6 +29,7 @@ import numpy as np
 
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
+from search.entities import EntityLinker, is_natural_language
 from search.hybrid import FUSION_DEPTH, SearchResult, rrf_fuse
 from search.literal import LiteralIndex, looks_like_literal
 from search.symbols import SymbolIndex, load_symbol_index, normalize_name_query
@@ -44,6 +45,22 @@ _SNIPPET_CHARS = 200
 LITERAL_WEIGHT = 2.0
 #: RRF weight of the semantic list (tuned on the concept sets with the default local embedder).
 SEMANTIC_WEIGHT = 1.0
+#: Issue-length queries rank on the body records first. Measured by the QUALITY-LOC harness (SWE-bench Lite
+#: Django, n=20, tests excluded): the body list alone reaches file@5 0.75 and func@10 0.45, while the metadata list
+#: alone gets 0.50 / 0.20. Metadata records are short, so BM25 length normalisation favours any short record that
+#: shares a few of a long query's hundreds of words; fused at weight 1 it pulled the ranking down to 0.55 / 0.30.
+LONG_QUERY_WORDS = 20
+LONG_META_WEIGHT = 0.0
+#: Names a multi-word query mentions are linked to their definitions and fused as one more list, at the weight of
+#: every other list (search.entities). Hard pins above the ranking were tried and scored lower at func@10.
+ENTITY_MODE = "rrf"
+ENTITY_WEIGHT = 1.0
+#: Issue-length queries list test code after the code under test, instead of leaving it out: SWE-bench gold never
+#: lies in tests, and with tests ranked as usual, test methods filled the top (default search on the harness:
+#: file@5 0.70, func@10 0.40; with tests last, 0.75 / 0.50).
+LONG_TEST_PENALTY = 0.0
+#: Members of a linked class or file are fused as one more list, in body-list order (func@10 0.50 -> 0.60).
+EXPAND_MEMBERS = True
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _COMPOUND = re.compile(r"[_.0-9]|[a-z][A-Z]")
@@ -68,7 +85,20 @@ class SearchEngine:
     semantic_weight: float = SEMANTIC_WEIGHT
     body: BM25Index | None = None
     literal: LiteralIndex | None = None
+    #: A query of at least this many words is issue-length: pasted issues, tracebacks, long questions.
+    long_query_words: int = LONG_QUERY_WORDS
+    #: RRF weight of the metadata list for issue-length queries (1.0 for shorter ones).
+    long_meta_weight: float = LONG_META_WEIGHT
+    #: Link the names a multi-word query mentions to their definitions (search.entities): "off", "pin" or "rrf".
+    entity_mode: str = ENTITY_MODE
+    entity_weight: float = ENTITY_WEIGHT
+    #: For issue-length queries that include tests, a test symbol's fused score is multiplied by this.
+    long_test_penalty: float = LONG_TEST_PENALTY
+    #: Also fuse the members of linked classes and files (in body-list order): the issue names the class, and the
+    #: fix is in one of its methods.
+    expand_members: bool = EXPAND_MEMBERS
     _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
+    _linker: EntityLinker | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # Explaining a compound name used to allocate a full map per index
@@ -140,10 +170,13 @@ class SearchEngine:
         names: list[str] = []
         lists: list[list[str]] = []
         weights: list[float] = []
-        if mode in ("bm25", "hybrid"):
+        long_query = len(query.split()) >= self.long_query_words
+        meta_weight = self.long_meta_weight if long_query and self.body is not None else 1.0
+        if mode in ("bm25", "hybrid") and meta_weight > 0:
             names.append("meta")
             lists.append([d for d, _ in self.meta.search(query, top_k=depth, allow=meta_mask)])
-            weights.append(1.0)
+            weights.append(meta_weight)
+        if mode in ("bm25", "hybrid"):
             if self.body is not None:
                 names.append("body")
                 lists.append([d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
@@ -173,7 +206,24 @@ class SearchEngine:
         pinned = self.symbols.exact(query) if (self.symbols is not None and mode != "semantic") else []
         if allowed is not None:
             pinned = [d for d in pinned if d in allowed]
+        linked: list[str] = []
+        if self.entity_mode != "off" and self.symbols is not None and mode != "semantic" and is_natural_language(query):
+            linked = [d for d in self._entity_linker().link(query, allowed) if d not in pinned]
+            if self.entity_mode == "rrf" and linked:
+                names.append("entity")
+                lists.append(linked)
+                weights.append(self.entity_weight)
+            elif self.entity_mode == "pin":
+                pinned = pinned + linked
+            if self.expand_members and linked and "body" in names:
+                members = self._members_in(linked, lists[names.index("body")])
+                if members:
+                    names.append("members")
+                    lists.append(members)
+                    weights.append(1.0)
         fused = rrf_fuse(lists, weights=weights)
+        if long_query and include_tests and self.long_test_penalty != 1.0 and self.symbols is not None:
+            fused = self._demote_tests(fused, self.long_test_penalty)
         by_id = {doc_id: (score, ranks) for doc_id, score, ranks in fused}
 
         pinned_set = set(pinned)
@@ -186,7 +236,7 @@ class SearchEngine:
             rank_of = dict(zip(names, ranks))
             sources = tuple(n for n, r in rank_of.items() if r is not None)
             if doc_id in pinned_set:
-                sources = ("exact", *sources)
+                sources = ("entity" if doc_id in linked else "exact", *sources)
             results.append(
                 SearchResult(
                     node_id=doc_id,
@@ -201,6 +251,43 @@ class SearchEngine:
         if mode != "semantic":
             results = self._with_matched_terms(query, results)
         return results
+
+    def _members_in(self, linked: list[str], ranked: list[str]) -> list[str]:
+        """The ids of ``ranked`` that belong to a linked class (its methods) or a linked file, in ``ranked`` order."""
+        assert self.symbols is not None
+        files: set[str] = set()
+        classes: set[str] = set()
+        for i in linked:
+            e = self.symbols.get(i)
+            if e is None:
+                continue
+            if e.kind == "File":
+                files.add(e.file_path)
+            elif e.kind == "Class":
+                classes.add(f"{e.file_path}:{e.key}.")
+        out = []
+        for d in ranked:
+            e = self.symbols.get(d)
+            if e is None or d in linked:
+                continue
+            if e.file_path in files or any(d.startswith(c) for c in classes):
+                out.append(d)
+        return out
+
+    def _demote_tests(self, fused: list, factor: float) -> list:
+        assert self.symbols is not None
+
+        def adjusted(item):
+            e = self.symbols.get(item[0])
+            return item[1] * factor if e is not None and e.is_test else item[1]
+
+        return sorted(fused, key=lambda item: -adjusted(item))
+
+    def _entity_linker(self) -> EntityLinker:
+        if self._linker is None:
+            assert self.symbols is not None
+            self._linker = EntityLinker(self.symbols)
+        return self._linker
 
     def is_unknown_identifier(self, query: str) -> bool:
         """True for a compound identifier that nothing in the index or the source contains.
