@@ -288,10 +288,11 @@ class SearchEngine:
         return out
 
     def _demote_tests(self, fused: list, factor: float) -> list:
-        assert self.symbols is not None
+        symbols = self.symbols
+        assert symbols is not None
 
         def adjusted(item):
-            e = self.symbols.get(item[0])
+            e = symbols.get(item[0])
             return item[1] * factor if e is not None and e.is_test else item[1]
 
         return sorted(fused, key=lambda item: -adjusted(item))

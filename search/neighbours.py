@@ -60,12 +60,13 @@ def load_neighbours(path: str | Path, symbol_ids: Sequence[str]) -> Callable[[st
             indptr, indices = data["indptr"], data["indices"]
     except (OSError, KeyError, ValueError):
         return None
-    pos = {s: i for i, s in enumerate(symbol_ids)}
+    ids: list[str] = list(symbol_ids)
+    pos = {s: i for i, s in enumerate(ids)}
 
     def neighbours(node_id: str) -> list[str]:
         i = pos.get(node_id)
         if i is None:
             return []
-        return [symbol_ids[j] for j in indices[indptr[i]:indptr[i + 1]]]
+        return [ids[int(j)] for j in indices[indptr[i] : indptr[i + 1]]]
 
     return neighbours
