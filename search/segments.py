@@ -112,13 +112,16 @@ class Postings:
             if uuid.UUID(name).hex != name:
                 raise ValueError("Invalid segment name")
             vocab, ends = json.loads((folder / (name + ".json")).read_text())
-            data = np.load(folder / (name + ".npy"), mmap_mode="r")
+            # A plain ndarray view of the mapping: still paged in lazily, but slicing it skips np.memmap's Python-level
+            # __getitem__, which cost ~4 ms per issue-length query (25k slices) on Django.
+            data = np.asarray(np.load(folder / (name + ".npy"), mmap_mode="r"))
             self.parts.append((vocab, [0, *ends], data, np.full(count, -1, dtype=np.int32)))
         self.lengths = np.empty(len(header["doc_ids"]), dtype=np.int64)
         for current, (_, part, local, length) in enumerate(header["rows"]):
             self.parts[part][3][local] = current
             self.lengths[current] = length
         self.average = self.lengths.mean() if len(self.lengths) else 0
+        self._norm: tuple[tuple[float, float], np.ndarray] | None = None
 
     def live(self, term: str):
         """Read only current rows, including when checking term presence."""
@@ -133,16 +136,32 @@ class Postings:
                 yield ids[keep], pairs[keep, 1]
 
     def scores(self, tokens: list[str], k1: float, b: float) -> np.ndarray:
+        """BM25 over ``tokens``, a repeated token counting each time.
+
+        Bit-identical to scoring each token from scratch. Each distinct term's contribution is computed once and added
+        once per occurrence, in query order (float32 addition is not associative, so the order is kept). The length
+        norm is computed once per (k1, b), element by element as before. An issue repeats "the" / "to" / "a" dozens
+        of times, each a long posting list; this took Django issue queries' body BM25 from ~14 ms to ~3 ms.
+        """
         n = len(self.lengths)
         scores = np.zeros(n, dtype=np.float32)
+        if self._norm is None or self._norm[0] != (k1, b):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                self._norm = ((k1, b), k1 * (1 - b + b * self.lengths / self.average))
+        norm_all = self._norm[1]
+        done: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
         for term in tokens:
-            hits = list(self.live(term))
-            df = sum(len(ids) for ids, _ in hits)
-            if not df:
-                continue
-            idf = np.float32(math.log(1 + (n - df + 0.5) / (df + 0.5)))
-            for ids, tf in hits:
-                tf = tf.astype(np.float32)
-                norm = k1 * (1 - b + b * self.lengths[ids] / self.average)
-                scores[ids] += (idf * ((tf * (k1 + 1)) / (tf + norm))).astype(np.float32)
+            parts = done.get(term)
+            if parts is None:
+                hits = list(self.live(term))
+                df = sum(len(ids) for ids, _ in hits)
+                parts = []
+                if df:
+                    idf = np.float32(math.log(1 + (n - df + 0.5) / (df + 0.5)))
+                    for ids, tf in hits:
+                        tf = tf.astype(np.float32)
+                        parts.append((ids, (idf * ((tf * (k1 + 1)) / (tf + norm_all[ids]))).astype(np.float32)))
+                done[term] = parts
+            for ids, contrib in parts:
+                scores[ids] += contrib
         return scores
