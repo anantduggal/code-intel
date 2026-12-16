@@ -73,8 +73,11 @@ def _value_hints(value: Any | None, params: dict[str, str], self_name: str | Non
     if value is None:
         return []
     if value.type in ("boolean_operator", "conditional_expression"):  # ``a or b``, ``a if c else b``: either side
-        sides = ((value.child_by_field_name("left"), value.child_by_field_name("right")) if value.type == "boolean_operator"
-                 else (value.named_children[0], value.named_children[-1]))
+        sides = (
+            (value.child_by_field_name("left"), value.child_by_field_name("right"))
+            if value.type == "boolean_operator"
+            else (value.named_children[0], value.named_children[-1])
+        )
         out: list[list[str]] = []
         for side in sides:
             out.extend(_value_hints(side, params, self_name))
@@ -83,7 +86,7 @@ def _value_hints(value: Any | None, params: dict[str, str], self_name: str | Non
         return [["annotation", params[_text(value)]]]
     hint = call_hint(value)
     if hint is not None and hint[0] == "call_attr" and self_name and hint[1].startswith(self_name + "."):
-        hint = ["call_attr", "self." + hint[1][len(self_name) + 1:]]
+        hint = ["call_attr", "self." + hint[1][len(self_name) + 1 :]]
     return [hint] if hint is not None else []
 
 
@@ -127,10 +130,14 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
                     continue
                 if node.type == "assignment":
                     left = node.child_by_field_name("left")
-                    if (left is not None and left.type == "attribute"
-                            and (obj := left.child_by_field_name("object")) is not None
-                            and obj.type == "identifier" and _text(obj) == self_name
-                            and (attr := left.child_by_field_name("attribute")) is not None):
+                    if (
+                        left is not None
+                        and left.type == "attribute"
+                        and (obj := left.child_by_field_name("object")) is not None
+                        and obj.type == "identifier"
+                        and _text(obj) == self_name
+                        and (attr := left.child_by_field_name("attribute")) is not None
+                    ):
                         ann = node.child_by_field_name("type")
                         if ann is not None:
                             add(_text(attr), [["annotation", _text(ann)]])

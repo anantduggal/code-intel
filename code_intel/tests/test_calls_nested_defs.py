@@ -58,7 +58,7 @@ def test_nested_defs_are_nodes_defined_by_their_owner(tmp_path: Path) -> None:
     g = _graph(tmp_path)
     for nid, owner in ((TOOL, OUTER), (RETRY, OUTER), (ONCE, RETRY), (STEP, "shop/flow.py:Checkout.run:Method")):
         node = g.get_node(nid)
-        assert node is not None and node.metadata["nested_in"] == owner
+        assert node is not None and (node.metadata or {}).get("nested_in") == owner
         assert (owner, nid) in {(e.source_id, e.target_id) for e in g.iter_edges() if e.type == "DEFINES"}
     assert g.get_node("shop/flow.py:fast_total:Function") is not None  # a def under module-level try/except
 
@@ -81,11 +81,17 @@ def test_a_module_level_call_never_binds_to_a_nested_def(tmp_path: Path) -> None
 
 
 def test_a_registered_closure_lives_with_its_owner(tmp_path: Path) -> None:
-    g = build_python_graph(tmp_path, {
-        "shop/flow.py": FLOW, "shop/cart.py": CART,
-        "shop/main.py": "from shop.flow import register_checkout_tools\n\nregister_checkout_tools(None)\n",
-    }, dead_code=True)
-    assert (g.get_node(TOOL).metadata or {}).get("dead_code_status") != "dead"
+    g = build_python_graph(
+        tmp_path,
+        {
+            "shop/flow.py": FLOW,
+            "shop/cart.py": CART,
+            "shop/main.py": "from shop.flow import register_checkout_tools\n\nregister_checkout_tools(None)\n",
+        },
+        dead_code=True,
+    )
+    node = g.get_node(TOOL)
+    assert node is not None and (node.metadata or {}).get("dead_code_status") != "dead"
 
 
 def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path) -> None:
@@ -96,8 +102,7 @@ def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path) 
     adapter = KuzuAdapter(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(g)
-    affected = {s["id"]: s for syms in _batch_bfs(adapter, "shop/cart.py:format_receipt:Function", max_depth=3).values()
-                for s in syms}
+    affected = {s["id"]: s for syms in _batch_bfs(adapter, "shop/cart.py:format_receipt:Function", max_depth=3).values() for s in syms}
     assert affected[TOOL]["depth"] == 1
     assert affected[OUTER]["depth"] == 2 and affected[OUTER]["via"] == "DEFINES"
 
@@ -114,8 +119,7 @@ def test_served_impact_follows_a_nested_def_like_the_database(tmp_path: Path) ->
         db.init_db()
         db.bulk_load(g)
         snap = ServingGraph(db)
-        served = {s["id"]: s for syms in _batch_bfs(snap, "shop/cart.py:format_receipt:Function", 3).values()
-                  for s in syms}
+        served = {s["id"]: s for syms in _batch_bfs(snap, "shop/cart.py:format_receipt:Function", 3).values() for s in syms}
         assert served[OUTER]["via"] == "DEFINES" and served[OUTER]["depth"] == 2
         for sid in ("shop/cart.py:format_receipt:Function", "shop/cart.py:add_item:Function", TOOL, RETRY, ONCE):
             assert format_impact_answer(sid, snap, 3) == format_impact_answer(sid, db, 3), sid
@@ -123,16 +127,22 @@ def test_served_impact_follows_a_nested_def_like_the_database(tmp_path: Path) ->
 
 
 def test_defs_under_except_star_and_module_loops_are_module_functions(tmp_path: Path) -> None:
-    g = build_python_graph(tmp_path, {"shop/compat.py": (
-        "try:\n"
-        "    from fastjson import loads\n"
-        "except* ImportError:\n"
-        "    def loads(text):\n"
-        "        return text\n"
-        "\n"
-        "for _name in ('a',):\n"
-        "    def make_widget():\n"
-        "        return _name\n"
-    )}, dead_code=False)
+    g = build_python_graph(
+        tmp_path,
+        {
+            "shop/compat.py": (
+                "try:\n"
+                "    from fastjson import loads\n"
+                "except* ImportError:\n"
+                "    def loads(text):\n"
+                "        return text\n"
+                "\n"
+                "for _name in ('a',):\n"
+                "    def make_widget():\n"
+                "        return _name\n"
+            )
+        },
+        dead_code=False,
+    )
     assert g.get_node("shop/compat.py:loads:Function") is not None
     assert g.get_node("shop/compat.py:make_widget:Function") is not None

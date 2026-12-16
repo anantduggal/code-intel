@@ -19,25 +19,9 @@ SHOP = {
         "    return [escape(r) for r in rows]\n"
     ),
     "shop/store.py": "class Adapter:\n    def query(self, q):\n        return q\n",
-    "shop/tools.py": (
-        "def register_tools(app):\n"
-        "    @app.tool()\n"
-        "    def query(q):\n"
-        "        return q\n"
-        "    return query\n"
-    ),
-    "shop/terminal.py": (
-        "_getline = None\n\n\n"
-        "def getline():\n"
-        "    global _getline\n"
-        "    return _getline()\n"
-    ),
-    "shop/testing.py": (
-        "def isolation():\n"
-        "    def _getline():\n"
-        "        return ''\n"
-        "    return _getline\n"
-    ),
+    "shop/tools.py": ("def register_tools(app):\n    @app.tool()\n    def query(q):\n        return q\n    return query\n"),
+    "shop/terminal.py": ("_getline = None\n\n\ndef getline():\n    global _getline\n    return _getline()\n"),
+    "shop/testing.py": ("def isolation():\n    def _getline():\n        return ''\n    return _getline\n"),
 }
 ESCAPE = "shop/markup.py:escape:Function"
 QUERY = "shop/store.py:Adapter.query:Method"
@@ -67,8 +51,9 @@ def test_trace_resolver_prefers_module_defs_and_methods(built) -> None:
     from code_intel.advanced.resolve import resolve
 
     _, adapter = built
-    assert resolve(adapter, "escape").best.id == ESCAPE
-    assert resolve(adapter, "query").best.id == QUERY
+    for name, want in (("escape", ESCAPE), ("query", QUERY)):
+        best = resolve(adapter, name).best
+        assert best is not None and best.id == want, name
 
 
 def test_symbol_index_and_mcp_resolver_prefer_module_defs_and_methods(built) -> None:

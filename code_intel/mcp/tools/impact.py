@@ -282,7 +282,8 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.
         return [
             d for d in adapter.dependents(target_ids, {**_DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
-            if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", d["kind"], d["target_id"].rsplit(":", 1)[-1])
+            # str(): a served row mixes str, bool and float values; these two are always str (ids and kinds).
+            if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", str(d["kind"]), str(d["target_id"]).rsplit(":", 1)[-1])
         ]
     # DEFINES rides in the IN list and is narrowed here to a def's nested defs. Spelling that rule as an OR in the
     # WHERE made each caller query ~1.6x slower (p50 1.54 -> 2.66 ms over 300 code-intel targets); the IN list plus

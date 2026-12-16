@@ -12,16 +12,16 @@ from eval.jedi_calls import Oracle
 from eval.jedi_recall import _innermost, _source_definition, _source_scopes, _upstream
 
 SHOP = (
-    "class Widget:\n"            # 1
-    "    def render(self):\n"    # 2
-    "        return 1\n"         # 3
-    "\n"                         # 4
-    "    def show(self):\n"      # 5
+    "class Widget:\n"  # 1
+    "    def render(self):\n"  # 2
+    "        return 1\n"  # 3
+    "\n"  # 4
+    "    def show(self):\n"  # 5
     "        return self.render()\n"  # 6
-    "\n\n"                       # 7-8
-    "class FancyWidget(Widget):\n"   # 9
-    "    def render(self):\n"    # 10
-    "        return 2\n"         # 11
+    "\n\n"  # 7-8
+    "class FancyWidget(Widget):\n"  # 9
+    "    def render(self):\n"  # 10
+    "        return 2\n"  # 11
 )
 
 
@@ -34,8 +34,15 @@ def test_dispatch_verdict_and_class_exact_agree(tmp_path: Path) -> None:
     # the override, same file and name but another class: not AGREE ...
     assert oracle.judge("widget.py", 6, "FancyWidget.render", "Method", "widget.py", callee_span=sub_span)[0] == "DISAGREE"
     # ... unless the grader is told it overrides the method Jedi found
-    verdict, where = oracle.judge("widget.py", 6, "FancyWidget.render", "Method", "widget.py", callee_span=sub_span,
-                                  is_override=lambda rel, line, name: (rel, line) == ("widget.py", 2))
+    verdict, where = oracle.judge(
+        "widget.py",
+        6,
+        "FancyWidget.render",
+        "Method",
+        "widget.py",
+        callee_span=sub_span,
+        is_override=lambda rel, line, name: (rel, line) == ("widget.py", 2),
+    )
     assert verdict == "DISPATCH" and where.startswith("widget.py:2")
 
 
@@ -48,22 +55,22 @@ def test_upstream_is_transitive_to_the_depth_and_skips_the_target() -> None:
 def test_source_scopes_name_nested_defs_and_bucket_them_from_the_source(tmp_path: Path) -> None:
     (tmp_path / "shop").mkdir()
     (tmp_path / "shop" / "flow.py").write_text(
-        "def register(app):\n"          # 1
-        "    def tool(order):\n"        # 2
-        "        return order\n"        # 3
-        "    return tool\n"             # 4
-        "\n\n"                          # 5-6
-        "try:\n"                        # 7
+        "def register(app):\n"  # 1
+        "    def tool(order):\n"  # 2
+        "        return order\n"  # 3
+        "    return tool\n"  # 4
+        "\n\n"  # 5-6
+        "try:\n"  # 7
         "    from fast import total\n"  # 8
-        "except ImportError:\n"         # 9
-        "    def total(order):\n"       # 10
-        "        return order\n"        # 11
-        "\n\n"                          # 12-13
-        "class Cart:\n"                 # 14
-        "    def add(self):\n"          # 15
-        "        def check():\n"        # 16
-        "            return 1\n"        # 17
-        "        return check()\n"      # 18
+        "except ImportError:\n"  # 9
+        "    def total(order):\n"  # 10
+        "        return order\n"  # 11
+        "\n\n"  # 12-13
+        "class Cart:\n"  # 14
+        "    def add(self):\n"  # 15
+        "        def check():\n"  # 16
+        "            return 1\n"  # 17
+        "        return check()\n"  # 18
     )
     where: dict[str, str] = {}
     scopes = _source_scopes(tmp_path, "shop/flow.py", where)
