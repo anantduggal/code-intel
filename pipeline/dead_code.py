@@ -946,13 +946,14 @@ def _dead_kind(called: bool, in_dead_cycle: bool, read_in_dead_code: bool) -> tu
     own. "orphaned_chain": only dead code refers to it (calls it, or reads its name), so it goes with that code.
 
     Why the split (docs/decisions/0072-dead-code-tiers.md): a reference from dead code is still a reference. A
-    reader who deletes a chain member alone leaves a dangling name in the code that refers to it; on a labelled
-    benchmark's DEV repositories, 104 of 106 such symbols were judged alive by labelers who search for the name.
+    reader who deletes a chain member alone leaves a dangling name in the code that refers to it, and a labeler who
+    searches for the name finds that reference.
     """
     if called:
         return ("dead cycle: SCC with no external callers" if in_dead_cycle else "transitively dead: all callers dead"), "orphaned_chain"
     if read_in_dead_code:
-        return "zero callers; only dead code refers to it", "orphaned_chain"
+        # its name is read only inside dead code, or it is a method of a dead class: nothing that runs refers to it
+        return "zero callers; nothing that can run refers to it", "orphaned_chain"
     return "zero callers, no alive classification", "confirmed"
 
 

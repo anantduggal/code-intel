@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -25,11 +25,12 @@ from pipeline.py_imports import PACKAGE_INITS, PyImport, imported_module, module
 TRY = "try"  # in a ``try`` whose handler catches ImportError: an availability probe, removing it changes behaviour
 TYPE_CHECKING = "tc"  # under ``if TYPE_CHECKING:``
 NESTED = "nested"  # in a def or class body
+CLASS_ATTR = "class"  # in a class body: also a class attribute, which ``self.json`` / ``C.json`` read
 NOQA = "noqa"  # the line has a noqa comment, bare or naming F401: kept on purpose
 SHADOWED = "shadowed"  # a module- or class-level import whose name is read only where a function's own import of it is in scope
 #: Flags that keep an unread import out of the report. SHADOWED: a text search finds the reads, ruff reports the
 #: outer import, and human labelers split on it, so the evidence does not settle it.
-_KEPT = frozenset({TRY, NOQA, SHADOWED})
+_KEPT = frozenset({TRY, NOQA, SHADOWED, CLASS_ATTR})
 
 _CATCHES_IMPORT_ERROR = re.compile(r"\b(ImportError|ModuleNotFoundError|Exception|BaseException)\b")
 _NOQA_F401 = re.compile(r"#\s*noqa(?!\s*:)|#\s*noqa\s*:[^#]*\bF401\b", re.IGNORECASE)
@@ -42,7 +43,7 @@ class UnreadImport(NamedTuple):
     symbol: str  # the import as written: ``os.path`` for ``import os.path``, ``Path`` for ``from pathlib import Path``
     line: int  # the line of that name
     bound: str  # the name it binds: ``os``, ``Path``, ``np`` for ``import numpy as np``
-    flags: str  # comma-joined subset of TRY, TYPE_CHECKING, NESTED, NOQA, SHADOWED
+    flags: str  # comma-joined subset of TRY, TYPE_CHECKING, NESTED, CLASS_ATTR, NOQA, SHADOWED
 
     @property
     def flag_set(self) -> frozenset[str]:
@@ -70,6 +71,7 @@ class _Binding:
     flags: tuple[str, ...]
     plain: bool  # `import a` / `import a.b`, no alias
     scope: tuple[int, int] | None  # line span of the innermost enclosing function; None at module or class level
+    statement_line: int  # the first line of its statement: a noqa there covers a parenthesised multi-line import
 
     @property
     def is_submodule(self) -> bool:
@@ -88,30 +90,47 @@ def unread_imports(tree: Any, uses: Mapping[str, list[int]], source: bytes = b""
     *uses* maps each name to the lines that use it as an import would be used: bare-name, attribute-object,
     ``__all__`` and string-annotation reads, and each ``name.attr`` chain. A read inside a function that imports the
     same name itself belongs to that function's import, as Python resolves it (a class body's import is not seen by
-    its methods, so it takes no reads away from the module). When several ``import a.x`` statements bind the same
-    ``a``, each needs its own ``a.x`` chain: ``import urllib.parse`` is unread when only ``urllib.request.urlopen``
-    is. An explicit re-export (``import x as x``, ``from m import y as y``), ``*`` and ``__future__`` imports are
-    never listed.
+    its methods, so it takes no reads away from the module). When several ``import a.x`` statements in one scope bind the same
+    ``a`` and every read of ``a`` there goes through one of those submodules, each needs its own ``a.x`` chain:
+    ``import urllib.parse`` is unread when only ``urllib.request.urlopen`` is. When ``a`` is read any other way
+    (``logging.getLogger()`` beside ``import logging.handlers`` and ``import logging.config``), deleting all of them
+    would unbind ``a``, so none is listed. An explicit re-export (``import x as x``, ``from m import y as y``), ``*``
+    and ``__future__`` imports are never listed.
     """
     bindings = [b for stmt in _import_statements(tree) for b in _bindings(stmt)]
     scopes = _Scopes(bindings, uses)
-    plain_roots = Counter(b.bound for b in bindings if b.plain)
+    submodules: dict[tuple[str, tuple[int, int] | None], set[str]] = defaultdict(set)
+    for b in bindings:
+        if b.plain:
+            submodules[(b.bound, b.scope)].add(b.submodule)
     lines = source.splitlines()
     out: list[UnreadImport] = []
     for b in bindings:
-        reached = scopes.reached(b.bound, b.scope)
-        if reached and (plain_roots[b.bound] <= 1 or not b.is_submodule or scopes.reached(b.submodule, b.scope)):
+        if scopes.reached(b.bound, b.scope) and _still_needed(b, scopes, submodules[(b.bound, b.scope)]):
             continue
+        reached = scopes.reached(b.bound, b.scope)
         flags = [*b.flags, *_found_flags(b, reached, uses, lines)]
         out.append(UnreadImport(b.symbol, b.line, b.bound, ",".join(flags)))
     return sorted(out, key=lambda u: (u.line, u.symbol))
+
+
+def _still_needed(b: _Binding, scopes: _Scopes, siblings: set[str]) -> bool:
+    """For an import whose bound name is read in its scope: whether that read needs it. Only an ``import a.x`` that
+    shares ``a`` with other submodule imports there, while ``a`` is read through those submodules alone, needs its
+    own ``a.x`` chain."""
+    if len(siblings) <= 1 or not b.is_submodule:
+        return True
+    # a plain `import a` beside it covers every other read of `a`
+    if b.bound in siblings or scopes.only_through(b.bound, b.scope, siblings):
+        return scopes.reached(b.submodule, b.scope)
+    return True
 
 
 def _found_flags(b: _Binding, reached: bool, uses: Mapping[str, list[int]], lines: list[bytes]) -> list[str]:
     """SHADOWED when a module- or class-level import's name is read but no read reaches it; NOQA when its line asks
     to keep it. A function's own unread import is not SHADOWED by reads elsewhere: it is unused, as ruff says too."""
     found = [SHADOWED] if not reached and b.scope is None and b.bound in uses else []
-    return [*found, NOQA] if _says_noqa(lines, b.line) else found
+    return [*found, NOQA] if _says_noqa(lines, b.line) or _says_noqa(lines, b.statement_line) else found
 
 
 class _Scopes:
@@ -128,6 +147,16 @@ class _Scopes:
         """Whether a use of *name* (a bound name or an ``a.b`` chain) resolves to the import made in *scope*."""
         key = name.split(".", 1)[0]
         return any(self._owner(key, line) == scope for line in self._uses.get(name, ()))
+
+    def only_through(self, root: str, scope: tuple[int, int] | None, submodules: set[str]) -> bool:
+        """Whether *root* is read in *scope* only through *submodules* (``a.x`` chains of the ``import a.x`` there).
+        A line that reads *root* with no chain on it, or a chain into anything else (``logging.getLogger``), reads the
+        module itself."""
+        chains = [k for k in self._uses if k.startswith(f"{root}.")]
+        if any(self.reached(k, scope) for k in chains if ".".join(k.split(".", 2)[:2]) not in submodules):
+            return False
+        chained = {ln for k in chains for ln in self._uses[k] if self._owner(root, ln) == scope}
+        return all(ln in chained for ln in self._uses.get(root, ()) if self._owner(root, ln) == scope)
 
     def _owner(self, name: str, line: int) -> tuple[int, int] | None:
         spans = [s for s in self._local.get(name, ()) if s[0] <= line <= s[1]]
@@ -149,28 +178,51 @@ def _import_query(language: Any) -> Any:
 
 
 def _bindings(stmt: Any) -> Iterator[_Binding]:
-    flags, scope = _context(stmt)
+    flags, func = _context(stmt)
+    scope = (_line(func), func.end_point[0] + 1) if func is not None else None
+    outer = _declared_outer(func) if func is not None else set()
     plain = stmt.type == "import_statement"
     for c in stmt.named_children if plain else stmt.children_by_field_name("name"):
         if c.type == "dotted_name":
-            yield _Binding(_text(c), _line(c), _text(c).split(".", 1)[0], flags, plain, scope)
+            symbol, line, bound, unaliased = _text(c), _line(c), _text(c).split(".", 1)[0], plain
         elif c.type == "aliased_import":
             name, alias = c.child_by_field_name("name"), c.child_by_field_name("alias")
-            if name is not None and alias is not None and _text(name) != _text(alias):
-                yield _Binding(_text(name), _line(name), _text(alias), flags, False, scope)
+            if name is None or alias is None or _text(name) == _text(alias):
+                continue  # `import x as x`: an explicit re-export
+            symbol, line, bound, unaliased = _text(name), _line(name), _text(alias), False
+        else:
+            continue
+        # `global np` / `nonlocal np` in the function: the import binds the outer name, which other scopes read
+        yield _Binding(symbol, line, bound, flags, unaliased, None if bound in outer else scope, _line(stmt))
 
 
-def _context(stmt: Any) -> tuple[tuple[str, ...], tuple[int, int] | None]:
-    """The flags an import statement's enclosing blocks give it, innermost first, and its function scope."""
+def _declared_outer(func: Any) -> set[str]:
+    """Names a function declares ``global`` or ``nonlocal`` in its own body (nested defs left out)."""
+    names: set[str] = set()
+    todo = list(func.named_children)
+    while todo:
+        node = todo.pop()
+        if node.type in ("global_statement", "nonlocal_statement"):
+            names.update(_text(c) for c in node.named_children if c.type == "identifier")
+        elif node.type not in ("function_definition", "class_definition"):
+            todo += node.named_children
+    return names
+
+
+def _context(stmt: Any) -> tuple[tuple[str, ...], Any]:
+    """The flags an import statement's enclosing blocks give it, innermost first, and its innermost enclosing
+    function (None at module or class level)."""
     flags: list[str] = []
-    scope: tuple[int, int] | None = None
+    func = None
     child, cur = stmt, stmt.parent
     while cur is not None:
-        if scope is None and cur.type == "function_definition":
-            scope = (_line(cur), cur.end_point[0] + 1)
+        if func is None and cur.type == "function_definition":
+            func = cur
         flags += [flag for flag, applies in _BLOCK_FLAGS if flag not in flags and applies(cur, child)]
         child, cur = cur, cur.parent
-    return tuple(flags), scope
+    if func is None and NESTED in flags:  # nested, yet in no function: a class body
+        flags.append(CLASS_ATTR)
+    return tuple(flags), func
 
 
 def _in_def(block: Any, _child: Any) -> bool:
@@ -272,44 +324,65 @@ def _python_files(graph: KnowledgeGraph) -> dict[str, Node]:
     return files
 
 
+class _Modules:
+    """The repository's modules by dotted name (every path suffix, so any import root matches), and each package's
+    direct submodules."""
+
+    def __init__(self, files: Mapping[str, Node]) -> None:
+        self.files: defaultdict[str, set[str]] = defaultdict(set)
+        self.children: defaultdict[str, dict[str, set[str]]] = defaultdict(dict)
+        for fp in files:
+            for key in module_keys(fp):
+                self.files[key].add(fp)
+        for key, fps in list(self.files.items()):
+            parent, _, name = key.rpartition(".")
+            if parent:
+                self.children[parent].setdefault(name, set()).update(fps)
+
+
 def _module_uses(files: Mapping[str, Node]) -> defaultdict[str, _ModuleUses]:
-    modules: dict[str, set[str]] = defaultdict(set)
-    for fp in files:
-        for key in module_keys(fp):
-            modules[key].add(fp)
+    modules = _Modules(files)
     uses: defaultdict[str, _ModuleUses] = defaultdict(_ModuleUses)
     for importer, node in files.items():
+        reads = (node.metadata or {}).get("name_reads") or {}
         for rec in records(node):
             if dotted := imported_module(importer, rec):
-                _record_use(uses, modules, importer, rec, dotted)
+                _record_use(uses, modules, importer, rec, dotted, reads)
     return uses
 
 
-def _record_use(uses: defaultdict[str, _ModuleUses], modules: Mapping[str, set[str]], importer: str, rec: PyImport, dotted: str) -> None:
+def _record_use(
+    uses: defaultdict[str, _ModuleUses], modules: _Modules, importer: str, rec: PyImport, dotted: str, reads: Mapping[str, Any]
+) -> None:
     where = f"{importer}:{rec.get('line', 0)}"
     if rec.get("is_star"):
-        for target in modules.get(dotted, ()):
+        for target in modules.files.get(dotted, ()):
             uses[target].starred_by = uses[target].starred_by or where
     elif rec.get("style") == "import":
-        _record_module_import(uses, modules, importer, dotted)
+        _record_module_import(uses, modules, importer, dotted, reads)
     else:
         _record_from_import(uses, modules, where, rec, dotted)
 
 
-def _record_module_import(uses: defaultdict[str, _ModuleUses], modules: Mapping[str, set[str]], importer: str, dotted: str) -> None:
+def _record_module_import(
+    uses: defaultdict[str, _ModuleUses], modules: _Modules, importer: str, dotted: str, reads: Mapping[str, Any]
+) -> None:
     # `import a.b` binds `a`: a/__init__ and a/b are both read through it
     parts = dotted.split(".")
     for i in range(1, len(parts) + 1):
-        for target in modules.get(".".join(parts[:i]), ()):
+        for target in modules.files.get(".".join(parts[:i]), ()):
             uses[target].readers.add(importer)
+    # `import app` then `app.money.Decimal`: a submodule whose name the importer reads is read through the package
+    for name, targets in modules.children.get(dotted, {}).items():
+        if name in reads:
+            for target in targets:
+                uses[target].readers.add(importer)
 
 
-def _record_from_import(
-    uses: defaultdict[str, _ModuleUses], modules: Mapping[str, set[str]], where: str, rec: PyImport, dotted: str
-) -> None:
+def _record_from_import(uses: defaultdict[str, _ModuleUses], modules: _Modules, where: str, rec: PyImport, dotted: str) -> None:
     importer = where.rsplit(":", 1)[0]
     for name, _alias in rec.get("names") or []:
-        for target in modules.get(dotted, ()):
+        for target in modules.files.get(dotted, ()):
             uses[target].taken.setdefault(str(name), where)
-        for target in modules.get(f"{dotted}.{name}", ()):  # `from shop import cart`: a module
+        for target in modules.files.get(f"{dotted}.{name}", ()):  # `from shop import cart`: a module
             uses[target].readers.add(importer)

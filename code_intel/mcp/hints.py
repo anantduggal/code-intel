@@ -109,20 +109,23 @@ def detect_changes_hints(changed_count: int, unmapped_count: int) -> str:
     return "\n".join(lines)
 
 
-def dead_code_hints(confirmed_count: int, possibly_count: int) -> str:
+def dead_code_hints(confirmed_count: int, possibly_count: int, unreachable_count: int = 0) -> str:
     """Generate next-step hints for the dead_code tool.
 
     Args:
         confirmed_count: Number of confirmed dead symbols.
         possibly_count: Number of possibly dead symbols.
+        unreachable_count: Number of dead symbols only dead code refers to.
     """
     lines = ["\n## Next Steps\n"]
 
     if confirmed_count > 0:
         lines.append(f"- Review the {confirmed_count} confirmed dead symbol(s) -- these are safe removal candidates")
+    if unreachable_count > 0:
+        lines.append(f"- Delete the {unreachable_count} unreachable symbol(s) together with the dead code that refers to them")
     if possibly_count > 0:
         lines.append("- Run context on possibly-dead symbols to verify they are truly unreachable")
-    if confirmed_count == 0 and possibly_count == 0:
+    if confirmed_count == 0 and possibly_count == 0 and unreachable_count == 0:
         lines.append("- No dead code detected -- the codebase looks clean")
         lines.append("- Try scoping to a specific path for focused analysis")
 

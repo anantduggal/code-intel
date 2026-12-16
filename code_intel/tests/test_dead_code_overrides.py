@@ -85,6 +85,34 @@ def test_stdlib_bases_keep_only_real_overrides(tmp_path: Path) -> None:
     assert dead_status(graph, "app/server.py:PaymentError.describe:Method") == "dead"
 
 
+def test_an_in_repo_file_named_like_a_stdlib_module_does_not_hide_the_base(tmp_path: Path) -> None:
+    # app/http.py is importable as `http` only from inside app/, and it defines no HTTPServer
+    files = {
+        "app/server.py": SERVER,
+        "app/http.py": "def get(url):\n    return url\n",
+        "main.py": "from app.server import serve\nserve()\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "app/server.py:QuietServer.handle_error:Method") == "alive"
+    assert dead_status(graph, "app/server.py:QuietServer.stale_helper:Method") == "dead"
+
+
+def test_a_base_from_a_star_import_is_outside_the_repo(tmp_path: Path) -> None:
+    source = (
+        "from http.server import *\n\n\n"
+        "class Quiet(HTTPServer):\n"
+        "    def handle_error(self, request, client_address):\n"
+        "        pass\n\n"
+        "    def stale_helper(self):\n"
+        "        return 1\n\n\n"
+        "def serve():\n"
+        "    return Quiet\n"
+    )
+    graph = build_python_graph(tmp_path, {"app/star.py": source, "main.py": "from app.star import serve\nserve()\n"})
+    assert dead_status(graph, "app/star.py:Quiet.handle_error:Method") == "alive"
+    assert dead_status(graph, "app/star.py:Quiet.stale_helper:Method") == "dead"
+
+
 def test_an_in_repo_base_is_not_outside_the_repo(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,
