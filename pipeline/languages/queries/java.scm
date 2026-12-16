@@ -3,6 +3,8 @@
 
 (package_declaration (_) @package.name)
 
+(import_declaration) @import
+
 (enum_declaration name: (identifier) @name) @definition.enum
 
 (record_declaration name: (identifier) @name) @definition.record

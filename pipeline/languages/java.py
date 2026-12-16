@@ -167,16 +167,66 @@ def _header(decl, source: bytes) -> str:
     return source[decl.start_byte:end].decode("utf-8", errors="replace").strip()[:4000]
 
 
+@dataclass(frozen=True)
+class JavaImport:
+    name: str  # a.b.C (type), a.b (on-demand package), a.b.C.m (static member), a.b.C (static on-demand)
+    static: bool
+    on_demand: bool
+    line: int
+
+
+_IMPORT = re.compile(r"^import\s+(static\s+)?([\w$.\s]+?)(\s*\.\s*\*)?\s*;", re.S)
+
+
+def parse_import(source_text: str, line: int) -> JavaImport | None:
+    """``import [static] a.b.C[.*];`` -> JavaImport (comments inside the declaration are ignored)."""
+    t = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source_text, flags=re.S).strip()
+    m = _IMPORT.match(t)
+    if not m:
+        return None
+    return JavaImport(re.sub(r"\s+", "", m.group(2)), bool(m.group(1)), bool(m.group(3)), line)
+
+
+def external_package(imp: JavaImport) -> str:
+    """The package part of an import the repository does not define: segments before the first capitalised one."""
+    parts = imp.name.split(".")
+    for i, part in enumerate(parts):
+        if part[:1].isupper():
+            return ".".join(parts[:i]) or part
+    return imp.name if imp.on_demand else ".".join(parts[:-1]) or imp.name
+
+
+@dataclass
+class Facts:
+    package: str
+    defs: list[_Def]
+    has_error: bool
+    imports: list[JavaImport]
+
+
+@dataclass
+class JavaFile:
+    path: str  # graph path
+    package: str
+    imports: list[JavaImport]
+    type_refs: frozenset[str]  # capitalised identifiers the file mentions (what an on-demand import can bind)
+
+
+_TYPE_REF = re.compile(r"\b[A-Z][\w$]*")
+
+
 class JavaPlugin(BaseLanguagePlugin):
     id = "java"
     display_name = "Java"
     extensions = SPEC.extensions
-    maturity = "L1"
+    maturity = "L2"
     grammar_module = SPEC.grammar_module
 
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)
         self.stats: Counter = Counter()
+        self._files: dict[str, JavaFile] = {}
+        self._types: dict[tuple[str, str], list[str]] = defaultdict(list)  # (package, top-level type) -> files
 
     # -- parse ---------------------------------------------------------------------------------------------------
     def parse(self, graph, symtab, ctx):
@@ -200,8 +250,8 @@ class JavaPlugin(BaseLanguagePlugin):
                 f"skipped): {s['types']} types, {s['methods']} methods, {s['constants']} constants")
         return graph
 
-    def extract(self, source: bytes) -> tuple[str, list[_Def], bool]:
-        """(package, definitions in source order, tree has syntax errors) for one file.
+    def extract(self, source: bytes) -> Facts:
+        """Package, definitions in source order, imports and whether the tree has syntax errors, for one file.
 
         NUL bytes (legal inside Java string literals, e.g. fuzzing inputs) end tree-sitter's input, so they are
         parsed as spaces; byte offsets and lines are unchanged.
@@ -212,9 +262,16 @@ class JavaPlugin(BaseLanguagePlugin):
         root = tree.root_node
         package = ""
         defs: list[_Def] = []
+        imports: list[JavaImport] = []
         for _pattern, caps in self._grammar.matches(root):
             if "package.name" in caps:
                 package = re.sub(r"\s+", "", text(caps["package.name"][0], source))
+                continue
+            if "import" in caps:
+                node = caps["import"][0]
+                imp = parse_import(text(node, source), node.start_point[0] + 1)
+                if imp is not None:
+                    imports.append(imp)
                 continue
             key = next((k for k in caps if k.startswith("definition.")), None)
             if key is None:  # a reference pattern of the tags query (calls, supertypes): used from L3 on
@@ -240,7 +297,7 @@ class JavaPlugin(BaseLanguagePlugin):
                 continue
             defs.append(_Def(kind, flavour, decl, text(name_node, source), name_node, owners))
         defs.sort(key=lambda d: (d.name_node.start_byte, d.decl.start_byte))
-        return package, defs, root.has_error
+        return Facts(package, defs, root.has_error, imports)
 
     @staticmethod
     def _static_final(decl, source: bytes) -> bool:
@@ -253,10 +310,16 @@ class JavaPlugin(BaseLanguagePlugin):
     def _parse_file(self, graph, symtab, fnode: Node, source: bytes) -> None:
         path = fnode.file_path
         source = source.replace(b"\x00", b" ")  # as extract() parses it: same offsets, no NUL in stored text
-        package, defs, has_error = self.extract(source)
+        facts = self.extract(source)
+        package, defs = facts.package, facts.defs
         self.stats["files"] += 1
-        self.stats["files_with_errors"] += int(has_error)
+        self.stats["files_with_errors"] += int(facts.has_error)
         file_test = is_test_path(path)
+        self._files[path] = JavaFile(path, package, facts.imports,
+                                     frozenset(_TYPE_REF.findall(source.decode("utf-8", errors="replace"))))
+        for d in defs:
+            if not d.owners and d.decl.type in TYPE_DECLS:
+                self._types[(package, d.name)].append(path)
 
         def type_path(owners: list) -> list[str]:
             return [text(o.child_by_field_name("name"), source) for o in owners]
@@ -358,9 +421,99 @@ class JavaPlugin(BaseLanguagePlugin):
                 meta["components"] = text(params, source)
 
 
+    # -- imports -----------------------------------------------------------------------------------------------
+    def resolve_imports(self, graph, symtab, ctx):
+        """File -> File IMPORTS for imports of types the repository defines; File -> ExternalModule otherwise.
+
+        Single-type (``a.b.C``, nested ``a.b.C.D``) and static (``a.b.C.m``, ``a.b.C.*``) imports bind the file of
+        their top-level type. An on-demand import (``a.b.*``) binds the files of package ``a.b`` whose top-level type
+        names the importing file mentions, not the whole package. One edge per (file, target); its metadata lists the
+        imports behind it.
+        """
+        by_package: dict[str, list[tuple[str, str]]] = defaultdict(list)  # package -> (top-level type, file)
+        for (package, name), paths in self._types.items():
+            by_package[package].extend((name, p) for p in paths)
+        stats: Counter = Counter()
+        externals: set[str] = set()
+        for jf in sorted(self._files.values(), key=lambda f: f.path):
+            if graph.get_node(_file_id(jf.path)) is None:
+                continue
+            targets: dict[str, dict] = {}
+            for imp in jf.imports:
+                files, confidence = self._resolve(imp, jf, by_package)
+                if files is None:
+                    pkg = external_package(imp)
+                    target = f"<external>:{pkg}:ExternalModule"
+                    if pkg not in externals:
+                        externals.add(pkg)
+                        graph.add_node(Node(id=target, name=pkg, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
+                                            metadata={"language": "java"}))
+                    stats["external"] += 1
+                    if pkg in by_package:  # a package the repository defines, yet the name is not one of its types
+                        stats["unresolved_first_party"] += 1
+                    hits = [(target, 1.0)]
+                else:
+                    stats["on_demand" if imp.on_demand and not imp.static else "static" if imp.static else "type"] += 1
+                    hits = [(_file_id(f), confidence) for f in files if f != jf.path]
+                    if not files:
+                        stats["on_demand_unused"] += 1
+                for target, conf in hits:
+                    meta = targets.get(target)
+                    if meta is None:
+                        targets[target] = {"language": "java", "import_path": imp.name, "static": imp.static,
+                                           "on_demand": imp.on_demand, "line": imp.line, "names": [imp.name],
+                                           "confidence": conf}
+                    else:
+                        meta["names"].append(imp.name)
+                        meta["static"] = meta["static"] and imp.static
+                        meta["on_demand"] = meta["on_demand"] and imp.on_demand
+                        meta["confidence"] = max(meta["confidence"], conf)
+            for target, meta in targets.items():
+                conf = meta.pop("confidence")
+                meta["names"] = meta["names"][:20]
+                graph.add_edge(Edge(source_id=_file_id(jf.path), target_id=target, type=EdgeType.IMPORTS,
+                                    confidence=conf, metadata=meta))
+                stats["edges"] += 1
+        ctx.log("Java imports: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())) +
+                f", {len(externals)} external packages")
+        self.import_stats = stats
+        return graph
+
+    def _resolve(self, imp: JavaImport, jf: JavaFile,
+                 by_package: dict[str, list[tuple[str, str]]]) -> tuple[list[str] | None, float]:
+        """(files the import binds, confidence); None when the repository does not define what it names."""
+        parts = imp.name.split(".")
+        if imp.on_demand and not imp.static and imp.name in by_package:
+            return sorted({path for name, path in by_package[imp.name] if name in jf.type_refs}), 0.9
+        # the longest package prefix followed by a top-level type of that package: a.b.C, a.b.C.D, a.b.C.member
+        for i in range(len(parts) - 1, 0, -1):
+            paths = self._types.get((".".join(parts[:i]), parts[i]))
+            if paths:
+                if len(paths) == 1:
+                    return list(paths), 1.0
+                # the same type in several modules (copies, test fixtures): the ones nearest the importing file
+                best = max(_common_prefix(p, jf.path) for p in paths)
+                return [p for p in paths if _common_prefix(p, jf.path) == best], 0.8
+        if len(parts) == 1 and (jf.package, parts[0]) in self._types:  # default-package type
+            return list(self._types[(jf.package, parts[0])]), 1.0
+        return None, 0.0
+
 def summary(defs: list[_Def]) -> dict[str, int]:
     """Definition counts by flavour (used by the definitions scorer and tests)."""
     out: dict[str, int] = defaultdict(int)
     for d in defs:
         out[d.flavour] += 1
     return dict(out)
+
+
+def _file_id(path: str) -> str:
+    return f"{path}:{path.rsplit('/', 1)[-1]}:File"
+
+
+def _common_prefix(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(a.split("/"), b.split("/")):
+        if x != y:
+            break
+        n += 1
+    return n

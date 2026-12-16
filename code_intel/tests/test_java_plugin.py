@@ -1,5 +1,5 @@
-"""Java plug-in (L1 symbols): a construct matrix on a synthetic shop project, the build rules, `check`, dead code
-staying quiet while calls are untraced, and the build without the grammar."""
+"""Java plug-in (L1 symbols, L2 imports): a construct matrix on a synthetic shop project, the build rules, `check`,
+dead code staying quiet while calls are untraced, and the build without the grammar."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
-from pipeline.languages.java import JavaPlugin, annotation_name, erase, is_test_path
+from pipeline.languages.java import JavaImport, JavaPlugin, annotation_name, erase, external_package, is_test_path, parse_import
 
 needs_grammar = pytest.mark.skipif(importlib.util.find_spec("tree_sitter_java") is None,
                                    reason="tree-sitter-java not installed")
@@ -103,6 +103,24 @@ FILES = {
         public class OrderService {
             public void placeOrder(Cart<?> cart) { }
             private void audit() { }
+        }
+    """,
+    f"{MAIN}/checkout/Checkout.java": """
+        package com.example.shop.checkout;
+
+        import com.example.shop.cart.Cart;
+        import com.example.shop.cart.Cart.State;
+        import static com.example.shop.cart.Cart.MAX_ITEMS;
+        import com.example.shop.orders.*;
+        import com.example.shop.cart.*;
+        import java.util.List;
+        import java.util.*;
+        import static org.junit.jupiter.api.Assertions.assertTrue;
+
+        public class Checkout {
+            OrderService service;
+            List<Cart<?>> carts;
+            State state = State.OPEN;
         }
     """,
     f"{MAIN}/orders/package-info.java": "/** Orders. */\npackage com.example.shop.orders;\n",
@@ -246,7 +264,8 @@ def test_defines_tree(built) -> None:
     assert (f"{CART}:Cart:Class", f"{CART}:Cart.State:Enum") in defines
     assert (f"{CART}:Cart.State:Enum", f"{CART}:Cart.State.OPEN:Constant") in defines
     assert (f"{CART}:Cart.Totals:Class", f"{CART}:Cart.Totals.Breakdown:Class") in defines
-    java_symbols = {n.id for n in g.iter_nodes() if (n.metadata or {}).get("language") == "java"}
+    java_symbols = {n.id for n in g.iter_nodes()
+                    if (n.metadata or {}).get("language") == "java" and n.kind != NodeKind.EXTERNAL_MODULE}
     assert java_symbols and java_symbols <= {t for _s, t in defines}  # every symbol has a parent
 
 
@@ -264,7 +283,7 @@ def test_tests_generated_files_and_package_info(built) -> None:
 @needs_grammar
 def test_dead_code_leaves_untraced_java_alone(built) -> None:
     _repo_path, _db, g = built
-    java = [n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "java"]
+    java = [n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "java" and n.kind != NodeKind.EXTERNAL_MODULE]
     assert java and all(n.metadata["calls_traced"] is False for n in java)
     assert not any("dead_status" in n.metadata for n in java)  # no CALLS yet: nothing is called dead
 
@@ -336,6 +355,58 @@ def test_annotation_name() -> None:
 def test_nul_bytes_in_string_literals_still_parse() -> None:
     # fuzzing inputs keep raw NUL bytes in string literals; tree-sitter would stop reading at the first one
     src = b'package com.example.shop;\nclass FuzzInput {\n  String s = "a\x00\x00b";\n  void check() { }\n}\n'
-    package, defs, has_error = JavaPlugin().extract(src)
-    assert package == "com.example.shop" and not has_error
-    assert [(d.name, d.name_node.start_point[0] + 1) for d in defs] == [("FuzzInput", 2), ("check", 4)]
+    facts = JavaPlugin().extract(src)
+    assert facts.package == "com.example.shop" and not facts.has_error
+    assert [(d.name, d.name_node.start_point[0] + 1) for d in facts.defs] == [("FuzzInput", 2), ("check", 4)]
+
+
+CHECKOUT = f"{MAIN}/checkout/Checkout.java"
+
+
+def _imports(g) -> dict[tuple[str, str], dict]:
+    return {(e.source_id.rsplit(":", 2)[0], e.target_id): e.metadata for e in g.iter_edges() if e.type == EdgeType.IMPORTS
+            and (e.metadata or {}).get("language") == "java"}
+
+
+@needs_grammar
+def test_imports_bind_files_of_the_types_they_name(built) -> None:
+    _repo_path, _db, g = built
+    imports = _imports(g)
+    cart_file = f"{CART}:Cart.java:File"
+    # single-type, nested type, static member and on-demand (cart.* names Cart) imports of one file: one edge
+    meta = imports[(CHECKOUT, cart_file)]
+    assert meta["names"] == ["com.example.shop.cart.Cart", "com.example.shop.cart.Cart.State",
+                             "com.example.shop.cart.Cart.MAX_ITEMS", "com.example.shop.cart"]
+    assert meta["static"] is False and meta["on_demand"] is False and meta["line"] == 3
+    # on-demand: only the files of the package whose types the importer mentions (not package-info, not the test)
+    orders = {t for (s, t) in imports if s == CHECKOUT and t.startswith(f"{MAIN}/orders/")}
+    assert orders == {f"{MAIN}/orders/OrderService.java:OrderService.java:File"}
+    assert imports[(CHECKOUT, f"{MAIN}/orders/OrderService.java:OrderService.java:File")]["on_demand"] is True
+    # cart.* names Cart (already bound) but not Item: no edge to Item.java
+    assert (CHECKOUT, f"{MAIN}/cart/Item.java:Item.java:File") not in imports
+    # outside the repository: one ExternalModule per package
+    assert (CHECKOUT, "<external>:java.util:ExternalModule") in imports
+    assert (CHECKOUT, "<external>:org.junit.jupiter.api:ExternalModule") in imports
+    assert (f"{MAIN}/orders/OrderService.java", cart_file) in imports
+    assert g.get_node("<external>:java.util:ExternalModule").kind == NodeKind.EXTERNAL_MODULE
+    assert not any(s == t.rsplit(":", 2)[0] for (s, t) in imports)  # never a file to itself
+
+
+@pytest.mark.parametrize("src, expected", [
+    ("import java.util.List;", JavaImport("java.util.List", False, False, 1)),
+    ("import java.util.*;", JavaImport("java.util", False, True, 1)),
+    ("import static java.util.Objects.requireNonNull;", JavaImport("java.util.Objects.requireNonNull", True, False, 1)),
+    ("import static org.junit.Assert.*;", JavaImport("org.junit.Assert", True, True, 1)),
+    ("import java.util . /* why */ Map;", JavaImport("java.util.Map", False, False, 1)),
+])
+def test_parse_import(src: str, expected: JavaImport) -> None:
+    assert parse_import(src, 1) == expected
+
+
+@pytest.mark.parametrize("name, static, on_demand, package", [
+    ("java.util.List", False, False, "java.util"), ("java.util", False, True, "java.util"),
+    ("org.junit.jupiter.api.Assertions.assertTrue", True, False, "org.junit.jupiter.api"),
+    ("org.junit.Assert", True, True, "org.junit"), ("lowercase.pkg.thing", False, False, "lowercase.pkg"),
+])
+def test_external_package(name: str, static: bool, on_demand: bool, package: str) -> None:
+    assert external_package(JavaImport(name, static, on_demand, 1)) == package
