@@ -10,7 +10,7 @@ The pack is the folders next to this file that hold a ``SKILL.md`` (the Agent Sk
 
 Why an always-loaded index as well as skills: an agent decides from what is in its context. In a published agent
 eval an available skill was never invoked in 56 % of cases, while always-loaded text was always read. So the index
-(about 15 lines) maps each question type to the file holding its procedure, and states the three rules that matter
+(about 15 lines) maps each question type to the file holding its procedure, and states the four rules that matter
 before any procedure is read; the procedures themselves load only when needed. The index points at the file, so a
 plain Read works where the Skill tool is unavailable.
 
@@ -26,31 +26,17 @@ from pathlib import Path
 
 import yaml
 
-from code_intel.agent.setup import apply_text_block
+from code_intel.agent.setup import Change, _write, apply_text_block
 
 MARKER = "<!-- managed by `code-intel setup --skills`; rewritten on every run -->"
 BLOCK_START = "<!-- code-intel-skills:start -->"
 BLOCK_END = "<!-- code-intel-skills:end -->"
+PREFIX = "code-intel-"  # every skill of the pack is named so; a folder with it and the marker is ours
 _FRONT = re.compile(r"\A---\n(.*?)\n---\n", re.S)
-#: `apply_text_block`'s actions in this module's words.
-_BLOCK_ACTION = {"created": "write", "updated": "write", "removed": "remove"}
-
-
-@dataclass
-class Change:
-    """One file the install wrote, left, refused or removed."""
-
-    action: str  # write | unchanged | refused | remove | absent (an index block that was not there)
-    path: Path
-    detail: str = ""
-
-    def line(self, root: Path) -> str:
-        """The change as one report line, its path relative to ``root``."""
-        try:
-            rel = self.path.relative_to(root)
-        except ValueError:
-            rel = self.path
-        return f"{self.action:9} {rel}" + (f"  ({self.detail})" if self.detail else "")
+#: Where an agent loads skills from, and the always-loaded file its index goes in. Claude Code does not read AGENTS.md
+#: when a CLAUDE.md exists; Codex and Cursor both read AGENTS.md and .agents/skills.
+_HOMES = {"claude": (".claude/skills", "CLAUDE.md")}
+_SHARED_HOME = (".agents/skills", "AGENTS.md")
 
 
 @dataclass
@@ -90,43 +76,55 @@ def _files(skill: Skill) -> list[tuple[Path, str]]:
 
 
 def install_files(dest_root: Path, skills: list[Skill], *, dry_run: bool, remove: bool) -> list[Change]:
-    """Copy each skill folder to ``dest_root/<name>/``, or take the copies out again. A file there without the marker
-    is someone else's: it is reported as refused and never touched."""
-    planned = [p for s in skills for src, rel in _files(s) if (p := _plan(src, dest_root / s.name / rel, remove))]
+    """Copy each skill folder to ``dest_root/<name>/``, or take the copies out again; either way, take out our files of
+    a skill the pack no longer ships (renamed or dropped in a later release). A file there without the marker is
+    someone else's: it is reported as refused and never touched."""
+    wanted = [(dest_root / s.name / rel, None if remove else src) for s in skills for src, rel in _files(s)]
+    planned = [p for dest, src in wanted if (p := _plan(dest, src))]
+    planned += [(Change(path, "removed", "no longer in the pack"), "") for path in _stale(dest_root, skills)]
     if not dry_run:
         for change, text in planned:
             _apply(change, text)
-        if remove:
-            _prune_empty_dirs(dest_root, skills)
+        _prune_empty_dirs(dest_root, also_root=remove)
     return [change for change, _ in planned]
 
 
-def _plan(src: Path, dest: Path, remove: bool) -> tuple[Change, str] | None:
-    """The change for one file and the text to write (``""`` unless it is a write); None when removing a file that
-    is not there."""
-    existing = dest.read_text(encoding="utf-8") if dest.is_file() else None
+def _plan(dest: Path, src: Path | None) -> tuple[Change, str] | None:
+    """The change for one file and the text to write (``""`` unless it is a write); ``src`` None means take it out,
+    and then None when it is not there."""
+    existing = dest.read_text(encoding="utf-8", errors="replace") if dest.is_file() else None
     if existing is not None and MARKER not in existing:
-        return Change("refused", dest, "not written by code-intel; left alone"), ""
-    if remove:
-        return (Change("remove", dest), "") if existing is not None else None
+        return Change(dest, "refused", "not written by code-intel; left alone"), ""
+    if src is None:
+        return (Change(dest, "removed"), "") if existing is not None else None
     text = src.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + MARKER + "\n"
-    return (Change("unchanged", dest), "") if existing == text else (Change("write", dest), text)
+    if existing == text:
+        return Change(dest, "unchanged"), ""
+    return Change(dest, "created" if existing is None else "updated"), text
+
+
+def _stale(dest_root: Path, skills: list[Skill]) -> list[Path]:
+    """Our files in a ``code-intel-*`` skill folder the pack does not ship. A file there without the marker is the
+    user's own: not listed."""
+    shipped = {s.name for s in skills}
+    return [
+        p
+        for p in sorted(dest_root.glob(PREFIX + "*/**/*"))
+        if p.is_file() and p.relative_to(dest_root).parts[0] not in shipped and MARKER in p.read_text(encoding="utf-8", errors="replace")
+    ]
 
 
 def _apply(change: Change, text: str) -> None:
-    if change.action == "remove":
+    if change.action == "removed":
         change.path.unlink()
-    elif change.action == "write":  # through a temporary file, so a reader never sees half a skill
-        change.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = change.path.with_name(change.path.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(change.path)
+    elif change.action in ("created", "updated"):
+        _write(change.path, text, dry_run=False)
 
 
-def _prune_empty_dirs(dest_root: Path, skills: list[Skill]) -> None:
-    """After a remove: the folders the pack created, deepest first, then the skills folder and its parent, if empty."""
-    created = {dest_root / s.name / d.relative_to(s.folder) for s in skills for d in [s.folder, *(p.parent for p in s.folder.rglob("*"))]}
-    for d in [*sorted(created, key=lambda p: -len(p.parts)), dest_root, dest_root.parent]:
+def _prune_empty_dirs(dest_root: Path, *, also_root: bool) -> None:
+    """Empty ``code-intel-*`` folders, deepest first; after a remove, the skills folder and its parent too if empty."""
+    ours = sorted((d for d in dest_root.glob(PREFIX + "*/**") if d.is_dir()), key=lambda d: -len(d.parts))
+    for d in [*ours, *((dest_root, dest_root.parent) if also_root else ())]:
         if d.is_dir() and not any(d.iterdir()):
             d.rmdir()
 
@@ -144,7 +142,7 @@ WHEN: dict[str, str] = {
 
 
 def index_block(skills: list[Skill], skills_dir: str) -> str:
-    """The always-loaded block: three rules, then which procedure file to read for which question."""
+    """The always-loaded block: which procedure file to read for which question, then four rules."""
     lines = [
         BLOCK_START,
         "## Code questions: run the procedure, then answer",
@@ -166,19 +164,13 @@ def index_block(skills: list[Skill], skills_dir: str) -> str:
 
 
 def install_skills(repo: Path, agents: list[str], *, dry_run: bool = False, remove: bool = False) -> list[Change]:
-    """Install (or with ``remove`` take out) the skill pack for the given agents."""
+    """Install (or with ``remove`` take out) the skill pack for the given agents, named as ``setup --agents`` names
+    them (``setup`` checks the names)."""
     repo = repo.resolve()
     skills = pack()
     changes: list[Change] = []
-    targets: list[tuple[Path, str]] = []  # (index file, skills folder it points at)
-    if "claude" in agents:  # Claude Code does not read AGENTS.md when a CLAUDE.md exists: its index goes in CLAUDE.md
-        changes += install_files(repo / ".claude" / "skills", skills, dry_run=dry_run, remove=remove)
-        targets.append((repo / "CLAUDE.md", ".claude/skills"))
-    if any(a != "claude" for a in agents):  # Codex and Cursor both read AGENTS.md and .agents/skills
-        changes += install_files(repo / ".agents" / "skills", skills, dry_run=dry_run, remove=remove)
-        targets.append((repo / "AGENTS.md", ".agents/skills"))
-    for path, folder in targets:
-        block = None if remove else index_block(skills, folder)
-        ch = apply_text_block(path, block, dry_run, start=BLOCK_START, end=BLOCK_END)
-        changes.append(Change(_BLOCK_ACTION.get(ch.action, ch.action), path, ch.detail))
+    for skills_dir, index in dict.fromkeys(_HOMES.get(a.strip().lower(), _SHARED_HOME) for a in agents if a.strip()):
+        changes += install_files(repo / skills_dir, skills, dry_run=dry_run, remove=remove)
+        block = None if remove else index_block(skills, skills_dir)
+        changes.append(apply_text_block(repo / index, block, dry_run, start=BLOCK_START, end=BLOCK_END))
     return changes

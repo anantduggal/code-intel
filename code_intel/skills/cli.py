@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import functools
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +72,7 @@ def register(cli: click.Group) -> None:
 
 
 def _add_skills_option(setup: click.Command, inner: Callable[..., Any]) -> None:
-    """Wrap ``setup``'s callback: with ``--skills``, install the pack first, then run setup unchanged."""
+    """Wrap ``setup``'s callback: with ``--skills``, run setup unchanged, then install the pack."""
     setup.params.append(
         click.Option(
             ["--skills"],
@@ -86,20 +86,30 @@ def _add_skills_option(setup: click.Command, inner: Callable[..., Any]) -> None:
 
     @functools.wraps(inner)
     def callback(*args: Any, skills: bool = False, **kwargs: Any) -> Any:
-        """``setup`` as before; with ``--skills``, the pack and its index first, and exit 1 if a file was refused."""
-        refused = False
-        if skills:
-            from code_intel.skills.install import install_skills
-
-            repo = Path(kwargs.get("repo") or ".")
-            dry = bool(kwargs.get("dry_run"))
-            agents = [a.strip().lower() for a in str(kwargs.get("agents") or "claude").split(",") if a.strip()]
-            for ch in install_skills(repo, agents, dry_run=dry, remove=bool(kwargs.get("remove"))):
-                click.echo(("[dry-run] " if dry else "") + ch.line(repo.resolve()))
-                refused = refused or ch.action == "refused"
-        result = inner(*args, **kwargs)  # the MCP registration and the rules block, as without --skills
-        if refused:  # after setup ran, so one foreign file does not cost the user the rest of the install
+        """``setup`` as before; with ``--skills``, then the pack and its index. ``setup`` checks the agent names
+        first, so a typo writes nothing. Exit 1 if setup or the pack refused a file, after both ran."""
+        if not skills:
+            return inner(*args, **kwargs)
+        setup_refused = False
+        try:
+            inner(*args, **kwargs)
+        except SystemExit as stop:  # setup exits 1 after refusing one of its own files; the pack still goes in
+            if stop.code != 1:
+                raise
+            setup_refused = True
+        if _install_pack(kwargs) or setup_refused:
             sys.exit(1)
-        return result
+        return None
 
     setup.callback = callback
+
+
+def _install_pack(options: Mapping[str, Any]) -> bool:
+    """Install (or remove) the pack as ``setup``'s options say, print one line per file; True if a file was refused."""
+    from code_intel.skills.install import install_skills
+
+    repo, dry = Path(options["repo"]), bool(options["dry_run"])
+    changes = install_skills(repo, str(options["agents"]).split(","), dry_run=dry, remove=bool(options["remove"]))
+    for ch in changes:
+        click.echo(("[dry-run] " if dry else "") + ch.line(repo.resolve()))
+    return any(ch.action == "refused" for ch in changes)

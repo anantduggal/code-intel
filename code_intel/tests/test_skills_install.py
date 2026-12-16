@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.skills.install import BLOCK_START, MARKER, WHEN, Skill, front_matter, index_block, install_skills, pack
+from code_intel.skills.install import BLOCK_START, MARKER, PREFIX, WHEN, Skill, front_matter, index_block, install_skills, pack
 
 NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 AGENTS = ["claude", "codex"]
@@ -38,7 +38,7 @@ def test_skill_meets_the_agent_skills_format(skill: Skill) -> None:
 
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda s: s.name)
 def test_skill_name_says_it_is_code_intel(skill: Skill) -> None:
-    assert skill.name.startswith("code-intel-")  # Codex lists skills by name only
+    assert skill.name.startswith(PREFIX)  # Codex lists skills by name only; the prefix also marks a stale folder as ours
 
 
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda s: s.name)
@@ -59,7 +59,7 @@ def test_index_is_small_and_points_at_every_skill() -> None:
 
 
 def test_install_writes_the_pack_with_a_marker_and_both_indexes(tmp_path: Path) -> None:
-    assert {c.action for c in install_skills(tmp_path, AGENTS)} == {"write"}
+    assert {c.action for c in install_skills(tmp_path, AGENTS)} == {"created"}
     skill_md = (tmp_path / ".claude" / "skills" / "code-intel-call-sites" / "SKILL.md").read_text()
     assert front_matter(skill_md)["name"] == "code-intel-call-sites"
     assert skill_md.rstrip().endswith(MARKER)
@@ -75,7 +75,7 @@ def test_a_second_install_changes_nothing(tmp_path: Path) -> None:
 
 def test_remove_leaves_the_repository_as_it_was(tmp_path: Path) -> None:
     install_skills(tmp_path, AGENTS)
-    assert {c.action for c in install_skills(tmp_path, AGENTS, remove=True)} == {"remove"}
+    assert {c.action for c in install_skills(tmp_path, AGENTS, remove=True)} == {"removed"}
     assert not any(tmp_path.iterdir())
 
 
@@ -86,6 +86,26 @@ def test_a_foreign_file_is_refused_and_kept(tmp_path: Path) -> None:
     assert any(c.action == "refused" and c.path == mine for c in install_skills(tmp_path, ["claude"]))
     install_skills(tmp_path, ["claude"], remove=True)
     assert mine.read_text() == "my own skill\n"
+
+
+def test_a_file_that_is_not_utf8_is_refused_and_kept(tmp_path: Path) -> None:
+    mine = tmp_path / ".claude" / "skills" / "code-intel-why" / "SKILL.md"
+    mine.parent.mkdir(parents=True)
+    mine.write_bytes(b"\xff\xfe my own skill")
+    assert any(c.action == "refused" and c.path == mine for c in install_skills(tmp_path, ["claude"]))
+    assert mine.read_bytes() == b"\xff\xfe my own skill"
+
+
+def test_a_skill_an_older_pack_shipped_is_taken_out_and_a_users_own_is_kept(tmp_path: Path) -> None:
+    skills = tmp_path / ".claude" / "skills"
+    old, own = skills / "code-intel-renamed" / "SKILL.md", skills / "code-intel-mine" / "SKILL.md"
+    for f, text in [(old, "old procedure\n\n" + MARKER + "\n"), (own, "my own skill\n")]:
+        f.parent.mkdir(parents=True)
+        f.write_text(text)
+    changes = install_skills(tmp_path, ["claude"])
+    assert any(c.action == "removed" and c.path == old for c in changes)
+    assert not old.parent.exists()
+    assert own.read_text() == "my own skill\n" and not any(c.path == own for c in changes)
 
 
 def test_user_text_in_claude_md_survives_install_and_remove(tmp_path: Path) -> None:
@@ -104,7 +124,7 @@ def setup(repo: Path, *extra: str) -> str:
 
 def test_setup_skills_dry_run_reports_and_writes_nothing(tmp_path: Path) -> None:
     out = setup(tmp_path, "--dry-run")
-    assert "[dry-run] write     .claude/skills/code-intel-call-sites/SKILL.md" in out
+    assert "[dry-run] created   .claude/skills/code-intel-call-sites/SKILL.md" in out
     assert "CLAUDE.md" in out and ".mcp.json" in out  # the usual setup still runs
     assert not (tmp_path / ".claude").exists()
 
@@ -114,3 +134,16 @@ def test_setup_skills_installs_and_its_remove_cleans_up(tmp_path: Path) -> None:
     assert (tmp_path / ".claude" / "skills" / "code-intel-impact" / "SKILL.md").is_file()
     setup(tmp_path, "--remove")
     assert not (tmp_path / ".claude").exists()
+
+
+def test_setup_with_an_unknown_agent_writes_nothing(tmp_path: Path) -> None:
+    run = CliRunner().invoke(cli, ["setup", "--repo", str(tmp_path), "--agents", "claud", "--skills"])
+    assert run.exit_code == 2 and "unknown agents" in run.output
+    assert not any(tmp_path.iterdir())
+
+
+def test_when_setup_refuses_its_own_file_the_pack_still_goes_in_and_it_exits_1(tmp_path: Path) -> None:
+    (tmp_path / ".mcp.json").write_text("{not json")
+    run = CliRunner().invoke(cli, ["setup", "--repo", str(tmp_path), "--agents", "claude", "--skills"])
+    assert run.exit_code == 1 and "refused" in run.output
+    assert (tmp_path / ".claude" / "skills" / "code-intel-impact" / "SKILL.md").is_file()
