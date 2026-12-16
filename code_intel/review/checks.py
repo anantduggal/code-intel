@@ -416,6 +416,7 @@ def changed_symbols(ctx: Context) -> list[ChangedSymbol]:
         return ChangedSymbol(n.id, n.name, str(n.kind), n.file_path, n.start_line, change,
                              callers=len({e.source_id for e in callers}), caller_files=len(files),
                              callers_outside_diff=len(outside), tests=ix.tests_reaching(sid, limit=5),
+                             tests_selected=len(ix.selected_tests(sid)),
                              public=ix.is_public(n), hub=ix.fan_in(sid) >= ctx.hub_min)
 
     for sid in sorted(ctx.modified_ids):

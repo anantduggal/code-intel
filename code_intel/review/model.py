@@ -91,7 +91,8 @@ class ChangedSymbol:
     callers: int = 0
     caller_files: int = 0
     callers_outside_diff: int = 0
-    tests: list[str] = field(default_factory=list)
+    tests: list[str] = field(default_factory=list)  # the first 5 the test selection finds
+    tests_selected: int = 0  # how many it finds
     public: bool = False
     hub: bool = False
 
@@ -162,7 +163,7 @@ REPORT_SCHEMA: dict[str, Any] = {
         "evidence[{path, line, note, snippet, side, fact, in_diff}], facts{...}, suggestion, tests[], tags[], "
         "source (graph|llm)}; ranked most severe first"
     ),
-    "changed_symbols[]": "{id, name, kind, path, line, change, callers, caller_files, callers_outside_diff, tests, public, hub}",
+    "changed_symbols[]": "{id, name, kind, path, line, change, callers, caller_files, callers_outside_diff, tests (the first 5), tests_selected (how many the selection finds), public, hub}",
     "files[]": "{path, old_path, status, added, removed}",
     "tests_to_run": "test ids (pytest node ids for Python) that code-intel's test selection finds for the changed symbols, closest first; the first 40 (stats.tests_selected counts them all)",
     "units[]": "{id, symbols[], files[], changed_lines}: changed symbols that call each other (one area reviewer each)",
