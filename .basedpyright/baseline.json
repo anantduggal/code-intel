@@ -306,6 +306,16 @@
                 }
             }
         ],
+        "./code_intel/pr/commands.py": [
+            {
+                "code": "reportArgumentType",
+                "range": {
+                    "startColumn": 85,
+                    "endColumn": 97,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./code_intel/review/checks.py": [
             {
                 "code": "reportOptionalMemberAccess",
