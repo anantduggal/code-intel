@@ -45,7 +45,12 @@ _EXT_LANG: dict[str, str] = {
 
 
 def language_for_path(path: str) -> str | None:
-    return _EXT_LANG.get(PurePosixPath(path).suffix)
+    # str.rfind, not PurePosixPath(path).suffix: called once per symbol per plug-in, and on Django the pathlib
+    # version was 168k calls / 3.9 s of the alive stage (profiled). Same answer for every key of _EXT_LANG.
+    dot = path.rfind(".")
+    if dot <= path.rfind("/"):
+        return None
+    return _EXT_LANG.get(path[dot:])
 
 
 class FrameworkCtx:
@@ -62,13 +67,17 @@ class FrameworkCtx:
         roots: Sequence[tuple[str, Path]],
         scan_files: set[str] | None = None,
         config: Mapping[str, Any] | None = None,
+        file_cache: tuple[dict[str, bytes | None], dict[tuple[str, str], Any]] | None = None,
     ) -> None:
         self.graph = graph
         self.roots = sorted(((m, Path(r)) for m, r in roots), key=lambda mr: len(mr[0]), reverse=True)
         self.scan_files = scan_files
         self.config = config or {}
-        self._sources: dict[str, bytes | None] = {}
-        self._trees: dict[tuple[str, str], Any] = {}
+        # File bytes and trees depend only on the files, not the graph, so one build's endpoint and alive stages
+        # share them (stage.py); everything derived from the graph below is per context.
+        self._sources, self._trees = file_cache if file_cache is not None else ({}, {})
+        self._files_by_lang: dict[str, list[str]] = {}
+        self._symbols_by_langs: dict[frozenset[str], list[Node]] = {}
 
     # -- files ---------------------------------------------------------------------------------------------
 
@@ -103,7 +112,9 @@ class FrameworkCtx:
 
     def files(self, language: str, *, scan_only: bool = True) -> list[str]:
         """Graph paths of this language's files (only those in ``scan_files`` when ``scan_only``)."""
-        out = [p for p in self.file_paths if language_for_path(p) == language]
+        out = self._files_by_lang.get(language)
+        if out is None:
+            out = self._files_by_lang[language] = [p for p in self.file_paths if language_for_path(p) == language]
         if scan_only and self.scan_files is not None:
             out = [p for p in out if p in self.scan_files]
         return out
@@ -120,6 +131,14 @@ class FrameworkCtx:
 
     def symbols(self) -> list[Node]:
         return self._symbols
+
+    def symbols_in(self, languages: Iterable[str]) -> list[Node]:
+        """Symbols in files of these languages (cached: every plug-in's alive() asks for its own)."""
+        key = frozenset(languages)
+        out = self._symbols_by_langs.get(key)
+        if out is None:
+            out = self._symbols_by_langs[key] = [n for n in self._symbols if language_for_path(n.file_path) in key]
+        return out
 
     @cached_property
     def by_local(self) -> dict[tuple[str, str], Node]:
@@ -145,16 +164,25 @@ class FrameworkCtx:
                     out[edge.source_id].append(child)
         return out
 
+    @cached_property
+    def _children_by_local(self) -> dict[tuple[str, str], list[Node]]:
+        """(file, parent local name) -> symbols one level below it (``Cls.m`` under ``Cls``), in by_local order."""
+        out: dict[tuple[str, str], list[Node]] = defaultdict(list)
+        for (fp, loc), node in self.by_local.items():
+            parent, dot, _ = loc.rpartition(".")
+            if dot:
+                out[(fp, parent)].append(node)
+        return out
+
     def members(self, cls: Node) -> list[Node]:
-        """Methods and inner classes a class defines (by DEFINES edge, else by local-name prefix)."""
+        """Methods and inner classes a class defines (by DEFINES edge, else by local-name prefix).
+
+        The prefix fallback is an index lookup: scanning by_local per class was 10.4 s of Django's alive stage.
+        """
         found = self._children.get(cls.id)
         if found:
             return found
-        prefix = local_name(cls) + "."
-        return [
-            n for (fp, loc), n in self.by_local.items()
-            if fp == cls.file_path and loc.startswith(prefix) and "." not in loc[len(prefix) :]
-        ]
+        return list(self._children_by_local.get((cls.file_path, local_name(cls)), ()))
 
     @cached_property
     def _classes_by_name(self) -> dict[str, list[Node]]:

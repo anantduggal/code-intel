@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,38 @@ from pipeline.frameworks.context import FrameworkCtx
 logger = logging.getLogger(__name__)
 
 _LAST_TIMINGS: dict[str, float] = {}
+
+# One build's file bytes and trees, handed from the endpoint stage to the alive stage (which releases them).
+# Keyed by id(graph) with a finalizer, so an abandoned build frees them too. Re-reading and re-parsing in the
+# alive stage cost Django 2,788 file reads (17.4 MB) a second time per build.
+_BUILD_FILES: dict[int, tuple[tuple, tuple[dict, dict]]] = {}
+
+
+_WATCHED: set[int] = set()  # graphs with a finalizer already (one per graph, not one per build)
+
+
+def _forget(key: int) -> None:
+    _BUILD_FILES.pop(key, None)
+    _WATCHED.discard(key)
+
+
+def _hand_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]], cache: tuple[dict, dict]) -> None:
+    key = id(graph)
+    if key not in _WATCHED:
+        weakref.finalize(graph, _forget, key)
+        _WATCHED.add(key)
+    _BUILD_FILES[key] = (_roots_key(roots), cache)
+
+
+def _take_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]]) -> tuple[dict, dict] | None:
+    entry = _BUILD_FILES.pop(id(graph), None)
+    if entry is None or entry[0] != _roots_key(roots):
+        return None
+    return entry[1]
+
+
+def _roots_key(roots: Sequence[tuple[str, Path]]) -> tuple:
+    return tuple(sorted((m, str(Path(r).resolve())) for m, r in roots))
 
 
 def repo_sections(repo_path: Path | None) -> Mapping[str, Mapping[str, Any]]:
@@ -76,6 +109,7 @@ def detect_framework_endpoints(
     plugins = plugins if plugins is not None else load_frameworks(sections)
     t_start = time.perf_counter()
     ctx = FrameworkCtx(graph, roots, scan_files=changed_files, config=sections)
+    _hand_over(graph, roots, (ctx._sources, ctx._trees))
     hits: list[EndpointHit] = []
     for plugin in plugins:
         t0 = time.perf_counter()
@@ -126,7 +160,8 @@ def framework_alive_roots(
         sections = repo_sections(repo_path)
     plugins = plugins if plugins is not None else load_frameworks(sections)
     t_start = time.perf_counter()
-    ctx = FrameworkCtx(graph, roots or [("", repo_path)], config=sections)
+    roots = roots or [("", repo_path)]
+    ctx = FrameworkCtx(graph, roots, config=sections, file_cache=_take_over(graph, roots))
     out: dict[str, str] = {}
     # Handlers of endpoints a framework plug-in found (legacy endpoints keep their own rules)
     framework_eps = {

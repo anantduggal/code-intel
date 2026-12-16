@@ -116,7 +116,7 @@ class BaseFrameworkPlugin:
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots: dict[str, str] = {}
-        own = [n for n in ctx.symbols() if ctx.language_of(n.file_path) in self.languages]
+        own = ctx.symbols_in(self.languages)
         if self.alive_files:
             for node in own:
                 for glob, reason in self.alive_files:

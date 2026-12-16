@@ -27,7 +27,7 @@ from typing import Callable, Iterable
 
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Node
+from code_intel.models import Edge, Node
 
 logger = logging.getLogger(__name__)
 
@@ -398,74 +398,49 @@ def _verify_router_mounts(
     for ep in endpoint_nodes:
         file_endpoints[ep.file_path].append(ep)
 
-    # Build index of all CALLS edges where target name contains "include_router"
-    include_router_sources: set[str] = set()
-    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+    # The include_router() CALLS edges, once, with their source and target nodes. The checks below used to rescan
+    # every CALLS edge for every endpoint file (and every ROUTES_TO edge per endpoint): O(files x edges). With
+    # framework plug-ins reporting Django's 914 routes that was 58 of 94 s of dead-code detection (profiled,
+    # background QoS); the per-file checks are the same three as before, over this short list.
+    include_calls: list[tuple[Edge, Node | None, Node]] = []
+    for edge in graph.iter_edges():
+        if edge.type != EdgeType.CALLS:
+            continue
         target = graph.get_node(edge.target_id)
         if target and "include_router" in target.name:
-            # The source file of the CALLS edge is where include_router is called
-            source_node = graph.get_node(edge.source_id)
-            if source_node:
-                include_router_sources.add(edge.target_id)
+            include_calls.append((edge, graph.get_node(edge.source_id), target))
+    routes_from: dict[str, list[str]] = defaultdict(list)
+    for edge in graph.iter_edges():
+        if edge.type == EdgeType.ROUTES_TO:
+            routes_from[edge.source_id].append(edge.target_id)
 
     # For each file with endpoints, check if there is an include_router CALLS edge
     # whose target references the router defined in this file
     # Heuristic: if ANY include_router call targets something in the same file,
     # the router is considered mounted. Otherwise, flag endpoints.
     for file_path, eps in file_endpoints.items():
-        # Check if any CALLS edge from any source targets include_router for this file's router
-        # Conservative: look for CALLS edges where source file != endpoint file
-        # and target relates to include_router with a connection to this file
+        module_stem = file_path.replace("/", ".").replace(".py", "")
         file_has_mount = False
-
-        for edge in graph.get_edges(edge_type=EdgeType.CALLS):
-            target = graph.get_node(edge.target_id)
-            if not target or "include_router" not in target.name:
-                continue
-            # Check if the edge metadata or the calling context references this file's router
-            source = graph.get_node(edge.source_id)
+        # 1. a call from another file whose args name this file's module (or path)
+        for edge, source, _target in include_calls:
             if source and source.file_path != file_path:
-                # Found an include_router call from another file -- check if it references
-                # a router defined in our endpoint file via edge metadata
-                edge_meta = edge.metadata or {}
-                args_text = edge_meta.get("args", "")
-                # Check if any identifier in args could reference a module/router from file_path
-                module_stem = file_path.replace("/", ".").replace(".py", "")
+                args_text = (edge.metadata or {}).get("args", "")
                 if module_stem in args_text or file_path in args_text:
                     file_has_mount = True
                     break
-
+        # 2. a call in the same file (app.include_router(router) next to the endpoints)
         if not file_has_mount:
-            # Also check: does ANY include_router call exist that is IN the same file
-            # (e.g., app.include_router(router) in the same file as the endpoints)
-            for edge in graph.get_edges(edge_type=EdgeType.CALLS):
-                target = graph.get_node(edge.target_id)
-                if not target or "include_router" not in target.name:
-                    continue
-                source = graph.get_node(edge.source_id)
-                if source and source.file_path == file_path:
-                    file_has_mount = True
-                    break
-
+            file_has_mount = any(source and source.file_path == file_path for _e, source, _t in include_calls)
+        # 3. an include_router target node defined in this file
         if not file_has_mount:
-            # Check one more heuristic: is there ANY include_router call referencing
-            # any node defined in this file as an argument?
-            for edge in graph.get_edges(edge_type=EdgeType.CALLS):
-                target = graph.get_node(edge.target_id)
-                if not target or "include_router" not in target.name:
-                    continue
-                # If the include_router target node's file is our file, it's mounted
-                if target.file_path == file_path:
-                    file_has_mount = True
-                    break
+            file_has_mount = any(target.file_path == file_path for _e, _s, target in include_calls)
 
         if not file_has_mount:
             # Flag all handler symbols from these endpoints
             for ep in eps:
-                routes_to_edges = graph.get_edges(edge_type=EdgeType.ROUTES_TO, source_id=ep.id)
-                for rt_edge in routes_to_edges:
-                    if rt_edge.target_id in symbol_ids:
-                        unmounted.add(rt_edge.target_id)
+                for target_id in routes_from.get(ep.id, ()):
+                    if target_id in symbol_ids:
+                        unmounted.add(target_id)
 
     if unmounted:
         logger.info("Router mount verification: %d handlers on unmounted routers", len(unmounted))
