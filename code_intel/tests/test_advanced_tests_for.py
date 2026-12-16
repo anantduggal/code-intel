@@ -7,19 +7,23 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.advanced.budget import estimate_tokens
+from code_intel.advanced.graphview import FIELDS, GraphView, KuzuView, MemoryView
 from code_intel.advanced.mcp import register_advanced_tools
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import (
     SelectedTest,
     changed_ranges,
+    dependents,
     format_tests_for,
     is_test_case,
     run_commands,
+    select_tests,
 )
 from code_intel.advanced.tests_for import (
     tests_for as select_for,  # not collected as a test
@@ -293,3 +297,182 @@ def test_go_tests_are_test_functions_in_test_files(native) -> None:
     go = [h for h in result.hits if h.node.file_path.endswith(".go")]
     assert [h.node.name for h in go] == ["TestTotal"]  # helper() is in a _test.go file but is not a test
     assert "go test ./cart -run '^(TestTotal)$'" in result.commands
+
+
+# ---------------------------------------------------------------------------
+# One selection over both stores: the Kuzu database and the in-memory graph review builds
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def shop_both(tmp_path):
+    """The shop graph, held in memory and loaded into Kuzu: the same graph through both views."""
+    repo = tmp_path / "repo"
+    graph = build_python_graph(repo, SHOP)
+    db = tmp_path / "graph.db"
+    adapter = KuzuAdapter(db)
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    return KuzuView(adapter), MemoryView(graph), graph, repo
+
+
+def _key(hits) -> list[tuple]:
+    return [(h.node_id, h.reason, h.depth, h.may, h.named, h.via, round(h.score, 9)) for h in hits]
+
+
+def test_every_read_is_the_same_from_kuzu_and_from_memory(shop_both) -> None:
+    kuzu, mem, graph, _ = shop_both
+    ids = sorted(n.id for n in graph.iter_nodes())
+    files = sorted({n.file_path for n in graph.iter_nodes()})
+    assert kuzu.infos(ids) == mem.infos(ids)
+    for name in FIELDS:
+        assert kuzu.field(ids, name) == mem.field(ids, name), name
+    kinds = ("Function", "Method", "Class", "File")
+    assert sorted(kuzu.in_files(files, kinds)) == sorted(mem.in_files(files, kinds))
+    assert sorted(kuzu.test_candidates()) == sorted(mem.test_candidates())
+    assert kuzu.rust_attrs() == mem.rust_attrs()
+    assert kuzu.test_side_params() == mem.test_side_params()
+    assert sorted(kuzu.fixture_constructs()) == sorted(mem.fixture_constructs()) != []
+    assert sorted(kuzu.defines_from(ids)) == sorted(mem.defines_from(ids)) != []
+    assert sorted(kuzu.defines_from(ids, ["Method"])) == sorted(mem.defines_from(ids, ["Method"]))
+    assert sorted(kuzu.defines_into(ids, ["Class"])) == sorted(mem.defines_into(ids, ["Class"]))
+    assert sorted(kuzu.bases(ids)) == sorted(mem.bases(ids))
+    assert sorted(kuzu.importers(ids)) == sorted(mem.importers(ids)) != []
+    k_kinds: dict[str, str] = {}
+    m_kinds: dict[str, str] = {}
+    types = ("CALLS", "EXTENDS", "IMPLEMENTS", "IMPORTS", "USES_TYPE")
+    k_edges = sorted((s, d, i.type, i.confidence, i.call_line) for s, d, i in kuzu.reverse_edges(ids, types, k_kinds))
+    m_edges = sorted((s, d, i.type, i.confidence, i.call_line) for s, d, i in mem.reverse_edges(ids, types, m_kinds))
+    assert k_edges == m_edges != []
+    assert k_kinds == m_kinds
+
+
+def test_the_selection_is_the_same_from_kuzu_and_from_memory(shop_both) -> None:
+    """Every symbol of the shop, with the source from a folder, from a reader, and with none."""
+    kuzu, mem, graph, repo = shop_both
+    targets = sorted(
+        (
+            n
+            for n in kuzu.infos(n.id for n in graph.iter_nodes()).values()
+            if n.kind in ("Function", "Method", "Class", "File") and n.file_path.startswith("shop/")
+        ),
+        key=lambda n: n.id,
+    )
+    assert len(targets) >= 8
+
+    def read(path: str) -> str | None:
+        f = repo / path
+        return f.read_text() if f.is_file() else None
+
+    for t in targets:
+        for roots, read_text in (({"": repo}, None), (None, read), (None, None)):
+            from_db = select_tests(kuzu, [t], roots=roots, read_text=read_text)
+            assert _key(from_db) == _key(select_tests(mem, [t], roots=roots, read_text=read_text)), (t.id, roots)
+        assert dependents(kuzu, {t.id}, 6) == dependents(mem, {t.id}, 6), t.id
+        # a reader gives what a folder gives
+        assert _key(select_tests(mem, [t], read_text=read)) == _key(select_tests(kuzu, [t], roots={"": repo}))
+    total = next(t for t in targets if t.qualified == "Cart.total")
+    assert "tests/test_client.py::test_checkout" in {h.node_id for h in select_tests(mem, [total], read_text=read)}
+
+
+def test_each_hit_carries_its_tier_in_stable_fields(shop_both) -> None:
+    """The fields the PR report and review build on: depth (hops), may, reason, run_id."""
+    kuzu, _, _, repo = shop_both
+    total = next(n for n in kuzu.infos(kuzu.in_files(["shop/cart.py"], ["Method"])).values() if n.name == "total")
+    hits = select_tests(kuzu, [total], roots={"": repo})
+    rows = [h.as_dict() for h in hits]
+    assert rows and all({"run_id", "depth", "may", "reason", "score", "via"} <= r.keys() for r in rows)
+    assert all(r["reason"] in {"is the test", "calls", "fixture", "fixture call", "imports", "name"} for r in rows)
+    assert all((r["depth"] is None) == (r["reason"] == "name") for r in rows)
+    assert [h.rank() for h in hits] == sorted(h.rank() for h in hits)
+    # every path through an object (may) after every other hit; "direct" = a path with no such hop
+    first_may = next(i for i, h in enumerate(hits) if h.may)
+    assert all(not h.may for h in hits[:first_may]) and all(h.may for h in hits[first_may:])
+    assert any(h.depth is not None and not h.may for h in hits)
+
+
+def test_a_view_leaves_the_graph_as_it_was(shop_both) -> None:
+    """Review pickles its snapshot graphs into a cache that a change here does not invalidate, so a view keeps its
+    indexes to itself: the graph pickles to the same bytes after a view is built and a selection is run."""
+    import pickle
+
+    _, _, graph, repo = shop_both
+    before = pickle.dumps(graph)
+    view = MemoryView(graph)
+    total = next(n for n in view.infos(view.in_files(["shop/cart.py"], ["Method"])).values() if n.name == "total")
+    assert select_tests(view, [total], roots={"": repo})
+    assert pickle.dumps(graph) == before
+
+
+def _reversed(view: GraphView) -> GraphView:
+    """``view`` with every read's rows reversed (it forwards each read through ``__getattr__``)."""
+    return cast("GraphView", _Reversed(view))
+
+
+class _Reversed:
+    """A view whose every read returns its rows in reverse order: a store is free to return rows in any order."""
+
+    def __init__(self, view) -> None:
+        self.view = view
+
+    def __getattr__(self, name):
+        read = getattr(self.view, name)
+
+        def reversed_read(*args, **kwargs):
+            rows = read(*args, **kwargs)
+            if isinstance(rows, dict):
+                return dict(reversed(list(rows.items())))
+            return list(reversed(rows)) if isinstance(rows, list) else rows
+
+        return reversed_read
+
+
+def test_a_better_path_found_mid_level_does_not_depend_on_row_order() -> None:
+    """``a`` is reached at hop 1 by a weak call (0.5), and again at hop 2 along a full-confidence path through ``b``.
+    The test that calls ``a`` is reached in that same level. Its score must not depend on whether the store returns
+    the edge into ``b`` before or after the edge into ``a``."""
+    from code_intel.constants import EdgeType, NodeKind
+    from code_intel.graph import KnowledgeGraph
+    from code_intel.models import Edge, Node
+
+    g = KnowledgeGraph()
+    for nid, name, path, line in (
+        ("src/m.py:s:Function", "s", "src/m.py", 1),
+        ("src/m.py:a:Function", "a", "src/m.py", 4),
+        ("src/m.py:b:Function", "b", "src/m.py", 7),
+        ("tests/test_m.py:test_a:Function", "test_a", "tests/test_m.py", 1),
+    ):
+        g.add_node(
+            Node(
+                id=nid,
+                name=name,
+                kind=NodeKind.FUNCTION,
+                file_path=path,
+                start_line=line,
+                end_line=line + 1,
+                is_test=path.startswith("tests/"),
+            )
+        )
+    for src, dst, conf in (("a", "s", 0.5), ("b", "s", 1.0), ("a", "b", 1.0), ("test_a", "a", 1.0)):
+        sid = f"tests/test_m.py:{src}:Function" if src.startswith("test") else f"src/m.py:{src}:Function"
+        g.add_edge(Edge(source_id=sid, target_id=f"src/m.py:{dst}:Function", type=EdgeType.CALLS, confidence=conf))
+    view = MemoryView(g)
+    seeds = {"src/m.py:s:Function"}
+    assert dependents(view, seeds, 6) == dependents(_reversed(view), seeds, 6)
+    target = view.infos(seeds)["src/m.py:s:Function"]
+    assert _key(select_tests(view, [target])) == _key(select_tests(_reversed(view), [target]))
+
+
+def test_the_selection_does_not_depend_on_the_order_rows_arrive_in(shop_both) -> None:
+    """Kuzu and the in-memory graph return rows in different orders; on click's review graph that once changed the
+    scores, and so the order, of 149 of 365 selections. Same graph, rows reversed: the same hits, scores and order."""
+    _, mem, graph, repo = shop_both
+    flipped = _reversed(mem)
+    targets = [
+        n
+        for n in mem.infos(n.id for n in graph.iter_nodes()).values()
+        if n.kind in ("Function", "Method", "Class") and n.file_path.startswith("shop/")
+    ]
+    for t in targets:
+        assert _key(select_tests(mem, [t], roots={"": repo})) == _key(select_tests(flipped, [t], roots={"": repo})), t.id
+        assert dependents(mem, {t.id}, 6) == dependents(flipped, {t.id}, 6), t.id

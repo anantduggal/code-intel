@@ -88,8 +88,8 @@ written before the measurement.
 | First 10 listed that execute it | ≥ 0.70 | 0.39 (miss) | 0.40 (miss) |
 | Functions with every executing test selected | ≥ 0.50 | 0.45 (miss) | 0.57 |
 | Share of the suite selected | | 56% | 30% |
-| Latency per call, p50 / p95 | ≤ 500 ms / ≤ 2 s | 106 / 141 ms | 88 / 312 ms |
-| Largest answer (budget 1,500 tokens) | 100% within | 1,133 tokens | 1,165 tokens |
+| Latency per call, p50 / p95 | ≤ 500 ms / ≤ 2 s | 108 / 148 ms | 91 / 317 ms |
+| Largest answer (budget 1,500 tokens) | 100% within | 1,143 tokens | 1,165 tokens |
 | For comparison: reverse calls only, 4 hops (what `review` and `pr` list) | | recall 0.06 | recall 0.12 |
 
 - **What it is good for:** the safe set. It finds 82-87% of the tests that run a function, against 6-12% for a
@@ -100,6 +100,34 @@ written before the measurement.
 
 The commands, bars and data are in `eval/tests_for/README.md`. The design, and what was tried against it:
 [decision 0036](decisions/0036-tests-for-over-approximates-and-ranks.md).
+
+## From Python
+
+`code-intel review` and `code-intel pr` can ask the same question in-process. `select_tests` reads the graph
+through a view: the Kuzu database, or the graph `review` builds in memory for each side of a change.
+
+```python
+from code_intel.advanced.graphview import KuzuView, MemoryView
+from code_intel.advanced.tests_for import select_tests
+
+hits = select_tests(KuzuView(adapter), targets, roots={"": repo_root})          # a built database
+hits = select_tests(MemoryView(snapshot.graph), targets, read_text=read_file)  # an in-memory graph
+```
+
+- `targets` are `NodeInfo` rows, from the view's `infos(ids)`.
+- `read_text(path)` returns a file's text by its graph path, or None. Use it when the files are not in a folder
+  on disk, for example when they are read from git. Without `roots` or `read_text`, Python files fall back to
+  the name reads stored at build time, and calls on fixture objects are skipped.
+- A `MemoryView` indexes the graph once, in about a millisecond on click, and never changes it. Build one per
+  graph and reuse it.
+- Each hit has stable fields: `depth` (hops; 0 when the target is the test; None for a name guess), `may` (the
+  path goes through an object of a class), `reason` and `node_id` (the runner's id). Direct hits are those with
+  `depth is not None and not may`. Hits are sorted by `rank()`, and every "may" hit comes after every other hit.
+  A name guess in a test file named after the module can rank above a deeper direct hit, so filter on those two
+  fields rather than taking the first N.
+
+Both views give the same selection, hit for hit. This is checked on every read of a test graph, and on click's
+review graph for all 365 measured functions. Through the in-memory view a call takes 33 ms at p50 (Kuzu: 103 ms).
 
 ## Not yet
 

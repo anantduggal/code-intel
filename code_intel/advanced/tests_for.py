@@ -2,15 +2,19 @@
 
 Signals, strongest first:
 
-1. **Graph reach.** Tests that reach the target through dependent edges (CALLS, EXTENDS, IMPLEMENTS, IMPORTS,
-   USES_TYPE), found by the same reverse breadth-first search as ``impact``, but deeper (6 hops by default). Score:
-   path confidence, decayed by 0.85 per hop past the first.
+1. **Graph reach.** Tests that reach the target backwards through dependent edges (CALLS, EXTENDS, IMPLEMENTS,
+   IMPORTS, USES_TYPE), 6 hops deep by default, plus two hops the graph has no edge for: a method to its class
+   (INSTANCE: whoever holds an object of it may run it; such hits are marked "may") and a class to the code that
+   names it (MENTION). Score: path confidence, decayed by 0.85 per hop past the first.
 2. **Fixtures.** A pytest fixture (``@pytest.fixture``) that reaches the target selects the tests that take it as a
-   parameter, in the fixture's own file or under its conftest's folder. The graph cannot see injection by
-   parameter name, so this step adds it. Score: the fixture's score x 0.9.
-3. **Names.** Tests named after the target (``test_parse_args`` for ``parse_args``, ``test_order_service`` for
-   ``OrderService``) and test files named after its module (``tests/test_parser.py`` for ``parser.py``). Lower
-   scores; labelled, because a name match is a guess.
+   parameter, in the fixture's own file or under its conftest's folder. A call on a fixture's object
+   (``runner.invoke``) reaches the method it names. The graph cannot see injection by parameter name, so this step
+   adds it. Score: the fixture's score x 0.9.
+3. **Names.** Tests named after the target (``test_parse_args`` for ``parse_args``), for tests no path reached.
+   A low score, and labelled, because a name match is a guess.
+
+The graph is read through a :class:`~code_intel.advanced.graphview.GraphView`: the Kuzu database, or the in-memory
+graph ``code-intel review`` builds for each side of a change.
 
 A test is a test function or method (``test*`` / ``Test*``) in test code; in TS/JS the test file itself (``it`` /
 ``test`` callbacks have no names in the graph). Commands are built per runner: pytest node ids, ``go test -run``,
@@ -24,20 +28,25 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
+from code_intel.advanced.graphview import GraphView, as_view
 from code_intel.advanced.resolve import (
     NodeInfo,
     Resolution,
-    node_infos,
     not_found_text,
     resolution_note,
     resolve,
 )
+from code_intel.advanced.trace import EdgeInfo
 from code_intel.db import KuzuAdapter
+
+#: Reads a repository file's text by its graph path (None, or "", when it is absent).
+ReadText = Callable[[str], "str | None"]
 
 DEFAULT_MAX_DEPTH = 6
 # The first tests to run: the closest ones by hop distance. On click, the first 10 listed are right for 0.39 of
@@ -54,6 +63,8 @@ _PARAM_NAME = re.compile(r"[A-Za-z_]\w*")
 
 @dataclass
 class SelectedTest:
+    """One test the selection picked, and the path that picked it."""
+
     node: NodeInfo
     score: float
     reason: str  # "is the test" / "calls" / "fixture" / "fixture call" / "name"
@@ -68,6 +79,7 @@ class SelectedTest:
         return runner_id(self.node)
 
     def as_dict(self) -> dict[str, Any]:
+        """The hit as JSON: the test node's fields, its runner id (``run_id``) and how it was reached."""
         return {
             **self.node.as_dict(),
             "run_id": self.node_id,
@@ -86,6 +98,8 @@ class SelectedTest:
 
 @dataclass
 class SelectionResult:
+    """The tests for a query: the targets it resolved to, the hits ranked, and the commands that run them."""
+
     query: str
     targets: list[NodeInfo] = field(default_factory=list)
     resolution: Resolution | None = None
@@ -98,6 +112,7 @@ class SelectionResult:
     elapsed_ms: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
+        """The selection as JSON (the CLI's ``--json``)."""
         return {
             "query": self.query,
             "diff_ref": self.diff_ref,
@@ -117,6 +132,7 @@ class SelectionResult:
 
 
 def is_test_file(path: str) -> bool:
+    """Whether a path is test code by its name: a test file name, or a file under a ``tests`` / ``test`` folder."""
     parts = path.split("/")
     return bool(_TEST_FILE_RE.search(path)) or any(p in ("tests", "test", "__tests__") for p in parts[:-1])
 
@@ -128,15 +144,14 @@ _RUST_TEST_ATTR = re.compile(r"^(?:[\w:]+::)?(?:test|rstest|test_case|quickcheck
 _GO_TEST = re.compile(r"^Test(?![a-z])")
 
 
-def rust_tests(adapter: KuzuAdapter, ids: list[str] | None = None) -> set[str]:
+def rust_tests(graph: GraphView | KuzuAdapter, ids: list[str] | None = None) -> set[str]:
     """Ids of Rust functions with a test attribute (``#[test]``, ``#[tokio::test]``, ``#[rstest]``, ...)."""
-    where = "n.id IN $ids AND " if ids is not None else ""
-    rows = adapter.query(
-        f"MATCH (n:CodeNode) WHERE {where}n.kind IN ['Function', 'Method'] AND n.file_path ENDS WITH '.rs' "
-        "AND n.decorators IS NOT NULL RETURN n.id, n.decorators",
-        {"ids": ids} if ids is not None else {},
-    )
-    return {nid for nid, attrs in rows if any(_RUST_TEST_ATTR.match(a.strip().lstrip("#[").strip()) for a in _attr_list(attrs))}
+    wanted = set(ids) if ids is not None else None
+    return {
+        nid
+        for nid, attrs in as_view(graph).rust_attrs().items()
+        if (wanted is None or nid in wanted) and any(_RUST_TEST_ATTR.match(a.strip().lstrip("#[").strip()) for a in _attr_list(attrs))
+    }
 
 
 def _attr_list(attrs: Any) -> list[str]:
@@ -196,21 +211,64 @@ def _rust_target(path: str) -> str:
     return ""
 
 
-def _crate_dir(path: str, roots: dict[str, Path] | None) -> str:
+class Source:
+    """The text of the repository's files, by graph path: read from folders on disk (``roots``: graph path prefix
+    -> folder) or through ``read_text``, for a caller that serves files another way (``review`` reads a side of a
+    change with ``git show``). Without either there is no source: steps that read code fall back or are skipped."""
+
+    def __init__(self, roots: dict[str, Path] | None = None, read_text: ReadText | None = None) -> None:
+        self.roots = roots or {}
+        self.read_text = read_text
+        self._lines: dict[str, list[str]] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self.roots) or self.read_text is not None
+
+    def _text(self, path: str) -> str | None:
+        if self.read_text is not None:
+            try:
+                return self.read_text(path)
+            except OSError:
+                return None
+        for prefix in sorted(self.roots, key=len, reverse=True):
+            if path.startswith(prefix):
+                try:
+                    return (self.roots[prefix] / path[len(prefix) :]).read_text(errors="replace")
+                except OSError:
+                    return None
+        return None
+
+    def lines(self, path: str) -> list[str]:
+        """The file's lines ([] when there is no text for it), read once and kept."""
+        if path not in self._lines:
+            self._lines[path] = (self._text(path) or "").splitlines()
+        return self._lines[path]
+
+    def has(self, path: str) -> bool:
+        """Whether the file exists (for a reader: whether it gives text)."""
+        if self.read_text is None:
+            return any(path.startswith(prefix) and (base / path[len(prefix) :]).is_file() for prefix, base in self.roots.items())
+        return bool(self._text(path))
+
+
+def _crate_dir(path: str, source: Source) -> str:
     """The folder of the nearest Cargo.toml above ``path`` (relative), or "" for the repository root."""
-    if not roots:
+    if not source:
         return ""
     parts = path.split("/")[:-1]
     for i in range(len(parts), 0, -1):
         rel = "/".join(parts[:i])
-        for prefix, base in roots.items():
-            if rel.startswith(prefix) and (base / rel[len(prefix) :] / "Cargo.toml").is_file():
-                return rel
+        if source.has(f"{rel}/Cargo.toml"):
+            return rel
     return ""
 
 
-def run_commands(hits: list[SelectedTest], limit: int = 25, roots: dict[str, Path] | None = None) -> list[str]:
-    """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target)."""
+def run_commands(
+    hits: list[SelectedTest], limit: int = 25, roots: dict[str, Path] | None = None, read_text: ReadText | None = None
+) -> list[str]:
+    """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target). The
+    source (``roots`` or ``read_text``) tells which Rust crate a test is in."""
+    source = Source(roots, read_text)
     py = [h for h in hits if h.node.file_path.endswith(".py")]
     go = [h for h in hits if h.node.file_path.endswith(".go")]
     rs = [h for h in hits if h.node.file_path.endswith(".rs")]
@@ -231,7 +289,7 @@ def run_commands(hits: list[SelectedTest], limit: int = 25, roots: dict[str, Pat
     if rs:
         groups: dict[tuple[str, str], list[str]] = {}
         for h in rs:
-            groups.setdefault((_crate_dir(h.node.file_path, roots), _rust_target(h.node.file_path)), []).append(h.node.name)
+            groups.setdefault((_crate_dir(h.node.file_path, source), _rust_target(h.node.file_path)), []).append(h.node.name)
         for (crate, target), names in groups.items():
             cmd = "cargo test" + (f" --manifest-path {crate}/Cargo.toml" if crate else "") + (f" {target}" if target else "")
             out.append(cmd + " -- " + " ".join(dict.fromkeys(names)))  # libtest takes several name filters
@@ -277,27 +335,19 @@ def _module_stem(path: str) -> str:
     return stem[5:] if stem.startswith("test_") else stem.removesuffix("_test")
 
 
-def _all_tests(adapter: KuzuAdapter, rust: set[str]) -> list[NodeInfo]:
-    rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method'] AND (n.is_test OR n.name STARTS WITH 'test' "
-        "OR n.name STARTS WITH 'Test') RETURN n.id"
-    )
-    return [n for n in node_infos(adapter, [r[0] for r in rows]).values() if is_test_case(n, rust)]
+def _all_tests(view: GraphView, rust: set[str]) -> list[NodeInfo]:
+    return [n for n in view.infos(view.test_candidates()).values() if is_test_case(n, rust)]
 
 
 def _fixture_users(
-    adapter: KuzuAdapter, fixtures: dict[str, tuple[NodeInfo, float, int, bool]]
+    view: GraphView, fixtures: dict[str, tuple[NodeInfo, float, int, bool]]
 ) -> list[tuple[NodeInfo, NodeInfo, float, int, bool]]:
     """(test, fixture, fixture score, fixture depth) for every test that takes a reached fixture as a parameter."""
     if not fixtures:
         return []
     names = {f.name for f, _, _, _ in fixtures.values()}
-    rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method'] AND n.parameters IS NOT NULL "
-        "AND (n.is_test OR n.file_path CONTAINS 'test') RETURN n.id, n.parameters"
-    )
-    params = {r[0]: ps for r in rows if (ps := set(_PARAM_NAME.findall(r[1] or ""))) & names}
-    infos = node_infos(adapter, list(params))
+    params = {nid: ps for nid, text in view.test_side_params().items() if (ps := set(_PARAM_NAME.findall(text or ""))) & names}
+    infos = view.infos(params)
     out = []
     for fixture, score, depth, may in fixtures.values():
         scope = os.path.dirname(fixture.file_path)
@@ -335,55 +385,34 @@ def _dispatchable(name: str) -> bool:
     return not name.startswith("_") or (name.startswith("__") and name.endswith("__"))
 
 
-def _public_method_counts(adapter: KuzuAdapter, class_ids: list[str]) -> dict[str, int]:
+def _public_method_counts(view: GraphView, class_ids: list[str]) -> dict[str, int]:
     """Class id -> its number of public methods. Holding an object of a class with many methods says little about
     which one runs, so the INSTANCE hop's confidence falls with the count."""
-    if not class_ids:
-        return {}
-    rows = adapter.query(
-        "MATCH (c:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE c.id IN $ids AND r.type = 'DEFINES' "
-        "AND m.kind = 'Method' RETURN c.id, m.name",
-        {"ids": class_ids},
-    )
     out: dict[str, int] = {}
-    for cid, name in rows:
+    for cid, _, name, _ in view.defines_from(class_ids, ["Method"]):
         if _dispatchable(name or ""):
             out[cid] = out.get(cid, 0) + 1
     return out
 
 
-def _owners(adapter: KuzuAdapter, method_ids: list[str]) -> list[tuple[str, str]]:
+def _owners(view: GraphView, method_ids: list[str]) -> list[tuple[str, str]]:
     """(method id, id of the class, interface or enum that defines it)."""
-    if not method_ids:
-        return []
-    rows = adapter.query(
-        "MATCH (c:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE m.id IN $ids AND r.type = 'DEFINES' "
-        "AND c.kind IN $kinds RETURN m.id, c.id",
-        {"ids": method_ids, "kinds": list(_TYPE_KINDS)},
-    )
-    return [(m, c) for m, c in rows]
+    return view.defines_into(method_ids, _TYPE_KINDS)
 
 
-def _importer_files(adapter: KuzuAdapter, classes: list[NodeInfo]) -> dict[str, set[str]]:
+def _importer_files(view: GraphView, classes: list[NodeInfo]) -> dict[str, set[str]]:
     """Class id -> the files that can name it: its own file, files that import it or its file, and files that import
-    a file that does (a package ``__init__`` that re-exports it). Two queries for the whole level."""
+    a file that does (a package ``__init__`` that re-exports it). Two reads for the whole level."""
     own = {c.id: f"{c.file_path}:{os.path.basename(c.file_path)}:File" for c in classes}
-    rows = adapter.query(
-        "MATCH (f:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'IMPORTS' RETURN t.id, f.id, f.file_path",
-        {"ids": [*own, *own.values()]},
-    )
+    rows = view.importers([*own, *own.values()])
     direct: dict[str, list[tuple[str, str]]] = {}
     for tid, fid, fp in rows:
         direct.setdefault(tid, []).append((fid, fp))
     again: dict[str, set[str]] = {}
     first = sorted({fid for _, fid, _ in rows})
-    if first:
-        for tid, fp in adapter.query(
-            "MATCH (f:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'IMPORTS' RETURN t.id, f.file_path",
-            {"ids": first},
-        ):
-            if fp:
-                again.setdefault(tid, set()).add(fp)
+    for tid, _, fp in view.importers(first):
+        if fp:
+            again.setdefault(tid, set()).add(fp)
     out: dict[str, set[str]] = {}
     for c in classes:
         files = {c.file_path}
@@ -398,21 +427,17 @@ def _importer_files(adapter: KuzuAdapter, classes: list[NodeInfo]) -> dict[str, 
 class _Mentions:
     """Name references to classes, read from source: (enclosing symbol, class) pairs."""
 
-    def __init__(self, adapter: KuzuAdapter, roots: dict[str, Path] | None) -> None:
-        self.adapter = adapter
-        self.roots = roots or {}
-        self.lines: dict[str, list[str]] = {}
+    def __init__(self, view: GraphView, source: Source) -> None:
+        self.view = view
+        self.source = source
         self.symbols: dict[str, list[NodeInfo]] = {}
 
     def _symbols(self, path: str) -> list[NodeInfo]:
         if path not in self.symbols:
-            rows = self.adapter.query(
-                "MATCH (n:CodeNode) WHERE n.file_path = $p AND n.kind IN ['Function', 'Method', 'Class'] "
-                "AND n.start_line IS NOT NULL RETURN n.id",
-                {"p": path},
-            )
+            ids = self.view.in_files([path], ("Function", "Method", "Class"))
             self.symbols[path] = sorted(
-                node_infos(self.adapter, [r[0] for r in rows]).values(), key=lambda n: (n.start_line or 0, -(n.end_line or 0))
+                (n for n in self.view.infos(ids).values() if n.start_line is not None),
+                key=lambda n: (n.start_line or 0, -(n.end_line or 0)),
             )
         return self.symbols[path]
 
@@ -431,7 +456,7 @@ class _Mentions:
             return {}
         ids = {f"{p}:{os.path.basename(p)}:File": p for p in paths}
         out: dict[str, dict[str, list[int]]] = {}
-        for fid, meta in self.adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": list(ids)}):
+        for fid, meta in self.view.field(ids, "metadata").items():
             try:
                 reads = (json.loads(meta) if isinstance(meta, str) else meta or {}).get("name_reads")
             except (ValueError, AttributeError):
@@ -443,7 +468,7 @@ class _Mentions:
     def referrers(self, classes: list[NodeInfo]) -> list[tuple[str, str]]:
         """(symbol id, class id): the innermost function, method or class whose code reads the class's name.
 
-        With the source (``roots``), each file is scanned for the name as a word. Without it, a Python file falls
+        With the source (``roots`` or ``read_text``), each file is scanned for the name as a word. Without it, a Python file falls
         back to the name reads the build stored. The scan also counts string annotations (``ctx: "Context"``),
         which the parsed reads leave out: on click, the reads alone found 0.775 of the tests that run a function,
         the scan 0.865, at nearly the same precision (0.291 against 0.276).
@@ -452,11 +477,11 @@ class _Mentions:
         if not classes:
             return []
         by_file: dict[str, list[NodeInfo]] = {}
-        for cid, files in _importer_files(self.adapter, classes).items():
+        for cid, files in _importer_files(self.view, classes).items():
             cls = next(c for c in classes if c.id == cid)
             for path in sorted(files)[:_MAX_MENTION_FILES]:
                 by_file.setdefault(path, []).append(cls)
-        reads = {} if self.roots else self._name_reads([p for p in by_file if p.endswith(".py")])
+        reads = {} if self.source else self._name_reads([p for p in by_file if p.endswith(".py")])
         out: list[tuple[str, str]] = []
         for path, cands in sorted(by_file.items()):
             named: dict[str, list[NodeInfo]] = {}
@@ -465,9 +490,9 @@ class _Mentions:
             hits: list[tuple[int, str]] = []
             if path in reads:
                 hits = [(ln, name) for name in named for ln in reads[path].get(name, [])]
-            elif self.roots:
+            elif self.source:
                 pattern = re.compile(r"(?<!\w)(" + "|".join(sorted(map(re.escape, named), key=len, reverse=True)) + r")\b")
-                for i, text in enumerate(_lines(self.roots, path, self.lines), 1):
+                for i, text in enumerate(self.source.lines(path), 1):
                     if not text.lstrip().startswith(("#", "//", "import ", "from ", "use ")):
                         hits.extend((i, name) for name in set(pattern.findall(text)))
             for line, name in hits:
@@ -477,95 +502,136 @@ class _Mentions:
         return out
 
 
+_State = tuple[str, bool]  # (node, whether the path to it already took its one INSTANCE hop)
+_Best = dict[_State, tuple[int, float, str]]  # state -> (depth, path confidence, edge type of its last hop)
+
+
 def dependents(
-    adapter: KuzuAdapter,
+    graph: GraphView | KuzuAdapter,
     seeds: set[str],
     max_depth: int,
     roots: dict[str, Path] | None = None,
+    *,
+    read_text: ReadText | None = None,
 ) -> dict[str, tuple[int, float, str, bool]]:
     """Everything that depends on ``seeds`` within ``max_depth`` hops: id -> (depth, path confidence, edge type,
     whether the path takes an INSTANCE hop). A node reached both ways keeps the path without one.
 
     The reverse search of ``trace`` (dependent edges, a base method for its overrides, a class for its constructor),
     plus two hops the graph has no edge for: a method to its class (INSTANCE: whoever holds an instance may run it)
-    and a class to the code that names it (MENTION, read from the source when ``roots`` are given).
+    and a class to the code that names it (MENTION, read from the source when ``roots`` or ``read_text`` give it).
 
     A path takes at most one INSTANCE hop. A second one says "holds an object that holds an object of this class",
     which selects nearly every test: in the fixture shop it reaches a ``ping`` test from ``Cart.total``, through a
     client whose other method takes a cart.
     """
-    from code_intel.advanced.trace import EdgeInfo, _expand
-
-    # state: (node, an INSTANCE hop already used on the path)
-    best: dict[tuple[str, bool], tuple[int, float, str]] = {(s, False): (0, 1.0, "") for s in seeds}
+    view = as_view(graph)
+    best: _Best = {(s, False): (0, 1.0, "") for s in seeds}
     kinds: dict[str, str] = {}
-    mentions = _Mentions(adapter, roots)
-    mentioned: set[str] = set()
-    frontier: set[tuple[str, bool]] = set(best)
+    hops = _Hops(view, Source(roots, read_text), kinds)
+    frontier: set[_State] = set(best)
     for depth in range(1, max_depth + 1):
         if not frontier:
             break
+        frontier = _next_frontier(_relax(hops.into(frontier), frontier, best, kinds, depth), best)
+    return _per_node(best, set(seeds))
+
+
+class _Hops:
+    """The edges one level of the reverse search follows back from its frontier: the stored dependent edges (with
+    trace's override and constructor hops), then a method to its class (INSTANCE), then a class to the code that
+    names it (MENTION, once per class)."""
+
+    def __init__(self, view: GraphView, source: Source, kinds: dict[str, str]) -> None:
+        self.view, self.kinds = view, kinds
+        self.mentions = _Mentions(view, source)
+        self.mentioned: set[str] = set()
+
+    def into(self, frontier: set[_State]) -> list[tuple[str, str, EdgeInfo]]:
         ids = {n for n, _ in frontier}
-        edges = list(_expand(adapter, ids, False, _DEP_TYPES, kinds))
-        infos = node_infos(adapter, list(ids))
-        free_methods = [i for i, n in infos.items() if n.kind == "Method" and (i, False) in frontier and _dispatchable(n.name)]
-        owners = _owners(adapter, free_methods)
-        sizes = _public_method_counts(adapter, sorted({cid for _, cid in owners}))
+        edges = list(self.view.reverse_edges(ids, _DEP_TYPES, self.kinds))
+        infos = self.view.infos(ids)
+        return edges + self._instance_hops(infos, frontier) + self._mention_hops(infos)
+
+    def _instance_hops(self, infos: dict[str, NodeInfo], frontier: set[_State]) -> list[tuple[str, str, EdgeInfo]]:
+        free = [i for i, n in infos.items() if n.kind == "Method" and (i, False) in frontier and _dispatchable(n.name)]
+        owners = _owners(self.view, free)
+        sizes = _public_method_counts(self.view, sorted({cid for _, cid in owners}))
+        out = []
         for mid, cid in owners:
-            kinds[cid] = "Class"
+            self.kinds[cid] = "Class"
             conf = _INSTANCE_CONF * min(1.0, _INSTANCE_FULL_AT / max(1, sizes.get(cid, 1)))
-            edges.append((cid, mid, EdgeInfo(INSTANCE, conf, None)))
-        classes = [n for i, n in infos.items() if n.kind in _TYPE_KINDS and i not in mentioned]
-        mentioned |= {c.id for c in classes}
-        for sid, cid in mentions.referrers(classes):
-            edges.append((sid, cid, EdgeInfo(MENTION, _MENTION_CONF, None)))
-        nxt: set[tuple[str, bool]] = set()
-        for src, dst, info in edges:
-            for flag in (False, True):
-                if (dst, flag) not in frontier:
-                    continue
-                if info.type == INSTANCE and flag:
-                    continue  # one INSTANCE hop per path
-                state = (src, flag or info.type == INSTANCE)
-                conf = best[(dst, flag)][1] * info.confidence * _DEP_WEIGHTS.get(info.type, 1.0)
-                old = best.get(state)
-                if old is None:
-                    best[state] = (depth, conf, info.type)
-                    if kinds.get(src) != "File":  # nothing depends on a file's code through the file
-                        nxt.add(state)
-                elif old[0] > 0 and conf > old[1]:
-                    best[state] = (old[0], conf, info.type)
-        # a node reached without an INSTANCE hop needs no second visit with one
-        frontier = {st for st in nxt if not (st[1] and (st[0], False) in best)}
-        if len(frontier) > _FRONTIER_CAP:
-            frontier = set(sorted(frontier)[:_FRONTIER_CAP])
+            out.append((cid, mid, EdgeInfo(INSTANCE, conf, None)))
+        return out
+
+    def _mention_hops(self, infos: dict[str, NodeInfo]) -> list[tuple[str, str, EdgeInfo]]:
+        classes = [n for i, n in infos.items() if n.kind in _TYPE_KINDS and i not in self.mentioned]
+        self.mentioned |= {c.id for c in classes}
+        return [(sid, cid, EdgeInfo(MENTION, _MENTION_CONF, None)) for sid, cid in self.mentions.referrers(classes)]
+
+
+def _relax(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], best: _Best, kinds: dict[str, str], depth: int) -> set[_State]:
+    """Follow one level's edges back from the frontier into ``best``; returns the states reached for the first time.
+
+    Confidences are read as this level began. A frontier node can be reached again in the same level, along a better
+    path; reading its new confidence would make the result depend on the order the store returns edges in (on
+    click's review graph, Kuzu and the in-memory graph then scored 149 of 365 selections differently).
+    """
+    start = {st: best[st][1] for st in frontier}
+    reached: set[_State] = set()
+    for src, dst, info in edges:
+        for flag in (False, True):
+            if (dst, flag) not in frontier or (info.type == INSTANCE and flag):
+                continue  # one INSTANCE hop per path
+            state = (src, flag or info.type == INSTANCE)
+            conf = start[(dst, flag)] * info.confidence * _DEP_WEIGHTS.get(info.type, 1.0)
+            if _offer(best, state, (depth, conf, info.type)) and kinds.get(src) != "File":
+                reached.add(state)  # nothing depends on a file's code through the file
+    return reached
+
+
+def _offer(best: _Best, state: _State, path: tuple[int, float, str]) -> bool:
+    """Record ``path`` to ``state``; True when it is the first path there. A later one keeps the first depth and
+    takes the higher confidence, or on equal confidence the edge type in a fixed order. Seeds never change."""
+    old = best.get(state)
+    if old is None:
+        best[state] = path
+        return True
+    _, conf, etype = path
+    if old[0] > 0 and (conf > old[1] or (conf == old[1] and etype < old[2])):
+        best[state] = (old[0], conf, etype)
+    return False
+
+
+def _next_frontier(reached: set[_State], best: _Best) -> set[_State]:
+    """The states to expand next: a node reached without an INSTANCE hop needs no second visit with one."""
+    frontier = {st for st in reached if not (st[1] and (st[0], False) in best)}
+    return set(sorted(frontier)[:_FRONTIER_CAP]) if len(frontier) > _FRONTIER_CAP else frontier
+
+
+def _per_node(best: _Best, seeds: set[str]) -> dict[str, tuple[int, float, str, bool]]:
+    """One answer per node, seeds left out: the path without an INSTANCE hop first, then the shallower, then the
+    surer one."""
     out: dict[str, tuple[int, float, str, bool]] = {}
     for (node, flag), (d, conf, etype) in best.items():
-        if d == 0:
-            continue
         old = out.get(node)
-        if old is None or (flag, d, -conf) < (old[3], old[0], -old[1]):
+        if d > 0 and (old is None or (flag, d, -conf) < (old[3], old[0], -old[1])):
             out[node] = (d, conf, etype, flag)
-    seed_ids = set(seeds)
-    return {k: v for k, v in out.items() if k not in seed_ids}
+    return {k: v for k, v in out.items() if k not in seeds}
 
 
-def _fixture_types(adapter: KuzuAdapter) -> dict[str, list[tuple[NodeInfo, set[str]]]]:
+def _fixture_types(view: GraphView) -> dict[str, list[tuple[NodeInfo, set[str]]]]:
     """Fixture name -> [(fixture, ids of the classes it constructs)]: what a test's parameter of that name holds."""
-    rows = adapter.query(
-        "MATCH (f:CodeNode)-[r:CodeRelation]->(c:CodeNode) WHERE f.kind IN ['Function', 'Method'] AND "
-        "f.decorators CONTAINS 'fixture' AND r.type = 'CALLS' AND c.kind = 'Class' RETURN f.id, c.id"
-    )
     classes: dict[str, set[str]] = {}
-    for fid, cid in rows:
+    for fid, cid in view.fixture_constructs():
         classes.setdefault(fid, set()).add(cid)
     out: dict[str, list[tuple[NodeInfo, set[str]]]] = {}
-    for fid, info in node_infos(adapter, list(classes)).items():
+    for fid, info in view.infos(classes).items():
         out.setdefault(info.name, []).append((info, classes[fid]))
     return out
 
 
-def _methods_of(adapter: KuzuAdapter, class_ids: set[str]) -> dict[str, dict[str, str]]:
+def _methods_of(view: GraphView, class_ids: set[str]) -> dict[str, dict[str, str]]:
     """class id -> {method name: method id}, own methods first, then those of up to two levels of bases."""
     out: dict[str, dict[str, str]] = {c: {} for c in class_ids}
     owner = {c: c for c in class_ids}
@@ -573,16 +639,9 @@ def _methods_of(adapter: KuzuAdapter, class_ids: set[str]) -> dict[str, dict[str
     for _ in range(3):
         if not frontier:
             break
-        for cid, mid, name in adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE c.id IN $ids AND r.type = 'DEFINES' AND "
-            "m.kind = 'Method' RETURN c.id, m.id, m.name",
-            {"ids": list(frontier)},
-        ):
+        for cid, mid, name, _ in sorted(view.defines_from(frontier, ["Method"])):
             out[owner[cid]].setdefault(name, mid)
-        bases = adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE c.id IN $ids AND r.type = 'EXTENDS' RETURN c.id, b.id",
-            {"ids": list(frontier)},
-        )
+        bases = sorted(view.bases(frontier))
         frontier = set()
         for cid, bid in bases:
             if bid not in owner:
@@ -598,57 +657,63 @@ def _in_scope(test: NodeInfo, fixture: NodeInfo) -> bool:
     return not scope or test.file_path.startswith(scope + "/")
 
 
-def _lines(roots: dict[str, Path], path: str, cache: dict[str, list[str]]) -> list[str]:
-    if path not in cache:
-        cache[path] = []
-        for prefix in sorted(roots, key=len, reverse=True):
-            if path.startswith(prefix):
-                try:
-                    cache[path] = (roots[prefix] / path[len(prefix) :]).read_text(errors="replace").splitlines()
-                except OSError:
-                    pass
-                break
-    return cache[path]
+def _members(view: GraphView, node: NodeInfo) -> list[str]:
+    """What a class or file stands for in a path, as ``resolve.members`` reads it: a class's or interface's
+    members; a file's symbols and the members of its classes and interfaces."""
+    if node.kind not in ("Class", "Interface", "File"):
+        return []
+    out: list[str] = []
+    frontier = [node.id]
+    for _ in range(2 if node.kind == "File" else 1):
+        rows = view.defines_from(frontier)
+        out.extend(m for _, m, _, _ in rows)
+        frontier = [m for _, m, _, kind in rows if kind in ("Class", "Interface")]
+        if not frontier:
+            break
+    return out
 
 
 def select_tests(
-    adapter: KuzuAdapter,
+    graph: GraphView | KuzuAdapter,
     targets: list[NodeInfo],
     *,
     max_depth: int = DEFAULT_MAX_DEPTH,
     roots: dict[str, Path] | None = None,
+    read_text: ReadText | None = None,
 ) -> list[SelectedTest]:
-    """Ranked tests for ``targets`` (each test once, at its best signal)."""
-    from code_intel.advanced.resolve import members
+    """Ranked tests for ``targets`` (each test once, at its best signal).
 
+    ``graph``: the Kuzu adapter, or any :class:`~code_intel.advanced.graphview.GraphView` (``MemoryView`` over the
+    in-memory graph of a review). The source, from ``roots`` (graph path prefix -> folder) or ``read_text`` (graph
+    path -> text), lets the search read class names in code and calls on fixture objects. Without it, Python files
+    fall back to the name reads the build stores, and fixture-object calls are skipped.
+
+    Each hit's tier is stable: ``depth`` (hops; 0 = the target is the test; None = a name guess), ``may`` (the path
+    goes through an object of a class), ``reason``. Direct = ``depth is not None and not may``. Sorted by
+    :meth:`SelectedTest.rank`.
+    """
+    view = as_view(graph)
+    source = Source(roots, read_text)
     best: dict[str, SelectedTest] = {}
 
     def offer(hit: SelectedTest) -> None:
         old = best.get(hit.node.id)
-        if old is None or hit.rank() < old.rank():
+        # equal ranks: the reason and label in a fixed order, so the store's row order cannot choose
+        if old is None or (hit.rank(), hit.reason, hit.via) < (old.rank(), old.reason, old.via):
             best[hit.node.id] = hit
 
-    rust = rust_tests(adapter)
+    rust = rust_tests(view)
     seeds: set[str] = set()
     for t in targets:
         seeds.add(t.id)
-        seeds.update(members(adapter, t))
+        seeds.update(_members(view, t))
         if is_test_case(t, rust):
             offer(SelectedTest(t, 1.0, "is the test", 0, t.qualified))
-    deps = dependents(adapter, seeds, max_depth, roots)
-    infos = node_infos(adapter, list(deps))
+    deps = dependents(view, seeds, max_depth, roots, read_text=read_text)
+    infos = view.infos(deps)
     label = targets[0].qualified if len(targets) == 1 else f"{len(targets)} changed symbols"
     test_side = [i for i in deps if infos.get(i) and (infos[i].is_test or is_test_file(infos[i].file_path))]
-    decos = (
-        dict(
-            adapter.query(
-                "MATCH (n:CodeNode) WHERE n.id IN $ids AND n.decorators IS NOT NULL RETURN n.id, n.decorators",
-                {"ids": test_side},
-            )
-        )
-        if test_side
-        else {}
-    )
+    decos = view.field(test_side, "decorators")
     fixtures: dict[str, tuple[NodeInfo, float, int, bool]] = {}
     for nid, (depth, conf, via, may) in deps.items():
         info = infos.get(nid)
@@ -665,29 +730,23 @@ def select_tests(
             and (nid not in fixtures or score > fixtures[nid][1])
         ):
             fixtures[nid] = (info, score, depth, may)
-    for test, fixture, score, depth, may in _fixture_users(adapter, fixtures):
+    for test, fixture, score, depth, may in _fixture_users(view, fixtures):
         offer(SelectedTest(test, score * _FIXTURE_FACTOR, "fixture", depth + 1, fixture.name, may))
 
     # Fixture-typed receivers: a test's ``runner`` parameter holds what the ``runner`` fixture constructs, so
     # ``runner.invoke(...)`` in its body reaches that class's ``invoke`` (the graph cannot type the parameter).
-    tests = _all_tests(adapter, rust)
-    if roots:
-        typed = _fixture_types(adapter)
+    tests = _all_tests(view, rust)
+    if source:
+        typed = _fixture_types(view)
         if typed:
-            methods = _methods_of(adapter, {c for entries in typed.values() for _, cs in entries for c in cs})
-            params = dict(
-                adapter.query(
-                    "MATCH (n:CodeNode) WHERE n.id IN $ids AND n.parameters IS NOT NULL RETURN n.id, n.parameters",
-                    {"ids": [t.id for t in tests]},
-                )
-            )
-            cache: dict[str, list[str]] = {}
+            methods = _methods_of(view, {c for entries in typed.values() for _, cs in entries for c in cs})
+            params = view.field([t.id for t in tests], "parameters")
             reach = {**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}
             for t in tests:
                 names = set(_PARAM_NAME.findall(params.get(t.id) or "")) & typed.keys()
                 if not names or not t.start_line:
                     continue
-                body = "\n".join(_lines(roots, t.file_path, cache)[t.start_line - 1 : t.end_line or t.start_line])
+                body = "\n".join(source.lines(t.file_path)[t.start_line - 1 : t.end_line or t.start_line])
                 for pname in names:
                     for fixture, class_ids in typed[pname]:
                         if not _in_scope(t, fixture):
@@ -749,18 +808,14 @@ def changed_ranges(repo: Path, spec: str | None) -> list[tuple[str, tuple[tuple[
     return out
 
 
-def _diff_targets(adapter: KuzuAdapter, repo: Path, spec: str | None) -> tuple[list[NodeInfo], list[str]]:
+def _diff_targets(view: GraphView, repo: Path, spec: str | None) -> tuple[list[NodeInfo], list[str]]:
     """The innermost symbols whose lines a diff touches, and changed files with no symbol in the graph."""
     changes = changed_ranges(repo, spec)
     files = [path for path, _ in changes]
     if not files:
         return [], []
-    rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.file_path IN $files AND n.kind IN ['Function', 'Method', 'Class', 'Component', "
-        "'Hook', 'Constant', 'Endpoint'] RETURN n.id",
-        {"files": files},
-    )
-    infos = list(node_infos(adapter, [r[0] for r in rows]).values())
+    ids = view.in_files(files, ("Function", "Method", "Class", "Component", "Hook", "Constant", "Endpoint"))
+    infos = list(view.infos(ids).values())
     by_file: dict[str, list[NodeInfo]] = {}
     for n in infos:
         by_file.setdefault(n.file_path, []).append(n)
@@ -783,7 +838,7 @@ def _diff_targets(adapter: KuzuAdapter, repo: Path, spec: str | None) -> tuple[l
                 targets[n.id] = n
                 hit = True
         if not hit:
-            file_rows = node_infos(adapter, [f"{path}:{os.path.basename(path)}:File"])
+            file_rows = view.infos([f"{path}:{os.path.basename(path)}:File"])
             if file_rows and not is_test_file(path):
                 targets.update(file_rows)
             elif not file_rows:
@@ -813,7 +868,7 @@ def tests_for(
             result.error = "diff mode needs the repository root"
             return result
         try:
-            changed, result.unmapped_files = _diff_targets(adapter, Path(repo), diff)
+            changed, result.unmapped_files = _diff_targets(as_view(adapter), Path(repo), diff)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             # review's helpers: ValueError for a refused or unknown ref, RuntimeError when git fails
             result.error = str(exc)
@@ -853,6 +908,8 @@ def _count(n: int, noun: str) -> str:
 
 
 def format_tests_for(result: SelectionResult, *, token_budget: int = DEFAULT_TOKEN_BUDGET, max_tests: int = 25) -> str:
+    """Plain text: the targets, then at most ``max_tests`` tests closest first, then the commands. Fits
+    ``token_budget``."""
     budget = Budget(token_budget)
     budget.add(f"# tests_for: {result.query}")
     if result.error and not result.hits:
