@@ -73,6 +73,7 @@ def register_advanced_tools(
     repo_path: str | None = None,
     staleness_header: str = "",
     enabled: Iterable[str] | None = None,
+    db_path: str | Path | None = None,
 ) -> list[str]:
     """Register the enabled advanced tools on ``mcp``; returns their names. Nothing is loaded until a tool runs."""
     names = list(enabled) if enabled is not None else enabled_advanced_tools(repo_path)
@@ -111,6 +112,41 @@ def register_advanced_tools(
 
         mcp.add_tool(trace, name="trace")  # type: ignore[attr-defined]
         registered.append("trace")
+
+    if "span" in names:
+        from code_intel.advanced.spans import find_span, format_span
+
+        roots_cache: dict[str, dict[str, Path]] = {}
+
+        def _roots() -> dict[str, Path]:
+            if "roots" not in roots_cache:
+                from search.build import load_source_roots
+
+                index_dir = Path(db_path).parent if db_path else (Path(repo_path) / ".code-intel" if repo_path else None)
+                roots_cache["roots"] = load_source_roots(index_dir, repo_path) if index_dir else {}
+            return roots_cache["roots"]
+
+        async def span(name: str = "", max_sites: int = 5, token_budget: int = DEFAULT_TOKEN_BUDGET) -> str:
+            """Which code emits this trace span? Maps a span name from a failing e2e trace or a slow production trace
+            to the function that creates it, with its callers and the tests that reach it.
+
+            Reads OpenTelemetry (start_as_current_span, startActiveSpan, tracer.Start), Effect (Effect.fn("x"),
+            withSpan), tracer.trace / tracer.wrap and logfire spans, decorators included. f-strings and template
+            literals match as patterns.
+
+            Args:
+                name: The span name as the trace shows it ("checkout.place_order"); a glob ("orders.*"); or empty to
+                    list every span name in the repo.
+                max_sites: Most sites listed (default 5).
+                token_budget: Answer size cap in tokens (default 1500).
+
+            Related: impact (full blast radius of the symbol) | trace (how an entry point reaches it)
+            """
+            result = find_span(adapter, name, _roots(), max_sites=max_sites)
+            return staleness_header + format_span(result, token_budget=token_budget)
+
+        mcp.add_tool(span, name="span")  # type: ignore[attr-defined]
+        registered.append("span")
 
     if registered:
         logger.info("Advanced tools served: %s", ", ".join(registered))

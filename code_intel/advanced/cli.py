@@ -2,6 +2,7 @@
 
     code-intel trace checkout apply_discount
     code-intel trace shop/api.py:create_order OrderService.place --json
+    code-intel span checkout.place_order
 """
 
 from __future__ import annotations
@@ -57,7 +58,36 @@ def trace_cmd(source: str, target: str, db: str, max_hops: int, max_paths: int, 
         sys.exit(2)
 
 
-COMMANDS = (trace_cmd,)
+@click.command("span")
+@click.argument("name", required=False, default="")
+@click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")
+@click.option("--repo", default=None, help="Repository root the graph was built from (default: the folder above .code-intel)")
+@click.option("--sites", "max_sites", default=5, show_default=True, help="Most sites listed")
+@click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
+              help="Answer size cap in tokens")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget: int, as_json: bool) -> None:
+    """Which code emits trace span NAME? The symbol that creates it, its callers and the tests that reach it.
+
+    NAME is the span name from a trace ("checkout.place_order") or a glob ("orders.*"); leave it out to list every
+    span name in the repo. Reads OpenTelemetry, Effect, tracer.trace/wrap and logfire spans.
+    """
+    from code_intel.advanced.spans import find_span, format_span
+    from search.build import load_source_roots
+
+    db_path = Path(db)
+    adapter = _open(db)
+    roots = load_source_roots(db_path.parent, repo or db_path.resolve().parent.parent)
+    result = find_span(adapter, name, roots, max_sites=max_sites)
+    if as_json:
+        click.echo(json.dumps(result.as_dict(), indent=2))
+    else:
+        click.echo(format_span(result, token_budget=token_budget))
+    if name and not result.matches:
+        sys.exit(2)
+
+
+COMMANDS = (trace_cmd, span_cmd)
 
 
 def register_cli(group: click.Group) -> None:

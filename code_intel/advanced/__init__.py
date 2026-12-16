@@ -5,9 +5,10 @@ CLI command. They are opt-in on the MCP server (see ``code_intel.advanced.mcp``)
 small; the CLI commands are always available.
 
 - ``trace``: the call paths from one symbol to another, shortest first.
+- ``span``: which code emits a trace span name, with its callers and the tests that reach it.
 """
 
 from __future__ import annotations
 
 #: Every advanced tool, in the order the server registers them.
-ADVANCED_TOOLS: tuple[str, ...] = ("trace",)
+ADVANCED_TOOLS: tuple[str, ...] = ("trace", "span")

@@ -498,8 +498,10 @@ def register_tools(
         except Exception:
             logger.warning("Failed to initialize feature store -- query_feature skipped", exc_info=True)
 
-    # -- Advanced tools (trace, ...): opt-in via CODE_INTEL_TOOLS or [mcp] tools in .code-intel.toml --
-    advanced = register_advanced_tools(mcp, adapter, repo_path=repo_path, staleness_header=staleness_header)
+    # -- Advanced tools (trace, span, ...): opt-in via CODE_INTEL_TOOLS or [mcp] tools in .code-intel.toml --
+    advanced = register_advanced_tools(
+        mcp, adapter, repo_path=repo_path, staleness_header=staleness_header, db_path=db_path
+    )
 
     # -- Register resources --
     register_resources(mcp, adapter, repo_path or "", db_path)

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from code_intel.advanced import ADVANCED_TOOLS
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.resolve import resolve
@@ -242,8 +243,8 @@ def test_tools_are_opt_in(tmp_path) -> None:
     assert enabled_advanced_tools(tmp_path, env={}) == []
     assert enabled_advanced_tools(tmp_path, env={"CODE_INTEL_TOOLS": "core"}) == []
     assert enabled_advanced_tools(tmp_path, env={"CODE_INTEL_TOOLS": "core,trace"}) == ["trace"]
-    assert enabled_advanced_tools(tmp_path, env={"CODE_INTEL_TOOLS": "advanced"}) == ["trace"]
-    assert enabled_advanced_tools(tmp_path, env={"CODE_INTEL_TOOLS": "all"}) == ["trace"]
+    assert enabled_advanced_tools(tmp_path, env={"CODE_INTEL_TOOLS": "advanced"}) == list(ADVANCED_TOOLS)
+    assert enabled_advanced_tools(tmp_path, env={"CODE_INTEL_TOOLS": "all"}) == list(ADVANCED_TOOLS)
     (tmp_path / ".code-intel.toml").write_text('[mcp]\ntools = ["trace"]\n')
     assert enabled_advanced_tools(tmp_path, env={}) == ["trace"]
     (tmp_path / ".code-intel.toml").write_text("[mcp\nbroken")
