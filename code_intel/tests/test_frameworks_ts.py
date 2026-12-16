@@ -182,6 +182,8 @@ def test_nest_controllers_global_prefix_and_container_roots(tmp_path: Path) -> N
     assert got[("GET", "/api/orders/{id}")] == {f"{c}.get:Method"}
     assert got[("POST", "/api/orders")] == {f"{c}.create:Method"}
     assert got[("DELETE", "/api/orders/{id}")] == got[("DELETE", "/api/orders/{id}/cancel")] == {f"{c}.cancel:Method"}
+    assert "injector constructs @Controller" in _status(graph, f"{c}.constructor:Method")[1]
+    assert "alive_framework" not in _status(graph, f"{c}.helper:Method")[1]
     s = f"{F}src/orders.service.ts:OrdersService"
     assert "@Injectable class" in _status(graph, f"{s}:Class")[1]
     assert "onModuleInit" in _status(graph, f"{s}.onModuleInit:Method")[1]

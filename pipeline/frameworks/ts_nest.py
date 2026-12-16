@@ -289,6 +289,8 @@ class NestPlugin(BaseFrameworkPlugin):
                     if mdecs
                     else f"{mname}() Nest calls on @{nest[0]} classes"
                     if nest and mname in _LIFECYCLE
+                    else f"Nest's injector constructs @{nest[0]} classes"
+                    if nest and mname == "constructor"
                     else None
                 )
                 node = ctx.symbol(fp, f"{cname}.{mname}") if reason else None
