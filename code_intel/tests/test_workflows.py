@@ -110,3 +110,11 @@ def test_lint_job_runs_the_ruff_pinned_in_the_dev_extra() -> None:
     runs = [s.get("run", "") for s in _load("test.yml")["jobs"]["lint"]["steps"]]
     assert any(f"ruff@{pinned} check" in r for r in runs), runs
     assert any(f"ruff@{pinned} format --check" in r for r in runs), runs
+
+
+def test_types_job_checks_against_the_committed_baseline() -> None:
+    runs = " ".join(s.get("run", "") for s in _load("test.yml")["jobs"]["types"]["steps"])
+    assert re.search(r"uvx basedpyright@\d+\.\d+\.\d+", runs), runs
+    # CI must never fold new errors into the baseline; only a reviewed commit changes it.
+    assert "writebaseline" not in runs
+    assert (ROOT / ".basedpyright" / "baseline.json").is_file()

@@ -205,3 +205,15 @@ exclude = [
     "search/symbols.py",
     "search/text_repr.py",
 ]
+
+[tool.basedpyright]
+# Type-check ratchet (CI `types` job): basic mode everywhere, strict on the core data modules. Errors that predate the
+# checker live in .basedpyright/baseline.json; CI fails only on NEW errors. A fixed error leaves the baseline the next
+# time basedpyright runs locally (commit the smaller baseline). Regenerate: `basedpyright --writebaseline`.
+include = ["code_intel", "pipeline", "search", "eval"]
+exclude = ["**/node_modules", "**/__pycache__", "code_intel/explorer/frontend", "code_intel/explorer/static"]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+strict = ["code_intel/models.py", "code_intel/constants.py", "code_intel/graph.py", "code_intel/graph_diff.py", "pipeline/symbol_table.py"]

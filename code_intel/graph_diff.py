@@ -95,7 +95,7 @@ def _value(v: Any) -> Any:
     return getattr(v, "value", v)
 
 
-def _node_sig(node: Any) -> tuple:
+def _node_sig(node: Any) -> tuple[str, ...]:
     return tuple(json.dumps(_value(getattr(node, f, None)), sort_keys=True, default=str) for f in _NODE_FIELDS)
 
 
@@ -175,7 +175,7 @@ def format_text(d: GraphDiff, samples: int = 10) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m code_intel.graph_diff", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="python -m code_intel.graph_diff", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("before", help="graph.pickle, or a directory containing one")
     ap.add_argument("after", help="graph.pickle, or a directory containing one")
     ap.add_argument("--attrs", action="store_true", help="also compare node fields and edge confidence/metadata")

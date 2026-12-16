@@ -30,6 +30,25 @@ jobs:
       - name: ruff format --check
         run: uvx ruff@0.14.14 format --check .
 
+  types:
+    # basedpyright is pyright plus a baseline: config in pyproject.toml [tool.basedpyright] (basic everywhere, strict on
+    # the core data modules). It fails only on type errors that are not already in .basedpyright/baseline.json.
+    name: basedpyright (type ratchet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install (locked)
+        run: uv sync --locked --extra dev --python 3.12
+
+      - name: basedpyright
+        run: uvx basedpyright@1.40.2
+
   pytest:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}

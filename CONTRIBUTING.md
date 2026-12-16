@@ -15,6 +15,9 @@ pip install -e ".[dev]"
 ruff check .            # add --fix for the safe autofixes
 ruff format --check .   # files listed in [tool.ruff.format] exclude predate the formatter
 
+# Types: pyright (basic; strict on core modules) with a baseline of older errors; fails only on new ones
+uvx basedpyright        # after a fix, commit the smaller .basedpyright/baseline.json it writes
+
 # Run the test suite: serial, or in parallel with pytest-xdist (each module stays on one worker)
 pytest code_intel/tests/
 pytest -n 4 code_intel/tests/
