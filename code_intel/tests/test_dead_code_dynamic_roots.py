@@ -110,6 +110,26 @@ def test_getattr_on_self_reaches_only_the_class_family(tmp_path: Path) -> None:
     assert _status(graph, "shop/export.py:Invoice.export_pdf:Method") == "dead"
 
 
+def test_a_one_character_prefix_counts_only_on_self(tmp_path: Path) -> None:
+    # getattr(self, "_" + style) reaches this class's _* methods; getattr(obj, "_" + style) is too wide to count
+    source = (
+        "class Caption:\n"
+        "    def draw(self):\n"
+        "        return getattr(self, '_' + self.style)()\n\n"
+        "    def _paper(self):\n"
+        "        return 'paper'\n\n\n"
+        "class Ticket:\n"
+        "    def _stub(self):\n"
+        "        return 1\n\n\n"
+        "def render(obj, style):\n"
+        "    return getattr(obj, '_' + style)()\n\n\n"
+        "Caption().draw()\nTicket()\nrender(Ticket(), 'stub')\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/caption.py": source})
+    assert _status(graph, "shop/caption.py:Caption._paper:Method") == "alive"
+    assert _status(graph, "shop/caption.py:Ticket._stub:Method") == "dead"
+
+
 def test_setattr_with_a_prefix_keeps_nothing_alive(tmp_path: Path) -> None:
     # setattr(cls, "get_%s_display" % name, ...) creates attributes; it reads no existing method
     source = (

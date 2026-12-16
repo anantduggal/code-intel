@@ -19,15 +19,17 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
+from pipeline.unused_imports import unread_imports
 
 logger = logging.getLogger(__name__)
 
@@ -48,58 +50,88 @@ def collect_name_reads(
     repo_path: Path,
     changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
-    """Store each Python File node's name reads in its metadata (``name_reads``)."""
+    """Store in each Python File node's metadata its name reads (``name_reads``), its unread imports
+    (``unread_imports``, see pipeline/unused_imports.py) and its ``__all__`` entries (``dunder_all``)."""
     parser = Parser(PY_LANGUAGE)
     files = 0
+    for node, source in _python_sources(graph, repo_path, changed_files):
+        tree = parser.parse(source)
+        reads, import_uses = _file_reads(tree.root_node)
+        if node.metadata is None:
+            node.metadata = {}
+        node.metadata["name_reads"] = reads
+        _set_or_drop(node.metadata, "unread_imports", [list(u) for u in unread_imports(tree, import_uses, source)])
+        _set_or_drop(node.metadata, "dunder_all", module_dunder_all(tree.root_node))
+        files += 1
+    logger.info("Name reads collected for %d files", files)
+    return graph
+
+
+def _python_sources(
+    graph: KnowledgeGraph, repo_path: Path, changed_files: set[str] | None
+) -> Iterator[tuple[Node, bytes]]:
     for node in graph.iter_nodes():
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
         try:
-            source = (repo_path / node.file_path).read_bytes()
+            yield node, (repo_path / node.file_path).read_bytes()
         except OSError:
             continue
-        tree = parser.parse(source)
-        reads: dict[str, list[int]] = {}
-        for name, line in _reads(tree.root_node, store=False):
-            lines = reads.setdefault(name, [])
-            if len(lines) < MAX_LINES_PER_NAME and (not lines or lines[-1] != line):
-                lines.append(line)
-        if node.metadata is None:
-            node.metadata = {}
-        node.metadata["name_reads"] = reads
-        exported = module_dunder_all(tree.root_node)
-        if exported:
-            node.metadata["dunder_all"] = exported
-        else:
-            node.metadata.pop("dunder_all", None)
-        files += 1
-    logger.info("Name reads collected for %d files", files)
-    return graph
+
+
+def _file_reads(root: Any) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """(name reads, kept to MAX_LINES_PER_NAME distinct lines per name; every line of each import use)."""
+    reads: dict[str, list[int]] = {}
+    import_uses: dict[str, list[int]] = {}
+    for name, line, kind in _reads(root, store=False):
+        if kind in IMPORT_USES:
+            import_uses.setdefault(name, []).append(line)
+        if kind in _NOT_NAME_READS:
+            continue
+        lines = reads.setdefault(name, [])
+        if len(lines) < MAX_LINES_PER_NAME and (not lines or lines[-1] != line):
+            lines.append(line)
+    return reads, import_uses
+
+
+def _set_or_drop(meta: dict[str, Any], key: str, value: list[Any]) -> None:
+    if value:
+        meta[key] = value
+    else:
+        meta.pop(key, None)
 
 
 def read_names_in_source(source: bytes, parser: Parser | None = None) -> Iterator[tuple[str, int]]:
     """Yield ``(name, line)`` for every name read in a Python source file (see module docstring)."""
     tree = (parser or Parser(PY_LANGUAGE)).parse(source)
-    yield from _reads(tree.root_node, store=False)
+    for name, line, kind in _reads(tree.root_node, store=False):
+        if kind not in _NOT_NAME_READS:
+            yield name, line
 
 
 def module_dunder_all(root: Any) -> list[str]:
     """String entries of module-level ``__all__ = [...]`` / ``__all__ += [...]`` assignments."""
     out: list[str] = []
     for stmt in root.named_children:
-        expr = stmt.named_children[0] if stmt.type == "expression_statement" and stmt.named_children else None
-        if expr is None or expr.type not in ("assignment", "augmented_assignment"):
-            continue
-        left, right = expr.child_by_field_name("left"), expr.child_by_field_name("right")
-        if left is None or right is None or left.type != "identifier" or _text(left) != "__all__":
-            continue
-        for item in right.named_children:
-            value = _string_value(item)
-            if value and value not in out:
-                out.append(value)
+        value = _dunder_all_value(stmt)
+        for item in value.named_children if value is not None else ():
+            entry = _string_value(item)
+            if entry and entry not in out:
+                out.append(entry)
     return out
+
+
+def _dunder_all_value(stmt: Any) -> Any | None:
+    """The right side of ``__all__ = ...`` / ``__all__ += ...`` when *stmt* is one."""
+    expr = stmt.named_children[0] if stmt.type == "expression_statement" and stmt.named_children else None
+    if expr is None or expr.type not in ("assignment", "augmented_assignment"):
+        return None
+    left = expr.child_by_field_name("left")
+    if left is None or left.type != "identifier" or _text(left) != "__all__":
+        return None
+    return expr.child_by_field_name("right")
 
 
 def _text(node: Any) -> str:
@@ -119,29 +151,44 @@ def _string_value(node: Any) -> str | None:
     return _text(parts[0])
 
 
-_IDENT_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]+")
+def _strings_in(node: Any) -> Iterator[Any]:
+    """The plain text parts of every string literal under *node*."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "string_content":
+            yield cur
+        else:
+            stack.extend(cur.named_children)
+
+
+_IDENT_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _string_prefix(node: Any) -> str | None:
     """The literal start of a computed attribute name: ``"_handle_" + kind``, ``f"_handle_{kind}"`` or
     ``"_handle_%s" % kind`` -> ``_handle_``. getattr dispatch by prefix (cmd.Cmd's ``do_``, visitor ``visit_``)
     reaches every method with that prefix, so the prefix is stored as a read of ``prefix*``."""
-    head = None
-    if node.type == "binary_operator" and node.child_by_field_name("operator") is not None:
-        op = _text(node.child_by_field_name("operator"))
-        left = node.child_by_field_name("left")
-        value = _string_value(left) if left is not None else None
-        if op == "+" and value:
-            head = value
-        elif op == "%" and value and "%" in value:
-            head = value.split("%", 1)[0]
-    elif node.type == "string":
-        parts = node.named_children
-        content = [c for c in parts if c.type in ("string_content", "interpolation")]
-        if len(content) >= 2 and content[0].type == "string_content" and content[1].type == "interpolation":
-            head = _text(content[0])
-    if head and _IDENT_PREFIX.fullmatch(head):
-        return head
+    head = _operator_head(node) if node.type == "binary_operator" else _fstring_head(node) if node.type == "string" else None
+    return head if head and _IDENT_PREFIX.fullmatch(head) else None
+
+
+def _operator_head(node: Any) -> str | None:
+    """``"_handle_" + kind`` -> ``_handle_``; ``"_handle_%s" % kind`` -> ``_handle_``."""
+    op, left = node.child_by_field_name("operator"), node.child_by_field_name("left")
+    value = _string_value(left) if op is not None and left is not None else None
+    if not value:
+        return None
+    if _text(op) == "+":
+        return value
+    return value.split("%", 1)[0] if _text(op) == "%" and "%" in value else None
+
+
+def _fstring_head(node: Any) -> str | None:
+    """``f"_handle_{kind}"`` -> ``_handle_``: the literal text before the first interpolation."""
+    content = [c for c in node.named_children if c.type in ("string_content", "interpolation")]
+    if len(content) >= 2 and content[0].type == "string_content" and content[1].type == "interpolation":
+        return _text(content[0])
     return None
 
 
@@ -152,140 +199,231 @@ def _is_self(node: Any) -> bool:
     if node.type == "attribute":
         obj, attr = node.child_by_field_name("object"), node.child_by_field_name("attribute")
         return obj is not None and attr is not None and _text(attr) == "__class__" and _is_self(obj)
-    if node.type == "call":
-        fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
-        inner = list(args.named_children) if args is not None else []
-        return fn is not None and _text(fn) == "type" and len(inner) == 1 and _is_self(inner[0])
-    return False
+    return node.type == "call" and _is_type_of_self(node)
 
 
-def _reads(node: Any, store: bool) -> Iterator[tuple[str, int]]:  # noqa: C901 - one dispatch over node types
-    t = node.type
-    if t == "identifier":
-        if not store:
-            yield _text(node), _line(node)
-        return
-    if t == "attribute":
-        obj = node.child_by_field_name("object")
-        attr = node.child_by_field_name("attribute")
-        if obj is not None:
-            yield from _reads(obj, store=False)
-        if attr is not None and not store:
-            yield _text(attr), _line(attr)
-        return
-    if t in ("import_statement", "future_import_statement"):
-        for alias in (c for c in node.named_children if c.type == "aliased_import"):
-            name = alias.child_by_field_name("name")
-            if name is not None:
-                yield _text(name).rsplit(".", 1)[-1], _line(name)
-        return
-    if t == "import_from_statement":
-        for alias in node.children_by_field_name("name"):
-            if alias.type == "aliased_import":
-                name = alias.child_by_field_name("name")
-                if name is not None:
-                    yield _text(name), _line(name)
-        return
-    if t in ("global_statement", "nonlocal_statement"):
-        return
-    if t in ("function_definition", "class_definition"):
-        for child in node.children:
-            if child == node.child_by_field_name("name"):
-                continue
-            if child.type == "parameters":
-                yield from _param_reads(child)
-            elif child.type == "argument_list":  # class bases / keywords
-                yield from _call_args(child)
-            else:
-                yield from _reads(child, store=False)
-        return
-    if t == "lambda":
-        params = node.child_by_field_name("parameters")
-        if params is not None:
-            yield from _param_reads(params)
-        body = node.child_by_field_name("body")
-        if body is not None:
-            yield from _reads(body, store=False)
-        return
-    if t in ("assignment", "augmented_assignment"):
-        left = node.child_by_field_name("left")
-        right = node.child_by_field_name("right")
-        ann = node.child_by_field_name("type")
-        if left is not None:
-            # ``x += 1`` reads x; ``x = 1`` does not (but ``a.b = 1`` reads a)
-            yield from _reads(left, store=(t == "assignment"))
-            if left.type == "identifier" and _text(left) == "__all__" and right is not None:
-                for item in right.named_children:
-                    value = _string_value(item)
-                    if value:
-                        yield value, _line(item)
-        if ann is not None:
-            yield from _reads(ann, store=False)
-        if right is not None:
-            yield from _reads(right, store=False)
-        return
-    if t in ("for_statement", "for_in_clause"):
-        left = node.child_by_field_name("left")
-        for child in node.children:
-            yield from _reads(child, store=(child == left))
-        return
-    if t == "as_pattern":
-        alias = node.child_by_field_name("alias")
-        for child in node.children:
-            yield from _reads(child, store=(child == alias))
-        return
-    if t == "named_expression":
-        value = node.child_by_field_name("value")
-        if value is not None:
-            yield from _reads(value, store=False)
-        return
-    if t == "keyword_argument":
-        value = node.child_by_field_name("value")
-        if value is not None:
-            yield from _reads(value, store=False)
-        return
-    if t == "call":
-        fn = node.child_by_field_name("function")
-        args = node.child_by_field_name("arguments")
-        if fn is not None:
-            yield from _reads(fn, store=False)
-            if fn.type == "identifier" and _text(fn) in _ATTR_STRING_FUNCS and args is not None:
-                positional = [a for a in args.named_children if a.type not in ("keyword_argument", "comment")]
-                if len(positional) >= 2:
-                    value = _string_value(positional[1])
-                    if value:
-                        yield value, _line(positional[1])
-                    elif _text(fn) in ("getattr", "hasattr"):  # setattr with a prefix creates names, reads none
-                        prefix = _string_prefix(positional[1])
-                        if prefix:
-                            scope = "self." if _is_self(positional[0]) else ""
-                            yield f"{scope}{prefix}*", _line(positional[1])
-        if args is not None:
-            yield from _call_args(args) if args.type == "argument_list" else _reads(args, store=False)
-        return
-    if t in _TARGET_GROUPS and store:
-        for child in node.named_children:
-            yield from _reads(child, store=True)
-        return
-    if t == "string":
-        # an f-string reads the names in its {interpolations}: `TAG = f"{PREFIX}-tag"` reads PREFIX (a module-level
-        # constant read only this way was reported dead at main 81a8c9a); the literal text is not a read
-        for child in node.named_children:
-            if child.type == "interpolation":
-                yield from _reads(child, store=False)
-        return
-    if t in ("comment", "keyword_identifier"):
-        return
+def _is_type_of_self(call: Any) -> bool:
+    fn, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
+    inner = list(args.named_children) if args is not None else []
+    return fn is not None and _text(fn) == "type" and len(inner) == 1 and _is_self(inner[0])
+
+
+class Read(NamedTuple):
+    """One read: the name (or ``obj.attr`` chain, or ``prefix*``), its line, and its kind (NAME ... ANNOT)."""
+
+    name: str
+    line: int
+    kind: str
+
+
+#: Read kinds.
+NAME = "name"  # a bare load: ``foo``, ``foo()``
+OBJ = "obj"  # a bare name that is the object of an attribute: the ``foo`` of ``foo.bar``
+ATTR = "attr"  # an attribute name: the ``bar`` of ``foo.bar``
+CHAIN = "chain"  # ``foo.bar`` itself, for an identifier ``foo``: tells ``import a.b`` from ``import a.c``
+ALIAS = "alias"  # the original name in ``from m import foo as bar``: a read of ``m.foo``, not of a local ``foo``
+STRING = "string"  # a name passed as a string to getattr / hasattr / setattr / delattr, or a getattr prefix
+ALL = "all"  # an ``__all__`` entry
+ANNOT = "annot"  # an identifier inside a string annotation: ``def f(x: "Order")``
+#: ``name_reads`` keeps every kind but these, so its content is what it was before they existed.
+_NOT_NAME_READS = frozenset({CHAIN, ANNOT})
+#: An import is used by a read of its bound name of one of these kinds, or by a chain through it.
+IMPORT_USES = frozenset({NAME, OBJ, ALL, ANNOT, CHAIN})
+
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+Reader = Callable[[Any, bool], Iterator[Read]]
+
+
+def _reads(node: Any, store: bool) -> Iterator[Read]:
+    """Every read under *node*, in source order. *store*: the node is an assignment target, where a bare name is
+    bound, not read. Returns the node type's reader (``_READERS``) without wrapping it, so a deep tree costs one
+    frame per level."""
+    return _READERS.get(node.type, _read_children)(node, store)
+
+
+def _read_children(node: Any, _store: bool) -> Iterator[Read]:
     for child in node.children:
         yield from _reads(child, store=False)
 
 
-def _call_args(args: Any) -> Iterator[tuple[str, int]]:
+def _read_nothing(_node: Any, _store: bool) -> Iterator[Read]:
+    return iter(())
+
+
+def _read_identifier(node: Any, store: bool) -> Iterator[Read]:
+    if not store:
+        yield Read(_text(node), _line(node), NAME)
+
+
+def _read_attribute(node: Any, store: bool) -> Iterator[Read]:
+    obj, attr = node.child_by_field_name("object"), node.child_by_field_name("attribute")
+    if obj is not None and obj.type == "identifier":
+        yield Read(_text(obj), _line(obj), OBJ)
+        if attr is not None:
+            yield Read(f"{_text(obj)}.{_text(attr)}", _line(obj), CHAIN)
+    elif obj is not None:
+        yield from _reads(obj, store=False)
+    if attr is not None and not store:
+        yield Read(_text(attr), _line(attr), ATTR)
+
+
+def _read_import(node: Any, _store: bool) -> Iterator[Read]:
+    for alias in (c for c in node.named_children if c.type == "aliased_import"):
+        name = alias.child_by_field_name("name")
+        if name is not None:
+            yield Read(_text(name).rsplit(".", 1)[-1], _line(name), ALIAS)
+
+
+def _read_import_from(node: Any, _store: bool) -> Iterator[Read]:
+    for alias in node.children_by_field_name("name"):
+        name = alias.child_by_field_name("name") if alias.type == "aliased_import" else None
+        if name is not None:
+            yield Read(_text(name), _line(name), ALIAS)
+
+
+def _read_annotation(node: Any, _store: bool) -> Iterator[Read]:
+    # names in an annotation's strings are the forward references a TYPE_CHECKING import exists for
+    yield from _type_strings(node)
+    yield from _read_children(node, False)
+
+
+def _type_strings(node: Any) -> Iterator[Read]:
+    for sub in _strings_in(node):
+        for m in _IDENT.finditer(_text(sub)):
+            yield Read(m.group(), _line(sub), ANNOT)
+
+
+def _read_definition(node: Any, _store: bool) -> Iterator[Read]:
+    name = node.child_by_field_name("name")
+    for child in node.children:
+        if child == name:
+            continue
+        if child.type == "parameters":
+            yield from _param_reads(child)
+        elif child.type == "argument_list":  # class bases / keywords
+            yield from _call_args(child)
+        else:
+            yield from _reads(child, store=False)
+
+
+def _read_lambda(node: Any, _store: bool) -> Iterator[Read]:
+    params, body = node.child_by_field_name("parameters"), node.child_by_field_name("body")
+    if params is not None:
+        yield from _param_reads(params)
+    if body is not None:
+        yield from _reads(body, store=False)
+
+
+def _read_assignment(node: Any, _store: bool) -> Iterator[Read]:
+    left, right, ann = (node.child_by_field_name(f) for f in ("left", "right", "type"))
+    if left is not None:
+        # ``x += 1`` reads x; ``x = 1`` does not (but ``a.b = 1`` reads a)
+        yield from _reads(left, store=(node.type == "assignment"))
+        if right is not None and left.type == "identifier" and _text(left) == "__all__":
+            yield from _all_entries(right)
+    for part in (ann, right):
+        if part is not None:
+            yield from _reads(part, store=False)
+
+
+def _all_entries(value: Any) -> Iterator[Read]:
+    for item in value.named_children:
+        entry = _string_value(item)
+        if entry:
+            yield Read(entry, _line(item), ALL)
+
+
+def _read_binding(target_field: str) -> Reader:
+    """A reader for a node whose *target_field* child is bound (``for x in``, ``as x``) and whose rest is read."""
+
+    def read(node: Any, _store: bool) -> Iterator[Read]:
+        """Reads of *node*'s children, with its *target_field* child read as a binding."""
+        target = node.child_by_field_name(target_field)
+        for child in node.children:
+            yield from _reads(child, store=(child == target))
+
+    return read
+
+
+def _read_value(node: Any, _store: bool) -> Iterator[Read]:
+    # ``k=v`` and ``(x := v)`` read only v
+    value = node.child_by_field_name("value")
+    if value is not None:
+        yield from _reads(value, store=False)
+
+
+def _read_call(node: Any, _store: bool) -> Iterator[Read]:
+    fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+    if fn is not None:
+        yield from _reads(fn, store=False)
+        if args is not None:
+            yield from _string_arg_reads(fn, args)
+    if args is not None:
+        yield from _call_args(args) if args.type == "argument_list" else _reads(args, store=False)
+
+
+def _string_arg_reads(fn: Any, args: Any) -> Iterator[Read]:
+    fname = _text(fn).rsplit(".", 1)[-1] if fn.type in ("identifier", "attribute") else ""
+    if fname in ("cast", "TypeVar") and args.type == "argument_list":
+        yield from _type_string_args(fname, args)
+    if fn.type == "identifier" and fname in _ATTR_STRING_FUNCS:
+        yield from _attribute_string_arg(fname, args)
+
+
+def _type_string_args(fname: str, args: Any) -> Iterator[Read]:
+    """``cast("Order", x)``, ``TypeVar("T", bound="Order")``: strings holding a type, as ruff / pyflakes read them."""
+    positional = _positional(args)
+    typed = positional[:1] if fname == "cast" else positional[1:]
+    typed += [kw.child_by_field_name("value") for kw in args.named_children
+              if kw.type == "keyword_argument" and _text(kw.child_by_field_name("name") or kw) == "bound"]
+    for arg in typed:
+        if arg is not None:
+            yield from _type_strings(arg)
+
+
+def _attribute_string_arg(fname: str, args: Any) -> Iterator[Read]:
+    """``getattr(obj, "name")`` reads name; ``getattr(self, "do_" + cmd)`` reads every name with that prefix."""
+    positional = _positional(args)
+    if len(positional) < 2:
+        return
+    value = _string_value(positional[1])
+    if value:
+        yield Read(value, _line(positional[1]), STRING)
+    elif fname in ("getattr", "hasattr"):  # setattr with a prefix creates names, reads none
+        prefix = _string_prefix(positional[1])
+        on_self = _is_self(positional[0])
+        # one character is enough on self: getattr(self, "_" + style) reaches only that class family's _* methods
+        if prefix and (on_self or len(prefix) >= 2):
+            yield Read(f"{'self.' if on_self else ''}{prefix}*", _line(positional[1]), STRING)
+
+
+def _positional(args: Any) -> list[Any]:
+    return [a for a in args.named_children if a.type not in ("keyword_argument", "comment")]
+
+
+def _read_targets(node: Any, store: bool) -> Iterator[Read]:
+    if not store:
+        yield from _read_children(node, False)
+        return
+    for child in node.named_children:
+        yield from _reads(child, store=True)
+
+
+def _read_string(node: Any, _store: bool) -> Iterator[Read]:
+    # an f-string reads the names in its {interpolations}: `TAG = f"{PREFIX}-tag"` reads PREFIX (a module-level
+    # constant read only this way was reported dead at main 81a8c9a); the literal text is not a read
+    for child in node.named_children:
+        if child.type == "interpolation":
+            yield from _reads(child, store=False)
+
+
+def _call_args(args: Any) -> Iterator[Read]:
     for child in args.named_children:
         yield from _reads(child, store=False)
 
 
-def _param_reads(params: Any) -> Iterator[tuple[str, int]]:
+def _param_reads(params: Any) -> Iterator[Read]:
     """Parameter defaults and annotations are reads; parameter names are not."""
     for p in params.named_children:
         if p.type == "identifier":
@@ -294,3 +432,28 @@ def _param_reads(params: Any) -> Iterator[tuple[str, int]]:
             sub = p.child_by_field_name(field)
             if sub is not None:
                 yield from _reads(sub, store=False)
+
+
+#: The reader of each node type; any other node reads its children.
+_READERS: dict[str, Reader] = {
+    "identifier": _read_identifier,
+    "attribute": _read_attribute,
+    "import_statement": _read_import,
+    "future_import_statement": _read_import,
+    "import_from_statement": _read_import_from,
+    "type": _read_annotation,
+    "function_definition": _read_definition,
+    "class_definition": _read_definition,
+    "lambda": _read_lambda,
+    "assignment": _read_assignment,
+    "augmented_assignment": _read_assignment,
+    "for_statement": _read_binding("left"),
+    "for_in_clause": _read_binding("left"),
+    "as_pattern": _read_binding("alias"),
+    "named_expression": _read_value,
+    "keyword_argument": _read_value,
+    "call": _read_call,
+    "string": _read_string,
+    **dict.fromkeys(_TARGET_GROUPS, _read_targets),
+    **dict.fromkeys(("global_statement", "nonlocal_statement", "comment", "keyword_identifier"), _read_nothing),
+}
