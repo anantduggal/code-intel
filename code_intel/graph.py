@@ -97,6 +97,14 @@ class KnowledgeGraph:
         self._edges = [e for e in self._edges if e.source_id not in source_ids]
         return before - len(self._edges)
 
+    def remove_edges(self, edges: list[Edge]) -> int:
+        """Remove these edge objects (by identity, not by value: two calls to one callee are two edges). Returns count
+        removed."""
+        drop = {id(e) for e in edges}
+        before = len(self._edges)
+        self._edges = [e for e in self._edges if id(e) not in drop]
+        return before - len(self._edges)
+
     def remove_edges_for_targets(self, target_ids: set[str]) -> int:
         """Remove all edges whose target_id is in target_ids. Returns count removed."""
         before = len(self._edges)
