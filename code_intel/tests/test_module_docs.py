@@ -472,6 +472,17 @@ def test_history_without_a_full_read_does_not_claim_an_introducing_commit(shop, 
     assert "Owners and recent changes" in page and "Introduced in" not in page
 
 
+def test_a_quoted_reason_keeps_its_angle_brackets(shop, tmp_path):
+    """A reason is free text from a commit message: "List<str>" must not render as an HTML tag and vanish."""
+    root, graph = shop
+    _commit_change(root, "shop/cart.py", "fix(cart): typed lines\n\nLines are a List<str> because the receipt "
+                   "printer reads plain text.", "2026-02-01T10:00:00+00:00")
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    row = next(line for line in (out / "modules/shop.md").read_text().splitlines() if "typed lines" in line)
+    assert "List&lt;str>" in row and "<str>" not in row
+
+
 def test_a_change_merged_through_a_pull_request_shows_that_pr(shop, tmp_path):
     """A commit that came in through a "Merge pull request #N" merge gets that PR, by the `why` tool's own rule."""
     root, graph = shop
