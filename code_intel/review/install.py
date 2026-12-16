@@ -39,8 +39,11 @@ def pack_root() -> Path:
 def pack_files() -> list[tuple[Path, str]]:
     """(source file, path under .claude/) for every file of the pack."""
     root = pack_root()
-    out = [(p, f"skills/code-intel-review/{p.relative_to(root / 'skills' / 'code-intel-review')}")
-           for p in sorted((root / "skills" / "code-intel-review").rglob("*")) if p.is_file()]
+    out = [
+        (p, f"skills/code-intel-review/{p.relative_to(root / 'skills' / 'code-intel-review')}")
+        for p in sorted((root / "skills" / "code-intel-review").rglob("*"))
+        if p.is_file()
+    ]
     out += [(p, f"agents/{p.name}") for p in sorted((root / "agents").glob("review-*.md"))]
     return out
 
