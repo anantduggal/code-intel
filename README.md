@@ -28,7 +28,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
   history behind a symbol) and more are opt-in (see [MCP server](#mcp-server)).
 - **Generated docs, no LLM:** `code-intel docs` writes a page per module. Each page has its purpose, entry points,
-  key types, a Mermaid call map, tests, dead code and owners. Every fact is cited and machine-checked
+  key types, a Mermaid call map, tests, dead code and owners. Its history says why each change was made: the PR,
+  the issues and the reason from the commit message, by the same rules as `why`
+  ([docs](docs/generated-docs.md#why-the-code-changed)). Every fact is cited and machine-checked
   (`eval/docs_facts.py`).
 - **In the terminal:** `code-intel where`, `callers`, `impact`, `dead` and `diff-impact` print the answers the MCP
   tools give, as tables for people ([Ask the graph from the terminal](docs/terminal.md)).
