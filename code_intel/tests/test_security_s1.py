@@ -40,8 +40,7 @@ def db(tmp_path: Path) -> Path:
     writer = KuzuAdapter(path)
     writer.init_db()
     writer.bulk_load(graph)
-    writer._conn.close()
-    writer._db.close()
+    writer.close()
     return path
 
 

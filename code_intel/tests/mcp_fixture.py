@@ -44,8 +44,7 @@ def build_mcp_db(tmp_path: Path) -> Path:
     writer = KuzuAdapter(path)
     writer.init_db()
     writer.bulk_load(g)
-    writer._conn.close()
-    writer._db.close()
+    writer.close()
     return path
 
 

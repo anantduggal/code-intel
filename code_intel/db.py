@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,32 @@ def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> st
     return "be"
 
 
+#: Address space Kuzu reserves for each open database. Kuzu's default, 8 TB, exhausts a process after about 14
+#: opens ("Mmap for size 8796093022208 failed"). 64 GiB allows hundreds and is ~40x the largest graph we build
+#: (Django, 1.5 GB). Override with CODE_INTEL_KUZU_MAX_DB_SIZE (bytes; Kuzu requires a power of two).
+DEFAULT_MAX_DB_SIZE = 1 << 36
+MAX_DB_SIZE_ENV = "CODE_INTEL_KUZU_MAX_DB_SIZE"
+
+
+def max_db_size() -> int:
+    raw = os.environ.get(MAX_DB_SIZE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_DB_SIZE
+    try:
+        size = int(raw)
+    except ValueError:
+        size = 0
+    if size <= 0 or size & (size - 1):
+        logger.warning("%s=%r is not a power of two in bytes; using %d", MAX_DB_SIZE_ENV, raw, DEFAULT_MAX_DB_SIZE)
+        return DEFAULT_MAX_DB_SIZE
+    return size
+
+
+def open_database(path: str | Path, read_only: bool = False) -> kuzu.Database:
+    """Every Kuzu database in code-intel is opened here, with a bounded address-space reservation."""
+    return kuzu.Database(str(path), read_only=read_only, max_db_size=max_db_size())
+
+
 class KuzuAdapter:
     """Persistence layer for the code knowledge graph using KuzuDB.
 
@@ -51,10 +78,25 @@ class KuzuAdapter:
 
     def init_db(self, read_only: bool = False) -> None:
         """Open the database. Read-write (the default) also creates the schema; servers open it ``read_only``."""
-        self._db = kuzu.Database(self._db_path, read_only=read_only)
+        self._db = open_database(self._db_path, read_only=read_only)
         self._conn = kuzu.Connection(self._db)
         if not read_only:
             self._create_schema()
+
+    def close(self) -> None:
+        """Close the connection and the database (idempotent). Their address space is released now, not at GC."""
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    def __enter__(self) -> KuzuAdapter:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def _create_schema(self) -> None:
         """Create CodeNode and CodeRelation tables if they don't exist."""

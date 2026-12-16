@@ -26,6 +26,8 @@ from pathlib import Path
 
 import kuzu
 
+from code_intel.db import open_database
+
 SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
 LABELS = Path(__file__).resolve().parent / "labels"
 
@@ -42,7 +44,7 @@ def main() -> None:
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of text")
     args = ap.parse_args()
 
-    conn = kuzu.Connection(kuzu.Database(args.db, read_only=True))
+    conn = kuzu.Connection(open_database(args.db, read_only=True))
 
     status: dict[str, str] = {}
     res = conn.execute("MATCH (n:CodeNode) RETURN n.qualified_name, n.kind, n.metadata")

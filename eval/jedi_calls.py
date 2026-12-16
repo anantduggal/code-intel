@@ -125,8 +125,10 @@ def calibrate(args: argparse.Namespace) -> None:
 def grade_edges(args: argparse.Namespace) -> None:
     import kuzu
 
+    from code_intel.db import open_database
+
     oracle = Oracle(Path(args.src))
-    conn = kuzu.Connection(kuzu.Database(args.db, read_only=True))
+    conn = kuzu.Connection(open_database(args.db, read_only=True))
     res = conn.execute(
         "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' "
         "RETURN a.id, a.file_path, b.id, b.kind, b.file_path, r.metadata"

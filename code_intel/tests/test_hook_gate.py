@@ -26,8 +26,7 @@ def repo(tmp_path: Path) -> Path:
     adapter = KuzuAdapter(index_dir / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
-    adapter._conn.close()
-    adapter._db.close()
+    adapter.close()
     (index_dir / ".hook_prompted").touch()
     return repo
 
