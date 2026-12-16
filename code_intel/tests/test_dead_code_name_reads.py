@@ -29,6 +29,12 @@ ORDERS = (
 )
 
 
+def _meta(graph, node_id: str) -> dict:
+    node = graph.get_node(node_id)
+    assert node is not None, node_id
+    return node.metadata or {}
+
+
 def _status(graph, node_id: str) -> tuple[str | None, str | None]:
     meta = graph.get_node(node_id).metadata or {}
     return meta.get("dead_status"), meta.get("dead_reason")
@@ -43,7 +49,7 @@ def test_value_read_keeps_the_symbol_alive_with_the_read_as_a_gap(tmp_path: Path
         },
     )
     status, _ = _status(graph, "shop/orders.py:apply_discount:Function")
-    meta = graph.get_node("shop/orders.py:apply_discount:Function").metadata
+    meta = _meta(graph, "shop/orders.py:apply_discount:Function")
     assert status == "alive"
     assert "shop/registry.py:3" in meta["dead_gap"] and "shop/registry.py:3" in meta["alive_reason"]
 
@@ -93,7 +99,7 @@ def test_a_read_from_dead_code_keeps_nothing_alive(tmp_path: Path) -> None:
     assert _status(graph, "shop/legacy.py:render_legacy:Function")[0] == "dead"
     assert _status(graph, "shop/legacy.py:_format_line:Function")[0] == "dead"
     # the evidence says why the read did not count, instead of claiming there was none
-    evidence = graph.get_node("shop/legacy.py:_format_line:Function").metadata["dead_evidence"]
+    evidence = _meta(graph, "shop/legacy.py:_format_line:Function")["dead_evidence"]
     assert "read only inside dead code (render_legacy at shop/legacy.py:6)" in evidence
 
     # once the reader is alive (here: its own name is read from live module-level code) the read counts again
@@ -132,7 +138,7 @@ def test_a_read_from_a_method_of_a_dead_class_keeps_nothing_alive(tmp_path: Path
     graph = build_python_graph(tmp_path, {"shop/widgets.py": widgets})
     assert _status(graph, "shop/widgets.py:LegacyPanel:Class")[0] == "dead"
     assert _status(graph, "shop/widgets.py:_share_labels:Function")[0] == "dead"
-    evidence = graph.get_node("shop/widgets.py:LegacyPanel._setup:Method").metadata["dead_evidence"]
+    evidence = _meta(graph, "shop/widgets.py:LegacyPanel._setup:Method")["dead_evidence"]
     assert "its class LegacyPanel is dead" in evidence
 
 

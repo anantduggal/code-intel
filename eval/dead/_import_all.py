@@ -43,8 +43,8 @@ def main() -> None:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root, package_dirs = args[0], args[1:]
     if "--django" in sys.argv:
-        import django
-        from django.conf import settings
+        import django  # pyright: ignore[reportMissingImports]  # run inside the Django fixture's venv only
+        from django.conf import settings  # pyright: ignore[reportMissingImports]
 
         settings.configure(
             INSTALLED_APPS=[

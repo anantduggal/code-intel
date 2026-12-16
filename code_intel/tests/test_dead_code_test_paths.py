@@ -28,6 +28,12 @@ def _fn(file_path: str, name: str, line: int = 1) -> Node:
     )
 
 
+def _meta(graph: KnowledgeGraph, node_id: str) -> dict:
+    node = graph.get_node(node_id)
+    assert node is not None, node_id
+    return node.metadata or {}
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -58,7 +64,7 @@ def test_a_ts_function_called_only_from_its_spec_is_test_only(tmp_path: Path) ->
     graph.add_edge(Edge(source_id=spec.id, target_id=helper.id, type=EdgeType.CALLS))
     graph.add_edge(Edge(source_id=page.id, target_id=used.id, type=EdgeType.CALLS))
     detect_dead_code(graph, tmp_path)
-    meta = graph.get_node(helper.id).metadata
+    meta, used_meta = _meta(graph, helper.id), _meta(graph, used.id)
     assert meta["dead_status"] == "suspected"
     assert meta["dead_reason"] == "only reachable through test files"
-    assert graph.get_node(used.id).metadata["dead_status"] != "suspected"
+    assert used_meta["dead_status"] != "suspected"

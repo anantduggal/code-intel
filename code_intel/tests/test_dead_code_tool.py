@@ -10,7 +10,7 @@ import asyncio
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, TextContent
 
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
@@ -76,6 +76,7 @@ def adapter(tmp_path):
 
 def test_default_output_names_the_symbols_with_path_line_kind_and_evidence(adapter):
     out = format_dead_code(adapter, None, "", include_hints=False)
+    assert isinstance(out, str)  # the success path returns text; bad input returns an error result
     assert out.startswith("# Dead code: 5 confirmed in 3 files")
     # densest file first: orders.py has three dead symbols
     assert out.index("### shop/orders.py (3)") < out.index("### shop/cart.py (1)")
@@ -96,6 +97,7 @@ def test_legacy_scope_is_an_alias_for_language(adapter):
     be = {s["name"] for s in dead_code_data(adapter, scope="be")["confirmed"]}
     assert be == {"_legacy_total", "_old_tax", "RETRY_LIMIT", "_unused_cart_helper"}
     out = format_dead_code(adapter, None, "", include_hints=False, scope="fe")
+    assert isinstance(out, str)  # the success path returns text; bad input returns an error result
     assert "renderLegacyWidget" in out and "_legacy_total" not in out and "deprecated: use language=" in out
 
 
@@ -112,17 +114,20 @@ def test_legacy_scope_is_an_alias_for_language(adapter):
 def test_bad_values_are_bad_input_errors(adapter, kwargs, needle):
     out = format_dead_code(adapter, None, "", **kwargs)
     assert isinstance(out, CallToolResult) and out.isError
-    assert out.structuredContent["status"] == "bad_input"
-    assert needle in out.content[0].text
+    assert out.structuredContent is not None and out.structuredContent["status"] == "bad_input"
+    first = out.content[0]
+    assert isinstance(first, TextContent) and needle in first.text
 
 
 def test_limit_counts_the_rest(adapter):
     out = format_dead_code(adapter, None, "", include_hints=False, limit=2)
+    assert isinstance(out, str)  # the success path returns text; bad input returns an error result
     assert out.count("\n- L") == 2 and "... 3 more in" in out
 
 
 def test_possibly_dead_tier_is_listed_on_request_with_its_detail(adapter):
     out = format_dead_code(adapter, None, "", include_hints=False, include=["possibly_dead"])
+    assert isinstance(out, str)  # the success path returns text; bad input returns an error result
     assert "## Possibly dead (1)" in out and "`maybe_unused` (Function) [test_only]" in out
 
 

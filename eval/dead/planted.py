@@ -423,10 +423,10 @@ class Planter:
         return out
 
     @staticmethod
-    def _overridable(cls: ast.ClassDef) -> list[ast.FunctionDef]:
+    def _overridable(class_def: ast.ClassDef) -> list[ast.FunctionDef]:
         return [
             n
-            for n in cls.body
+            for n in class_def.body
             if isinstance(n, ast.FunctionDef)
             and not n.decorator_list
             and not (n.name.startswith("__") and n.name.endswith("__"))
@@ -441,7 +441,7 @@ class Planter:
         indent = cls.body[0].col_offset
         a = self.namer.word()
         block = _indent(f'\ndef {name}(self, {a}):\n    """Return {a} for this instance."""\n    return {a}\n', indent)
-        _insert_after(self.root, f, cls.end_lineno, block)
+        _insert_after(self.root, f, cls.end_lineno or cls.lineno, block)
         self.add("unused_method", "dead", f, [self._rel_key(f, f"{cls.name}.{name}")])
 
     def unused_class(self) -> None:
@@ -517,8 +517,8 @@ class Planter:
                     live.append((f, node))
         f, fn = self.rng.choice(live)
         first = fn.body[0]
-        if isinstance(first, ast.Expr) and isinstance(getattr(first, "value", None), ast.Constant) and isinstance(first.value.value, str):
-            after = first.end_lineno
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            after = first.end_lineno or first.lineno
             indent = first.col_offset
         else:
             decorators = getattr(first, "decorator_list", [])
@@ -600,7 +600,10 @@ class Planter:
                 return False
             new = [*lines[: stmt.lineno - 1], " " * stmt.col_offset + "pass\n", *lines[stmt.end_lineno :]]
         else:
-            sl, sc, el, ec = expr.lineno, expr.col_offset, expr.end_lineno, expr.end_col_offset
+            assert isinstance(expr, ast.expr)
+            sl, sc = expr.lineno, expr.col_offset
+            el = expr.end_lineno or sl
+            ec = expr.end_col_offset if expr.end_col_offset is not None else sc
             if sl == el:
                 ln = lines[sl - 1]
                 new_line = ln[:sc] + "None" + ln[ec:]
@@ -633,7 +636,7 @@ class Planter:
                 __import__(mod)
             except ImportError:
                 continue
-            _insert_after(self.root, f, imports[-1].end_lineno, f"import {mod}\n")
+            _insert_after(self.root, f, imports[-1].end_lineno or imports[-1].lineno, f"import {mod}\n")
             self.add("unused_import", "unused_import", f, [self._rel_key(f, mod)])
             return
         self.problems.append("unused_import: no host found")
@@ -826,8 +829,8 @@ def validate(pl: Planter, baseline_root: Path) -> None:
     index = Index(inventory(root))
     kept = []
     for p in pl.plants:
-        syms = [index.by_key.get(k) for k in p.keys]
-        if any(s is None for s in syms):
+        syms = [s for k in p.keys if (s := index.by_key.get(k)) is not None]
+        if len(syms) != len(p.keys):
             pl.problems.append(f"{p.id}: key not in inventory after planting: {p.keys}")
             continue
         p.line = syms[0].line
@@ -1000,7 +1003,6 @@ def _run_tool_isolated(tool: str, copy: Path, tag: str, index: Index) -> list:
 
 
 def run(repo: str, tools: tuple[str, ...]) -> dict:
-
     fx = FIXTURES[repo]
     t0 = time.monotonic()
     copy, plants, problems = plant(fx)
@@ -1103,7 +1105,7 @@ def report() -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--repo", required=True, choices=sorted(FIXTURES))

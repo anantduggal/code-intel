@@ -122,6 +122,7 @@ class TestHintsSuppression:
         adapter.init_db()
         adapter.bulk_load(graph)
         output = format_dead_code(adapter, None, "", include_hints=False)
+        assert isinstance(output, str)  # the success path returns text; bad input returns an error result
         assert "Next Steps" not in output
 
     def test_dead_code_hints_true(self, tmp_path):
@@ -135,6 +136,7 @@ class TestHintsSuppression:
         adapter.init_db()
         adapter.bulk_load(graph)
         output = format_dead_code(adapter, None, "", include_hints=True)
+        assert isinstance(output, str)  # the success path returns text; bad input returns an error result
         assert "Next Steps" in output
 
     # -- detect_changes --
@@ -618,6 +620,7 @@ class TestScopedDeadCode:
         """
         adapter = self._build_dead_code_graph(tmp_path / "db_dc_compact")
         output = format_dead_code(adapter, None, "", include=None)
+        assert isinstance(output, str)  # the success path returns text; bad input returns an error result
 
         assert "2 confirmed in 1 files" in output
         assert "dead_func_0" in output and "dead.py" in output
@@ -628,6 +631,7 @@ class TestScopedDeadCode:
         """include=['all'] returns full output with symbol lists."""
         adapter = self._build_dead_code_graph(tmp_path / "db_dc_all")
         output = format_dead_code(adapter, None, "", include=["all"])
+        assert isinstance(output, str)  # the success path returns text; bad input returns an error result
 
         # Full output has section headers and symbol names
         assert "## Confirmed dead" in output
@@ -639,6 +643,7 @@ class TestScopedDeadCode:
         """include=['confirmed'] expands only confirmed dead section."""
         adapter = self._build_dead_code_graph(tmp_path / "db_dc_conf")
         output = format_dead_code(adapter, None, "", include=["confirmed"])
+        assert isinstance(output, str)  # the success path returns text; bad input returns an error result
 
         # Confirmed expanded
         assert "## Confirmed dead" in output
@@ -651,6 +656,7 @@ class TestScopedDeadCode:
         """include=['possibly_dead'] expands only possibly dead section."""
         adapter = self._build_dead_code_graph(tmp_path / "db_dc_poss")
         output = format_dead_code(adapter, None, "", include=["possibly_dead"])
+        assert isinstance(output, str)  # the success path returns text; bad input returns an error result
 
         # Possibly dead expanded; the confirmed list is the answer and is always shown
         assert "## Possibly dead" in output
