@@ -14,18 +14,20 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "eval" / "tool_golden"))
 
-import goldlib
+import goldlib  # noqa: E402
 
-SRC = ("class ParamType:\n"
-       "    def fail(self, msg):\n"
-       "        raise ValueError(msg)\n"
-       "\n"
-       "class Choice(ParamType):\n"
-       "    def convert(self, v):\n"
-       "        self.fail('bad')\n"
-       "\n"
-       "def split_opt(opt):\n"
-       "    return opt[:1], opt[1:]\n")
+SRC = (
+    "class ParamType:\n"
+    "    def fail(self, msg):\n"
+    "        raise ValueError(msg)\n"
+    "\n"
+    "class Choice(ParamType):\n"
+    "    def convert(self, v):\n"
+    "        self.fail('bad')\n"
+    "\n"
+    "def split_opt(opt):\n"
+    "    return opt[:1], opt[1:]\n"
+)
 
 
 @pytest.fixture
@@ -37,13 +39,21 @@ def idx(tmp_path):
 
 
 def _q(op, truth, **kw):
-    return {"id": "q", "op": op, "scope": ["src/"], "truth": truth,
-            "target": {"path": "src/pkg/types.py", "qual": "ParamType.fail", "kind": "Method"}, **kw}
+    return {
+        "id": "q",
+        "op": op,
+        "scope": ["src/"],
+        "truth": truth,
+        "target": {"path": "src/pkg/types.py", "qual": "ParamType.fail", "kind": "Method"},
+        **kw,
+    }
 
 
 def test_callers_reply_lines_map_to_enclosing_defs(idx):
-    reply = ("# Context: fail\n## Callers (1)\n- convert [src/pkg/types.py:6] (confidence: 1.0)\n"
-             "## Callees (0)\n- split_opt [src/pkg/types.py:9]\n")
+    reply = (
+        "# Context: fail\n## Callers (1)\n- convert [src/pkg/types.py:6] (confidence: 1.0)\n"
+        "## Callees (0)\n- split_opt [src/pkg/types.py:9]\n"
+    )
     s = goldlib.score(_q("callers", ["src/pkg/types.py:Choice.convert"]), reply, idx)
     assert s["metric"] == 1.0 and s["exact"]  # the callees section is not read for a callers question
     s = goldlib.score(_q("callees", ["src/pkg/types.py:split_opt"]), reply, idx)
@@ -57,8 +67,10 @@ def test_cypher_ids_and_file_ids(idx):
 
 
 def test_impact_is_f1_at_k_and_ignores_file_rows(idx):
-    reply = ("## WILL BREAK (3)\n- types.py [src/pkg/types.py] (depth: 1, via IMPORTS)\n"
-             "- convert [src/pkg/types.py:6] (depth: 1)\n- split_opt [src/pkg/types.py:9] (depth: 2)\n")
+    reply = (
+        "## WILL BREAK (3)\n- types.py [src/pkg/types.py] (depth: 1, via IMPORTS)\n"
+        "- convert [src/pkg/types.py:6] (depth: 1)\n- split_opt [src/pkg/types.py:9] (depth: 2)\n"
+    )
     s = goldlib.score(_q("impact", ["src/pkg/types.py:Choice.convert"], k=10), reply, idx)
     assert s["recall_at_k"] == 1.0 and s["precision_at_k"] == 0.5 and s["file_items"] == 1
 

@@ -95,9 +95,13 @@ def main() -> int:
                 index[repo] = None
                 continue
             out = work / f"{exp.name}__{a.ci}.sqlite"
-            p = subprocess.run([a.python, "-P", "-m", "code_intel.agent.grep_index", "--db", str(gd / "graph.db"),
-                                "--repo", str(exp), "--out", str(out)], capture_output=True, text=True,
-                               env={**os.environ, "PYTHONPATH": str(ROOT)}, check=False)
+            p = subprocess.run(
+                [a.python, "-P", "-m", "code_intel.agent.grep_index", "--db", str(gd / "graph.db"), "--repo", str(exp), "--out", str(out)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(ROOT)},
+                check=False,
+            )
             if p.returncode != 0:
                 raise SystemExit(f"index build failed for {repo}: {p.stderr[-600:]}")
             builds[repo] = json.loads(p.stdout.strip().splitlines()[-1])
@@ -107,22 +111,43 @@ def main() -> int:
         tr = dict(tr)
         if isinstance(tr.get("content"), str):
             tr["content"] = tr["content"].replace(cwd.rstrip("/") + "/", str(exp) + "/")
-        payload = json.dumps({"tool_name": "Grep", "cwd": str(exp), "tool_input": ti, "tool_response": tr,
-                              "hook_event_name": "PostToolUse"})
+        payload = json.dumps(
+            {"tool_name": "Grep", "cwd": str(exp), "tool_input": ti, "tool_response": tr, "hook_event_name": "PostToolUse"}
+        )
         log = work / "hook.log"
         log.unlink(missing_ok=True)
         t0 = time.perf_counter()
-        p = subprocess.run([a.hook_python, "-I", "-S", str(HOOK), "--index", str(index[repo])], input=payload,
-                           capture_output=True, text=True, env={**os.environ, "CODE_INTEL_HOOK_LOG": str(log),
-                                                                "CLAUDE_PROJECT_DIR": str(exp)}, check=False)
+        p = subprocess.run(
+            [a.hook_python, "-I", "-S", str(HOOK), "--index", str(index[repo])],
+            input=payload,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "CODE_INTEL_HOOK_LOG": str(log), "CLAUDE_PROJECT_DIR": str(exp)},
+            check=False,
+        )
         wall = (time.perf_counter() - t0) * 1000
         st = json.loads(log.read_text().splitlines()[-1]) if log.exists() else {}
         text = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"] if p.stdout.strip() else ""
-        rows.append({"repo": repo, "transcript": tname, "pattern": ti.get("pattern"), "mode": st.get("mode"),
-                     "wall_ms": round(wall, 2), "hook_ms": st.get("ms"), "chars": len(text),
-                     "hits": st.get("hits", 0), "annotated": st.get("annotated", 0), "resolved": st.get("resolved", 0),
-                     "idents": st.get("idents", 0), "stale_files": st.get("stale_files", 0),
-                     "error": st.get("error"), "rc": p.returncode, "stderr": p.stderr[-200:], "text": text})
+        rows.append(
+            {
+                "repo": repo,
+                "transcript": tname,
+                "pattern": ti.get("pattern"),
+                "mode": st.get("mode"),
+                "wall_ms": round(wall, 2),
+                "hook_ms": st.get("ms"),
+                "chars": len(text),
+                "hits": st.get("hits", 0),
+                "annotated": st.get("annotated", 0),
+                "resolved": st.get("resolved", 0),
+                "idents": st.get("idents", 0),
+                "stale_files": st.get("stale_files", 0),
+                "error": st.get("error"),
+                "rc": p.returncode,
+                "stderr": p.stderr[-200:],
+                "text": text,
+            }
+        )
         n += 1
         if a.limit and n >= a.limit:
             break
@@ -132,7 +157,9 @@ def main() -> int:
     inner = [r["hook_ms"] for r in rows if r["hook_ms"] is not None]
     ch = [r["chars"] for r in rows]
     summ = {
-        "calls": len(rows), "load_1min_at_start": round(load, 1), "builds": builds,
+        "calls": len(rows),
+        "load_1min_at_start": round(load, 1),
+        "builds": builds,
         "wall_ms": {"p50": pct(w, 50), "p95": pct(w, 95), "max": max(w), "mean": round(statistics.mean(w), 2)},
         "in_process_ms": {"p50": pct(inner, 50), "p95": pct(inner, 95), "max": max(inner) if inner else None},
         "annotated_share": round(sum(1 for r in rows if r["chars"]) / len(rows), 3),
@@ -141,10 +168,14 @@ def main() -> int:
         "chars": {"mean": round(statistics.mean(ch), 1), "p50": pct(ch, 50), "p95": pct(ch, 95), "max": max(ch)},
         "tokens_est_mean": round(statistics.mean(ch) / 4, 1),
         "errors": sum(1 for r in rows if r["error"] or r["rc"]),
-        "by_repo": {repo: {"calls": sum(1 for r in rows if r["repo"] == repo),
-                           "wall_p50": pct([r["wall_ms"] for r in rows if r["repo"] == repo], 50),
-                           "wall_p95": pct([r["wall_ms"] for r in rows if r["repo"] == repo], 95)}
-                    for repo in sorted({r["repo"] for r in rows})},
+        "by_repo": {
+            repo: {
+                "calls": sum(1 for r in rows if r["repo"] == repo),
+                "wall_p50": pct([r["wall_ms"] for r in rows if r["repo"] == repo], 50),
+                "wall_p95": pct([r["wall_ms"] for r in rows if r["repo"] == repo], 95),
+            }
+            for repo in sorted({r["repo"] for r in rows})
+        },
     }
     if a.out:
         o = Path(a.out)

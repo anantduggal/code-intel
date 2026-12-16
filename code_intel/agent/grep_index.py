@@ -56,7 +56,7 @@ def graph_stamp(db: Path) -> str:
 
 def _qual(sid: str, path: str) -> str:
     head = sid.rsplit(":", 1)[0]
-    return head[len(path) + 1:] if head.startswith(path + ":") else head
+    return head[len(path) + 1 :] if head.startswith(path + ":") else head
 
 
 def build_index(db: Path, repo: Path, out: Path | None = None, python: str | None = None) -> dict:
@@ -79,8 +79,7 @@ def build_index(db: Path, repo: Path, out: Path | None = None, python: str | Non
         if kind == "File":
             files.add(n.file_path)
         elif kind in DEF_KINDS and n.start_line:
-            defs.append((n.file_path, int(n.start_line), int(n.end_line or n.start_line), _qual(n.id, n.file_path),
-                         kind, n.id))
+            defs.append((n.file_path, int(n.start_line), int(n.end_line or n.start_line), _qual(n.id, n.file_path), kind, n.id))
     calls, n_callers = [], {}
     seen = set()
     for e in graph.iter_edges():
@@ -97,8 +96,15 @@ def build_index(db: Path, repo: Path, out: Path | None = None, python: str | Non
             continue
         seen.add(key)
         src_kind = str(getattr(src.kind, "value", src.kind))
-        calls.append((*key[:3], _qual(src.id, src.file_path) if src_kind in DEF_KINDS else "<module>", e.target_id,
-                      dst.file_path, _qual(dst.id, dst.file_path)))
+        calls.append(
+            (
+                *key[:3],
+                _qual(src.id, src.file_path) if src_kind in DEF_KINDS else "<module>",
+                e.target_id,
+                dst.file_path,
+                _qual(dst.id, dst.file_path),
+            )
+        )
         n_callers.setdefault(e.target_id, set()).add(e.source_id)
 
     file_rows = []
@@ -120,13 +126,22 @@ def build_index(db: Path, repo: Path, out: Path | None = None, python: str | Non
         con.executemany("INSERT INTO files VALUES (?,?,?,?)", file_rows)
         con.executemany("INSERT INTO defs VALUES (?,?,?,?,?,?)", defs)
         con.executemany("INSERT INTO calls VALUES (?,?,?,?,?,?,?)", calls)
-        con.executemany("INSERT INTO names VALUES (?,?,?,?,?,?)",
-                        [(q.rsplit(".", 1)[-1], sid, path, start, kind, len(n_callers.get(sid, ())))
-                         for path, start, _end, q, kind, sid in defs])
+        con.executemany(
+            "INSERT INTO names VALUES (?,?,?,?,?,?)",
+            [(q.rsplit(".", 1)[-1], sid, path, start, kind, len(n_callers.get(sid, ()))) for path, start, _end, q, kind, sid in defs],
+        )
         con.executescript(INDEXES)
-        meta = {"format": FORMAT, "root": str(repo), "db": str(db), "graph_stamp": stamp,
-                "python": python or sys.executable, "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "n_files": str(len(file_rows)), "n_defs": str(len(defs)), "n_calls": str(len(calls))}
+        meta = {
+            "format": FORMAT,
+            "root": str(repo),
+            "db": str(db),
+            "graph_stamp": stamp,
+            "python": python or sys.executable,
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "n_files": str(len(file_rows)),
+            "n_defs": str(len(defs)),
+            "n_calls": str(len(calls)),
+        }
         con.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
         con.commit()
         con.close()
@@ -135,8 +150,14 @@ def build_index(db: Path, repo: Path, out: Path | None = None, python: str | Non
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return {"index": str(out), "files": len(file_rows), "defs": len(defs), "calls": len(calls),
-            "build_s": round(time.perf_counter() - t0, 2), "bytes": out.stat().st_size}
+    return {
+        "index": str(out),
+        "files": len(file_rows),
+        "defs": len(defs),
+        "calls": len(calls),
+        "build_s": round(time.perf_counter() - t0, 2),
+        "bytes": out.stat().st_size,
+    }
 
 
 def index_is_fresh(index: Path, db: Path) -> bool:

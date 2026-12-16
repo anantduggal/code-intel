@@ -538,7 +538,7 @@ def apply_hook_setup(py: str, work: Path, gdb: Path, side: Path) -> dict:
             for h in g.get("hooks", [])]
     if not any("grep_hook.py" in c for c in cmds):
         raise RuntimeError(f"code-intel setup wrote no Grep hook into {settings}")
-    if (work / ".mcp.json").exists() or (work / "CLAUDE.md").exists() and "code-intel:start" in (work / "CLAUDE.md").read_text():
+    if (work / ".mcp.json").exists() or ((work / "CLAUDE.md").exists() and "code-intel:start" in (work / "CLAUDE.md").read_text()):
         raise RuntimeError("setup --no-mcp touched the MCP config or the rules")
     return {"hook_setup_output": p.stdout[-600:],
             "hook_command_sha": hashlib.sha256("\n".join(cmds).encode()).hexdigest()[:12]}

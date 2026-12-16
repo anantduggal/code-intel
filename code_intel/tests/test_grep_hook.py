@@ -21,16 +21,16 @@ from code_intel.models import Edge, Node
 
 HOOK = Path(gh.__file__)
 TYPES = (
-    "class ParamType:\n"            # 1
-    "    def fail(self, msg):\n"    # 2
+    "class ParamType:\n"  # 1
+    "    def fail(self, msg):\n"  # 2
     "        raise ValueError(msg)\n"  # 3
-    "\n"                            # 4
-    "class Choice(ParamType):\n"    # 5
-    "    def convert(self, v):\n"   # 6
-    "        self.fail('bad')\n"    # 7
-    "\n"                            # 8
-    "class Context:\n"              # 9
-    "    def fail(self, msg):\n"    # 10
+    "\n"  # 4
+    "class Choice(ParamType):\n"  # 5
+    "    def convert(self, v):\n"  # 6
+    "        self.fail('bad')\n"  # 7
+    "\n"  # 8
+    "class Context:\n"  # 9
+    "    def fail(self, msg):\n"  # 10
     "        raise SystemExit(msg)\n"  # 11
 )
 
@@ -44,8 +44,7 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
     f = "pkg/types.py"
 
     def node(qual, kind, a, b):
-        g.add_node(Node(id=f"{f}:{qual}:{kind}", name=qual.split(".")[-1], kind=kind, file_path=f, start_line=a,
-                        end_line=b))
+        g.add_node(Node(id=f"{f}:{qual}:{kind}", name=qual.split(".")[-1], kind=kind, file_path=f, start_line=a, end_line=b))
 
     g.add_node(Node(id=f"{f}:types.py:File", name="types.py", kind=NodeKind.FILE, file_path=f))
     node("ParamType", NodeKind.CLASS, 1, 3)
@@ -54,8 +53,7 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
     node("Choice.convert", NodeKind.METHOD, 6, 7)
     node("Context", NodeKind.CLASS, 9, 11)
     node("Context.fail", NodeKind.METHOD, 10, 11)
-    g.add_edge(Edge(f"{f}:Choice.convert:Method", f"{f}:ParamType.fail:Method", EdgeType.CALLS,
-                    metadata={"call_line": 7}))
+    g.add_edge(Edge(f"{f}:Choice.convert:Method", f"{f}:ParamType.fail:Method", EdgeType.CALLS, metadata={"call_line": 7}))
     db = repo / ".code-intel" / "graph.db"
     db.parent.mkdir()
     db.write_text("")
@@ -63,16 +61,33 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
     return repo, db
 
 
-def _hook(repo: Path, index: Path, content: str, pattern: str = "fail", tool: str = "Grep", raw: str | None = None,
-          log: Path | None = None) -> str:
-    payload = raw if raw is not None else json.dumps({
-        "tool_name": tool, "cwd": str(repo), "tool_input": {"pattern": pattern, "output_mode": "content"},
-        "tool_response": {"mode": "content", "content": content}})
+def _hook(
+    repo: Path, index: Path, content: str, pattern: str = "fail", tool: str = "Grep", raw: str | None = None, log: Path | None = None
+) -> str:
+    payload = (
+        raw
+        if raw is not None
+        else json.dumps(
+            {
+                "tool_name": tool,
+                "cwd": str(repo),
+                "tool_input": {"pattern": pattern, "output_mode": "content"},
+                "tool_response": {"mode": "content", "content": content},
+            }
+        )
+    )
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(repo)}
     if log:
         env["CODE_INTEL_HOOK_LOG"] = str(log)
-    p = subprocess.run([sys.executable, "-I", "-S", str(HOOK), "--index", str(index)], input=payload,
-                       capture_output=True, text=True, env=env, timeout=30, check=False)
+    p = subprocess.run(
+        [sys.executable, "-I", "-S", str(HOOK), "--index", str(index)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
     assert p.returncode == 0, p.stderr
     return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"] if p.stdout.strip() else ""
 
@@ -82,8 +97,13 @@ def test_hook_resolves_the_call_and_lists_callers_per_definition(tmp_path):
     info = build_index(db, repo)
     assert info["defs"] == 6 and info["calls"] == 1 and index_is_fresh(Path(info["index"]), db)
     log = tmp_path / "hook.log"
-    text = _hook(repo, Path(info["index"]), "pkg/types.py:7:        self.fail('bad')\n"
-                                             "pkg/types.py:10:    def fail(self, msg):\n", r"\.fail\(", log=log)
+    text = _hook(
+        repo,
+        Path(info["index"]),
+        "pkg/types.py:7:        self.fail('bad')\npkg/types.py:10:    def fail(self, msg):\n",
+        r"\.fail\(",
+        log=log,
+    )
     assert "7: in Choice.convert -> calls ParamType.fail" in text
     assert "10: def Context.fail (0 resolved callers)" in text
     assert "`fail`: 2 definition(s)" in text
@@ -122,8 +142,10 @@ def test_setup_grep_hook_keeps_other_settings_and_removes_cleanly(tmp_path):
     repo, _ = _repo(tmp_path)
     settings = repo / ".claude" / "settings.local.json"
     settings.parent.mkdir()
-    mine = {"permissions": {"allow": ["Bash(ls:*)"]},
-            "hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "fmt"}]}]}}
+    mine = {
+        "permissions": {"allow": ["Bash(ls:*)"]},
+        "hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "fmt"}]}]},
+    }
     settings.write_text(json.dumps(mine))
     run = CliRunner().invoke
     args = ["setup", "--repo", str(repo), "--python", sys.executable, "--agents", "claude", "--grep-hook", "--no-mcp"]
