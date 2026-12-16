@@ -74,6 +74,7 @@ from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
 from code_intel.extras import has_extra
 from code_intel.freshness.revisions import BuildLocked, RevisionStore, resolve_graph
+from code_intel.freshness.status import record_update
 from pipeline.parse_cache import with_parse_session
 from search.build import default_source_roots, write_search_indexes
 from search.embeddings import build_embedding_index, embeddings_configured
@@ -683,11 +684,12 @@ def build(
         sys.exit(1)
 
     store = RevisionStore(Path(db).parent)
+    started = time.perf_counter()
     try:
         with store.lock():
             staging = store.stage(seed_from=store.input_dir())
             try:
-                _build_into(
+                went_incremental = _build_into(
                     repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language,
                 )
@@ -696,6 +698,8 @@ def build(
             except BaseException:
                 store.discard(staging)
                 raise
+            record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
+                          incremental=bool(went_incremental))  # freshness SLO: commit -> queryable
             store.gc()
     except BuildLocked as exc:
         click.echo(f"Error: {exc}; try again when it finishes.", err=True)
@@ -716,8 +720,8 @@ def _build_into(
     exclude_file: Path | None = None,
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
-) -> None:
-    """Run the build pipeline into the directory of ``db`` (a staging revision)."""
+) -> bool:
+    """Run the build pipeline into the directory of ``db`` (a staging revision). True if it ran incrementally."""
     repo_path = Path(repo).resolve()
     if not (repo_path / ".git").exists():
         click.echo(f"Error: {repo_path} is not a git repository.", err=True)
@@ -768,7 +772,7 @@ def _build_into(
             click.echo(f"  Incremental build failed ({exc}), falling back to full build")
 
     if incremental_succeeded:
-        return
+        return True
 
     if incremental:
         full_fallback()
@@ -1027,6 +1031,7 @@ def _build_into(
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
+    return False
 
 
 _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1209,6 +1214,25 @@ def backfill_features(docs_dir: str) -> None:
             click.echo(f"Warning: Pinecone sync failed: {exc}", err=True)
     else:
         click.echo("Pinecone sync skipped (PINECONE_API_KEY not set)")
+
+
+@cli.command()
+@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (its state directory is read)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@click.option("--max-lag", type=float, default=None, metavar="SECONDS",
+              help="Freshness SLO: exit 4 when a commit not yet in the graph has waited longer than this")
+def status(repo: str, db: str, as_json: bool, max_lag: float | None) -> None:
+    """Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times."""
+    from code_intel.freshness.status import format_status, freshness_status
+
+    state = freshness_status(Path(repo).resolve(), Path(db).parent)
+    click.echo(json.dumps(state, indent=2) if as_json else format_status(state))
+    if not state["built"]:
+        sys.exit(1)
+    if max_lag is not None and (state["commits_behind"] is None or (state["lag_s"] or 0) > max_lag):
+        click.echo(f"SLO: the graph is behind HEAD by more than --max-lag {max_lag:g} s", err=True)
+        sys.exit(4)
 
 
 @cli.command()
