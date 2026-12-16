@@ -32,7 +32,6 @@ import click
 import uvicorn
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.explorer.app import create_serve_app
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import full_fallback, profile_build, stage
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
@@ -914,6 +913,9 @@ def serve(
     verbose: bool,
 ) -> None:
     """Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise."""
+    # Imported here: fastapi + mcp cost ~0.35-1 s at import, which every other command would pay.
+    from code_intel.explorer.app import create_serve_app
+
     db_path = _validate_db(db)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
 
