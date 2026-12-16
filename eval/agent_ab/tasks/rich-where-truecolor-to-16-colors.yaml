@@ -1,0 +1,32 @@
+id: rich-where-truecolor-to-16-colors
+repo: rich
+class: localization
+tier: hard
+question: >-
+  When text styled with a 24-bit RGB foreground colour (for example `#ff8800`) is written by a `Console` whose colour
+  system is the 16 standard colours, Rich converts the colour on the fly while producing the escape codes. Where is
+  that done? Name exactly three things: (1) the `Style` method that assembles the semicolon-separated SGR parameters
+  (the part between `ESC[` and `m`) for a given colour system; (2) the `Color` method that converts a colour to a
+  colour system with fewer colours; (3) the method that, given an RGB triplet, returns the index of the closest of
+  the 16 fixed reference colours.
+answer_spec: >-
+  Exactly three items, as `path:QualifiedName`.
+truth:
+  items:
+    - rich/style.py:Style._make_ansi_codes
+    - rich/color.py:Color.downgrade
+    - rich/palette.py:Palette.match
+  source: hand
+  method: >-
+    followed Console._render_buffer -> Style.render -> Style._make_ansi_codes in rich/style.py, then the
+    Color.downgrade call in rich/color.py (standard-colour branch), then STANDARD_PALETTE (a Palette instance in
+    rich/_palettes.py) to Palette.match in rich/palette.py. Enclosing names checked with enclosing.py.
+  evidence:
+    - "rich/console.py:2108 style.render( (Console._render_buffer -> Style.render, with the console's colour system)"
+    - "rich/style.py:712 attrs = self._ansi or self._make_ansi_codes(color_system) (Style.render -> Style._make_ansi_codes)"
+    - "rich/style.py:368 sgr.extend(self._color.downgrade(color_system).get_ansi_codes()) (Style._make_ansi_codes -> Color.downgrade)"
+    - "rich/style.py:375 self._ansi = \";\".join(sgr) (Style._make_ansi_codes joins the SGR parameters)"
+    - "rich/color.py:544 elif system == ColorSystem.STANDARD: (Color.downgrade, standard-colour branch)"
+    - "rich/color.py:552 color_number = STANDARD_PALETTE.match(triplet) (Color.downgrade -> Palette.match)"
+    - "rich/_palettes.py:27 STANDARD_PALETTE = Palette( (module level: the 16 reference colours are a Palette)"
+    - "rich/palette.py:71 min_index = min(range(len(self._colors)), key=get_color_distance) (Palette.match)"

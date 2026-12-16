@@ -1,0 +1,19 @@
+id: code-intel-grep-unknown-search-mode
+repo: code-intel
+class: grep-enough
+tier: control
+question: >-
+  Which function or method raises a ValueError whose message starts with
+  'Unknown search mode:'?
+answer_spec: >-
+  The single function/method containing that raise, as path:QualifiedName.
+truth:
+  items:
+    - search/hybrid.py:HybridSearch.search
+  source: hand
+  method: >-
+    Grepped the literal across the repo; one raise site. The similar
+    'Invalid search mode' text in app.py is a returned string, not a raise.
+    Enclosing name checked with enclosing.py.
+  evidence:
+    - "search/hybrid.py:96 raise ValueError(f\"Unknown search mode: {mode!r}. Must be 'hybrid', 'bm25', or 'semantic'.\") (HybridSearch.search)"

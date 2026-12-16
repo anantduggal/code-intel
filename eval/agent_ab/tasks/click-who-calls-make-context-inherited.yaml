@@ -1,0 +1,27 @@
+id: click-who-calls-make-context-inherited
+repo: click
+class: who-calls
+tier: hard
+question: Which functions or methods in the library `src/` and the `examples/` folder (not `tests/`) contain a call that
+  can run `BaseCommand.make_context` (defined in `src/click/core.py`) itself, the method defined on that class, not an override
+  of it? Count direct calls, `super()` calls, and calls on `self` or on another object where, for at least one class in
+  the repository, that call runs exactly this method.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - src/click/core.py:BaseCommand.main
+  - src/click/core.py:MultiCommand.invoke
+  - src/click/shell_completion.py:_resolve_context
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: shell_completion.py:517/:530/:541 cli/cmd.make_context; make_context is defined
+    only on BaseCommand, so every such call runs it: included.'
+  evidence:
+  - 'src/click/core.py:1081 with self.make_context(prog_name, args, **extra) as ctx: (BaseCommand.main -> BaseCommand.make_context)'
+  - src/click/core.py:1695 sub_ctx = cmd.make_context(cmd_name, args, parent=ctx) (MultiCommand.invoke -> BaseCommand.make_context)
+  - src/click/core.py:1715 sub_ctx = cmd.make_context( (MultiCommand.invoke -> BaseCommand.make_context)
+  - src/click/shell_completion.py:517 ctx = cli.make_context(prog_name, args.copy(), **ctx_args) (_resolve_context -> BaseCommand.make_context;
+    adjudicated)
+  - src/click/shell_completion.py:530 ctx = cmd.make_context(name, args, parent=ctx, resilient_parsing=True) (_resolve_context
+    -> BaseCommand.make_context; adjudicated)
+  - src/click/shell_completion.py:541 sub_ctx = cmd.make_context( (_resolve_context -> BaseCommand.make_context; adjudicated)

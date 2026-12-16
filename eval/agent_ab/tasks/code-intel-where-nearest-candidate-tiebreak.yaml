@@ -1,0 +1,31 @@
+id: code-intel-where-nearest-candidate-tiebreak
+repo: code-intel
+class: localization
+tier: hard
+question: >-
+  When the Python side of the pipeline finds several same-named candidate
+  definitions for a name it is trying to link (in import linking and in call
+  linking), it prefers the candidate whose file sits closest to the
+  importing or calling file in the directory tree, measured as the number of
+  non-shared directory components. Which functions use that closeness score to
+  choose among candidates? Leave out the helper functions that only compute the
+  score. Name exactly 3 functions (non-test code).
+answer_spec: >-
+  The 3 functions that rank or choose same-named candidates by directory
+  closeness, as path:QualifiedName.
+truth:
+  items:
+    - pipeline/import_resolver.py:_resolve_imported_name
+    - pipeline/import_resolver.py:_resolve_suffix
+    - pipeline/call_tracer.py:_resolve_tier4
+  source: hand
+  method: >-
+    Read both closeness helpers (import_resolver.py:314, call_tracer.py:771) and
+    grepped every call site in non-test code; the 4 call lines sit in these 3
+    functions (two inside lambdas, so the enclosing def counts); no TS or other
+    stage uses a closeness score; enclosing names checked with enclosing.py.
+  evidence:
+    - "pipeline/import_resolver.py:766 _directory_distance(imp.source_file, n.file_path), (_resolve_imported_name)"
+    - 'pipeline/import_resolver.py:940 best = min(candidates, key=lambda c: _directory_distance(importing_file, c.replace(".", "/"))) (_resolve_suffix)'
+    - "pipeline/call_tracer.py:746 scored = sorted(candidates, key=lambda c: _directory_distance(call.caller_file, c.file_path)) (_resolve_tier4)"
+    - "pipeline/call_tracer.py:749 if len(scored) >= 2 and _directory_distance(call.caller_file, scored[0].file_path) == _directory_distance(call.caller_file, scored[1].file_path): (_resolve_tier4)"

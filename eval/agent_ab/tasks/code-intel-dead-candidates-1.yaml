@@ -1,0 +1,28 @@
+id: code-intel-dead-candidates-1
+repo: code-intel
+class: is-dead
+tier: hard
+question: 'Which of these 5 symbols are dead code, meaning that deleting it would break or change nothing (not the program,
+  not the tests, examples or docs)? (1) `explore` in `code_intel/cli.py`; (2) `DEFAULT_MODEL` in `code_intel/synthesis/synthesizer.py`;
+  (3) `EnrichmentResult` in `code_intel/intent/models.py`; (4) `_module_to_file_candidates` in `pipeline/import_resolver.py`;
+  (5) `KuzuAdapter.find_neighbors` in `code_intel/db.py`. This repository is an application, not a library, so a public
+  name is not alive by itself: a symbol is alive only if something in the repository calls or references it (including as
+  a callback, a decorator registration, a dict or list value, a base class, or through a function-local import), or if a
+  framework, base class or protocol calls it as an override.'
+answer_spec: List only the dead ones, as path:QualifiedName. If none is dead, answer with an empty list.
+truth:
+  items:
+  - code_intel/db.py:KuzuAdapter.find_neighbors
+  - pipeline/import_resolver.py:_module_to_file_candidates
+  source: labels
+  method: 'dead: whole-repo grep -rnw finds the name only at its definition (all file types); alive: eval/labels/code-intel-dead.tsv
+    rows (tool said dead; two blind labellers said alive, kappa 1.00)'
+  evidence:
+  - 'code_intel/cli.py:explore alive: registration: code_intel/cli.py:798 (@cli.command() registers explore on the cli group;
+    cli is the console script in pyproject.toml [project.scripts])'
+  - 'code_intel/synthesis/synthesizer.py:DEFAULT_MODEL alive: in_repo_reference: code_intel/cli.py:837 (click option default;
+    also synthesizer.py:71 parameter default, mcp/tools/synthesize.py:34)'
+  - 'code_intel/intent/models.py:EnrichmentResult alive: in_repo_call: code_intel/intent/linear_enricher.py:443 (constructed
+    in enrich_with_linear_issues; also notion_enricher.py:176)'
+  - 'pipeline/import_resolver.py:300 def _module_to_file_candidates(module_path: str) -> list[str]: (dead: only occurrence)'
+  - 'code_intel/db.py:202 def find_neighbors(self, node_id: str) -> list[list[Any]]: (dead: only occurrence)'

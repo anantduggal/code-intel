@@ -1,0 +1,48 @@
+id: code-intel-impact2-kuzu-init-db
+repo: code-intel
+class: impact
+tier: hard
+question: 'If the behaviour of `KuzuAdapter.init_db` (defined in `code_intel/db.py`) changed, which functions and methods
+  in the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`) could be affected through calls,
+  up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only explicit
+  calls in the source code (a call that resolves to that function or method, including through `self.`). Do not count the
+  function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - code_intel/agent/augmentation.py:augment_tool_call
+  - code_intel/cli.py:_try_incremental_build
+  - code_intel/cli.py:build
+  - code_intel/cli.py:synthesize
+  - code_intel/explorer/app.py:create_mcp_server
+  - code_intel/explorer/app.py:create_serve_app
+  - code_intel/cli.py:serve
+  - code_intel/mcp/server.py:cli
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 2, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`). review: search/bm25.py:154 index.build()
+    is BM25Index.build, not the build command: excluded.'
+  evidence:
+  - code_intel/agent/augmentation.py:242 adapter.init_db() (augment_tool_call -> KuzuAdapter.init_db)
+  - code_intel/cli.py:393 adapter.init_db() (_try_incremental_build -> KuzuAdapter.init_db)
+  - code_intel/cli.py:525 adapter.init_db() (build -> KuzuAdapter.init_db)
+  - code_intel/cli.py:867 adapter.init_db() (synthesize -> KuzuAdapter.init_db)
+  - code_intel/explorer/app.py:518 adapter.init_db() (create_mcp_server -> KuzuAdapter.init_db)
+  - code_intel/explorer/app.py:569 _adapter.init_db() (create_serve_app -> KuzuAdapter.init_db)
+  - code_intel/cli.py:496 incremental_succeeded = _try_incremental_build( (build -> _try_incremental_build)
+  - code_intel/explorer/app.py:541 mcp = create_mcp_server(db_path, verbose) (create_serve_app -> create_mcp_server)
+  - code_intel/mcp/server.py:50 mcp = create_mcp_server(db_path, verbose=verbose) (cli -> create_mcp_server)
+  - code_intel/cli.py:794 app = create_serve_app(db_path, verbose=verbose) (serve -> create_serve_app)
+  levels:
+    code_intel/agent/augmentation.py:augment_tool_call: 1
+    code_intel/cli.py:_try_incremental_build: 1
+    code_intel/cli.py:build: 1
+    code_intel/cli.py:synthesize: 1
+    code_intel/explorer/app.py:create_mcp_server: 1
+    code_intel/explorer/app.py:create_serve_app: 1
+    code_intel/mcp/server.py:cli: 2
+    code_intel/cli.py:serve: 2
+scoring:
+  metric: f1_at_k
+  k: 10

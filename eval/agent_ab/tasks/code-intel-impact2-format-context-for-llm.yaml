@@ -1,0 +1,38 @@
+id: code-intel-impact2-format-context-for-llm
+repo: code-intel
+class: impact
+tier: hard
+question: 'If the behaviour of `format_context_for_llm` (defined in `code_intel/synthesis/prompts.py`) changed, which functions
+  and methods in the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`) could be affected through
+  calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only
+  explicit calls in the source code (a call that resolves to that function or method, including through `self.`). Do not
+  count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - code_intel/cli.py:synthesize
+  - code_intel/synthesis/synthesizer.py:synthesize_feature
+  - code_intel/mcp/tools/synthesize.py:register_synthesize_tool.synthesize_feature_tool
+  - code_intel/synthesis/synthesizer.py:synthesize_parallel._synth
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 2, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`). review list empty.'
+  evidence:
+  - code_intel/cli.py:896 estimated_tokens = len(format_context_for_llm(ctx)) // 4 (synthesize -> format_context_for_llm)
+  - code_intel/synthesis/synthesizer.py:103 context_text = format_context_for_llm(ctx) (synthesize_feature -> format_context_for_llm)
+  - code_intel/synthesis/synthesizer.py:111 context_text = format_context_for_llm(ctx) (synthesize_feature -> format_context_for_llm)
+  - code_intel/synthesis/synthesizer.py:117 context_text = format_context_for_llm(ctx) (synthesize_feature -> format_context_for_llm)
+  - code_intel/cli.py:910 result = synthesize_feature(ctx, model) (synthesize -> synthesize_feature)
+  - code_intel/mcp/tools/synthesize.py:66 result = synthesize_feature(ctx, model) (register_synthesize_tool.synthesize_feature_tool
+    -> synthesize_feature)
+  - code_intel/synthesis/synthesizer.py:261 return chunk, synthesize_feature(chunk, model, client) (synthesize_parallel._synth
+    -> synthesize_feature)
+  levels:
+    code_intel/cli.py:synthesize: 1
+    code_intel/synthesis/synthesizer.py:synthesize_feature: 1
+    code_intel/mcp/tools/synthesize.py:register_synthesize_tool.synthesize_feature_tool: 2
+    code_intel/synthesis/synthesizer.py:synthesize_parallel._synth: 2
+scoring:
+  metric: f1_at_k
+  k: 10

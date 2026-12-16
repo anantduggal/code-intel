@@ -1,0 +1,37 @@
+id: code-intel-trace-diff-impact-to-process-query
+repo: code-intel
+class: trace-flow
+tier: hard
+question: >-
+  Trace a direct call chain for the `diff_impact` MCP tool. Start at the tool's
+  handler function (the `diff_impact` function defined inside the
+  tool-registration function in code_intel/explorer/app.py). Scenario: the git
+  diff maps to at least one changed graph symbol, and the blast-radius walk finds
+  at least one affected caller (with no scope filter, so none are dropped).
+  End at the database-adapter method that executes the single batched
+  Cypher which looks up which detected processes the affected symbols (across all
+  impact tiers) belong to. List every frame on that chain in call order, both
+  ends included.
+answer_spec: >-
+  The ordered frames from the diff_impact tool handler to the DB-adapter method
+  that executes the batched process-membership Cypher, as path:QualifiedName.
+truth:
+  items:
+    - code_intel/explorer/app.py:register_tools.diff_impact
+    - code_intel/mcp/tools/diff_impact.py:format_diff_impact
+    - code_intel/mcp/tools/impact.py:_batch_process_lookup
+    - code_intel/mcp/tools/impact.py:_batch_query_processes
+    - code_intel/db.py:KuzuAdapter.query
+  source: hand
+  method: >-
+    Read app.py, diff_impact.py, impact.py and db.py; followed each call by hand
+    (diff_impact.py imports _batch_process_lookup from impact.py; adapter is a
+    KuzuAdapter); _batch_query_processes returns early without a DB call when
+    no affected symbols exist (impact.py:224-225), hence the scenario; enclosing
+    names checked with enclosing.py.
+  evidence:
+    - "code_intel/explorer/app.py:349 return format_diff_impact( (register_tools.diff_impact)"
+    - "code_intel/mcp/tools/diff_impact.py:202 tier_processes = _batch_process_lookup(adapter, merged_tiers) (format_diff_impact)"
+    - "code_intel/mcp/tools/impact.py:367 sym_to_procs = _batch_query_processes(adapter, all_symbol_ids) (_batch_process_lookup)"
+    - "code_intel/mcp/tools/impact.py:226 rows = adapter.query( (_batch_query_processes)"
+    - "code_intel/db.py:185 result = conn.execute(cypher, parameters or {}) (KuzuAdapter.query)"

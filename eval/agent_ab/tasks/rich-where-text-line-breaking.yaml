@@ -1,0 +1,32 @@
+id: rich-where-text-line-breaking
+repo: rich
+class: localization
+tier: hard
+question: >-
+  When a `Text` object is printed into a width narrower than its lines, Rich breaks long lines at word boundaries so
+  every piece fits. Where is that implemented? Name exactly four things: (1) the `Text` method that lays the whole
+  text out as a list of lines no wider than the given width (honouring justify and overflow); (2) the function that,
+  for one line of plain text, computes the character offsets at which the line must be broken; (3) the function that
+  cuts a single word that is wider than the whole available width into pieces that each fit (used when overflow is
+  "fold"); (4) the `Text` method that cuts one line into separate `Text` objects at a list of character offsets.
+answer_spec: >-
+  Exactly four items, as `path:QualifiedName`.
+truth:
+  items:
+    - rich/text.py:Text.wrap
+    - rich/_wrap.py:divide_line
+    - rich/cells.py:chop_cells
+    - rich/text.py:Text.divide
+  source: hand
+  method: >-
+    read Text.wrap in rich/text.py and followed its calls into rich/_wrap.py (divide_line) and from there into
+    rich/cells.py (chop_cells, fold branch); Text.divide is the method Text.wrap calls with the offsets. Enclosing
+    names checked with enclosing.py.
+  evidence:
+    - "rich/text.py:1202 def wrap( (Text.wrap)"
+    - "rich/text.py:1237 offsets = divide_line(str(line), width, fold=wrap_overflow == \"fold\") (Text.wrap -> divide_line)"
+    - "rich/text.py:1238 new_lines = line.divide(offsets) (Text.wrap -> Text.divide)"
+    - "rich/_wrap.py:26 def divide_line(text: str, width: int, fold: bool = True) -> list[int]: (divide_line)"
+    - "rich/_wrap.py:59 folded_word = chop_cells(word, width=width) (divide_line -> chop_cells, fold branch)"
+    - "rich/cells.py:155 char_doesnt_fit = total_width + cell_width > width (chop_cells)"
+    - "rich/text.py:1123 divide_offsets = [0, *_offsets, text_length] (Text.divide)"

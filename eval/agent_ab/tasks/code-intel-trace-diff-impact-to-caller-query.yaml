@@ -1,0 +1,34 @@
+id: code-intel-trace-diff-impact-to-caller-query
+repo: code-intel
+class: trace-flow
+tier: hard
+question: >-
+  Trace a direct call chain for the `diff_impact` MCP tool. Start at the tool's
+  handler function (the `diff_impact` function defined inside the
+  tool-registration function in code_intel/explorer/app.py). Scenario: the git
+  diff maps to between 1 and 25 changed graph symbols, so no capping or
+  caller-count ranking happens. End at the database-adapter method that actually
+  executes the Cypher which fetches the direct callers of the current frontier
+  during the breadth-first walk over reverse call edges. List every frame on that
+  chain in call order, both ends included.
+answer_spec: >-
+  The ordered frames from the diff_impact tool handler to the DB-adapter method
+  that executes the batched direct-callers Cypher, as path:QualifiedName.
+truth:
+  items:
+    - code_intel/explorer/app.py:register_tools.diff_impact
+    - code_intel/mcp/tools/diff_impact.py:format_diff_impact
+    - code_intel/mcp/tools/impact.py:_batch_bfs
+    - code_intel/mcp/tools/impact.py:_batch_query_callers
+    - code_intel/db.py:KuzuAdapter.query
+  source: hand
+  method: >-
+    Read app.py, diff_impact.py, impact.py and db.py; followed each call by hand
+    (diff_impact.py imports _batch_bfs from impact.py; adapter is a KuzuAdapter);
+    enclosing names checked with enclosing.py.
+  evidence:
+    - "code_intel/explorer/app.py:349 return format_diff_impact( (register_tools.diff_impact)"
+    - 'code_intel/mcp/tools/diff_impact.py:192 per_symbol_tiers[sym["id"]] = _batch_bfs(adapter, sym["id"], max_depth) (format_diff_impact)'
+    - "code_intel/mcp/tools/impact.py:275 callers = _batch_query_callers(adapter, list(current_level)) (_batch_bfs)"
+    - "code_intel/mcp/tools/impact.py:193 rows = adapter.query( (_batch_query_callers)"
+    - "code_intel/db.py:185 result = conn.execute(cypher, parameters or {}) (KuzuAdapter.query)"

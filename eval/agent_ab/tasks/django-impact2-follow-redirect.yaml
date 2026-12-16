@@ -1,0 +1,78 @@
+id: django-impact2-follow-redirect
+repo: django
+class: impact
+tier: hard
+question: 'If the behaviour of `ClientMixin._follow_redirect` (defined in `django/test/client.py`) changed, which functions
+  and methods in the `django/` package (not `tests/` or `docs/`) could be affected through calls, up to two levels: the
+  ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call that resolves to that function or method, including through `self.` on a subclass). Do not count the function
+  itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - django/test/client.py:Client._handle_redirects
+  - django/test/client.py:AsyncClient._ahandle_redirects
+  - django/test/client.py:Client.delete
+  - django/test/client.py:Client.get
+  - django/test/client.py:Client.head
+  - django/test/client.py:Client.options
+  - django/test/client.py:Client.patch
+  - django/test/client.py:Client.post
+  - django/test/client.py:Client.put
+  - django/test/client.py:Client.trace
+  - django/test/client.py:AsyncClient.delete
+  - django/test/client.py:AsyncClient.get
+  - django/test/client.py:AsyncClient.head
+  - django/test/client.py:AsyncClient.options
+  - django/test/client.py:AsyncClient.patch
+  - django/test/client.py:AsyncClient.post
+  - django/test/client.py:AsyncClient.put
+  - django/test/client.py:AsyncClient.trace
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact, pyright 1.1.408) plus adjudication. Pyright flags none
+    of these calls: they all pass **extra, so a missing keyword-only argument cannot be proven. Every site is a self call
+    of a name defined once in the repo, made from a subclass of ClientMixin (Client, AsyncClient), so each runs the target:
+    level 1 = the two redirect handlers; level 2 = the 16 HTTP-verb methods that call them.'
+  evidence:
+  - django/test/client.py:1389 response = self._follow_redirect( (Client._handle_redirects -> ClientMixin._follow_redirect;
+    adjudicated)
+  - django/test/client.py:1746 response = await self._follow_redirect( (AsyncClient._ahandle_redirects -> ClientMixin._follow_redirect;
+    adjudicated)
+  - django/test/client.py:1138 response = self._handle_redirects( (Client.get -> Client._handle_redirects)
+  - django/test/client.py:1168 response = self._handle_redirects( (Client.post -> Client._handle_redirects)
+  - django/test/client.py:1201 response = self._handle_redirects( (Client.head -> Client._handle_redirects)
+  - django/test/client.py:1231 response = self._handle_redirects( (Client.options -> Client._handle_redirects)
+  - django/test/client.py:1266 response = self._handle_redirects( (Client.put -> Client._handle_redirects)
+  - django/test/client.py:1301 response = self._handle_redirects( (Client.patch -> Client._handle_redirects)
+  - django/test/client.py:1336 response = self._handle_redirects( (Client.delete -> Client._handle_redirects)
+  - django/test/client.py:1369 response = self._handle_redirects( (Client.trace -> Client._handle_redirects)
+  - django/test/client.py:1495 response = await self._ahandle_redirects( (AsyncClient.get -> AsyncClient._ahandle_redirects)
+  - django/test/client.py:1525 response = await self._ahandle_redirects( (AsyncClient.post -> AsyncClient._ahandle_redirects)
+  - django/test/client.py:1558 response = await self._ahandle_redirects( (AsyncClient.head -> AsyncClient._ahandle_redirects)
+  - django/test/client.py:1588 response = await self._ahandle_redirects( (AsyncClient.options -> AsyncClient._ahandle_redirects)
+  - django/test/client.py:1623 response = await self._ahandle_redirects( (AsyncClient.put -> AsyncClient._ahandle_redirects)
+  - django/test/client.py:1658 response = await self._ahandle_redirects( (AsyncClient.patch -> AsyncClient._ahandle_redirects)
+  - django/test/client.py:1693 response = await self._ahandle_redirects( (AsyncClient.delete -> AsyncClient._ahandle_redirects)
+  - django/test/client.py:1726 response = await self._ahandle_redirects( (AsyncClient.trace -> AsyncClient._ahandle_redirects)
+  levels:
+    django/test/client.py:Client._handle_redirects: 1
+    django/test/client.py:AsyncClient._ahandle_redirects: 1
+    django/test/client.py:Client.delete: 2
+    django/test/client.py:Client.get: 2
+    django/test/client.py:Client.head: 2
+    django/test/client.py:Client.options: 2
+    django/test/client.py:Client.patch: 2
+    django/test/client.py:Client.post: 2
+    django/test/client.py:Client.put: 2
+    django/test/client.py:Client.trace: 2
+    django/test/client.py:AsyncClient.delete: 2
+    django/test/client.py:AsyncClient.get: 2
+    django/test/client.py:AsyncClient.head: 2
+    django/test/client.py:AsyncClient.options: 2
+    django/test/client.py:AsyncClient.patch: 2
+    django/test/client.py:AsyncClient.post: 2
+    django/test/client.py:AsyncClient.put: 2
+    django/test/client.py:AsyncClient.trace: 2

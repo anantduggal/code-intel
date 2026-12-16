@@ -1,0 +1,34 @@
+id: code-intel-where-python-import-extraction
+repo: code-intel
+class: localization
+tier: hard
+question: >-
+  The pipeline pulls a Python file's import statements (plain imports and
+  from-imports, including ones nested in type-checking-only `if` guards and in
+  `try` bodies) out of the tree-sitter syntax tree in two independent places.
+  One runs while the file is first parsed and caches the result on the file's
+  graph node. The other re-reads and re-parses the file from disk when that
+  cache is missing. Name exactly 2 functions: the top-level routine of each
+  path that walks the module's top-level statements. Do not list their
+  per-statement helpers, the pipeline-stage entry points that call them, or the
+  routine that rebuilds import objects from the cached data.
+answer_spec: >-
+  The 2 top-level Python import-collecting routines (cache-at-parse path and
+  re-read-from-disk path), as path:QualifiedName.
+truth:
+  items:
+    - pipeline/parser.py:_extract_import_metadata
+    - pipeline/import_resolver.py:_extract_imports_from_file
+  source: hand
+  method: >-
+    Read parser.py and import_resolver.py. parse_repo calls the first and caches
+    it under node.metadata["py_imports"]; resolve_imports calls the second only
+    when that key is missing. Grep for import_statement/import_from_statement
+    shows that the only other Python routines touching imports
+    (_parse_init_exports, _follow_reexport) handle top-level from-imports of
+    __init__.py only. Enclosing names checked with enclosing.py.
+  evidence:
+    - "pipeline/parser.py:98 py_imports = _extract_import_metadata(tree, file_path) (parse_repo)"
+    - 'pipeline/parser.py:526 elif child.type == "if_statement" and _is_type_checking_guard(child): (_extract_import_metadata)'
+    - "pipeline/import_resolver.py:97 imports = _extract_imports_from_file(node.file_path, repo_path) (resolve_imports)"
+    - 'pipeline/import_resolver.py:382 elif child.type == "if_statement" and _is_type_checking_block(child): (_extract_imports_from_file)'

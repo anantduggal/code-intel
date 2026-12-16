@@ -1,0 +1,23 @@
+id: rich-who-calls-live-stop
+repo: rich
+class: who-calls
+tier: hard
+question: Which functions or methods in the library package `rich/` (not `tests/`, `examples/`, `benchmarks/` or `docs/`)
+  call `Live.stop` (defined in `rich/live.py`) directly? Only calls that run this method count, not calls of other functions
+  or methods that happen to share its name.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - rich/live.py:Live.__exit__
+  - rich/live.py:Live.start
+  - rich/progress.py:Progress.stop
+  - rich/status.py:Status.stop
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: live.py:143 is _RefreshThread.stop; progress.py:304 and :1191 are Progress.stop;
+    status.py:106 is Status.stop: excluded.'
+  evidence:
+  - rich/live.py:128 self.stop() (Live.start -> Live.stop)
+  - rich/live.py:175 self.stop() (Live.__exit__ -> Live.stop)
+  - rich/progress.py:1177 self.live.stop() (Progress.stop -> Live.stop)
+  - rich/status.py:91 self._live.stop() (Status.stop -> Live.stop)

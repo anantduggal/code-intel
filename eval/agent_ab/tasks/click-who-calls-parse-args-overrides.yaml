@@ -1,0 +1,22 @@
+id: click-who-calls-parse-args-overrides
+repo: click
+class: who-calls
+tier: hard
+question: Which functions or methods in the library `src/` contain a call that can run `Command.parse_args` (defined in
+  `src/click/core.py`) itself, the method defined on that class, not an override of it? Count direct calls, `super()` calls,
+  and calls on `self` or on another object where, for at least one class in the repository, that call runs exactly this
+  method.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - src/click/core.py:MultiCommand.parse_args
+  - src/click/core.py:BaseCommand.make_context
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: core.py:949 self.parse_args in BaseCommand.make_context runs Command.parse_args
+    when self is a plain Command: included; core.py:1754 self.parse_args in MultiCommand.resolve_command runs the MultiCommand
+    override (no subclass of MultiCommand restores Command''s): excluded; core.py:1414 parser.parse_args is OptionParser.parse_args:
+    excluded.'
+  evidence:
+  - src/click/core.py:1653 rest = super().parse_args(ctx, args) (MultiCommand.parse_args -> Command.parse_args)
+  - src/click/core.py:949 self.parse_args(ctx, args) (BaseCommand.make_context -> Command.parse_args; adjudicated)

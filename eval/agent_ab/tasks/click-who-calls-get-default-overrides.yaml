@@ -1,0 +1,24 @@
+id: click-who-calls-get-default-overrides
+repo: click
+class: who-calls
+tier: hard
+question: Which functions or methods in the library `src/` contain a call that can run `Parameter.get_default` (defined
+  in `src/click/core.py`) itself, the method defined on that class, not an override of it? Count direct calls, `super()`
+  calls, and calls on `self` or on another object where, for at least one class in the repository, that call runs exactly
+  this method.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - src/click/core.py:Option.get_default
+  - src/click/core.py:Parameter.consume_value
+  - src/click/core.py:Context.invoke
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: core.py:2873 super().get_default in Option.get_default: included; :2293 self.get_default
+    in Parameter.consume_value runs it for an Argument (Argument does not override get_default): included; :777 param.get_default
+    in Context.invoke, param from other_cmd.params, runs it for an Argument: included; :2884 and :2792 are self.get_default
+    inside Option methods, which run Option.get_default: excluded.'
+  evidence:
+  - src/click/core.py:2873 return super().get_default(ctx, call=call) (Option.get_default -> Parameter.get_default; adjudicated)
+  - src/click/core.py:2293 value = self.get_default(ctx) (Parameter.consume_value -> Parameter.get_default; adjudicated)
+  - src/click/core.py:777 ctx, param.get_default(ctx) (Context.invoke -> Parameter.get_default; adjudicated)

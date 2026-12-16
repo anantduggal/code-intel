@@ -1,0 +1,40 @@
+id: rich-trace-table-print-to-cell-measure
+repo: rich
+class: trace-flow
+tier: hard
+question: >-
+  Trace the call chain from `Console.print` (in `rich/console.py`), called with a single `Table` object (from
+  `rich/table.py`) and no `style` argument, to the first time the width of one of the table's cells is measured. The
+  table was created with default options, so cells get the default (0, 1) padding, and it has at least one column
+  added without a fixed width. Stop at the width-measuring method of the object that the table hands to the generic
+  measurement function for that cell; do not continue into the measurement of the cell's own content. List every
+  function or method on the chain, both ends included, in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only frames on the direct chain,
+  not helpers that are called and return before the chain continues (for example the cell generator). Name the
+  concrete class whose method actually runs.
+truth:
+  items:
+    - rich/console.py:Console.print
+    - rich/console.py:Console.render
+    - rich/table.py:Table.__rich_console__
+    - rich/table.py:Table._calculate_column_widths
+    - rich/table.py:Table._measure_column
+    - rich/measure.py:Measurement.get
+    - rich/padding.py:Padding.__rich_measure__
+  source: hand
+  method: >-
+    read Console.print/render, Table.__rich_console__, _calculate_column_widths, _measure_column and _get_cells,
+    Measurement.get and Padding; with non-zero padding _get_cells wraps every cell in Padding, so Measurement.get
+    looks up __rich_measure__ on a Padding instance. Enclosing names checked with enclosing.py.
+  evidence:
+    - "rich/console.py:1705 extend(render(renderable, render_options)) (Console.print -> Console.render, render is self.render and no style given)"
+    - "rich/console.py:1306 render_iterable = renderable.__rich_console__(self, _options) (Console.render -> Table.__rich_console__, iterated at :1326)"
+    - "rich/table.py:488 widths = self._calculate_column_widths( (Table.__rich_console__ -> Table._calculate_column_widths)"
+    - "rich/table.py:530 self._measure_column(console, options, column) for column in columns (Table._calculate_column_widths -> Table._measure_column)"
+    - "rich/table.py:731 get_render_width = Measurement.get (Table._measure_column binds Measurement.get)"
+    - "rich/table.py:733 _min, _max = get_render_width(console, options, cell.renderable) (Table._measure_column -> Measurement.get)"
+    - "rich/table.py:688 _Padding(renderable, get_padding(first, last)), (Table._get_cells wraps each cell in Padding when padding is non-zero)"
+    - "rich/measure.py:106 ] = getattr(renderable, \"__rich_measure__\", None) (Measurement.get looks up the measuring method on the Padding)"
+    - "rich/measure.py:109 get_console_width(console, options) (Measurement.get -> Padding.__rich_measure__)"
+    - "rich/padding.py:132 measure_min, measure_max = Measurement.get(console, options, self.renderable) (Padding.__rich_measure__, end point)"

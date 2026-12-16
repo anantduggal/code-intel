@@ -1,0 +1,34 @@
+id: code-intel-impact2-batch-process-lookup
+repo: code-intel
+class: impact
+tier: hard
+question: 'If the behaviour of `_batch_process_lookup` (defined in `code_intel/mcp/tools/impact.py`) changed, which functions
+  and methods in the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`) could be affected through
+  calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only
+  explicit calls in the source code (a call that resolves to that function or method, including through `self.`). Do not
+  count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - code_intel/mcp/tools/diff_impact.py:format_diff_impact
+  - code_intel/mcp/tools/impact.py:format_impact
+  - code_intel/explorer/app.py:register_tools.diff_impact
+  - code_intel/explorer/app.py:register_tools.impact
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 2, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`). review list empty.'
+  evidence:
+  - code_intel/mcp/tools/diff_impact.py:202 tier_processes = _batch_process_lookup(adapter, merged_tiers) (format_diff_impact
+    -> _batch_process_lookup)
+  - code_intel/mcp/tools/impact.py:83 tier_processes = _batch_process_lookup(adapter, tiers) (format_impact -> _batch_process_lookup)
+  - code_intel/explorer/app.py:349 return format_diff_impact( (register_tools.diff_impact -> format_diff_impact)
+  - code_intel/explorer/app.py:302 return format_impact( (register_tools.impact -> format_impact)
+  levels:
+    code_intel/mcp/tools/diff_impact.py:format_diff_impact: 1
+    code_intel/mcp/tools/impact.py:format_impact: 1
+    code_intel/explorer/app.py:register_tools.diff_impact: 2
+    code_intel/explorer/app.py:register_tools.impact: 2
+scoring:
+  metric: f1_at_k
+  k: 10

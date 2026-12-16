@@ -1,0 +1,24 @@
+id: code-intel-dead-candidates-2
+repo: code-intel
+class: is-dead
+tier: hard
+question: 'Which of these 4 symbols are dead code, meaning that deleting it would break or change nothing (not the program,
+  not the tests, examples or docs)? (1) `group_by_process` in `search/hybrid.py`; (2) `KuzuAdapter._sanity_check` in `code_intel/db.py`;
+  (3) `PY_LANGUAGE` in `pipeline/parser.py`; (4) `AssembledContext` in `code_intel/synthesis/assembler.py`. This repository
+  is an application, not a library, so a public name is not alive by itself: a symbol is alive only if something in the
+  repository calls or references it (including as a callback, a decorator registration, a dict or list value, a base class,
+  or through a function-local import), or if a framework, base class or protocol calls it as an override.'
+answer_spec: List only the dead ones, as path:QualifiedName. If none is dead, answer with an empty list.
+truth:
+  items:
+  - code_intel/db.py:KuzuAdapter._sanity_check
+  - search/hybrid.py:group_by_process
+  source: labels
+  method: 'dead: whole-repo grep -rnw finds the name only at its definition (all file types); alive: eval/labels/code-intel-dead.tsv
+    rows (tool said dead; two blind labellers said alive, kappa 1.00)'
+  evidence:
+  - 'search/hybrid.py:162 def group_by_process( (dead: only occurrence)'
+  - 'code_intel/db.py:354 def _sanity_check(self, graph: KnowledgeGraph) -> bool: (dead: only occurrence)'
+  - 'pipeline/parser.py:PY_LANGUAGE alive: in_repo_reference: pipeline/parser.py:56 (Parser(PY_LANGUAGE) in parse_repo)'
+  - 'code_intel/synthesis/assembler.py:AssembledContext alive: in_repo_call: code_intel/synthesis/assembler.py:139 (constructed
+    in assemble_context; also assembler.py:621)'

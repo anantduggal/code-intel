@@ -1,0 +1,25 @@
+id: code-intel-dead-candidates-3
+repo: code-intel
+class: is-dead
+tier: hard
+question: 'Which of these 4 symbols are dead code, meaning that deleting it would break or change nothing (not the program,
+  not the tests, examples or docs)? (1) `INCREMENTAL_COMMIT_THRESHOLD` in `code_intel/cli.py`; (2) `_write_state_file` in
+  `code_intel/synthesis/assembler.py`; (3) `KuzuAdapter.delta_load` in `code_intel/db.py`; (4) `_try_attachments_lookup`
+  in `code_intel/intent/linear_enricher.py`. This repository is an application, not a library, so a public name is not alive
+  by itself: a symbol is alive only if something in the repository calls or references it (including as a callback, a decorator
+  registration, a dict or list value, a base class, or through a function-local import), or if a framework, base class or
+  protocol calls it as an override.'
+answer_spec: List only the dead ones, as path:QualifiedName. If none is dead, answer with an empty list.
+truth:
+  items:
+  - code_intel/db.py:KuzuAdapter.delta_load
+  - code_intel/synthesis/assembler.py:_write_state_file
+  source: labels
+  method: 'dead: whole-repo grep -rnw finds the name only at its definition (all file types); alive: eval/labels/code-intel-dead.tsv
+    rows (tool said dead; two blind labellers said alive, kappa 1.00)'
+  evidence:
+  - 'code_intel/cli.py:INCREMENTAL_COMMIT_THRESHOLD alive: in_repo_reference: code_intel/cli.py:244 (read in _try_incremental_build)'
+  - 'code_intel/synthesis/assembler.py:301 def _write_state_file(repo_path: Path, timestamp: str (dead: only occurrence)'
+  - 'code_intel/db.py:242 def delta_load(self, delta: GraphDelta, graph: KnowledgeGraph) -> (dead: only occurrence)'
+  - 'code_intel/intent/linear_enricher.py:_try_attachments_lookup alive: in_repo_call: code_intel/intent/linear_enricher.py:289
+    (in _find_linear_issue_for_pr, called at linear_enricher.py:505)'

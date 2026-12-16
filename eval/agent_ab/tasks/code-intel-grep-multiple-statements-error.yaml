@@ -1,0 +1,20 @@
+id: code-intel-grep-multiple-statements-error
+repo: code-intel
+class: grep-enough
+tier: control
+question: >-
+  Which functions or methods raise a TypeError whose message starts with
+  'Multiple statements not supported'?
+answer_spec: >-
+  Every function/method containing such a raise, as path:QualifiedName.
+truth:
+  items:
+    - code_intel/db.py:KuzuAdapter.query
+    - code_intel/db.py:KuzuAdapter.query_read_only
+  source: hand
+  method: >-
+    Grepped the literal across the repo; exactly two raise sites, both in
+    db.py. Enclosing names checked with enclosing.py.
+  evidence:
+    - 'code_intel/db.py:187 raise TypeError("Multiple statements not supported; pass a single Cypher query.") (KuzuAdapter.query)'
+    - 'code_intel/db.py:232 raise TypeError("Multiple statements not supported.") (KuzuAdapter.query_read_only)'

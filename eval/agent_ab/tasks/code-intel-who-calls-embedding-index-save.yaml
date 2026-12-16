@@ -1,0 +1,19 @@
+id: code-intel-who-calls-embedding-index-save
+repo: code-intel
+class: who-calls
+tier: hard
+question: Which functions or methods in the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`)
+  call `EmbeddingIndex.save` (defined in `search/embeddings.py`) directly? Only calls that run this method count, not calls
+  of other functions or methods that happen to share its name.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - code_intel/cli.py:_try_incremental_build
+  - code_intel/cli.py:build
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: the 10 other .save( sites are BM25Index.save (bm25), BuildManifest.save (manifest_out),
+    EnrichmentState.save (enrichment_state, state), _EmbeddingCache.save (updated_cache) and numpy np.save: excluded.'
+  evidence:
+  - code_intel/cli.py:429 embedding.save(output_dir / "embedding_index") (_try_incremental_build -> EmbeddingIndex.save)
+  - code_intel/cli.py:636 embedding.save(output_dir / "embedding_index") (build -> EmbeddingIndex.save)

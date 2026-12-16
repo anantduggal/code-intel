@@ -1,0 +1,52 @@
+id: code-intel-impact2-init-genai-client
+repo: code-intel
+class: impact
+tier: hard
+question: 'If the behaviour of `_init_genai_client` (defined in `search/embeddings.py`) changed, which functions and methods
+  in the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`) could be affected through calls,
+  up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only explicit
+  calls in the source code (a call that resolves to that function or method, including through `self.`). Do not count the
+  function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - code_intel/explorer/app.py:register_tools
+  - search/embeddings.py:build_embedding_index
+  - search/embeddings.py:embed_query
+  - code_intel/cli.py:_try_incremental_build
+  - code_intel/cli.py:build
+  - code_intel/explorer/app.py:create_mcp_server
+  - search/embeddings.py:make_cached_embed_query._cached
+  - search/hybrid.py:HybridSearch._search_hybrid
+  - search/hybrid.py:HybridSearch._search_semantic
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 2, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`). review list empty.'
+  evidence:
+  - code_intel/explorer/app.py:171 genai_client = _init_genai_client() (register_tools -> _init_genai_client)
+  - search/embeddings.py:266 client = _init_genai_client() (build_embedding_index -> _init_genai_client)
+  - search/embeddings.py:342 client = _init_genai_client() (embed_query -> _init_genai_client)
+  - code_intel/explorer/app.py:527 register_tools(mcp, adapter, repo_path=repo_path, db_path=db_path) (create_mcp_server
+    -> register_tools)
+  - code_intel/cli.py:428 embedding = build_embedding_index(existing_text_reprs, cache_dir=output_dir) (_try_incremental_build
+    -> build_embedding_index)
+  - code_intel/cli.py:635 embedding = build_embedding_index(text_reprs, cache_dir=output_dir) (build -> build_embedding_index)
+  - search/embeddings.py:358 return embed_query(query, client=client) (make_cached_embed_query._cached -> embed_query)
+  - search/hybrid.py:114 query_emb = self.embed_fn(query) if self.embed_fn is not None else embed_query(query, client=self.cl
+    (HybridSearch._search_semantic -> embed_query)
+  - search/hybrid.py:130 query_emb = self.embed_fn(query) if self.embed_fn is not None else embed_query(query, client=self.cl
+    (HybridSearch._search_hybrid -> embed_query)
+  levels:
+    code_intel/explorer/app.py:register_tools: 1
+    search/embeddings.py:build_embedding_index: 1
+    search/embeddings.py:embed_query: 1
+    code_intel/explorer/app.py:create_mcp_server: 2
+    code_intel/cli.py:_try_incremental_build: 2
+    code_intel/cli.py:build: 2
+    search/embeddings.py:make_cached_embed_query._cached: 2
+    search/hybrid.py:HybridSearch._search_semantic: 2
+    search/hybrid.py:HybridSearch._search_hybrid: 2
+scoring:
+  metric: f1_at_k
+  k: 10

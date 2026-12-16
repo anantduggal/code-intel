@@ -188,3 +188,22 @@ def test_parse_stream_records_turn_one_prompt_size():
              for m, c, r in (("a", 100, 900), ("a", 100, 900), ("b", 50, 1000))]
     p = run.parse_stream(lines)
     assert p["first_turn_in"] == 1002 and p["n_requests"] == 2 and p["per_request_in"] == [1002, 1052]
+
+
+def test_check_tasks_catches_bad_evidence(tmp_path):
+    import check_tasks
+
+    (tmp_path / "src" / "shop").mkdir(parents=True)
+    (tmp_path / "src" / "shop" / "cart.py").write_text(
+        "class Cart:\n    def total(self):\n        return self.subtotal()\n\n    def subtotal(self):\n        return 0\n")
+    good = {"id": "t", "class": "who-calls", "question": "Who calls subtotal?",
+            "truth": {"items": ["src/shop/cart.py:Cart.total"],
+                      "evidence": ["src/shop/cart.py:3 return self.subtotal() (Cart.total)"]}}
+    assert check_tasks.check(good, tmp_path) == ([], [])
+    bad_line = {**good, "truth": {**good["truth"], "evidence": ["src/shop/cart.py:6 return self.subtotal() (Cart.total)"]}}
+    errs, _ = check_tasks.check(bad_line, tmp_path)
+    assert any("does not match" in e for e in errs) and any("without evidence" in e for e in errs)
+    not_a_def = {**good, "truth": {**good["truth"], "items": ["src/shop/cart.py:Cart.missing"]}}
+    assert any("not a def" in e for e in check_tasks.check(not_a_def, tmp_path)[0])
+    leak = {**good, "class": "localization", "question": "Where is total computed?"}
+    assert any("names an answer" in w for w in check_tasks.check(leak, tmp_path)[1])

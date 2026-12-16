@@ -1,0 +1,42 @@
+id: rich-impact2-loop-first
+repo: rich
+class: impact
+tier: hard
+question: 'If the behaviour of `loop_first` (defined in `rich/_loop.py`) changed, which functions and methods in the library
+  package `rich/` (not `tests/`, `examples/`, `benchmarks/` or `docs/`) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call that resolves to that function or method, including through `self.`). Do not count the function itself. Rich''s
+  rendering protocol does not count as a call: `Console.render` invoking some renderable''s `__rich_console__` is not a
+  caller of that method here.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - rich/markdown.py:ListItem.render_bullet
+  - rich/markdown.py:ListItem.render_number
+  - rich/syntax.py:Syntax._get_syntax
+  - rich/tree.py:Tree.__rich_console__
+  - rich/markdown.py:ListElement.__rich_console__
+  - rich/syntax.py:Syntax.__rich_console__
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 2, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the library package `rich/` (not `tests/`, `examples/`, `benchmarks/` or `docs/`). review: Console.render -> Tree.__rich_console__
+    (protocol dispatch, out of scope by the question): excluded.'
+  evidence:
+  - 'rich/markdown.py:382 for first, line in loop_first(lines): (ListItem.render_bullet -> loop_first)'
+  - 'rich/markdown.py:398 for first, line in loop_first(lines): (ListItem.render_number -> loop_first)'
+  - 'rich/syntax.py:750 for first, wrapped_line in loop_first(wrapped_lines): (Syntax._get_syntax -> loop_first)'
+  - 'rich/tree.py:150 for first, line in loop_first(renderable_lines): (Tree.__rich_console__ -> loop_first)'
+  - rich/markdown.py:352 yield from item.render_bullet(console, options) (ListElement.__rich_console__ -> ListItem.render_bullet)
+  - rich/markdown.py:357 yield from item.render_number( (ListElement.__rich_console__ -> ListItem.render_number)
+  - rich/syntax.py:628 segments = Segments(self._get_syntax(console, options)) (Syntax.__rich_console__ -> Syntax._get_syntax)
+  levels:
+    rich/markdown.py:ListItem.render_bullet: 1
+    rich/markdown.py:ListItem.render_number: 1
+    rich/syntax.py:Syntax._get_syntax: 1
+    rich/tree.py:Tree.__rich_console__: 1
+    rich/markdown.py:ListElement.__rich_console__: 2
+    rich/syntax.py:Syntax.__rich_console__: 2
+scoring:
+  metric: f1_at_k
+  k: 10

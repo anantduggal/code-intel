@@ -1,0 +1,36 @@
+id: code-intel-impact2-check-staleness
+repo: code-intel
+class: impact
+tier: hard
+question: 'If the behaviour of `check_staleness` (defined in `code_intel/mcp/staleness.py`) changed, which functions and
+  methods in the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`) could be affected through
+  calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only
+  explicit calls in the source code (a call that resolves to that function or method, including through `self.`). Do not
+  count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - code_intel/agent/augmentation.py:augment_tool_call
+  - code_intel/explorer/app.py:register_tools
+  - code_intel/mcp/resources.py:register_resources.staleness_resource
+  - code_intel/explorer/app.py:create_mcp_server
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 2, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the non-test code (`code_intel/`, `pipeline/`, `search/`; not `code_intel/tests/`). review list empty.'
+  evidence:
+  - code_intel/agent/augmentation.py:230 is_stale, commits_behind = check_staleness(project_dir, db_path) (augment_tool_call
+    -> check_staleness)
+  - code_intel/explorer/app.py:127 is_stale, commits_behind = check_staleness(repo_path, db_path) (register_tools -> check_staleness)
+  - code_intel/mcp/resources.py:275 is_stale, commits_behind = check_staleness(repo_path, db_path) (register_resources.staleness_resource
+    -> check_staleness)
+  - code_intel/explorer/app.py:527 register_tools(mcp, adapter, repo_path=repo_path, db_path=db_path) (create_mcp_server
+    -> register_tools)
+  levels:
+    code_intel/agent/augmentation.py:augment_tool_call: 1
+    code_intel/explorer/app.py:register_tools: 1
+    code_intel/mcp/resources.py:register_resources.staleness_resource: 1
+    code_intel/explorer/app.py:create_mcp_server: 2
+scoring:
+  metric: f1_at_k
+  k: 10

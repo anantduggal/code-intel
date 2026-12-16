@@ -1,0 +1,28 @@
+id: rich-dead-candidates-2
+repo: rich
+class: is-dead
+tier: hard
+question: Which of these 6 symbols are dead code, meaning that deleting it would break or change nothing (not the program,
+  not the tests, examples or docs)? (1) `Span.right_crop` in `rich/text.py`; (2) `_svg_hash` in `rich/console.py`; (3) `Console.file`
+  in `rich/console.py`; (4) `Progress.__rich__` in `rich/progress.py`; (5) `MarkdownElement` in `rich/markdown.py`; (6)
+  `Node.render` in `rich/pretty.py`. A symbol is alive if anything in the repository calls or references it (including as
+  a callback, a decorator registration, a dict or list value, or a base class), if a base class, protocol or the standard
+  library calls it as an override, or if it is public API of the library (a public name in a public module).
+answer_spec: List only the dead ones, as path:QualifiedName. If none is dead, answer with an empty list.
+truth:
+  items:
+  - rich/console.py:_svg_hash
+  source: labels
+  method: 'dead: whole-repo grep -rnw finds the name only at its definition (all file types); alive: eval/labels/rich-dead.tsv
+    rows (tool said dead; two blind labellers said alive, kappa 1.00)'
+  evidence:
+  - 'rich/text.py:Span.right_crop alive: public_api: tests/test_text.py:31 is the only in-repo call (Text.right_crop at
+    rich/text.py:1186 is a different method); public method of public class rich.text.Span'
+  - 'rich/console.py:2596 def _svg_hash(svg_main_code: str) -> str: (dead: only occurrence)'
+  - 'rich/console.py:Console.file alive: in_repo_call: rich/__main__.py:221 (console.file = io.StringIO() invokes the setter
+    at rich/console.py:768)'
+  - 'rich/progress.py:Progress.__rich__ alive: override_or_protocol: rich/protocol.py:35 (rich_cast calls getattr(renderable,
+    ''__rich__''); used by Console.render at rich/console.py:1304)'
+  - 'rich/markdown.py:MarkdownElement alive: in_repo_reference: rich/markdown.py:87 (base class of UnknownElement; also
+    TextElement at :96 and others)'
+  - 'rich/pretty.py:Node.render alive: in_repo_call: rich/pretty.py:912 (node.render in pretty_repr)'

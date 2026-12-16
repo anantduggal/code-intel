@@ -161,6 +161,8 @@ def calls_multi(src_root: Path, work: Path, pyright: str, base: set, targets: li
     for d in diags:
         if _key(d, work) in base:
             continue
+        if d.get("rule") != "reportCallIssue":  # protocol mismatches also name the sentinel; they are not calls
+            continue
         for m in re.finditer(rf"{SENTINEL}_(\d+)", d["message"]):
             t = sentinels.get(m.group(0))
             if t:
@@ -169,9 +171,9 @@ def calls_multi(src_root: Path, work: Path, pyright: str, base: set, targets: li
     return {t: sorted(set(v)) for t, v in out.items()}
 
 
-def _call_index(src_root: Path) -> tuple[dict[str, list[tuple[str, int]]], dict[str, int]]:
-    """name -> call sites ``name(...)`` / ``x.name(...)`` (rel, line); name -> number of defs with that name."""
-    calls: dict[str, list[tuple[str, int]]] = {}
+def _call_index(src_root: Path) -> tuple[dict[str, list[tuple[str, int, str]]], dict[str, int]]:
+    """name -> call sites (rel, line, how) with how in bare / self / super / attr; name -> number of defs."""
+    calls: dict[str, list[tuple[str, int, str]]] = {}
     defs: dict[str, int] = {}
     for p in sorted(src_root.rglob("*.py")):
         rel = p.relative_to(src_root).as_posix()
@@ -184,7 +186,15 @@ def _call_index(src_root: Path) -> tuple[dict[str, list[tuple[str, int]]], dict[
                 f = n.func
                 nm = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
                 if nm:
-                    calls.setdefault(nm, []).append((rel, f.lineno if hasattr(f, "lineno") else n.lineno))
+                    if isinstance(f, ast.Name):
+                        how = "bare"
+                    elif isinstance(f.value, ast.Name) and f.value.id in ("self", "cls"):
+                        how = "self"
+                    elif isinstance(f.value, ast.Call) and getattr(f.value.func, "id", "") == "super":
+                        how = "super"
+                    else:
+                        how = "attr"
+                    calls.setdefault(nm, []).append((rel, f.lineno if hasattr(f, "lineno") else n.lineno, how))
             elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 defs[n.name] = defs.get(n.name, 0) + 1
     return calls, defs
@@ -221,13 +231,18 @@ def impact_bfs(src_root: Path, work: Path, pyright: str, base: set, target: str,
                 continue
             flagged = set(sites)
             unique = didx.get(name, 0) == 1
-            for rel, line in cidx.get(name, []):
+            crel = callee.split(":", 1)[0]
+            cls = cq.rsplit(".", 1)[0] if "." in cq else None
+            for rel, line, how in cidx.get(name, []):
                 if (rel, line) in flagged or not in_scope(rel):
                     continue
                 it = enclosing(src_root, rel, line)
                 code = (src_root / rel).read_text().splitlines()[line - 1].strip()
-                entry = f"{rel}:{line} {code[:100]} ({it.split(':', 1)[1]} -> {cq})"
-                if unique:
+                entry = f"{rel}:{line} {code[:100]} ({it.split(':', 1)[1]} -> {cq}) [{how}]"
+                # auto only when the call can only mean this def: a bare call of a repo-unique function name, or
+                # self./cls. inside the target's own class with a repo-unique name. str.rstrip etc. stay in review.
+                own_class = cls is not None and rel == crel and it.split(":", 1)[1].startswith(cls + ".")
+                if unique and (how == "bare" and cls is None or how == "self" and own_class):
                     auto.append(entry)
                     res[callee] = sorted(set(res[callee]) | {(rel, line)})
                 else:
@@ -285,7 +300,7 @@ def main() -> int:
         target.write_text(orig)
     new = [d for d in diags if _key(d, work) not in base]
     if a.mode == "calls":
-        hits = [d for d in new if SENTINEL in d["message"]]
+        hits = [d for d in new if SENTINEL in d["message"] and d.get("rule") == "reportCallIssue"]
     else:
         hits = [d for d in new if re.search(rf'"{re.escape(name)}"', d["message"])]
     sites = sorted({(_key(d, work)[0], _key(d, work)[1]) for d in hits})

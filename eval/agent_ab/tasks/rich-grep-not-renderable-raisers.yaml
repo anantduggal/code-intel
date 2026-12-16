@@ -1,0 +1,23 @@
+id: rich-grep-not-renderable-raisers
+repo: rich
+class: grep-enough
+tier: control
+question: >-
+  Which functions or methods in the `rich` package source (not the tests or docs) raise `NotRenderableError`? List
+  every one.
+answer_spec: >-
+  List every function or method that contains a `raise` of that error, as `path:QualifiedName`.
+truth:
+  items:
+    - rich/console.py:Console.render
+    - rich/measure.py:Measurement.get
+    - rich/table.py:Table.add_row
+  source: hand
+  method: >-
+    grep -rn NotRenderableError rich/ (the other hits are the class definition in rich/errors.py and docstring
+    mentions); enclosing names checked with enclosing.py.
+  evidence:
+    - "rich/console.py:1313 raise errors.NotRenderableError( (Console.render)"
+    - "rich/console.py:1321 raise errors.NotRenderableError( (Console.render)"
+    - "rich/measure.py:119 raise errors.NotRenderableError( (Measurement.get)"
+    - "rich/table.py:465 raise errors.NotRenderableError( (Table.add_row)"

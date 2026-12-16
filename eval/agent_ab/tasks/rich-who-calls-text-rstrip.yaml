@@ -1,0 +1,20 @@
+id: rich-who-calls-text-rstrip
+repo: rich
+class: who-calls
+tier: hard
+question: Which functions or methods in the library package `rich/` (not `tests/`, `examples/`, `benchmarks/` or `docs/`)
+  call `Text.rstrip` (defined in `rich/text.py`) directly? Only calls that run this method count, not calls of other functions
+  or methods that happen to share its name.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - rich/containers.py:Lines.justify
+  - rich/markdown.py:MarkdownContext.on_text
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: all 6 other .rstrip( sites in rich/ are str.rstrip (word, str(...), capture.get(),
+    self.suffix, self.plain, syntax_error.line are str): excluded.'
+  evidence:
+  - rich/containers.py:134 line.rstrip() (Lines.justify -> Text.rstrip)
+  - rich/containers.py:140 line.rstrip() (Lines.justify -> Text.rstrip)
+  - rich/markdown.py:484 highlight_text.rstrip() (MarkdownContext.on_text -> Text.rstrip)

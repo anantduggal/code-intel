@@ -19,8 +19,22 @@ separate temp directory. User settings, hooks, plugins and skills are not loaded
 --disable-slash-commands`; `--isolation none` turns this off if your auth needs a user-level `apiKeyHelper`).
 
 ## Tasks (`tasks/*.yaml`)
-Public repos only, pinned in `fixtures.yaml` (pallets/click 8.1.8, Textualize/rich v13.9.4, code-intel `d5d1d2c`).
-Classes: `who-calls`, `impact`, `localization`, `is-dead`, `trace-flow`, and `grep-enough` controls.
+Public repos only, pinned in `fixtures.yaml`: pallets/click 8.1.8, Textualize/rich v13.9.4, code-intel `d5d1d2c` and
+django/django 5.1.4.
+
+Classes:
+- `who-calls`: includes calls through `super()`, through `self`-dispatch from a base class, and on narrowed
+  receivers. Common method names make grep noisy.
+- `impact`: transitive callers to depth 2, graded F1@10.
+- `localization`: behaviour implemented across 2+ files.
+- `is-dead`: mixes symbols that really are dead with symbols the tool wrongly called dead, which labellers marked alive.
+- `trace-flow`: 5-8 frames across 4+ files, for a stated scenario.
+- `grep-enough`: controls.
+
+Tiers:
+- `easy`: the 5 smoke tasks; a ceiling in smoke1.
+- `hard`: the tasks the delta is about.
+- `control`: the grep-enough tasks.
 
 Every task's truth is a set of `path:QualifiedName` items (`<module>` for module-level code). Truth never comes
 from code-intel:
@@ -28,10 +42,19 @@ from code-intel:
 - `source: labels`: the two-labeller set in `eval/labels/`;
 - `source: hand`: hand-verified, with an evidence line (`path:line` + the code) per item.
 
-`enclosing.py` maps evidence lines to enclosing symbols with Python's `ast`.
+Tools:
+- `enclosing.py` maps evidence lines to enclosing symbols with Python's `ast`.
+- `oracle_truth.py` is the pyright mutation oracle, with modes `calls`, `refs` and `impact --depth N`.
+  - A frontier level is one pyright run, with one sentinel parameter per function.
+  - By-name call sites the oracle missed are listed for review; adjudications go in `truth.method`.
+- `check_tasks.py --root NAME=<export>` checks that every evidence line exists and quotes its code, and that it sits
+  in the item it backs. It also checks that every item is a real def and has evidence, and that a localization
+  question does not name its own answers.
 
 ## Scoring (`score.py`)
 Set precision / recall / F1 between the agent's final JSON list and the truth.
+- **Impact tasks** are graded at a fixed k: F1@10 over the agent's ranked list, as `f1`. Unranked set-F1 is kept
+  as `f1_set`, because it shows false drops when a better answer is a longer list.
 - **Lenient** is the headline. Light normalisation: `::`, `()`, module prefixes, absolute or shortened paths. A bare
   method name counts when exactly one truth item in that file ends with it.
 - **Strict** needs the exact qualified name.
@@ -46,10 +69,13 @@ uv sync --python 3.12 --frozen
   `--cache`.
 - It appends one row per run to `results.jsonl` and saves raw transcripts under `raw/`.
 - It is resumable; `--dry-run` prints the commands.
+- `--batch-budget-usd` stops starting runs at a cost cap. Re-run the same command to resume.
+- `reparse.py <batch>` re-scores a batch from its raw transcripts after a truth or parser fix.
 
 `report.py` gives:
 - a per-arm table: F1, precision, recall, tokens in/out, cost, turns, tool calls, wall time, adoption %;
 - paired deltas `B-A`, `C-A`, `P-A`, averaged over seeds per task first, with bootstrap 95% CIs over tasks;
 - F1 win/tie/loss counts;
-- a per-class breakdown;
+- a tool-definition overhead table: the turn-1 prompt delta vs A, overhead per run, and tokens in net of overhead;
+- per-tier and per-class breakdowns;
 - code-intel tool use by name.

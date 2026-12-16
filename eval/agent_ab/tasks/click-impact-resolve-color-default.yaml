@@ -28,7 +28,7 @@ truth:
     - "src/click/termui.py:266 color = resolve_color_default(color) (echo_via_pager)"
     - "src/click/termui.py:415 color = resolve_color_default(color) (progressbar)"
     - "src/click/utils.py:308 color = resolve_color_default(color) (echo)"
-    - "src/click/exceptions.py:35 self.show_color = resolve_color_default() (ClickException.__init__)"
+    - "src/click/exceptions.py:35 self.show_color: t.Optional[bool] = resolve_color_default() (ClickException.__init__)"
     - "src/click/termui.py:12 from .globals import resolve_color_default"
     - "src/click/utils.py:19 from .globals import resolve_color_default"
     - "src/click/exceptions.py:6 from .globals import resolve_color_default"

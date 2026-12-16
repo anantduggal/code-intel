@@ -14,3 +14,8 @@ code-intel:
   sha: d5d1d2c59fbf57e62c667e6e39b4b3c6abd746ef
   tag: d5d1d2c
   describe: "code-intel at commit d5d1d2c, a Python code-intelligence engine (CLI plus an MCP server)"
+django:
+  url: https://github.com/django/django
+  sha: 2d4add11fd57b05f7ea48e8b3e89e743c9871aa3
+  tag: "5.1.4"
+  describe: "django/django 5.1.4, the Python web framework"

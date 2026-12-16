@@ -1,0 +1,38 @@
+id: rich-trace-inspect-to-doc-escape
+repo: rich
+class: trace-flow
+tier: hard
+question: >-
+  Trace the call chain from `rich.inspect` (the `inspect` function defined in `rich/__init__.py`), called on an
+  ordinary Python function that has a docstring, with all other arguments left at their defaults, to the function
+  that escapes control characters (such as a backspace) in that docstring before it is displayed. List every
+  function or method on the chain, both ends included, in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only frames on the direct chain,
+  not helpers that are called and return before the chain continues (for example the signature helper). For an
+  inherited method, name the class that defines it.
+truth:
+  items:
+    - rich/__init__.py:inspect
+    - rich/console.py:Console.print
+    - rich/console.py:Console._collect_renderables
+    - rich/protocol.py:rich_cast
+    - rich/_inspect.py:Inspect.__rich__
+    - rich/_inspect.py:Inspect._render
+    - rich/_inspect.py:Inspect._get_formatted_doc
+    - rich/control.py:escape_control_codes
+  source: hand
+  method: >-
+    read rich/__init__.py:inspect, Console.print/_collect_renderables, rich/protocol.py and rich/_inspect.py; the
+    Inspect object is not a str/Text, so _collect_renderables casts it via its __rich__ method, which builds a Group
+    from the _render generator (consumed inside __rich__); with docs=True the docstring goes through
+    _get_formatted_doc. Enclosing names checked with enclosing.py.
+  evidence:
+    - "rich/__init__.py:173 _console.print(_inspect) (inspect -> Console.print)"
+    - "rich/console.py:1679 renderables = self._collect_renderables( (Console.print -> Console._collect_renderables)"
+    - "rich/console.py:1536 renderable = rich_cast(renderable) (Console._collect_renderables -> rich_cast)"
+    - "rich/protocol.py:36 renderable = cast_method() (rich_cast -> Inspect.__rich__, cast_method is the object's __rich__)"
+    - "rich/_inspect.py:76 Group(*self._render()), (Inspect.__rich__ -> Inspect._render, generator unpacked here)"
+    - "rich/_inspect.py:159 _doc = self._get_formatted_doc(obj) (Inspect._render -> Inspect._get_formatted_doc, docs is True)"
+    - "rich/_inspect.py:233 return escape_control_codes(docs) (Inspect._get_formatted_doc -> escape_control_codes)"
+    - "rich/control.py:214 return text.translate(_translate_table) (escape_control_codes, end point)"

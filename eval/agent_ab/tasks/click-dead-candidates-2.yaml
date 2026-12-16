@@ -1,0 +1,29 @@
+id: click-dead-candidates-2
+repo: click
+class: is-dead
+tier: hard
+question: Which of these 6 symbols are dead code, meaning that deleting it would break or change nothing (not the program,
+  not the tests, examples or docs)? (1) `_interpret_color` in `src/click/termui.py`; (2) `STDOUT_FILENO` in `src/click/_winconsole.py`;
+  (3) `crop_cmd` in `examples/imagepipe/imagepipe.py`; (4) `WIN` in `src/click/_compat.py`; (5) `STDERR_FILENO` in `src/click/_winconsole.py`;
+  (6) `BashComplete.format_completion` in `src/click/shell_completion.py`. A symbol is alive if anything in the repository
+  calls or references it (including as a callback, a decorator registration, a dict or list value, or a base class), if
+  a base class, protocol or the standard library calls it as an override, or if it is public API of the library (a public
+  name in a public module).
+answer_spec: List only the dead ones, as path:QualifiedName. If none is dead, answer with an empty list.
+truth:
+  items:
+  - src/click/_winconsole.py:STDOUT_FILENO
+  - src/click/_winconsole.py:STDERR_FILENO
+  source: labels
+  method: 'dead: whole-repo grep -rnw finds the name only at its definition (all file types); alive: eval/labels/click-dead.tsv
+    rows (tool said dead; two blind labellers said alive, kappa 1.00)'
+  evidence:
+  - 'src/click/termui.py:_interpret_color alive: in_repo_call: src/click/termui.py:559 (style()); also termui.py:565'
+  - 'src/click/_winconsole.py:61 STDOUT_FILENO = 1 (dead: only occurrence)'
+  - 'examples/imagepipe/imagepipe.py:crop_cmd alive: registration: examples/imagepipe/imagepipe.py:146 (@cli.command(''crop'')
+    registers it)'
+  - 'src/click/_compat.py:WIN alive: in_repo_reference: src/click/_termui_impl.py:375 (if WIN:, imported at _termui_impl.py:25);
+    also utils.py:312, _compat.py:509'
+  - 'src/click/_winconsole.py:62 STDERR_FILENO = 2 (dead: only occurrence)'
+  - 'src/click/shell_completion.py:BashComplete.format_completion alive: override_or_protocol: src/click/shell_completion.py:294
+    (ShellComplete.complete calls self.format_completion; BashComplete registered in _available_shells at shell_completion.py:407)'

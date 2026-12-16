@@ -1,0 +1,30 @@
+id: rich-where-transfer-rate-text
+repo: rich
+class: localization
+tier: hard
+question: >-
+  A progress display can include a column that shows a byte transfer rate such as `3.4 MB/s`. Where is that text
+  produced while the task is still running? Name exactly four things: (1) the method of that column's class that
+  builds the rate text; (2) the task property that estimates the current rate from the recent progress samples;
+  (3) the public function that formats a byte count with power-of-1000 unit suffixes (kB, MB, GB, ...); (4) the
+  private helper that this function delegates to, which picks the suffix and formats the number.
+answer_spec: >-
+  Exactly four items, as `path:QualifiedName`.
+truth:
+  items:
+    - rich/progress.py:TransferSpeedColumn.render
+    - rich/progress.py:Task.speed
+    - rich/filesize.py:decimal
+    - rich/filesize.py:_to_str
+  source: hand
+  method: >-
+    read TransferSpeedColumn in rich/progress.py (it reads task.finished_speed, which stays None until the task
+    finishes, so task.speed is used), the Task.speed property, and followed the filesize.decimal call into
+    rich/filesize.py and on to _to_str. Enclosing names checked with enclosing.py.
+  evidence:
+    - "rich/progress.py:921 speed = task.finished_speed or task.speed (TransferSpeedColumn.render reads Task.speed)"
+    - "rich/progress.py:924 data_speed = filesize.decimal(int(speed)) (TransferSpeedColumn.render -> decimal)"
+    - "rich/progress.py:925 return Text(f\"{data_speed}/s\", style=\"progress.data.speed\") (TransferSpeedColumn.render)"
+    - "rich/progress.py:1039 speed = total_completed / total_time (Task.speed)"
+    - "rich/filesize.py:82 return _to_str( (decimal -> _to_str)"
+    - "rich/filesize.py:35 return \"{:,.{precision}f}{separator}{}\".format( (_to_str)"

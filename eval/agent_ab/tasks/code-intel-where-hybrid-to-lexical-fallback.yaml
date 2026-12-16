@@ -1,0 +1,30 @@
+id: code-intel-where-hybrid-to-lexical-fallback
+repo: code-intel
+class: localization
+tier: hard
+question: >-
+  When the MCP server's symbol-search tool is asked for the combined
+  lexical-plus-embedding mode but no embedding index or embedding client is
+  available, it quietly downgrades to lexical-only search and flags the
+  downgrade in its response. Name exactly 3 functions: (1) the one that decides
+  the downgrade and reports it to its caller, (2) the one that puts the warning
+  text at the front of the response, and (3) the one that switches the heading
+  of the returned listing to say the combined mode was unavailable.
+answer_spec: >-
+  The 3 functions (decider, warning prefixer, heading switcher), as
+  path:QualifiedName.
+truth:
+  items:
+    - code_intel/explorer/app.py:_resolve_search_mode
+    - code_intel/explorer/app.py:register_tools.query
+    - code_intel/mcp/tools/query.py:format_query_results
+  source: hand
+  method: >-
+    Read app.py and mcp/tools/query.py; followed the fallback flag from where it
+    is set (app.py:105), through the tool handler (app.py:223, 248), into the
+    formatter (query.py:135-136); grepped both fallback constants to confirm no
+    other users; enclosing names checked with enclosing.py.
+  evidence:
+    - 'code_intel/explorer/app.py:105 return "bm25", True, None (_resolve_search_mode)'
+    - 'code_intel/explorer/app.py:248 warning = _HYBRID_FALLBACK_WARNING if fallback else "" (register_tools.query)'
+    - 'code_intel/mcp/tools/query.py:136 header = f"{_FALLBACK_HEADER} ({count})\n" (format_query_results)'

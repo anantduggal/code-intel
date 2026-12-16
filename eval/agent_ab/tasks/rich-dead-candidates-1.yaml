@@ -1,0 +1,26 @@
+id: rich-dead-candidates-1
+repo: rich
+class: is-dead
+tier: hard
+question: Which of these 5 symbols are dead code, meaning that deleting it would break or change nothing (not the program,
+  not the tests, examples or docs)? (1) `Text.on` in `rich/text.py`; (2) `Link` in `rich/markdown.py`; (3) `_svg_hash` in
+  `rich/console.py`; (4) `JOBS` in `examples/jobs.py`; (5) `Panel.__rich_measure__` in `rich/panel.py`. A symbol is alive
+  if anything in the repository calls or references it (including as a callback, a decorator registration, a dict or list
+  value, or a base class), if a base class, protocol or the standard library calls it as an override, or if it is public
+  API of the library (a public name in a public module).
+answer_spec: List only the dead ones, as path:QualifiedName. If none is dead, answer with an empty list.
+truth:
+  items:
+  - rich/console.py:_svg_hash
+  source: labels
+  method: 'dead: whole-repo grep -rnw finds the name only at its definition (all file types); alive: eval/labels/rich-dead.tsv
+    rows (tool said dead; two blind labellers said alive, kappa 1.00)'
+  evidence:
+  - 'rich/text.py:Text.on alive: public_api: tests/test_text.py:1000 is the only in-repo call (rich/text.py:529 is a docstring;
+    other .on( calls are Style.on); public method of public class rich.text.Text'
+  - 'rich/markdown.py:Link alive: in_repo_call: rich/markdown.py:608 (Link.create(self, token) which instantiates cls(...)
+    at rich/markdown.py:408; also isinstance at :614)'
+  - 'rich/console.py:2596 def _svg_hash(svg_main_code: str) -> str: (dead: only occurrence)'
+  - 'examples/jobs.py:JOBS alive: in_repo_reference: examples/jobs.py:9 (sum(JOBS))'
+  - 'rich/panel.py:Panel.__rich_measure__ alive: override_or_protocol: rich/measure.py:106 (Measurement.get looks up __rich_measure__);
+    direct call only in tests/test_panel.py:48'

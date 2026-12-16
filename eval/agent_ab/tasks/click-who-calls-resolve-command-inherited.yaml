@@ -1,0 +1,26 @@
+id: click-who-calls-resolve-command-inherited
+repo: click
+class: who-calls
+tier: hard
+question: Which functions or methods in the library `src/` and the `examples/` folder (not `tests/`) contain a call that
+  can run `MultiCommand.resolve_command` (defined in `src/click/core.py`) itself, the method defined on that class, not
+  an override of it? Count direct calls, `super()` calls, and calls on `self` or on another object where, for at least one
+  class in the repository, that call runs exactly this method.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - examples/aliases/aliases.py:AliasedGroup.resolve_command
+  - src/click/core.py:MultiCommand.invoke
+  - src/click/shell_completion.py:_resolve_context
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: shell_completion.py:525/:536 command.resolve_command after isinstance(command,
+    MultiCommand) (pyright missed the narrowed receiver): included.'
+  evidence:
+  - examples/aliases/aliases.py:72 _, cmd, args = super().resolve_command(ctx, args) (AliasedGroup.resolve_command -> MultiCommand.resolve_command)
+  - src/click/core.py:1691 cmd_name, cmd, args = self.resolve_command(ctx, args) (MultiCommand.invoke -> MultiCommand.resolve_command)
+  - src/click/core.py:1713 cmd_name, cmd, args = self.resolve_command(ctx, args) (MultiCommand.invoke -> MultiCommand.resolve_command)
+  - src/click/shell_completion.py:525 name, cmd, args = command.resolve_command(ctx, args) (_resolve_context -> MultiCommand.resolve_command;
+    adjudicated)
+  - src/click/shell_completion.py:536 name, cmd, args = command.resolve_command(ctx, args) (_resolve_context -> MultiCommand.resolve_command;
+    adjudicated)

@@ -1,0 +1,38 @@
+id: rich-trace-print-json-to-regex-spans
+repo: rich
+class: trace-flow
+tier: hard
+question: >-
+  Trace the call chain from the top-level `print_json` function in `rich/__init__.py`, called with a JSON string as
+  its first argument (not `data=`) and with highlighting left on (the default), to the loop that scans the JSON text
+  with one regular expression and appends a style span for each named group that matched. The highlighter in play is
+  the one Rich picks for JSON. List every function or method on that chain, both ends included, in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only frames on the direct chain,
+  not helpers that are called and return before the chain continues. For an inherited method, name the class that
+  defines it.
+truth:
+  items:
+    - rich/__init__.py:print_json
+    - rich/console.py:Console.print_json
+    - rich/json.py:JSON.__init__
+    - rich/highlighter.py:Highlighter.__call__
+    - rich/highlighter.py:JSONHighlighter.highlight
+    - rich/highlighter.py:RegexHighlighter.highlight
+    - rich/text.py:Text.highlight_regex
+  source: hand
+  method: >-
+    read rich/__init__.py, Console.print_json, rich/json.py and rich/highlighter.py hop by hop (JSONHighlighter does
+    not define __call__, so the inherited Highlighter.__call__ runs and dispatches to the JSONHighlighter.highlight
+    override, which calls super()); enclosing names checked with enclosing.py.
+  evidence:
+    - "rich/__init__.py:106 get_console().print_json( (print_json -> Console.print_json)"
+    - "rich/console.py:1776 json_renderable = JSON( (Console.print_json -> JSON.__init__, json string given so not the from_data branch)"
+    - "rich/json.py:48 highlighter = JSONHighlighter() if highlight else NullHighlighter() (JSON.__init__ picks JSONHighlighter)"
+    - "rich/json.py:49 self.text = highlighter(json) (JSON.__init__ -> Highlighter.__call__, inherited by JSONHighlighter)"
+    - "rich/highlighter.py:38 self.highlight(highlight_text) (Highlighter.__call__ -> JSONHighlighter.highlight, the override)"
+    - "rich/highlighter.py:124 super().highlight(text) (JSONHighlighter.highlight -> RegexHighlighter.highlight)"
+    - "rich/highlighter.py:75 highlight_regex = text.highlight_regex (RegexHighlighter.highlight binds Text.highlight_regex)"
+    - "rich/highlighter.py:77 highlight_regex(re_highlight, style_prefix=self.base_style) (RegexHighlighter.highlight -> Text.highlight_regex)"
+    - "rich/text.py:618 for match in re_highlight.finditer(plain): (Text.highlight_regex, the scanning loop)"
+    - "rich/text.py:630 append_span(_Span(start, end, f\"{style_prefix}{name}\")) (Text.highlight_regex, one span per named group)"

@@ -1,0 +1,20 @@
+id: rich-who-calls-console-enter-buffer
+repo: rich
+class: who-calls
+tier: hard
+question: Which functions or methods in the library package `rich/` (not `tests/`, `examples/`, `benchmarks/` or `docs/`)
+  call `Console._enter_buffer` (defined in `rich/console.py`) directly? Only calls that run this method count, not calls
+  of other functions or methods that happen to share its name.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - rich/console.py:Console.__enter__
+  - rich/console.py:Console.begin_capture
+  - rich/console.py:PagerContext.__enter__
+  source: oracle
+  method: compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review list empty.
+  evidence:
+  - rich/console.py:392 self._console._enter_buffer() (PagerContext.__enter__ -> Console._enter_buffer)
+  - rich/console.py:859 self._enter_buffer() (Console.__enter__ -> Console._enter_buffer)
+  - rich/console.py:868 self._enter_buffer() (Console.begin_capture -> Console._enter_buffer)

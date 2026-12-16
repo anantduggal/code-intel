@@ -18,4 +18,4 @@ truth:
   evidence:
     - "src/click/core.py:1296 def get_help_option(self, ctx) ... self._help_option = HelpOption(help_options) (:1317)"
     - "src/click/decorators.py:542 kwargs.setdefault(\"callback\", self.show_help) (HelpOption.__init__)"
-    - "src/click/decorators.py:547-551 def show_help(ctx, param, value): echo(ctx.get_help(), ...); ctx.exit()"
+    - "src/click/decorators.py:547 def show_help(ctx: Context, param: Parameter, value: bool) -> None: (HelpOption.show_help; :550 echo(ctx.get_help(), color=ctx.color), :551 ctx.exit())"

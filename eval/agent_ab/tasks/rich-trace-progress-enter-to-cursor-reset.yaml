@@ -1,0 +1,42 @@
+id: rich-trace-progress-enter-to-cursor-reset
+repo: rich
+class: trace-flow
+tier: hard
+question: >-
+  Trace the call chain from entering a `Progress` context manager (`with Progress() as progress:`, class in
+  `rich/progress.py`, default arguments, so the display is not disabled and no alternate screen is used) on a console
+  that is an interactive, non-dumb terminal and not Jupyter. Follow the first refresh that happens on entry, through
+  the console's printing, to the method that decides which cursor-repositioning control object to put in front of
+  the live output (it returns a different control depending on whether anything has been drawn yet). Stop at that
+  method; do not include the control object's constructor. List every function or method on the chain, both ends
+  included, in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only frames on the direct chain,
+  not helpers that are called and return before the chain continues. For a method reached through an abstract base
+  class, name the concrete class that implements it.
+truth:
+  items:
+    - rich/progress.py:Progress.__enter__
+    - rich/progress.py:Progress.start
+    - rich/live.py:Live.start
+    - rich/live.py:Live.refresh
+    - rich/console.py:Console.print
+    - rich/live.py:Live.process_renderables
+    - rich/live_render.py:LiveRender.position_cursor
+  source: hand
+  method: >-
+    read Progress.__enter__/start, Live.start/refresh/process_renderables, Console.print and LiveRender; Live.start
+    pushes the Live object as a render hook before refreshing, and Console.print then calls
+    hook.process_renderables (abstract RenderHook method, overridden by Live). On an interactive console without
+    the alternate screen, Live.process_renderables asks its LiveRender for position_cursor. Enclosing names checked
+    with enclosing.py.
+  evidence:
+    - "rich/progress.py:1182 self.start() (Progress.__enter__ -> Progress.start)"
+    - "rich/progress.py:1173 self.live.start(refresh=True) (Progress.start -> Live.start)"
+    - "rich/live.py:119 self.console.push_render_hook(self) (Live.start registers the Live as a render hook first)"
+    - "rich/live.py:122 self.refresh() (Live.start -> Live.refresh)"
+    - "rich/live.py:242 self.console.print(Control()) (Live.refresh -> Console.print, terminal and not dumb branch)"
+    - "rich/console.py:1689 renderables = hook.process_renderables(renderables) (Console.print -> Live.process_renderables, RenderHook override)"
+    - "rich/live.py:260 else self._live_render.position_cursor() (Live.process_renderables -> LiveRender.position_cursor, not alt screen)"
+    - "rich/live_render.py:53 if self._shape is not None: (LiveRender.position_cursor, end point)"
+    - "rich/live_render.py:66 return Control() (LiveRender.position_cursor, first refresh with nothing drawn yet)"
