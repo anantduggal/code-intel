@@ -254,12 +254,12 @@ def _query_callers_callees(
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
         f"WHERE target.id = $sid AND r.type = 'CALLS'{caller_clause} "
         "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, r.confidence, 'caller' "
-        "ORDER BY r.confidence DESC LIMIT $lim "
+        "ORDER BY r.confidence DESC, caller.file_path, caller.start_line, caller.id LIMIT $lim "
         "UNION ALL "
         "MATCH (source:CodeNode)-[r2:CodeRelation]->(callee:CodeNode) "
         f"WHERE source.id = $sid AND r2.type = 'CALLS'{callee_clause} "
         "RETURN callee.id, callee.name, callee.kind, callee.file_path, callee.start_line, r2.confidence, 'callee' "
-        "ORDER BY r2.confidence DESC LIMIT $lim"
+        "ORDER BY r2.confidence DESC, callee.file_path, callee.start_line, callee.id LIMIT $lim"
     )
     params: dict[str, Any] = {"sid": symbol_id, "lim": limit}
     params.update(caller_params)
@@ -299,7 +299,8 @@ def _query_outgoing_edges(
     cypher = (
         "MATCH (sym:CodeNode)-[r:CodeRelation]->(other:CodeNode) "
         f"WHERE sym.id = $sid AND r.type <> 'CALLS'{scope_clause} "
-        "RETURN other.id, other.name, other.kind, other.file_path, r.type, other.metadata"
+        "RETURN other.id, other.name, other.kind, other.file_path, r.type, other.metadata "
+        "ORDER BY r.type, other.file_path, other.start_line, other.id"
     )
     params: dict[str, Any] = {"sid": symbol_id}
     params.update(scope_params)
@@ -326,7 +327,8 @@ def _query_incoming_heritage(adapter: KuzuAdapter, symbol_id: str) -> list[dict[
     cypher = (
         "MATCH (child:CodeNode)-[r:CodeRelation]->(sym:CodeNode) "
         "WHERE sym.id = $sid AND (r.type = 'EXTENDS' OR r.type = 'IMPLEMENTS') "
-        "RETURN child.id, child.name, child.kind, r.type"
+        "RETURN child.id, child.name, child.kind, r.type "
+        "ORDER BY r.type, child.file_path, child.start_line, child.id"
     )
     rows = adapter.query(cypher, {"sid": symbol_id})
     return [{"id": r[0], "name": r[1], "kind": r[2], "rel_type": r[3]} for r in rows]
@@ -340,7 +342,7 @@ def _query_community_peers(
         "MATCH (peer:CodeNode)-[r:CodeRelation]->(comm:CodeNode) "
         "WHERE comm.id = $cid AND r.type = 'MEMBER_OF' AND peer.id <> $sid "
         "RETURN peer.id, peer.name, peer.kind, peer.file_path "
-        "LIMIT $lim"
+        "ORDER BY peer.file_path, peer.start_line, peer.id LIMIT $lim"
     )
     rows = adapter.query(cypher, {"cid": comm_id, "sid": symbol_id, "lim": limit})
     return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3]} for r in rows]

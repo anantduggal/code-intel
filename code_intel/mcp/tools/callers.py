@@ -20,7 +20,7 @@ def format_callers(node_id: str, adapter: Any, staleness_header: str = "", limit
     rows = adapter.query(
         "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id = $id AND r.type = 'CALLS' "
         "RETURN c.id, c.name, c.kind, c.file_path, c.start_line, r.confidence "
-        "ORDER BY c.file_path, c.start_line",
+        "ORDER BY r.confidence DESC, c.file_path, c.start_line, c.id",
         {"id": node_id},
     )
     name = qualified_name_of(node_id)

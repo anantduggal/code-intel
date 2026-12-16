@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.formatting import format_symbol_ref
+from code_intel.mcp.formatting import format_symbol_ref, stable_key
 from code_intel.mcp.hints import impact_hints
 from code_intel.mcp.scope import ScopeType, filter_results_by_scope
 
@@ -187,7 +187,7 @@ def format_impact(
         if not should_expand_tier:
             continue
 
-        symbols = tiers[tier_name]
+        symbols = sorted(tiers[tier_name], key=stable_key)
         parts.append(f"## {tier_name} ({len(symbols)})\n")
         if symbols:
             displayed = symbols[:_MAX_PER_TIER]
@@ -210,7 +210,7 @@ def format_impact(
     # Downstream tier, after every caller tier
     if callees and (expand_all or "callees" in expand):
         parts.append(f"## {callee_tier} ({len(callees)})\n")
-        for sym in callees[:_MAX_PER_TIER]:
+        for sym in sorted(callees, key=stable_key)[:_MAX_PER_TIER]:
             ref = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
             parts.append(f"- {ref} (confidence: {sym['confidence']:.2f})")
         if len(callees) > _MAX_PER_TIER:
@@ -345,11 +345,11 @@ def rank_impact_files(
     order = {t: i for i, t in enumerate(_TIER_ORDER)}
     callers = sorted(
         (s for t in _TIER_ORDER for s in tiers.get(t, [])),
-        key=lambda s: (order[_classify_tier(s["path_confidence"])], -s["path_confidence"], s["depth"] or 0),
+        key=lambda s: (order[_classify_tier(s["path_confidence"])], -s["path_confidence"], *stable_key(s)),
     )
     files: list[str] = []
     seen = set(exclude_files or ())
-    for sym in [*callers, *callees]:
+    for sym in [*callers, *sorted(callees, key=stable_key)]:
         fp = sym.get("file_path")
         if fp and fp not in seen:
             seen.add(fp)
@@ -372,7 +372,7 @@ def _test_files(tiers: dict[str, list[dict[str, Any]]]) -> list[str]:
     """Test files among the dependents, closest (lowest depth, highest confidence) first."""
     tests = sorted(
         (s for t in _TIER_ORDER for s in tiers.get(t, []) if s.get("is_test") or _is_test_path(s.get("file_path") or "")),
-        key=lambda s: (s["depth"] or 0, -s["path_confidence"]),
+        key=stable_key,
     )
     out: list[str] = []
     for sym in tests:

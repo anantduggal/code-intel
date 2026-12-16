@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from code_intel.mcp.formatting import qualified_name_of
+from code_intel.mcp.formatting import qualified_name_of, stable_key
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
 from search.symbols import looks_like_test_path
 
@@ -64,8 +64,13 @@ def format_impact_answer(
     affected = [dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]]
     prod = [s for s in affected if not _is_test(s, symbols)]
     tests = [s for s in affected if _is_test(s, symbols)]
-    prod.sort(key=lambda s: (_TIER_ORDER.index(s["tier"]), s["depth"], s["file_path"] or "", s["start_line"] or 0))
-    test_files = sorted({s["file_path"] for s in tests})
+    prod.sort(key=lambda s: (_TIER_ORDER.index(s["tier"]), *stable_key(s)))
+    nearest: dict[str, tuple] = {}  # test file -> its closest test's key: the files to run, nearest first
+    for s in tests:
+        key = stable_key(s)
+        if s["file_path"] not in nearest or key < nearest[s["file_path"]]:
+            nearest[s["file_path"]] = key
+    test_files = sorted(nearest, key=lambda f: (nearest[f][:2], f))
     files = {s["file_path"] for s in prod}
 
     parts: list[str] = [staleness_header] if staleness_header else []

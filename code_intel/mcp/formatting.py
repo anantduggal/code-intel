@@ -89,3 +89,17 @@ def format_count_header(label: str, count: int, truncated: bool = False) -> str:
     if truncated:
         return f"## Top {count} {label}"
     return f"## {label} ({count})"
+
+
+def stable_key(sym: dict) -> tuple:
+    """One order for every symbol list the tools print: nearest hop first, then most certain, then path:line, then
+    id. Query results come back in storage order, which differs between builds of the same graph; without a total
+    order, equal-confidence ties (and which of them survive a LIMIT) leak that into the answer."""
+    return (
+        sym.get("depth") or 0,
+        -(sym.get("path_confidence", sym.get("confidence")) or 0.0),
+        sym.get("file_path") or "",
+        sym.get("start_line") or 0,
+        sym.get("id") or sym.get("name") or "",
+    )
+
