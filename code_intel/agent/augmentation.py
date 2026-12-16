@@ -251,8 +251,10 @@ def augment_tool_call(event: dict[str, Any], project_dir: str) -> str | None:
         Formatted context string to inject, or None if nothing to inject.
     """
     try:
-        db_path = Path(project_dir) / ".code-intel" / "graph.db"
-        bm25_path = Path(project_dir) / ".code-intel" / "bm25_index.json"
+        from code_intel.freshness.revisions import resolve_graph
+
+        db_path = resolve_graph(Path(project_dir) / ".code-intel" / "graph.db")  # the published revision
+        bm25_path = db_path.parent / "bm25_index.json"
 
         # Graceful degradation: missing index -> one-time setup prompt (AGENT-004)
         if not bm25_path.exists() or not db_path.exists():

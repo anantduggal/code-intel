@@ -1320,7 +1320,7 @@ def docs(
     from code_intel.synthesis.module_docs import DocsOptions, generate_docs, load_graph
 
     repo_path = Path(repo).resolve()
-    db_path = Path(db) if db else repo_path / DEFAULT_DB_PATH
+    db_path = resolve_graph(Path(db) if db else repo_path / DEFAULT_DB_PATH)
     if not (db_path.parent / "graph.pickle").exists():
         click.echo(
             f"Error: no graph at {db_path.parent / 'graph.pickle'}.\n"

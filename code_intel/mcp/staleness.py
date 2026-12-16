@@ -33,7 +33,9 @@ def check_staleness(repo_path: str, db_path: str | Path) -> tuple[bool, int]:
         ``commits_behind > 5``.  Returns ``(False, 0)`` on any failure
         (graceful degradation).
     """
-    metadata_path = Path(db_path).parent / "metadata.json"
+    from code_intel.freshness.revisions import graph_dir
+
+    metadata_path = graph_dir(db_path) / "metadata.json"
     if not metadata_path.exists():
         logger.debug("No metadata.json found at %s -- skipping staleness check", metadata_path)
         return False, 0

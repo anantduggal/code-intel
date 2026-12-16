@@ -51,7 +51,9 @@ def default_base(repo: str) -> str:
 
 def _graph_sha(db: str) -> str:
     try:
-        return json.loads((Path(db).parent / "manifest.json").read_text()).get("be_commit_sha", "")
+        from code_intel.freshness.revisions import graph_dir
+
+        return json.loads((graph_dir(db) / "manifest.json").read_text()).get("be_commit_sha", "")
     except (OSError, ValueError):
         return ""
 

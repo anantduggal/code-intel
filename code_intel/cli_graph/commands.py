@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from pathlib import Path
 from typing import Any
 
 import click
@@ -23,9 +22,11 @@ EXIT_AMBIGUOUS = 2
 def open_graph(db: str) -> Any:
     from code_intel.db import KuzuAdapter
 
-    db_path = Path(db)
+    from code_intel.freshness.revisions import resolve_graph
+
+    db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
-        click.echo(f"Error: no graph at '{db_path}'. Run `code-intel build` first (or pass --db).", err=True)
+        click.echo(f"Error: no graph at '{db}'. Run `code-intel build` first (or pass --db).", err=True)
         sys.exit(1)
     adapter = KuzuAdapter(db_path)
     adapter.init_db(read_only=True)
@@ -35,7 +36,9 @@ def open_graph(db: str) -> Any:
 def staleness_note(db: str, repo: str) -> str:
     """'' when the graph was built at HEAD, else a one-line note."""
     try:
-        manifest = json.loads((Path(db).parent / "manifest.json").read_text())
+        from code_intel.freshness.revisions import graph_dir
+
+        manifest = json.loads((graph_dir(db) / "manifest.json").read_text())
         built = manifest.get("be_commit_sha") or ""
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=10,
                               check=False).stdout.strip()

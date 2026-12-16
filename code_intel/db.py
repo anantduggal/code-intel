@@ -98,7 +98,12 @@ class KuzuAdapter:
     """
 
     def __init__(self, db_path: str | Path) -> None:
-        self._db_path = str(db_path)
+        from code_intel.freshness.revisions import resolve_graph
+
+        # `<state>/graph.db` names the published revision, never a file of its own: opening it in place would
+        # create an empty database (read-write) or fail (read-only). Paths inside a revision or staging dir,
+        # and the legacy layout, resolve to themselves.
+        self._db_path = str(resolve_graph(db_path))
         self._patched = False
         self.read_only = False
         self._db: kuzu.Database | None = None
