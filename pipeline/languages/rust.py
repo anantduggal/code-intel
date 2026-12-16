@@ -476,7 +476,7 @@ class RustPlugin(BaseLanguagePlugin):
         generators: set[str] = set()
         for _round in range(4):  # a macro that forwards to a generator generates too
             found_any = False
-            for n, src, crate_root in defs:
+            for n, src, _crate_root in defs:
                 name_node = n.child_by_field_name("name")
                 if name_node is None or text(name_node, src) in generators:
                     continue
@@ -552,7 +552,7 @@ class RustPlugin(BaseLanguagePlugin):
                 cache[key] = found
             return cache[key]
 
-        for method_id, module, self_type, self_path, trait_path in st.impl_links:
+        for method_id, module, self_type, self_path, _trait_path in st.impl_links:
             name = self_type.split("<", 1)[0].rsplit(".", 1)[-1]
             owner = type_item(module, self_path, name)
             item = st.items.get(method_id)
@@ -652,7 +652,7 @@ def _split_top(s: str) -> list[tuple[int, str]]:
         ch = s[i]
         if ch in "\"'rb":
             m = _LITERAL.match(s, i)
-            if m and (ch != "r" and ch != "b" or i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+            if m and ((ch != "r" and ch != "b") or i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
                 i = m.end()
                 continue
         if ch in "([{":
@@ -1133,8 +1133,8 @@ class _Emitter:
                     self.st.fn_uses[parent_id].append(use)
                 else:
                     module.uses.append(use)
-        elif (t == "macro_invocation" or t == "expression_statement" and child.named_child_count == 1
-              and child.named_children[0].type == "macro_invocation") and not in_fn:
+        elif (t == "macro_invocation" or (t == "expression_statement" and child.named_child_count == 1
+              and child.named_children[0].type == "macro_invocation")) and not in_fn:
             self._macro_fn(child, child if t == "macro_invocation" else child.named_children[0], module, prefix=prefix,
                            parent_id=parent_id, is_test=is_test)
         elif t == "foreign_mod_item":

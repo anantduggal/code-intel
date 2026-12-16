@@ -574,7 +574,7 @@ def score(truth: Truth, graph, *, symbol_kinds, def_filter, language: str) -> di
     produced = set()
     unknown_endpoint = 0
     for e in graph.iter_edges():
-        if e.type != EdgeType.CALLS or e.source_id not in {n.id for n in nodes} and e.source_id not in node2sym:
+        if e.type != EdgeType.CALLS or (e.source_id not in {n.id for n in nodes} and e.source_id not in node2sym):
             continue
         s, t = node2sym.get(e.source_id), node2sym.get(e.target_id)
         if s is None or t is None:
