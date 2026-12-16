@@ -135,9 +135,27 @@ def test_dogfood_job_builds_and_checks_this_repo() -> None:
 GITHUB_YAML = sorted(p for ext in ("yml", "yaml") for p in (ROOT / ".github").rglob(f"*.{ext}"))
 _COMMENTED_EXPR = re.compile(r"(?:^|\s)#\s.*\$\{\{")
 _EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+# An unknown name in an expression also stops the file from loading ("Unrecognized named-value"). GitHub matches
+# names without regard to case. A composite action has no `secrets` context: a workflow passes secrets in as inputs.
+CONTEXTS = frozenset({"github", "env", "vars", "job", "jobs", "steps", "runner", "secrets", "strategy", "matrix", "needs", "inputs"})
+FUNCTIONS = frozenset(
+    {"contains", "startswith", "endswith", "format", "join", "tojson", "fromjson", "hashfiles", "success", "always", "cancelled", "failure"}
+)
+LITERALS = frozenset({"true", "false", "null"})
+NOT_IN_COMPOSITE = frozenset({"secrets"})
+_STRING = re.compile(r"'(?:[^']|'')*'")
+_NAME = re.compile(r"(?<![\w.\-])([A-Za-z_][\w-]*)(\s*\()?")
 
 
-def expression_problems(text: str) -> list[str]:
+def named_values(expr: str) -> list[tuple[str, bool]]:
+    """The names an expression's text starts a lookup or a call with, lower-cased: ``(name, is_call)``.
+
+    String literals are dropped first, and a name after a ``.`` is a property, not a lookup.
+    """
+    return [(m[1].lower(), bool(m[2])) for m in _NAME.finditer(_STRING.sub("''", expr))]
+
+
+def expression_problems(text: str, *, composite: bool = False) -> list[str]:
     """The `${{ }}` uses in one workflow or action file that GitHub refuses to load, or that a reader would misread."""
     problems = [
         f"line {n}: an expression inside a comment is still evaluated"
@@ -148,7 +166,23 @@ def expression_problems(text: str) -> list[str]:
     problems += [f"an empty expression ${{{{{e}}}}}" for e in exprs if not e.strip()]
     if text.count("${{") != len(exprs):
         problems.append(f"{text.count('${{') - len(exprs)} unclosed ${{{{")
-    return problems
+    allowed = (CONTEXTS - NOT_IN_COMPOSITE if composite else CONTEXTS) | LITERALS
+    return problems + [p for expr in exprs for p in unknown_names(expr, allowed)]
+
+
+def unknown_names(expr: str, allowed: frozenset[str]) -> list[str]:
+    """A problem for each lookup outside ``allowed`` and each call to a function GitHub does not have."""
+    return [
+        f"unknown name '{name}' in ${{{{ {expr.strip()} }}}}"
+        for name, call in named_values(expr)
+        if name not in (FUNCTIONS if call else allowed)
+    ]
+
+
+def is_composite(text: str) -> bool:
+    """A composite action's metadata file (``runs.using: composite``)."""
+    doc = yaml.safe_load(text)
+    return isinstance(doc, dict) and isinstance(doc.get("runs"), dict) and doc["runs"].get("using") == "composite"
 
 
 def test_github_yaml_files_are_found() -> None:
@@ -158,8 +192,12 @@ def test_github_yaml_files_are_found() -> None:
 
 @pytest.mark.parametrize("path", GITHUB_YAML, ids=lambda p: p.relative_to(ROOT).as_posix())
 def test_every_expression_loads(path: Path) -> None:
-    problems = expression_problems(path.read_text(encoding="utf-8"))
-    assert not problems, f"{path.relative_to(ROOT)}: {problems}. Name the expression in words in comments ('an inline expression')."
+    text = path.read_text(encoding="utf-8")
+    problems = expression_problems(text, composite=is_composite(text))
+    assert not problems, (
+        f"{path.relative_to(ROOT)}: {problems}. GitHub would not load this file. In a comment, name the expression in "
+        "words ('an inline expression'); give a composite action its secrets as inputs."
+    )
 
 
 @pytest.mark.parametrize(
@@ -171,7 +209,21 @@ def test_every_expression_loads(path: Path) -> None:
         ("run: echo ${{  }}\n", 1),
         ("run: echo ${{ inputs.x\n", 1),
         ('run: echo "PR #${{ github.event.number }}" ${{ inputs.a }}\nkey: x-${{ runner.os }}  # cached per OS\n', 0),
+        ("run: echo ${{ input.base }}\n", 1),  # a typo for inputs: "Unrecognized named-value: 'input'"
+        ("if: ${{ !cancelled() && contains(github.event.pull_request.labels.*.name, 'docs') }}\n", 0),
+        ("run: echo ${{ format('{0} secrets(1)', steps.build-it.outputs.sha-1) }} ${{ 1 == 1 && true || null }}\n", 0),
+        ("run: echo ${{ toJson(github) }} ${{ GitHub.SHA }}\n", 0),  # names match without regard to case
+        ("run: echo ${{ fromJSON(env.X).y }} ${{ toYaml(env.X) }}\n", 1),  # no such function
     ],
 )
 def test_expression_problems_are_caught(text: str, found: int) -> None:
     assert len(expression_problems(text)) == found, expression_problems(text)
+
+
+def test_a_composite_action_cannot_read_secrets() -> None:
+    """GitHub refuses to load a composite action that reads `secrets` ("Unrecognized named-value: 'secrets'");
+    a workflow may, and passes them to the action as inputs."""
+    step = "runs:\n  using: composite\n  steps:\n    - run: echo ${{ secrets.TOKEN }}\n      shell: bash\n"
+    assert is_composite(step) and not is_composite("on: push\njobs: {}\n")
+    assert expression_problems(step, composite=True) == ["unknown name 'secrets' in ${{ secrets.TOKEN }}"]
+    assert expression_problems(step) == []
