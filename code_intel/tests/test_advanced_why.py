@@ -148,6 +148,29 @@ def test_detached_head_finds_the_same_merge_pr(shop) -> None:
         _git(repo, "checkout", "-q", "main")
 
 
+def test_a_merge_titled_after_its_pr_gives_its_commits_that_pr(tmp_path) -> None:
+    """A repository that merges with the PR's title ("Skip free items (#21)") and never writes "Merge pull request":
+    the commit the merge brought in gets PR #21, on a branch and on a detached HEAD."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, {"shop/cart.py": V1}, "Add cart totals", "2024-01-01T12:00:00+00:00")
+    _git(repo, "checkout", "-q", "-b", "free-items")
+    free = _commit(repo, {"shop/cart.py": V4}, "Skip free items in totals", "2024-04-01T12:00:00+00:00")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "free-items", "-m", "Skip free items in totals (#21)",
+         date="2024-04-02T12:00:00+00:00")
+    graph = build_python_graph(repo, {"shop/cart.py": V4})
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    by = {c.sha: c for c in why(adapter, "Cart.total", {"": repo}).commits}
+    assert by[free].pr == 21 and by[free].pr_via == "merge"
+    _git(repo, "checkout", "-q", "--detach")
+    by = {c.sha: c for c in why(adapter, "Cart.total", {"": repo}).commits}
+    assert by[free].pr == 21 and by[free].pr_via == "merge"
+
+
 def test_blame_fallback_on_timeout_and_without_history(shop) -> None:
     adapter, repo, _, shas = shop
     full = why(adapter, "Cart.total", {"": repo})

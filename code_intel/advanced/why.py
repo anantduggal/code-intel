@@ -10,8 +10,8 @@ answer already includes a new commit.
    commits, and blame is the fallback when the history walk runs out of time. Blame runs in parallel with the walk,
    so the answer waits for the slower of the two, not their sum.
 3. Commit messages give:
-   - the PR: a squash subject "... (#123)", or the "Merge pull request #123" commit that brought the change into
-     the first-parent history;
+   - the PR: a squash subject "... (#123)", or the merge that brought the change into the first-parent history,
+     titled "Merge pull request #123 ..." or "title (#123)";
    - issue and ticket references: "Fixed #12345 --" (Django's Trac convention), "fixes #201", gh-123, issue URLs;
    - the sentences that state a reason or a constraint ("because", "so that", "must not", "to avoid", ...).
 4. Comments in and just above the symbol that say why: because / NOTE / HACK / WORKAROUND / XXX / TODO / FIXME.
@@ -62,6 +62,14 @@ _LOG_FORMAT = f"{_REC}%H{_SEP}%an{_SEP}%at{_SEP}%s{_SEP}%b"
 
 _SQUASH_PR = re.compile(r"\(#(\d+)\)\s*$")
 _MERGE_PR = re.compile(r"^Merge pull request #(\d+)")
+
+
+def _pr_of_merge(subject: str) -> int | None:
+    """The PR a merge commit's subject names: GitHub's default "Merge pull request #N from ...", or "title (#N)",
+    the message GitHub writes when a repository merges with the pull request's title. On click 8.1.7, 40 of 605
+    first-parent merges are of the second kind; before, the commits they brought in got no PR."""
+    m = _MERGE_PR.match(subject) or _SQUASH_PR.search(subject)
+    return int(m.group(1)) if m else None
 _REFS = [
     # "Fixed #12345 --", "fixes #201", "Refs #1, #2", "close #9": the verb says it is an issue or ticket
     re.compile(r"\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?|refs?|see|ticket)\b:?\s+((?:#\d+(?:\s*,\s*|\s+and\s+)?)+)",
@@ -318,8 +326,8 @@ def _bodies(repo: _Repo, shas: list[str]) -> dict[str, CommitWhy]:
 
 def _uses_merge_prs(repo: _Repo) -> bool:
     try:
-        out = repo.git("log", "--first-parent", "--merges", "-n1", "--format=%s", "--grep=^Merge pull request #",
-                       *(repo.at or ["HEAD"]), timeout=5)
+        out = repo.git("log", "--first-parent", "--merges", "-n1", "--format=%s", "-E", "--grep=^Merge pull request #",
+                       r"--grep=\(#[0-9]+\)[[:space:]]*$", *(repo.at or ["HEAD"]), timeout=5)
     except GitError:
         return False
     return bool(out.strip())
@@ -369,7 +377,8 @@ def _facts(repo: _Repo) -> _Facts:
 
 
 def _merge_prs(repo: _Repo, facts: _Facts, shas: list[str]) -> dict[str, int]:
-    """sha -> the PR whose "Merge pull request #N" commit brought it into the branch's first-parent history.
+    """sha -> the PR whose merge ("Merge pull request #N ..." or "title (#N)") brought it into the branch's
+    first-parent history.
 
     One ``git name-rev`` names every sha relative to the branch, e.g. ``main~12^2~3``. name-rev prefers names
     with fewer merge steps, so the part before the first ``^`` (``main~12``) is the first-parent merge that brought
@@ -403,9 +412,9 @@ def _merge_prs(repo: _Repo, facts: _Facts, shas: list[str]) -> dict[str, int]:
         return {}
     pr_of = {}
     for merge, subject in zip(merges, subjects):
-        m = _MERGE_PR.match(subject)
-        if m:
-            pr_of[merge] = int(m.group(1))
+        pr = _pr_of_merge(subject)
+        if pr:
+            pr_of[merge] = pr
     return {sha: pr_of[merge] for sha, merge in via.items() if merge in pr_of}
 
 
@@ -439,14 +448,14 @@ def _merge_pr_walk(repo: _Repo, sha: str) -> int | None:
     oldest = next((m for m in reversed(merges) if m[0] in desc), None)
     if oldest is None:
         return None
-    m = _MERGE_PR.match(oldest[1])
-    if not m:
+    pr = _pr_of_merge(oldest[1])
+    if not pr:
         return None
     try:
         repo.git("merge-base", "--is-ancestor", sha, f"{oldest[0]}^1", timeout=5)
         return None  # the mainline had it before this merge: it was committed there directly
     except GitError:
-        return int(m.group(1))
+        return pr
 
 
 def _read_lines(repo: _Repo, disk: Path | None, path: str) -> list[str]:
