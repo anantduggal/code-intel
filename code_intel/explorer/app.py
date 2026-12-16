@@ -69,6 +69,7 @@ from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_em
 from search.engine import SearchEngine, load_search_engine, looks_like_identifier
 from search.hybrid import SearchResult
 from search.literal import LiteralIndex, looks_like_literal
+from search.local_embed import load_local_semantic
 from search.symbols import load_symbol_index
 
 logger = logging.getLogger(__name__)
@@ -185,6 +186,12 @@ def register_tools(
             except Exception:
                 logger.warning("Failed to load embedding index", exc_info=True)
 
+    # -- Local embeddings first (search.local_embed): no API key, no network; the Gemini index is then not used --
+    local = load_local_semantic(db_path.parent) if db_path else None
+    if local is not None:
+        embedding_index = None
+        logger.info("Semantic search: local model %s", local[1].name)
+
     # -- Init Gemini client (only if embedding index loaded) --
     genai_client = None
     cached_embed = None
@@ -201,11 +208,11 @@ def register_tools(
             embedding_index = None  # Can't use embeddings without client
 
     # -- One search engine: exact-name pinning + BM25 (+ semantic when embeddings are available) --
-    embeddings_available = embedding_index is not None and genai_client is not None
+    embeddings_available = (embedding_index is not None and genai_client is not None) or local is not None
     search_engine: SearchEngine | None = None
     roots = load_source_roots(db_path.parent, repo_path) if db_path else {}
     if bm25_index is not None:
-        semantic = None
+        semantic = local[0] if local is not None else None
         if embeddings_available and embedding_index is not None and cached_embed is not None:
             _emb_index, _embed = embedding_index, cached_embed
 
@@ -228,6 +235,8 @@ def register_tools(
             body=body_index,
             literal=LiteralIndex(symbols, roots) if symbols is not None and roots else None,
         )
+        if local is not None:
+            search_engine.semantic_weight = local[1].semantic_weight
         logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
 
     # This closure, the adapter and both indexes belong to one server revision.

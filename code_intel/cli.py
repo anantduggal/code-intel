@@ -570,7 +570,7 @@ def _try_incremental_build(
     _log("Rebuilding BM25 index...")
     stage("search_index")
     write_search_indexes(graph, output_dir, existing_text_reprs, build_bm25=build_bm25_index,
-        source_roots=default_source_roots(repo_path, frontend_root),
+        source_roots=default_source_roots(repo_path, frontend_root), embedder="auto",
     )
 
     # Rebuild embedding index fully (D-08)
@@ -826,7 +826,7 @@ def build(
     _log("Building BM25 + symbol indexes...")
     stage("search_index")
     write_search_indexes(graph, output_dir, text_reprs, build_bm25=build_bm25_index,
-        source_roots=default_source_roots(repo_path, frontend_root),
+        source_roots=default_source_roots(repo_path, frontend_root), embedder="auto",
     )
 
     _log("Building embedding index...")
@@ -1388,6 +1388,16 @@ def _register_review_command() -> None:
 
 
 _register_review_command()
+
+
+def _register_embed_commands() -> None:
+    """Add `code-intel models` (local embedding models): code_intel/cli_embed.py."""
+    from code_intel.cli_embed import register
+
+    register(cli)
+
+
+_register_embed_commands()
 
 if __name__ == "__main__":
     cli()

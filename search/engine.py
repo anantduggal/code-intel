@@ -42,6 +42,8 @@ _SNIPPET_CHARS = 200
 
 #: RRF weight of the literal list (measured: unweighted, the long BM25 lists still outvote an exact phrase match).
 LITERAL_WEIGHT = 2.0
+#: RRF weight of the semantic list (tuned on the concept sets with the default local embedder).
+SEMANTIC_WEIGHT = 1.0
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _COMPOUND = re.compile(r"[_.0-9]|[a-z][A-Z]")
@@ -62,6 +64,8 @@ class SearchEngine:
     text_reprs: dict[str, str] = field(default_factory=dict)
     symbols: SymbolIndex | None = None
     semantic: SemanticSearch | None = None
+    #: RRF weight of the semantic list; the embedding model's own (search.local_embed.MODELS) when it has one
+    semantic_weight: float = SEMANTIC_WEIGHT
     body: BM25Index | None = None
     literal: LiteralIndex | None = None
     _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
@@ -144,17 +148,27 @@ class SearchEngine:
                 names.append("body")
                 lists.append([d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
                 weights.append(1.0)
+            literal_hits: list[str] = []
             if self.literal is not None and looks_like_literal(query):
+                literal_hits = self.literal.search(query, top_k=depth, allow=allowed)
                 names.append("literal")
-                lists.append(self.literal.search(query, top_k=depth, allow=allowed))
+                lists.append(literal_hits)
                 weights.append(LITERAL_WEIGHT)
-        if mode in ("hybrid", "semantic"):
+        # When the semantic list is left out of hybrid:
+        # - Text that occurs verbatim in the code (a pasted error message or log line) is answered by the literal
+        #   list; semantic neighbours only outvote it. Measured on click with granite: fusing them anyway took literal
+        #   hit@1 from 1.00 to 0.725.
+        # - A name that no lexical list matches gets no semantic guesses. Nearest neighbours always exist, so they
+        #   would undo the "no results" answer for an unknown name (code-intel nonsense set: zero results 4/20 -> 0/20
+        #   with them, 4/20 kept without).
+        name_unmatched = looks_like_identifier(query) and not any(lists)
+        if mode == "semantic" or (mode == "hybrid" and not literal_hits and not name_unmatched):
             assert self.semantic is not None
             names.append("semantic")
             # the vector index has no mask: over-fetch, then filter
             hits = [d for d, _ in self.semantic(query, depth if allowed is None else depth * 5)]
             lists.append([d for d in hits if allowed is None or d in allowed][:depth])
-            weights.append(1.0)
+            weights.append(self.semantic_weight)
 
         pinned = self.symbols.exact(query) if (self.symbols is not None and mode != "semantic") else []
         if allowed is not None:

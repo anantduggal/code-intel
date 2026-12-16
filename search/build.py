@@ -44,6 +44,7 @@ def write_search_indexes(
     build_bm25: Callable[[dict[str, str]], Any] = build_bm25_index,
     source_roots: dict[str, Path] | None = None,
     delta: StorageDelta | None = None,
+    embedder: Any = None,
 ) -> None:
     """Write the lexical search artifacts for ``graph``.
 
@@ -55,8 +56,13 @@ def write_search_indexes(
     - ``search_manifest.json``: where the source lives (for the literal retriever at query time).
     - ``names.json``: definition name -> count, the agent hook's cheap "is this a symbol?" gate.
 
-    The embedding index is built separately because it needs an embedding provider.  ``build_bm25`` is injectable so
-    callers (and their tests) control how the keyword indexes are built.
+    - ``embedding_local.*`` + ``embedding_manifest.json`` (when ``embedder`` is given and ``source_roots`` too): the
+      body records of non-test symbols embedded by a local model (``search.local_embed``). ``"auto"`` uses the
+      configured model when the extra and its files are present, and skips quietly otherwise. Only records whose
+      text changed since the last build are embedded again.
+
+    The Gemini embedding index is built separately because it needs a cloud provider.  ``build_bm25`` is injectable
+    so callers (and their tests) control how the keyword indexes are built.
     """
     from code_intel.mcp.hubs import save_hubs
 
@@ -81,16 +87,49 @@ def write_search_indexes(
     symbols.save(output_dir / SYMBOLS_FILE)
     (output_dir / NAMES_FILE).write_text(json.dumps({"format": 1, "names": symbols.name_counts()}))
     if source_roots:
+        rendered: dict[str, str] = {}
+
         def render_body(only):
-            return generate_body_representations(graph, source_roots, metadata=text_reprs, only=only)
+            records = generate_body_representations(graph, source_roots, metadata=text_reprs, only=only)
+            if only is None:
+                rendered.update(records)  # a full render: the embedding step reuses it instead of rendering again
+            return records
 
         write_index(BODY_INDEX_FILE, render_body)
+        incremental = delta is not None and not delta.full
+        _embed_locally(graph, output_dir, embedder, rendered, render_body,
+                       dirty=delta.search_dirty if incremental else None)
     manifest = {
         "format": _MANIFEST_FORMAT,
         "tokenizer": TOKENIZER_VERSION,
         "source_roots": {prefix: str(Path(root).resolve()) for prefix, root in (source_roots or {}).items()},
     }
     (output_dir / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2))
+
+
+def _embed_locally(
+    graph: KnowledgeGraph, output_dir: Path, embedder: Any, rendered: dict[str, str],
+    render: Callable[[set[str] | None], dict[str, str]], dirty: frozenset[str] | set[str] | None,
+) -> None:
+    """Embed body records with the local model (search.local_embed), touching only what changed.
+
+    On an incremental build, ids outside ``dirty`` (the delta's search-dirty set, which already includes callers and
+    callees whose headers changed) keep last build's vectors without being rendered. That keeps ``update`` at the
+    cost of the edit instead of the repo's size.
+    """
+    if embedder is None:
+        return
+    from search.local_embed import build_local_embedding_index, embeddable_ids, load_local_embedder
+
+    if embedder == "auto":
+        embedder = load_local_embedder()
+        if embedder is None:
+            return
+    ids = embeddable_ids(graph)
+    unchanged = () if dirty is None else [i for i in ids if i not in dirty]
+    stats = build_local_embedding_index(rendered, ids, output_dir, embedder, unchanged=unchanged, render=render)
+    logger.info("Local embeddings (%s): %d records, %d rendered, %d embedded, %d reused, %.1f s",
+                embedder.spec.name, stats.records, stats.rendered, stats.embedded, stats.reused, stats.seconds)
 
 
 def load_source_roots(index_dir: str | Path, repo_root: str | Path | None = None) -> dict[str, Path]:
