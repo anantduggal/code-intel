@@ -17,6 +17,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
+from pipeline.parse_cache import cached_parse
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
 
@@ -76,7 +77,7 @@ def parse_repo(
             continue
 
         # Parse via tree-sitter
-        tree = parser.parse(source)
+        tree = cached_parse(parser, source)
         _ast_cache[file_path] = tree
 
         # Skip files with parse errors entirely (no partial entries)

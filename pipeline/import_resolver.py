@@ -19,6 +19,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
+from pipeline.parse_cache import cached_parse
 
 logger = logging.getLogger(__name__)
 
@@ -286,7 +287,7 @@ def _parse_init_exports(
     except OSError:
         return None
 
-    tree = parser.parse(source)
+    tree = cached_parse(parser, source)
     if tree.root_node.has_error:
         return None
 
@@ -395,7 +396,7 @@ def _extract_imports_from_file(file_path: str, repo_path: Path) -> list[RawImpor
     except OSError:
         return []
 
-    tree = _MODULE_PARSER.parse(source)
+    tree = cached_parse(_MODULE_PARSER, source)
 
     if tree.root_node.has_error:
         return []
@@ -896,7 +897,7 @@ def _follow_reexport(
         return None
 
     parser = Parser(PY_LANGUAGE)
-    tree = parser.parse(source)
+    tree = cached_parse(parser, source)
 
     for child in tree.root_node.children:
         if child.type != "import_from_statement":

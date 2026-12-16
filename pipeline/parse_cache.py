@@ -1,0 +1,76 @@
+"""Parse each source file once per build and share the tree across pipeline stages.
+
+Several stages (symbol extraction, import resolution, call tracing, type analysis,
+entry points) each read and tree-sitter-parse the same files. Inside a
+:func:`parse_session`, :func:`cached_parse` returns the tree already parsed for the
+same bytes and grammar, so each distinct file content is parsed once. Outside a
+session it parses directly, so long-running processes keep no trees.
+
+The key is the content digest plus the grammar, not the path: an edited file
+never gets a stale tree, and identical files (empty ``__init__.py``) share one.
+Trees are only read by the stages (never edited), so sharing them is safe.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import hashlib
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any, TypeVar
+
+from tree_sitter import Language, Parser, Tree
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+@dataclass
+class _Session:
+    trees: dict[tuple[bytes, Language], Tree] = field(default_factory=dict)
+    hits: int = 0
+    misses: int = 0
+
+
+_session: _Session | None = None
+
+
+@contextlib.contextmanager
+def parse_session() -> Iterator[_Session]:
+    """Share parsed trees until the outermost session exits (re-entrant)."""
+    global _session
+    if _session is not None:
+        yield _session
+        return
+    _session = _Session()
+    try:
+        yield _session
+    finally:
+        _session = None
+
+
+def with_parse_session(fn: F) -> F:
+    """Decorator: run *fn* inside a :func:`parse_session`."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with parse_session():
+            return fn(*args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def cached_parse(parser: Parser, source: bytes) -> Tree:
+    """``parser.parse(source)``, reusing this session's tree for the same bytes and grammar."""
+    session = _session
+    if session is None:
+        return parser.parse(source)
+    key = (hashlib.blake2b(source, digest_size=16).digest(), parser.language)
+    tree = session.trees.get(key)
+    if tree is None:
+        tree = parser.parse(source)
+        session.trees[key] = tree
+        session.misses += 1
+    else:
+        session.hits += 1
+    return tree
