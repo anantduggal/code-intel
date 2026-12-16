@@ -23,17 +23,15 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
-from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.extras import MissingExtraError, has_module
-from code_intel.mcp.resources import register_resources
-from code_intel.mcp.envelope import Status, ref_error, tool_error
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -41,10 +39,13 @@ from code_intel.mcp.descriptions import (
     IMPACT_DESCRIPTION,
     SEARCH_DESCRIPTION,
 )
+from code_intel.mcp.envelope import Status, ref_error, tool_error
 from code_intel.mcp.resolve import Resolution, resolve_symbol
+from code_intel.mcp.resources import register_resources
 from code_intel.mcp.staleness import check_staleness, format_staleness_header
 from code_intel.mcp.surface import compact_tools, enabled_tools, prune_tools
 from code_intel.mcp.surface import instructions as surface_instructions
+from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.callers import format_callers
 from code_intel.mcp.tools.context import format_context
 from code_intel.mcp.tools.coupling import format_coupling
@@ -53,7 +54,6 @@ from code_intel.mcp.tools.dead_code import format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
-from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.feature_flag import register_feature_flag_tool
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees
 from code_intel.mcp.tools.impact_answer import format_impact_answer
@@ -63,8 +63,8 @@ from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
-from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
 from search.build import BODY_INDEX_FILE, load_source_roots
+from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
 from search.engine import SearchEngine, load_search_engine, looks_like_identifier
 from search.hybrid import SearchResult
 from search.literal import LiteralIndex, looks_like_literal

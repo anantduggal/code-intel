@@ -17,8 +17,8 @@ from typing import Any
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of
 from code_intel.mcp.hints import context_hints
-from code_intel.mcp.skills import scoped_guidance
 from code_intel.mcp.scope import ScopeType, build_scope_clause
+from code_intel.mcp.skills import scoped_guidance
 
 logger = logging.getLogger(__name__)
 
