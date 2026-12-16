@@ -741,6 +741,7 @@ def create_mcp_server(
 
     follower = GraphFollower(db_path, load)
     follower.get()  # load now, so a missing or broken graph fails at start
+    follower.watch()  # load each new revision when it is published, not on the first request after it
     return FollowingFastMCP(follower, **settings)
 
 

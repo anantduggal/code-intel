@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -102,6 +104,61 @@ def test_unchanged_current_does_not_reload(tmp_path: Path) -> None:
     follower = GraphFollower(db, load)
     states = {id(follower.get()) for _ in range(50)}
     assert len(states) == 1 and loads == [_current_rev(db)]
+
+
+def _wait_for(condition, seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def _recording_follower(db: Path) -> tuple[GraphFollower, list[tuple[str | None, str]]]:
+    loads: list[tuple[str | None, str]] = []  # (revision, thread that loaded it)
+
+    def load(path: Path, rev: str | None) -> GraphState:
+        loads.append((rev, threading.current_thread().name))
+        return GraphState(db_path=path, rev=rev, adapter=None, mcp=None)  # type: ignore[arg-type]
+
+    return GraphFollower(db, load), loads
+
+
+def test_a_published_revision_is_loaded_before_any_request_asks_for_it(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    db = tmp_path / ".code-intel" / "graph.db"
+    _build(repo, db)
+    follower, loads = _recording_follower(db)
+    follower.get()
+    stop = follower.watch(interval=0.01)
+
+    repo.write("shop/cart/discount.py", DISCOUNT)
+    repo.commit("add discount")
+    _build(repo, db, "--incremental")
+
+    assert _wait_for(lambda: len(loads) == 2), loads  # nobody asked: the watcher loaded it
+    new_rev, thread = loads[1]
+    assert new_rev == _current_rev(db) and thread.startswith("graph-watch")
+    assert follower.get().rev == new_rev and len(loads) == 2  # the first request finds it loaded
+    stop.set()
+
+
+def test_a_stopped_watcher_leaves_reloading_to_requests(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    db = tmp_path / ".code-intel" / "graph.db"
+    _build(repo, db)
+    follower, loads = _recording_follower(db)
+    follower.get()
+    follower.watch(interval=0.01).set()
+
+    repo.write("shop/cart/discount.py", DISCOUNT)
+    repo.commit("add discount")
+    _build(repo, db, "--incremental")
+    time.sleep(0.2)
+
+    assert len(loads) == 1  # stopped: nothing loaded in the background
+    assert follower.get().rev == _current_rev(db) and loads[1][1] == threading.current_thread().name
 
 
 def test_a_revision_that_fails_to_load_keeps_the_old_one(tmp_path: Path) -> None:
