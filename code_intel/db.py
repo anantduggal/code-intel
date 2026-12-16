@@ -5,6 +5,7 @@ import logging
 import os
 import random
 from collections.abc import Iterable
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,9 @@ logger = logging.getLogger(__name__)
 # Bound temporary Arrow buffers independently of the DELETE parameter limit.
 _COPY_ROWS = 1_000_000
 _BATCH_SIZE = 2000
+# Each MERGE is a round trip. Bound those independently of the file
+# threshold so a single large file still uses bulk COPY.
+_MAX_MERGE_ROWS = 16
 
 
 def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> str:
@@ -63,9 +67,27 @@ def max_db_size() -> int:
     return size
 
 
+def _buffer_pool_size(path: str | Path) -> int:
+    """Avoid sizing every reader and private delta copy for the whole host.
+
+    Small existing databases pay for the default pool on every open, including
+    revision swaps. Leave new bulk loads and large databases on Kuzu's native
+    sizing since the final graph and COPY working set are unknown at open.
+    """
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return 0
+    if not size or size > 1 << 30:
+        return 0
+    return max(512 << 20, 4 * size)
+
+
 def open_database(path: str | Path, read_only: bool = False) -> kuzu.Database:
     """Every Kuzu database in code-intel is opened here, with a bounded address-space reservation."""
-    return kuzu.Database(str(path), read_only=read_only, max_db_size=max_db_size())
+    return kuzu.Database(
+        str(path), read_only=read_only, max_db_size=max_db_size(), buffer_pool_size=_buffer_pool_size(path),
+    )
 
 
 class KuzuAdapter:
@@ -284,41 +306,87 @@ class KuzuAdapter:
             conn.execute("ROLLBACK")
             raise
 
-    def apply_delta(self, graph: KnowledgeGraph, delta: StorageDelta | None) -> None:
-        """Patch a private DB copy seeded from the same normalized base as delta.
+    def _merge_small_delta(self, delta: StorageDelta) -> None:
+        """Update rows in place so unchanged callers never need to be reinserted.
 
-        Replacing nodes drops unchanged relationships. Restore each incident edge
-        from the final graph. Plain DELETE handles changes between stable nodes.
-        For broad reanalysis a bulk replacement costs less than many deletes.
-        A failed write must discard staging, never publish partial results.
+        COPY needs an Arrow table even for one row. For small non-destructive
+        edits the parameterized writes also avoid opening the Arrow stack.
+        The surrounding revision is private and discarded on any write error.
         """
+        for n in delta.nodes_upsert:
+            meta = json.dumps(n.metadata) if n.metadata is not None else None
+            self.query(
+                "MERGE (n:CodeNode {id: $id}) SET n.name=$name, n.kind=$kind, n.file_path=$file_path, "
+                "n.start_line=$start_line, n.end_line=$end_line, n.docstring=$docstring, "
+                "n.size_bytes=$size_bytes, n.line_count=$line_count, n.qualified_name=$qualified_name, "
+                "n.decorators=$decorators, n.parameters=$parameters, n.is_async=$is_async, "
+                "n.is_test=$is_test, n.source=$source, n.repo=$repo, n.metadata=$metadata",
+                {
+                    "id": n.id, "name": n.name, "kind": n.kind.value, "file_path": n.file_path,
+                    "start_line": n.start_line, "end_line": n.end_line, "docstring": n.docstring,
+                    "size_bytes": n.size_bytes, "line_count": n.line_count, "qualified_name": n.qualified_name,
+                    "decorators": json.dumps(n.decorators) if n.decorators is not None else None,
+                    "parameters": n.parameters, "is_async": n.is_async, "is_test": n.is_test,
+                    "source": n.source, "repo": _derive_repo(n.id, n.kind.value, meta), "metadata": meta,
+                },
+            )
+        for e in delta.edges_upsert:
+            self.query(
+                "MATCH (a:CodeNode {id: $src}), (b:CodeNode {id: $dst}) "
+                "MERGE (a)-[r:CodeRelation {type: $kind}]->(b) "
+                "SET r.confidence=$confidence, r.metadata=$metadata",
+                {"src": e.source_id, "dst": e.target_id, "kind": e.type.value,
+                 "confidence": e.confidence, "metadata": json.dumps(e.metadata)},
+            )
+
+    def apply_delta(self, graph: KnowledgeGraph, delta: StorageDelta | None) -> None:
+        """Patch a private copy of the normalized base once. Discard it on failure."""
         if self._patched:
             raise RuntimeError("Open a new private database for each revision")
         if delta is None or delta.full:
-            self.drop_and_recreate()
-            self.bulk_load(graph)
+            self._rewrite(graph)
             return
 
+        # A bounded MERGE costs the same number of calls even in a tiny repo.
+        # Counting files for the bulk threshold here would scan every node.
+        if not delta.nodes_delete and not delta.edges_delete:
+            changed = len(delta.nodes_upsert) + len(delta.edges_upsert)
+            if not changed:
+                return
+            if changed <= _MAX_MERGE_ROWS:
+                self._patched = True
+                self._merge_small_delta(delta)
+                self._check_edge_count(graph)
+                return
+
+        upserts = {n.id for n in delta.nodes_upsert}
+        remove = upserts.union(delta.nodes_delete)
+        if self._requires_reload(graph, delta, remove):
+            self._rewrite(graph)
+            return
+        self._patched = True
+        self._replace_rows(graph, delta, upserts, remove)
+        self._check_edge_count(graph)
+
+    def _rewrite(self, graph: KnowledgeGraph) -> None:
+        self.drop_and_recreate()
+        self.bulk_load(graph)
+
+    def _requires_reload(self, graph: KnowledgeGraph, delta: StorageDelta, remove: set[str]) -> bool:
+        """Avoid costly broad deletes and Kuzu 0.11.3's self-loop count drift."""
+        if len(remove) > max(100, graph.node_count // 20):
+            return True
         if delta.files_changed:
             file_count = sum(n.kind == NodeKind.FILE for n in graph.iter_nodes())
             if len(delta.files_changed) * 20 > file_count:
-                self.drop_and_recreate()
-                self.bulk_load(graph)
-                return
-        upserts = {n.id for n in delta.nodes_upsert}
-        remove = upserts.union(delta.nodes_delete)
-        # Kuzu 0.11.3 overcounts relationships after detaching a self-loop.
-        # Broad updates are also cheaper as bulk replacements.
-        if len(remove) > max(100, graph.node_count // 20) or (remove and self.query(
+                return True
+        return bool(remove and self.query(
             "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
             "WHERE a.id IN $ids AND a.id = b.id RETURN a.id LIMIT 1", {"ids": list(remove)}
-        )):
-            self.drop_and_recreate()
-            self.bulk_load(graph)
-            return
-        if not remove and not delta.edges_upsert and not delta.edges_delete:
-            return
-        self._patched = True
+        ))
+
+    def _replace_rows(self, graph: KnowledgeGraph, delta: StorageDelta, upserts: set[str], remove: set[str]) -> None:
+        """COPY replaces a node, so even unchanged callers must be restored."""
         if remove:
             # DETACH can double count edges between removed nodes, even without
             # a self-loop. Delete each relationship once before removing nodes.
@@ -329,33 +397,34 @@ class KuzuAdapter:
             )
             self.query("MATCH (n:CodeNode) WHERE n.id IN $ids DELETE n", ids)
 
-        # An edge can change confidence or metadata without changing its key.
         edges = {(e.source_id, e.target_id, e.type.value): e for e in delta.edges_upsert}
+        self._unlink_edges(set(delta.edges_delete).union(edges), remove)
+        incident: Iterable[Edge] = ()
+        if upserts:
+            self._copy_nodes(list(delta.nodes_upsert))
+            incident = (e for e in graph.iter_edges() if e.source_id in upserts or e.target_id in upserts)
+        if edges or upserts:
+            # _copy_edges already keeps the best confidence and the first tie.
+            self._copy_edges(chain(edges.values(), incident), graph.node_ids())
+
+    def _unlink_edges(self, keys: set[tuple[str, str, str]], removed_nodes: set[str]) -> None:
+        """Replace even stable keys when the confidence or metadata changes."""
         unlink = [{"src": a, "dst": b, "kind": kind}
-                  for a, b, kind in set(delta.edges_delete).union(edges)
-                  if a not in remove and b not in remove]
+                  for a, b, kind in keys
+                  if a not in removed_nodes and b not in removed_nodes]
         for offset in range(0, len(unlink), _BATCH_SIZE):
             self.query(
                 "UNWIND $rows AS item MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
                 "WHERE a.id = item.src AND b.id = item.dst AND r.type = item.kind DELETE r",
                 {"rows": unlink[offset:offset + _BATCH_SIZE]},
             )
-        if upserts:
-            self._copy_nodes(list(delta.nodes_upsert))
-            for edge in graph.iter_edges():
-                if edge.source_id in upserts or edge.target_id in upserts:
-                    key = edge.source_id, edge.target_id, edge.type.value
-                    if key not in edges or edges[key].confidence < edge.confidence:
-                        edges[key] = edge
-        if edges:
-            self._copy_edges(edges.values(), graph.node_ids())
 
+    def _check_edge_count(self, graph: KnowledgeGraph) -> None:
         # The writer receives a normalized graph. Never publish a revision with
         # counters that disagree with its logical rows (Kuzu 0.11.3).
         if self.query("MATCH ()-[r:CodeRelation]->() RETURN count(r)") != [[graph.edge_count]]:
             logger.warning("Relationship count drifted during delta write. Replacing the staged tables.")
-            self.drop_and_recreate()
-            self.bulk_load(graph)
+            self._rewrite(graph)
 
     def delta_load(self, delta: GraphDelta, graph: KnowledgeGraph) -> None:
         """Apply a GraphDelta to KuzuDB via batch DELETE, COPY FROM, and UNWIND SET.

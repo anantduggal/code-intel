@@ -37,3 +37,18 @@ def test_close_is_idempotent_and_reopenable(tmp_path):
 def test_max_db_size_from_env(monkeypatch, raw, expected):
     monkeypatch.setenv(MAX_DB_SIZE_ENV, raw)
     assert max_db_size() == expected
+
+
+def test_pool_tracks_existing_graph_size(tmp_path):
+    from code_intel.db import _buffer_pool_size
+
+    path = tmp_path / "graph.db"
+    assert _buffer_pool_size(path) == 0
+    with path.open("wb") as db:
+        assert _buffer_pool_size(path) == 0
+        db.truncate(83 << 20)
+        assert _buffer_pool_size(path) == 512 << 20
+        db.truncate(160 << 20)
+        assert _buffer_pool_size(path) == 640 << 20
+        db.truncate((1 << 30) + 1)
+        assert _buffer_pool_size(path) == 0

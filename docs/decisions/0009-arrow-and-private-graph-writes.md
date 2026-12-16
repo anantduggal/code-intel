@@ -17,9 +17,19 @@ a field. For repeated edges with the same source, target and type, keep the high
 row on a tie. Skip edges with missing endpoints.
 
 For a small change, `KuzuAdapter.apply_delta` expects a private copy of the matching base database, a fresh
-writer and a normalized target graph. Delete incident relationships once, then remove the old nodes. Restore
+writer and a normalized target graph. For up to 16 inserts or updates without deletions, use parameterized
+`MERGE` by node ID and by relationship triple. Set all stored fields, including nulls. This preserves callers
+and recursive edges without scanning the target graph to reconstruct them. Each operation requires a round
+trip, so the row limit bounds that cost even if one file accounts for many changes. Check this bound
+before counting files. A file count alone would scan every node on a one-row edit.
+
+For edits with deletions or more rows, delete incident relationships once, then remove the old nodes. Restore
 every relationship touching a replacement from the target graph, including relationships whose source was
-unchanged. Check the final relationship count. Discard staging if the write fails.
+unchanged. Both paths check the final relationship count. Discard staging if the write fails.
+
+Existing databases of up to 1 GiB get a buffer pool of four times the file size with a 512 MiB minimum.
+This limits startup work when a small graph opens on a host with a lot of RAM. An empty database gives no
+estimate of the incoming bulk load, so new and larger databases retain Kuzu's default sizing.
 
 ## Alternatives
 
@@ -28,7 +38,7 @@ unchanged. Check the final relationship count. Discard staging if the write fail
 - **Reuse one open writer across revisions.** Repeated delete and append cycles exposed a native lock failure.
   A private copy protects readers. Reopening the writer also isolates the next update from the previous handle.
 - **Always apply a delta.** Broad changes can cost more than a bulk load. The writer reloads for missing or full
-  deltas, changes above the file or node thresholds, a self-loop on a replaced endpoint, or count drift.
+  deltas, larger edits above the file or node thresholds, a self-loop on an endpoint about to be deleted, or count drift.
 
 ## Evidence
 
@@ -58,6 +68,23 @@ uv run python -m pytest -q code_intel/tests/test_bulk_copy.py code_intel/tests/t
 
 The [loader comparison](../perf.md#storage-and-serving) reopens each database and compares stored rows
 including edge endpoints. Compare the same trusted graph and memory settings across batch sizes.
+
+### Reproduce a small private write
+
+Use a trusted local build of Click 8.1.8. The probe reads the build pickle and prepares the target graph
+before timing. It updates the file size and adds one function and its definition edge. Each invocation uses
+a new process and a separate output. Verification reopens the databases and compares every stored column.
+
+```sh
+work=$(mktemp -d)
+git clone -q --branch 8.1.8 --depth 1 https://github.com/pallets/click "$work/click"
+python -m code_intel.cli build --repo "$work/click" --db "$work/base/graph.db"
+python -m eval.perf.storage_delta "$work/base" src/click/__init__.py "$work/full" --full
+python -m eval.perf.storage_delta "$work/base" src/click/__init__.py "$work/edit" --verify "$work/full"
+```
+
+The timer includes the private copy, database open, write and close. Search, parsing, revision publication
+and server startup are separate costs. The probe also reports whether the writer selected a patch.
 
 ## Consequences
 
