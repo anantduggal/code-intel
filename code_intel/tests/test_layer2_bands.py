@@ -170,3 +170,8 @@ def test_mcp_differences_counts_replies_that_differ_once_layer2_is_masked() -> N
     ours = [dict(full[0], reply="1. tax"), dict(full[1], reply=CONTEXT_FULL.replace("Cart pricing", "Other"))]
     assert mcp_differences(ours, full) == 1  # search differs; context differs only in its community
     assert mcp_differences(ours[:1], full) == 2  # not the same questions
+
+
+def test_nmi_of_identical_partitions_is_exactly_one() -> None:
+    part = {f"n{i}": f"c{i % 7}" for i in range(1229)}
+    assert nmi(part, dict(part)) == 1.0

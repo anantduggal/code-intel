@@ -120,7 +120,8 @@ def nmi(a: Partition, b: Partition) -> float:
         return 1.0
     count_a, count_b = Counter(labels_a), Counter(labels_b)
     mutual = sum(c / n * math.log(c * n / (count_a[x] * count_b[y])) for (x, y), c in Counter(zip(labels_a, labels_b, strict=True)).items())
-    return 2 * mutual / (h_a + h_b)
+    # Rounding can put identical partitions a hair above 1 (1.0000000000000002 on click); NMI is in [0, 1].
+    return min(1.0, 2 * mutual / (h_a + h_b))
 
 
 def _entropy(counts: Iterable[int], n: int) -> float:
