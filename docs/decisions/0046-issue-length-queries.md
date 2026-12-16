@@ -1,9 +1,6 @@
 # 0046. Issue-length queries rank on code bodies and the names they mention
 
-**Status:** Proposed (commits "feat(search): issue-length queries rank on code bodies, link the names they mention,
-list tests last", "feat(search): fuse the callers and callees of the names a query mentions", "fix(search): a pasted
-code line is answered by the literal list", "perf(search): issue-length queries score each distinct term once" and
-"fix(search): link a dotted module path to its file").
+**Status:** Accepted (`0f78b5e` to `50910d6`).
 Extends [0010](0010-live-bm25-postings.md).
 
 ## Context
@@ -52,9 +49,18 @@ a file can't contain it.
 
 ## Evidence
 
-Measured on SWE-bench Lite Django. The runner rebuilt this branch's search indexes from each task's graph and
-reproduced the previous default's stored ranks on 20/20 tasks with the previous code. An independent rebuild
-matched its ranks on 20/20. Default search, tests included, n=102:
+The localization numbers come from an external harness that is not in this repository yet, so they cannot be rerun
+from here. Its inputs are public:
+- the dataset is SWE-bench Lite as filtered by LocAgent (`czlll/SWE-bench_Lite`, the 102 Django tasks);
+- the gold is each task's `edit_functions` at its base commit;
+- the metric is LocAgent's Acc@k;
+- the paired bootstrap uses 5,000 resamples, seed 7.
+
+The harness built each base commit's graph, rebuilt the search indexes with this change's `write_search_indexes`, and
+ran `SearchEngine.search(issue, top_k=100)` at the defaults. It reproduced the previous default's stored ranks on
+20/20 tasks. A second, independent harness reproduced this decision's ranks on 102/102. The claims that can be rerun
+here are the retrieval suite (`eval/retrieval/run.py --retriever engine`, unchanged on code-intel, click and rich) and
+the bit-equality tests in `code_intel/tests/test_search_fast_paths.py`. Default search, tests included, n=102:
 
 | | file@1 | file@5 | module@10 | func@5 | func@10 |
 |---|---|---|---|---|---|
