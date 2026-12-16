@@ -40,7 +40,9 @@ SYMBOL_KINDS: tuple[str, ...] = (
 )
 _KIND_RANK = {k: i for i, k in enumerate(SYMBOL_KINDS)}
 _KINDS = frozenset(k.value for k in NodeKind)
-_NODE_COLUMNS = "n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test"
+#: The node fields a NodeInfo is read from, in order.
+_FIELDS = ("id", "name", "kind", "file_path", "start_line", "end_line", "is_test")
+_NODE_COLUMNS = ", ".join(f"n.{f}" for f in _FIELDS)
 #: Most candidates kept for one name.
 MAX_CANDIDATES = 8
 
@@ -126,6 +128,12 @@ def node_infos(adapter: KuzuAdapter, ids: list[str]) -> dict[str, NodeInfo]:
         return {}
     rows = adapter.query(f"MATCH (n:CodeNode) WHERE n.id IN $ids RETURN {_NODE_COLUMNS}", {"ids": list(ids)})
     return {r[0]: _row_to_info(r) for r in rows}
+
+
+def matching_nodes(adapter: KuzuAdapter, match: str, params: dict[str, Any], alias: str = "n") -> list[NodeInfo]:
+    """The nodes a query binds to ``alias``, as NodeInfo; ``match`` is the query up to its RETURN."""
+    columns = ", ".join(f"{alias}.{f}" for f in _FIELDS)
+    return [_row_to_info(r) for r in adapter.query(f"{match} RETURN {columns}", params)]
 
 
 def _rank(info: NodeInfo) -> tuple[Any, ...]:
