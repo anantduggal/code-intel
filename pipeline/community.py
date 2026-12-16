@@ -201,6 +201,9 @@ def detect_communities(
         if community_id not in matched_existing:
             graph.remove_community(community_id)
             dissolved_count += 1
+    # Communities whose MEMBER_OF edges were all removed are not in existing_members.
+    orphaned, _ = graph.remove_orphan_layer2_nodes()
+    dissolved_count += orphaned
 
     total = leiden_count + isolated_count
     logger.info(

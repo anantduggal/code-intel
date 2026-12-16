@@ -117,6 +117,34 @@ class KnowledgeGraph:
                 community_members.setdefault(edge.target_id, set()).add(edge.source_id)
         return {cid: frozenset(members) for cid, members in community_members.items()}
 
+    def remove_orphan_layer2_nodes(self) -> tuple[int, int]:
+        """Remove Community nodes with no MEMBER_OF and Process nodes with no STEP_IN_PROCESS.
+
+        Membership can vanish without the community being visited: an incremental
+        build removes the MEMBER_OF edges of changed symbols, and a community found
+        only through its edges is then invisible. This scans by node kind instead.
+        Also drops edges that still point at the removed nodes.
+
+        Returns:
+            (communities_removed, processes_removed)
+        """
+        from code_intel.constants import EdgeType, NodeKind
+
+        with_members = {e.target_id for e in self._edges if e.type == EdgeType.MEMBER_OF}
+        with_steps = {e.target_id for e in self._edges if e.type == EdgeType.STEP_IN_PROCESS}
+        orphan_communities = {
+            nid for nid, n in self._nodes.items() if n.kind == NodeKind.COMMUNITY and nid not in with_members
+        }
+        orphan_processes = {
+            nid for nid, n in self._nodes.items() if n.kind == NodeKind.PROCESS and nid not in with_steps
+        }
+        gone = orphan_communities | orphan_processes
+        if gone:
+            for nid in gone:
+                del self._nodes[nid]
+            self._edges = [e for e in self._edges if e.source_id not in gone and e.target_id not in gone]
+        return len(orphan_communities), len(orphan_processes)
+
     def remove_community(self, community_id: str) -> None:
         """Remove a community node and all its MEMBER_OF edges."""
         from code_intel.constants import EdgeType

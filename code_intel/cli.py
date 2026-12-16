@@ -382,6 +382,11 @@ def _try_incremental_build(
         graph = detect_dead_code(graph, repo_path)
     else:
         _log("Skipping graph-global stages (edge delta below threshold)")
+    # Removing changed symbols' MEMBER_OF / STEP_IN_PROCESS edges can leave empty
+    # Community / Process nodes whichever branch ran above.
+    orphan_c, orphan_p = graph.remove_orphan_layer2_nodes()
+    if orphan_c or orphan_p:
+        _log(f"Removed {orphan_c} empty communities, {orphan_p} empty processes")
 
     # Step 20: Persist
     _log("Serializing pickle...")

@@ -117,3 +117,19 @@ def test_check_command_exit_codes(tmp_path) -> None:
     res = CliRunner().invoke(cli, ["check", "--db", str(bad / "graph.db"), "--baseline", str(good / "graph.db")])
     assert res.exit_code == 1
     assert "community_has_member" in res.output
+
+
+def test_remove_orphan_layer2_nodes() -> None:
+    g = _shop_graph()
+    g.add_node(Node(id="community:9:Community", name="empty", kind=NodeKind.COMMUNITY, file_path=""))
+    g.add_node(Node(id="process:checkout:Process", name="checkout", kind=NodeKind.PROCESS, file_path=""))
+    g.add_node(Node(id="process:cart:Process", name="cart", kind=NodeKind.PROCESS, file_path=""))
+    g.add_edge(Edge("shop/cart.py:add:Function", "process:cart:Process", EdgeType.STEP_IN_PROCESS))
+    assert g.remove_orphan_layer2_nodes() == (1, 1)
+    assert g.get_node("community:9:Community") is None
+    assert g.get_node("process:checkout:Process") is None
+    # Communities and processes that still have members stay.
+    assert g.get_node("community:0:Community") is not None
+    assert g.get_node("process:cart:Process") is not None
+    assert check_invariants(g) == []
+    assert g.remove_orphan_layer2_nodes() == (0, 0)

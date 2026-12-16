@@ -179,6 +179,9 @@ def detect_processes(
                 if not (e.target_id == old_pid and e.type == EdgeType.STEP_IN_PROCESS)
             ]
             dissolved_count += 1
+    # Processes whose STEP_IN_PROCESS edges were all removed are not in existing_process_steps.
+    _, orphaned = graph.remove_orphan_layer2_nodes()
+    dissolved_count += orphaned
 
     # Logging summary
     filtered_count = len(raw_processes) - len(kept)

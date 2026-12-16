@@ -81,13 +81,13 @@ KNOWN_CLASSES: list[DriftClass] = [
     DriftClass(
         name="orphan_communities",
         fix="garbage-collect Community/Process nodes with no members",
-        violations=frozenset({"community_has_member", "process_has_step", "node_count_band:Community",
-                              "node_count_band:Process"}),
+        violations=frozenset({"community_has_member", "process_has_step"}),
     ),
     DriftClass(
         name="layer2_membership_lost",
         fix="layer split: re-run Layer 2 inline when cheap, otherwise mark pending",
-        violations=frozenset({"edge_count_band:MEMBER_OF", "edge_count_band:STEP_IN_PROCESS"}),
+        violations=frozenset({"edge_count_band:MEMBER_OF", "edge_count_band:STEP_IN_PROCESS",
+                              "node_count_band:Community", "node_count_band:Process"}),
     ),
 ]
 
@@ -187,7 +187,6 @@ def test_unchanged_importer_of_added_module(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "unchanged_importer_of_added_module")
 
 
-@pytest.mark.xfail(strict=True, reason="0-member Community nodes are never removed")
 def test_orphan_communities(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "orphan_communities")
 
