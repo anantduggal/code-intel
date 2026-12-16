@@ -12,7 +12,11 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ALLOWED = {("code_intel/db.py", "open_database")}
+ALLOWED = {
+    ("code_intel/db.py", "open_database"),
+    # runs under every dead-code eval arm, including checkouts older than open_database; applies the same cap
+    ("eval/dead/_ci_extract.py", "_open_raw"),
+}
 
 
 class _Finder(ast.NodeVisitor):
