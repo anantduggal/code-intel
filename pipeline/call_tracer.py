@@ -54,6 +54,8 @@ class RawCall:
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
     enclosing_class_id: str | None  # If inside a method, the class node ID
     via_alias: str | None = None  # Local alias the call went through (``f = obj.m; f()``)
+    local_names: frozenset[str] = frozenset()  # Names bound in the caller's own scope (not by import)
+    local_imports: frozenset[str] = frozenset()  # Names bound by imports inside the caller
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +84,7 @@ def trace_calls(
     import_name_index = _build_import_name_index(graph)
     class_method_index = _build_class_method_index(graph)
     name_to_nodes = _build_name_to_nodes_index(graph)
+    module_import_names = _build_module_import_names(graph)
 
     # Pass 1b: Extract raw calls from all files
     parser = Parser(PY_LANGUAGE)
@@ -106,12 +109,13 @@ def trace_calls(
             name_to_nodes,
             graph,
             stats,
+            module_import_names,
         )
         if edge is not None:
             graph.add_edge(edge)
 
     logger.info(
-        "Call tracing complete: %d calls extracted, %d resolved (same_file=%d, import_resolved=%d, receiver_method=%d, global_fuzzy=%d), %d recursive self-calls, %d skipped",
+        "Call tracing complete: %d calls extracted, %d resolved (same_file=%d, import_resolved=%d, receiver_method=%d, global_fuzzy=%d), %d recursive self-calls, %d bare names bound locally or to an external import, %d skipped",
         stats.total,
         stats.resolved,
         stats.same_file,
@@ -119,6 +123,7 @@ def trace_calls(
         stats.receiver_method,
         stats.global_fuzzy,
         stats.self_calls,
+        stats.scope_bound,
         stats.skipped,
     )
 
@@ -139,6 +144,7 @@ class _ResolutionStats:
     receiver_method: int = 0
     global_fuzzy: int = 0
     self_calls: int = 0
+    scope_bound: int = 0
     skipped: int = 0
 
 
@@ -206,6 +212,27 @@ def _build_import_name_index(
         if target is not None:
             index.setdefault(key, target)
     return index
+
+
+def _build_module_import_names(graph: KnowledgeGraph) -> dict[str, frozenset[str]]:
+    """file_path -> names bound at module scope by an import statement (internal or external)."""
+    out: dict[str, frozenset[str]] = {}
+    for node in graph.iter_nodes():
+        if node.kind != NodeKind.FILE or not node.metadata:
+            continue
+        names: set[str] = set()
+        for rec in node.metadata.get("py_imports") or ():
+            if rec.get("deferred") or rec.get("is_star"):
+                continue
+            pairs = rec.get("names") or []
+            if not pairs:  # ``import a.b.c`` binds ``a``
+                names.add(rec.get("module_path", "").split(".", 1)[0])
+            for pair in pairs:
+                names.add(pair[1] if len(pair) > 1 and pair[1] else pair[0])
+        names.discard("")
+        if names:
+            out[node.file_path] = frozenset(names)
+    return out
 
 
 def _build_class_method_index(
@@ -310,7 +337,12 @@ def _extract_from_children(
             body = actual.child_by_field_name("body")
             if body:
                 aliases = _collect_local_aliases(body)
+                start = len(out)
                 _walk_for_calls(body, out, caller_id, file_path, enclosing_class_id, aliases)
+                if len(out) > start:
+                    local_names, local_imports = _collect_local_bindings(actual)
+                    for raw in out[start:]:
+                        raw.local_names, raw.local_imports = local_names, local_imports
 
             # Extract calls from decorators (attributed to the decorated function)
             for dec_node in decorator_nodes:
@@ -408,6 +440,85 @@ def _walk_for_calls(
 
 
 _SCOPE_NODES = frozenset({"function_definition", "class_definition", "lambda"})
+_COMPREHENSIONS = frozenset({"list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression"})
+_TARGET_GROUPS = frozenset({
+    "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
+    "parenthesized_expression", "as_pattern_target", "expression_list",
+})
+
+
+def _collect_local_bindings(func_node: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """Names a function binds in its own scope: (non-import bindings, import bindings).
+
+    Python makes a name bound anywhere in a function body local to the whole body
+    (unless declared ``global``/``nonlocal``), so a bare call to it can never mean a
+    module-level symbol. Bindings: parameters, assignment/loop/``with``/``except``
+    targets, walrus names, nested ``def``/``class``, and imports. Nested scopes
+    and comprehensions are not entered.
+    """
+    names: set[str] = set()
+    imports: set[str] = set()
+    declared: set[str] = set()
+
+    def text(n: Any) -> str:
+        return n.text.decode("utf-8", errors="replace")
+
+    def bind_target(n: Any | None) -> None:
+        if n is None:
+            return
+        if n.type == "identifier":
+            names.add(text(n))
+        elif n.type in _TARGET_GROUPS:
+            for c in n.named_children:
+                bind_target(c)
+
+    params = func_node.child_by_field_name("parameters")
+    if params is not None:
+        for p in params.named_children:
+            if p.type == "identifier":
+                names.add(text(p))
+                continue
+            ident = p.child_by_field_name("name")
+            if ident is None:
+                ident = next((c for c in p.named_children if c.type == "identifier"), None)
+            if ident is not None and ident.type == "identifier":
+                names.add(text(ident))
+
+    def visit(node: Any) -> None:
+        for child in node.children:
+            t = child.type
+            if t in ("function_definition", "class_definition"):
+                name = child.child_by_field_name("name")
+                if name is not None:
+                    names.add(text(name))
+                continue
+            if t == "lambda" or t in _COMPREHENSIONS:
+                continue
+            if t in ("assignment", "augmented_assignment", "for_statement"):
+                bind_target(child.child_by_field_name("left"))
+            elif t == "as_pattern":
+                bind_target(child.child_by_field_name("alias"))
+            elif t == "named_expression":
+                bind_target(child.child_by_field_name("name"))
+            elif t in ("global_statement", "nonlocal_statement"):
+                declared.update(text(c) for c in child.named_children if c.type == "identifier")
+            elif t in ("import_statement", "import_from_statement"):
+                for n in child.children_by_field_name("name"):
+                    if n.type == "aliased_import":
+                        alias = n.child_by_field_name("alias")
+                        if alias is not None:
+                            imports.add(text(alias))
+                    elif t == "import_statement":
+                        imports.add(text(n).split(".", 1)[0])
+                    else:
+                        imports.add(text(n))
+                continue
+            visit(child)
+
+    body = func_node.child_by_field_name("body")
+    if body is not None:
+        visit(body)
+    return frozenset(names - declared), frozenset(imports - declared)
 
 
 def _collect_local_aliases(body: Any) -> dict[str, Any]:
@@ -624,9 +735,15 @@ def _resolve_call(
     name_to_nodes: dict[str, list[Node]],
     graph: KnowledgeGraph,
     stats: _ResolutionStats,
+    module_import_names: dict[str, frozenset[str]] | None = None,
 ) -> Edge | None:
     """Resolve a single call through the 4-tier cascade. First match wins."""
     stats.total += 1
+    simple = call.call_type == "simple"
+    # A bare name bound in the caller's own scope is that local binding, never a
+    # module-level symbol; one bound by a local import is resolved only via imports.
+    local = simple and call.call_name in call.local_names
+    local_import = simple and call.call_name in call.local_imports
 
     # A simple call to the enclosing function's own name is recursion: it binds
     # to the caller itself. Stop here, so it never falls through to the fuzzy
@@ -636,8 +753,13 @@ def _resolve_call(
         stats.self_calls += 1
         return None
 
+    if local:
+        stats.scope_bound += 1
+        stats.skipped += 1
+        return None
+
     # Tier 1: Same-file (confidence 1.0) -- simple calls only
-    edge = _resolve_tier1(call, same_file_index)
+    edge = None if local_import else _resolve_tier1(call, same_file_index)
     if edge is not None:
         stats.resolved += 1
         stats.same_file += 1
@@ -657,7 +779,13 @@ def _resolve_call(
         stats.receiver_method += 1
         return edge
 
-    # Tier 4: Global fuzzy (confidence 0.5) -- simple calls only
+    # Tier 4: Global fuzzy (confidence 0.5) -- simple calls only. A bare name the
+    # file or function imports, that tiers 1-2 did not resolve, comes from outside
+    # the repo: never match it by name.
+    if simple and (local_import or call.call_name in (module_import_names or {}).get(call.caller_file, ())):
+        stats.scope_bound += 1
+        stats.skipped += 1
+        return None
     edge = _resolve_tier4(call, name_to_nodes)
     if edge is not None:
         stats.resolved += 1
