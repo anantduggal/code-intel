@@ -4,6 +4,7 @@ import { callTool, cypher, cypherAll, cypherString } from "@/api/rpc";
 import { getRepoColor, lightenTowardWhite, regionsFor, stellarColor } from "@/lib/colors";
 import { computeLayout } from "@/lib/layout";
 import type {
+  ChangesResult,
   CommunityDeadCount,
   CommunitySummary,
   DeadStatus,
@@ -368,6 +369,31 @@ export async function searchSymbols(text: string, limit = 12): Promise<SearchHit
 /** The blast radius, straight from the server's `impact` tool BFS (same tiers an agent sees). */
 export async function fetchImpact(id: string, maxDepth = 3): Promise<ImpactResult> {
   return callTool<ImpactResult>("impact", { symbol_id: id, max_depth: maxDepth });
+}
+
+/**
+ * A diff's blast radius from the bridge's `changes` branch: the diff_impact tool's own pieces, as lists. `ref` is
+ * anything diff_impact takes ("HEAD~1", "main...HEAD"); "" means uncommitted work against HEAD. A bad ref throws
+ * with the server's message, which names the accepted forms.
+ */
+export async function fetchChanges(ref: string, maxDepth = 3): Promise<ChangesResult> {
+  const r = await callTool<ChangesResult | { status: "bad_ref"; error: string }>("changes", { ref, max_depth: maxDepth });
+  if (r.status !== "ok") throw new Error(r.error);
+  return r;
+}
+
+/** Each id's community, to tint the stars a diff touches. 200 ids per query keeps each literal list short. */
+export async function fetchCommunitiesOf(ids: string[]): Promise<Map<string, string>> {
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += 200) chunks.push(ids.slice(i, i + 200));
+  const rows = await Promise.all(
+    chunks.map((c) =>
+      cypher<{ id: string; community: string }>(
+        `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode) WHERE n.id IN [${c.map(cypherString).join(", ")}] RETURN n.id AS id, c.id AS community`,
+      ),
+    ),
+  );
+  return new Map(rows.flat().map((r) => [r.id, r.community]));
 }
 
 /**

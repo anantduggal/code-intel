@@ -128,3 +128,34 @@ export interface CommunityDeadCount {
   dead: number;
   possibly: number;
 }
+
+export interface ChangedSymbol {
+  id: string;
+  name: string;
+  kind: string;
+  file_path: string;
+  start_line: number | null;
+}
+
+/** One symbol in a diff's blast radius; `changed` marks a changed symbol that another change reaches. */
+export interface ChangesSymbol extends ImpactSymbol {
+  changed: boolean;
+  roots: string[];
+  root_count: number;
+}
+
+/** The bridge's `changes` answer: the diff_impact tool's merged tiers, as lists. */
+export interface ChangesResult {
+  status: "ok";
+  ref: string | null;
+  max_depth: number;
+  files: string[];
+  other_files: number;
+  changed: ChangedSymbol[];
+  changed_total: number;
+  analysed: number;
+  counts: Record<ImpactTier, number>;
+  total: number;
+  truncated: boolean;
+  affected: ChangesSymbol[];
+}

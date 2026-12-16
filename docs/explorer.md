@@ -30,6 +30,11 @@ nothing to build time or to the MCP tools.
   changes lights up in the `impact` tool's own tiers: will break, likely affected, may need testing, plus what the
   node calls. Dependents that are off screen are pulled in on shells around it, one shell per depth, and the panel
   lists each tier.
+- **Changes.** Press `c` (or "Changes" in the top bar) to see what a diff changes and what it may break: uncommitted
+  work by default, or any ref `diff_impact` takes (`HEAD~1`, `main...HEAD`). Changed symbols light up white and the
+  rest in the `impact` tiers. In the galaxy a star takes its most severe member, and the panel ranks the communities
+  the diff touches. In a community, its changed and at-risk members are pulled in and listed, each with the changes
+  that reach it. It is the `diff_impact` tool's answer, drawn.
 - **Dead code.** Press `d` (or "Dead code" in the top bar). In the galaxy, stars light up by the share of their
   members the build flagged as dead, and the side panel ranks the communities. In a community, confirmed-dead
   (red) and possibly-dead (amber) members light up, flagged ones that are off screen are pulled in, and the panel
@@ -50,6 +55,9 @@ nothing to build time or to the MCP tools.
 - The dead-code overlay is two cypher queries using the `dead_code` tool's own filter (Function / Class / Method
   nodes with a `dead_reason` and a dead, suspected or deprecated status): 48 ms for the galaxy counts and 19 ms for a
   community on django, matching the tool's 225 confirmed and 5,457 possibly dead.
+- The changes overlay uses the bridge's `changes` branch. It runs `diff_impact`'s own pieces (changed files from
+  git, the symbols in them, one `impact` traversal per changed symbol, the 25 most-called when there are more) and
+  returns the lists, not only the counts.
 - No graph data leaves the machine, and the fonts are bundled: the page fetches nothing from third parties.
 - On django 5.1 (50k nodes, 135k edges; two runs of the page's own data layer against the real app, which
   `npm run replay -- <graph.db>` in `code_intel/explorer/frontend` reproduces) the galaxy loads in 0.5-0.8 s. A community's first page takes 0.7-1.2 s, each further page

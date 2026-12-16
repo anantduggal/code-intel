@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Loader2, RefreshCw, Skull, X } from "lucide-react";
+import { ArrowRight, GitCompareArrows, Loader2, RefreshCw, Skull, X } from "lucide-react";
 import {
   BLOOM_MEMBER_LIMIT,
   COMMUNITY_FIRST_PAGE,
@@ -8,6 +8,8 @@ import {
   connectionNode,
   fetchCommunities,
   fetchCommunityMembers,
+  fetchChanges,
+  fetchCommunitiesOf,
   fetchDeadCounts,
   fetchDeadMembers,
   fetchDegrees,
@@ -19,13 +21,14 @@ import {
 } from "@/hooks/useGraphData";
 import { DEAD_COLORS, IMPACT_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
-import type { CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, View } from "@/lib/types";
+import type { ChangesResult, CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, View } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilterPanel } from "./FilterPanel";
 import { GalaxyNav } from "./GalaxyNav";
 import { GraphScene, computeCameraTarget, computeNodeFocusTarget, type CameraTarget } from "./GraphScene";
 import { ImpactSection } from "./ImpactSection";
+import { ChangesPanel } from "./ChangesPanel";
 import { DeadCodePanel } from "./DeadCodePanel";
 import { Legend } from "./Legend";
 import { NodeDetailPanel } from "./NodeDetailPanel";
@@ -45,6 +48,18 @@ const DEAD_PULL_LIMIT = 300;
 interface DeadState {
   counts: CommunityDeadCount[] | null;
   members: DeadSymbol[] | null;
+  loading: boolean;
+  error: string | null;
+}
+
+/** Off-screen changed / at-risk members of the open community pulled in when the changes overlay loads. */
+const CHANGES_PULL_LIMIT = 300;
+const TIER_RANK = { "MAY NEED TESTING": 1, "LIKELY AFFECTED": 2, "WILL BREAK": 3 } as const;
+
+interface ChangesState {
+  ref: string;
+  result: ChangesResult | null;
+  communityOf: Map<string, string> | null;
   loading: boolean;
   error: string | null;
 }
@@ -97,6 +112,9 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const [dead, setDead] = useState<DeadState | null>(null);
   const deadRef = useRef<DeadState | null>(null);
   deadRef.current = dead;
+  const [changes, setChanges] = useState<ChangesState | null>(null);
+  const changesRef = useRef<ChangesState | null>(null);
+  changesRef.current = changes;
 
   const dataRef = useRef<GraphData | null>(null);
   dataRef.current = data;
@@ -339,6 +357,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       return;
     }
     setDead(null);
+    setChanges(null);
     setImpact({ seed, result: null, loading: true, error: null });
     try {
       const result = await fetchImpact(seed);
@@ -377,9 +396,28 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   // ?node= selection: reloading an overlay per click would re-run its queries for nothing.
   const viewCommunity = view.kind === "galaxy" ? "" : view.communityId;
 
+  /** Pull the given ids into the open community's view, placed by the layout next to what they touch. */
+  const pullIn = useCallback(
+    async (items: { id: string; name: string; kind: string; file_path: string; start_line: number | null }[]) => {
+      const cur = dataRef.current;
+      if (!cur || !items.length) return;
+      const have = new Set(cur.nodes.map((n) => n.id));
+      const missing = items.filter((m) => !have.has(m.id));
+      if (!missing.length) return;
+      const degrees = await fetchDegrees(missing.map((m) => m.id)).catch(() => new Map<string, number>());
+      const fresh = missing.map((m) => connectionNode({ ...m, type: "", direction: "in" }, degrees.get(m.id) ?? 0));
+      const shown = new Set([...have, ...fresh.map((n) => n.id)]);
+      const edges = await fetchEdgesTouching(fresh.map((n) => n.id), shown).catch(() => [] as GraphEdge[]);
+      const placed = extendLayout((dataRef.current ?? cur).nodes, fresh, edges);
+      setData((d) => (d ? mergeInto(d, placed, edges) : d));
+    },
+    [setData],
+  );
+
   /** Dead-code overlay: tint the stars by dead share (galaxy) or the dead members (community), pulling those in. */
   const loadDead = useCallback(async () => {
     setImpact(null);
+    setChanges(null);
     setHighlighted(null);
     setDead({ counts: null, members: null, loading: true, error: null });
     try {
@@ -389,24 +427,13 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
         return;
       }
       const members = await fetchDeadMembers(viewCommunity);
-      const cur = dataRef.current;
-      if (cur) {
-        const have = new Set(cur.nodes.map((n) => n.id));
-        const missing = members.filter((m) => !have.has(m.id)).slice(0, DEAD_PULL_LIMIT);
-        if (missing.length) {
-          const degrees = await fetchDegrees(missing.map((m) => m.id)).catch(() => new Map<string, number>());
-          const fresh = missing.map((m) => connectionNode({ ...m, type: "", direction: "in" }, degrees.get(m.id) ?? 0));
-          const shown = new Set([...have, ...fresh.map((n) => n.id)]);
-          const edges = await fetchEdgesTouching(fresh.map((n) => n.id), shown).catch(() => [] as GraphEdge[]);
-          const placed = extendLayout((dataRef.current ?? cur).nodes, fresh, edges);
-          setData((d) => (d ? mergeInto(d, placed, edges) : d));
-        }
-      }
+      const have = new Set(dataRef.current?.nodes.map((n) => n.id));
+      await pullIn(members.filter((m) => !have.has(m.id)).slice(0, DEAD_PULL_LIMIT));
       setDead((d) => d && { ...d, members, loading: false });
     } catch (e) {
       setDead((d) => d && { ...d, loading: false, error: e instanceof Error ? e.message : String(e) });
     }
-  }, [viewCommunity, setData]);
+  }, [viewCommunity, pullIn]);
 
   const toggleDead = useCallback(() => {
     if (deadRef.current) setDead(null);
@@ -418,6 +445,65 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   useEffect(() => {
     if (deadRef.current) void loadDead();
   }, [loadDead]);
+
+  /**
+   * Changes overlay: what a diff changes (white) and what it may break (the diff_impact tool's tiers). Stars take
+   * the colour of their most severe member, white when a member changed; a community view pulls its own in.
+   */
+  const loadChanges = useCallback(
+    async (ref: string) => {
+      setImpact(null);
+      setDead(null);
+      setHighlighted(null);
+      setChanges({ ref, result: null, communityOf: null, loading: true, error: null });
+      try {
+        const result = await fetchChanges(ref);
+        const ids = [...new Set([...result.changed.map((c) => c.id), ...result.affected.map((a) => a.id)])];
+        const communityOf = await fetchCommunitiesOf(ids);
+        if (viewCommunity) {
+          const mine = [...result.changed, ...result.affected].filter((x) => communityOf.get(x.id) === viewCommunity);
+          await pullIn(mine.slice(0, CHANGES_PULL_LIMIT));
+        }
+        setChanges((c) => (c && c.ref === ref ? { ...c, result, communityOf, loading: false } : c));
+      } catch (e) {
+        setChanges((c) => (c && c.ref === ref ? { ...c, loading: false, error: e instanceof Error ? e.message : String(e) } : c));
+      }
+    },
+    [viewCommunity, pullIn],
+  );
+
+  const toggleChanges = useCallback(() => {
+    if (changesRef.current) setChanges(null);
+    else void loadChanges("");
+  }, [loadChanges]);
+
+  // Like the dead-code overlay, an open changes overlay follows a drill: it reloads for the new view, same ref.
+  useEffect(() => {
+    if (changesRef.current) void loadChanges(changesRef.current.ref);
+  }, [loadChanges]);
+
+  const changesTint = useMemo(() => {
+    const r = changes?.result;
+    if (!r) return null;
+    const m = new Map<string, string>();
+    const worst = new Map<string, number>();
+    const touched = new Set<string>();
+    for (const a of r.affected) {
+      if (a.changed) continue;
+      m.set(a.id, IMPACT_COLORS[a.tier]);
+      const cid = changes.communityOf?.get(a.id);
+      if (cid) worst.set(cid, Math.max(worst.get(cid) ?? 0, TIER_RANK[a.tier]));
+    }
+    for (const c of r.changed) {
+      m.set(c.id, IMPACT_COLORS.seed);
+      const cid = changes.communityOf?.get(c.id);
+      if (cid) touched.add(cid);
+    }
+    const byRank = ["", "MAY NEED TESTING", "LIKELY AFFECTED", "WILL BREAK"] as const;
+    for (const [cid, rank] of worst) m.set(cid, IMPACT_COLORS[byRank[rank] as keyof typeof TIER_RANK]);
+    touched.forEach((cid) => m.set(cid, IMPACT_COLORS.seed));
+    return m;
+  }, [changes]);
 
   const deadTint = useMemo(() => {
     if (!dead) return null;
@@ -442,12 +528,14 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     m.set(r.symbol_id, IMPACT_COLORS.seed);
     return m;
   }, [impact]);
-  const tinted = impactTint ?? deadTint;
+  const tinted = impactTint ?? changesTint ?? deadTint;
 
+  // Brighten the edges inside a blast radius (one symbol's or a diff's): they are the paths the break travels.
+  const radius = impactTint ?? changesTint;
   const emphasisedEdges = useMemo(() => {
-    if (!impactTint || !data) return null;
-    return new Set(data.edges.filter((e) => impactTint.has(e.source) && impactTint.has(e.target)).map((e) => `${e.source}|${e.target}`));
-  }, [impactTint, data]);
+    if (!radius || !data) return null;
+    return new Set(data.edges.filter((e) => radius.has(e.source) && radius.has(e.target)).map((e) => `${e.source}|${e.target}`));
+  }, [radius, data]);
 
   const focusId = useCallback(
     (id: string) => {
@@ -471,11 +559,12 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       if (e.target instanceof HTMLInputElement) return;
       if (e.key === "Escape") clearSelection();
       if (e.key === "d" && !e.metaKey && !e.ctrlKey) toggleDead();
+      if (e.key === "c" && !e.metaKey && !e.ctrlKey) toggleChanges();
       if (e.key === "i" && !e.metaKey && !e.ctrlKey && selectedRef.current && !selectedRef.current.endsWith(":Community")) void toggleImpact();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [clearSelection, toggleImpact, toggleDead]);
+  }, [clearSelection, toggleImpact, toggleDead, toggleChanges]);
 
   // ---- filtering
   const labelCounts = useMemo(() => {
@@ -511,8 +600,9 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const focused = focusedCommunity ? communities.find((c) => c.id === focusedCommunity) : undefined;
   const selectedNode = selectedId ? data?.nodes.find((n) => n.id === selectedId) : undefined;
   const showDetail = selectedId && !selectedNode?.isCommunity;
+  const showChanges = !!changes && !showDetail;
   const showDead = !!dead && !showDetail;
-  const rightOpen = !!(showDetail || showDead || focused);
+  const rightOpen = !!(showDetail || showChanges || showDead || focused);
   const shownNodes = filteredData?.nodes.length ?? 0;
 
   return (
@@ -607,6 +697,14 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
             </button>
           )}
           <button
+            className={cn("flex items-center gap-1 rounded-full px-2 py-0.5", changes ? "bg-sky-400/15 text-sky-100" : "hover:text-foreground")}
+            onClick={toggleChanges}
+            title="Changes overlay: a diff and its blast radius (c)"
+            data-testid="changes-toggle"
+          >
+            <GitCompareArrows className="size-3" /> Changes
+          </button>
+          <button
             className={cn("flex items-center gap-1 rounded-full px-2 py-0.5", dead ? "bg-red-500/15 text-red-200" : "hover:text-foreground")}
             onClick={toggleDead}
             title="Dead-code overlay (d)"
@@ -651,6 +749,27 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
           />
         </div>
       )}
+      {showChanges && changes && (
+        <div className="absolute top-3 right-3 bottom-3" style={{ width: RIGHT_W }}>
+          <ChangesPanel
+            mode={mode}
+            refText={changes.ref}
+            result={changes.result}
+            communityOf={changes.communityOf}
+            communities={communities}
+            communityId={viewCommunity}
+            loading={changes.loading}
+            error={changes.error}
+            onRef={(ref) => void loadChanges(ref)}
+            onClose={() => setChanges(null)}
+            onFocusCommunity={(id) => {
+              const n = dataRef.current?.nodes.find((x) => x.id === id);
+              if (n) select(n);
+            }}
+            onSelect={focusId}
+          />
+        </div>
+      )}
       {showDead && dead && (
         <div className="absolute top-3 right-3 bottom-3" style={{ width: RIGHT_W }}>
           <DeadCodePanel
@@ -669,7 +788,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
           />
         </div>
       )}
-      {!showDetail && !showDead && focused && mode === "galaxy" && (
+      {!showDetail && !showDead && !showChanges && focused && mode === "galaxy" && (
         <div className="glass animate-fade-in absolute top-3 right-3 overflow-hidden rounded-xl" style={{ width: RIGHT_W }} data-testid="community-card">
           <div className="border-b px-4 pt-3.5 pb-3">
             <div className="flex items-start gap-2">
@@ -721,7 +840,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
             ? "Click a star to focus · double-click to drill in · fly close to bloom its members"
             : "Click a node for callers & callees · double-click to pull in neighbours · Esc clears"}
         </div>
-        <Legend mode={mode} overlay={impact?.result ? "impact" : dead ? "dead" : null} />
+        <Legend mode={mode} overlay={impact?.result ? "impact" : changes?.result ? "changes" : dead ? "dead" : null} />
       </div>
 
       {/* loading / error / empty */}
