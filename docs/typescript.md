@@ -1,0 +1,65 @@
+# TypeScript and JavaScript support
+
+`code-intel build --frontend <dir>` indexes TypeScript and JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
+`.mjs`, `.cjs`) with the built-in `typescript` plug-in (tree-sitter-typescript, MIT). `code-intel languages` shows
+its maturity. Graph paths start with `frontend/`.
+
+## What is indexed
+
+| Level | Graph content |
+|---|---|
+| L1 symbols | One File node per source file. Functions (declarations, function expressions, generators, arrows, including ones wrapped in `as` / `satisfies`), classes (abstract too) and their methods, components, hooks, interfaces, type aliases, enums, and exported constants. Each has line spans and `is_test`. |
+| L2 imports | IMPORTS through relative paths, `tsconfig` `paths` / `baseUrl` (JSONC, with relative `extends` followed), and workspace packages (`pnpm-workspace.yaml`). |
+| L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags and USES_HOOK for `useX()` calls. Each edge records `resolution_tier`, `call_line` and `call_kind` (`call`, `new`, `super`, `jsx`). |
+
+## How a call is resolved
+
+A call links only to the definition its name binds to. Nothing is matched by name across the repository.
+
+- **Per-file binding table.** Each name in a file means one of:
+  - an import, with its alias (`{a as b}`, `* as ns`, default, `require` destructuring);
+  - a local declaration (hoisted, as in JavaScript);
+  - a parameter or inner declaration that shadows a module name.
+- **Exports follow the ES rules.** An explicit export beats `export *`. A name that two stars both provide is
+  ambiguous and binds nothing, and `default` never passes through a star. A barrel (`index.ts`) resolves to the
+  real definition.
+- **Method calls use declared types only:** annotations, constructor parameter properties, `this.x = new C()`,
+  `as` / `satisfies`, return annotations (`Promise<T>` through `await`), element types of arrays, sets and maps
+  (through `for…of`, indexing and callbacks such as `.map(x => …)`), interface shapes, and `extends` chains.
+- **Tiers:** `same_file` (confidence 1.0), `import_resolved` (1.0), `receiver_method` (0.8). There is no
+  class-hierarchy fan-out: a call on a base type links to the base method, and `impact` widens from there.
+
+The design and the alternatives that lost are in [decision 0050](decisions/0050-ts-calls-binding-table.md).
+
+## Test files
+
+Test files are indexed and marked `is_test`: names ending in `.test.*`, `.spec.*` or `.test-d.*`, files under
+`__tests__/`, and files under a `test/` or `tests/` folder outside `src/` (inside `src/`, such a folder is often a
+feature module). Their calls count, so `impact` lists the tests that exercise a function, and a
+function that only tests call is not reported dead. Calls inside `describe(...)` / `it(...)` callbacks belong to
+the test File. Mocks (`__mocks__/`), stories (`.stories.*`), declaration files (`.d.ts`), `node_modules`, `dist`
+and `build` are skipped.
+
+Tests add build time (on TanStack query, 153 test files next to 510 others double the TS phases' CPU, to about
+1.9 s). To leave them out, pass `--exclude '__tests__/' --exclude '*.test.*' --exclude '*.spec.*'`, or put those
+patterns under `[exclude]` in `.code-intel.toml`.
+
+## Files with a syntax error
+
+tree-sitter-typescript fails on some valid TypeScript, such as newline-separated call signatures in a type
+literal. Such a file is still indexed: only the top-level statement holding the error is dropped, and the File node
+carries `metadata.parse_error = true`.
+
+## How it is graded
+
+Recall and precision are measured against the TypeScript compiler's own call graph, with
+`eval/oracle/ts_truth.py`. On TanStack query v5.62.0, function-to-function recall is 0.978 at precision 1.000. On
+code not used while designing the tracer, recall is 0.966 (TanStack's vue-query, solid-query and
+query-persist-client-core) and 0.926 (jotai v2.10.0), both at precision 1.000. `--tests` scores test files the same
+way.
+
+## Not handled yet
+
+- Function values passed as arguments (`arr.map(fn)`, `onClick={handler}`) are not CALLS edges.
+- Generic return types are not instantiated (`first<T>(xs: T[]): T` returns no known type).
+- `extends` from a package (`"@tsconfig/node20"`) is not followed in tsconfig files.

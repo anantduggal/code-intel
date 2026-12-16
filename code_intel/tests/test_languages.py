@@ -75,7 +75,9 @@ def test_builtins_registered() -> None:
     assert ids[:5] == ["python", "typescript", "go", "java", "rust"]
     assert {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} <= all_extensions()
     ts = languages.get_plugin("typescript")
-    assert ts.owns("src/cart.ts") and not ts.owns("src/cart.d.ts") and not ts.owns("src/cart.test.js")
+    assert ts is not None
+    assert ts.owns("src/cart.ts") and not ts.owns("src/cart.d.ts") and not ts.owns("src/vendor/lib.min.js")
+    assert ts.owns("src/cart.test.js")  # test files are walked, marked is_test
 
 
 def test_entry_point_plugin_loaded_and_bad_ones_reported(fake_entry_points) -> None:

@@ -361,6 +361,8 @@ def _detect_fe_gates(
     for node in graph.iter_nodes():
         if not node.id.startswith("frontend/"):
             continue
+        if node.is_test:  # a test that sets or reads a flag is not code the flag gates
+            continue
         if node.kind not in (NodeKind.COMPONENT, NodeKind.HOOK, NodeKind.FUNCTION, NodeKind.METHOD):
             continue
         if node.start_line is None or node.end_line is None:

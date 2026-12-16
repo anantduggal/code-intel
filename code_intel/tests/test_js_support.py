@@ -113,12 +113,15 @@ def test_walker_takes_js_without_a_workspace(tmp_path: Path) -> None:
     files = sorted(n.file_path for n in walk_ts_repo(site, subdirs=None).iter_nodes() if str(n.kind) == "File")
     assert files == [
         "frontend/js/cart.js",
+        "frontend/js/cart.test.js",
         "frontend/js/checkout.js",
         "frontend/js/components/Shop.jsx",
         "frontend/js/components/Widget.js",
         "frontend/js/format.mjs",
         "frontend/js/legacy.cjs",
-    ]  # test files and minified bundles are excluded, like their TS counterparts
+    ]  # minified bundles are excluded; test files are walked and marked is_test, like their TS counterparts
+    test_file = next(n for n in walk_ts_repo(site, subdirs=None).iter_nodes() if n.file_path == "frontend/js/cart.test.js")
+    assert test_file.is_test is True
 
 
 def test_walker_takes_a_workspace_whose_root_is_a_package(tmp_path: Path) -> None:
@@ -131,7 +134,8 @@ def test_walker_takes_a_workspace_whose_root_is_a_package(tmp_path: Path) -> Non
 
 def test_change_detection_matches_the_walker() -> None:
     assert _is_ts_source("js/cart.js") and _is_ts_source("a/b.cjs") and _is_ts_source("c.mjs") and _is_ts_source("d.jsx")
-    assert not _is_ts_source("js/cart.test.js") and not _is_ts_source("vendor/lib.min.js") and not _is_ts_source("x.json")
+    assert _is_ts_source("js/cart.test.js")  # walked (is_test), so a change to it must trigger a rebuild
+    assert not _is_ts_source("vendor/lib.min.js") and not _is_ts_source("x.json")
 
 
 def test_symbols_from_js_with_jsx(built) -> None:

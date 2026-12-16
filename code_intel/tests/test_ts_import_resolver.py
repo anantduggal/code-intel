@@ -285,11 +285,18 @@ class TestFileWalkerExtension:
         assert any("schema_gen/" in p for p in td_files), f"No types-shared/schema_gen files, got: {td_files}"
 
     def test_should_exclude_still_filters(self, tmp_path: Path) -> None:
-        """Exclusion filters still work: .d.ts, .test.ts, node_modules."""
-        from pipeline.ts_file_walker import _should_exclude
+        """Exclusion filters still work: .d.ts, mocks, node_modules, dist. Test files are walked (marked is_test)."""
+        from pipeline.ts_file_walker import _should_exclude, is_ts_test_path
 
         assert _should_exclude("packages/app/src/foo.d.ts") is True
-        assert _should_exclude("packages/app/src/foo.test.ts") is True
+        assert _should_exclude("packages/app/src/__mocks__/foo.ts") is True
+        assert _should_exclude("packages/app/src/foo.test.ts") is False
+        assert _should_exclude("packages/app/src/__tests__/foo.ts") is False
+        assert is_ts_test_path("packages/app/src/foo.test.ts") and is_ts_test_path("frontend/src/__tests__/a.tsx")
+        assert is_ts_test_path("packages/app/tests/utils.ts") and is_ts_test_path("src/x.test-d.ts")
+        assert not is_ts_test_path("packages/app/src/testing.ts") and not is_ts_test_path("src/contest/a.ts")
+        # a feature module named test inside src/ is source, not a test
+        assert not is_ts_test_path("packages/app/src/modules/test/components/TestPage.tsx")
         assert _should_exclude("packages/app/node_modules/react/index.ts") is True
         assert _should_exclude("packages/app/dist/bundle.ts") is True
         # BUT core/lib/ should NOT be excluded

@@ -32,14 +32,32 @@ TS_ONLY_EXTENSIONS: frozenset[str] = frozenset({".ts", ".tsx", ".mts", ".cts"})
 JS_EXTENSIONS: frozenset[str] = frozenset({".js", ".jsx", ".mjs", ".cjs"})
 _TS_EXTENSIONS: frozenset[str] = TS_ONLY_EXTENSIONS | JS_EXTENSIONS
 
-# Patterns to exclude after git ls-files returns results
+# Patterns to exclude after git ls-files returns results. Test files are NOT excluded: they are walked and marked
+# is_test, so "which tests exercise X" has an answer and code only tests call stops looking dead. On TanStack
+# query-core + react-query, 38 % of src functions are called from tests and 12.9 % only from tests. Mocks stay out:
+# a `__mocks__/x.ts` would compete with the real `x.ts` for the same import.
 _EXCLUDE_SUFFIXES = (
     ".d.ts", ".d.mts", ".d.cts",
-    ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".stories.ts", ".stories.tsx",
-    ".test.js", ".test.jsx", ".test.mjs", ".spec.js", ".spec.jsx", ".spec.mjs", ".stories.js", ".stories.jsx",
+    ".stories.ts", ".stories.tsx", ".stories.js", ".stories.jsx",
     ".min.js", ".min.mjs",
 )  # fmt: skip
-_EXCLUDE_DIR_RE = re.compile(r"(?:^|/)(?:(?:dist|build)/|(?:__tests__|__mocks__|node_modules)(?:/|$))")
+_EXCLUDE_DIR_RE = re.compile(r"(?:^|/)(?:(?:dist|build)/|(?:__mocks__|node_modules)(?:/|$))")
+# Test files by the JS ecosystem's conventions (jest, vitest, mocha): a .test/.spec/.test-d suffix, a folder named
+# __tests__, or a test / tests folder outside src/ (a package's or repository's test root, as in jotai's tests/).
+# Inside src/, a folder named test is a feature module as often as not (src/modules/test/components/Page.tsx).
+_TEST_PATH_RE = re.compile(r"(?:^|/)__tests__/|\.(?:test|spec|test-d)\.[cm]?[jt]sx?$")
+
+
+def is_ts_test_path(rel_path: str) -> bool:
+    """True for a TS/JS test file (path relative to the frontend root, or with the frontend/ prefix)."""
+    if _TEST_PATH_RE.search(rel_path):
+        return True
+    for part in rel_path.split("/")[:-1]:
+        if part == "src":
+            return False
+        if part in ("test", "tests"):
+            return True
+    return False
 
 
 def _should_exclude(rel_path: str) -> bool:
@@ -299,6 +317,7 @@ def walk_ts_repo(
                 name=file_name,
                 kind=NodeKind.FILE,
                 file_path=prefixed_path,
+                is_test=True if is_ts_test_path(file_path) else None,
                 size_bytes=size_bytes,
                 line_count=line_count,
                 metadata={"repo": "fe"},
