@@ -32,8 +32,9 @@ def label_rows(repo: str) -> list[dict]:
             for r in csv.DictReader(f, delimiter="\t"):
                 qual = r["symbol_id"].split(":", 1)[1]
                 key = f"{r['file_path']}::{qual}"
-                rows.setdefault(key, {"key": key, "label": r["label"], "reason": r["reason"],
-                                      "evidence": r["evidence"], "sheet": sheet.stem})
+                rows.setdefault(
+                    key, {"key": key, "label": r["label"], "reason": r["reason"], "evidence": r["evidence"], "sheet": sheet.stem}
+                )
     return list(rows.values())
 
 
@@ -56,9 +57,12 @@ def main() -> None:
             conservative.append({"key": r["key"], "oracle": ov, "why": v.reason if v else ""})
     agree = sum(n for (h, o), n in table.items() if (h == "dead" and o == "dead") or (h == "alive" and o in NOT_DEAD))
     out = {
-        "repo": args.repo, "rows": len(rows), "agree": agree,
+        "repo": args.repo,
+        "rows": len(rows),
+        "agree": agree,
         "table": {f"human={h} oracle={o}": n for (h, o), n in sorted(table.items())},
-        "dangerous_oracle_dead_human_alive": dangerous, "conservative_human_dead_oracle_not": conservative,
+        "dangerous_oracle_dead_human_alive": dangerous,
+        "conservative_human_dead_oracle_not": conservative,
     }
     path = WORK / "results" / f"calibrate-{args.repo}.json"
     path.parent.mkdir(parents=True, exist_ok=True)

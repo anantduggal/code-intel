@@ -55,7 +55,7 @@ and unused-import plants are reported as their own strata.
 |---|---|
 | `ci-base` | code-intel at d5d1d2c (before the dead-code false-positive work) |
 | `ci-main` | code-intel at 81a8c9a |
-| `ci-proto8` | 81a8c9a plus every call-graph prototype of the graph-quality research lane (protos 1-8 + value references): "the call graph after the resolver batches". It splits call-graph recall from classification. |
+| `ci-proto8` | 81a8c9a plus the call-graph resolver prototypes (protos 1-8 + value references): "the call graph after the resolver work lands". It splits call-graph recall from classification. |
 | `ci-lane` | this branch |
 | `vulture-60`, `vulture-100` | vulture 2.16 at `--min-confidence 60` / `100`, run on the whole repo (tests included, as its users run it) |
 
@@ -71,3 +71,32 @@ PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.history mine --repo click &
 PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.baseline table
 ```
 Long runs go under `taskpolicy -c background`, with thread caps of 2.
+
+## Results (2026-12-16; click 8.1.8, rich 13.9.4)
+`ci-lane` is the change that adds this directory. Precision: the deletion oracle on every confirmed flag, or a seeded
+50. Planted: 54 dead plants per repo. History: 10 (click) and 12 (rich) maintainer deletions. The "possibly" column is
+the hidden tier (its precision bar is 0.60).
+
+| repo | tool | confirmed flagged | precision strict (n) | planted recall | history recall (n) | pooled recall (pool) | F1 planted / history | possibly tier: flagged, precision |
+|---|---|---|---|---|---|---|---|---|
+| click | ci-base | 409 | 0.02 (50) | 0.83 | 0.90 (10) | 0.50 (6) | 0.04 / 0.04 | 10, 0.00 (10) |
+| click | ci-main | 3 | 1.00 (3) | 0.72 | 0.70 (10) | 0.50 (6) | 0.84 / 0.82 | 51, 0.00 (50) |
+| click | ci-proto8 | 3 | 1.00 (3) | 0.72 | 0.70 (10) | 0.50 (6) | 0.84 / 0.82 | 36, 0.00 (36) |
+| click | ci-lane | 3 | 1.00 (3) | 0.83 | 0.90 (10) | 0.50 (6) | 0.91 / 0.95 | — |
+| click | vulture-60 | 94 | 0.08 (50) | 0.83 | 0.80 (10) | 1.00 (6) | 0.15 / 0.14 | — |
+| click | vulture-100 | 0 | — (0) | 0.00 | 0.00 (10) | 0.00 (6) | — / — | — |
+| rich | ci-base | 663 | 0.02 (50) | 0.83 | 1.00 (12) | 0.62 (8) | 0.04 / 0.04 | 99, 0.00 (50) |
+| rich | ci-main | 3 | 1.00 (3) | 0.72 | 0.83 (12) | 0.38 (8) | 0.84 / 0.91 | 39, 0.05 (39) |
+| rich | ci-proto8 | 3 | 1.00 (3) | 0.72 | 0.83 (12) | 0.38 (8) | 0.84 / 0.91 | 30, 0.07 (30) |
+| rich | ci-lane | 4 | 1.00 (4) | 0.83 | 1.00 (12) | 0.50 (8) | 0.91 / 1.00 | 4, 0.00 (4) |
+| rich | vulture-60 | 81 | 0.12 (50) | 0.83 | 0.83 (12) | 0.75 (8) | 0.21 / 0.21 | — |
+| rich | vulture-100 | 0 | — (0) | 0.00 | 0.00 (12) | 0.00 (8) | — / — | — |
+
+What the numbers say:
+- **main is precise because it flags almost nothing.** It flags 3 symbols per repo, and its possibly tier is 0.00-0.05
+  precise.
+- **The branch keeps that precision and recovers recall.** Planted recall goes from 0.72 to 0.83, and history from
+  0.70 / 0.83 to 0.90 / 1.00.
+- **Planted misses** are nested defs (not modelled yet) and `_UPPER` constants.
+- **Pooled recall is below vulture's** (0.50 against 1.00 and 0.75). vulture also finds module-level variables that
+  code-intel does not model: ctypes handles and example-script variables.

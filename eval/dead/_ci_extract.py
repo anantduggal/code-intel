@@ -22,19 +22,29 @@ def main(db_path: str) -> None:
         db = kuzu.Database(db_path)
     conn = kuzu.Connection(db)
     res = conn.execute(
-        "MATCH (n:CodeNode) WHERE n.kind IN $kinds "
-        "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.metadata",
+        "MATCH (n:CodeNode) WHERE n.kind IN $kinds RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.metadata",
         {"kinds": list(SYMBOL_KINDS)},
     )
     while res.has_next():
         nid, name, kind, file_path, start, end, meta = res.get_next()
         m = json.loads(meta) if meta else {}
         qual = nid.rsplit(":", 2)[1] if nid.count(":") >= 2 else name
-        print(json.dumps({
-            "id": nid, "name": name, "kind": kind, "file": file_path, "qualname": qual,
-            "start": start, "end": end, "status": m.get("dead_status", ""),
-            "detail": m.get("dead_detail", ""), "reason": m.get("dead_reason") or m.get("alive_reason", ""),
-        }))
+        print(
+            json.dumps(
+                {
+                    "id": nid,
+                    "name": name,
+                    "kind": kind,
+                    "file": file_path,
+                    "qualname": qual,
+                    "start": start,
+                    "end": end,
+                    "status": m.get("dead_status", ""),
+                    "detail": m.get("dead_detail", ""),
+                    "reason": m.get("dead_reason") or m.get("alive_reason", ""),
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

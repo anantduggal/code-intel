@@ -35,7 +35,7 @@ def modules(root: str, package_dir: str) -> list[str]:
             if not fn.endswith(".py") or fn == "__main__.py":
                 continue
             stem = fn[:-3]
-            out.append(".".join(parts if stem == "__init__" else parts + [stem]))
+            out.append(".".join(parts if stem == "__init__" else [*parts, stem]))
     return out
 
 
@@ -48,10 +48,18 @@ def main() -> None:
 
         settings.configure(
             INSTALLED_APPS=[
-                "django.contrib.admin", "django.contrib.admindocs", "django.contrib.auth",
-                "django.contrib.contenttypes", "django.contrib.flatpages", "django.contrib.humanize",
-                "django.contrib.messages", "django.contrib.redirects", "django.contrib.sessions",
-                "django.contrib.sitemaps", "django.contrib.sites", "django.contrib.staticfiles",
+                "django.contrib.admin",
+                "django.contrib.admindocs",
+                "django.contrib.auth",
+                "django.contrib.contenttypes",
+                "django.contrib.flatpages",
+                "django.contrib.humanize",
+                "django.contrib.messages",
+                "django.contrib.redirects",
+                "django.contrib.sessions",
+                "django.contrib.sitemaps",
+                "django.contrib.sites",
+                "django.contrib.staticfiles",
                 "django.contrib.syndication",
             ],
             DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
