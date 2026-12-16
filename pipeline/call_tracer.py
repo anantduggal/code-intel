@@ -324,14 +324,14 @@ def _extract_from_children(
 
             if class_name:
                 caller_id = f"{file_path}:{class_name}.{func_name}:{NodeKind.METHOD}"
-                enclosing_class_id = class_node_id
+                enclosing_class_id = _existing(graph, class_node_id)
             else:
                 caller_id = f"{file_path}:{func_name}:{NodeKind.FUNCTION}"
                 enclosing_class_id = None
             if graph.get_node(caller_id) is None:
                 # e.g. a def nested in a module-level ``if``/``try`` that the parser
                 # does not extract: attribute its calls to the enclosing scope.
-                caller_id = class_node_id or file_node_id
+                caller_id = _existing(graph, class_node_id) or file_node_id
 
             # Extract calls from function body
             body = actual.child_by_field_name("body")
@@ -356,9 +356,11 @@ def _extract_from_children(
             full_cls_name = f"{class_name}.{cls_name}" if class_name else cls_name
             cls_node_id = f"{file_path}:{full_cls_name}:{NodeKind.CLASS}"
 
-            # Extract calls from decorators on the class (attributed to the class)
+            # Extract calls from decorators on the class (attributed to the class, or
+            # to the enclosing scope when the parser did not extract this class)
+            dec_owner = _existing(graph, cls_node_id, class_node_id) or file_node_id
             for dec_node in decorator_nodes:
-                _extract_decorator_calls(dec_node, out, cls_node_id, file_path, None)
+                _extract_decorator_calls(dec_node, out, dec_owner, file_path, None)
 
             # Recurse into class body for methods
             body = actual.child_by_field_name("body")
@@ -382,6 +384,14 @@ def _extract_from_children(
             )
 
 
+def _existing(graph: KnowledgeGraph, *node_ids: str | None) -> str | None:
+    """The first of *node_ids* that is a node in the graph (callers must never dangle)."""
+    for nid in node_ids:
+        if nid is not None and graph.get_node(nid) is not None:
+            return nid
+    return None
+
+
 def _walk_scope_statement(
     node: Any,
     out: list[RawCall],
@@ -396,8 +406,8 @@ def _walk_scope_statement(
         _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id)
         return
     if node.type == "call":
-        owner_id = class_node_id if class_name else file_node_id
-        raw = _parse_call_node(node, owner_id, file_path, None)
+        owner_id = _existing(graph, class_node_id) if class_name else None
+        raw = _parse_call_node(node, owner_id or file_node_id, file_path, None)
         if raw is not None:
             out.append(raw)
     for child in node.children:
