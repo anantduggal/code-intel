@@ -131,6 +131,98 @@ class PyIndex:
         return node
 
 
+    # -- string constants --------------------------------------------------------------------------------
+
+    def _assignments(self, file_path: str) -> dict[str, Any]:
+        """Module-level ``NAME = value`` / ``NAME: T = value`` -> value node (last one wins)."""
+        cache = self.__dict__.setdefault("_assign_cache", {})
+        if file_path not in cache:
+            root = self.tree(file_path)
+            cache[file_path] = {n: v for n, v, _ in pyast.module_assignments(root)} if root is not None else {}
+        return cache[file_path]
+
+    def _class_attr(self, file_path: str, cls_name: str, attr: str) -> Any | None:
+        root = self.tree(file_path)
+        if root is None:
+            return None
+        for d in pyast.iter_definitions(root):
+            if d.kind == "class" and d.local == cls_name:
+                body = d.node.child_by_field_name("body")
+                if body is not None:
+                    found = {n: v for n, v, _ in pyast.module_assignments(body)}
+                    return found.get(attr)
+        return None
+
+    def _name_value(self, file_path: str, name: str, depth: int) -> tuple[str, Any] | None:
+        """Where a bare name's value is: (file, value node) in this module or the one it is imported from."""
+        value = self._assignments(file_path).get(name)
+        if value is not None:
+            return file_path, value
+        imp = self.imports(file_path).get(name)
+        if imp is not None and imp.attr is not None and depth > 0:
+            mf = self.ctx.py_module_file(imp.module, file_path)
+            if mf is not None and mf != file_path:
+                return self._name_value(mf, imp.attr, depth - 1)
+        return None
+
+    def const_str(self, file_path: str, node: Any, depth: int = 4) -> str | None:
+        """The string a simple expression always evaluates to: literals, f-strings and ``+`` of them, module
+        constants (also imported ones), ``module.CONST`` and ``settings.ATTR`` where ``settings = Settings()`` and
+        ``ATTR`` has a string default in the class body. None when it cannot be known."""
+        if node is None or depth < 0:
+            return None
+        t = node.type
+        if t in ("string", "concatenated_string"):
+            plain = pyast.string_value(node)
+            if plain is not None:
+                return plain
+            if t == "string":
+                out = []
+                for child in node.children:
+                    if child.type == "string_content":
+                        out.append(pyast.txt(child))
+                    elif child.type == "interpolation":
+                        expr = next((c for c in child.named_children if c.type not in ("format_specifier", "type_conversion")), None)
+                        val = self.const_str(file_path, expr, depth - 1)
+                        if val is None:
+                            return None
+                        out.append(val)
+                return "".join(out)
+            return None
+        if t == "binary_operator" and pyast.txt(node.child_by_field_name("operator")) == "+":
+            left = self.const_str(file_path, node.child_by_field_name("left"), depth - 1)
+            right = self.const_str(file_path, node.child_by_field_name("right"), depth - 1)
+            return left + right if left is not None and right is not None else None
+        if t == "identifier":
+            found = self._name_value(file_path, pyast.txt(node), depth)
+            return self.const_str(found[0], found[1], depth - 1) if found else None
+        if t == "attribute":
+            obj = node.child_by_field_name("object")
+            attr = pyast.txt(node.child_by_field_name("attribute"))
+            ref = pyast.dotted(obj)
+            if ref is None:
+                return None
+            # module.CONST
+            imp = self.imports(file_path).get(ref)
+            if imp is not None:
+                module = imp.module if imp.attr is None else f"{imp.module}.{imp.attr}"
+                mf = self.ctx.py_module_file(module, file_path)
+                if mf is not None and attr in self._assignments(mf):
+                    return self.const_str(mf, self._assignments(mf)[attr], depth - 1)
+            # instance.ATTR, the instance built from a class with a string default
+            found = self._name_value(file_path, ref, depth) if "." not in ref else None
+            if found is not None:
+                call = pyast.as_call(found[1])
+                if call is not None and call.func is not None and not call.args and "." not in call.func:
+                    cls = self.resolve(found[0], call.func)
+                    if cls is not None and cls.kind == NodeKind.CLASS:
+                        from pipeline.frameworks.context import local_name
+
+                        value = self._class_attr(cls.file_path, local_name(cls), attr)
+                        return self.const_str(cls.file_path, value, depth - 1) if value is not None else None
+        return None
+
+
 def py_index(ctx: FrameworkCtx) -> PyIndex:
     idx = ctx.__dict__.get("_py_index")
     if idx is None:

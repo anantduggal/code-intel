@@ -61,11 +61,12 @@ FASTAPI = {
         "from shop import settings\n\n"
         "app = FastAPI()\n"
         'app.include_router(orders.orders_router, prefix="/api")\n'
-        "app.include_router(cart_router, prefix=settings.API_PREFIX)\n\n\n"
+        "app.include_router(cart_router, prefix=settings.API_PREFIX)\n"
+        "app.include_router(orders.orders_router, prefix=settings.prefix_for('admin'))\n\n\n"
         "@app.exception_handler(ValueError)\n"
         "def on_value_error(request, exc):\n    return exc\n"
     ),
-    "shop/settings.py": 'API_PREFIX = "/v1"\n',
+    "shop/settings.py": 'API_PREFIX = "/v1"\n\n\ndef prefix_for(area):\n    return "/" + area\n',
 }
 
 
@@ -77,10 +78,12 @@ def test_fastapi_routes_compose_router_and_mount_prefixes(tmp_path: Path) -> Non
     assert got[("POST", "/api/orders")] == {f"{o}:create_order:Function"}
     assert got[("PUT", "/api/orders/bulk")] == got[("PATCH", "/api/orders/bulk")] == {f"{o}:bulk_update:Function"}
     assert got[("WS", "/api/orders/live")] == {f"{o}:live:Function"}
-    # a non-literal mount prefix is left out and flagged
-    assert got[("DELETE", "/cart/{item_id}")] == {"shop/api/cart.py:remove_item:Function"}
-    ep = graph.get_node("endpoint:DELETE:/cart/{item_id}")
-    assert ep.metadata["prefix_dynamic"] is True and ep.metadata["framework"] == "fastapi"
+    # a prefix read from a module constant resolves
+    assert got[("DELETE", "/v1/cart/{item_id}")] == {"shop/api/cart.py:remove_item:Function"}
+    assert graph.get_node("endpoint:DELETE:/v1/cart/{item_id}").metadata["framework"] == "fastapi"
+    # one that cannot be known is left out and flagged (the router is mounted twice: both routes exist)
+    assert got[("GET", "/orders/{order_id}")] == {f"{o}:get_order:Function"}
+    assert graph.get_node("endpoint:GET:/orders/{order_id}").metadata["prefix_dynamic"] is True
     assert graph.get_node("endpoint:GET:/api/orders/{order_id}").metadata["http_method"] == "get"
 
 
@@ -91,6 +94,47 @@ def test_fastapi_handlers_on_any_router_name_are_alive(tmp_path: Path) -> None:
         assert dead_status(graph, f"{o}:{name}:Function") == "alive", name
     assert dead_status(graph, "shop/api/main.py:on_value_error:Function") == "alive"
     assert dead_status(graph, f"{o}:unused_helper:Function") == "dead"
+
+
+def test_fastapi_prefix_from_a_settings_class_default(tmp_path: Path) -> None:
+    files = {
+        "svc/__init__.py": "",
+        "svc/config.py": (
+            "class Settings:\n"
+            '    API_V1_STR: str = "/api/v1"\n\n\n'
+            "settings = Settings()\n"
+        ),
+        "svc/items.py": (
+            "from fastapi import APIRouter\n\n"
+            'router = APIRouter(prefix="/items")\n\n\n'
+            '@router.get("/{id}")\n'
+            "def read_item(id: int):\n    return id\n"
+        ),
+        "svc/main.py": (
+            "from fastapi import FastAPI\n"
+            "from svc.config import settings\n"
+            "from svc import items\n\n"
+            "app = FastAPI()\n"
+            'app.include_router(items.router, prefix=f"{settings.API_V1_STR}")\n'
+        ),
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _routes(graph)[("GET", "/api/v1/items/{id}")] == {"svc/items.py:read_item:Function"}
+
+
+def test_flask_routes_inside_an_app_factory(tmp_path: Path) -> None:
+    files = {
+        "shop/__init__.py": (
+            "from flask import Flask\n\n\n"
+            "def create_app():\n"
+            "    app = Flask(__name__)\n\n"
+            '    @app.route("/hello")\n'
+            "    def hello():\n        return 'hi'\n\n"
+            "    return app\n"
+        ),
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert ("GET", "/hello") in _routes(graph)
 
 
 def test_legacy_router_name_without_constructor_still_routes(tmp_path: Path) -> None:
@@ -324,6 +368,36 @@ def test_tasks_cli_commands_and_test_hooks_are_alive(tmp_path: Path) -> None:
     assert dead_status(graph, "tests/conftest.py:pytest_configure:Function") == "alive"
     assert dead_status(graph, "tests/test_orders.py:OrderTests.setUp:Method") == "alive"
     assert dead_status(graph, "tests/test_orders.py:OrderTests.test_total:Method") == "alive"
+
+
+def test_migrations_and_model_library_hooks_are_alive(tmp_path: Path) -> None:
+    files = {
+        "db/__init__.py": "",
+        "db/env.py": "from alembic import context\n\n\ndef run_migrations_online():\n    return context\n",
+        "db/versions/0001_create_orders.py": (
+            "from alembic import op\n\n"
+            'revision = "0001"\n\n\n'
+            "def upgrade():\n    op.create_table('orders')\n\n\n"
+            "def downgrade():\n    op.drop_table('orders')\n\n\n"
+            "def _unused():\n    return op\n"
+        ),
+        "shop/__init__.py": "",
+        "shop/schemas.py": (
+            "from pydantic import BaseModel, field_validator\n\n\n"
+            "class Checkout(BaseModel):\n"
+            "    total: int\n\n"
+            "    @field_validator('total')\n"
+            "    @classmethod\n"
+            "    def positive(cls, v):\n        return v\n"
+        ),
+    }
+    graph = build_python_graph(tmp_path, files)
+    v = "db/versions/0001_create_orders.py"
+    assert dead_status(graph, f"{v}:upgrade:Function") == "alive"
+    assert dead_status(graph, f"{v}:downgrade:Function") == "alive"
+    assert dead_status(graph, f"{v}:_unused:Function") == "dead"
+    assert dead_status(graph, "db/env.py:run_migrations_online:Function") == "alive"
+    assert dead_status(graph, "shop/schemas.py:Checkout.positive:Method") == "alive"
 
 
 # ---------------------------------------------------------------------------------------------------------------

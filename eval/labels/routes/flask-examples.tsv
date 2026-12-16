@@ -1,0 +1,25 @@
+# pallets/flask tag 3.1.3 (22d924701a6ae2e4cd01e9a15bbaf3946094af65), built with --repo <clone>, scored --under examples/
+# Hand-listed from examples/{tutorial,celery,javascript}. Handlers defined inside create_app() have no graph
+# symbol (nested functions are not indexed): handler "-". add_url_rule("/", endpoint="index") in flaskr only
+# aliases blog.index, which already serves GET /.
+method	path	handler
+GET	/hello	-
+GET	/auth/register	examples/tutorial/flaskr/auth.py:register:Function
+POST	/auth/register	examples/tutorial/flaskr/auth.py:register:Function
+GET	/auth/login	examples/tutorial/flaskr/auth.py:login:Function
+POST	/auth/login	examples/tutorial/flaskr/auth.py:login:Function
+GET	/auth/logout	examples/tutorial/flaskr/auth.py:logout:Function
+GET	/	examples/tutorial/flaskr/blog.py:index:Function
+GET	/create	examples/tutorial/flaskr/blog.py:create:Function
+POST	/create	examples/tutorial/flaskr/blog.py:create:Function
+GET	/{id}/update	examples/tutorial/flaskr/blog.py:update:Function
+POST	/{id}/update	examples/tutorial/flaskr/blog.py:update:Function
+POST	/{id}/delete	examples/tutorial/flaskr/blog.py:delete:Function
+GET	/	-
+GET	/tasks/result/{id}	examples/celery/src/task_app/views.py:result:Function
+POST	/tasks/add	examples/celery/src/task_app/views.py:add:Function
+POST	/tasks/block	examples/celery/src/task_app/views.py:block:Function
+POST	/tasks/process	examples/celery/src/task_app/views.py:process:Function
+GET	/	examples/javascript/js_example/views.py:index:Function
+GET	/{js}	examples/javascript/js_example/views.py:index:Function
+POST	/add	examples/javascript/js_example/views.py:add:Function

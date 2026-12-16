@@ -126,8 +126,12 @@ class Definition:
     decorators: list[Any]
 
 
-def iter_definitions(root: Any, _prefix: str = "", _cls: str | None = None) -> Iterator[Definition]:
-    """Every top-level and class-nested function/class definition, with its decorators."""
+def iter_definitions(root: Any, _prefix: str = "", _cls: str | None = None, *, functions: bool = False) -> Iterator[Definition]:
+    """Every top-level and class-nested function/class definition, with its decorators.
+
+    With *functions*, definitions nested in function bodies too (``create_app`` registering routes); their local
+    name is ``outer.inner``, which no graph symbol has (the parser does not index nested functions).
+    """
     for child in root.children:
         decorators: list[Any] = []
         actual = child
@@ -145,10 +149,30 @@ def iter_definitions(root: Any, _prefix: str = "", _cls: str | None = None) -> I
         local = f"{_prefix}{name}"
         kind = "function" if actual.type == "function_definition" else "class"
         yield Definition(actual, kind, name, local, _cls, decorators)
+        body = actual.child_by_field_name("body")
+        if body is None:
+            continue
         if kind == "class":
-            body = actual.child_by_field_name("body")
-            if body is not None:
-                yield from iter_definitions(body, f"{local}.", local)
+            yield from iter_definitions(body, f"{local}.", local, functions=functions)
+        elif functions:
+            yield from _nested(body, f"{local}.")
+
+
+def _nested(block: Any, prefix: str) -> Iterator[Definition]:
+    """Definitions inside a function body, also under if/with/try/for blocks."""
+    for child in block.children:
+        if child.type in ("decorated_definition", "function_definition", "class_definition"):
+            yield from iter_definitions(_Holder(child), prefix, None, functions=True)
+        elif child.type in ("if_statement", "with_statement", "try_statement", "for_statement", "while_statement",
+                            "block", "else_clause", "elif_clause", "except_clause", "finally_clause"):
+            yield from _nested(child, prefix)
+
+
+class _Holder:
+    """A one-child stand-in so iter_definitions can take a single definition node."""
+
+    def __init__(self, node: Any) -> None:
+        self.children = [node]
 
 
 def module_assignments(root: Any) -> Iterator[tuple[str, Any, Any]]:

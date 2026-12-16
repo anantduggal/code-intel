@@ -1,0 +1,28 @@
+# fastapi/full-stack-fastapi-template tag 0.12.0 (84c5a9e11a9e58262599e3d772f5386924e02ca7), built with --repo <clone>, scored --under backend/
+# Hand-listed from backend/app/api/routes/*.py, backend/app/api/main.py and backend/app/main.py
+# (app.include_router(api_router, prefix=settings.API_V1_STR), API_V1_STR = "/api/v1" in core/config.py).
+# private.router is mounted only when settings.ENVIRONMENT == "local"; it is listed (the code serves it there).
+method	path	handler
+POST	/api/v1/login/access-token	backend/app/api/routes/login.py:login_access_token:Function
+POST	/api/v1/login/test-token	backend/app/api/routes/login.py:test_token:Function
+POST	/api/v1/password-recovery/{email}	backend/app/api/routes/login.py:recover_password:Function
+POST	/api/v1/reset-password/	backend/app/api/routes/login.py:reset_password:Function
+POST	/api/v1/password-recovery-html-content/{email}	backend/app/api/routes/login.py:recover_password_html_content:Function
+GET	/api/v1/users/	backend/app/api/routes/users.py:read_users:Function
+POST	/api/v1/users/	backend/app/api/routes/users.py:create_user:Function
+PATCH	/api/v1/users/me	backend/app/api/routes/users.py:update_user_me:Function
+PATCH	/api/v1/users/me/password	backend/app/api/routes/users.py:update_password_me:Function
+GET	/api/v1/users/me	backend/app/api/routes/users.py:read_user_me:Function
+DELETE	/api/v1/users/me	backend/app/api/routes/users.py:delete_user_me:Function
+POST	/api/v1/users/signup	backend/app/api/routes/users.py:register_user:Function
+GET	/api/v1/users/{user_id}	backend/app/api/routes/users.py:read_user_by_id:Function
+PATCH	/api/v1/users/{user_id}	backend/app/api/routes/users.py:update_user:Function
+DELETE	/api/v1/users/{user_id}	backend/app/api/routes/users.py:delete_user:Function
+POST	/api/v1/utils/test-email/	backend/app/api/routes/utils.py:test_email:Function
+GET	/api/v1/utils/health-check/	backend/app/api/routes/utils.py:health_check:Function
+GET	/api/v1/items/	backend/app/api/routes/items.py:read_items:Function
+GET	/api/v1/items/{id}	backend/app/api/routes/items.py:read_item:Function
+POST	/api/v1/items/	backend/app/api/routes/items.py:create_item:Function
+PUT	/api/v1/items/{id}	backend/app/api/routes/items.py:update_item:Function
+DELETE	/api/v1/items/{id}	backend/app/api/routes/items.py:delete_item:Function
+POST	/api/v1/private/users/	backend/app/api/routes/private.py:create_user:Function

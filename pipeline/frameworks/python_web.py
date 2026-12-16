@@ -51,18 +51,20 @@ class _RouterFramework(BaseFrameworkPlugin):
         out: dict[str, RouterObj] = {}
         src = ctx.source(file_path)
         if src is not None and any(c.encode() in src for c in self.ctors):
-            root = py_index(ctx).tree(file_path)
+            idx = py_index(ctx)
+            root = idx.tree(file_path)
             if root is not None:
-                for name, value, _stmt in pyast.module_assignments(root):
+                # module level first, then assignments inside functions (``app = Flask(__name__)`` in create_app)
+                for name, value in [(n, v) for n, v, _ in pyast.module_assignments(root)] + _nested_assignments(root):
                     call = pyast.as_call(value)
                     if call is None or call.func is None:
                         continue
                     ctor = call.func.rsplit(".", 1)[-1]
                     kind = self.ctors.get(ctor)
-                    if kind is None:
+                    if kind is None or name in out:
                         continue
                     pnode = call.kwargs.get(self.prefix_kw)
-                    prefix = pyast.string_value(pnode) if pnode is not None else ""
+                    prefix = idx.const_str(file_path, pnode) if pnode is not None else ""
                     out[name] = RouterObj(kind, ctor, prefix or "", dynamic=pnode is not None and prefix is None)
         cache[file_path] = out
         return out
@@ -109,7 +111,7 @@ class _RouterFramework(BaseFrameworkPlugin):
                 if child is None:
                     continue
                 pnode = call.kwargs.get(self.mount_prefix_kw)
-                prefix = pyast.string_value(pnode) if pnode is not None else None
+                prefix = idx.const_str(fp, pnode) if pnode is not None else None
                 dynamic = pnode is not None and prefix is None
                 out[child].append((parent, prefix, dynamic))
         ctx.__dict__[f"_{self.id}_mounts"] = out
@@ -157,7 +159,7 @@ class _RouterFramework(BaseFrameworkPlugin):
             if root is None:
                 continue
             imports_pkg: bool | None = None
-            for d in pyast.iter_definitions(root):
+            for d in pyast.iter_definitions(root, functions=True):
                 if d.kind != "function" or not d.decorators:
                     continue
                 for dec in d.decorators:
@@ -203,6 +205,20 @@ class _RouterFramework(BaseFrameworkPlugin):
 
     def _extra_meta(self, call: pyast.Call) -> dict:
         return {}
+
+
+def _nested_assignments(root) -> list[tuple[str, object]]:
+    """``name = value`` inside function bodies (any depth), in source order."""
+    out = []
+    for fn in pyast.walk(root, {"function_definition"}):
+        body = fn.child_by_field_name("body")
+        if body is None:
+            continue
+        for node in pyast.walk(body, {"assignment"}):
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            if left is not None and left.type == "identifier" and right is not None:
+                out.append((pyast.txt(left), right))
+    return out
 
 
 class FastAPIPlugin(_RouterFramework):

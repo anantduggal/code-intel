@@ -12,7 +12,7 @@ tags, and anything named by a dotted path string in a settings module (MIDDLEWAR
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,6 +26,7 @@ from pipeline.frameworks.pyindex import py_index
 _HTTP = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
 _ROUTE_FUNCS = {"path": "angle", "re_path": "regex", "url": "regex"}
 _DOTTED = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
+_MAX_PREFIXES = 8  # mount points kept per URLconf (real projects mount one a handful of times)
 
 # DRF viewset actions -> (method, detail route?)
 _VIEWSET_ACTIONS = {
@@ -246,23 +247,30 @@ class DjangoPlugin(BaseFrameworkPlugin):
             for pre, style, target in conf.includes:
                 if target != fp:
                     included_by[target].append((fp, pre, style))
-        memo: dict[str, list[tuple[str, str]]] = {}
-
-        def full(fp: str, depth: int = 0) -> list[tuple[str, str]]:
-            if fp in memo:
-                return memo[fp]
-            parents = included_by.get(fp)
-            if not parents or depth > 8:
-                res = [("", "angle")]
-            else:
-                res = []
-                for parent, pre, style in parents:
-                    for ppre, pstyle in full(parent, depth + 1):
-                        res.append((_concat(ppre, pre), "regex" if "regex" in (pstyle, style) else "angle"))
-            memo[fp] = list(dict.fromkeys(res))
-            return memo[fp]
-
-        return {fp: full(fp) for fp in confs}
+        # Breadth-first from the root URLconfs: shortest mount chains first, at most _MAX_PREFIXES per URLconf, so
+        # include cycles (a URLconf reachable from itself) stay bounded.
+        out: dict[str, list[tuple[str, str]]] = {fp: [] for fp in confs}
+        roots = [fp for fp in confs if not included_by.get(fp)]
+        queue: deque[tuple[str, str, str]] = deque((fp, "", "angle") for fp in roots)
+        for fp in roots:
+            out[fp].append(("", "angle"))
+        while True:
+            while queue:
+                fp, pre, style = queue.popleft()
+                for ipre, istyle, target in confs[fp].includes:
+                    if target not in out or target == fp:
+                        continue
+                    item = (_concat(pre, ipre), "regex" if "regex" in (style, istyle) else "angle")
+                    if len(out[target]) < _MAX_PREFIXES and item not in out[target]:
+                        out[target].append(item)
+                        queue.append((target, *item))
+            unreached = [fp for fp in confs if not out[fp]]
+            if not unreached:
+                break
+            # a cycle nobody outside includes: serve its first member at the root
+            out[unreached[0]].append(("", "angle"))
+            queue.append((unreached[0], "", "angle"))
+        return out
 
     # -- DRF routers ---------------------------------------------------------------------------------------
 
@@ -280,8 +288,11 @@ class DjangoPlugin(BaseFrameworkPlugin):
             root = idx.tree(fp)
             if root is None:
                 continue
-            routers = {name for name, value, _ in pyast.module_assignments(root)
+            routers = {name: c.func.rsplit(".", 1)[-1] for name, value, _ in pyast.module_assignments(root)
                        if (c := pyast.as_call(value)) and c.func and c.func.rsplit(".", 1)[-1].endswith("Router")}
+            kinds = ctx.__dict__.setdefault("_django_router_kinds", {})
+            for name, ctor in routers.items():
+                kinds[(fp, name)] = ctor
             for node in pyast.walk(root, {"call"}):
                 call = pyast.as_call(node)
                 if call is None or call.func is None or not call.func.endswith(".register"):
@@ -359,8 +370,12 @@ class DjangoPlugin(BaseFrameworkPlugin):
                         )
                 for rpre, rstyle, router in conf.router_includes:
                     style = "regex" if "regex" in (pstyle, rstyle) else "angle"
+                    if ctx.__dict__.get("_django_router_kinds", {}).get(router) == "DefaultRouter":
+                        root_path = _concat(pre, rpre) or "/"
+                        yield EndpointHit("GET", routes.canonical(routes.join(root_path, "/"), "angle"), None, router[0],
+                                          1, self.id, {"raw_path": root_path, "view": "api-root", "router": "drf"})
                     for reg in regs.get(router, ()):
-                        yield from self._viewset_hits(ctx, pre + rpre, style, reg, fp)
+                        yield from self._viewset_hits(ctx, _concat(pre, rpre), style, reg, fp)
 
     def _view_methods(self, ctx: FrameworkCtx, fp: str, view: Any) -> list[tuple[str, Any]]:
         idx = py_index(ctx)

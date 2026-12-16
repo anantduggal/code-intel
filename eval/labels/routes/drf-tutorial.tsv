@@ -1,0 +1,17 @@
+# encode/rest-framework-tutorial f6a1ab5a4970f241d3c0bfa5e03dcc982cb5e88c, built with --repo <clone>
+# Hand-listed from tutorial/urls.py, snippets/urls.py, snippets/views.py. DefaultRouter serves an API root at
+# the include prefix. include('rest_framework.urls') is a URLconf of an installed package, not of this repo:
+# not listed. Spectacular views are installed-package classes: handler "-".
+method	path	handler
+GET	/	-
+GET	/snippets/	snippets/views.py:SnippetViewSet:Class
+POST	/snippets/	snippets/views.py:SnippetViewSet:Class
+GET	/snippets/{pk}/	snippets/views.py:SnippetViewSet:Class
+PUT	/snippets/{pk}/	snippets/views.py:SnippetViewSet:Class
+PATCH	/snippets/{pk}/	snippets/views.py:SnippetViewSet:Class
+DELETE	/snippets/{pk}/	snippets/views.py:SnippetViewSet:Class
+GET	/snippets/{pk}/highlight/	snippets/views.py:SnippetViewSet.highlight:Method
+GET	/users/	snippets/views.py:UserViewSet:Class
+GET	/users/{pk}/	snippets/views.py:UserViewSet:Class
+GET	/schema/	-
+GET	/docs/	-

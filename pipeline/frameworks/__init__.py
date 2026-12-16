@@ -55,6 +55,8 @@ def _builtins() -> list[FrameworkPlugin]:
     from pipeline.frameworks.python_django import DjangoPlugin
     from pipeline.frameworks.python_more import (
         CliPlugin,
+        MigrationsPlugin,
+        ModelLibrariesPlugin,
         PythonCorePlugin,
         RayPlugin,
         TaskQueuePlugin,
@@ -73,6 +75,8 @@ def _builtins() -> list[FrameworkPlugin]:
         TestRunnerPlugin(),
         PythonCorePlugin(),
         TaskQueuePlugin(),
+        MigrationsPlugin(),
+        ModelLibrariesPlugin(),
     ]
 
 

@@ -61,6 +61,44 @@ class TaskQueuePlugin(BaseFrameworkPlugin):
     }
 
 
+class MigrationsPlugin(BaseFrameworkPlugin):
+    """Alembic revisions: the migration runner calls ``upgrade`` / ``downgrade`` (and env.py's run functions)."""
+
+    id = "alembic"
+    display_name = "Alembic"
+    packages = frozenset({"alembic"})
+    alive_functions = (
+        AliveFunctions("migration step", names=frozenset({"upgrade", "downgrade"}), files=("*versions/*.py",)),
+        AliveFunctions(
+            "migration environment",
+            names=frozenset({"run_migrations_online", "run_migrations_offline", "include_object", "include_name",
+                             "process_revision_directives"}),
+            files=("*env.py",),
+        ),
+    )
+
+
+class ModelLibrariesPlugin(BaseFrameworkPlugin):
+    """Pydantic, SQLAlchemy, Marshmallow and GraphQL libraries call decorated validators, listeners, resolvers."""
+
+    id = "model-libraries"
+    display_name = "Pydantic / SQLAlchemy / Marshmallow / GraphQL"
+    packages = frozenset({"pydantic", "sqlalchemy", "sqlmodel", "marshmallow", "strawberry", "graphene"})
+    alive_decorators = (
+        ("alive_framework", r"@(pydantic\.)?(field_validator|model_validator|validator|root_validator"
+                            r"|field_serializer|model_serializer|computed_field)\b"),
+        ("alive_framework", r"@(orm\.)?(validates|reconstructor)\b"),
+        ("alive_framework", r"@(sa\.|sqlalchemy\.)?event\.listens_for\b|@listens_for\b"),
+        ("alive_framework", r"@(hybrid_property|hybrid_method)\b|@\w+\.(expression|comparator)\b"),
+        ("alive_framework", r"@(marshmallow\.)?(pre_load|post_load|pre_dump|post_dump|validates_schema)\b"),
+        ("alive_framework", r"@strawberry\.(type|input|interface|enum|field|mutation|subscription|federation\.\w+)\b"),
+    )
+    alive_bases = {
+        "ObjectType": AliveBase("GraphQL type", frozenset({"mutate"}), prefixes=("resolve_",)),
+        "Mutation": AliveBase("GraphQL mutation", frozenset({"mutate"}), prefixes=("resolve_",)),
+    }
+
+
 class CliPlugin(BaseFrameworkPlugin):
     """Click, Typer, argparse sub-commands and Fire: commands the CLI dispatches to."""
 

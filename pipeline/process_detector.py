@@ -75,10 +75,19 @@ def detect_processes(
         logger.info("Process detection: no entry points found")
         return graph
 
+    # ROUTES_TO and DEFINES by source, once (a per-entry-point get_edges scan is O(edges) each)
+    routes_from: dict[str, list[str]] = defaultdict(list)
+    defines_from: dict[str, list[str]] = defaultdict(list)
+    for edge in graph.iter_edges():
+        if edge.type == EdgeType.ROUTES_TO:
+            routes_from[edge.source_id].append(edge.target_id)
+        elif edge.type == EdgeType.DEFINES:
+            defines_from[edge.source_id].append(edge.target_id)
+
     # Build set of all entry point handler IDs (targets of ROUTES_TO)
     entry_point_ids: set[str] = set()
     for ep in entry_points:
-        for handler_id in _resolve_handler_ids(graph, ep):
+        for handler_id in _resolve_handler_ids(graph, ep, routes_from):
             entry_point_ids.add(handler_id)
 
     # Score and sort entry points (highest priority first)
@@ -91,7 +100,7 @@ def detect_processes(
     # BFS trace from each entry point
     raw_processes: list[tuple[str, str, list[str], float]] = []  # (process_id, name, steps, score)
     for ep, score in scored:
-        start_ids = _resolve_handler_ids(graph, ep)
+        start_ids = _resolve_handler_ids(graph, ep, routes_from)
         if not start_ids:
             continue
 
@@ -102,8 +111,7 @@ def detect_processes(
             handler_node = graph.get_node(sid)
             if handler_node and handler_node.kind == NodeKind.CLASS:
                 # Collect methods defined on this class via DEFINES edges
-                for edge in graph.get_edges(edge_type=EdgeType.DEFINES, source_id=sid):
-                    expanded_start_ids.append(edge.target_id)
+                expanded_start_ids.extend(defines_from.get(sid, ()))
 
         steps = _bfs_trace(expanded_start_ids, calls_from, max_trace_depth, max_branching, max_process_nodes)
         process_id = _make_process_id(ep)
@@ -244,8 +252,10 @@ def _score_entry_point(
     return 1.0
 
 
-def _resolve_handler_ids(graph: KnowledgeGraph, entry_point: Node) -> list[str]:
+def _resolve_handler_ids(graph: KnowledgeGraph, entry_point: Node, routes_from: dict[str, list[str]] | None = None) -> list[str]:
     """Follow ROUTES_TO edges from entry point to get handler node IDs."""
+    if routes_from is not None:
+        return list(routes_from.get(entry_point.id, ()))
     routes = graph.get_edges(edge_type=EdgeType.ROUTES_TO, source_id=entry_point.id)
     return [e.target_id for e in routes]
 
