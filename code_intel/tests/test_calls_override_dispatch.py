@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.graph_fixture import alive_reason, build_python_graph, dead_status
 
 WIDGETS = (
     "class Widget:\n"
@@ -82,14 +82,50 @@ def test_declared_receivers_dispatch_and_exact_ones_do_not(tmp_path: Path) -> No
     assert set(_edges(g, "shop/page.py:draw_new:Function")) == {"shop/widgets.py:Widget:Class", BASE}
 
 
-def test_an_override_reached_only_by_dispatch_is_not_dead(tmp_path: Path) -> None:
-    g = build_python_graph(
-        tmp_path,
-        {"shop/widgets.py": WIDGETS, "shop/main.py": ("from shop.widgets import GlowWidget\n\nGlowWidget().show()\n")},
-        dead_code=True,
-    )
-    node = g.get_node(GLOW)
-    assert node is not None and (node.metadata or {}).get("dead_code_status") != "dead"
+PANELS = (
+    "class Panel:\n"
+    "    def show(self):\n"
+    "        return self._draw()\n"
+    "\n"
+    "    def _draw(self):\n"
+    "        return 0\n"
+    "\n\n"
+    "class FramedPanel(Panel):\n"
+    "    def _draw(self):\n"
+    "        return 1\n"
+    "\n\n"
+    "class TitledPanel(FramedPanel):\n"
+    "    pass\n"
+    "\n\n"
+    "class LegacyPanel(Panel):\n"
+    "    def _draw(self):\n"
+    "        return 2\n"
+)
+FRAMED_DRAW = "shop/panels.py:FramedPanel._draw:Method"
+LEGACY_DRAW = "shop/panels.py:LegacyPanel._draw:Method"
+
+
+def _panels_built_from(tmp_path: Path, main: str):
+    return build_python_graph(tmp_path, {"shop/panels.py": PANELS, "shop/main.py": f"from shop.panels import *\n\n{main}\n"})
+
+
+def test_a_private_override_of_a_built_subclass_lives_through_dispatch(tmp_path: Path) -> None:
+    # Only ``self._draw()`` in Panel.show reaches FramedPanel._draw. A private method is not kept alive by its class
+    # being reached; without dispatch only the unresolved-name fallback ("name '_draw' is read") would keep it.
+    g = _panels_built_from(tmp_path, "FramedPanel().show()")
+    assert alive_reason(g, FRAMED_DRAW) == "has live callers"
+
+
+def test_an_override_lives_when_only_a_subclass_inheriting_it_is_built(tmp_path: Path) -> None:
+    g = _panels_built_from(tmp_path, "TitledPanel().show()")
+    assert alive_reason(g, FRAMED_DRAW) == "has live callers"
+
+
+def test_an_override_in_a_never_built_subclass_is_dead_though_dispatch_reaches_it(tmp_path: Path) -> None:
+    g = _panels_built_from(tmp_path, "FramedPanel().show()")
+    assert ("shop/panels.py:Panel.show:Method", LEGACY_DRAW) in {(e.source_id, e.target_id) for e in g.iter_edges()}
+    assert dead_status(g, "shop/panels.py:LegacyPanel:Class") == "dead"
+    assert dead_status(g, LEGACY_DRAW) == "dead"
 
 
 def test_incremental_adds_dispatch_to_an_override_in_another_file(tmp_path: Path) -> None:

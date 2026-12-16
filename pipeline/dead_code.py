@@ -257,10 +257,10 @@ def _forward_bfs(
 
     # Build forward CALLS index: source_id -> set of target_ids
     calls_forward: dict[str, set[str]] = defaultdict(set)
-    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+    for edge in _direct_calls(graph):
         calls_forward[edge.source_id].add(edge.target_id)
-    for owner, nested in _nested_uses(graph):
-        calls_forward[owner].add(nested)
+    for user, used, _ in _implied_uses(graph):
+        calls_forward[user].add(used)
 
     # Build DEFINES index: class_id -> list of (method_id, method_name)
     defines_index: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -1605,16 +1605,70 @@ def _entry_point_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[s
     return roots
 
 
-def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str]]:
-    """(owner, nested def) pairs: a def inside a def lives as long as its owner.
+def _is_dispatch(edge: Edge) -> bool:
+    return (edge.metadata or {}).get("resolution_tier") == "override_dispatch"
 
-    A nested def is reached by being returned, passed or registered (``return wrapper``, ``@app.tool()`` on a
-    closure, ``executor.submit(work)``), none of which is a CALLS edge. Since 2026-12-16 nested defs are their
-    own nodes (``outer.inner``); counting the owner as a user keeps them exactly as alive as before, when their
-    body was part of the owner.
+
+def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
+    """CALLS edges that are uses as they stand: all but dispatch, whose users _implied_uses names instead."""
+    return [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if not _is_dispatch(e)]
+
+
+def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
+    """(user, used, confidence) for the uses that are not direct calls: nested defs, and overrides reached by
+    dispatch."""
+    return _nested_uses(graph) + _dispatch_uses(graph)
+
+
+def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
+    """A nested def lives as long as its owner.
+
+    It is reached by being returned, passed or registered (``return wrapper``, ``@app.tool()`` on a closure,
+    ``executor.submit(work)``), none of which is a CALLS edge. Since 2026-12-16 nested defs are their own nodes
+    (``outer.inner``). Counting the owner as a user keeps them exactly as alive as before, when their body was part
+    of the owner.
     """
-    return [(owner, n.id) for n in graph.iter_nodes()
+    return [(owner, n.id, 1.0) for n in graph.iter_nodes()
             if n.kind == NodeKind.FUNCTION and (owner := (n.metadata or {}).get("nested_in"))]
+
+
+def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
+    """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
+    subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
+    kept every override of a never-built subclass alive."""
+    dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
+    if not dispatch:
+        return []
+    class_of, subclasses = _method_classes(graph), _subclass_index(graph)
+    uses: list[tuple[str, str, float]] = []
+    for e in dispatch:
+        cls = class_of.get(e.target_id)
+        users = _with_subclasses(cls, subclasses) if cls is not None else {e.source_id}
+        uses.extend((user, e.target_id, e.confidence) for user in sorted(users))
+    return uses
+
+
+def _method_classes(graph: KnowledgeGraph) -> dict[str, str]:
+    """Method id -> the class that defines it."""
+    return {e.target_id: e.source_id for e in graph.get_edges(edge_type=EdgeType.DEFINES)
+            if (owner := graph.get_node(e.source_id)) is not None and owner.kind == NodeKind.CLASS}
+
+
+def _subclass_index(graph: KnowledgeGraph) -> dict[str, set[str]]:
+    subclasses: dict[str, set[str]] = defaultdict(set)
+    for e in graph.get_edges(edge_type=EdgeType.EXTENDS):
+        subclasses[e.target_id].add(e.source_id)
+    return subclasses
+
+
+def _with_subclasses(cls: str, subclasses: dict[str, set[str]]) -> set[str]:
+    seen, todo = {cls}, [cls]
+    while todo:
+        for sub in subclasses.get(todo.pop(), ()):
+            if sub not in seen:
+                seen.add(sub)
+                todo.append(sub)
+    return seen
 
 
 def detect_dead_code(
@@ -1654,12 +1708,12 @@ def detect_dead_code(
     # 2. Build inverted CALLS index (DEAD-001)
     callers_of: dict[str, set[str]] = defaultdict(set)
     caller_confidence: dict[tuple[str, str], float] = {}
-    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+    for edge in _direct_calls(graph):
         callers_of[edge.target_id].add(edge.source_id)
         caller_confidence[(edge.source_id, edge.target_id)] = edge.confidence
-    for owner, nested in _nested_uses(graph):
-        callers_of[nested].add(owner)
-        caller_confidence.setdefault((owner, nested), 1.0)
+    for user, used, confidence in _implied_uses(graph):
+        callers_of[used].add(user)
+        caller_confidence.setdefault((user, used), confidence)
     # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
     # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
     # (docs/decisions/0060-plugin-dead-code-roots.md)
