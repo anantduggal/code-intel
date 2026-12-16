@@ -169,6 +169,11 @@ All non-`cypher` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`,
 - TypeScript: strict mode, no `any` where avoidable.
 - Prefer docstrings on public functions; keep them terse.
 - Keep imports sorted (ruff handles this).
+- Errors (decision 0075): a broad `except Exception` re-raises, logs with `logger.exception(...)`, or is marked
+  `# noqa: BLE001 - <what is tolerated and what happens instead>` and still logs: the error's message for an expected
+  degradation, `exc_info=True` at debug level for a routine miss. Never a silent `pass`/`continue`. Log with `%s`
+  arguments, not f-strings. Files listed under `[tool.ruff.lint.per-file-ignores]` predate the rule; fixing one means
+  deleting its entry.
 
 ## Documentation
 
