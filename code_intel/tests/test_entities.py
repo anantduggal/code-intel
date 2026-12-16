@@ -123,3 +123,9 @@ def test_neighbours_round_trip_and_expand_a_named_function(tmp_path):
     results = engine.search("the discount in apply_discount is applied twice at checkout", top_k=10)
     caller = next(r for r in results if r.node_id == "shop/checkout.py:checkout:Function")
     assert "neighbours" in caller.sources
+
+
+def test_a_pasted_code_line_is_answered_by_the_literal_list_alone(engine):
+    results = engine.search('raise ValueError("quantity must be a positive number of units")', top_k=5)
+    assert results[0].node_id == "shop/cart.py:Cart.add_item:Method"
+    assert all(not {"entity", "members", "neighbours"} & set(r.sources) for r in results)
