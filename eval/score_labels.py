@@ -4,7 +4,8 @@
 Usage (from the repo root, after building the subject repo at the sha named in the label file):
     uv run --python 3.12 python eval/score_labels.py --db <graph.db> --repo click
 
-Reports, for `<repo>-dead.tsv` (rows the baseline tool called dead):
+Reports, for each `<repo>-dead*.tsv` (`dead` = rows the baseline tool called dead; `dead-confirmed` = the
+confirmed-dead tier after the name-read rule, labelled in full):
   * precision on labelled rows the graph still calls dead (labelled dead / still dead),
   * labelled-dead rows the graph no longer calls dead (lost true positives; should be 0),
   * the current dead-symbol count, for context.
@@ -66,21 +67,24 @@ def main() -> None:
 
     out: dict[str, object] = {"repo": args.repo, "dead_symbols_now": dead_now}
 
-    dead_rows = _rows(LABELS / f"{args.repo}-dead.tsv")
-    still = [r for r in dead_rows if status.get(r["symbol_id"]) == "dead"]
-    tp_still = sum(r["label"] == "dead" for r in still)
-    true_dead = [r for r in dead_rows if r["label"] == "dead"]
-    lost = [r["symbol_id"] for r in true_dead if status.get(r["symbol_id"]) != "dead"]
-    out["dead"] = {
-        "labelled": len(dead_rows),
-        "labelled_true_dead": len(true_dead),
-        "baseline_precision": round(len(true_dead) / len(dead_rows), 3) if dead_rows else None,
-        "still_dead": len(still),
-        "precision_on_still_dead": round(tp_still / len(still), 3) if still else None,
-        "lost_true_dead": lost,
-        "fp_removed": sum(r["label"] == "alive" for r in dead_rows) - sum(r["label"] == "alive" for r in still),
-        "remaining_fp_reasons": dict(Counter(r["reason"] for r in still if r["label"] == "alive")),
-    }
+    for sheet in sorted(LABELS.glob(f"{args.repo}-dead*.tsv")):
+        dead_rows = _rows(sheet)
+        missing = [r["symbol_id"] for r in dead_rows if r["symbol_id"] not in status]
+        still = [r for r in dead_rows if status.get(r["symbol_id"]) == "dead"]
+        tp_still = sum(r["label"] == "dead" for r in still)
+        true_dead = [r for r in dead_rows if r["label"] == "dead"]
+        lost = [r["symbol_id"] for r in true_dead if status.get(r["symbol_id"]) != "dead"]
+        out[sheet.stem.removeprefix(args.repo + "-")] = {
+            "labelled": len(dead_rows),
+            "labelled_true_dead": len(true_dead),
+            "baseline_precision": round(len(true_dead) / len(dead_rows), 3) if dead_rows else None,
+            "still_dead": len(still),
+            "precision_on_still_dead": round(tp_still / len(still), 3) if still else None,
+            "lost_true_dead": lost,
+            "missing_from_graph": missing,
+            "fp_removed": sum(r["label"] == "alive" for r in dead_rows) - sum(r["label"] == "alive" for r in still),
+            "remaining_fp_reasons": dict(Counter(r["reason"] for r in still if r["label"] == "alive")),
+        }
 
     for sheet in sorted(LABELS.glob(f"{args.repo}-calls-*.tsv")):
         call_rows = _rows(sheet)
@@ -106,12 +110,15 @@ def main() -> None:
     if args.json:
         print(json.dumps(out, sort_keys=True))
         return
-    d = out["dead"]
     print(f"[{args.repo}] dead symbols now: {dead_now}")
-    print(f"  dead labels: {d['labelled']} rows, {d['labelled_true_dead']} truly dead (baseline precision {d['baseline_precision']})")
-    print(f"  still dead: {d['still_dead']}; precision on those: {d['precision_on_still_dead']}; "
-          f"false positives removed: {d['fp_removed']}; lost true dead: {len(d['lost_true_dead'])} {d['lost_true_dead']}")
-    print(f"  remaining false-positive reasons: {d['remaining_fp_reasons']}")
+    for key in sorted(k for k in out if k.startswith("dead") and isinstance(out[k], dict)):
+        d = out[key]
+        print(f"  {key} labels: {d['labelled']} rows, {d['labelled_true_dead']} truly dead "
+              f"(precision when labelled {d['baseline_precision']})")
+        print(f"    still dead: {d['still_dead']}; precision on those: {d['precision_on_still_dead']}; "
+              f"false positives removed: {d['fp_removed']}; lost true dead: {len(d['lost_true_dead'])} "
+              f"{d['lost_true_dead']}; missing from graph: {len(d['missing_from_graph'])}")
+        print(f"    remaining false-positive reasons: {d['remaining_fp_reasons']}")
     for key in sorted(k for k in out if k.startswith("calls_")):
         c = out[key]
         print(f"  {key.removeprefix('calls_')}-call labels: {c['labelled']} rows ({c['labelled_correct']} correct); "
