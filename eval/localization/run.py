@@ -226,6 +226,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
+def code_commit() -> str | None:
+    """The checkout's HEAD, with ``+dirty`` when tracked files differ from it: the numbers belong to the code that ran."""
+    git = ["git", "-C", str(Path(__file__).parent)]
+    head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run([*git, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout
+    return f"{head}+dirty" if head and dirty.strip() else head or None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     ids = set(args.ids.read_text().split()) if args.ids else None
@@ -239,9 +247,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"this run minus {args.baseline.name}, paired bootstrap 95% (5000 resamples, seed 7):")
         print("\n".join(compare(results, json.loads(args.baseline.read_text())["tasks"])))
     if args.out:
-        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=Path(__file__).parent)
         meta = {
-            "code_commit": head.stdout.strip() or None,
+            "code_commit": code_commit(),
             "tasks_file": args.tasks.name,
             "tasks_sha256": hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
             "ids": sorted(ids) if ids else None,

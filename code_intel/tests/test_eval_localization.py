@@ -168,3 +168,41 @@ def test_a_task_whose_code_cannot_be_checked_out_counts_as_a_miss(tmp_path):
     result = json.loads(out.read_text())
     assert result["tasks"]["gone-1"]["gold_source"] == "build failed"
     assert result["summary"]["file@5"] == {"mean": 0.0, "hits": 0, "n": 1}
+
+
+_SHOP_ISSUE = (
+    "Cancelling an order that already shipped succeeds: OrderService.cancel should refuse it\n"
+    "and tell the customer that a shipped order cannot be cancelled any more."
+)
+# The A/B harness's prompt around an issue: a preamble, the question with an "Issue:" line, then the answer rules.
+_PROMPT = (
+    "You are answering a question about the code in the current directory. Do not modify any files.\n\n"
+    "Question: Below is an issue filed against this repository. Which existing functions or methods must a fix "
+    f"change?\n\nIssue:\n\n{_SHOP_ISSUE}\n\nRank up to 10 candidates, the most likely first.\n\n"
+    'When you are done, end your reply with exactly one fenced JSON block: {"answer": [...]}'
+)
+
+
+def test_the_pipeline_reads_the_issue_out_of_a_harness_prompt():
+    pipeline = _load("pipeline")
+    assert pipeline.issue_text(_PROMPT) == _SHOP_ISSUE
+    assert pipeline.issue_text("no issue line here\n") == "no issue line here"
+
+
+def test_the_retrieval_pipeline_answers_folded_functions_with_no_llm_call(tmp_path, capsys):
+    pipeline = _load("pipeline")
+    root, _, _ = build_shop_repo(tmp_path / "shop")
+    prompt, out = tmp_path / "prompt.txt", tmp_path / "answer.json"
+    prompt.write_text(_PROMPT)
+    argv = ["--repo", str(root), "--prompt-file", str(prompt), "--out", str(out), "--arm", "R", "--model", "none"]
+    assert pipeline.main(argv) == 0
+    doc = json.loads(out.read_text())
+    assert doc["llm_calls"] == 0
+    assert not any(doc["usage"][k] for k in ("input_tokens", "cached_input_tokens", "output_tokens"))
+    assert doc["answer"][0] == "shop/orders.py:OrderService.cancel"
+    assert len(doc["answer"]) <= pipeline.ANSWER
+    assert all(":" in item and not item.endswith(".__init__") for item in doc["answer"])
+    assert pipeline.main(["--version"]) == 0
+    assert len(capsys.readouterr().out.strip().splitlines()) == 1
+    with pytest.raises(SystemExit):  # the re-rank arm is another pipeline
+        pipeline.main([*argv[:-4], "--arm", "RL", "--model", "none"])
