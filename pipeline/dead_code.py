@@ -605,8 +605,9 @@ def _name_read_demotions(
     symbol_by_id: dict[str, Node],
     dead_candidates: set[str],
     callers_of: dict[str, set[str]],
-) -> dict[str, str]:
-    """Dead candidates whose bare name is read outside their own definition -> reason.
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Dead candidates whose bare name is read outside their own definition -> reason, and for every candidate that
+    stays dead, what the name-read check found (its evidence must say why reads did not count, not "0 reads").
 
     Uses the ``name_reads`` that pipeline/references.py stores on File nodes (no-op
     without them). A dead ``foo`` stays confirmed only if no ``foo`` / ``x.foo`` /
@@ -615,12 +616,15 @@ def _name_read_demotions(
     symbol are kept too: if the caller may be alive, so may they.
     """
     reads: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    files_with_reads: set[str] = set()
     for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and node.metadata and node.metadata.get("name_reads"):
-            for name, lines in node.metadata["name_reads"].items():
+        if node.kind == NodeKind.FILE and node.metadata and "name_reads" in node.metadata:
+            files_with_reads.add(node.file_path)
+            for name, lines in (node.metadata["name_reads"] or {}).items():
                 reads[name].extend((node.file_path, line) for line in lines)
+    not_collected = "name reads not collected for this language"
     if not reads:
-        return {}
+        return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}
 
     # A read inside dead code keeps nothing alive. The read is charged to its innermost enclosing function, method or
     # class, and that reader is dead when it is a dead candidate, or a method of a dead class: nothing can run a
@@ -673,8 +677,27 @@ def _name_read_demotions(
             if via is not None:
                 demoted[nid] = f"reached from kept-alive {symbol_by_id[via].name}"
                 changed = True
-    logger.info("Name-read rule: %d dead symbols demoted to suspected", len(demoted))
-    return demoted
+    notes: dict[str, str] = {}
+    for nid in dead_candidates - demoted.keys():
+        node = symbol_by_id[nid]
+        cls = class_of.get(nid)
+        if is_dead(cls):
+            notes[nid] = f"its class {symbol_by_id[cls].name} is dead, so it cannot run"
+            continue
+        if node.file_path not in files_with_reads:
+            notes[nid] = not_collected
+            continue
+        start, end = node.start_line or 0, node.end_line or node.start_line or 0
+        bare = node.name.rsplit(".", 1)[-1]
+        others = [(f, ln) for f, ln in sorted(reads.get(bare, ())) if not (f == node.file_path and start <= ln <= end)]
+        if others:
+            f, ln = others[0]
+            reader = owner[(f, ln)]
+            where = f"{symbol_by_id[reader].name} at {f}:{ln}" if reader else f"{f}:{ln}"
+            more = f" and {len(others) - 1} more" if len(others) > 1 else ""
+            notes[nid] = f"its name is read only inside dead code ({where}{more})"
+    logger.info("Name-read rule: %d dead symbols kept alive by a read of their name", len(demoted))
+    return demoted, notes
 
 
 def _detect_suspected(
@@ -817,7 +840,9 @@ def _detect_deprecated(
 # ---------------------------------------------------------------------------
 
 
-def _dead_evidence(node: Node, callers: set[str], symbol_by_id: dict[str, Node], in_cycle: bool) -> str:
+def _dead_evidence(
+    node: Node, callers: set[str], symbol_by_id: dict[str, Node], in_cycle: bool, read_note: str | None = None
+) -> str:
     """Why this symbol is dead, as the checks that came back empty, so a reader can audit the verdict.
 
     Every dead symbol has passed the same gates: no CALLS edge from live code, no read of its name outside its
@@ -837,7 +862,7 @@ def _dead_evidence(node: Node, callers: set[str], symbol_by_id: dict[str, Node],
         head = f"only called by dead code: {', '.join(ref(c) for c in sorted(callers)[:3])}"
         if len(callers) > 3:
             head += f" and {len(callers) - 3} more"
-    parts = [head, "0 name reads outside its definition", "not exported, not an entry point"]
+    parts = [head, read_note or "0 name reads outside its definition", "not exported, not an entry point"]
     decorators = [d for d in (node.decorators or []) if d]
     if decorators:
         parts.append("decorators " + ", ".join(f"@{d.lstrip('@')}" for d in decorators[:2]) + " (no known registry)")
@@ -1433,7 +1458,7 @@ def detect_dead_code(
     # call the resolver missed), not evidence of death. On click 8.1.8 the old "possibly dead" tier listed 51
     # such symbols and nearly all were alive (convert/_clamp overrides, Config, the Windows console classes).
     # The read is kept as ``dead_gap`` so the gaps can be reported to the call-graph owners and counted.
-    name_read_gaps = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
+    name_read_gaps, read_notes = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
     dead_candidates -= name_read_gaps.keys()
 
     # 6. Suspected detection
@@ -1472,7 +1497,9 @@ def detect_dead_code(
             else:
                 node.metadata["dead_reason"] = "transitively dead: all callers dead"
                 node.metadata["dead_detail"] = "orphaned_chain"
-            node.metadata["dead_evidence"] = _dead_evidence(node, callers, symbol_by_id, nid in scc_dead)
+            node.metadata["dead_evidence"] = _dead_evidence(
+                node, callers, symbol_by_id, nid in scc_dead, read_notes.get(nid)
+            )
         elif nid in name_read_gaps:
             node.metadata["dead_status"] = "alive"
             node.metadata["alive_reason"] = f"kept alive: {name_read_gaps[nid]}"

@@ -92,6 +92,9 @@ def test_a_read_from_dead_code_keeps_nothing_alive(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path, {"shop/legacy.py": legacy})
     assert _status(graph, "shop/legacy.py:render_legacy:Function")[0] == "dead"
     assert _status(graph, "shop/legacy.py:_format_line:Function")[0] == "dead"
+    # the evidence says why the read did not count, instead of claiming there was none
+    evidence = graph.get_node("shop/legacy.py:_format_line:Function").metadata["dead_evidence"]
+    assert "read only inside dead code (render_legacy at shop/legacy.py:6)" in evidence
 
     # once the reader is alive (here: its own name is read from live module-level code) the read counts again
     graph = build_python_graph(
@@ -129,6 +132,8 @@ def test_a_read_from_a_method_of_a_dead_class_keeps_nothing_alive(tmp_path: Path
     graph = build_python_graph(tmp_path, {"shop/widgets.py": widgets})
     assert _status(graph, "shop/widgets.py:LegacyPanel:Class")[0] == "dead"
     assert _status(graph, "shop/widgets.py:_share_labels:Function")[0] == "dead"
+    evidence = graph.get_node("shop/widgets.py:LegacyPanel._setup:Method").metadata["dead_evidence"]
+    assert "its class LegacyPanel is dead" in evidence
 
 
 def test_definitions_stores_params_and_keywords_are_not_reads() -> None:
