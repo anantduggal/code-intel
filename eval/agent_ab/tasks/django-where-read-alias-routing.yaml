@@ -1,0 +1,58 @@
+id: django-where-read-alias-routing
+repo: django
+class: localization
+tier: hard
+question: >-
+  A project has two sqlite3 databases in DATABASES, `default` and `replica`, and DATABASE_ROUTERS lists one router
+  class by its dotted path; that router's read-routing method returns `"replica"`. In a fresh thread,
+  `list(Book.objects.all())` is evaluated with no database chosen explicitly. Django asks the router which alias
+  to read from and then, because this thread has no connection for that alias yet, builds the backend's
+  connection object from the alias's ENGINE setting. Where is this done? Name exactly seven things: (1) the
+  queryset property that returns the alias the query will run on; (2) the function, produced by a factory inside
+  the router-dispatch class, that asks each configured router in turn and falls back to the instance hint and then
+  to the default alias; (3) the cached property of that class that imports and instantiates the router classes
+  named in the setting; (4) the method of the SQL query class that turns the alias into a connection and returns
+  that backend's compiler; (5) the item-access method of the generic, thread-local connection-handler base class
+  that returns the existing connection for an alias or creates and stores a new one; (6) the database handler's
+  override that creates the connection object for an alias; (7) the module-level function that imports the
+  backend module named by the ENGINE setting.
+answer_spec: >-
+  Exactly seven items, as `path:QualifiedName`. A function nested in a method is written `Class.method.inner`.
+truth:
+  items:
+    - django/db/models/query.py:QuerySet.db
+    - django/db/utils.py:ConnectionRouter._router_func._route_db
+    - django/db/utils.py:ConnectionRouter.routers
+    - django/db/models/sql/query.py:Query.get_compiler
+    - django/utils/connection.py:BaseConnectionHandler.__getitem__
+    - django/db/utils.py:ConnectionHandler.create_connection
+    - django/db/utils.py:load_backend
+  source: hand
+  method: >-
+    followed ModelIterable.__iter__ in django/db/models/query.py: it reads queryset.db (QuerySet.db, which calls
+    router.db_for_read because _for_write is False) and passes it to Query.get_compiler. router is the
+    ConnectionRouter() instance in django/db/__init__.py; db_for_read is a class attribute set to
+    _router_func("db_for_read"), i.e. the nested _route_db, which iterates self.routers (cached property that
+    import_string()s each dotted path from DATABASE_ROUTERS) and falls back to the instance hint and
+    DEFAULT_DB_ALIAS. Query.get_compiler indexes connections (a ConnectionHandler); ConnectionHandler does not
+    define the item access, BaseConnectionHandler.__getitem__ in django/utils/connection.py does, and on a
+    thread-local miss it calls create_connection, overridden by ConnectionHandler to call load_backend and build
+    backend.DatabaseWrapper. Enclosing names checked with enclosing.py.
+  evidence:
+    - "django/db/models/query.py:87 db = queryset.db (ModelIterable.__iter__ reads the alias, context)"
+    - "django/db/models/query.py:88 compiler = queryset.query.get_compiler(using=db) (ModelIterable.__iter__ -> Query.get_compiler, context)"
+    - "django/db/models/query.py:1816 return self._db or router.db_for_read(self.model, **self._hints) (QuerySet.db)"
+    - "django/db/__init__.py:40 router = ConnectionRouter() (module level: the router-dispatch object)"
+    - "django/db/utils.py:237 db_for_read = _router_func(\"db_for_read\") (ConnectionRouter class body: db_for_read is the nested _route_db)"
+    - "django/db/utils.py:220 for router in self.routers: (ConnectionRouter._router_func._route_db -> ConnectionRouter.routers)"
+    - "django/db/utils.py:222 method = getattr(router, action) (ConnectionRouter._router_func._route_db)"
+    - "django/db/utils.py:233 return DEFAULT_DB_ALIAS (ConnectionRouter._router_func._route_db fallback)"
+    - "django/db/utils.py:207 self._routers = settings.DATABASE_ROUTERS (ConnectionRouter.routers)"
+    - "django/db/utils.py:211 router = import_string(r)() (ConnectionRouter.routers)"
+    - "django/db/models/sql/query.py:361 connection = connections[using] (Query.get_compiler -> BaseConnectionHandler.__getitem__)"
+    - "django/db/__init__.py:38 connections = ConnectionHandler() (module level: the database handler)"
+    - "django/utils/connection.py:58 return getattr(self._connections, alias) (BaseConnectionHandler.__getitem__, per-thread cache)"
+    - "django/utils/connection.py:62 conn = self.create_connection(alias) (BaseConnectionHandler.__getitem__ -> ConnectionHandler.create_connection)"
+    - "django/db/utils.py:193 backend = load_backend(db[\"ENGINE\"]) (ConnectionHandler.create_connection -> load_backend)"
+    - "django/db/utils.py:194 return backend.DatabaseWrapper(db, alias) (ConnectionHandler.create_connection)"
+    - "django/db/utils.py:113 return import_module(\"%s.base\" % backend_name) (load_backend)"

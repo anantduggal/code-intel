@@ -1,0 +1,58 @@
+id: django-where-date-year-lookup-range
+repo: django
+class: localization
+tier: hard
+question: >-
+  On the sqlite3 backend, `Entry.objects.filter(pub_date__year=2020)`, where `pub_date` is a `models.DateField`,
+  does not compile to SQL that extracts the year from the column. It compiles to a range test on the bare column,
+  with the first and the last day of 2020 passed as the two query parameters, so that an index on the column can
+  still be used. Where is this implemented? Name exactly six things: (1) the method of the SQL query class that,
+  because the last name in the lookup path is not a lookup registered on the field, reinterprets that name as a
+  transform and applies an implicit equality lookup to it; (2) the transform class that the `year` name resolves
+  to on a date field; (3) the method that, when the right-hand side is a plain value, skips the extraction,
+  compiles the original column instead and assembles the final SQL fragment; (4) the method that returns the
+  operator text, with two placeholders, for the equality case; (5) the method that chooses between date bounds and
+  datetime bounds according to the type of the underlying field; (6) the database-operations method, as resolved
+  on the sqlite3 backend, that computes the two bound dates.
+answer_spec: >-
+  Exactly six items, as `path:QualifiedName`. For a method inherited from a base class, name the class that
+  defines it.
+truth:
+  items:
+    - django/db/models/sql/query.py:Query.build_lookup
+    - django/db/models/functions/datetime.py:ExtractYear
+    - django/db/models/lookups.py:YearLookup.as_sql
+    - django/db/models/lookups.py:YearExact.get_direct_rhs_sql
+    - django/db/models/lookups.py:YearLookup.year_lookup_bounds
+    - django/db/backends/base/operations.py:BaseDatabaseOperations.year_lookup_bounds_for_date_field
+  source: hand
+  method: >-
+    read Query.build_lookup and Query.try_transform in django/db/models/sql/query.py: the lookup list is ["year"],
+    so build_lookup first asks the column for a lookup called "year"; RegisterLookupMixin.get_lookup in
+    django/db/models/query_utils.py finds ExtractYear but returns None because it is a Transform, so build_lookup
+    falls back to try_transform and an "exact" lookup on the transform. django/db/models/functions/datetime.py
+    registers ExtractYear on DateField and YearExact on ExtractYear. YearExact(YearLookup, Exact) takes as_sql from
+    YearLookup, which compiles self.lhs.lhs (the bare column), uses YearExact.get_direct_rhs_sql ("BETWEEN %s AND
+    %s") and YearLookup.year_lookup_bounds, which calls connection.ops.year_lookup_bounds_for_date_field for a
+    DateField. grep shows that method and adapt_datefield_value are defined only in
+    django/db/backends/base/operations.py (no sqlite3 override), and no lookup class defines as_sqlite. Enclosing
+    names checked with enclosing.py.
+  evidence:
+    - "django/db/models/sql/query.py:1370 *transforms, lookup_name = lookups or [\"exact\"] (Query.build_lookup: lookups is [\"year\"], so no transforms)"
+    - "django/db/models/sql/query.py:1375 lookup_class = lhs.get_lookup(lookup_name) (Query.build_lookup: None, year is a transform)"
+    - "django/db/models/query_utils.py:279 if found is not None and not issubclass(found, Lookup): (RegisterLookupMixin.get_lookup rejects a Transform)"
+    - "django/db/models/sql/query.py:1379 lhs = self.try_transform(lhs, lookup_name) (Query.build_lookup: reinterpret the name as a transform)"
+    - "django/db/models/sql/query.py:1380 lookup_name = \"exact\" (Query.build_lookup: implicit exact on the transform)"
+    - "django/db/models/functions/datetime.py:125 class ExtractYear(Extract): (ExtractYear)"
+    - "django/db/models/functions/datetime.py:126 lookup_name = \"year\" (ExtractYear)"
+    - "django/db/models/functions/datetime.py:184 DateField.register_lookup(ExtractYear) (module level: year transform on DateField)"
+    - "django/db/models/functions/datetime.py:201 ExtractYear.register_lookup(YearExact) (module level: exact on the transform is YearExact)"
+    - "django/db/models/lookups.py:719 class YearExact(YearLookup, Exact): (YearExact: as_sql comes from YearLookup by MRO)"
+    - "django/db/models/lookups.py:699 if self.rhs_is_direct_value(): (YearLookup.as_sql)"
+    - "django/db/models/lookups.py:702 lhs_sql, params = self.process_lhs(compiler, connection, self.lhs.lhs) (YearLookup.as_sql: compile the bare column)"
+    - "django/db/models/lookups.py:704 rhs_sql = self.get_direct_rhs_sql(connection, rhs_sql) (YearLookup.as_sql -> YearExact.get_direct_rhs_sql)"
+    - "django/db/models/lookups.py:705 start, finish = self.year_lookup_bounds(connection, self.rhs) (YearLookup.as_sql -> YearLookup.year_lookup_bounds)"
+    - "django/db/models/lookups.py:721 return \"BETWEEN %s AND %s\" (YearExact.get_direct_rhs_sql)"
+    - "django/db/models/lookups.py:690 bounds = connection.ops.year_lookup_bounds_for_date_field( (YearLookup.year_lookup_bounds, DateField branch)"
+    - "django/db/backends/base/operations.py:615 first = datetime.date(value, 1, 1) (BaseDatabaseOperations.year_lookup_bounds_for_date_field, not overridden for sqlite3)"
+    - "django/db/backends/base/operations.py:616 second = datetime.date(value, 12, 31) (BaseDatabaseOperations.year_lookup_bounds_for_date_field)"

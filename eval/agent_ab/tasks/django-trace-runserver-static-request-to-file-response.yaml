@@ -1,0 +1,51 @@
+id: django-trace-runserver-static-request-to-file-response
+repo: django
+class: trace-flow
+tier: hard
+question: >-
+  Settings: `django.contrib.staticfiles` is in INSTALLED_APPS, DEBUG is True, STATIC_URL is `"static/"`, and the
+  site is not mounted under a script prefix. The development server was started with `manage.py runserver` and no
+  options, and no installed app other than Django's own provides a `runserver` command. A browser requests `/static/css/site.css`, a file that exists in an installed app's `static/` directory;
+  the project's URLconf has no pattern for static files. Trace the call chain from the moment the development
+  server calls the WSGI application object it was given (start at that object's `__call__`, naming the concrete
+  class whose method runs) to the view function that opens the file and wraps it in a streaming file response.
+  Stop at that view function. List every function or method on the chain, both ends included, in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only frames on the direct chain,
+  not helpers that are called and return before the chain continues (such as path checks, building the request
+  object, sending signals or the static-file finders lookup). For a method reached through `self` or `super()`,
+  name the class that defines the method that actually runs, following the method resolution order of the
+  object's concrete class.
+truth:
+  items:
+    - django/contrib/staticfiles/handlers.py:StaticFilesHandler.__call__
+    - django/core/handlers/wsgi.py:WSGIHandler.__call__
+    - django/contrib/staticfiles/handlers.py:StaticFilesHandlerMixin.get_response
+    - django/contrib/staticfiles/handlers.py:StaticFilesHandlerMixin.serve
+    - django/contrib/staticfiles/views.py:serve
+    - django/views/static.py:serve
+  source: hand
+  method: >-
+    get_commands in django/core/management/__init__.py lets installed apps override core command names, so
+    runserver is django/contrib/staticfiles/management/commands/runserver.py:Command, whose get_handler wraps the
+    project's WSGI handler in StaticFilesHandler when DEBUG is on (use_static_handler defaults to True); the core
+    inner_run passes that object to basehttp.run. StaticFilesHandler.__call__ sees a path under /static/ and calls
+    super().__call__ (WSGIHandler.__call__), whose self.get_response resolves, by the MRO of
+    StaticFilesHandler(StaticFilesHandlerMixin, WSGIHandler), to StaticFilesHandlerMixin.get_response rather than
+    BaseHandler.get_response. That calls self.serve, which calls django.contrib.staticfiles.views.serve (finders
+    lookup is a helper), which calls django.views.static.serve to build the FileResponse. Enclosing names checked
+    with enclosing.py.
+  evidence:
+    - "django/core/management/__init__.py:78 commands.update({name: app_config.name for name in find_commands(path)}) (get_commands: app commands override core ones, context)"
+    - "django/contrib/staticfiles/management/commands/runserver.py:35 return StaticFilesHandler(handler) (staticfiles Command.get_handler: the object given to the server, context)"
+    - "django/core/management/commands/runserver.py:143 handler = self.get_handler(*args, **options) (core Command.inner_run calls the overridden get_handler, context)"
+    - "django/core/servers/basehttp.py:281 httpd.set_app(wsgi_handler) (run: the server's WSGI application, context)"
+    - "django/contrib/staticfiles/handlers.py:79 if not self._should_handle(get_path_info(environ)): (StaticFilesHandler.__call__: the path is under STATIC_URL)"
+    - "django/contrib/staticfiles/handlers.py:81 return super().__call__(environ, start_response) (StaticFilesHandler.__call__ -> WSGIHandler.__call__)"
+    - "django/contrib/staticfiles/handlers.py:67 class StaticFilesHandler(StaticFilesHandlerMixin, WSGIHandler): (MRO puts the mixin before BaseHandler, context)"
+    - "django/core/handlers/wsgi.py:124 response = self.get_response(request) (WSGIHandler.__call__ -> StaticFilesHandlerMixin.get_response)"
+    - "django/contrib/staticfiles/handlers.py:54 return self.serve(request) (StaticFilesHandlerMixin.get_response -> StaticFilesHandlerMixin.serve)"
+    - "django/contrib/staticfiles/handlers.py:50 return serve(request, self.file_path(request.path), insecure=True) (StaticFilesHandlerMixin.serve -> staticfiles views serve)"
+    - "django/contrib/staticfiles/views.py:34 absolute_path = finders.find(normalized_path) (staticfiles views serve: finders helper)"
+    - "django/contrib/staticfiles/views.py:40 return static.serve(request, path, document_root=document_root, **kwargs) (staticfiles views serve -> django.views.static serve)"
+    - "django/views/static.py:60 response = FileResponse(fullpath.open(\"rb\"), content_type=content_type) (django.views.static serve, end point)"

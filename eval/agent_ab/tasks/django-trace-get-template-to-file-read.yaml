@@ -1,0 +1,52 @@
+id: django-trace-get-template-to-file-read
+repo: django
+class: trace-flow
+tier: hard
+question: >-
+  Trace the call chain for `get_template("home.html")`, the module-level function in `django/template/loader.py`.
+  Settings: TEMPLATES has a single entry that uses the Django template language backend, with DIRS set to one
+  directory that contains `home.html`, APP_DIRS False, and no `loaders` key in OPTIONS. This is the first time the
+  template is requested in the process, so nothing is cached yet. Follow the chain down to the method that opens
+  the template file on disk and reads its text. Stop at that method; do not include the compilation of the
+  template. List every function or method on the chain, both ends included, in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only frames on the direct chain,
+  not helpers that are called and return before the chain continues (for example the lookup that lists the
+  configured engines, or generators that only yield candidate file locations). Several classes in different files
+  share a name and a method name: for a method reached through a configured class, `self` or `super()`, name the
+  file and class that define the method that actually runs.
+truth:
+  items:
+    - django/template/loader.py:get_template
+    - django/template/backends/django.py:DjangoTemplates.get_template
+    - django/template/engine.py:Engine.get_template
+    - django/template/engine.py:Engine.find_template
+    - django/template/loaders/cached.py:Loader.get_template
+    - django/template/loaders/base.py:Loader.get_template
+    - django/template/loaders/cached.py:Loader.get_contents
+    - django/template/loaders/filesystem.py:Loader.get_contents
+  source: hand
+  method: >-
+    read django/template/loader.py, backends/django.py, engine.py and loaders/{cached,base,filesystem}.py. With no
+    loaders option, Engine.__init__ sets loaders to [("django.template.loaders.cached.Loader",
+    ["django.template.loaders.filesystem.Loader"])], instantiated from those strings by find_template_loader, so
+    Engine.find_template calls the cached Loader. On a cache miss it calls super().get_template (base Loader), which
+    iterates the get_template_sources generators (cached -> filesystem, each yields an Origin whose loader is the
+    filesystem Loader) and then calls self.get_contents: self is the cached Loader, whose get_contents forwards to
+    origin.loader.get_contents, the filesystem Loader that opens the file. Enclosing names checked with
+    enclosing.py.
+  evidence:
+    - "django/template/loader.py:12 engines = _engine_list(using) (get_template: helper returns the configured backends)"
+    - "django/template/loader.py:15 return engine.get_template(template_name) (get_template -> DjangoTemplates.get_template)"
+    - "django/template/backends/django.py:28 self.engine = Engine(self.dirs, self.app_dirs, **options) (DjangoTemplates.__init__ wraps an Engine, context)"
+    - "django/template/backends/django.py:79 return Template(self.engine.get_template(template_name), self) (DjangoTemplates.get_template -> Engine.get_template)"
+    - "django/template/engine.py:41 loaders = [(\"django.template.loaders.cached.Loader\", loaders)] (Engine.__init__: no loaders option, so the filesystem loader is wrapped by the cached loader)"
+    - "django/template/engine.py:148 loader_class = import_string(loader) (Engine.find_template_loader: loader classes come from dotted strings)"
+    - "django/template/engine.py:177 template, origin = self.find_template(template_name) (Engine.get_template -> Engine.find_template)"
+    - "django/template/engine.py:159 template = loader.get_template(name, skip=skip) (Engine.find_template -> cached Loader.get_template)"
+    - "django/template/loaders/cached.py:57 template = super().get_template(template_name, skip) (cached Loader.get_template -> base Loader.get_template, cache miss)"
+    - "django/template/loaders/base.py:17 for origin in self.get_template_sources(template_name): (base Loader.get_template: generator helper)"
+    - "django/template/loaders/base.py:23 contents = self.get_contents(origin) (base Loader.get_template -> cached Loader.get_contents, self is the cached loader)"
+    - "django/template/loaders/cached.py:26 return origin.loader.get_contents(origin) (cached Loader.get_contents -> filesystem Loader.get_contents)"
+    - "django/template/loaders/filesystem.py:44 loader=self, (filesystem Loader.get_template_sources: the origin's loader is the filesystem loader)"
+    - "django/template/loaders/filesystem.py:22 with open(origin.name, encoding=self.engine.file_charset) as fp: (filesystem Loader.get_contents, end point)"

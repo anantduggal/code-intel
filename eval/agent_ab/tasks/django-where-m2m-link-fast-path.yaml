@@ -1,0 +1,61 @@
+id: django-where-m2m-link-fast-path
+repo: django
+class: localization
+tier: hard
+question: >-
+  On the sqlite3 backend, `Pizza.toppings` is a `models.ManyToManyField(Topping)` with an auto-created join table.
+  Linking two more toppings to a pizza by calling the forward related manager's method for that, with two
+  `Topping` instances, behaves in one of two ways. If no receiver is connected to the many-to-many change signal
+  for the join model, Django runs a single multi-row INSERT into the join table that ignores conflicts, without
+  first checking which links already exist. If a receiver is connected, Django first queries which of the target
+  ids are not linked yet, notifies the receivers before and after the insert with only those ids, and inserts only
+  those rows. Where is this decided and done? Name exactly seven things: (1) the public method of the forward
+  many-to-many related manager that was called; (2) the manager method that performs the insert for one direction
+  of the relation (it is called a second time for a symmetrical relation to self); (3) the manager method that
+  returns three booleans: whether conflicts can be ignored, whether receivers must be notified, and whether the
+  fast path can be taken; (4) the method of the generic signal class that reports whether any live receivers exist
+  for a sender; (5) the manager method that queries the target ids that are not linked yet; (6) the method of the
+  generic signal class that calls the connected receivers; (7) the sqlite3 backend method that returns the INSERT
+  keyword variant that ignores conflicts.
+answer_spec: >-
+  Exactly seven items, as `path:QualifiedName`. A method of a class defined inside a function is written
+  `function.Class.method`. For a method inherited from a base class, name the class that defines it.
+truth:
+  items:
+    - django/db/models/fields/related_descriptors.py:create_forward_many_to_many_manager.ManyRelatedManager.add
+    - django/db/models/fields/related_descriptors.py:create_forward_many_to_many_manager.ManyRelatedManager._add_items
+    - django/db/models/fields/related_descriptors.py:create_forward_many_to_many_manager.ManyRelatedManager._get_add_plan
+    - django/dispatch/dispatcher.py:Signal.has_listeners
+    - django/db/models/fields/related_descriptors.py:create_forward_many_to_many_manager.ManyRelatedManager._get_missing_target_ids
+    - django/dispatch/dispatcher.py:Signal.send
+    - django/db/backends/sqlite3/operations.py:DatabaseOperations.insert_statement
+  source: hand
+  method: >-
+    read create_forward_many_to_many_manager in django/db/models/fields/related_descriptors.py: ManyRelatedManager.add
+    calls _add_items (twice when symmetrical); _add_items calls _get_add_plan, which sets can_ignore_conflicts
+    (auto-created through model and features.supports_ignore_conflicts, True in base features and not overridden
+    for sqlite3) and must_send_signals from signals.m2m_changed.has_listeners. m2m_changed is a ModelSignal
+    (django/db/models/signals.py), which overrides only connect/disconnect, so has_listeners and send are
+    Signal's in django/dispatch/dispatcher.py. The fast path returns after one bulk_create(ignore_conflicts=True);
+    otherwise _get_missing_target_ids runs and m2m_changed.send brackets the insert. The insert's keyword comes from
+    SQLInsertCompiler.as_sql -> connection.ops.insert_statement, overridden in
+    django/db/backends/sqlite3/operations.py to return "INSERT OR IGNORE INTO". Enclosing names checked with
+    enclosing.py.
+  evidence:
+    - "django/db/models/fields/related_descriptors.py:1253 self._add_items( (ManyRelatedManager.add -> ManyRelatedManager._add_items)"
+    - "django/db/models/fields/related_descriptors.py:1262 self._add_items( (ManyRelatedManager.add, mirror rows for a symmetrical relation)"
+    - "django/db/models/fields/related_descriptors.py:1515 can_ignore_conflicts, must_send_signals, can_fast_add = self._get_add_plan( (ManyRelatedManager._add_items -> ManyRelatedManager._get_add_plan)"
+    - "django/db/models/fields/related_descriptors.py:1485 and connections[db].features.supports_ignore_conflicts (ManyRelatedManager._get_add_plan)"
+    - "django/db/models/fields/related_descriptors.py:1491 ) and (signals.m2m_changed.has_listeners(self.through)) (ManyRelatedManager._get_add_plan -> Signal.has_listeners)"
+    - "django/db/models/signals.py:51 m2m_changed = ModelSignal(use_caching=True) (module level: ModelSignal subclasses Signal)"
+    - "django/dispatch/dispatcher.py:156 sync_receivers, async_receivers = self._live_receivers(sender) (Signal.has_listeners)"
+    - "django/db/models/fields/related_descriptors.py:1518 if can_fast_add: (ManyRelatedManager._add_items fast path)"
+    - "django/db/models/fields/related_descriptors.py:1529 ignore_conflicts=True, (ManyRelatedManager._add_items fast path bulk insert)"
+    - "django/db/models/fields/related_descriptors.py:1533 missing_target_ids = self._get_missing_target_ids( (ManyRelatedManager._add_items -> ManyRelatedManager._get_missing_target_ids)"
+    - "django/db/models/fields/related_descriptors.py:1467 return target_ids.difference(vals) (ManyRelatedManager._get_missing_target_ids)"
+    - "django/db/models/fields/related_descriptors.py:1538 signals.m2m_changed.send( (ManyRelatedManager._add_items -> Signal.send, before the insert)"
+    - "django/db/models/fields/related_descriptors.py:1563 signals.m2m_changed.send( (ManyRelatedManager._add_items -> Signal.send, after the insert)"
+    - "django/dispatch/dispatcher.py:189 response = receiver(signal=self, sender=sender, **named) (Signal.send calls each receiver)"
+    - "django/db/models/sql/compiler.py:1750 insert_statement = self.connection.ops.insert_statement( (SQLInsertCompiler.as_sql -> DatabaseOperations.insert_statement, context)"
+    - "django/db/backends/sqlite3/operations.py:393 if on_conflict == OnConflict.IGNORE: (DatabaseOperations.insert_statement)"
+    - "django/db/backends/sqlite3/operations.py:394 return \"INSERT OR IGNORE INTO\" (DatabaseOperations.insert_statement)"

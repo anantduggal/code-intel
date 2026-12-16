@@ -1,0 +1,63 @@
+id: django-where-static-tag-manifest-name
+repo: django
+class: localization
+tier: hard
+question: >-
+  Settings: `django.contrib.staticfiles` is installed, DEBUG is False, STATIC_URL is `"static/"`, and the
+  `staticfiles` entry of STORAGES selects the manifest static-files storage, with no OPTIONS. `collectstatic` has
+  already written the manifest JSON file into STATIC_ROOT. A template containing `{% load static %}{% static
+  "css/site.css" %}` is rendered for the first time in the process, and it outputs the hashed file name under
+  `/static/` that was read from the manifest. Where does this happen? Name exactly seven things: (1) the
+  template-tag-side method that, because the staticfiles app is installed, hands the path to the configured static
+  storage instead of joining it to STATIC_URL itself; (2) the method of the module-level lazy proxy object that
+  creates the real storage on first attribute access; (3) the method that imports the storage class named in
+  STORAGES and instantiates it with its OPTIONS; (4) the method, run while the storage is being constructed, that
+  parses the manifest's JSON and checks its version; (5) the shared method of the hashing storage mixin that leaves
+  the name unhashed in DEBUG mode and otherwise calls the name-mapping function it was given, before building the
+  final address; (6) the manifest mixin's method that looks the name up in the loaded manifest and raises if it is
+  missing in strict mode; (7) the file-system storage method that joins the hashed name to the storage's base
+  address.
+answer_spec: >-
+  Exactly seven items, as `path:QualifiedName`. For a method inherited from a base class, name the class that
+  defines it.
+truth:
+  items:
+    - django/templatetags/static.py:StaticNode.handle_simple
+    - django/contrib/staticfiles/storage.py:ConfiguredStorage._setup
+    - django/core/files/storage/handler.py:StorageHandler.create_storage
+    - django/contrib/staticfiles/storage.py:ManifestFilesMixin.load_manifest
+    - django/contrib/staticfiles/storage.py:HashedFilesMixin._url
+    - django/contrib/staticfiles/storage.py:ManifestFilesMixin.stored_name
+    - django/core/files/storage/filesystem.py:FileSystemStorage.url
+  source: hand
+  method: >-
+    read StaticNode in django/templatetags/static.py (render -> url -> handle_simple, which imports
+    staticfiles_storage when the app is installed). staticfiles_storage is a ConfiguredStorage (LazyObject) whose
+    _setup indexes storages (StorageHandler in django/core/files/storage/handler.py); __getitem__ calls
+    create_storage, which import_string()s BACKEND and calls the class with OPTIONS, so
+    ManifestFilesMixin.__init__ runs load_manifest (read_manifest only opens the file). The storage's .url is
+    HashedFilesMixin.url, which calls HashedFilesMixin._url with self.stored_name, i.e. ManifestFilesMixin.stored_name
+    (MRO: ManifestStaticFilesStorage, ManifestFilesMixin, HashedFilesMixin, StaticFilesStorage, FileSystemStorage);
+    _url's super().url() resolves past StaticFilesStorage, which has no url, to FileSystemStorage.url in
+    django/core/files/storage/filesystem.py. Enclosing names checked with enclosing.py.
+  evidence:
+    - "django/templatetags/static.py:113 return self.handle_simple(path) (StaticNode.url -> StaticNode.handle_simple, context)"
+    - "django/templatetags/static.py:126 if apps.is_installed(\"django.contrib.staticfiles\"): (StaticNode.handle_simple)"
+    - "django/templatetags/static.py:129 return staticfiles_storage.url(path) (StaticNode.handle_simple -> lazy proxy, then HashedFilesMixin.url)"
+    - "django/contrib/staticfiles/storage.py:543 staticfiles_storage = ConfiguredStorage() (module level: the lazy proxy)"
+    - "django/contrib/staticfiles/storage.py:540 self._wrapped = storages[STATICFILES_STORAGE_ALIAS] (ConfiguredStorage._setup -> StorageHandler.__getitem__)"
+    - "django/core/files/storage/handler.py:34 storage = self.create_storage(params) (StorageHandler.__getitem__ -> StorageHandler.create_storage, context)"
+    - "django/core/files/storage/handler.py:43 storage_cls = import_string(backend) (StorageHandler.create_storage)"
+    - "django/core/files/storage/handler.py:46 return storage_cls(**options) (StorageHandler.create_storage -> ManifestFilesMixin.__init__)"
+    - "django/contrib/staticfiles/storage.py:463 self.hashed_files, self.manifest_hash = self.load_manifest() (ManifestFilesMixin.__init__ -> ManifestFilesMixin.load_manifest, context)"
+    - "django/contrib/staticfiles/storage.py:477 stored = json.loads(content) (ManifestFilesMixin.load_manifest)"
+    - "django/contrib/staticfiles/storage.py:483 return stored.get(\"paths\", {}), stored.get(\"hash\", \"\") (ManifestFilesMixin.load_manifest, version checked)"
+    - "django/contrib/staticfiles/storage.py:203 return self._url(self.stored_name, name, force) (HashedFilesMixin.url -> HashedFilesMixin._url with ManifestFilesMixin.stored_name, context)"
+    - "django/contrib/staticfiles/storage.py:172 if settings.DEBUG and not force: (HashedFilesMixin._url)"
+    - "django/contrib/staticfiles/storage.py:182 hashed_name = hashed_name_func(*args) (HashedFilesMixin._url -> ManifestFilesMixin.stored_name)"
+    - "django/contrib/staticfiles/storage.py:184 final_url = super().url(hashed_name) (HashedFilesMixin._url -> FileSystemStorage.url)"
+    - "django/contrib/staticfiles/storage.py:513 cache_name = self.hashed_files.get(hash_key) (ManifestFilesMixin.stored_name)"
+    - "django/contrib/staticfiles/storage.py:517 \"Missing staticfiles manifest entry for '%s'\" % clean_name (ManifestFilesMixin.stored_name, strict mode)"
+    - "django/contrib/staticfiles/storage.py:529 class ManifestStaticFilesStorage(ManifestFilesMixin, StaticFilesStorage): (MRO, context)"
+    - "django/contrib/staticfiles/storage.py:16 class StaticFilesStorage(FileSystemStorage): (StaticFilesStorage defines no url, context)"
+    - "django/core/files/storage/filesystem.py:231 return urljoin(self.base_url, url) (FileSystemStorage.url)"

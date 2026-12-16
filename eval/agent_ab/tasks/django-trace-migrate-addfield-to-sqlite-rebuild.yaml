@@ -1,0 +1,51 @@
+id: django-trace-migrate-addfield-to-sqlite-rebuild
+repo: django
+class: trace-flow
+tier: hard
+question: >-
+  On the sqlite3 backend, `manage.py migrate` is run with no options. Exactly one migration is pending, and its only
+  operation adds a new field `models.IntegerField(default=0)` (not nullable, not unique, not a primary key) to an
+  existing model. SQLite cannot add such a column with ALTER TABLE here, so Django rebuilds the table: it creates a
+  new table, copies the rows across, drops the old table and renames the new one. Trace the call chain from the
+  `migrate` command's handler method (in `django/core/management/commands/migrate.py`) to the schema-editor method
+  that performs that table rebuild. Stop at the rebuild method. List every function or method on the chain, both
+  ends included, in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only frames on the direct chain,
+  not helpers that are called and return before the chain continues (such as building the migration plan, rendering
+  the project state or creating the schema editor). For a method reached through a polymorphic call (on an
+  operation object or a schema editor), name the concrete class that implements it in this scenario.
+truth:
+  items:
+    - django/core/management/commands/migrate.py:Command.handle
+    - django/db/migrations/executor.py:MigrationExecutor.migrate
+    - django/db/migrations/executor.py:MigrationExecutor._migrate_all_forwards
+    - django/db/migrations/executor.py:MigrationExecutor.apply_migration
+    - django/db/migrations/migration.py:Migration.apply
+    - django/db/migrations/operations/fields.py:AddField.database_forwards
+    - django/db/backends/sqlite3/schema.py:DatabaseSchemaEditor.add_field
+    - django/db/backends/sqlite3/schema.py:DatabaseSchemaEditor._remake_table
+  source: hand
+  method: >-
+    read migrate.Command.handle (calls executor.migrate with a non-empty, all-forwards plan and a state), then
+    MigrationExecutor.migrate -> _migrate_all_forwards -> apply_migration in django/db/migrations/executor.py.
+    apply_migration opens connection.schema_editor(), which instantiates the sqlite3 DatabaseWrapper's
+    SchemaEditorClass (django/db/backends/sqlite3/schema.py:DatabaseSchemaEditor), and calls Migration.apply.
+    sqlite3 can_rollback_ddl is True, so atomic_migration is True and Migration.apply takes the plain
+    operation.database_forwards branch. AddField.database_forwards calls schema_editor.add_field; the sqlite3
+    override sends a NOT NULL field to _remake_table (new table, INSERT ... SELECT, drop, rename). Enclosing names
+    checked with enclosing.py.
+  evidence:
+    - "django/core/management/commands/migrate.py:357 post_migrate_state = executor.migrate( (Command.handle -> MigrationExecutor.migrate)"
+    - "django/db/migrations/executor.py:135 state = self._migrate_all_forwards( (MigrationExecutor.migrate, all-forwards plan)"
+    - "django/db/migrations/executor.py:167 state = self.apply_migration( (MigrationExecutor._migrate_all_forwards -> MigrationExecutor.apply_migration)"
+    - "django/db/migrations/executor.py:252 with self.connection.schema_editor( (MigrationExecutor.apply_migration: helper creates the schema editor)"
+    - "django/db/backends/sqlite3/base.py:141 SchemaEditorClass = DatabaseSchemaEditor (sqlite3 DatabaseWrapper: its schema editor class, context)"
+    - "django/db/migrations/executor.py:255 state = migration.apply(state, schema_editor) (MigrationExecutor.apply_migration -> Migration.apply)"
+    - "django/db/backends/base/schema.py:153 self.atomic_migration = self.connection.features.can_rollback_ddl and atomic (BaseDatabaseSchemaEditor.__init__, True on sqlite3, context)"
+    - "django/db/migrations/migration.py:132 operation.database_forwards( (Migration.apply -> AddField.database_forwards, normal branch)"
+    - "django/db/migrations/operations/fields.py:110 schema_editor.add_field( (AddField.database_forwards -> sqlite3 DatabaseSchemaEditor.add_field)"
+    - "django/db/backends/sqlite3/schema.py:304 or not field.null (DatabaseSchemaEditor.add_field: a NOT NULL column forces the rebuild)"
+    - "django/db/backends/sqlite3/schema.py:316 self._remake_table(model, create_field=field) (DatabaseSchemaEditor.add_field -> DatabaseSchemaEditor._remake_table)"
+    - "django/db/backends/sqlite3/schema.py:247 \"INSERT INTO %s (%s) SELECT %s FROM %s\" (DatabaseSchemaEditor._remake_table copies the rows)"
+    - "django/db/backends/sqlite3/schema.py:257 self.delete_model(model, handle_autom2m=False) (DatabaseSchemaEditor._remake_table drops the old table, end point)"

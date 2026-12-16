@@ -1,0 +1,57 @@
+id: django-where-modelform-model-validator-error
+repo: django
+class: localization
+tier: hard
+question: >-
+  A model has `code = models.CharField(max_length=20, validators=[check_code])`, where `check_code` raises
+  `ValidationError("bad code", code="bad_code")`. A `ModelForm` for that model with `fields = ["code"]` is bound to
+  data whose value passes the form field's own checks, yet `form.is_valid()` returns False with "bad code" listed
+  under `form.errors["code"]`. The generated form field does not carry the model field's validator; the error
+  comes from model validation that the form runs after its own cleaning. Where does that happen? Name exactly
+  seven things: (1) the model-form hook, run after the form's per-field and form-wide cleaning, that asks the
+  instance to validate itself without the uniqueness checks; (2) the model method that runs all model validation
+  steps and raises one error that maps field names to messages; (3) the model method that loops over the model's
+  fields and collects the errors per field name; (4) the model-field method that converts the value, validates it
+  and runs its validators; (5) the model-field method that calls each validator and gathers their errors; (6) the
+  model-form method that swaps in form-level error messages and hands the model's errors to the form; (7) the
+  generic form method that files each error under its field name and drops that field from the cleaned data.
+answer_spec: >-
+  Exactly seven items, as `path:QualifiedName`. For a method inherited from a base class, name the class that
+  defines it.
+truth:
+  items:
+    - django/forms/models.py:BaseModelForm._post_clean
+    - django/db/models/base.py:Model.full_clean
+    - django/db/models/base.py:Model.clean_fields
+    - django/db/models/fields/__init__.py:Field.clean
+    - django/db/models/fields/__init__.py:Field.run_validators
+    - django/forms/models.py:BaseModelForm._update_errors
+    - django/forms/forms.py:BaseForm.add_error
+  source: hand
+  method: >-
+    read BaseForm.is_valid/errors/full_clean in django/forms/forms.py (full_clean ends with self._post_clean(), a
+    no-op hook on BaseForm) and BaseModelForm in django/forms/models.py (ModelForm subclasses it). The model
+    field's formfield() passes no validators to the form field, so check_code only runs in model validation:
+    BaseModelForm._post_clean calls instance.full_clean(validate_unique=False) (Model.full_clean in
+    django/db/models/base.py) -> Model.clean_fields -> f.clean(raw_value, self). grep for model-field clean and
+    run_validators definitions outside django/forms finds only Field.clean and Field.run_validators in
+    django/db/models/fields/__init__.py (plus postgres ArrayField.run_validators, not involved; CharField overrides
+    neither). The ValidationError dict is caught in _post_clean and passed to _update_errors, which calls
+    BaseForm.add_error(None, errors). Enclosing names checked with enclosing.py.
+  evidence:
+    - "django/forms/forms.py:327 self._post_clean() (BaseForm.full_clean -> BaseModelForm._post_clean, context)"
+    - "django/forms/models.py:498 self.instance.full_clean(exclude=exclude, validate_unique=False) (BaseModelForm._post_clean -> Model.full_clean)"
+    - "django/forms/models.py:500 self._update_errors(e) (BaseModelForm._post_clean -> BaseModelForm._update_errors)"
+    - "django/db/models/base.py:1619 self.clean_fields(exclude=exclude) (Model.full_clean -> Model.clean_fields)"
+    - "django/db/models/base.py:1651 raise ValidationError(errors) (Model.full_clean raises one dict error)"
+    - "django/db/models/base.py:1674 setattr(self, f.attname, f.clean(raw_value, self)) (Model.clean_fields -> Field.clean)"
+    - "django/db/models/base.py:1676 errors[f.name] = e.error_list (Model.clean_fields collects per field name)"
+    - "django/db/models/fields/__init__.py:830 value = self.to_python(value) (Field.clean)"
+    - "django/db/models/fields/__init__.py:832 self.run_validators(value) (Field.clean -> Field.run_validators)"
+    - "django/db/models/fields/__init__.py:782 for v in self.validators: (Field.run_validators)"
+    - "django/db/models/fields/__init__.py:791 raise exceptions.ValidationError(errors) (Field.run_validators)"
+    - "django/forms/models.py:461 error_messages = self.fields[field].error_messages (BaseModelForm._update_errors)"
+    - "django/forms/models.py:472 self.add_error(None, errors) (BaseModelForm._update_errors -> BaseForm.add_error)"
+    - "django/forms/forms.py:285 error = error.error_dict (BaseForm.add_error)"
+    - "django/forms/forms.py:302 self._errors[field].extend(error_list) (BaseForm.add_error)"
+    - "django/forms/forms.py:304 del self.cleaned_data[field] (BaseForm.add_error drops the field from cleaned_data)"
