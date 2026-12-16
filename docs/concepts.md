@@ -11,7 +11,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | Node kind | What it is |
 |---|---|
 | `File`, `Folder` | the repository tree (tracked files only) |
-| `Function`, `Method`, `Class`, `Constant` | Python, TypeScript and Go definitions |
+| `Function`, `Method`, `Class`, `Constant` | definitions, in every language a plug-in covers |
 | `Interface`, `TypeAlias`, `Enum` | type definitions |
 | `Component`, `Hook` | React components and hooks (TS/TSX) |
 | `ExternalModule` | a package imported from outside the repository |
@@ -46,6 +46,8 @@ Each `CALLS` edge records how it was resolved (`resolution_tier`) and a confiden
 A call the resolver cannot place is left out rather than guessed. `eval/jedi_calls.py` grades every edge
 against Jedi, a static resolver; [Benchmarks](benchmarks.md) has the current precision.
 
+Why the tracer leaves a call out rather than guess: [decision 0003](decisions/0003-resolution-tiers-and-confidence.md).
+
 ## Layers
 
 The build runs in stages (`code-intel build --verbose` prints them):
@@ -55,6 +57,8 @@ The build runs in stages (`code-intel build --verbose` prints them):
 3. **Graph-global analysis**: communities, processes, dead code and coupling. These read the whole graph, so an
    incremental build reruns them only when a change is large enough to move them.
 4. **Indexes**: the database load, the BM25 and symbol indexes, and optional embeddings.
+
+Why per-file facts and whole-graph analysis have different update rules: [decision 0004](decisions/0004-layer-1-and-layer-2.md).
 
 ## Dead code
 
@@ -66,11 +70,15 @@ Every symbol gets a `dead_status`:
 
 `dead_reason` says why. The `dead_code` tool and the generated docs show both.
 
+How dead code is graded: [decision 0007](decisions/0007-dead-code-bars-and-the-deletion-oracle.md). Why symbols of a language whose calls are not traced yet are never called dead: [decision 0006](decisions/0006-calls-traced-below-l3.md).
+
 ## Freshness
 
 The build writes a manifest of file hashes and the commit it saw. `--incremental` compares the tree with it, then
 re-parses changed files and the files that depend on them. It falls back to a full build when too much changed
 or the manifest no longer matches. MCP tools report when the graph is behind `HEAD`.
+
+The same input always gives the same answer, byte for byte: [decision 0008](decisions/0008-deterministic-outputs.md).
 
 ## Scope
 

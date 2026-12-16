@@ -23,13 +23,20 @@ flowchart LR
 | Package | Role |
 |---|---|
 | `pipeline/` | the build stages: file walking, parsing, import and call resolution, entry points, heritage, types, communities, processes, dead code, coupling, validation, fingerprints for incremental builds |
-| `pipeline/languages/` | the language plug-in registry and the Python, TypeScript/JavaScript and Go plug-ins |
+| `pipeline/languages/` | the language plug-in registry and one plug-in per language ([Languages](reference/languages.md)) |
 | `search/` | BM25, the symbol index, the literal (exact text) retriever, optional embeddings, and the engine that fuses them |
 | `code_intel/mcp/` | the MCP tools and resources, and the response formatting shared by them |
 | `code_intel/explorer/` | the HTTP server (`code-intel serve`): MCP transport, health check and a read-only query bridge |
 | `code_intel/synthesis/` | documentation: `code-intel docs` (extractive) and `code-intel synthesize` (LLM, optional extra) |
 | `code_intel/intent/` | the optional "why" layer: commits, PRs, code comments, issue trackers, design docs |
 | `eval/` | the scorers behind every number in these docs |
+
+Why these pieces:
+- KuzuDB, and the seam planned in front of it: [decision 0001](decisions/0001-kuzu-and-the-graphstore-seam.md);
+- bm25s for lexical search: [decision 0002](decisions/0002-bm25s.md);
+- five MCP tools by default: [decision 0005](decisions/0005-five-tool-mcp-surface.md).
+
+[All decisions](decisions/index.md).
 
 The [code map of code-intel](code-map/index.md) shows the same packages as the graph sees them: modules, call
 maps, the most-called symbols and dead code, generated from the current source.

@@ -55,6 +55,16 @@ nav:
       - Languages: reference/languages.md
   - Benchmarks: benchmarks.md
   - Architecture: architecture.md
+  - Design decisions:
+      - decisions/index.md
+      - decisions/0001-kuzu-and-the-graphstore-seam.md
+      - decisions/0002-bm25s.md
+      - decisions/0003-resolution-tiers-and-confidence.md
+      - decisions/0004-layer-1-and-layer-2.md
+      - decisions/0005-five-tool-mcp-surface.md
+      - decisions/0006-calls-traced-below-l3.md
+      - decisions/0007-dead-code-bars-and-the-deletion-oracle.md
+      - decisions/0008-deterministic-outputs.md
   - "Code map of code-intel": code-map/index.md
   - Contributing: contributing.md
   - Changelog: changelog.md

@@ -19,6 +19,19 @@
   numbers block, with each number's command beside it.
 - **Doc checks in the test suite** (`test_docs_site.py`): commands and flags shown in the docs must exist, links
   must resolve, the references must cover every command and tool, and the quickstart sequence must run.
+- **Design decisions** (`docs/decisions/`): eight short records covering Kuzu and the GraphStore seam, bm25s,
+  resolution tiers, the Layer 1/2 split, the five-tool MCP surface, `calls_traced`, the dead-code bars and
+  deterministic outputs. Each gives the context, the decision, the alternatives that lost and the evidence, and a
+  concept page links to it.
+- **`code-intel docs --dry-run` / `--check`**: list the pages that would be added, changed or removed, writing
+  nothing. `--check` exits 1 when the pages on disk are stale.
+
+### Fixed
+
+- `code-intel docs` no longer rewrites `docs.json` when no page changed. Its `commit` used to move on every run,
+  so a CI job that commits on a diff would have committed on every merge.
+- Generated module pages make no call-based claims about symbols whose language is not call-traced yet
+  (`calls_traced: false`, for example Java at L2): no test reach, call map or dead code, and a note saying why.
 
 ### Changed
 

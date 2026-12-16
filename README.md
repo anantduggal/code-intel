@@ -2,7 +2,7 @@
 
 **A code knowledge graph for coding agents and the people who work with them.** It covers every function, class,
 import, call, entry point, test and dead symbol in a repository, resolved and cited to `path:line`. Agents query it
-over MCP; people read it as generated docs. It handles Python, TypeScript/JavaScript and Go, runs locally, and
+over MCP; people read it as generated docs. It handles Python in depth, plus TypeScript/JavaScript, Go, Java and more, runs locally, and
 needs no account or API key.
 
 ## 30-second demo
@@ -30,7 +30,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   key types, a Mermaid call map, tests, dead code and owners. Every fact is cited and machine-checked
   (`eval/docs_facts.py`).
 - **Fresh:** `--incremental` rebuilds only what changed; `code-intel check` validates graph invariants.
-- **General:** language plug-ins (Python, TypeScript/JavaScript, Go), `.code-intel.toml` for excludes and
+- **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
   languages, and an optional frontend repository for cross-stack flags and API calls.
 
 ## Numbers

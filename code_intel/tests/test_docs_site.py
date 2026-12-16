@@ -102,8 +102,14 @@ def test_every_relative_link_resolves(page: Path) -> None:
     assert not broken, f"{page.relative_to(ROOT)}: broken links {broken}"
 
 
+def _nav_pages() -> list[str]:
+    """Every page in mkdocs.yml's nav, with or without a title (`- Title: page.md` or `- page.md`)."""
+    text = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+    return re.findall(r"^\s*-\s*(?:[^:\n]+:\s*)?([\w./-]+\.md)\s*$", text, re.MULTILINE)
+
+
 def test_nav_pages_exist_or_are_generated() -> None:
-    nav = re.findall(r":\s*([\w./-]+\.md)\s*$", (ROOT / "mkdocs.yml").read_text(encoding="utf-8"), re.MULTILINE)
+    nav = _nav_pages()
     assert "index.md" in nav and "benchmarks.md" in nav
     missing = [p for p in nav if not (DOCS / p).exists() and p not in GENERATED_PAGES]
     assert not missing, f"mkdocs.yml lists pages that are neither in docs/ nor generated: {missing}"
@@ -191,3 +197,25 @@ def test_docs_examples_run_on_a_fixture_repo(tmp_path: Path) -> None:
     assert docs.exit_code == 0, docs.output
     assert "Wrote" in docs.output and (out / "modules" / "shop.md").is_file()
     assert "> A tiny shop." in (out / "modules" / "shop.md").read_text()
+
+
+DECISIONS = sorted((DOCS / "decisions").glob("[0-9][0-9][0-9][0-9]-*.md"))
+
+
+@pytest.mark.parametrize("adr", DECISIONS, ids=lambda p: p.stem)
+def test_each_decision_record_is_complete_and_reachable(adr: Path) -> None:
+    """A decision record states its status, the problem, the choice, what lost, the evidence and what follows; it is
+    in the index and the nav, and a concept page links to it (so a reader meets the why next to the what)."""
+    text = adr.read_text(encoding="utf-8")
+    assert text.startswith(f"# {adr.stem[:4]}. "), "title must start with its number"
+    assert "**Status:**" in text
+    for section in ("## Context", "## Decision", "## Alternatives", "## Evidence", "## Consequences"):
+        assert f"\n{section}\n" in text, f"{adr.name} lacks {section}"
+    assert f"({adr.name})" in (DOCS / "decisions" / "index.md").read_text(encoding="utf-8")
+    assert f"decisions/{adr.name}" in _nav_pages()
+    linked_from = [p for p in _hand_written() if p.parent != adr.parent and f"decisions/{adr.name}" in p.read_text(encoding="utf-8")]
+    assert linked_from, f"no concept page links to {adr.name}"
+
+
+def test_there_are_decision_records() -> None:
+    assert len(DECISIONS) >= 8

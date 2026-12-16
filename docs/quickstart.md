@@ -11,7 +11,7 @@ code-intel --help
 
 ## 2. Build the graph of a repository
 
-Any Python, TypeScript/JavaScript or Go repository works. Here, click:
+Any repository in a [supported language](reference/languages.md) works. Here, click:
 
 ```bash
 git clone --depth 1 --branch 8.1.8 https://github.com/pallets/click

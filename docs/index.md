@@ -2,7 +2,7 @@
 
 **A code knowledge graph for coding agents and the people who work with them.** It covers every function, class,
 import, call, entry point, test and dead symbol in a repository, resolved and cited to `path:line`. Agents query it
-over MCP; people read it as generated docs. It handles Python, TypeScript/JavaScript and Go, runs locally, and
+over MCP; people read it as generated docs. It handles Python in depth, plus TypeScript/JavaScript, Go, Java and more, runs locally, and
 needs no account or API key.
 
 ```bash
@@ -36,4 +36,5 @@ Every number here comes from a script in `eval/`; [Benchmarks](benchmarks.md) li
 - [Quickstart](quickstart.md): from install to an agent using it, in two minutes.
 - [Concepts](concepts.md): nodes, edges, resolution tiers, freshness.
 - [Generated docs](generated-docs.md): `code-intel docs`, and how its accuracy is checked.
+- [Design decisions](decisions/index.md): why the graph, the search and the tools are built the way they are.
 - [CLI](reference/cli.md) and [MCP tools](reference/mcp-tools.md) reference.

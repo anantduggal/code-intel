@@ -41,12 +41,34 @@ symbols, imports from outside the repository and the largest communities.
 | `--include-tests` | also write pages for test folders |
 | `--no-git` | leave out owners and recent changes |
 | `--frontend PATH` | the frontend repository mounted at `frontend/`, for its docstrings and history |
-| `--json` | print the list of pages written |
+| `--dry-run` | list the pages that would be added, changed or removed; write nothing |
+| `--check` | the same, and exit 1 when the pages on disk are out of date (for CI) |
+| `--json` | print the result as JSON: every page, plus `added`, `changed`, `removed` and `unchanged` |
 
-The output is deterministic for a given commit: there are no timestamps, and git recency is measured from the
-commit's own date. A CI job can therefore regenerate the docs on every merge and commit only when they changed.
-Pages that a previous run wrote and this run no longer generates are deleted. Other files in the output folder are
-never touched.
+Every page is regenerated in memory on each run, and only the pages that differ are written. A rerun on an
+unchanged repo writes nothing. That includes `docs.json`, whose `commit` moves only when a page or a fact moves.
+So a CI job can regenerate the docs on every merge and commit only when they changed, and `--dry-run` on a pull
+request lists exactly the pages its merge will change:
+
+```bash
+code-intel docs --repo . --out docs/code-intel --dry-run
+code-intel docs --repo . --out docs/code-intel --check    # exit 1 if the committed pages are stale
+```
+
+The output is deterministic for a given commit:
+- there are no timestamps;
+- git recency is measured from the commit's own date;
+- pages that a previous run wrote and this run no longer generates are deleted;
+- other files in the output folder are never touched.
+
+[Decision 0008](decisions/0008-deterministic-outputs.md) explains why.
+
+Regenerating everything, instead of only the modules a diff touched, is deliberate. A page cites its callers and
+callees, so a change in one module can make a page elsewhere wrong: remove a call, and the caller's page is stale.
+Full regeneration cannot miss such a page. It reads the graph the build already wrote, and parses nothing again.
+
+Languages whose calls are not traced yet (`calls_traced: false`, [decision 0006](decisions/0006-calls-traced-below-l3.md))
+get no test reach, call map or dead code on their pages. Their public API comes from the plug-in's visibility.
 
 ## How accurate it is
 
