@@ -47,7 +47,7 @@ def sites(
     Calls the graph resolves to SYMBOL, calls it resolves to another symbol of the same name, calls it cannot resolve
     (read those), imports, definitions, other references, strings and comments, files the graph does not index, and
     graph calls with no text match. Use it for "who calls X", before renaming or removing X, and before changing X's
-    signature. SYMBOL: a name, Class.method, path:name, file:line or a node id.
+    signature. SYMBOL: a name, Class.method, path:line (the def holding that line) or a node id.
     """
     from code_intel.cli_graph.commands import _emit_json, _note, _resolve_or_exit, open_graph
     from code_intel.skills.sites import find_sites, render

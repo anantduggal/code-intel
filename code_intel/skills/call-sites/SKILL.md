@@ -14,8 +14,8 @@ hit in one class; your job is to decide only the lines it could not.
 
 ## Steps
 
-1. **Pin the target.** `code-intel sites <name>` accepts `name`, `Class.method`, `path:name` or `file:line`.
-   If it prints candidates (exit 2), rerun with `--pick N` or a `path:name`. If the name has no graph node at all
+1. **Pin the target.** `code-intel sites <name>` accepts `name`, `Class.method`, or `path:line` (the def holding that line).
+   If it prints candidates (exit 2), rerun with `--pick N` or a `path:line` inside the def you mean. If the name has no graph node at all
    (unsupported language, a new file), run `code-intel sites --name <name>`: the word search still runs.
 2. **Run it once:** `code-intel sites <target>` (add `--tests` when tests count, `--alias <other name>` for a
    re-export or an assignment alias that is not an `import … as`).
