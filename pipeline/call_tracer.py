@@ -53,6 +53,7 @@ class RawCall:
     receiver: str | None  # For attribute calls: object name
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
     enclosing_class_id: str | None  # If inside a method, the class node ID
+    via_alias: str | None = None  # Local alias the call went through (``f = obj.m; f()``)
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +296,8 @@ def _extract_from_children(
             # Extract calls from function body
             body = actual.child_by_field_name("body")
             if body:
-                _walk_for_calls(body, out, caller_id, file_path, enclosing_class_id)
+                aliases = _collect_local_aliases(body)
+                _walk_for_calls(body, out, caller_id, file_path, enclosing_class_id, aliases)
 
             # Extract calls from decorators (attributed to the decorated function)
             for dec_node in decorator_nodes:
@@ -363,14 +365,75 @@ def _walk_for_calls(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
+    aliases: dict[str, Any] | None = None,
 ) -> None:
-    """Recursively walk AST to find call nodes in a function/method body."""
+    """Recursively walk AST to find call nodes in a function/method body.
+
+    *aliases* maps a local name to the attribute node it was bound to
+    (``get_style = console.get_style``); a bare call to that name is parsed as
+    the aliased attribute call.
+    """
     if node.type == "call":
-        raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
+        raw = None
+        func = node.child_by_field_name("function")
+        if aliases and func is not None and func.type == "identifier":
+            name = func.text.decode("utf-8", errors="replace")
+            target = aliases.get(name)
+            if target is not None:
+                raw = _parse_callee(
+                    target, node.start_point[0] + 1, _count_call_args(node),
+                    source_node_id, file_path, enclosing_class_id,
+                )
+                if raw is not None:
+                    raw.via_alias = name
+        if raw is None:
+            raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
         if raw is not None:
             out.append(raw)
     for child in node.children:
-        _walk_for_calls(child, out, source_node_id, file_path, enclosing_class_id)
+        _walk_for_calls(child, out, source_node_id, file_path, enclosing_class_id, aliases)
+
+
+_SCOPE_NODES = frozenset({"function_definition", "class_definition", "lambda"})
+
+
+def _collect_local_aliases(body: Any) -> dict[str, Any]:
+    """Find ``name = <identifier>.<attr>`` (or ``self.<attr>.<attr>``) bindings in a function body.
+
+    Only unambiguous aliases are kept: a name assigned exactly once in the body
+    (not counting nested functions/classes), to a plain attribute (not a call).
+    """
+    candidates: dict[str, Any] = {}
+    assigned: dict[str, int] = {}
+
+    def visit(node: Any) -> None:
+        for child in node.children:
+            if child.type in _SCOPE_NODES:
+                continue
+            if child.type in ("assignment", "augmented_assignment"):
+                left = child.child_by_field_name("left")
+                right = child.child_by_field_name("right")
+                if left is not None and left.type == "identifier":
+                    name = left.text.decode("utf-8", errors="replace")
+                    assigned[name] = assigned.get(name, 0) + 1
+                    if child.type == "assignment" and right is not None and right.type == "attribute":
+                        obj = right.child_by_field_name("object")
+                        if obj is not None and (obj.type == "identifier" or (
+                            obj.type == "attribute"
+                            and (inner := obj.child_by_field_name("object")) is not None
+                            and inner.type == "identifier"
+                            and inner.text == b"self"
+                        )):
+                            candidates[name] = right
+            elif child.type in ("for_statement", "with_item", "named_expression"):
+                target = child.child_by_field_name("left") or child.child_by_field_name("name")
+                if target is not None and target.type == "identifier":
+                    tname = target.text.decode("utf-8", errors="replace")
+                    assigned[tname] = assigned.get(tname, 0) + 2  # rebinding: never an alias
+            visit(child)
+
+    visit(body)
+    return {name: node for name, node in candidates.items() if assigned.get(name) == 1}
 
 
 def _extract_decorator_calls(
@@ -424,6 +487,8 @@ def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
         "is_method": call.call_type != "simple",
         "source_line": call.call_line,
     }
+    if call.via_alias:
+        meta["via_alias"] = call.via_alias
     if call.caller_node_id.endswith(f":{NodeKind.FILE}"):
         meta["caller_scope"] = "module"
     elif call.caller_node_id.endswith(f":{NodeKind.CLASS}"):
@@ -441,9 +506,21 @@ def _parse_call_node(
     func_node = call_node.child_by_field_name("function")
     if func_node is None:
         return None
-    call_line = call_node.start_point[0] + 1
-    arg_count = _count_call_args(call_node)
+    return _parse_callee(
+        func_node, call_node.start_point[0] + 1, _count_call_args(call_node),
+        source_node_id, file_path, enclosing_class_id,
+    )
 
+
+def _parse_callee(
+    func_node: Any,
+    call_line: int,
+    arg_count: int,
+    source_node_id: str,
+    file_path: str,
+    enclosing_class_id: str | None,
+) -> RawCall | None:
+    """Build a RawCall from the callee expression of a call (identifier or attribute)."""
     if func_node.type == "identifier":
         # Simple call: foo()
         name = func_node.text.decode("utf-8", errors="replace")
