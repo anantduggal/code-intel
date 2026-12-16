@@ -1,0 +1,202 @@
+"""Run each dead-code tool under test on a checkout and normalise its verdicts onto the symbol inventory.
+
+Tools:
+    ci-main     code-intel at main 81a8c9a  (frozen copy at $DEAD_EVAL_HOME/tools/main)
+    ci-base     code-intel at base d5d1d2c  ($DEAD_EVAL_HOME/tools/base)
+    ci-proto8   main 81a8c9a + the call-graph resolver prototypes (protos 1-8 + value references;
+                work/arms/proto8-fullstack.diff): "the call graph after the resolver work lands", which separates how
+                much of dead-code quality is call-graph recall and how much is classification
+    ci-lane     code-intel in this working tree (the change under test)
+    vulture-60 / vulture-100   vulture 2.x at --min-confidence 60 / 100
+
+Every tool's output becomes ``Flag`` rows keyed by the stdlib-ast inventory (symbols.py), so the oracles compare
+like with like. code-intel tiers: ``confirmed`` (dead_status "dead") and ``possibly`` ("suspected"); vulture has one
+tier, ``confirmed``. A flag whose symbol the inventory cannot place keeps ``key=None`` and is reported, not dropped.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from eval.dead.fixtures import HOME, ORACLE_PYTHON, WORK, git_env
+from eval.dead.symbols import Index, inventory
+
+LANE_CLONE = Path(__file__).resolve().parents[2]
+CODE_INTEL_TOOLS = {
+    "ci-main": HOME / "tools" / "main",
+    "ci-base": HOME / "tools" / "base",
+    "ci-proto8": HOME / "tools" / "proto8",
+    "ci-lane": LANE_CLONE,
+}
+VULTURE_TOOLS = {"vulture-60": 60, "vulture-100": 100}
+ALL_TOOLS = (*CODE_INTEL_TOOLS, *VULTURE_TOOLS)
+EXTRACT = Path(__file__).resolve().parent / "_ci_extract.py"
+
+_ENV_CAPS = {"OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "RAYON_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2",
+             "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+
+def tool_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(_ENV_CAPS)
+    env.pop("VIRTUAL_ENV", None)
+    return env
+
+
+@dataclass
+class Flag:
+    tool: str
+    key: str | None
+    file: str
+    line: int
+    name: str
+    kind: str  # inventory kind when placed, else the tool's own kind
+    tier: str  # confirmed | possibly
+    reason: str
+    detail: str = ""
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------- code-intel
+
+def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None) -> float:
+    """Build a graph of *repo* with code-intel version *tool*; returns seconds. Raises on a failed build."""
+    checkout = CODE_INTEL_TOOLS[tool]
+    db.parent.mkdir(parents=True, exist_ok=True)
+    if db.exists():
+        subprocess.run(["rm", "-rf", str(db)], check=True)
+    for side in (Path(str(db) + ".wal"), Path(str(db) + ".lock")):
+        side.unlink(missing_ok=True)
+    t0 = time.monotonic()
+    cmd = ["taskpolicy", "-c", "background", "uv", "run", "-q", "--project", str(checkout), "--python", "3.12",
+           "code-intel", "build", "--repo", str(repo), "--db", str(db)]
+    proc = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, env=tool_env())
+    if log is not None:
+        log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{tool} build of {repo} failed ({proc.returncode}): {proc.stderr[-2000:]}")
+    return time.monotonic() - t0
+
+
+def extract_code_intel(tool: str, db: Path) -> list[dict]:
+    checkout = CODE_INTEL_TOOLS[tool]
+    proc = subprocess.run(["uv", "run", "-q", "--project", str(checkout), "--python", "3.12", "python", str(EXTRACT),
+                           str(db)], cwd=checkout, capture_output=True, text=True, env=tool_env(), check=True)
+    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+
+def code_intel_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
+    out: list[Flag] = []
+    for r in rows:
+        tier = {"dead": "confirmed", "suspected": "possibly"}.get(r["status"])
+        if tier is None:
+            continue
+        sym = index.get(r["file"], r["qualname"]) or index.at(r["file"], r["start"] or 0, r["name"])
+        out.append(Flag(tool, sym.key if sym else None, r["file"], r["start"] or 0, r["name"],
+                        sym.kind if sym else r["kind"].lower(), tier, r["reason"], r["detail"]))
+    return out
+
+
+# ---------------------------------------------------------------- vulture
+
+_VULTURE_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+): (?P<msg>unused (?P<what>[a-z ]+?) '(?P<name>[^']+)'|"
+                         r"unreachable code[^(]*)(?: \((?P<conf>\d+)% confidence(?:, \d+ lines?)?\))?$")
+_VULTURE_KIND = {"function": "function", "method": "method", "class": "class", "property": "method",
+                 "variable": "variable", "import": "import", "attribute": "attribute", "argument": "argument"}
+
+
+# vulture wraps a bare --exclude pattern as *pattern*, so "build" also skipped pipeline/build.py and Django's
+# tests/distinct_on_fields/; anchored globs exclude only the directories meant.
+VULTURE_EXCLUDE = ("*/.venv/*", ".venv/*", "build/*", "dist/*", "*/node_modules/*", "node_modules/*")
+
+
+def run_vulture(repo: Path, min_conf: int, paths: tuple[str, ...] = (".",),
+                exclude: tuple[str, ...] = VULTURE_EXCLUDE) -> list[dict]:
+    cmd = [str(ORACLE_PYTHON), "-m", "vulture", *paths, "--min-confidence", str(min_conf),
+           "--exclude", ",".join(exclude)]
+    proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env=tool_env())
+    if proc.returncode not in (0, 1, 3):  # 3 = dead code found
+        raise RuntimeError(f"vulture failed ({proc.returncode}): {proc.stderr[-2000:]}")
+    rows = []
+    for line in proc.stdout.splitlines():
+        m = _VULTURE_RE.match(line.strip())
+        if not m:
+            continue
+        file = m["file"].removeprefix("./")
+        rows.append({"file": file, "line": int(m["line"]), "what": m["what"] or "unreachable",
+                     "name": m["name"] or "", "conf": int(m["conf"] or 100), "msg": m["msg"]})
+    return rows
+
+
+def vulture_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
+    out: list[Flag] = []
+    for r in rows:
+        what = _VULTURE_KIND.get(r["what"], r["what"])
+        sym = None
+        if what in ("function", "method", "class", "variable", "import"):
+            sym = index.at(r["file"], r["line"], r["name"])
+            if sym is not None and sym.name != r["name"]:
+                sym = None
+            # a vulture "variable" that is not module-level is a function local; not a symbol this eval grades
+            if what == "variable" and sym is not None and sym.kind not in ("variable", "constant"):
+                sym = None
+            if what == "variable" and sym is None:
+                what = "local"
+        out.append(Flag(tool, sym.key if sym else None, r["file"], r["line"], r["name"],
+                        sym.kind if sym else what, "confirmed", f"{r['msg']} ({r['conf']}% confidence)"))
+    return out
+
+
+# ---------------------------------------------------------------- one call for every tool
+
+def lane_digest() -> str:
+    """Short digest of this working tree's code as it stands (HEAD plus uncommitted changes to tracked files).
+
+    ci-lane builds from the working tree, so its cached flags are only valid for the code that produced them; the
+    other arms are frozen checkouts and need no digest.
+    """
+    env = git_env()
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=LANE_CLONE, capture_output=True, text=True, env=env)
+    diff = subprocess.run(["git", "diff", "HEAD", "--", "pipeline", "code_intel", "search"], cwd=LANE_CLONE,
+                          capture_output=True, env=env)
+    return hashlib.sha1(head.stdout.encode() + diff.stdout).hexdigest()[:10]
+
+
+def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache: bool = True) -> list[Flag]:
+    """Flags of *tool* on checkout *repo*. ``tag`` names the run's cache entry under work/flags/."""
+    index = index or Index(inventory(repo))
+    if tool == "ci-lane":
+        tag = f"{tag}.{lane_digest()}"
+    cache_file = WORK / "flags" / f"{tag}.{tool}.json"
+    if cache and cache_file.exists():
+        return [Flag(**d) for d in json.loads(cache_file.read_text())]
+    if tool in CODE_INTEL_TOOLS:
+        # one folder per build: `code-intel build` writes graph.pickle, the manifest and BM25 files NEXT TO the DB,
+        # so two builds sharing work/db/ raced on graph.pickle.tmp (a planted build died that way at 02:10)
+        db = WORK / "db" / f"{tag}.{tool}" / "graph.db"
+        log = WORK / "logs" / f"{tag}.{tool}.build.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        build_code_intel(tool, repo, db, log)
+        flags = code_intel_flags(tool, extract_code_intel(tool, db), index)
+    else:
+        flags = vulture_flags(tool, run_vulture(repo, VULTURE_TOOLS[tool]), index)
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps([f.as_dict() for f in flags], indent=0))
+    return flags
+
+
+GRADED_KINDS = frozenset({"function", "method", "class", "constant", "variable", "nested"})
+
+
+def graded(flags: list[Flag], tier: str = "confirmed", kinds: frozenset[str] = GRADED_KINDS) -> list[Flag]:
+    """The flags an oracle grades: placed on the inventory, of a definition kind, in one tier."""
+    return [f for f in flags if f.key and f.tier == tier and f.kind in kinds]

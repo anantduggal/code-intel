@@ -1,0 +1,73 @@
+# eval/dead: independent oracles for the dead-code finder
+
+code-intel's dead-code verdicts used to be graded on hand-labelled samples of *its own flags*. That measures
+precision on what it already says, and nothing about what it misses. After the false-positive fixes it flags almost
+nothing (click: 3 confirmed-dead constants, 0 visible in the MCP tool), so precision 1.00 on that sample is hollow.
+These oracles grade every tool the same way, without code-intel's graph:
+
+| oracle | measures | how |
+|---|---|---|
+| **deletion** (`deletion.py`) | precision of a tool's flags | delete the symbol in a temp worktree → compile → pyflakes → import every package module → run the tests (all of them for click / rich / flask; the test modules naming the symbol or its module for Django / code-intel) → scan every other occurrence of the name (`git grep -w`, classified with `ast` / `tokenize`; attribute reads resolved with Jedi) |
+| **planted** (`planted.py`) | recall by shape | inject dead code into a worktree (11 shapes, ≥ 5 each, ≥ 55 per repo), plus alive "trap" controls (registry decorators, module-level f-string reads, closure registrations, getattr / dict dispatch) that must NOT be flagged |
+| **git-history** (`history.py`) | real recall | commits where maintainers removed a function / class / constant whose callers were already gone at the parent (strict grep at the parent + compile + import), then every tool runs on the parent |
+| calibration (`calibrate.py`) | the deletion oracle itself | agreement with the two-labeller hand labels in `eval/labels/` (kappa 1.00) |
+
+The rule throughout: **never grade with code-intel's own graph.** Jedi is used only as secondary evidence (to resolve
+attribute reads), as ADR 0007 allows.
+
+## Deletion-oracle verdicts (the first that applies)
+- `alive`: a check failed after the deletion (compile, a new pyflakes "undefined name", a new import failure, a new
+  test failure outside tests-only uses), or a static use exists: an import of the name, a Jedi-resolved attribute
+  read, a call through a same-named method of an in-repo base or subclass (dispatch), packaging config, or a
+  registering decorator (`@cli.command()`, `@app.route(...)`, `@register_x(...)`).
+- `test_only`: only tests break or use it. Deleting it breaks the tests, so it is NOT dead. It is its own category.
+- `unused_export`: a library's public API (the `eval/labels/README.md` definition) with no in-repo use. It is NOT
+  dead; it is its own category.
+- `unsure`: nothing failed, but one of these holds:
+  - the name appears as a string, in config or in a doctest;
+  - it appears as an attribute read that Jedi cannot resolve, or as more than 40 attribute reads;
+  - the method overrides a method of an external base (`textwrap.TextWrapper`, `io.RawIOBase`);
+  - it is a file-protocol method of a file-like class;
+  - it has an unknown decorator.
+- `dead`: nothing failed and nothing else names it. Comments, docs and changelogs don't count as names.
+
+**Precision** = dead / graded (strict: unsure counts as not dead; this is the figure the bar uses). Lenient =
+dead / (graded − unsure), printed beside it. When a tool flags more than 50 symbols, a seeded random 50 are graded
+(seed 20261216). Verdicts are cached per repo in `work/deletion/<repo>.jsonl` and shared by every tool's sample.
+
+**Recall** (planted / history) = cases whose key the tool flags in its *confirmed* tier. "Any tier" (confirmed or
+possibly dead) is reported beside it. Test-only plants count as found only in a test-only category. Unused-export
+and unused-import plants are reported as their own strata.
+
+**F1** = 2PR / (P + R), with P strict, per recall oracle.
+
+## Fixtures (pinned)
+| repo | tag | sha | type |
+|---|---|---|---|
+| pallets/click | 8.1.8 | 934813e | library (the hand labels' pin) |
+| Textualize/rich | v13.9.4 | 43d3b04 | library |
+| django/django | 5.1.4 | 2d4add1 | library |
+| pallets/flask | 3.1.0 | ab81496 | library (history oracle) |
+| code-intel | main | 81a8c9a | application |
+
+## Tools under test
+| name | what |
+|---|---|
+| `ci-base` | code-intel at d5d1d2c (before the dead-code false-positive work) |
+| `ci-main` | code-intel at 81a8c9a |
+| `ci-proto8` | 81a8c9a plus every call-graph prototype of the graph-quality research lane (protos 1-8 + value references): "the call graph after the resolver batches". It splits call-graph recall from classification. |
+| `ci-lane` | this branch |
+| `vulture-60`, `vulture-100` | vulture 2.16 at `--min-confidence 60` / `100`, run on the whole repo (tests included, as its users run it) |
+
+## Run
+```bash
+# one-time layout under $DEAD_EVAL_HOME (default: three levels above this file): ext/<repo> checkouts,
+# venvs/<repo> test environments (pytest 8.3.4), venvs/oracle (vulture, jedi, pyflakes), tools/<arm> code-intel copies
+cd code-intel
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.calibrate --repo click     # oracle vs hand labels
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.baseline grade --repo click # flags + deletion verdicts
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.planted run --repo click
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.history mine --repo click && ... evaluate
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.baseline table
+```
+Long runs go under `taskpolicy -c background`, with thread caps of 2.
