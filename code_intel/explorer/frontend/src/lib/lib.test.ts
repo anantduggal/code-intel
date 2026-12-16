@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { decodeHash, encodeHash } from "./hash.ts";
 import { computeLayout, extendLayout, fibonacciShell } from "./layout.ts";
 import { lightenTowardWhite, regionsFor, stellarColor } from "./colors.ts";
-import { cypherString } from "../api/rpc.ts";
+import { cypherForIds, cypherString, ID_CHUNK } from "../api/rpc.ts";
 import type { GraphData, GraphNode } from "./types";
 
 test("hash routing round-trips galaxy, community and selected node", () => {
@@ -15,6 +15,29 @@ test("hash routing round-trips galaxy, community and selected node", () => {
   const h = encodeHash(view, node);
   assert.deepEqual(decodeHash(h), { view, nodeId: node });
   assert.equal(encodeHash({ kind: "galaxy" }), "#/");
+});
+
+test("an id list comes back whole: the bridge's default LIMIT (100 rows) does not cut it", async () => {
+  const sent: string[] = [];
+  const realFetch = globalThis.fetch;
+  // The bridge as the page sees it: every listed id matches one row; LIMIT 100 unless the query names one; SKIP kept.
+  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+    const query: string = JSON.parse(String(init?.body)).params.arguments.query;
+    sent.push(query);
+    const ids = [...query.matchAll(/'([^']*)'/g)].map((m) => m[1]);
+    const limit = Number(/LIMIT (\d+)/.exec(query)?.[1] ?? 100);
+    const skip = Number(/SKIP (\d+)/.exec(query)?.[1] ?? 0);
+    const text = JSON.stringify(ids.slice(skip, skip + limit).map((id) => ({ id })));
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } }));
+  }) as typeof fetch;
+  try {
+    const ids = Array.from({ length: 450 }, (_, i) => `pkg/m.py:f${i}:Function`);
+    const rows = await cypherForIds<{ id: string }>(ids, (list) => `MATCH (n:CodeNode) WHERE n.id IN ${list} RETURN n.id AS id ORDER BY id`);
+    assert.deepEqual(rows.map((r) => r.id), ids);
+    assert.equal(sent.length, Math.ceil(ids.length / ID_CHUNK), "one request per chunk");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 function node(id: string): GraphNode {

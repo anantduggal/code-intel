@@ -126,7 +126,7 @@ try {
     console.log(`    ${ch.files.length} files, ${ch.changed_total} changed symbols (radius from ${ch.analysed}); ${Object.entries(ch.counts).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(", ")}`);
     const ids = [...new Set([...ch.changed.map((c) => c.id), ...ch.affected.map((a) => a.id)])];
     const where = await time("changes: communities of those symbols", () => m.fetchCommunitiesOf(ids));
-    console.log(`    ${new Set(where.values()).size} communities touched`);
+    console.log(`    ${where.size} of ${ids.length} symbols placed in a community; ${new Set(where.values()).size} communities touched`);
   }
 } finally {
   stopping = true;

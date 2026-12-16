@@ -1,6 +1,6 @@
 // The single data brain: the only module that talks to cypher(). Every view is laid out before it is returned.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { callTool, cypher, cypherAll, cypherString } from "@/api/rpc";
+import { callTool, cypher, cypherAll, cypherForIds, cypherString } from "@/api/rpc";
 import { getRepoColor, lightenTowardWhite, regionsFor, stellarColor } from "@/lib/colors";
 import { computeLayout } from "@/lib/layout";
 import type {
@@ -382,18 +382,13 @@ export async function fetchChanges(ref: string, maxDepth = 3): Promise<ChangesRe
   return r;
 }
 
-/** Each id's community, to tint the stars a diff touches. 200 ids per query keeps each literal list short. */
+/** Each id's community, to tint the stars a diff (or a path) touches; every id, however many (see cypherForIds). */
 export async function fetchCommunitiesOf(ids: string[]): Promise<Map<string, string>> {
-  const chunks: string[][] = [];
-  for (let i = 0; i < ids.length; i += 200) chunks.push(ids.slice(i, i + 200));
-  const rows = await Promise.all(
-    chunks.map((c) =>
-      cypher<{ id: string; community: string }>(
-        `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode) WHERE n.id IN [${c.map(cypherString).join(", ")}] RETURN n.id AS id, c.id AS community`,
-      ),
-    ),
+  const rows = await cypherForIds<{ id: string; community: string }>(
+    ids,
+    (list) => `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode) WHERE n.id IN ${list} RETURN n.id AS id, c.id AS community ORDER BY id`,
   );
-  return new Map(rows.flat().map((r) => [r.id, r.community]));
+  return new Map(rows.map((r) => [r.id, r.community]));
 }
 
 /**
