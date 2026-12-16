@@ -89,3 +89,26 @@ def test_methods_reached_by_getattr_with_a_prefix_are_alive(tmp_path: Path) -> N
     assert _status(graph, "shop/router.py:Router._handle_refund:Method") == "alive"
     assert "names starting '_handle_' are looked up by getattr" in _reason(graph, "shop/router.py:Router._handle_refund:Method")
     assert _status(graph, "shop/router.py:Router._archive:Method") == "dead"
+
+
+def test_roots_and_decorators_from_code_intel_toml(tmp_path: Path) -> None:
+    # a plug-in folder loaded by path and a third-party hook decorator: nothing in the code reveals either
+    (tmp_path / ".code-intel.toml").write_text(
+        '[dead_code]\nroots = ["shop/plugins/*.py:*", "export_*"]\nalive_decorators = ["@hookimpl"]\n'
+    )
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/plugins/tax.py": "def apply_tax(order):\n    return order\n",
+            "shop/report.py": (
+                "def export_csv(rows):\n    return rows\n\n\n"
+                "@hookimpl\ndef on_refund(order):\n    return order\n\n\n"
+                "def _old_report(rows):\n    return rows\n"
+            ),
+        },
+    )
+    assert _status(graph, "shop/plugins/tax.py:apply_tax:Function") == "alive"
+    assert "root pattern 'shop/plugins/*.py:*'" in _reason(graph, "shop/plugins/tax.py:apply_tax:Function")
+    assert _status(graph, "shop/report.py:export_csv:Function") == "alive"
+    assert _status(graph, "shop/report.py:on_refund:Function") == "alive"
+    assert _status(graph, "shop/report.py:_old_report:Function") == "dead"
