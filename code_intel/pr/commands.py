@@ -14,11 +14,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
 from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph, staleness_note
+
+if TYPE_CHECKING:
+    from code_intel.pr.github import GitHub
 
 
 def _transport() -> Any:
@@ -91,6 +94,9 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
 @click.option("--api-url", envvar="GITHUB_API_URL", default=None, help="GitHub API root (default api.github.com)")
 @click.option("--server-url", envvar="GITHUB_SERVER_URL", default="https://github.com", help="For links to code")
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Also write the markdown here")
+@click.option("--previous", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              help="An earlier run's comment (its --output file): say what changed since it. With --post the sticky "
+                   "comment on the pull request is read instead")
 @click.option("--note", default="", help="Extra footer text (e.g. how the graph was built)")
 @click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
 @click.option("--fail-on", "fail_on", multiple=True, type=click.Choice(FAIL_ON), help="Exit 1 when the report has these")
@@ -101,16 +107,17 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
 def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo: str, post: bool, token: str | None,
        gh_repo: str | None, api_url: str | None, server_url: str, output: Path | None, note: str, depth: int,
        fail_on: tuple[str, ...], as_json: bool, checks: bool = True, with_review: bool = False,
-       review_event: str = "comment", resolve_fixed: bool = True) -> None:
+       review_event: str = "comment", resolve_fixed: bool = True, previous: Path | None = None) -> None:
     """The pull-request report: changed symbols, blast radius, callers outside the diff, dead code, hubs, tests.
 
     In GitHub Actions it reads the pull request from the event; locally pass --base/--head (a dry run unless
     --post). The comment is sticky: each push edits the same comment.
     """
     from code_intel.pr.diff import DiffError
-    from code_intel.pr.github import GitHub, GitHubError, read_event
+    from code_intel.pr.github import GitHubError, read_event
     from code_intel.pr.markdown import MARKER, render_markdown
     from code_intel.pr.report import build_report
+    from code_intel.pr.since import read_state, since_line, state_comment
 
     event = None
     if event_path and Path(event_path).exists():
@@ -139,17 +146,21 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
         source = "pull request" if text else "commit messages"
         text = text or from_commits(repo, _git(repo, "merge-base", base, head) or base, head)
         attach(report, repo, f"{base}...{head}", description=text, description_source=source)
+    report_ms = round((time.perf_counter() - t0) * 1000)  # the footer times the report, not the GitHub round trip
+    number = event.number if event else None
+    client = _client(post, number, gh_repo, token, api_url)
+    since = since_line(read_state(_last_comment(client, number, previous)), report, head_sha)
     built = _graph_sha(db)
     if built and head_sha and built != head_sha and not as_json:
         click.echo(f"Warning: the graph was built at {built[:8]}, not the head {head_sha[:8]}.", err=True)
     footer = " · ".join(x for x in (
-        f"code-intel · {report['counts']['changed']} changed symbols · {round((time.perf_counter() - t0) * 1000)} ms",
+        f"code-intel · {report['counts']['changed']} changed symbols · {report_ms} ms",
         f"graph at `{built[:8]}`" if built else "",
         note,
         "updated in place on every push",
     ) if x)
     body = render_markdown(report, repo=gh_repo, head_sha=head_sha if gh_repo else None, server_url=server_url,
-                           footer=footer)
+                           footer=footer, state=state_comment(report, head_sha), since=since)
 
     if output:
         output.write_text(body)
@@ -173,11 +184,9 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
             _print_review_plan(report, review_diffs)
 
     if post:
-        number = event.number if event else None
-        if not (number and gh_repo and token):
+        if client is None or not number:
             click.echo("Error: --post needs a pull_request event (--event), a repository and a token (GITHUB_TOKEN).", err=True)
             sys.exit(1)
-        client = GitHub(token, gh_repo, api_url=api_url, transport=_transport())
         try:
             action, comment = client.upsert_comment(number, body, MARKER)
             click.echo(f"{action} comment {comment.get('html_url') or comment.get('id')}")
@@ -203,6 +212,34 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
     if failed:
         click.echo("code-intel: " + "; ".join(failed), err=True)
         sys.exit(1)
+
+
+def _client(post: bool, number: int | None, gh_repo: str | None, token: str | None, api_url: str | None) -> GitHub | None:
+    """The GitHub client for --post, or None when posting is off or lacks a pull request, a repository or a token."""
+    from code_intel.pr.github import GitHub
+
+    if not (post and number and gh_repo and token):
+        return None
+    return GitHub(token, gh_repo, api_url=api_url, transport=_transport())
+
+
+def _last_comment(client: GitHub | None, number: int | None, previous: Path | None) -> str | None:
+    """The comment the last run left: the pull request's sticky comment when posting, else the --previous file.
+
+    The lookup is the one the edit needs anyway (the client lists the comments once). A failure here only costs the
+    'since the last report' line: posting reports its own error."""
+    from code_intel.pr.github import GitHubError
+    from code_intel.pr.markdown import MARKER
+
+    if client is not None and number:
+        try:
+            found = client.find_comment(number, MARKER)
+        except GitHubError as exc:
+            click.echo(f"Warning: could not read the earlier comment ({exc}); no 'since the last report' line.", err=True)
+        else:
+            if found:
+                return found.get("body")
+    return previous.read_text(encoding="utf-8") if previous else None
 
 
 def _print_review_plan(report: dict[str, Any], diffs: Any) -> None:

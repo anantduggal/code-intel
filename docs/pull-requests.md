@@ -13,6 +13,27 @@ The comment shows:
 - dead code the diff adds, and hubs (8+ callers) it touches, with the tests that reach them;
 - the tests to run, as a `pytest` command. Every location links to the head commit.
 
+## What changed since the last push
+
+Because the comment is edited in place, a reviewer coming back sees the new report but not what the push changed.
+From the second push on, one line under the comment's title says it:
+
+> **Since the last report** (`3f2a9c1e`): 1 new finding, 2 fixed, 3 still open · 1 more changed symbol (`bulk_price`)
+> · 1 no longer changed · dependents 41 → 37
+
+- **Where the last report comes from.** The comment carries it in a hidden line under its marker: the head it was
+  built at, short hashes of the changed symbols and of the callers outside the diff, the ids of the findings it shows
+  (errors and warnings), and the number of dependents. The next run reads that line from the comment it was about to
+  edit anyway. That is no extra API request, no cache and no artifact.
+- **Findings are compared only when both runs' graph checks were complete.** If either run's checks failed or cut
+  their list, a finding that is missing may not be fixed at all, so the line says "findings not compared" instead.
+- **The "no change" wording names only what was compared.** A list longer than 300 entries is not kept, so it is
+  never compared.
+- The line costs under 1 ms. The hidden state is about 1.6 KB for a 40-symbol pull request, and at most about 8 KB
+  at the 300-entry cap.
+
+Locally, `--previous comment.md` compares with an earlier run's `--output` file.
+
 ## The GitHub Action
 
 ```yaml
@@ -116,6 +137,7 @@ Nothing is posted without `--post`; without it, `code-intel pr` prints the comme
 
 ```bash
 code-intel pr --base main --head HEAD             # the comment for your branch, as markdown
+code-intel pr --base main --head HEAD --previous last.md   # plus what changed since an earlier run's --output
 code-intel prepush                                # the same report as tables, working tree included
 code-intel prepush --markdown                     # exactly what the comment will say
 code-intel prepush --fail-on removed-referenced   # exit 1 when a deleted name is still used: a pre-push hook
@@ -132,6 +154,7 @@ writes a fake `pull_request` event, and prints the comment the action would post
 
 Why it works this way (one edited comment, a review per push for new findings only, anchors only on changed lines):
 [decision 0025](decisions/0025-pull-request-feedback.md).
+Why the comment carries its own state: [decision 0028](decisions/0028-the-comment-carries-its-own-state.md).
 
 ## How the tests are chosen
 
