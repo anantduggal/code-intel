@@ -28,10 +28,45 @@ A module is a folder of source files. Each page has:
 | Tests | test files that call into it, and public callables no test reaches |
 | Dead code | dead and suspected symbols, with the reason |
 | Change coupling | file pairs that change together in git history |
-| Owners and recent changes | the most active authors (weighted toward the last six months) and the latest commits |
+| Owners and recent changes | the most active authors (weighted toward the last six months), the commit that added the module, and the latest changes with their PR, issues and stated reason ([below](#why-the-code-changed)) |
 
 `index.md` maps the whole repository: a module map (Mermaid), the module table, entry points, the most-called
 symbols, imports from outside the repository and the largest communities.
+
+## Why the code changed
+
+A commit subject says what changed. The reason is usually in the body, which a list of subjects leaves out. So a
+page's history gives each of its latest changes a **Why** column, read from the commit message. It uses the rules
+of [`code-intel why`](why.md), imported rather than copied, so a page and that tool agree on every commit:
+
+- the PR: the "(#N)" at the end of a squash-merge subject, else the "Merge pull request #N" merge on the
+  first-parent line that brought the commit in;
+- issue references the message gives (`Fixes #12`, `gh-34`, an issue URL);
+- the first sentence of the message that states a reason, a constraint or a decision ("because", "so that",
+  "must not", "otherwise", "regression", ...). A subject alone is not repeated as its own reason;
+- mechanical commits (formatting, lint, typo and whitespace passes) are left out of the list.
+
+On code-intel's own `code_intel/synthesis` page:
+
+```markdown
+Introduced in `d6442e3c0` on 2026-03-05: Initial open-source release.
+
+| Commit | Date | Subject | Why |
+|---|---|---|---|
+| `f4cde70ca` | 2026-12-16 | feat(docs): a summarizer hook for module pages that never churns or wipes a summary | And CI runs without a key must not delete the summaries a keyed run wrote. |
+| `92946913f` | 2026-12-16 | feat(docs): `code-intel docs --dry-run / --check`; docs.json stays put when no page… | Full regeneration cannot miss such a page. |
+```
+
+How much the column says depends on how a project writes its commits. On code-intel, 58 of the 90 listed changes
+state a reason, and none has a PR number, because its history is linear. On click 8.1.7, 1 of 57 states a reason
+and 21 have a PR, from their merge commits.
+
+The "Introduced in" line is written only when the history was read back to the first commit. In a shallow clone
+(`git clone --depth`, a CI default) or with more commits than the history limit, the oldest commit read did not add
+the module, so the page says nothing rather than something false.
+
+For one symbol rather than a whole module, `code-intel why <symbol>` follows its current lines through blame and
+`git log -L`.
 
 ## Options
 
@@ -82,6 +117,7 @@ independent of the graph:
 | a symbol at `path:line` | the checkout: the file exists and a definition of that name starts there |
 | a quoted docstring | Python's `ast` reads the same text from the file |
 | a module's file count | `git ls-files` |
+| a commit in a module's history | git: the commit changed a file now in that folder, its message holds the quoted reason, and (for "Introduced in") no earlier commit changed the folder's files |
 | a call-map edge | the graph holds it, and Jedi resolves the call site to the same callee (`--jedi`) |
 | test reach | coverage.py on the subject's own test suite (`--coverage`) |
 
@@ -89,7 +125,16 @@ independent of the graph:
 python eval/docs_facts.py --docs docs/code-intel --src . --db .code-intel/graph.db --jedi
 ```
 
-[Benchmarks](benchmarks.md) has the current results on public repositories.
+[Benchmarks](benchmarks.md) has the current results on public repositories. The history facts need full clones,
+and the benchmark subjects are shallow, so they were measured separately. All verified:
+- code-intel at 90a57f2: 114 of 114;
+- click 8.1.7, a full clone of 1,520 commits: 69 of 69.
+
+```bash
+code-intel build --repo click --db click.db
+code-intel docs --repo click --db click.db --out docs-click
+python eval/docs_facts.py --docs docs-click --src click
+```
 
 ### Test reach is an estimate
 

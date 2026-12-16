@@ -13,6 +13,7 @@ HEAD commit's date, so a CI job that regenerates the pages commits only when the
 from __future__ import annotations
 
 import ast
+import itertools
 import json
 import logging
 import math
@@ -57,6 +58,9 @@ logger = logging.getLogger(__name__)
 
 
 # ── options and results ──────────────────────────────────────────────────────────────────────────
+
+
+HISTORY_ROWS = 5  # latest non-mechanical changes listed per module page
 
 
 @dataclass(frozen=True)
@@ -321,11 +325,31 @@ class Commit:
     date: str  # ISO 8601
     subject: str
     files: tuple[str, ...]
+    body: str = ""  # the message after the subject: where a commit states why it was made
+
+
+@dataclass
+class History:
+    """The commits the pages read, and what is known about them as a whole."""
+
+    commits: list[Commit] = field(default_factory=list)
+    complete: bool = False  # read back to the first commit: the oldest one touching a module is the one that added it
+    prs: dict[str, int] = field(default_factory=dict)  # sha -> PR number from its first-parent merge (`why`'s rule)
+
+
+def _is_shallow(repo_root: Path) -> bool:
+    try:
+        out = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=repo_root, capture_output=True,
+                             text=True, check=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.strip() == "true"
 
 
 def read_git_history(repo_root: Path, max_commits: int, prefix: str = "") -> list[Commit]:
-    """Newest-first commits with the files each touched (merges skipped). Empty when git is unavailable."""
-    fmt = "%x1e%H%x1f%an%x1f%cI%x1f%s"
+    """Newest-first commits with their message bodies and the files each touched (merges skipped). Empty when git is
+    unavailable."""
+    fmt = "%x1e%H%x1f%an%x1f%cI%x1f%s%x1f%b%x1f"  # the body ends with a separator: the file list follows it
     cmd = ["git", "log", "--no-merges", f"--max-count={max_commits}", f"--format={fmt}", "--name-only", "--no-renames"]
     try:
         out = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=True, timeout=120).stdout
@@ -336,12 +360,12 @@ def read_git_history(repo_root: Path, max_commits: int, prefix: str = "") -> lis
         block = block.strip("\n")
         if not block:
             continue
-        head, _, rest = block.partition("\n")
-        parts = head.split("\x1f")
-        if len(parts) != 4:
+        parts = block.split("\x1f")
+        if len(parts) != 6:
             continue
+        sha, author, date, subject, body, rest = parts
         files = tuple(prefix + f for f in rest.splitlines() if f.strip())
-        commits.append(Commit(parts[0], parts[1], parts[2], parts[3], files))
+        commits.append(Commit(sha.strip(), author, date, subject, files, body.strip()))
     return commits
 
 
@@ -603,7 +627,7 @@ def _write_module_page(
     mod: Module,
     idx: _Index,
     sources: _Sources,
-    history: list[Commit],
+    history: History,
     head_date: datetime | None,
     documented: set[str],
     opts: DocsOptions,
@@ -818,32 +842,95 @@ def _write_module_page(
             w.add(f"- {_code(a)} ↔ {_code(b)}: {count} commits together (Jaccard {jac:.2f})")
         w.add("")
 
-    # ── history
-    if history:
-        touching = [c for c in history if any(f in file_paths for f in c.files)]
-        if touching:
-            w.add("## Owners and recent changes", "")
-            weight: dict[str, float] = defaultdict(float)
-            count: Counter[str] = Counter()
-            last: dict[str, str] = {}
-            for c in touching:
-                age = _age_days(c.date, head_date) if head_date else 0.0
-                weight[c.author] += math.pow(0.5, age / 180.0)
-                count[c.author] += 1
-                last.setdefault(c.author, c.date[:10])
-            owners = sorted(weight, key=lambda a: (-weight[a], a))[:3]
-            w.add(
-                "Most active authors (commits, weighted toward the last six months): "
-                + ", ".join(f"{_md(a)} ({count[a]} commits, last {last[a]})" for a in owners)
-                + ".",
-                "",
-            )
-            w.add("| Commit | Date | Subject |", "|---|---|---|")
-            for c in touching[:5]:
-                w.add(f"| {_code(c.sha[:9])} | {c.date[:10]} | {_md(_one_line(c.subject, 90))} |")
-            w.add("")
-            w.facts.append({"t": "count", "key": "commits_touching", "module": mod.path, "value": len(touching)})
+    # ── history: who shaped this module, and why
+    touching = _touching(history, file_paths)
+    if touching:
+        _history_section(w, mod, touching, head_date, history, top=HISTORY_ROWS)
     return w
+
+
+def _pr_of(c: Commit, prs: dict[str, int]) -> int | None:
+    """A squash merge names its PR in the subject ("... (#34)"); otherwise the first-parent merge does."""
+    # The `why` tool's rule, imported rather than copied, so a page and `code-intel why` read a subject alike.
+    from code_intel.advanced.why import _SQUASH_PR
+
+    squash = _SQUASH_PR.search(c.subject)
+    return int(squash.group(1)) if squash else prs.get(c.sha)
+
+
+def _commit_why(c: Commit, prs: dict[str, int]) -> tuple[str, list[str]]:
+    """The first reason a commit's message states, and its PR then issue references. The rules are the `why`
+    tool's, so a page and `code-intel why` agree on a commit."""
+    # Imported here, not at the top: only pages with git history need the `why` module.
+    from code_intel.advanced.why import parse_refs, reasons
+
+    found = reasons(c.subject, c.body, limit=1)
+    pr = _pr_of(c, prs)
+    refs = [r for r in parse_refs(f"{c.subject}\n{c.body}") if r != f"#{pr}"]
+    return (found[0] if found else ""), ([f"PR #{pr}"] if pr else []) + refs
+
+
+def _commit_fact(mod: Module, c: Commit, role: str, reason: str, prs: dict[str, int]) -> dict[str, Any]:
+    return {"t": "history", "module": mod.path, "sha": c.sha, "role": role, "reason": reason, "pr": _pr_of(c, prs)}
+
+
+def _touching(history: History, file_paths: set[str]) -> list[Commit]:
+    return [c for c in history.commits if any(f in file_paths for f in c.files)]
+
+
+def _shown(touching: list[Commit], complete: bool, top: int) -> tuple[Commit | None, list[Commit]]:
+    """The commit that introduced the module (only when the history was read to its start) and the latest ``top``
+    changes that are not mechanical. One function, so the PR lookup and the page show the same commits."""
+    from code_intel.advanced.why import is_mechanical
+
+    first = touching[-1] if complete else None
+    return first, list(itertools.islice((c for c in touching if not is_mechanical(c.subject)), top))
+
+
+def _history_section(
+    w: _PageWriter, mod: Module, touching: list[Commit], head_date: datetime | None, history: History, top: int
+) -> None:
+    """Owners, the commit that introduced the module, and the latest changes with the reasons their messages give.
+
+    Everything printed is a function of the commits that touched the module, so a commit elsewhere in the repository
+    leaves the section byte-identical (decisions/0013). The owner weights do use HEAD's date, but moving it scales
+    every author's weight by the same factor (0.5 ** (days / 180)), so the ranking does not change with it.
+    Mechanical commits are left out of the table, as `code-intel why` folds them.
+    """
+    weight: dict[str, float] = defaultdict(float)
+    count: Counter[str] = Counter()
+    last: dict[str, str] = {}
+    for c in touching:
+        age = _age_days(c.date, head_date) if head_date else 0.0
+        weight[c.author] += math.pow(0.5, age / 180.0)
+        count[c.author] += 1
+        last.setdefault(c.author, c.date[:10])
+    owners = sorted(weight, key=lambda a: (-weight[a], a))[:3]
+    w.add("## Owners and recent changes", "")
+    w.add(
+        "Most active authors (commits, weighted toward the last six months): "
+        + ", ".join(f"{_md(a)} ({count[a]} commits, last {last[a]})" for a in owners)
+        + ".",
+        "",
+    )
+    first, rows = _shown(touching, history.complete, top)
+    if first is not None:  # with a shallow or truncated history the oldest commit read did not add the module
+        reason, refs = _commit_why(first, history.prs)
+        tail = f" ({', '.join(refs)})" if refs else ""
+        w.add(f"Introduced in {_code(first.sha[:9])} on {first.date[:10]}: {_md(_one_line(first.subject, 100))}{tail}.")
+        if reason:
+            w.add(f"> {_md(_one_line(reason, 220))}")
+        w.add("")
+        w.facts.append(_commit_fact(mod, first, "introduced", reason, history.prs))
+    if rows:
+        w.add("| Commit | Date | Subject | Why |", "|---|---|---|---|")
+        for c in rows:
+            reason, refs = _commit_why(c, history.prs)
+            why = "; ".join(x for x in (", ".join(refs), _one_line(reason, 140)) if x)
+            w.add(f"| {_code(c.sha[:9])} | {c.date[:10]} | {_md(_one_line(c.subject, 90))} | {_md(why)} |")
+            w.facts.append(_commit_fact(mod, c, "changed", reason, history.prs))
+        w.add("")
+    w.facts.append({"t": "count", "key": "commits_touching", "module": mod.path, "value": len(touching)})
 
 
 def _call_map(mod: Module, idx: _Index, size: int, w: _PageWriter) -> list[str]:
@@ -1078,6 +1165,18 @@ def select_modules(idx: _Index, opts: DocsOptions) -> list[Module]:
     return sorted(mods, key=lambda m: m.path)
 
 
+def _merge_prs_for_pages(repo_root: Path, history: History, mods: list[Module], own: set[str]) -> dict[str, int]:
+    """PR numbers for every commit the pages will show, in one batch: one ``git name-rev`` for all pages rather than
+    one per page. Only ``repo_root``'s own commits are asked about (a frontend checkout has its own history)."""
+    from code_intel.advanced.why import merge_prs
+
+    shas: set[str] = set()
+    for m in mods:
+        first, rows = _shown(_touching(history, {f.file_path for f in m.files}), history.complete, HISTORY_ROWS)
+        shas.update(c.sha for c in ([first] if first else []) + rows if c.sha in own)
+    return merge_prs(repo_root, sorted(shas)) if shas else {}
+
+
 def generate_docs(
     graph: KnowledgeGraph, repo_root: Path, out_dir: Path, opts: DocsOptions | None = None, summarizer: Summarizer | None = None
 ) -> DocsResult:
@@ -1092,12 +1191,16 @@ def generate_docs(
     sources = _Sources(repo_root, opts.frontend_root)
     idx = _Index(graph, sources)
     head, head_date = _git_head(repo_root) if opts.git else ("", None)
-    history: list[Commit] = []
+    history = History()
+    own: list[Commit] = []
     if opts.git:
-        history = read_git_history(repo_root, opts.max_commits)
+        own = read_git_history(repo_root, opts.max_commits)
+        history.commits = own
+        history.complete = len(own) < opts.max_commits and not _is_shallow(repo_root)
         if opts.frontend_root is not None:
             fe = read_git_history(opts.frontend_root, opts.max_commits, prefix="frontend/")
-            history = sorted(history + fe, key=lambda c: c.date, reverse=True)
+            history.commits = sorted(own + fe, key=lambda c: c.date, reverse=True)
+            history.complete = history.complete and len(fe) < opts.max_commits and not _is_shallow(opts.frontend_root)
 
     manifest_path = out_dir / MANIFEST_NAME
     old_manifest: dict[str, Any] = {}
@@ -1113,6 +1216,8 @@ def generate_docs(
 
     mods = select_modules(idx, opts)
     documented = {m.path for m in mods}
+    if history.commits:
+        history.prs = _merge_prs_for_pages(repo_root, history, mods, {c.sha for c in own})
     pages: list[PageInfo] = []
     writes: dict[str, str] = {}
     for m in mods:

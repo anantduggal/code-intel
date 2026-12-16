@@ -6,6 +6,9 @@ Every page lists its facts in ``docs.json``. This script grades them:
            (``def`` / ``class`` / assignment / TS or Go declaration) starts within the symbol's first lines
   doc      a quoted module docstring: ``ast`` reads the same text from the file
   count    files per module: ``git ls-files`` lists the same number of source files directly in that folder
+  history  a commit in a module's history: it changed a file now directly in that folder, the reason quoted from
+           it is in its message, and nothing before an "introduced" commit changed the folder's files. (Its PR
+           number needs the forge, so it is not graded here; eval/why/ grades the `why` tool's PR numbers.)
   edge     a call drawn in a call map: the graph holds it (with --db), and Jedi resolves the call site to the
            same callee (with --jedi; dev extra)
   coverage how many non-test modules and symbols the pages cover
@@ -100,11 +103,46 @@ def tracked_source_counts(root: Path) -> Counter[str]:
     return counts
 
 
+def tracked_source_files(root: Path) -> dict[str, list[str]]:
+    out = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=True).stdout
+    files: dict[str, list[str]] = defaultdict(list)
+    for rel in out.splitlines():
+        if rel.endswith(SOURCE_EXTENSIONS):
+            files[posixpath.dirname(rel)].append(rel)
+    return files
+
+
+def _git(root: Path, *args: str) -> str | None:
+    proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=root, capture_output=True, text=True,
+                          check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def check_commit(fact: dict, root: Path, folder_files: dict[str, list[str]]) -> tuple[bool, str]:
+    sha, module = fact["sha"], fact["module"]
+    message = _git(root, "show", "-s", "--format=%B", sha)
+    if message is None:
+        return False, "no such commit"
+    changed = (_git(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", sha) or "")
+    if not any(posixpath.dirname(f) == module for f in changed.splitlines()):
+        return False, "the commit changed no file of this folder"
+    reason = (fact.get("reason") or "").removesuffix("...").rstrip(". ")
+    if reason and reason not in " ".join(message.split()):
+        return False, f"its message does not say {reason[:60]!r}"
+    if fact.get("role") == "introduced":
+        parents = (_git(root, "rev-list", "--parents", "-n1", sha) or "").split()[1:]
+        files = folder_files.get(module, [])
+        if parents and files and _git(root, "rev-list", "--no-merges", "-n1", *parents, "--", *files):
+            return False, "an earlier commit changed this folder's files"
+    return True, ""
+
+
 def run(args: argparse.Namespace) -> dict:
     docs = Path(args.docs)
     manifest = json.loads((docs / "docs.json").read_text())
     src = Checkout(Path(args.src))
     tracked = tracked_source_counts(Path(args.src))
+    folder_files = tracked_source_files(Path(args.src))
     graph = None
     if args.db:
         from code_intel.synthesis.module_docs import load_graph
@@ -127,6 +165,8 @@ def run(args: argparse.Namespace) -> dict:
                 ok, why = check_sym(f, src)
             elif t == "doc":
                 ok, why = check_doc(f, src)
+            elif t == "history":
+                ok, why = check_commit(f, Path(args.src), folder_files)
             elif t == "count" and f["key"] == "files" and f["module"] is not None:
                 have = tracked.get(f["module"], 0)
                 ok, why = have == f["value"], f"git ls-files has {have}, page says {f['value']}"
@@ -268,10 +308,10 @@ def main() -> None:
         print(json.dumps(result, indent=2))
         return
     print(f"{result['repo']} @ {str(result['commit'])[:12]}: {result['pages']} pages")
-    for t in ("sym", "doc", "count", "edge"):
+    for t in ("sym", "doc", "count", "history", "edge"):
         if t in result:
             r = result[t]
-            print(f"  {t:6s} {r['verified']}/{r['checked']} verified ({r['accuracy']})")
+            print(f"  {t:7s} {r['verified']}/{r['checked']} verified ({r['accuracy']})")
     for key in ("edge_jedi", "coverage", "test_reach"):
         if key in result:
             print(f"  {key}: {json.dumps(result[key])}")
