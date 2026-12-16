@@ -12,13 +12,20 @@ overall and by call shape:
   super     super().m()          chained   f().m() / T().m()    module     mod.f() (mod imported)
   local     x.m() (anything else with a name receiver)          other      a.b.c.m(), subscripts, ...
 
+Impact recall (as in the impact-recall grader idea from the graph research lane): for every non-test definition
+Jedi says is called, its upstream set (transitive callers, depth <= D, test callers included) in Jedi's call graph
+against the same set over the graph's CALLS edges; micro recall, the share of definitions whose upstream set is
+complete, and recall on affected tests.
+
 Usage (from the repo root; the checkout must be at the sha the graph was built from):
-    uv run --extra dev python eval/jedi_recall.py --db <graph.db> --src <checkout> [--misses out.tsv] [--include-tests]
+    uv run --extra dev python eval/jedi_recall.py --db <graph.db> --src <checkout> [--sites cache.jsonl]
+        [--depth 3] [--misses out.tsv] [--include-tests]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections import Counter, defaultdict
@@ -90,33 +97,22 @@ def _definition_id(spans, line: int, name: str) -> str | None:
     return None
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--db", required=True)
-    ap.add_argument("--src", required=True)
-    ap.add_argument("--include-tests", action="store_true")
-    ap.add_argument("--misses", help="write the missed (caller, callee, site, shape) rows here")
-    args = ap.parse_args()
+def _is_test_path(rel: str) -> bool:
+    parts = rel.split("/")
+    return parts[-1].startswith("test_") or parts[-1] == "conftest.py" or any(p in ("tests", "test") for p in parts[:-1])
 
+
+def _jedi_sites(src: Path, files: list[str]) -> list[dict]:
+    """Every call site in ``files`` with the in-repo definitions Jedi says it reaches (raw, graph-independent)."""
     import jedi
 
     jedi.settings.cache_directory = os.path.join(os.environ.get("TMPDIR", "/tmp"), "code-intel-jedi-cache")
-    src = Path(args.src).resolve()
     paths = [str(src)] + ([str(src / "src")] if (src / "src").is_dir() else [])
     stdlib = [p for p in sys.path if p and "site-packages" not in p]
     project = jedi.Project(path=str(src), sys_path=paths + stdlib, smart_sys_path=False)
-
-    by_file, edges = _load_graph(args.db)
     parser = Parser(PY)
-    truth: dict[tuple[str, str], tuple[str, str]] = {}  # (caller, callee) -> (site, shape)
-    sites = Counter()
-    for rel in sorted(by_file):
-        if not rel.endswith(".py"):
-            continue
-        parts = rel.split("/")
-        is_test = parts[-1].startswith("test_") or parts[-1] == "conftest.py" or any(p in ("tests", "test") for p in parts[:-1])
-        if is_test and not args.include_tests:
-            continue
+    out: list[dict] = []
+    for rel in files:
         try:
             text = (src / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -142,37 +138,105 @@ def main() -> None:
                     found = list(found) + list(script.infer(line, col))
             except Exception:  # noqa: BLE001 - Jedi raises internal errors on unusual code
                 continue
-            target = None
+            defs = []
             for d in found:
                 if d.type not in ("function", "class") or d.module_path is None:
                     continue
                 drel = os.path.relpath(str(d.module_path), str(src))
-                if drel.startswith(".."):
-                    continue
-                target = _definition_id(by_file.get(drel, ()), d.line, d.name)
-                if target:
-                    break
-            if target is None:
-                continue
-            caller = _enclosing(by_file[rel], rel, line)
-            if caller == target:
-                continue  # recursion: the graph records no self-edge
-            shape = _shape(fn)
-            sites[shape] += 1
-            truth.setdefault((caller, target), (f"{rel}:{line}", shape))
+                if not drel.startswith(".."):
+                    defs.append([drel, d.line, d.name])
+            if defs:
+                out.append({"file": rel, "line": line, "shape": _shape(fn), "defs": defs})
+    return out
 
-    hit = {k for k in truth if k in edges}
-    by_shape = Counter(v[1] for v in truth.values())
-    hit_shape = Counter(truth[k][1] for k in hit)
+
+def _upstream(up: dict[str, set[str]], target: str, depth: int) -> set[str]:
+    seen: set[str] = set()
+    frontier = {target}
+    for _ in range(depth):
+        nxt = set()
+        for x in frontier:
+            for y in up.get(x, ()):
+                if y not in seen and y != target:
+                    seen.add(y)
+                    nxt.add(y)
+        frontier = nxt
+    return seen
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--src", required=True)
+    ap.add_argument("--include-tests", action="store_true", help="count call sites in tests for call-site recall")
+    ap.add_argument("--depth", type=int, default=3, help="impact recall: upstream depth (default 3)")
+    ap.add_argument("--sites", help="Jedi sites cache (JSONL): read if it exists, else written; same checkout only")
+    ap.add_argument("--misses", help="write the missed (caller, callee, site, shape) rows here")
+    args = ap.parse_args()
+
+    src = Path(args.src).resolve()
+    by_file, edges = _load_graph(args.db)
+    if args.sites and os.path.exists(args.sites):
+        with open(args.sites, encoding="utf-8") as f:
+            sites = [json.loads(line) for line in f]
+    else:
+        sites = _jedi_sites(src, sorted(r for r in by_file if r.endswith(".py")))
+        if args.sites:
+            tmp = args.sites + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(json.dumps(r) + "\n" for r in sites)
+            os.replace(tmp, args.sites)
+
+    # Truth (caller, callee) pairs; test call sites feed impact (affected tests) always, call-site recall on request
+    truth: dict[tuple[str, str], tuple[str, str, bool]] = {}
+    for r in sites:
+        rel, line = r["file"], r["line"]
+        target = next((t for drel, dline, name in r["defs"]
+                       if (t := _definition_id(by_file.get(drel, ()), dline, name))), None)
+        if target is None or rel not in by_file:
+            continue
+        caller = _enclosing(by_file[rel], rel, line)
+        if caller == target:
+            continue  # recursion: the graph records no self-edge
+        truth.setdefault((caller, target), (f"{rel}:{line}", r["shape"], _is_test_path(rel)))
+
+    graded = {k: v for k, v in truth.items() if args.include_tests or not v[2]}
+    hit = {k for k in graded if k in edges}
+    by_shape = Counter(v[1] for v in graded.values())
+    hit_shape = Counter(graded[k][1] for k in hit)
     print(f"CALLS recall vs Jedi: {args.db}")
-    print(f"  true (caller, callee) pairs {len(truth)}; in graph {len(hit)}; recall {len(hit) / max(len(truth), 1):.3f}; "
-          f"missed {len(truth) - len(hit)}")
+    print(f"  true (caller, callee) pairs {len(graded)}; in graph {len(hit)}; recall {len(hit) / max(len(graded), 1):.3f}; "
+          f"missed {len(graded) - len(hit)}")
     for shape, n in by_shape.most_common():
         print(f"    {shape:10s} {hit_shape[shape]:5d}/{n:<5d} {hit_shape[shape] / n:.3f}")
+
+    # Impact recall: each called non-test definition's upstream set (depth D) in Jedi's call graph vs the graph's
+    up_j: dict[str, set[str]] = defaultdict(set)
+    for caller, target in truth:
+        up_j[target].add(caller)
+    up_g: dict[str, set[str]] = defaultdict(set)
+    for a, b in edges:
+        if a != b:
+            up_g[b].add(a)
+    test_node = lambda nid: _is_test_path(nid.split(":", 1)[0])  # noqa: E731
+    n = tot = got = complete = t_tot = t_got = 0
+    for target in sorted(up_j):
+        if test_node(target):
+            continue
+        want, have = _upstream(up_j, target, args.depth), _upstream(up_g, target, args.depth)
+        n += 1
+        tot += len(want)
+        got += len(want & have)
+        complete += want <= have
+        tests = {x for x in want if test_node(x)}
+        t_tot += len(tests)
+        t_got += len(tests & have)
+    print(f"  impact recall (depth {args.depth}, micro) {got}/{tot} = {got / max(tot, 1):.3f}; targets with complete "
+          f"upstream {complete}/{n} = {complete / max(n, 1):.3f}; affected tests {t_got}/{t_tot} = {t_got / max(t_tot, 1):.3f}")
     if args.misses:
         with open(args.misses, "w", encoding="utf-8") as f:
             f.write("caller\tcallee\tsite\tshape\n")
-            for (caller, target), (site, shape) in sorted(truth.items()):
+            for (caller, target), (site, shape, _) in sorted(graded.items()):
                 if (caller, target) not in edges:
                     f.write(f"{caller}\t{target}\t{site}\t{shape}\n")
 
