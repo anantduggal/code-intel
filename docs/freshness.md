@@ -37,6 +37,8 @@ The result equals a full build of the same tree, column for column. `code-intel 
 
 Why the contract covers every stored column, Layer 2 and uncommitted edits: [decision 0041](decisions/0041-incremental-equals-full-on-every-stored-column.md).
 
+A switch back to a commit built before costs no build: `build --incremental` points CURRENT at the kept revision built for that commit and these inputs, if the working tree is clean ([decision 0043](decisions/0043-a-switch-back-reuses-the-kept-revision.md)).
+
 ## Freshness SLO
 
 ```
