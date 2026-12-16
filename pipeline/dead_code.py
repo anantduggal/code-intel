@@ -28,6 +28,7 @@ from pathlib import Path
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.references import MAX_LINES_PER_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -617,11 +618,16 @@ def _name_read_demotions(
     """
     reads: dict[str, list[tuple[str, int]]] = defaultdict(list)
     files_with_reads: set[str] = set()
+    # the parser keeps at most MAX_LINES_PER_NAME lines per (file, name): a full list may hide a later read in live
+    # code, so reads from a full list are never discounted as "inside dead code"
+    capped: set[tuple[str, str]] = set()
     for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and node.metadata and "name_reads" in node.metadata:
             files_with_reads.add(node.file_path)
             for name, lines in (node.metadata["name_reads"] or {}).items():
                 reads[name].extend((node.file_path, line) for line in lines)
+                if len(lines) >= MAX_LINES_PER_NAME:
+                    capped.add((node.file_path, name))
     not_collected = "name reads not collected for this language"
     if not reads:
         return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}
@@ -667,7 +673,7 @@ def _name_read_demotions(
                 if file_path == node.file_path and start <= line <= end:
                     continue
                 reader = owner[(file_path, line)]
-                if is_dead(reader) or is_dead(class_of.get(reader or "")):
+                if (file_path, bare) not in capped and (is_dead(reader) or is_dead(class_of.get(reader or ""))):
                     continue
                 demoted[nid] = f"name '{bare}' is read at {file_path}:{line} (unresolved)"
                 changed = True

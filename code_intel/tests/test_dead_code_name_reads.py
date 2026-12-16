@@ -136,6 +136,15 @@ def test_a_read_from_a_method_of_a_dead_class_keeps_nothing_alive(tmp_path: Path
     assert "its class LegacyPanel is dead" in evidence
 
 
+def test_a_read_list_at_the_cap_is_never_discounted(tmp_path: Path) -> None:
+    # the parser keeps 8 lines per (file, name); the 9th read here is in live code and must still keep the helper
+    dead_reader = "def _old_report(rows):\n" + "".join(f"    _fmt(rows[{i}])\n" for i in range(8)) + "    return rows\n"
+    source = "def _fmt(row):\n    return str(row)\n\n\n" + dead_reader + "\n\nVALUE = _fmt\n"
+    graph = build_python_graph(tmp_path, {"shop/report.py": source})
+    assert _status(graph, "shop/report.py:_old_report:Function")[0] == "dead"
+    assert _status(graph, "shop/report.py:_fmt:Function")[0] == "alive"
+
+
 def test_definitions_stores_params_and_keywords_are_not_reads() -> None:
     src = (
         "from shop.tax import rate as tax_rate, region\n"
