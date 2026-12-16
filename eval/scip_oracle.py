@@ -306,7 +306,8 @@ def _import_spans(text: str, language: str) -> list[tuple[int, int]]:
     if profile is not None and profile.import_line is not None:
         return [(m.start(), m.end()) for m in profile.import_line.finditer(text)]
     if language in ("rust", ""):
-        for m in re.finditer(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?use\s", text):
+        # the span starts at `use` / `extern crate` (a `pub(crate)` before it is not part of the path)
+        for m in re.finditer(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(use\s|extern\s+crate\s)", text):
             depth, i = 0, m.end()
             while i < len(text):
                 ch = text[i]
@@ -317,7 +318,7 @@ def _import_spans(text: str, language: str) -> list[tuple[int, int]]:
                 elif ch == ";" and depth <= 0:
                     break
                 i += 1
-            spans.append((m.start(), i))
+            spans.append((m.start(1), i))
     return spans
 
 
