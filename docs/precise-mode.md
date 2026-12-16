@@ -18,6 +18,15 @@ scip-java index --output index.scip
 code-intel build --repo . --scip index.scip
 ```
 
+TypeScript is parsed from the `--frontend` repository, so index that one, or each package of a monorepo, after
+installing its dependencies (scip-typescript, Apache-2.0: `npm install -g @sourcegraph/scip-typescript`). An index
+lands where the build mounts the folder it was made in:
+
+```bash
+scip-typescript index --cwd web/packages/core --output core.scip
+code-intel build --repo . --frontend web --scip core.scip      # placed at frontend/packages/core/
+```
+
 The build reports what the index changed and which files it covers (click 8.1.7):
 
 ```text
@@ -32,7 +41,7 @@ For every call site of the index whose caller and callee are both symbols of the
 |---|---|---|
 | the same edge | **confirmed** | `resolution_tier` becomes `scip`, confidence 1.0; the plug-in's tier stays in `tree_sitter_tier` |
 | no edge | **added** | a new `CALLS` edge, tier `scip`, confidence 1.0, `via: scip` |
-| an edge from that site to another symbol of the same name: in Python inferred from a receiver's type (`receiver_method`), in other languages any (in Java, unless the index links another call of that caller to it: see below) | **replaced** | the plug-in's edge is removed |
+| an edge from that site to another symbol of the same name: in Python inferred from a receiver's type (`receiver_method`), in other languages any (in Java and TypeScript, unless the index links another call of that caller to it: see below) | **replaced** | the plug-in's edge is removed |
 | in a Python file, an edge from that site to another symbol of the same name, bound through the file's own imports and definitions (`same_file`, `import_resolved`) | **kept** | the plug-in's edge stays and the index's is not added |
 
 The last row is the one place where the index does not win. In Python, a name bound twice in a file (one of two
@@ -67,6 +76,21 @@ Four rules follow the Java plug-in's graph, which differs from Python's in each:
   before `<Cart>>(` is a type argument, and in `new TypeAdapter<T>() {..}` the name is the anonymous class's
   supertype.
 
+### TypeScript
+
+The TS plug-in writes its graph differently again (decision 0057):
+
+- **One edge per caller and callee, of three types.** The TS plug-in links a call with `CALLS`, a JSX tag with
+  `RENDERS` and a hook with `USES_HOOK`, one edge per pair across the three, at the line where the first call's
+  expression starts. So any call of a pair confirms the pair's edge, of whichever type, even when a chained call
+  (`client` on one line, `.getQueryCache()` on the next) puts the index's name a line below the plug-in's. An added
+  pair gets one `CALLS` edge, without a `sites` count, which the TS plug-in does not write.
+- **Constructors.** `new Cart(1)` reaches the class, where the plug-in links it, though scip-typescript names Cart's
+  constructor when Cart declares one. Calls in a constructor's body belong to the graph's `Cart.constructor`.
+- **Components, hooks and arrow functions.** Components and hooks are callers and callees like functions, and
+  `const useCart = () => ..`, which scip-typescript calls a term, maps to the plug-in's node of that name.
+- **A type name is a call only after `new`.** In `useStore<S extends Store<Cart>>(`, `Store` is a type argument.
+
 Because the overlay runs right after the calls phase, before communities, processes and dead code, every one of
 those, and `callers`, `impact` and `trace`, reads the precise edges.
 
@@ -76,8 +100,12 @@ An index made in an incomplete environment does not fail. It just resolves less.
 indexed without `src` on the import path, scip-python found 484 call edges; with it, 1,720. So the build reports, for
 the languages of the index, how many of the graph's files have a document in it, and names some that do not.
 
-- **No document matches a graph file:** the indexer ran somewhere other than the repository root, so its paths do
-  not line up with the graph's. Run it from the root.
+- **No document matches a graph file:** the indexer ran somewhere other than the repository root (or, for
+  TypeScript, the `--frontend` repository or a folder in it), or on another machine, so its paths do not line up with
+  the graph's. Run it there. The line says where an index landed when that is not the root: `index.scip at
+  frontend/packages/core/`.
+- **A TypeScript monorepo without its dependencies installed:** calls from one package into another resolve only
+  when the workspace's packages are installed (`pnpm install` or the like). Each package's own calls resolve anyway.
 - **A src layout (Python):** tell the indexer where the packages live with a `pyrightconfig.json` at the root:
   `{"extraPaths": ["src"]}`.
 - **Files you expect are missing:** the indexer skipped them (excluded, or a parse error). Its own output says why.
@@ -95,9 +123,9 @@ The index is a snapshot of the code when it was made, and its positions are only
 ## Which indexers
 
 The overlay reads any SCIP index: scip-python, scip-java, scip-typescript, rust-analyzer (`rust-analyzer scip .`).
-Python and Java are measured (below); TypeScript comes next. Until a language is measured, treat its precise edges as
+Python, Java and TypeScript are measured (below). Until a language is measured, treat its precise edges as
 unmeasured: the mapping from index symbols to graph nodes (overloads, constructors) is checked per language, and Java
-needed four rules of its own (above).
+and TypeScript each needed rules of their own (above).
 
 ## How well it works
 
@@ -179,6 +207,39 @@ command's `sample_of_new_pairs`, `--seed 0`), and all 15 of gson's. All are corr
 **What it costs in the build:** on commons-lang the index command took 0.47 s to read the index and 0.48 s for the
 overlay, against 4.6 s for the language phases (one run, on a loaded machine).
 
+### TypeScript
+
+Measured with scip-typescript 0.6.2 on the repositories decision 0050 measured the TS plug-in on, against the same
+TypeScript checker truth tables: a `ts.createProgram` walk resolving every call, `new` and JSX site
+(`eval/oracle/ts_truth.py` describes the table). Like javac for Java, the checker is the one scip-typescript runs, so
+this shows the index's answers reach the graph intact. Each package was indexed in its own folder, with no
+dependencies installed:
+
+```bash
+code-intel build --repo empty --frontend query --db plain/graph.db
+code-intel build --repo empty --frontend query --db precise/graph.db --scip query-core.scip --scip react-query.scip
+uv run python -m eval.oracle.ts_truth --graph precise --truth query.tsv --under packages/query-core/src --under packages/react-query/src
+```
+
+| function-to-function calls, recall / precision | tree-sitter alone | with `--scip` |
+|---|---|---|
+| TanStack query v5.62.0, query-core and react-query (445 calls) | 0.978 / 1.000 | 0.984 / 1.000 |
+| held out: query's vue-query, solid-query, query-persist-client-core (174) | 0.966 / 1.000 | 0.966 / 1.000 |
+| held out: jotai v2.10.0 (81) | 0.926 / 1.000 | 0.938 / 1.000 |
+| zustand v5.0.3 (17) | 1.000 / 1.000 | 1.000 / 1.000 |
+
+The TS plug-in already agrees with the checker almost everywhere (decision 0050), so the index mostly confirms: on
+query-core it confirms 383 of 386 call sites and adds 3 edges, all in the truth (`uv run python eval/precise_mode.py
+index --repo empty --frontend query --scip query-core.scip --out query-core.json`). The 7 calls still missed on query
+are calls of function-valued class fields (`this.#cleanup?.()`, and a `fetch!:` field that retypes an inherited
+method), which the table attributes to the class.
+
+**Checked by reading the source:** all 4 added edges (3 on query, 1 on jotai) are right. Three are calls on callback
+parameters, whose type only inference gives (`newObservers.map((observer) => observer.getCurrentResult())`); one is a
+generic call, `isPromise<Value>(value)`.
+
+**What it costs in the build:** 0.01 to 0.18 s per index for the overlay (the `index` command's `seconds`).
+
 ## Limits
 
 - **Value flow:** a SCIP index records what each name resolves to, not where values go. In `h = f; h()` the index
@@ -194,5 +255,6 @@ overlay, against 4.6 s for the language phases (one run, on a loaded machine).
   the build. Reading it inside the build takes a fraction of a second (below).
 
 Why an overlay, and not the index alone or a type checker inside the build:
-[decision 0055](decisions/0055-precise-mode-scip-overlay.md). Why Java needs rules of its own:
-[decision 0056](decisions/0056-precise-mode-jvm-rules.md).
+[decision 0055](decisions/0055-precise-mode-scip-overlay.md). Why Java and TypeScript need rules of their own:
+[decision 0056](decisions/0056-precise-mode-jvm-rules.md) and
+[decision 0057](decisions/0057-precise-mode-typescript-rules.md).

@@ -24,8 +24,9 @@ def register(cli: click.Group) -> None:
             multiple=True,
             metavar="INDEX",
             type=click.Path(exists=True, dir_okay=False, path_type=Path),
-            help="Precise mode: lay this SCIP index's call edges over the graph (repeatable). Index the repository root "
-            "with scip-python, scip-java, scip-typescript or rust-analyzer first; edges get tier 'scip'.",
+            help="Precise mode: lay this SCIP index's call edges over the graph (repeatable). Index the repository root, "
+            "or the --frontend repository or one of its packages, with scip-python, scip-java, scip-typescript or "
+            "rust-analyzer first; edges get tier 'scip'.",
         )
     )
     original = build.callback
@@ -42,9 +43,11 @@ def register(cli: click.Group) -> None:
 
         repo = Path(kwargs.get("repo") or ".").resolve()
 
-        def overlay(graph, _symtab, _plans):
+        def overlay(graph, _symtab, plans):
+            # each index lands in the repository it was made in: `--frontend`'s is mounted at frontend/
+            mounts = {plan.ctx.root: plan.ctx.mount for plan in plans} or {repo: ""}
             for index in scip_indexes:
-                stats = apply_scip_overlay(graph, index, repo)
+                stats = apply_scip_overlay(graph, index, repo, mounts)
                 click.echo(f"  {stats.summary()}")
             return graph
 
