@@ -21,7 +21,6 @@ EXIT_AMBIGUOUS = 2
 
 def open_graph(db: str) -> Any:
     from code_intel.db import KuzuAdapter
-
     from code_intel.freshness.revisions import resolve_graph
 
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)

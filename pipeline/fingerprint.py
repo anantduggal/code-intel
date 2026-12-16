@@ -265,7 +265,10 @@ def worktree_changed_paths(repo_path: Path | None) -> list[str]:
         return []
     try:
         out = subprocess.run(
-            ["git", "diff", "--name-only", "--no-renames", "HEAD"], cwd=repo_path, capture_output=True, text=True,
+            ["git", "diff", "--name-only", "--no-renames", "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
             check=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -273,9 +276,7 @@ def worktree_changed_paths(repo_path: Path | None) -> list[str]:
     return sorted({line for line in out.splitlines() if line})
 
 
-def merge_worktree_changes(
-    changes: ChangedFileSet, dirty: set[str], keep: Callable[[str], bool], root: Path, in_graph: set[str]
-) -> int:
+def merge_worktree_changes(changes: ChangedFileSet, dirty: set[str], keep: Callable[[str], bool], root: Path, in_graph: set[str]) -> int:
     """Add ``dirty`` paths not already in ``changes``: modified, added or removed by what is on disk and in the graph.
 
     Returns how many paths were added.

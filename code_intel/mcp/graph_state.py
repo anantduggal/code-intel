@@ -84,8 +84,7 @@ class GraphFollower:
             except Exception:
                 if self._state is None:
                     raise
-                logger.warning("Could not load graph revision %s; still serving %s", path, self._state.rev,
-                               exc_info=True)
+                logger.warning("Could not load graph revision %s; still serving %s", path, self._state.rev, exc_info=True)
                 self._key = key  # don't retry this revision on every request
                 return self._state
             if self._state is not None:

@@ -15,8 +15,13 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"
 @click.option("--repo", default=".", show_default=True, help="Repository root")
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (its state directory is read)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
-@click.option("--max-lag", type=float, default=None, metavar="SECONDS",
-              help="Freshness SLO: exit 4 when a commit not yet in the graph has waited longer than this")
+@click.option(
+    "--max-lag",
+    type=float,
+    default=None,
+    metavar="SECONDS",
+    help="Freshness SLO: exit 4 when a commit not yet in the graph has waited longer than this",
+)
 def status(repo: str, db: str, as_json: bool, max_lag: float | None) -> None:
     """Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times."""
     from code_intel.freshness.status import format_status, freshness_status

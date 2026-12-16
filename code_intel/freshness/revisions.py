@@ -28,7 +28,7 @@ import sys
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 CURRENT_FILE = "CURRENT"
@@ -161,7 +161,7 @@ class RevisionStore:
         written by the Layer-2 stage) is copied into CURRENT, so readers and the watcher
         see it without opening the revision.
         """
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         rev = f"{now:%Y%m%dT%H%M%S%fZ}-{(sha or 'nogit')[:12]}"
         record: dict[str, object] = {"rev": rev, "sha": sha, "published_at": now.isoformat()}
         with contextlib.suppress(OSError, ValueError, AttributeError):
@@ -176,7 +176,7 @@ class RevisionStore:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_dir / CURRENT_FILE)
-        return Revision(rev=rev, path=target, sha=sha, published_at=record["published_at"])
+        return Revision(rev=rev, path=target, sha=sha, published_at=str(record["published_at"]))
 
     @staticmethod
     def discard(staging: Path) -> None:
@@ -224,7 +224,7 @@ def _published_key(name: str) -> str:
     return name  # names start with a UTC timestamp, so they sort by publish time
 
 
-def _try_lock(f) -> None:  # noqa: ANN001
+def _try_lock(f) -> None:
     if os.name == "nt":
         import msvcrt
 
@@ -236,7 +236,7 @@ def _try_lock(f) -> None:  # noqa: ANN001
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _unlock(f) -> None:  # noqa: ANN001
+def _unlock(f) -> None:
     with contextlib.suppress(OSError):
         if os.name == "nt":
             import msvcrt

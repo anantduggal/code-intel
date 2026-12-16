@@ -1,5 +1,6 @@
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -40,7 +41,7 @@ def test_delta_matches_full_write(tmp_path, recursive):
     db = KuzuAdapter(tmp_path / "edit.db")
     db.init_db()
     db.bulk_load(old)
-    delta = SimpleNamespace(
+    delta: Any = SimpleNamespace(
         full=False, files_changed=(), nodes_upsert=[new.get_node("a"), new.get_node("e")], nodes_delete=["d"],
         edges_upsert=[e for e in new.iter_edges() if e.target_id == "c"],
         edges_delete=[("b", "c", "USES_TYPE"), ("d", "c", "CALLS")],
@@ -77,7 +78,7 @@ def test_body_only_delta_uses_live_idf_and_untouched_sources(tmp_path, monkeypat
         return original(file_path, roots)
 
     monkeypatch.setattr(text, "resolve_source_path", track)
-    delta = SimpleNamespace(full=False, search_dirty=frozenset({"cart"}))
+    delta: Any = SimpleNamespace(full=False, search_dirty=frozenset({"cart"}))
     write_search_indexes(graph, tmp_path, meta, source_roots=roots, delta=delta)
     assert paths == ["cart.py"]
     patched = BM25Index.load(tmp_path / "bm25_body.json")
@@ -112,7 +113,7 @@ def test_ten_private_revisions_in_one_process(tmp_path):
         db = KuzuAdapter(target)
         db.init_db()
         try:
-            delta = SimpleNamespace(
+            delta: Any = SimpleNamespace(
                 full=False, files_changed=(), nodes_upsert=[graph.get_node("child"), graph.get_node(f"temp{i}")],
                 nodes_delete=[f"temp{i - 1}"], edges_upsert=list(graph.iter_edges()), edges_delete=[],
             )
@@ -138,9 +139,10 @@ def test_two_replaced_endpoints_preserve_relationship_count(tmp_path):
     db.bulk_load(graph)
     for node in graph.iter_nodes():
         node.start_line = 1
-    db.apply_delta(graph, SimpleNamespace(
+    delta: Any = SimpleNamespace(
         full=False, files_changed=(), nodes_upsert=graph.nodes(), nodes_delete=[], edges_upsert=[], edges_delete=[],
-    ))
+    )
+    db.apply_delta(graph, delta)
     assert db.query("MATCH ()-[r:CodeRelation]->() RETURN count(r)") == [[3]]
     assert len(dump(db)[1]) == 3
 

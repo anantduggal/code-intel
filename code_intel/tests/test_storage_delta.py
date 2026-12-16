@@ -78,7 +78,7 @@ def test_base_plus_delta_is_the_new_stored_graph_and_dirty_docs_are_exact(tmp_pa
         assert after.nodes == storage_fingerprint(new).nodes and after.edges == storage_fingerprint(new).edges
 
         # Search documents: regenerating only search_dirty (others kept from the base) == regenerating everything.
-        for gen in (generate_text_representations, lambda g: generate_body_representations(g, {"": root})):
+        for gen in (generate_text_representations, lambda g, root=root: generate_body_representations(g, {"": root})):
             old_docs, new_docs = gen(base), gen(new)
             patched = {k: v for k, v in old_docs.items() if k not in delta.search_delete}
             patched.update({k: new_docs[k] for k in delta.search_dirty if k in new_docs})
@@ -96,6 +96,7 @@ def test_delta_sees_in_place_metadata_changes_and_dirties_both_call_endpoints(tm
     before = storage_fingerprint(base)
     calls = next(e for e in base.iter_edges() if e.type.value == "CALLS")
     target = base.get_node(calls.target_id)
+    assert target is not None
     target.metadata = {**(target.metadata or {}), "dead_reason": "probe"}  # Layer 2 writes metadata in place
     base.remove_edges_of_type(calls.type)  # every CALLS edge goes
     delta, _ = compute_storage_delta(before, base)
@@ -132,6 +133,7 @@ def test_a_same_id_rename_dirties_callers_and_callees(tmp_path: Path) -> None:
     _name, base, _new, _changed, root = next(_replay(tmp_path))
     calls = next(e for e in base.iter_edges() if e.type.value == "CALLS")
     callee = base.get_node(calls.target_id)
+    assert callee is not None
 
     def rename() -> None:
         callee.name = callee.name + "_renamed"

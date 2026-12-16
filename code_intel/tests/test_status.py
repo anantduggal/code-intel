@@ -44,6 +44,7 @@ def test_status_tracks_revision_head_lag_and_updates(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     s = fs.freshness_status(repo.path, state)
     cur = RevisionStore(state).current()
+    assert cur is not None
     assert s["revision"] == cur.rev and s["graph_sha"] == s["head"] == cur.sha
     assert s["commits_behind"] == 0 and s["lag_s"] == 0 and s["layer2"] == "complete" and s["building"] is False
     # The first build is a bootstrap: its lag is the checkout's age, so it is logged but is not an update.

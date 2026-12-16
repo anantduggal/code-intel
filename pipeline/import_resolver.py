@@ -18,8 +18,8 @@ from tree_sitter import Language, Parser
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.symbol_table import SymbolTable
 from pipeline.parse_cache import cached_parse
+from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
 

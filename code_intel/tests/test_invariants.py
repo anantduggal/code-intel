@@ -11,6 +11,13 @@ from pipeline.invariants import check_invariants, diff_layer1, layer2_report, se
 from pipeline.symbol_table import SymbolTable
 
 
+def _get(graph: KnowledgeGraph, node_id: str) -> Node:
+    """``graph.get_node`` for a node the test knows exists."""
+    node = graph.get_node(node_id)
+    assert node is not None, node_id
+    return node
+
+
 def _shop_graph() -> KnowledgeGraph:
     g = KnowledgeGraph()
     g.add_node(Node(id="shop:shop:Folder", name="shop", kind=NodeKind.FOLDER, file_path="shop"))
@@ -150,15 +157,15 @@ def test_strict_is_exact_where_count_bands_are_not() -> None:
     assert _strict(conf, base) == {"strict_missing_edges", "strict_stale_edges", "strict_stored_edges"}
 
     span = _shop_graph()
-    span.get_node("shop/cart.py:total:Function").end_line = 3
+    _get(span, "shop/cart.py:total:Function").end_line = 3
     assert _strict(span, base) == {"strict_missing_nodes", "strict_stale_nodes", "strict_stored_columns"}
 
     attrs = _shop_graph()
-    attrs.get_node("shop/cart.py:total:Function").parameters = "(self, cart)"
+    _get(attrs, "shop/cart.py:total:Function").parameters = "(self, cart)"
     assert _strict(attrs, base) == {"strict_node_attrs", "strict_stored_columns"}
 
     dead = _shop_graph()  # Layer-2 metadata is a stored column too: it fails, and the report says which counts moved
-    dead.get_node("shop/cart.py:total:Function").metadata = {"dead_status": "dead"}
+    _get(dead, "shop/cart.py:total:Function").metadata = {"dead_status": "dead"}
     assert _strict(dead, base) == {"strict_stored_columns"}
     assert layer2_report(dead, base) == {"dead_status:dead": (1, 0)}
 
@@ -167,7 +174,7 @@ def test_strict_compares_every_stored_column() -> None:
     """File.size_bytes / line_count went stale, and the key-attribute comparison never looked at them."""
     base = _shop_graph()
     sized = _shop_graph()
-    node = sized.get_node("shop/cart.py:total:Function")
+    node = _get(sized, "shop/cart.py:total:Function")
     node.size_bytes, node.line_count = 999, 42
     [v] = strict_violations(sized, base)
     assert v.check == "strict_stored_columns" and v.count == 1
@@ -175,10 +182,10 @@ def test_strict_compares_every_stored_column() -> None:
     assert v.examples == ["shop/cart.py:total:Function [size_bytes, line_count]"]
 
     reordered = _shop_graph()  # the database stores metadata as JSON text, so key order is a difference
-    n = reordered.get_node("shop/cart.py:total:Function")
+    n = _get(reordered, "shop/cart.py:total:Function")
     n.metadata = {"b": 1, "a": 2}
     base2 = _shop_graph()
-    base2.get_node("shop/cart.py:total:Function").metadata = {"a": 2, "b": 1}
+    _get(base2, "shop/cart.py:total:Function").metadata = {"a": 2, "b": 1}
     assert _strict(reordered, base2) == {"strict_stored_columns"}
 
 
@@ -222,7 +229,7 @@ def test_check_strict_command(tmp_path) -> None:
     cand.mkdir()
     KnowledgeGraph.serialize(_shop_graph(), SymbolTable(), base / "graph.pickle")
     g = _shop_graph()
-    g.get_node("shop/cart.py:total:Function").parameters = "(cart)"
+    _get(g, "shop/cart.py:total:Function").parameters = "(cart)"
     KnowledgeGraph.serialize(g, SymbolTable(), cand / "graph.pickle")
 
     lenient = CliRunner().invoke(cli, ["check", "--db", str(cand / "graph.db"), "--baseline", str(base / "graph.db")])

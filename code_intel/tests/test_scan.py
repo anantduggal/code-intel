@@ -10,8 +10,8 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.graph_diff import load_graph
 from code_intel.freshness.revisions import resolve_graph
+from code_intel.graph_diff import load_graph
 from pipeline.scan import PathFilter, Scanner, build_scan_context, compile_pattern, read_pattern_file
 
 

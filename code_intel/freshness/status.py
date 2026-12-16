@@ -38,8 +38,16 @@ def commit_time(repo: Path, sha: str) -> float | None:
     return float(out) if out and out.isdigit() else None
 
 
-def record_update(state_dir: Path, repo: Path, rev: str, sha: str, build_s: float, incremental: bool,
-                  published_at: float | None = None, update: bool = True) -> dict[str, Any]:
+def record_update(
+    state_dir: Path,
+    repo: Path,
+    rev: str,
+    sha: str,
+    build_s: float,
+    incremental: bool,
+    published_at: float | None = None,
+    update: bool = True,
+) -> dict[str, Any]:
     """Append one update record (and trim the file to the newest ``KEEP_UPDATES``). Never raises on I/O errors.
 
     ``update`` is False for a bootstrap: the first graph of a state directory. Its lag is the age of the checkout
@@ -163,8 +171,10 @@ def format_status(s: dict[str, Any]) -> str:
     if not s["built"]:
         lines.append(f"graph    none in {s['state_dir']} (run `code-intel build`)")
     else:
-        lines.append(f"graph    revision {s['revision']} (commit {s['graph_sha'][:12]})"
-                     + (f", published {s['published_at']}" if s.get("published_at") else ""))
+        lines.append(
+            f"graph    revision {s['revision']} (commit {s['graph_sha'][:12]})"
+            + (f", published {s['published_at']}" if s.get("published_at") else "")
+        )
     head = s["head"][:12] or "unknown"
     if s["commits_behind"] == 0:
         lines.append(f"repo     HEAD {head}: up to date")
@@ -176,8 +186,10 @@ def format_status(s: dict[str, Any]) -> str:
     lines.append("build    " + {True: "running", False: "idle", None: "unknown"}[s["building"]])
     u = s["updates"]
     if u["count"]:
-        lines.append(f"updates  last {u['count']}: commit → queryable p50 {secs(u['lag_p50_s'])}, p95 {secs(u['lag_p95_s'])}; "
-                     f"build p50 {secs(u['build_p50_s'])}, p95 {secs(u['build_p95_s'])}")
+        lines.append(
+            f"updates  last {u['count']}: commit → queryable p50 {secs(u['lag_p50_s'])}, p95 {secs(u['lag_p95_s'])}; "
+            f"build p50 {secs(u['build_p50_s'])}, p95 {secs(u['build_p95_s'])}"
+        )
     else:
         lines.append("updates  none since the first build (its lag is the checkout's age, so it is not counted)")
     return "\n".join(lines)

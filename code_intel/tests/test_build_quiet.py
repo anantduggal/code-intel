@@ -8,8 +8,7 @@ from code_intel.cli import cli
 
 
 def _build(repo, db, *extra):
-    return CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *extra],
-                              catch_exceptions=False)
+    return CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *extra], catch_exceptions=False)
 
 
 def test_no_embedding_warning_without_credentials(git_repo, tmp_path, monkeypatch) -> None:

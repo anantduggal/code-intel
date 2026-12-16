@@ -24,7 +24,6 @@ _DEFAULT_DB = ".code-intel/graph.db"
 
 def _open(db: str):
     from code_intel.db import KuzuAdapter
-
     from code_intel.freshness.revisions import resolve_graph
 
     path = resolve_graph(db)  # the published revision (or the legacy layout)

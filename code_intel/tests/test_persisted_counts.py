@@ -16,18 +16,17 @@ from code_intel.tests.differential import INITIAL_FILES, Repo, build, load
 def test_normalize_for_storage_matches_bulk_load_rule() -> None:
     g = KnowledgeGraph()
     for name in ("cart", "order"):
-        g.add_node(Node(id=f"shop/{name}.py:{name}:Function", name=name, kind=NodeKind.FUNCTION,
-                        file_path=f"shop/{name}.py"))
+        g.add_node(Node(id=f"shop/{name}.py:{name}:Function", name=name, kind=NodeKind.FUNCTION, file_path=f"shop/{name}.py"))
     a, b = "shop/cart.py:cart:Function", "shop/order.py:order:Function"
     g.add_edge(Edge(a, b, EdgeType.CALLS, 0.5, {"resolution_tier": "global_fuzzy"}))
     g.add_edge(Edge(a, b, EdgeType.CALLS, 0.9, {"resolution_tier": "import_resolved"}))  # duplicate, higher
     g.add_edge(Edge(a, b, EdgeType.CALLS, 0.9, {"resolution_tier": "same_file"}))  # tie: first kept
     g.add_edge(Edge(a, b, EdgeType.USES_TYPE, 0.8))  # other type: kept
     g.add_edge(Edge(a, "external:requests:Module", EdgeType.CALLS, 0.3))  # dangling
-    g.add_node(Node(id="<external>:CouponCode:ExternalModule", name="CouponCode", kind=NodeKind.EXTERNAL_MODULE,
-                    file_path="<external>"))  # referenced by nothing: dropped
-    g.add_node(Node(id="<external>:Money:ExternalModule", name="Money", kind=NodeKind.EXTERNAL_MODULE,
-                    file_path="<external>"))
+    g.add_node(
+        Node(id="<external>:CouponCode:ExternalModule", name="CouponCode", kind=NodeKind.EXTERNAL_MODULE, file_path="<external>")
+    )  # referenced by nothing: dropped
+    g.add_node(Node(id="<external>:Money:ExternalModule", name="Money", kind=NodeKind.EXTERNAL_MODULE, file_path="<external>"))
     g.add_edge(Edge(a, "<external>:Money:ExternalModule", EdgeType.USES_TYPE, 0.7))  # referenced: kept
     assert g.normalize_for_storage() == (1, 2, 1)
     assert g.get_node("<external>:CouponCode:ExternalModule") is None

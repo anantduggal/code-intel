@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +32,10 @@ import uvicorn
 from code_intel.companions.cli import companions
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.explorer.command import register as register_explorer
+from code_intel.extras import has_extra
+from code_intel.freshness.delta import compute_storage_delta, storage_fingerprint
+from code_intel.freshness.revisions import BuildLocked, RevisionStore, resolve_graph
+from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, stage
 from code_intel.scip.cli import register as register_scip
@@ -63,6 +68,7 @@ from pipeline.fingerprint import (
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.name_cascade import changed_definition_names, files_mentioning, graph_definition_names
+from pipeline.parse_cache import with_parse_session
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
 from pipeline.references import collect_name_reads
@@ -74,11 +80,6 @@ from pipeline.ts_parser import parse_ts_repo
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
-from code_intel.extras import has_extra
-from code_intel.freshness.delta import compute_storage_delta, storage_fingerprint
-from code_intel.freshness.revisions import BuildLocked, RevisionStore, resolve_graph
-from code_intel.freshness.status import record_update
-from pipeline.parse_cache import with_parse_session
 from search.build import default_source_roots, write_search_indexes
 from search.embeddings import build_embedding_index, embeddings_configured
 from search.text_repr import generate_text_representations
@@ -162,7 +163,7 @@ def _backfill_cross_references(store: IntentStore, enrichment_state: EnrichmentS
 
 
 def _changed_by_full_build_languages(
-    repo_path: Path, old_sha: str, new_sha: str, scan: ScanContext, dirty: set[str] = frozenset()
+    repo_path: Path, old_sha: str, new_sha: str, scan: ScanContext, dirty: AbstractSet[str] = frozenset()
 ) -> list[str]:
     """Changed root-repo files (committed or ``dirty``) owned by a language plug-in other than python/typescript."""
     from pipeline.languages import load_plugins
@@ -295,7 +296,9 @@ def _published_is_current(
     from code_intel.repo_config import ConfigError
 
     stage("read_cache")
-    manifest = BuildManifest.load(published) if published is not None else None  # None: nothing built yet
+    if published is None:  # nothing built yet
+        return False
+    manifest = BuildManifest.load(published)
     if manifest is None:
         return False
     try:

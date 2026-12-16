@@ -10,6 +10,13 @@ from pipeline.invariants import check_invariants
 from pipeline.structure_sync import sync_file_structure
 
 
+def _get(graph: KnowledgeGraph, node_id: str) -> Node:
+    """``graph.get_node`` for a node the test knows exists."""
+    node = graph.get_node(node_id)
+    assert node is not None, node_id
+    return node
+
+
 def _folder(path: str) -> Node:
     return Node(id=f"{path}:{path.rsplit('/', 1)[-1]}:Folder", name=path.rsplit("/", 1)[-1], kind=NodeKind.FOLDER,
                 file_path=path)
@@ -49,7 +56,7 @@ def test_new_folder_deleted_file_and_scope() -> None:
     graph.add_edge(Edge(_folder("frontend").id, _folder("frontend/src").id, EdgeType.CONTAINS))
     # pricing.py deleted, invoice/render.py added in a new folder.
     walk = _walk("shop/cart/cart.py", "shop/invoice/render.py")
-    walk.get_node("shop/cart/cart.py:cart.py:File").line_count = 57  # the file grew; the walk reads it from disk
+    _get(walk, "shop/cart/cart.py:cart.py:File").line_count = 57  # the file grew; the walk reads it from disk
     graph.remove_nodes_for_files({"shop/products/pricing.py"})
 
     stats = sync_file_structure(graph, walk, in_scope=_in_backend_tree)

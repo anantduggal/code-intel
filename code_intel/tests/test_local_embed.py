@@ -10,6 +10,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -240,7 +241,7 @@ def test_an_incremental_build_renders_and_embeds_only_the_dirty_records(tmp_path
     edited = (root / "shop" / "cart.py").read_text().replace("return total * 0.9", "return round(total * 0.9, 2)")
     root, index_dir, graph = build_shop_repo(tmp_path, extra_files={"shop/cart.py": edited})
     second = _embedder()
-    delta = SimpleNamespace(full=False, search_dirty=frozenset({"shop/cart.py:apply_discount:Function"}))
+    delta: Any = SimpleNamespace(full=False, search_dirty=frozenset({"shop/cart.py:apply_discount:Function"}))
     write_search_indexes(graph, index_dir, generate_text_representations(graph), source_roots={"": root},
                          delta=delta, embedder=second)
     manifest = json.loads((index_dir / MANIFEST_FILE).read_text())

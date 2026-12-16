@@ -230,7 +230,7 @@ def test_non_source_commit_refreshes_file_rows(replay: list[StepResult]) -> None
 
 
 def _is_layer2_id(node_id: str) -> bool:
-    return node_id.endswith(":Community") or node_id.endswith(":Process")
+    return node_id.endswith((":Community", ":Process"))
 
 
 def _search_drift(replay, keep) -> list:
