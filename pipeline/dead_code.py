@@ -16,6 +16,7 @@ Detection passes:
 
 from __future__ import annotations
 
+import ast
 import logging
 import os
 import re
@@ -653,7 +654,16 @@ def _name_read_demotions(
         return min(inside)[1] if inside else None
 
     wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
-    owner = {(f, ln): enclosing(f, ln) for name in wanted & reads.keys() for f, ln in reads[name]}
+    prefix_keys = sorted(k for k in reads if k.endswith("*"))  # getattr(x, "do_" + cmd) is stored as "do_*"
+    owner = {(f, ln): enclosing(f, ln) for name in (wanted & reads.keys()) | set(prefix_keys) for f, ln in reads[name]}
+
+    def sites(bare: str) -> list[tuple[str, int, str]]:
+        """Reads that may reach *bare*: of the name itself, then of every getattr prefix it starts with."""
+        out = [(f, ln, bare) for f, ln in sorted(reads.get(bare, ()))]
+        for key in prefix_keys:
+            if bare.startswith(key[:-1]) and bare != key[:-1]:
+                out.extend((f, ln, key) for f, ln in sorted(reads[key]))
+        return out
 
     demoted: dict[str, str] = {}
 
@@ -669,13 +679,17 @@ def _name_read_demotions(
             node = symbol_by_id[nid]
             bare = node.name.rsplit(".", 1)[-1]
             start, end = node.start_line or 0, node.end_line or node.start_line or 0
-            for file_path, line in sorted(reads.get(bare, ())):
+            for file_path, line, key in sites(bare):
                 if file_path == node.file_path and start <= line <= end:
                     continue
                 reader = owner[(file_path, line)]
-                if (file_path, bare) not in capped and (is_dead(reader) or is_dead(class_of.get(reader or ""))):
+                if (file_path, key) not in capped and (is_dead(reader) or is_dead(class_of.get(reader or ""))):
                     continue
-                demoted[nid] = f"name '{bare}' is read at {file_path}:{line} (unresolved)"
+                demoted[nid] = (
+                    f"name '{bare}' is read at {file_path}:{line} (unresolved)"
+                    if key == bare
+                    else f"names starting '{key[:-1]}' are looked up by getattr at {file_path}:{line}"
+                )
                 changed = True
                 break
         for nid in sorted(dead_candidates - demoted.keys()):
@@ -695,7 +709,7 @@ def _name_read_demotions(
             continue
         start, end = node.start_line or 0, node.end_line or node.start_line or 0
         bare = node.name.rsplit(".", 1)[-1]
-        others = [(f, ln) for f, ln in sorted(reads.get(bare, ())) if not (f == node.file_path and start <= ln <= end)]
+        others = [(f, ln) for f, ln, _ in sites(bare) if not (f == node.file_path and start <= ln <= end)]
         if others:
             f, ln = others[0]
             reader = owner[(f, ln)]
@@ -1168,6 +1182,83 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
     return roots
 
 
+_REGISTER_CALLS = frozenset({"append", "add", "register", "setdefault", "update", "insert", "extend", "appendleft"})
+
+
+def _stores_a_parameter(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True when *fn*, or a function nested in it, stores one of the parameters in a container: the body of a
+    registering decorator (`REGISTRY[name] = fn`, `HOOKS.append(fn)`, `setattr(ns, name, fn)`)."""
+    params: set[str] = set()
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            a = node.args
+            params.update(x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs])
+            params.update(x.arg for x in (a.vararg, a.kwarg) if x is not None)
+
+    def is_param(expr: ast.expr | None) -> bool:
+        return isinstance(expr, ast.Name) and expr.id in params
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign) and is_param(node.value):
+            if any(isinstance(t, ast.Subscript) for t in node.targets):
+                return True
+        elif isinstance(node, ast.Call):
+            f = node.func
+            args = [*node.args, *(k.value for k in node.keywords)]
+            if isinstance(f, ast.Attribute) and f.attr in _REGISTER_CALLS and any(is_param(x) for x in args):
+                return True
+            if isinstance(f, ast.Name) and f.id == "setattr" and len(node.args) == 3 and is_param(node.args[2]):
+                return True
+    return False
+
+
+def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
+    """Symbols decorated by an in-repo decorator (or decorator factory) that stores what it decorates in a registry.
+
+    Why: `@register_invariant` / `@_register("first")` put the function in a dict or list that is read by iterating
+    it, so no call or name read ever reaches the function. main 81a8c9a confirmed such functions dead (found by
+    running code-intel on code-intel; planted registry_decorator controls 3/3 on click, rich and code-intel).
+    Matching is by the decorator's bare name, which errs toward alive.
+    """
+    users: dict[str, list[str]] = defaultdict(list)
+    for nid, node in symbol_by_id.items():
+        for dec in node.decorators or ():
+            head = dec.lstrip("@").split("(", 1)[0].strip().rsplit(".", 1)[-1]
+            if head.isidentifier():
+                users[head].append(nid)
+    if not users:
+        return {}
+    candidates: dict[str, list[Node]] = defaultdict(list)
+    for node in symbol_by_id.values():
+        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.file_path.endswith(".py"):
+            if node.name.rsplit(".", 1)[-1] in users and node.start_line:
+                candidates[node.file_path].append(node)
+    registrars: dict[str, str] = {}
+    for file_path, nodes in candidates.items():
+        try:
+            tree = ast.parse((repo_path / file_path).read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        defs = {
+            (d.name, d.lineno): d
+            for d in ast.walk(tree)
+            if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for node in nodes:
+            bare = node.name.rsplit(".", 1)[-1]
+            # the node's start line may be its first decorator's line; the def is within a few lines of it
+            fn = next((defs[(bare, ln)] for ln in range(node.start_line, node.start_line + 20) if (bare, ln) in defs), None)
+            if fn is not None and _stores_a_parameter(fn):
+                registrars.setdefault(bare, f"{file_path}:{node.start_line}")
+    roots: dict[str, str] = {}
+    for head, where in registrars.items():
+        for nid in users[head]:
+            roots[nid] = f"alive_registered: @{head} stores it in a registry ({where})"
+    if roots:
+        logger.info("Registry decorators: %d symbols registered by %d in-repo decorators", len(roots), len(registrars))
+    return roots
+
+
 def _export_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[str, str]:
     """Symbols a module explicitly exports: ``__all__`` entries and ``import X as X`` re-exports (PEP 484)."""
     roots: dict[str, str] = {}
@@ -1428,6 +1519,8 @@ def detect_dead_code(
 
     # 3a'. Whitelists: configured globs, stdlib protocol methods, asv benchmarks
     for nid, reason in _whitelist_roots(graph, symbol_by_id, repo_path).items():
+        alive_reasons.setdefault(nid, reason)
+    for nid, reason in _registry_decorator_roots(symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
 
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks)
