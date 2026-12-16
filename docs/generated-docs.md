@@ -65,7 +65,8 @@ The output is deterministic for a given commit:
 
 Regenerating everything, instead of only the modules a diff touched, is deliberate. A page cites its callers and
 callees, so a change in one module can make a page elsewhere wrong: remove a call, and the caller's page is stale.
-Full regeneration cannot miss such a page. It reads the graph the build already wrote, and parses nothing again.
+Full regeneration cannot miss such a page. It reads the graph the build already wrote, and parses nothing again. [Decision 0013](decisions/0013-generated-docs-regenerate-fully.md)
+has the alternatives and the evidence.
 
 Languages whose calls are not traced yet (`calls_traced: false`, [decision 0006](decisions/0006-calls-traced-below-l3.md))
 get no test reach, call map or dead code on their pages. Their public API comes from the plug-in's visibility.

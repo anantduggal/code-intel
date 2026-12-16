@@ -1,8 +1,14 @@
 # Design decisions
 
 One short record per design decision that shapes code-intel: the problem, what was chosen, what lost and why, and
-the measurement behind it. A record changes only by a new record that supersedes it, so the reasoning stays
-readable later.
+the measurement behind it. A record changes only by a new record that refines, extends or supersedes it. The
+old record's **Status** line then names its successor, and its body stays as it was, so the reasoning at the time
+stays readable.
+
+A change that makes a design decision adds a record. Take the next unused number in its block (see
+[Numbering](#numbering)), and keep the six parts that `code_intel/tests/test_docs_site.py` checks: a status, the
+context, the decision, the alternatives and why they lost, the evidence (numbers with the commit and the command
+that produced them), and the consequences.
 
 | # | Decision | Status |
 |---|---|---|
@@ -15,6 +21,7 @@ readable later.
 | [0007](0007-dead-code-bars-and-the-deletion-oracle.md) | Dead code graded by a deletion oracle against pre-registered bars | Accepted (bars); in progress (oracles) |
 | [0008](0008-deterministic-outputs.md) | One input, one output: deterministic tool answers and generated docs | Accepted |
 | [0012](0012-dead-code-roots-before-dead-code.md) | A language joins dead code when its roots are modelled, not when its calls are traced | Accepted |
+| [0013](0013-generated-docs-regenerate-fully.md) | Generated docs regenerate fully; only pages that differ are written | Accepted |
 
 Each record has five parts:
 - **Context**: the problem and the evidence that it mattered.
@@ -25,3 +32,9 @@ Each record has five parts:
 
 Numbers quoted from a commit were measured when that commit landed. [Benchmarks](../benchmarks.md) has the current
 ones.
+
+## Numbering
+
+Work that runs in parallel takes record numbers from its own block, so two changes written at the same
+time never pick the same number. Records are listed in number order. Gaps are numbers not used yet, and a number
+says nothing about when its decision was made.
