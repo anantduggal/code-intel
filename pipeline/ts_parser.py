@@ -27,6 +27,10 @@ _TS_GRAMMAR_EXTENSIONS = frozenset({".ts", ".mts", ".cts"})
 TSX_LANGUAGE = Language(language_tsx())
 TS_LANGUAGE = Language(language_typescript())
 
+# The last parse of each file in this process (graph path -> (source bytes, tree)): the call tracer reuses a tree
+# whose source is unchanged instead of parsing the file again.
+PARSED: dict[str, tuple[bytes, Any]] = {}
+
 # ALL_CAPS constant name regex (same as Python parser)
 _CONSTANT_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
 
@@ -492,6 +496,7 @@ def parse_ts_repo(
             tree = ts_parser_obj.parse(source)
         else:
             tree = tsx_parser.parse(source)
+        PARSED[file_path] = (source, tree)
 
         # A parse error drops only the top-level statement it sits in (an ERROR node), not the file: the grammar
         # fails on some valid TS (newline-separated call signatures in type literals), which used to hide whole

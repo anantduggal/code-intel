@@ -895,6 +895,9 @@ def _patch_unresolved_targets(
         # Look up by symbol name in suffix index (stem matches file names)
         # Then probe for symbol node within those files
         resolved_id = _resolve_symbol_by_name(symbol_name, suffix_index, name_index, graph)
+        # The TS call tracer re-resolves these sites through the file's imports and drops a name match it disagrees
+        # with (pipeline/languages/ts_calls.py).
+        edge.metadata = {**(edge.metadata or {}), "placeholder_name": symbol_name}
         if resolved_id:
             edge.target_id = resolved_id
             resolved += 1

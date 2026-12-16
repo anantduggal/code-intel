@@ -1,8 +1,5 @@
-"""TypeScript and JavaScript: an adapter over the existing TS walker, parser and import resolver.
-
-Calls inside function bodies are not traced yet: the CALLS edges come from imports (tier import_resolved),
-wrappers and data-fetch hooks.
-"""
+"""TypeScript and JavaScript: the TS walker, parser and import resolver, plus the in-body call tracer
+(pipeline/languages/ts_calls.py: binding table, export table, declared-type receivers)."""
 
 from __future__ import annotations
 
@@ -45,4 +42,12 @@ class TypeScriptPlugin(BaseLanguagePlugin):
         ctx.log("Resolving TypeScript imports...")
         graph = resolve_ts_imports(graph, symtab, ctx.root)
         ctx.log(f"Resolved TS imports, {graph.edge_count} total edges")
+        return graph
+
+    def trace_calls(self, graph, symtab, ctx):
+        from pipeline.languages.ts_calls import trace_ts_calls
+
+        ctx.log("Tracing TypeScript calls...")
+        stats = trace_ts_calls(graph, ctx.root)
+        ctx.log(f"Traced {stats.get('edges', 0)} TS call edges")
         return graph

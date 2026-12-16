@@ -478,9 +478,13 @@ def _try_incremental_build(
         graph = trace_calls(graph, symbol_table, repo_path, changed_files=all_py_reprocess)
         graph = collect_name_reads(graph, repo_path, changed_files=all_py_reprocess)
     if run_ts_stages and frontend_root:
-        _log("Re-resolving TypeScript imports...")
+        _log("Re-resolving TypeScript imports and calls...")
         stage("resolve_imports")
         graph = resolve_ts_imports(graph, symbol_table, frontend_root, changed_files=all_ts_reprocess)
+        from pipeline.languages.ts_calls import trace_ts_calls
+
+        stage("ts_trace_calls")  # its own mark, so --profile shows the tracer's cost apart from Python's
+        trace_ts_calls(graph, frontend_root, changed_files=all_ts_reprocess)
 
     # Step 17: Scoped analysis stages — only run when files changed (Bug 1 fix)
     if total_changed > 0:

@@ -167,7 +167,6 @@ def test_imported_symbols_link_files_to_definitions(built) -> None:
     assert ("Shop", "Widget") in renders, _dump(graph)
 
 
-@pytest.mark.xfail(strict=True, reason="TS/JS in-body call tracing is not implemented yet (DESIGN C7a)")
 def test_function_level_calls(built) -> None:
     _, graph = built
     calls = _calls(graph)
@@ -195,7 +194,8 @@ def test_check_passes_on_a_js_site_full_and_incremental(tmp_path: Path) -> None:
     assert runner.invoke(cli, ["build", "--repo", str(site), "--frontend", str(site), "--db", str(db)]).exit_code == 0
     g = load_graph(db.parent)
     calls = [e for e in g.iter_edges() if str(e.type) == "CALLS"]
-    assert calls and all(e.metadata.get("resolution_tier") == "import_resolved" for e in calls), calls
+    assert calls and all(e.metadata.get("resolution_tier") in ("import_resolved", "same_file", "receiver_method") for e in calls), calls
+    assert any(e.source_id.endswith(":Function") for e in calls)  # function -> function, not only File -> symbol
     res = runner.invoke(cli, ["check", "--db", str(db)])
     assert res.exit_code == 0, res.output
     assert "0 violations" in res.output
