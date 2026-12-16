@@ -13,6 +13,9 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
     defaults.
   - Every parameter style is written as `{name}` (`<int:id>`, `:id`, `[id]`, `(?P<id>…)`), so frontend calls and
     backend routes can be matched; the declared form stays in `raw_path`.
+  - An optional part of an Express-style path serves two shapes, with and without it: Express 5
+    `/user/:id{/:op}` gives `/user/{id}/{op}` and `/user/{id}`, and `/search/:query?` gives `/search/{query}`
+    and `/search`.
   - A Django `re_path` regex is read with Python's own regex parser. An optional group or an alternation serves
     more than one URL shape, so `^items/(?:(?P<page>\d+)/)?$` gives two Endpoints, `/items/{page}/` and
     `/items/` (at most four shapes per route). Varying parts that are not named groups become `{param}`. A
@@ -39,6 +42,9 @@ counts only when it resolves outside the repository, so a project's own `BaseCom
 | `alembic` | none | `upgrade` / `downgrade` in revision files, `env.py` hooks |
 | `model-libraries` | none | Pydantic validators and serializers, SQLAlchemy `validates` / event listeners, Marshmallow hooks, Strawberry / Graphene resolvers |
 | `python-core` | none | `@property`, signal handlers |
+| `express` | Express, Hono, Koa Router and Fastify apps and routers, found by their factory call (`express()`, `Router()`, `new Hono()`, `Fastify()`) or a parameter typed as one. Verb calls, `route(path).get()` chains, `use(prefix, router)` and `register(plugin, { prefix })` mounts across files, and installer functions (`require("./routes")(app)`). A router that nothing visibly mounts is marked `prefix_dynamic` | Route handlers and the middleware passed to `use` and to routes |
+| `nestjs` | `@Controller` classes and their `@Get` / `@Post` / ... / `@All` / `@Sse` methods. Paths are literals, constants or string enum members, here or imported. The app's `setGlobalPrefix`, with its `exclude` list, applies to the controllers under the same nearest `package.json` | Providers, controllers, modules, resolvers, gateways and filters; their decorated methods (schedules, events, message patterns, GraphQL fields) and the lifecycle and interface methods Nest calls (`onModuleInit`, `canActivate`, ...) |
+| `nextjs` | Pages router (`pages/`, `pages/api/` serves any method) and app router (`page` serves GET, `route` serves the verbs it exports). Route groups, parallel-route slots, private folders and intercepting routes add no path. An app counts when its directory has a `next.config.*` or a `next` dependency | Page and route exports, `getServerSideProps` / `generateMetadata` and the other data and metadata exports, `middleware`, `instrumentation`, `"use server"` actions |
 | `config` | Route decorators from `.code-intel.toml` | Decorators and names from `.code-intel.toml` |
 
 You can configure your own conventions in `.code-intel.toml`. With no config the `config` plug-in adds nothing.
@@ -59,12 +65,21 @@ path_arg = 0                      # or: path_kw = "path"
 
 The `pyproject.toml` [dead-code allowlist](configuration.md#dead-code-allowlist) works alongside these.
 
+TypeScript and JavaScript plug-ins read the files a build indexes with `--frontend`. Not read yet: NestJS
+`RouterModule` trees and versioning, a Next.js `basePath`, and routes whose paths are built at run time (a loop over
+controller objects, for example).
+
 Routes are scored against hand-listed routes of public apps at pinned tags with `eval/score_routes.py`, using the
-truth files in `eval/labels/routes/`:
+truth files in `eval/labels/routes/` (each file's header names the app, its tag and how it was built):
 
 ```bash
 code-intel build --repo <clone> --db <out>/graph.db
 python eval/score_routes.py --graph <out> --repo <clone> --truth eval/labels/routes/<app>.tsv [--under backend/]
+
+# a TypeScript / JavaScript app
+code-intel build --repo <clone> --frontend <clone> --db <out>/graph.db
+python eval/score_routes.py --graph <out> --repo <clone> --frontend <clone> --truth eval/labels/routes/<app>.tsv \
+    --under frontend/
 ```
 
 Each plug-in's time is logged under `pipeline.frameworks.stage`. A failing plug-in is logged and skipped; it never

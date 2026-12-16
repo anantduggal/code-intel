@@ -1,0 +1,70 @@
+# expressjs/express tag v5.1.0 (cd7d4397c398a3f3ecadeaf9ef6ac1377bd414c4), built with --repo <clone> --frontend <clone>,
+# scored --under frontend/examples/
+# Hand-listed from examples/*/ (each example is its own app, served at /). The examples import Express by path
+# (require('../..')). Not listed, because their routes are computed at run time: mvc (lib/boot.js builds them from
+# controller exports), route-map (app.map over an object), resource (app.resource), and static-files (static
+# middleware only). An optional part serves two shapes, both listed: route-separation '/user/:id{/:op}',
+# search '/search/:query?' (Express 5's path syntax rejects the '?', but the example declares it).
+# Handlers are inline functions or `exports.x = function` members, which have no graph symbol: handler "-".
+method	path	handler
+GET	/	-
+GET	/restricted	-
+GET	/logout	-
+GET	/login	-
+POST	/login	-
+GET	/	-
+GET	/fail	-
+GET	/	-
+GET	/api/v1	-
+GET	/api/v1/users	-
+GET	/api/v2	-
+GET	/api/v2/users	-
+GET	/	-
+GET	/middleware	-
+GET	/middleware-locals	-
+GET	/	-
+GET	/Readme.md	-
+GET	/	-
+GET	/users	-
+ANY	/user/{id}/{op}	-
+ANY	/user/{id}	-
+GET	/user/{id}	-
+GET	/user/{id}/view	-
+GET	/user/{id}/edit	-
+PUT	/user/{id}/edit	-
+GET	/posts	-
+GET	/	-
+GET	/	-
+GET	/	-
+GET	/search/{query}	-
+GET	/search	-
+GET	/client.js	-
+GET	/api/users	-
+GET	/api/repos	-
+GET	/api/user/{name}/repos	-
+GET	/	-
+GET	/404	-
+GET	/403	-
+GET	/500	-
+GET	/	-
+GET	/{sub}	-
+GET	/	-
+GET	/user/{user}	-
+GET	/users/{from}-{to}	-
+GET	/	-
+GET	/	-
+GET	/	-
+GET	/files/{file}	-
+GET	/	-
+GET	/next	-
+GET	/	-
+GET	/user/{id}	-
+GET	/user/{id}/edit	-
+DELETE	/user/{id}	-
+GET	/	-
+GET	/users	-
+GET	/	-
+GET	/forget	-
+POST	/	-
+GET	/	-
+GET	/	-

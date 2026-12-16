@@ -1,0 +1,364 @@
+"""Framework plug-ins for TypeScript / JavaScript (pipeline/frameworks: Express, NestJS, Next.js).
+
+Each test builds a small shop-domain site through ``code-intel build --repo SITE --frontend SITE`` (the real CLI,
+so the frontend root reaches the framework stage the way a user's build passes it) and reads the graph back.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("tree_sitter_typescript")
+
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph_diff import load_graph
+from pipeline.frameworks import routes
+
+_GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+
+
+def _build(tmp_path: Path, files: dict[str, str]):
+    site = tmp_path / "site"
+    for rel, text in files.items():
+        p = site / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=site, check=True)
+    subprocess.run([*_GIT, "add", "-A"], cwd=site, check=True)
+    subprocess.run([*_GIT, "commit", "-q", "-m", "init"], cwd=site, check=True)
+    db = tmp_path / "out" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(site), "--frontend", str(site), "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    return load_graph(db.parent)
+
+
+def _routes(graph) -> dict[tuple[str, str], set[str]]:
+    handlers: dict[str, set[str]] = {}
+    for e in graph.iter_edges():
+        if e.type == EdgeType.ROUTES_TO:
+            handlers.setdefault(e.source_id, set()).add(e.target_id)
+    return {tuple(n.name.split(" ", 1)): handlers.get(n.id, set())
+            for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT}
+
+
+def _status(graph, node_id: str) -> tuple[str | None, str]:
+    m = graph.get_node(node_id).metadata or {}
+    return m.get("dead_status"), m.get("alive_reason") or ""
+
+
+F = "frontend/"
+
+EXPRESS = {
+    "package.json": '{"dependencies": {"express": "5.1.0"}}',
+    "src/server.ts": """
+        import express from "express";
+        import orders from "./routes/orders";
+        import { requireUser } from "./auth";
+        const app = express();
+        app.use(requireUser);
+        app.use("/api/orders", orders);
+        app.get("/health", health);
+        if (app.get("env") === "dev") { app.set("trust proxy", 1); }
+        require("./routes/cart")(app);
+        function health(req, res) { res.send("ok"); }
+        export default app;
+    """,
+    "src/auth.ts": "export function requireUser(req, res, next) { next(); }\n",
+    "src/routes/orders.ts": """
+        import { Router } from "express";
+        import * as handlers from "../handlers";
+        const router = Router();
+        router.get("/", handlers.listOrders);
+        router.get("/:orderId(\\\\d+)", handlers.getOrder);
+        router.route("/:orderId/items").get(handlers.listItems).post(handlers.addItem);
+        export default router;
+    """,
+    "src/handlers.ts": """
+        export function listOrders(req, res) {}
+        export function getOrder(req, res) {}
+        export function listItems(req, res) {}
+        export function addItem(req, res) {}
+        export function neverRouted() {}
+    """,
+    "src/routes/cart.js": """
+        module.exports = function (app) {
+          app.delete("/cart/:itemId", removeItem);
+        };
+        function removeItem(req, res) {}
+    """,
+    "src/routes/stray.ts": """
+        import express from "express";
+        export const stray = express.Router();
+        stray.post("/refunds", (req, res) => {});
+    """,
+}
+
+
+def test_express_routes_compose_mounts_across_files(tmp_path: Path) -> None:
+    graph = _build(tmp_path, EXPRESS)
+    got = _routes(graph)
+    h = f"{F}src/handlers.ts"
+    assert got[("GET", "/api/orders")] == {f"{h}:listOrders:Function"}  # router.get("/") under "/api/orders"
+    assert got[("GET", "/api/orders/{orderId}")] == {f"{h}:getOrder:Function"}  # ":orderId(\\d+)"
+    assert got[("GET", "/api/orders/{orderId}/items")] == {f"{h}:listItems:Function"}
+    assert got[("POST", "/api/orders/{orderId}/items")] == {f"{h}:addItem:Function"}
+    assert got[("GET", "/health")] == {f"{F}src/server.ts:health:Function"}
+    assert got[("DELETE", "/cart/{itemId}")] == {f"{F}src/routes/cart.js:removeItem:Function"}  # installer
+    assert ("GET", "/env") not in got  # app.get("env") reads a setting
+    stray = graph.get_node("endpoint:POST:/refunds")  # a Router() nothing visibly mounts
+    assert stray.metadata["prefix_dynamic"] is True and stray.metadata["framework"] == "express"
+    assert graph.get_node("endpoint:GET:/health").metadata.get("prefix_dynamic") is None
+    # handlers and middleware are alive; an unrouted export is not kept alive by the framework
+    assert _status(graph, f"{h}:getOrder:Function")[0] == "alive"
+    assert "middleware" in _status(graph, f"{F}src/auth.ts:requireUser:Function")[1]
+    assert "alive_framework" not in _status(graph, f"{h}:neverRouted:Function")[1]
+
+
+NEST = {
+    "package.json": '{"dependencies": {"@nestjs/core": "11.0.0", "@nestjs/common": "11.0.0"}}',
+    "src/main.ts": """
+        import { NestFactory } from "@nestjs/core";
+        import { AppModule } from "./app.module";
+        async function bootstrap() {
+          const app = await NestFactory.create(AppModule);
+          app.setGlobalPrefix("api");
+          await app.listen(3000);
+        }
+        bootstrap();
+    """,
+    "src/app.module.ts": """
+        import { Module } from "@nestjs/common";
+        import { OrdersController } from "./orders.controller";
+        import { OrdersService } from "./orders.service";
+        @Module({ controllers: [OrdersController], providers: [OrdersService] })
+        export class AppModule {}
+    """,
+    "src/orders.controller.ts": """
+        import { Body, Controller, Delete, Get, Param, Post } from "@nestjs/common";
+        import { OrdersService } from "./orders.service";
+        @Controller({ path: "orders" })
+        export class OrdersController {
+          constructor(private readonly orders: OrdersService) {}
+          @Get()
+          list() { return this.orders.all(); }
+          @Get(":id")
+          get(@Param("id") id: string) { return this.orders.one(id); }
+          @Post()
+          create(@Body() body: unknown) { return body; }
+          @Delete([":id", ":id/cancel"])
+          cancel(@Param("id") id: string) { return id; }
+          private helper() { return 1; }
+        }
+    """,
+    "src/orders.service.ts": """
+        import { Injectable, OnModuleInit } from "@nestjs/common";
+        @Injectable()
+        export class OrdersService implements OnModuleInit {
+          onModuleInit() {}
+          all() { return []; }
+          one(id: string) { return id; }
+        }
+    """,
+}
+
+
+def test_nest_controllers_global_prefix_and_container_roots(tmp_path: Path) -> None:
+    graph = _build(tmp_path, NEST)
+    got = {k: v for k, v in _routes(graph).items()}
+    c = f"{F}src/orders.controller.ts:OrdersController"
+    assert got[("GET", "/api/orders")] == {f"{c}.list:Method"}
+    assert got[("GET", "/api/orders/{id}")] == {f"{c}.get:Method"}
+    assert got[("POST", "/api/orders")] == {f"{c}.create:Method"}
+    assert got[("DELETE", "/api/orders/{id}")] == got[("DELETE", "/api/orders/{id}/cancel")] == {f"{c}.cancel:Method"}
+    s = f"{F}src/orders.service.ts:OrdersService"
+    assert "@Injectable class" in _status(graph, f"{s}:Class")[1]
+    assert "onModuleInit" in _status(graph, f"{s}.onModuleInit:Method")[1]
+    assert "@Module class" in _status(graph, f"{F}src/app.module.ts:AppModule:Class")[1]
+
+
+NEXT = {
+    "package.json": '{"dependencies": {"next": "15.3.0", "react": "19.0.0"}}',
+    "pages/index.tsx": "export default function Home() { return <main />; }\n",
+    "pages/products/[slug].tsx": """
+        export async function getServerSideProps() { return { props: {} }; }
+        export default function Product() { return <main />; }
+    """,
+    "pages/api/stock/[...sku].ts": "export default function stock(req, res) { res.json({}); }\n",
+    "pages/_app.tsx": "export default function ShopApp({ Component }) { return <Component />; }\n",
+    "app/(shop)/cart/page.tsx": """
+        export async function generateMetadata() { return {}; }
+        export default function CartPage() { return <div />; }
+    """,
+    "app/@modal/(.)cart/page.tsx": "export default function CartModal() { return <div />; }\n",
+    "app/_lib/format.ts": "export function money(n: number) { return String(n); }\n",
+    "app/api/orders/[orderId]/route.ts": """
+        export async function GET(req: Request) { return Response.json({}); }
+        export const DELETE = async (req: Request) => new Response(null);
+        export function helper() { return 1; }
+    """,
+    "app/actions.ts": """
+        "use server";
+        export async function placeOrder(form: FormData) { return form; }
+    """,
+}
+
+
+def test_next_pages_and_app_router(tmp_path: Path) -> None:
+    graph = _build(tmp_path, NEXT)
+    got = _routes(graph)
+    assert got[("GET", "/")] == {f"{F}pages/index.tsx:Home:Component"}
+    assert got[("GET", "/products/{slug}")] == {f"{F}pages/products/[slug].tsx:Product:Component"}
+    assert got[("ANY", "/api/stock/{sku}")] == {f"{F}pages/api/stock/[...sku].ts:stock:Function"}
+    assert got[("GET", "/cart")] == {f"{F}app/(shop)/cart/page.tsx:CartPage:Component"}  # group: no segment
+    r = f"{F}app/api/orders/[orderId]/route.ts"
+    assert got[("GET", "/api/orders/{orderId}")] == {f"{r}:GET:Function"}
+    assert got[("DELETE", "/api/orders/{orderId}")] == {f"{r}:DELETE:Function"}
+    paths = {p for _m, p in got}
+    assert not any("_app" in p or "_lib" in p or "modal" in p or "(" in p for p in paths)  # special, private, @slot
+    assert len([k for k in got if k[1] == "/cart"]) == 1  # the intercepting (.)cart page is not a second route
+    assert "getServerSideProps" in _status(graph, f"{F}pages/products/[slug].tsx:getServerSideProps:Function")[1]
+    assert "generateMetadata" in _status(graph, f"{F}app/(shop)/cart/page.tsx:generateMetadata:Function")[1]
+    assert "server action" in _status(graph, f"{F}app/actions.ts:placeOrder:Function")[1]
+    assert "alive_framework" not in _status(graph, f"{r}:helper:Function")[1]
+
+
+def test_without_a_next_config_or_dependency_pages_are_just_folders(tmp_path: Path) -> None:
+    files = {k: v for k, v in NEXT.items() if k != "package.json"}
+    graph = _build(tmp_path, files)
+    assert not [n for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT]
+
+
+def test_nest_global_prefix_belongs_to_the_app_that_sets_it(tmp_path: Path) -> None:
+    files = {
+        "package.json": '{"name": "samples"}',
+        "shop/package.json": '{"name": "shop", "dependencies": {"@nestjs/core": "11.0.0"}}',
+        "shop/src/main.ts": NEST["src/main.ts"],
+        "shop/src/orders.controller.ts": """
+            import { Controller, Get, Sse } from "@nestjs/common";
+            @Controller("orders")
+            export class OrdersController {
+              @Get() list() { return []; }
+              @Sse("events") events() { return null; }
+            }
+            @Controller()
+            export class RootController { @Get() index() { return "shop"; } }
+        """,
+        "admin/package.json": '{"name": "admin", "dependencies": {"@nestjs/core": "11.0.0"}}',
+        "admin/src/users.controller.ts": """
+            import { Controller, Get } from "@nestjs/common";
+            @Controller("users")
+            export class UsersController { @Get() list() { return []; } }
+        """,
+    }
+    got = _routes(_build(tmp_path, files))
+    assert set(got) == {("GET", "/api/orders"), ("GET", "/api/orders/events"), ("GET", "/api"), ("GET", "/users")}
+
+
+def test_nest_enum_paths_prefix_exclusions_and_unreadable_paths(tmp_path: Path) -> None:
+    files = {
+        "package.json": '{"name": "shop", "dependencies": {"@nestjs/core": "11.0.0"}}',
+        "src/constants.ts": """
+            export enum RouteKey { Orders = "orders", Users = "users" }
+            export const excludePaths = ["/.well-known/shop", "/favicon.ico"] as const;
+        """,
+        "src/main.ts": """
+            import { NestFactory } from "@nestjs/core";
+            import { RequestMethod } from "@nestjs/common";
+            import { excludePaths } from "./constants";
+            async function bootstrap(app: any) {
+              app.setGlobalPrefix("api", { exclude: [...excludePaths, { path: "health", method: RequestMethod.GET }] });
+            }
+        """,
+        "src/orders.controller.ts": """
+            import { Controller, Get, Post } from "@nestjs/common";
+            import { RouteKey } from "./constants";
+            import * as paths from "./paths";
+            @Controller(RouteKey.Orders)
+            export class OrdersController {
+              @Get(paths.RECENT) recent() { return []; }
+              @Post() create() { return {}; }
+            }
+        """,
+        "src/paths.ts": 'export const RECENT = "recent";\n',
+        "src/misc.controller.ts": """
+            import { Controller, Get, Post } from "@nestjs/common";
+            @Controller()
+            export class MiscController {
+              @Get(".well-known/shop") wellKnown() { return {}; }
+              @Get("health") health() { return "ok"; }
+              @Post("health") ping() { return "ok"; }
+              @Get(computedPath()) unreadable() { return 1; }
+            }
+            function computedPath() { return "x"; }
+        """,
+        "src/dynamic.controller.ts": """
+            import { Controller, Get } from "@nestjs/common";
+            @Controller(process.env.PREFIX)
+            export class DynamicController { @Get("status") status() { return 1; } }
+        """,
+    }
+    graph = _build(tmp_path, files)
+    got = set(_routes(graph))
+    assert got == {
+        ("GET", "/api/orders/recent"), ("POST", "/api/orders"),  # enum member + namespace-imported constant
+        ("GET", "/.well-known/shop"),  # excluded from the prefix by the spread constant
+        ("GET", "/health"), ("POST", "/api/health"),  # { path, method } excludes only that method
+        ("GET", "/status"),  # controller path unreadable: method path only, flagged
+    }  # @Get(computedPath()) has no readable path: no route
+    assert graph.get_node("endpoint:GET:/status").metadata["prefix_dynamic"] is True
+
+
+def test_express_imported_by_path_from_its_own_package(tmp_path: Path) -> None:
+    files = {  # a package's own examples import it by path, as Express's examples do
+        "package.json": '{"name": "express", "main": "index.js"}',
+        "index.js": "module.exports = require('./lib/express');\n",
+        "lib/express.js": "module.exports = function createApplication() {};\n",
+        "examples/shop/index.js": """
+            var express = require('../..');
+            var app = module.exports = express();
+            var orders = express.Router();
+            orders.get('/:id{.:format}', function (req, res) {});
+            app.use('/orders', orders);
+            app.get('/search/:query?', function (req, res) {});
+        """,
+    }
+    got = _routes(_build(tmp_path, files))
+    assert set(got) == {("GET", "/orders/{id}.{format}"), ("GET", "/orders/{id}"),
+                        ("GET", "/search/{query}"), ("GET", "/search")}  # each optional part: with and without
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("/user/:id{/:op}", ["/user/:id/:op", "/user/:id"]),  # Express 5 optional group
+        ("/a{/b{/c}}", ["/a/b/c", "/a/b", "/a"]),  # nested
+        ("/search/:query?", ["/search/:query", "/search"]),  # Express 4 / Koa optional parameter
+        ("/u/:id{[0-9]+}", ["/u/:id{[0-9]+}"]),  # Hono parameter pattern: not optional
+        ("/plain/:id", ["/plain/:id"]),
+    ],
+)
+def test_colon_forms(raw: str, want: list[str]) -> None:
+    assert routes.colon_forms(raw) == want
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("/orders/:id", "/orders/{id}"),
+        ("/orders/:id?", "/orders/{id}"),
+        ("/orders/:id(\\d+)/items", "/orders/{id}/items"),  # Express parameter pattern
+        ("/users/:id{[0-9]+}", "/users/{id}"),  # Hono parameter pattern
+        ("/orders{/:id}", "/orders/{id}"),  # Express 5 optional segment
+        ("/files/*path", "/files/{path}"),  # Express 5 named splat
+        ("*", "/{param}"),
+    ],
+)
+def test_colon_style_paths(raw: str, want: str) -> None:
+    assert routes.canonical(raw, "colon") == want

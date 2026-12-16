@@ -1,0 +1,43 @@
+# vercel/next-learn commit bb2558441a6673ab76c89914c25018bffa27a2ba, built with --repo <clone> --frontend <clone>,
+# scored --under frontend/
+# Hand-listed: 14 Next.js apps (each directory with a package.json depending on next and a pages/ or app/ tree).
+# Pages router: every file under pages/ except _app / _document / _error is a GET page; pages/api/* serves any
+# method (ANY). App router: page.tsx is a GET page, route.ts serves the verbs it exports; a (group) adds no segment.
+# Handler = the default export (pages) or the exported verb function (route.ts). "-" where the graph has no symbol
+# for it: anonymous `export default (req, res) => ...` API handlers, and three starter index pages it does not index.
+method	path	handler
+GET	/	frontend/basics/api-routes-starter/pages/index.js:Home:Component
+GET	/posts/{id}	frontend/basics/api-routes-starter/pages/posts/[id].js:Post:Component
+GET	/	-
+GET	/posts/first-post	frontend/basics/assets-metadata-css-starter/pages/posts/first-post.js:FirstPost:Component
+GET	/	frontend/basics/basics-final/pages/index.js:Home:Component
+GET	/posts/{id}	frontend/basics/basics-final/pages/posts/[id].js:Post:Component
+ANY	/api/hello	-
+GET	/	frontend/basics/data-fetching-starter/pages/index.js:Home:Component
+GET	/posts/first-post	frontend/basics/data-fetching-starter/pages/posts/first-post.js:FirstPost:Component
+GET	/	frontend/basics/demo/pages/index.js:Home:Component
+GET	/posts/{id}	frontend/basics/demo/pages/posts/[id].js:Post:Component
+ANY	/api/hello	-
+GET	/	frontend/basics/dynamic-routes-starter/pages/index.js:Home:Component
+GET	/posts/first-post	frontend/basics/dynamic-routes-starter/pages/posts/first-post.js:FirstPost:Component
+GET	/	frontend/basics/dynamic-routes-step-1/pages/index.js:Home:Component
+GET	/posts/{id}	frontend/basics/dynamic-routes-step-1/pages/posts/[id].js:Post:Component
+GET	/	-
+GET	/	-
+GET	/	frontend/basics/typescript-final/pages/index.tsx:Home:Component
+GET	/posts/{id}	frontend/basics/typescript-final/pages/posts/[id].tsx:Post:Component
+ANY	/api/hello	-
+GET	/	frontend/dashboard/final-example/app/page.tsx:Page:Component
+GET	/dashboard	frontend/dashboard/final-example/app/dashboard/(overview)/page.tsx:Page:Component
+GET	/dashboard/customers	frontend/dashboard/final-example/app/dashboard/customers/page.tsx:Page:Component
+GET	/dashboard/invoices	frontend/dashboard/final-example/app/dashboard/invoices/page.tsx:Page:Component
+GET	/dashboard/invoices/create	frontend/dashboard/final-example/app/dashboard/invoices/create/page.tsx:Page:Component
+GET	/dashboard/invoices/{id}/edit	frontend/dashboard/final-example/app/dashboard/invoices/[id]/edit/page.tsx:Page:Component
+GET	/login	frontend/dashboard/final-example/app/login/page.tsx:LoginPage:Component
+GET	/query	frontend/dashboard/final-example/app/query/route.ts:GET:Function
+GET	/seed	frontend/dashboard/final-example/app/seed/route.ts:GET:Function
+GET	/	frontend/dashboard/starter-example/app/page.tsx:Page:Component
+GET	/query	frontend/dashboard/starter-example/app/query/route.ts:GET:Function
+GET	/seed	frontend/dashboard/starter-example/app/seed/route.ts:GET:Function
+GET	/	frontend/seo/pages/index.js:Start:Component
+GET	/	frontend/seo/demo/pages/index.js:Start:Component

@@ -3,7 +3,10 @@
 
 Usage (from the repo root, after ``code-intel build --repo <ROOT> --db <OUT>/graph.db``, ROOT the pinned clone):
     uv run --python 3.12 python eval/score_routes.py --graph <OUT> --repo <ROOT> --truth eval/labels/routes/<app>.tsv \
-        [--under <graph path prefix the label file names>]
+        [--under <graph path prefix the label file names>] [--frontend <ROOT>]
+
+A TypeScript / JavaScript app is built with ``--frontend <ROOT>`` too (its files sit under ``frontend/`` in the
+graph); pass the same ``--frontend`` here.
 
 The framework plug-ins run again over the built graph, so every route declaration counts once (the graph merges
 declarations of the same method and path into one Endpoint node). A truth row matches an extracted route with the
@@ -33,11 +36,12 @@ def truth_rows(path: Path) -> list[dict[str, str]]:
     return list(csv.DictReader(lines, delimiter="\t"))
 
 
-def extract(graph_path: Path, repo: Path, under: str = "") -> list[dict[str, str]]:
+def extract(graph_path: Path, repo: Path, under: str = "", frontend: Path | None = None) -> list[dict[str, str]]:
     pickle = graph_path / "graph.pickle" if graph_path.is_dir() else graph_path
     graph, _ = KnowledgeGraph.deserialize(pickle)
     sections = repo_sections(repo)
-    ctx = FrameworkCtx(graph, [("", repo)], config=sections)
+    roots = [("", repo)] + ([("frontend/", frontend)] if frontend is not None else [])
+    ctx = FrameworkCtx(graph, roots, config=sections)
     out = []
     for plugin in load_frameworks(sections):
         for hit in plugin.endpoints(ctx):
@@ -85,12 +89,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--graph", required=True, type=Path, help="graph.pickle or the directory holding it")
     ap.add_argument("--repo", required=True, type=Path, help="the --repo path the graph was built from")
+    ap.add_argument("--frontend", type=Path, help="the --frontend path the graph was built with (TS/JS apps)")
     ap.add_argument("--truth", required=True, type=Path, action="append", help="label TSV (repeatable)")
     ap.add_argument("--under", default="", help="only routes declared under this graph path prefix")
     ap.add_argument("--lenient", action="store_true", help="an extracted ANY route matches any method")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
-    hits = extract(args.graph, args.repo.resolve(), args.under)
+    hits = extract(args.graph, args.repo.resolve(), args.under, args.frontend.resolve() if args.frontend else None)
     truth = [row for t in args.truth for row in truth_rows(t)]
     result = {"strict": score(truth, hits, False), "lenient": score(truth, hits, True)}
     if args.json:

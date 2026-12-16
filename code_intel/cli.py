@@ -492,7 +492,7 @@ def _try_incremental_build(
             graph = map_api_clients(graph, frontend_root)
         _log("Re-detecting entry points...")
         stage("entry_points")
-        graph = detect_entry_points(graph, repo_path, changed_files=all_changed_paths)
+        graph = detect_entry_points(graph, repo_path, changed_files=all_changed_paths, frontend_root=frontend_root)
 
         _log("Running scoped analysis stages...")
         # Cascade files lost all their outgoing edges above (remove_edges_for_sources), so
@@ -766,7 +766,7 @@ def build(
     # ── Entry points (Phase 17+18) ──
     _log("Detecting entry points...")
     stage("entry_points")
-    graph = detect_entry_points(graph, repo_path)
+    graph = detect_entry_points(graph, repo_path, frontend_root=frontend_root)
 
     # -- API client mapping (v1.2 Phase 40) --
     if frontend_root and frontend_root.exists():

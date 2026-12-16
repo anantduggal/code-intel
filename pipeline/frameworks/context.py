@@ -19,7 +19,11 @@ from code_intel.models import Node
 
 logger = logging.getLogger(__name__)
 
-SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT})
+# Component / Hook: the TypeScript parser's kinds for React function components and hooks (a Next.js page's
+# default export is a Component). Python graphs have neither, so their plug-ins see the same symbols as before.
+SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT, NodeKind.COMPONENT,
+                          NodeKind.HOOK})
+_TS_PLAIN = (".ts", ".mts", ".cts")  # parsed with the TypeScript grammar; .tsx / .js / .jsx with TSX (JSX allowed)
 
 # Extension -> language id, for languages whose plug-in may not be installed (a framework rule can still name them).
 _EXT_LANG: dict[str, str] = {
@@ -101,7 +105,9 @@ class FrameworkCtx:
         key = (graph_path, language)
         if key not in self._trees:
             src = self.source(graph_path)
-            parser = _parser(language)
+            # "<T>x" is a type assertion in .ts and a JSX element in .tsx: each file gets the grammar it is written in
+            plain = language == "typescript" and graph_path.endswith(_TS_PLAIN)
+            parser = _parser("typescript-plain" if plain else language)
             tree = parser.parse(src) if src is not None and parser is not None else None
             self._trees[key] = tree
         return self._trees[key]
@@ -284,6 +290,88 @@ class FrameworkCtx:
             for p in self._py_modules.get(package, ())
         )
 
+    # -- TypeScript / JavaScript modules -------------------------------------------------------------------
+
+    @cached_property
+    def _ts_imports(self) -> dict[tuple[str, str], str]:
+        """(importing file, specifier as written) -> imported file, from the TS import resolver's IMPORTS edges."""
+        out: dict[tuple[str, str], str] = {}
+        for edge in self.graph.iter_edges():
+            if edge.type != EdgeType.IMPORTS:
+                continue
+            spec = (edge.metadata or {}).get("source_specifier")
+            if not spec:
+                continue
+            src, dst = self.graph.get_node(edge.source_id), self.graph.get_node(edge.target_id)
+            if src is not None and dst is not None and dst.kind == NodeKind.FILE:
+                out.setdefault((src.file_path, spec), dst.file_path)
+        return out
+
+    def ts_module_file(self, specifier: str, near: str) -> str | None:
+        """The graph path a TS/JS import or ``require`` specifier in *near* names, or None (a package, unresolved).
+
+        The import resolver's answer when it recorded one (tsconfig paths, workspaces); else a relative specifier
+        tried with the usual extensions and ``index`` files, as Node and bundlers do.
+        """
+        hit = self._ts_imports.get((near, specifier))
+        if hit is not None:
+            return hit
+        if not specifier.startswith("."):
+            return None
+        base = PurePosixPath(near).parent
+        for part in PurePosixPath(specifier).parts:
+            base = base.parent if part == ".." else base if part == "." else base / part
+        stem = str(base)
+        known = self._file_set
+        if stem in known:
+            return stem
+        for suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"):
+            for cand in (stem + suffix, f"{stem}/index{suffix}" if stem != "." else f"index{suffix}"):
+                if cand in known:
+                    return cand
+        if stem.endswith((".js", ".mjs", ".cjs")):  # "./orders.js" written for a .ts source (NodeNext)
+            for suffix in (".ts", ".mts", ".cts", ".tsx"):
+                cand = stem.rsplit(".", 1)[0] + suffix
+                if cand in known:
+                    return cand
+        return None
+
+    @cached_property
+    def _file_set(self) -> frozenset[str]:
+        return frozenset(self.file_paths)
+
+    def ts_package_of(self, specifier: str, near: str) -> str | None:
+        """The npm package an import specifier names: the bare name (``express``, ``@koa/router`` from
+        ``@koa/router/lib/x``), or, for a relative specifier, the ``name`` in the ``package.json`` nearest above the
+        file it resolves to (a package's own examples import it by path: ``require("../..")``)."""
+        if not specifier.startswith("."):
+            parts = specifier.split("/")
+            return "/".join(parts[:2]) if specifier.startswith("@") else parts[0]
+        target = self.ts_module_file(specifier, near)
+        if target is None:
+            return None
+        found = self._nearest_package(target)
+        return found[1] if found is not None else None
+
+    def ts_package_dir(self, graph_path: str) -> str:
+        """Graph directory of the nearest ``package.json`` above a file ("" when there is none): its app."""
+        found = self._nearest_package(graph_path)
+        return found[0] if found is not None else ""
+
+    def _nearest_package(self, graph_path: str) -> tuple[str, str] | None:
+        """(graph directory, package name) of the nearest named ``package.json`` above a file."""
+        cache = self.__dict__.setdefault("_pkg_names", {})
+        d = PurePosixPath(graph_path).parent
+        while True:
+            key = str(d)
+            if key not in cache:
+                cache[key] = _package_name(self.abs_path(f"{key}/package.json" if key != "." else "package.json"))
+            if cache[key] is not None:
+                return key, cache[key]
+            if key in (".", "") or d.parent == d:
+                return None
+            d = d.parent
+
     # -- Python modules ------------------------------------------------------------------------------------
 
     @cached_property
@@ -334,6 +422,18 @@ class FrameworkCtx:
         return ".".join([*pkg, *([module] if module else [])])
 
 
+def _package_name(path: Path | None) -> str | None:
+    import json
+
+    try:
+        if path is None or not path.is_file():
+            return None
+        name = json.loads(path.read_text(encoding="utf-8")).get("name")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return name if isinstance(name, str) else None
+
+
 def local_name(node: Node) -> str:
     """The middle part of a symbol id ``<file>:<local>:<Kind>``."""
     head, _, _kind = node.id.rpartition(":")
@@ -351,6 +451,7 @@ def _parser(language: str):
     module = {
         "python": ("tree_sitter_python", "language"),
         "typescript": ("tree_sitter_typescript", "language_tsx"),
+        "typescript-plain": ("tree_sitter_typescript", "language_typescript"),
         "go": ("tree_sitter_go", "language"),
     }.get(language)
     if module is not None:
