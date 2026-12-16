@@ -185,7 +185,7 @@ def _step_non_source_added(repo: Repo) -> None:
 
 
 def _step_non_source_edited(repo: Repo) -> None:
-    """File size and line count of a non-source file change; no Python file does (Codex 01:13)."""
+    """File size and line count of a non-source file change: no Python file changes, yet a full build re-counts both."""
     repo.write(_WORKFLOW, "name: tests\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n")
 
 

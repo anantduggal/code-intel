@@ -221,7 +221,7 @@ def test_one_file_steps_patch_the_database(replay: list[StepResult]) -> None:
 
 
 def test_non_source_commit_refreshes_file_rows(replay: list[StepResult]) -> None:
-    """Codex 01:13: a commit touching no Python file left File.size_bytes / line_count stale."""
+    """A commit touching no Python file left File.size_bytes / line_count stale (found replaying real history)."""
     step = next(s for s in replay if s.name == "non_source_edited")
     full = next(n for n in step.full.iter_nodes() if n.file_path == ".github/workflows/tests.yaml" and n.kind.value == "File")
     inc = next(n for n in step.incremental.iter_nodes() if n.file_path == ".github/workflows/tests.yaml" and n.kind.value == "File")

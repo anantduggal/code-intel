@@ -620,7 +620,7 @@ def _try_incremental_build(
     stage("serialize")
     new_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
 
-    # The database: patch the private copy of the base with the exact row delta (CONTRACT 2). apply_delta falls
+    # The database: patch the private copy of the base with the exact row delta (StorageDelta). apply_delta falls
     # back to drop + bulk_load itself when the delta is broad (COPY into empty tables is ~10x faster per batch than
     # many deletes), and a None delta (no seeded copy) always rewrites.
     stage("delta")

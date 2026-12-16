@@ -116,7 +116,7 @@ def _patched_equals_full(base, root, mutate) -> StorageDelta:
 
 
 def test_a_changed_method_span_dirties_its_class(tmp_path: Path) -> None:
-    """Codex's CONTRACT 2 amendment: a class's body record skips its methods' lines."""
+    """A class's body record skips its methods' lines, so a method edit does not re-index the whole class."""
     _name, base, _new, _changed, root = next(_replay(tmp_path))
     method = next(n for n in base.iter_nodes() if n.kind.value == "Method" and "." in n.id.rsplit(":", 2)[1])
     owner = f"{method.file_path}:{method.id.rsplit(':', 2)[1].rsplit('.', 1)[0]}:Class"
@@ -128,7 +128,7 @@ def test_a_changed_method_span_dirties_its_class(tmp_path: Path) -> None:
 
 
 def test_a_same_id_rename_dirties_callers_and_callees(tmp_path: Path) -> None:
-    """Codex's CONTRACT 2 amendment: headers name the top callers and callees, even when no edge changed."""
+    """Search headers name the top callers and callees, so they change when a neighbour does, even with no edge changed."""
     _name, base, _new, _changed, root = next(_replay(tmp_path))
     calls = next(e for e in base.iter_edges() if e.type.value == "CALLS")
     callee = base.get_node(calls.target_id)
