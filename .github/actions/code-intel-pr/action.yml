@@ -1,0 +1,104 @@
+name: code-intel PR report
+description: >-
+  Builds the code graph for a pull request (incrementally, over a cached base graph when one exists) and posts one
+  sticky comment: changed symbols, blast radius by tier, callers outside the diff, dead code added, hubs touched and
+  the tests to run. Edits the same comment on every push. On a push to the default branch it refreshes the cached
+  base graph instead.
+
+inputs:
+  install:
+    description: pip requirement for code-intel ("." inside the code-intel repository itself)
+    default: "code-intel @ git+https://github.com/anantduggal/code-intel@main"
+  python-version:
+    description: Python for code-intel (3.11-3.13)
+    default: "3.12"
+  build-args:
+    description: Extra `code-intel build` arguments (e.g. --exclude 'vendor/' or --config path)
+    default: ""
+  fail-on:
+    description: >-
+      Space-separated checks that fail the job: removed-referenced, will-break-outside, new-dead, untested-hub
+    default: ""
+  github-token:
+    description: Token that may comment on the pull request
+    default: ${{ github.token }}
+  graph-dir:
+    description: Where the graph lives (cached between runs)
+    default: .code-intel
+
+outputs:
+  comment-file:
+    description: The rendered comment (markdown)
+    value: ${{ steps.report.outputs.comment-file }}
+  build-mode:
+    description: incremental | full
+    value: ${{ steps.build.outputs.mode }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install code-intel
+      shell: bash
+      run: python -m pip install --quiet "${{ inputs.install }}"
+
+    - name: Check out the pull request head (not the merge commit)
+      if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+      shell: bash
+      run: |
+        head="${{ github.event.pull_request.head.sha }}"
+        if [ "$(git rev-parse HEAD)" != "$head" ]; then
+          git fetch --quiet --no-tags origin "$head" "${{ github.event.pull_request.base.sha }}" || true
+          git checkout --quiet --detach "$head"
+        fi
+        git cat-file -e "${{ github.event.pull_request.base.sha }}^{commit}" \
+          || { echo "::error::base commit missing: use actions/checkout with fetch-depth: 0"; exit 1; }
+
+    - name: Restore the base graph
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.graph-dir }}
+        # The default branch saves one graph per commit; a PR takes its base's, else the newest one.
+        key: code-intel-graph-${{ runner.os }}-${{ github.event.pull_request.base.sha || github.sha }}
+        restore-keys: code-intel-graph-${{ runner.os }}-
+
+    - name: Build the graph
+      id: build
+      shell: bash
+      run: |
+        start=$SECONDS
+        db="${{ inputs.graph-dir }}/graph.db"
+        if [ -f "${{ inputs.graph-dir }}/manifest.json" ]; then
+          mode=incremental
+          code-intel build --repo . --db "$db" --incremental ${{ inputs.build-args }}
+        else
+          mode=full
+          code-intel build --repo . --db "$db" ${{ inputs.build-args }}
+        fi
+        echo "mode=$mode" >> "$GITHUB_OUTPUT"
+        echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"
+
+    - name: Save the base graph (default branch only)
+      if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ inputs.graph-dir }}
+        key: code-intel-graph-${{ runner.os }}-${{ github.sha }}
+
+    - name: Post the report
+      id: report
+      if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        out="$RUNNER_TEMP/code-intel-pr.md"
+        fail=""
+        for check in ${{ inputs.fail-on }}; do fail="$fail --fail-on $check"; done
+        code-intel pr --post --db "${{ inputs.graph-dir }}/graph.db" --output "$out" $fail \
+          --note "${{ steps.build.outputs.mode }} build in ${{ steps.build.outputs.seconds }} s"
+        echo "comment-file=$out" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,30 @@
+name: code-intel PR report
+
+# Dogfood: code-intel reports on its own pull requests. Other repositories copy this file and replace
+# `uses: ./.github/actions/code-intel-pr` + `install: .` with
+# `uses: anantduggal/code-intel/.github/actions/code-intel-pr@main`.
+
+on:
+  pull_request:
+  push:
+    branches: [main]  # refreshes the cached base graph that pull requests build on
+
+permissions:
+  contents: read
+  pull-requests: write  # the sticky comment (a fork's token stays read-only: the report goes to the job summary)
+
+concurrency:
+  group: code-intel-pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the report diffs the merge base of base and head
+      - uses: ./.github/actions/code-intel-pr
+        with:
+          install: .

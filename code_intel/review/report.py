@@ -7,9 +7,11 @@ Sections:
 - ``changed``: the Function / Method / Class whose lines the diff touches (innermost, see ``review.diff``)
 - ``tiers``: everything that depends on them (impact BFS), each symbol once at its most severe tier
 - ``outside_callers``: direct dependents the diff did not touch -- the code a reviewer has not seen
+- ``importers``: files that import changed code (module-level dependents; not counted in the tiers)
 - ``dead_code``: changed symbols the graph finds unreachable (``new`` when the diff added them)
 - ``hubs``: changed symbols with many callers, and whether any test reaches them
 - ``tests``: test files to run: tests that reach the change, plus test files the diff edits
+- ``removed``: definitions the diff deletes that the graph no longer has, with the files that still name them
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from typing import Any
 
 from code_intel.cli_graph.queries import TIER_KEYS, _slim, hub_scores, merge_tiers, sort_affected
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _is_test_path
-from code_intel.review.diff import FileDiff, line_in_diff, map_hunks_to_symbols, read_diff
+from code_intel.review.diff import FileDiff, line_in_diff, map_hunks_to_symbols, read_diff, removed_definitions
 
 #: A changed symbol with at least this many direct callers is a hub.
 HUB_MIN_CALLERS = 8
@@ -70,6 +72,7 @@ def build_report(
 
     tiers: dict[str, list[dict[str, Any]]] = {TIER_KEYS[t]: [] for t in _TIER_ORDER}
     outside: list[dict[str, Any]] = []
+    importers: list[dict[str, Any]] = []  # files that import changed code (module-level dependents), kept apart
     for sid, entry in merged.items():
         if sid in changed_set:
             continue
@@ -77,8 +80,11 @@ def build_report(
         in_diff = line_in_diff(diffs, sym["file_path"], sym["start_line"])
         row = {**_slim(sym), "tier": TIER_KEYS[entry["tier"]], "reaches": sorted(name_of.get(r, r) for r in entry["roots"]),
                "in_diff": in_diff}
+        if sym.get("kind") == "File":
+            importers.append(row)
+            continue
         tiers[TIER_KEYS[entry["tier"]]].append(row)
-        if sym["depth"] == 1 and not in_diff and sym.get("kind") != "File":
+        if sym["depth"] == 1 and not in_diff:
             outside.append(row)
     order = {k: i for i, k in enumerate(TIER_KEYS.values())}
     for key in tiers:
@@ -122,6 +128,7 @@ def build_report(
         {"path": d.path or d.old_path, "status": d.status, "added": d.added_lines, "removed": d.removed_lines}
         for d in diffs
     ]
+    removed = removed_definitions(adapter, diffs)
     counts = {k: len(v) for k, v in tiers.items()}
     return {
         "spec": spec or "HEAD (working tree)",
@@ -133,11 +140,16 @@ def build_report(
         ],
         "tiers": tiers,
         "counts": {**counts, "affected": sum(counts.values()), "changed": len(changed),
-                   "outside_callers": len(outside), "files": len(files)},
+                   "outside_callers": len(outside), "files": len(files), "removed": len(removed),
+                   "importing_files": len(importers),
+                   "removed_referenced": sum(1 for r in removed if r["referenced_by"]),
+                   "new_dead": sum(1 for d in dead if d["new"]), "untested_hubs": sum(1 for h in hubs if h["untested"])},
         "outside_callers": outside,
+        "importers": sorted(importers, key=lambda r: r["file_path"] or ""),
         "dead_code": dead,
         "hubs": hubs,
         "tests": tests,
+        "removed": removed,
         "traversed": len(seeds),
         "capped": len(changed) > len(seeds),
         "depth": depth,

@@ -202,7 +202,9 @@ COMMANDS = (impact, callers, where, dead, diff_impact)
 
 
 def register(group: click.Group) -> None:
-    """Add the human graph commands to the top-level CLI group."""
-    for cmd in COMMANDS:
+    """Add the human graph commands, plus ``pr`` and ``review`` (code_intel/review), to the top-level CLI group."""
+    from code_intel.review.commands import COMMANDS as REVIEW_COMMANDS
+
+    for cmd in (*COMMANDS, *REVIEW_COMMANDS):
         if cmd.name not in group.commands:
             group.add_command(cmd)

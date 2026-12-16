@@ -1,0 +1,184 @@
+"""End to end: a fake pull_request event against a local two-commit repo, a mock GitHub API, one sticky comment.
+
+The repo is real (git, a real graph built at the head); only GitHub is simulated (httpx.MockTransport), so the
+test covers event parsing -> merge-base diff -> report -> markdown -> create, then edit in place on the next push.
+"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.review.markdown import MARKER
+from code_intel.tests.review_fixture import build_head_db, git, make_shop_pr_repo
+
+
+class FakeGitHub:
+    """Issue comments for one repository, enough for list / create / edit."""
+
+    def __init__(self, repo: str = "octo/shop", status: int | None = None) -> None:
+        self.repo, self.status = repo, status
+        self.comments: list[dict] = [{"id": 1, "body": "LGTM from a human"}]
+        self.requests: list[tuple[str, str]] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append((request.method, request.url.path))
+        assert request.headers["authorization"] == "Bearer t0ken"
+        if self.status:
+            return httpx.Response(self.status, json={"message": "Resource not accessible by integration"})
+        base = f"/repos/{self.repo}/issues"
+        if request.method == "GET" and request.url.path == f"{base}/7/comments":
+            page = int(request.url.params.get("page", "1"))
+            return httpx.Response(200, json=self.comments if page == 1 else [])
+        if request.method == "POST" and request.url.path == f"{base}/7/comments":
+            c = {"id": 100 + len(self.comments), "body": json.loads(request.content)["body"],
+                 "html_url": f"https://github.test/{self.repo}/pull/7#c{100 + len(self.comments)}"}
+            self.comments.append(c)
+            return httpx.Response(201, json=c)
+        if request.method == "PATCH" and request.url.path.startswith(f"{base}/comments/"):
+            cid = int(request.url.path.rsplit("/", 1)[1])
+            c = next(c for c in self.comments if c["id"] == cid)
+            c["body"] = json.loads(request.content)["body"]
+            return httpx.Response(200, json=c)
+        return httpx.Response(404, json={"message": f"unexpected {request.method} {request.url.path}"})
+
+
+@pytest.fixture(scope="module")
+def shop(tmp_path_factory):
+    root = make_shop_pr_repo(tmp_path_factory.mktemp("prshop") / "repo")
+    db = build_head_db(root, tmp_path_factory.mktemp("prdb"))
+    return root, db
+
+
+def write_event(tmp_path, root, *, head_repo: str = "octo/shop"):
+    event = {
+        "action": "synchronize",
+        "number": 7,
+        "pull_request": {
+            "number": 7,
+            "base": {"sha": git(root, "rev-parse", "main").strip(), "ref": "main", "repo": {"full_name": "octo/shop"}},
+            "head": {"sha": git(root, "rev-parse", "HEAD").strip(), "ref": "feature", "repo": {"full_name": head_repo}},
+        },
+        "repository": {"full_name": "octo/shop", "default_branch": "main"},
+    }
+    path = tmp_path / "event.json"
+    path.write_text(json.dumps(event))
+    return path
+
+
+def invoke_pr(shop, event, fake: FakeGitHub | None, monkeypatch, *extra: str, env: dict | None = None):
+    root, db = shop
+    if fake is not None:
+        monkeypatch.setattr("code_intel.review.commands._transport", lambda: httpx.MockTransport(fake.handler))
+    else:
+        def _no_network():
+            raise AssertionError("a dry run must not reach GitHub")
+        monkeypatch.setattr("code_intel.review.commands._transport", _no_network)
+    return CliRunner().invoke(
+        cli, ["pr", "--event", str(event), "--db", str(db), "--repo", str(root), *extra],
+        env={"GITHUB_TOKEN": "t0ken", "GITHUB_API_URL": "https://api.github.test", "GITHUB_STEP_SUMMARY": "",
+             **(env or {})},
+        catch_exceptions=False,
+    )
+
+
+def test_pr_posts_one_sticky_comment_and_updates_it_in_place(shop, tmp_path, monkeypatch):
+    event = write_event(tmp_path, shop[0])
+    fake = FakeGitHub()
+    first = invoke_pr(shop, event, fake, monkeypatch, "--post")
+    assert first.exit_code == 0, first.output
+    assert "created comment" in first.output
+    ours = [c for c in fake.comments if MARKER in c["body"]]
+    assert len(ours) == 1
+    body = ours[0]["body"]
+    for section in ("Callers outside the diff", "Changed symbols", "Dead code in this diff", "Suggested tests"):
+        assert section in body, section
+    assert "`cart_total`" in body and "`legacy_discount`" in body and "tests/test_cart.py" in body
+    head = git(shop[0], "rev-parse", "HEAD").strip()
+    assert f"https://github.com/octo/shop/blob/{head}/shop/cart.py#L" in body  # links to the head commit
+
+    second = invoke_pr(shop, event, fake, monkeypatch, "--post", "--note", "incremental build in 3 s")
+    assert second.exit_code == 0, second.output
+    assert "updated comment" in second.output
+    ours = [c for c in fake.comments if MARKER in c["body"]]
+    assert len(ours) == 1 and "incremental build in 3 s" in ours[0]["body"]
+    assert ("PATCH", f"/repos/octo/shop/issues/comments/{ours[0]['id']}") in fake.requests
+    assert fake.comments[0]["body"] == "LGTM from a human"  # other comments untouched
+
+
+def test_dry_run_prints_the_comment_and_writes_the_job_summary(shop, tmp_path, monkeypatch):
+    event = write_event(tmp_path, shop[0])
+    summary = tmp_path / "summary.md"
+    out = tmp_path / "comment.md"
+    res = invoke_pr(shop, event, None, monkeypatch, "--output", str(out), env={"GITHUB_STEP_SUMMARY": str(summary)})
+    assert res.exit_code == 0, res.output
+    assert MARKER in res.output and "Changed symbols" in res.output
+    assert out.read_text().startswith(MARKER)
+    assert "Changed symbols" in summary.read_text() and MARKER not in summary.read_text()
+
+
+def test_a_fork_token_that_cannot_comment_still_passes_with_the_summary(shop, tmp_path, monkeypatch):
+    event = write_event(tmp_path, shop[0], head_repo="someone/shop-fork")
+    res = invoke_pr(shop, event, FakeGitHub(status=403), monkeypatch, "--post")
+    assert res.exit_code == 0, res.output
+    assert "could not post the comment" in res.output
+
+
+def test_fail_on_gates_the_job(shop, tmp_path, monkeypatch):
+    event = write_event(tmp_path, shop[0])
+    res = invoke_pr(shop, event, None, monkeypatch, "--fail-on", "new-dead")
+    assert res.exit_code == 1 and "1 new dead symbols" in res.output
+    assert invoke_pr(shop, event, None, monkeypatch, "--fail-on", "removed-referenced").exit_code == 0
+
+
+def test_pr_json_and_local_base_head_without_an_event(shop, monkeypatch):
+    root, db = shop
+    res = CliRunner().invoke(cli, ["pr", "--base", "main", "--head", "feature", "--db", str(db), "--repo", str(root),
+                                   "--json"], env={"GITHUB_EVENT_PATH": ""}, catch_exceptions=False)
+    assert res.exit_code == 0, res.output
+    report = json.loads(res.output[res.output.index("{"):])
+    assert {c["name"] for c in report["changed"]} == {"price_of", "legacy_discount"}
+
+
+def test_review_compares_the_branch_with_main(shop):
+    root, db = shop
+    res = CliRunner().invoke(cli, ["review", "--db", str(db), "--repo", str(root), "--json"], catch_exceptions=False)
+    assert res.exit_code == 0, res.output
+    report = json.loads(res.output)
+    assert report["spec"].startswith("main...HEAD")
+    assert {c["name"] for c in report["changed"]} == {"price_of", "legacy_discount"}
+    md = CliRunner().invoke(cli, ["review", "--db", str(db), "--repo", str(root), "--markdown"], catch_exceptions=False)
+    assert MARKER in md.output and "Suggested tests" in md.output
+    gate = CliRunner().invoke(cli, ["review", "--db", str(db), "--repo", str(root), "--fail-on", "new-dead"])
+    assert gate.exit_code == 1
+
+
+def test_removed_symbol_still_referenced_is_reported(tmp_path):
+    """A deleted function whose name another file still reads: the head graph has no node for it, the diff does."""
+    from code_intel.db import KuzuAdapter
+    from code_intel.review.report import build_report
+    from code_intel.tests.graph_fixture import build_python_graph
+    from code_intel.tests.review_fixture import BASE_FILES, git as g
+
+    from code_intel.tests.graph_fixture import write_repo
+
+    root = tmp_path / "repo"
+    base = {**BASE_FILES, "shop/promo.py": "def apply_promo(total):\n    return total * 0.9\n",
+            "shop/billing.py": "from shop.promo import apply_promo\n\n\ndef bill(t):\n    return apply_promo(t)\n"}
+    write_repo(root, base)
+    g(root, "commit", "-q", "-m", "base")
+    head = {**base, "shop/promo.py": "def other():\n    return 1\n"}
+    graph = build_python_graph(root, head)
+    g(root, "commit", "-q", "-am", "drop apply_promo")
+    a = KuzuAdapter(tmp_path / "g.db")
+    a.init_db()
+    a.bulk_load(graph)
+    report = build_report(a, str(root), "HEAD~1..HEAD")
+    (gone,) = report["removed"]
+    assert gone["name"] == "apply_promo" and gone["file_path"] == "shop/promo.py"
+    assert [r["file_path"] for r in gone["referenced_by"]] == ["shop/billing.py"]
+    assert report["counts"]["removed_referenced"] == 1

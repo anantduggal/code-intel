@@ -186,10 +186,17 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     if r["capped"]:
         out.line(f"Traversed the {r['traversed']} most-called changed symbols of {c['changed']}.", style="yellow")
     out.line()
-    if not r["changed"]:
+    if not r["changed"] and not r.get("removed"):
         out.line("No changed functions, methods or classes in the graph (is the graph built at this commit?).", style="dim")
         return
     # Most-called first: what survives the row limit is what matters most.
+    removed = [x for x in r.get("removed", []) if x["referenced_by"]]
+    if removed:
+        out.table(f"Removed, but still referenced ({len(removed)})", ["symbol", "was defined", "still named in"],
+                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)",
+                    ", ".join(f"{ref['file_path']}:{ref['lines'][0]}" if ref["lines"] else ref["file_path"]
+                              for ref in x["referenced_by"][:3])] for x in removed[:limit]],
+                  styles=["bold red"] * min(limit, len(removed)), more=max(0, len(removed) - limit))
     shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
     out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
               [[label(s), s["kind"], loc(s), s["change"], s["lines_changed"], s["callers"]] for s in shown],
@@ -201,8 +208,8 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                   [[label(x), loc(x), TIER_LABEL[x["tier"]], ", ".join(x["reaches"][:3]), x["via"]] for x in shown],
                   styles=[TIER_STYLE[x["tier"]] for x in shown], more=len(oc) - len(shown))
     for key in ("will_break", "likely_affected", "may_need_testing"):
-        # Indirect dependents; importer File rows stay in --json but are noise in a table.
-        rows = [x for x in r["tiers"][key] if (x["depth"] > 1 or x["in_diff"]) and x["kind"] != "File"]
+        # Indirect dependents (direct ones outside the diff are listed above).
+        rows = [x for x in r["tiers"][key] if x["depth"] > 1 or x["in_diff"]]
         if not rows:
             continue
         shown = rows[:limit]

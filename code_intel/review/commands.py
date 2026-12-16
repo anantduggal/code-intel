@@ -1,0 +1,216 @@
+"""``code-intel pr`` (the pull-request comment) and ``code-intel review`` (the same report, locally, before you push).
+
+``pr`` reads the pull request from ``$GITHUB_EVENT_PATH`` (or ``--base``/``--head``), builds the diff report on the
+graph, renders the sticky comment and, with ``--post``, creates or edits it in place. Without ``--post`` it is a
+dry run: it prints the comment it would post. It also writes the comment to ``$GITHUB_STEP_SUMMARY`` when set, so a
+fork's read-only token still leaves the report in the job summary.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import click
+
+from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph, staleness_note
+
+def _transport() -> Any:
+    """HTTP transport for the GitHub client: None (the network) except in tests, which patch this."""
+    return None
+
+
+FAIL_ON = ("none", "removed-referenced", "will-break-outside", "new-dead", "untested-hub")
+
+
+def _git(repo: str, *args: str) -> str:
+    try:
+        proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def default_base(repo: str) -> str:
+    """The branch a local review compares against: origin's default branch, else main, else master."""
+    head = _git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    candidates = [head] if head else []
+    candidates += ["origin/main", "main", "origin/master", "master"]
+    for ref in candidates:
+        if ref and _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}"):
+            return ref
+    raise click.UsageError("no base branch found (tried origin/HEAD, main, master): pass --base")
+
+
+def _graph_sha(db: str) -> str:
+    try:
+        return json.loads((Path(db).parent / "manifest.json").read_text()).get("be_commit_sha", "")
+    except (OSError, ValueError):
+        return ""
+
+
+def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
+    c = report["counts"]
+    checks = {
+        "removed-referenced": (c.get("removed_referenced", 0), "removed symbols still referenced"),
+        "will-break-outside": (sum(1 for x in report["outside_callers"] if x["tier"] == "will_break"),
+                               "callers outside the diff that will break"),
+        "new-dead": (c.get("new_dead", 0), "new dead symbols"),
+        "untested-hub": (c.get("untested_hubs", 0), "hubs changed with no test reaching them"),
+    }
+    return [f"{n} {what}" for key, (n, what) in checks.items() if key in fail_on and n]
+
+
+@click.command("pr")
+@click.option("--event", "event_path", envvar="GITHUB_EVENT_PATH", default=None,
+              help="pull_request event payload (default $GITHUB_EVENT_PATH)")
+@click.option("--base", default=None, help="Base ref or sha (default: the event's base, else main)")
+@click.option("--head", default=None, help="Head ref or sha (default: the event's head, else HEAD)")
+@click.option("--db", default=_DEFAULT_DB, show_default=True, help="Graph built at the head")
+@click.option("--repo", default=".", show_default=True, help="Repository checkout (with both commits fetched)")
+@click.option("--post", is_flag=True, default=False, help="Create or update the comment (else: dry run, print it)")
+@click.option("--token", envvar="GITHUB_TOKEN", default=None, help="Token for --post (default $GITHUB_TOKEN)")
+@click.option("--gh-repo", envvar="GITHUB_REPOSITORY", default=None, help="owner/name (default: from the event)")
+@click.option("--api-url", envvar="GITHUB_API_URL", default=None, help="GitHub API root (default api.github.com)")
+@click.option("--server-url", envvar="GITHUB_SERVER_URL", default="https://github.com", help="For links to code")
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Also write the markdown here")
+@click.option("--note", default="", help="Extra footer text (e.g. how the graph was built)")
+@click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
+@click.option("--fail-on", "fail_on", multiple=True, type=click.Choice(FAIL_ON), help="Exit 1 when the report has these")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print the report as JSON instead")
+def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo: str, post: bool, token: str | None,
+       gh_repo: str | None, api_url: str | None, server_url: str, output: Path | None, note: str, depth: int,
+       fail_on: tuple[str, ...], as_json: bool) -> None:
+    """The pull-request report: changed symbols, blast radius, callers outside the diff, dead code, hubs, tests.
+
+    In GitHub Actions it reads the pull request from the event; locally pass --base/--head (a dry run unless
+    --post). The comment is sticky: each push edits the same comment.
+    """
+    from code_intel.review.diff import DiffError
+    from code_intel.review.github import GitHub, GitHubError, read_event
+    from code_intel.review.markdown import MARKER, render_markdown
+    from code_intel.review.report import build_report
+
+    event = None
+    if event_path and Path(event_path).exists():
+        try:
+            event = read_event(event_path)
+        except (ValueError, KeyError) as exc:
+            if not (base or head):
+                raise click.UsageError(f"cannot read the pull request from {event_path}: {exc}") from exc
+    base = base or (event.base_sha if event else None) or default_base(repo)
+    head = head or (event.head_sha if event else None) or "HEAD"
+    gh_repo = (event.repo if event else None) or gh_repo
+    head_sha = _git(repo, "rev-parse", f"{head}^{{commit}}") or head  # ^{commit}: an annotated tag names a tag object
+
+    adapter = open_graph(db)
+    t0 = time.perf_counter()
+    try:
+        report = build_report(adapter, repo, f"{base}...{head}", depth=depth)
+    except DiffError as exc:
+        click.echo(f"Error: {exc}\n(fetch both commits: actions/checkout with fetch-depth: 0)", err=True)
+        sys.exit(1)
+    built = _graph_sha(db)
+    if built and head_sha and built != head_sha and not as_json:
+        click.echo(f"Warning: the graph was built at {built[:8]}, not the head {head_sha[:8]}.", err=True)
+    footer = " · ".join(x for x in (
+        f"code-intel · {report['counts']['changed']} changed symbols · {round((time.perf_counter() - t0) * 1000)} ms",
+        f"graph at `{built[:8]}`" if built else "",
+        note,
+        "updated in place on every push",
+    ) if x)
+    body = render_markdown(report, repo=gh_repo, head_sha=head_sha if gh_repo else None, server_url=server_url,
+                           footer=footer)
+
+    if output:
+        output.write_text(body)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as fh:
+            fh.write(body.replace(MARKER, "") + "\n")
+
+    if as_json:
+        click.echo(json.dumps(report, indent=2, default=str))
+    elif not post:
+        click.echo(body)
+
+    if post:
+        number = event.number if event else None
+        if not (number and gh_repo and token):
+            click.echo("Error: --post needs a pull_request event (--event), a repository and a token (GITHUB_TOKEN).", err=True)
+            sys.exit(1)
+        client = GitHub(token, gh_repo, api_url=api_url, transport=_transport())
+        try:
+            action, comment = client.upsert_comment(number, body, MARKER)
+            click.echo(f"{action} comment {comment.get('html_url') or comment.get('id')}")
+        except GitHubError as exc:
+            # A fork's token is read-only: the report is still in the job summary.
+            click.echo(f"Warning: could not post the comment ({exc}); the report is in the job summary.", err=True)
+            if exc.status not in (403, 404):
+                sys.exit(1)
+        finally:
+            client.close()
+
+    failed = failures(report, fail_on)
+    if failed:
+        click.echo("code-intel: " + "; ".join(failed), err=True)
+        sys.exit(1)
+
+
+@click.command("review")
+@click.option("--base", default=None, help="Compare against (default: origin's default branch, else main)")
+@click.option("--db", default=_DEFAULT_DB, show_default=True, help="Graph built at this checkout")
+@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--uncommitted/--committed", default=True, show_default=True,
+              help="Include working-tree changes, not just commits")
+@click.option("--markdown", "as_markdown", is_flag=True, default=False, help="Print the pull-request comment instead")
+@click.option("--limit", default=15, show_default=True, help="Rows shown per section")
+@click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
+@click.option("--fail-on", "fail_on", multiple=True, type=click.Choice(FAIL_ON), help="Exit 1 when the report has these")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+def review(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown: bool, limit: int, depth: int,
+           fail_on: tuple[str, ...], as_json: bool) -> None:
+    """Before you push: this branch against main, as the pull-request comment will show it.
+
+    Diffs the merge base of BASE and this branch against the working tree (or HEAD with --committed). Use it as a
+    pre-push hook with --fail-on removed-referenced.
+    """
+    from code_intel.cli_graph.render import Out, render_report
+    from code_intel.review.diff import DiffError
+    from code_intel.review.markdown import render_markdown
+    from code_intel.review.report import build_report
+
+    base = base or default_base(repo)
+    merge_base = _git(repo, "merge-base", base, "HEAD")
+    if not merge_base:
+        click.echo(f"Error: no merge base between {base} and HEAD.", err=True)
+        sys.exit(1)
+    spec = merge_base if uncommitted else f"{merge_base}..HEAD"
+    adapter = open_graph(db)
+    try:
+        report = build_report(adapter, repo, spec, depth=depth)
+    except DiffError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    report["spec"] = f"{base}...HEAD" + (" + working tree" if uncommitted else "")
+    if as_json:
+        click.echo(json.dumps(report, indent=2, default=str))
+    elif as_markdown:
+        click.echo(render_markdown(report, footer=f"code-intel review · {report['spec']}"))
+    else:
+        note = staleness_note(db, repo)
+        if note:
+            click.echo(note, err=True)
+        render_report(Out(), report, limit)
+    failed = failures(report, fail_on)
+    if failed:
+        click.echo("code-intel: " + "; ".join(failed), err=True)
+        sys.exit(1)
+
+
+COMMANDS = (pr, review)

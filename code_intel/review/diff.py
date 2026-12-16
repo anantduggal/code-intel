@@ -14,6 +14,10 @@ from typing import Any
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+# A definition on a removed line: Python def/class, JS/TS function/class, Go func (with or without a receiver).
+_DEF = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|class|function\*?|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)"
+)
 _SYMBOL_KINDS = ("Function", "Method", "Class")
 
 
@@ -31,6 +35,8 @@ class FileDiff:
     added_lines: int = 0
     removed_lines: int = 0
     removed_idents: set[str] = field(default_factory=set)  # identifiers on removed lines (was this name here before?)
+    removed_defs: list[tuple[str, int]] = field(default_factory=list)  # (name, old line) of definitions on removed lines
+    added_defs: set[str] = field(default_factory=set)  # names defined on added lines
 
 
 def git_diff_args(spec: str | None) -> list[str]:
@@ -70,6 +76,7 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
     files: list[FileDiff] = []
     cur: FileDiff | None = None
     in_hunk = False  # ---/+++ are headers only before a file's first hunk; inside one, "--- x" is a removed "-- x"
+    old_line = 0
     for line in text.splitlines():
         if line.startswith("diff --git "):
             in_hunk = False
@@ -85,8 +92,17 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
         if in_hunk:
             if line.startswith("-"):
                 cur.removed_idents.update(_IDENT.findall(line[1:]))
+                m = _DEF.match(line[1:])
+                if m:
+                    cur.removed_defs.append((m.group(1), old_line))
+                old_line += 1
                 continue
-            if line.startswith("+") or line.startswith("\\"):
+            if line.startswith("+"):
+                m = _DEF.match(line[1:])
+                if m:
+                    cur.added_defs.add(m.group(1))
+                continue
+            if line.startswith("\\"):
                 continue
         if line.startswith("new file mode"):
             cur.status = "added"
@@ -106,6 +122,7 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
                 continue
             in_hunk = True
             old_start, old_len = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            old_line = old_start
             new_start, new_len = int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1)
             cur.added_lines += new_len
             cur.removed_lines += old_len
@@ -202,3 +219,53 @@ def line_in_diff(diffs: list[FileDiff], file_path: str, line: int | None) -> boo
             return False
         return any(lo <= line <= hi for lo, hi in d.ranges)
     return False
+
+
+def removed_definitions(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, Any]]:
+    """Definitions the diff deletes that the new graph no longer has anywhere, with the files that still name them.
+
+    The new-side graph has no node for a deleted function, so its callers have no edge to follow. Instead: a name
+    defined on a removed line, not re-added by the diff and defined nowhere in the graph, is removed; a file whose
+    code still reads that name (the parser's ``name_reads``) probably breaks. A rename shows as removed + added.
+    """
+    cands: dict[str, dict[str, Any]] = {}
+    for d in diffs:
+        for name, old_line in d.removed_defs:
+            if name in d.added_defs or name.startswith("__") and name.endswith("__"):
+                continue
+            cands.setdefault(name, {"name": name, "file_path": d.old_path or d.path, "old_line": old_line})
+    if not cands:
+        return []
+    names = sorted(cands)
+    rows = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.name IN $names AND n.kind IN ['Function', 'Method', 'Class'] RETURN DISTINCT n.name",
+        {"names": names},
+    )
+    still_defined = {r[0] for r in rows}
+    gone = [cands[n] for n in names if n not in still_defined]
+    if not gone:
+        return []
+    refs = name_references(adapter, [g["name"] for g in gone])
+    for g in gone:
+        g["referenced_by"] = [r for r in refs.get(g["name"], []) if r["file_path"] != g["file_path"]]
+    return sorted(gone, key=lambda g: (-len(g["referenced_by"]), g["file_path"], g["old_line"]))
+
+
+def name_references(adapter: Any, names: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Files whose code reads each name, with the lines (from File-node ``name_reads`` metadata)."""
+    import json
+
+    out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
+    for name in names:
+        rows = adapter.query(
+            "MATCH (f:CodeNode) WHERE f.kind = 'File' AND f.metadata CONTAINS $needle RETURN f.file_path, f.metadata",
+            {"needle": f'"{name}": ['},
+        )
+        for fp, meta in rows:
+            try:
+                lines = (json.loads(meta) if meta else {}).get("name_reads", {}).get(name)
+            except (TypeError, ValueError):
+                lines = None
+            if lines:
+                out[name].append({"file_path": fp, "lines": sorted(lines)[:5]})
+    return out
