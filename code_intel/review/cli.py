@@ -26,6 +26,11 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Exit 1 when a finding of this severity (or worse) remains")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
+@click.option("--llm", is_flag=True, default=False,
+              help="Also ask a model for what the graph cannot see, given the diff and the graph context (synthesis "
+                   "extra, ANTHROPIC_API_KEY); a model finding is kept only when its path:line is in the change or on "
+                   "a site the graph cited")
+@click.option("--llm-model", default="claude-sonnet-5-5", show_default=True, help="Model for --llm")
 @click.option("--context", "with_context", is_flag=True, default=False,
               help="Also print the graph context per changed symbol: signature before/after, callers with their "
                    "lines (marked when outside the diff), tests, the hunk (what a reviewer or a model reads)")
@@ -35,7 +40,7 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   cache: bool, with_context: bool, description: str | None, out_path: Path | None,
+                   cache: bool, llm: bool, llm_model: str, with_context: bool, description: str | None, out_path: Path | None,
                    verbose: bool) -> None:
     """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
     code and untested hub changes, each with path:line evidence from the graph."""
@@ -59,6 +64,16 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
         desc = parse(click.open_file(description).read(), description)
         report.findings = _merge(report.findings + check_description(report, desc, repo=repo_path))
+    if llm:
+        from code_intel.extras import MissingExtraError
+        from code_intel.review.llm import llm_pass
+
+        try:
+            llm_pass(repo_path, report, model=llm_model, log=log)
+        except MissingExtraError as exc:
+            click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
+        except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
+            click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
     report = filter_report(report, min_severity, max_findings)
     data = report.to_dict()
     context = ""

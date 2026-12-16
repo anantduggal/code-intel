@@ -32,9 +32,20 @@ taskpolicy -c background python -m eval.review.seeded --repo ../click --per-kind
 python -m eval.review.seeded --repo ../click --report eval/review/results/click.json      # the table again
 ```
 
-The arm measured here is `graph`: the graph checks alone, no model. Each case keeps its diff and the graph
-context per changed symbol, so the same cases can be given to a model reviewer, with and without that context
-(the next step).
+Arms:
+- `graph`: the graph checks alone, no model (`seeded.py`).
+- `plain`: a model reviews the diff with 3 lines of context, as a diff-only review bot does (`llm_arms.py`).
+- `graph+llm`: the same model gets the diff plus the graph findings and the graph context per changed symbol
+  (signature before/after, callers with their lines, tests, the hunk); the arm's findings are the graph's plus the
+  model's.
+- `agent` (optional, costly): Claude Code with read-only Read/Grep/Glob in an export of the tree, no graph.
+
+```bash
+python -m eval.review.llm_arms --cases eval/review/results/click.json --arms plain,graph+llm \
+    --model claude-sonnet-5-5 --out eval/review/results/click-llm.json      # headless claude CLI; resumable
+python -m eval.review.llm_arms --cases ... --backend api                     # Anthropic SDK (ANTHROPIC_API_KEY)
+python -m eval.review.llm_arms --cases ... --dry-run                         # print the prompts, call nothing
+```
 
 Results files keep every case: the mutation, the diff, the graph context, every finding, and the false positives,
 so a number can always be traced back to the lines behind it.
