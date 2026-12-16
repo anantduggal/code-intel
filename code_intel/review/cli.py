@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 from pathlib import Path
@@ -25,13 +26,17 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Exit 1 when a finding of this severity (or worse) remains")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
+@click.option("--context", "with_context", is_flag=True, default=False,
+              help="Also print the graph context per changed symbol: signature before/after, callers with their "
+                   "lines (marked when outside the diff), tests, the hunk (what a reviewer or a model reads)")
 @click.option("--description", default=None, metavar="FILE",
               help="Also check this pull-request description against the diff ('-' reads stdin)")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   cache: bool, description: str | None, out_path: Path | None, verbose: bool) -> None:
+                   cache: bool, with_context: bool, description: str | None, out_path: Path | None,
+                   verbose: bool) -> None:
     """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
     code and untested hub changes, each with path:line evidence from the graph."""
     from code_intel.review.engine import filter_report, review
@@ -56,14 +61,21 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_description(report, desc, repo=repo_path))
     report = filter_report(report, min_severity, max_findings)
     data = report.to_dict()
+    context = ""
+    if with_context and report.context is not None:
+        from code_intel.review.pack import pack_context
+
+        context = pack_context(report, report.context)
+        data["context"] = context
     if out_path is not None:
         out_path.write_text(json.dumps(data, indent=2) + "\n")
     if fmt == "json":
         click.echo(json.dumps(data, indent=2))
     elif fmt == "markdown":
-        click.echo(render_markdown(report))
+        click.echo(render_markdown(report) + (f"\n### Graph context\n\n{context}\n" if context else ""))
     else:
-        click.echo(render_text(report), nl=False)
+        click.echo(render_text(report) + (f"\nGraph context per changed symbol:\n{context}\n" if context else ""),
+                   nl=False)
     if fail_on != "never":
         floor = SEVERITIES.index(fail_on)
         if any(SEVERITIES.index(f.severity) <= floor for f in report.findings):
@@ -71,7 +83,39 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
 
 def register(cli: click.Group) -> None:
-    """Add ``code-intel review`` to the main CLI (one call at the end of code_intel/cli.py, so the command lives here
-    and cli.py stays free of per-feature code)."""
+    """Add ``code-intel review`` and ``code-intel setup --review`` to the main CLI.
+
+    One call at the end of code_intel/cli.py, so this feature's code lives here and cli.py stays free of it. The
+    ``--review`` option is attached to the existing ``setup`` command rather than written into it, for the same reason:
+    ``setup`` (code_intel/agent/setup.py) stays unaware of the review pack."""
     cli.add_command(review_command)
+    setup = cli.commands.get("setup")
+    if setup is not None and not any(p.name == "review" for p in setup.params):
+        _add_review_option(setup)
+
+
+def _add_review_option(setup: click.Command) -> None:
+    setup.params.append(click.Option(
+        ["--review"], is_flag=True, default=False,
+        help="Also install the code-intel-review skill and its reviewer agents into .claude/ (Claude Code)"))
+    inner = setup.callback
+
+    @functools.wraps(inner)
+    def callback(*args, review: bool = False, **kwargs):
+        refused = False
+        if review:
+            from code_intel.review.install import install_review_pack
+
+            repo = Path(kwargs.get("repo") or ".")
+            dry = bool(kwargs.get("dry_run"))
+            changes = install_review_pack(repo, dry_run=dry, remove=bool(kwargs.get("remove")))
+            for ch in changes:
+                click.echo(("[dry-run] " if dry else "") + ch.line(repo.resolve()))
+            refused = any(ch.action == "refused" for ch in changes)
+        result = inner(*args, **kwargs)  # the MCP registration and rules: the reviewers call those tools
+        if refused:
+            sys.exit(1)
+        return result
+
+    setup.callback = callback
 

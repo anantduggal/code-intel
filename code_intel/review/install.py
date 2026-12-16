@@ -1,0 +1,73 @@
+"""Install the review skill pack into a repository: ``code-intel setup --review``.
+
+Copies the Claude Code skill ``code-intel-review`` and its reviewer agents (``review-area``, ``review-lens``,
+``review-premortem``, ``review-crosscheck``, ``review-owner``) from ``integrations/claude-code/`` into the
+repository's ``.claude/skills/`` and ``.claude/agents/``. Each installed file ends with a marker line; a file without
+it was written by someone else and is never overwritten or removed. Idempotent: unchanged files are left alone.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+MARKER = "<!-- managed by `code-intel setup --review`; rewritten on every run -->"
+
+
+@dataclass
+class Change:
+    action: str  # write | unchanged | refused | remove
+    path: Path
+
+    def line(self, root: Path) -> str:
+        try:
+            rel = self.path.relative_to(root)
+        except ValueError:
+            rel = self.path
+        return f"{self.action:9} {rel}"
+
+
+def pack_root() -> Path:
+    """The ``integrations/claude-code`` folder: inside the installed package, else in this source checkout."""
+    here = Path(__file__).resolve()
+    for cand in (here.parents[1] / "_integrations" / "claude-code", here.parents[2] / "integrations" / "claude-code"):
+        if (cand / "skills" / "code-intel-review" / "SKILL.md").is_file():
+            return cand
+    raise FileNotFoundError("the review skill pack (integrations/claude-code) is not installed with this package")
+
+
+def pack_files() -> list[tuple[Path, str]]:
+    """(source file, path under .claude/) for every file of the pack."""
+    root = pack_root()
+    out = [(p, f"skills/code-intel-review/{p.relative_to(root / 'skills' / 'code-intel-review')}")
+           for p in sorted((root / "skills" / "code-intel-review").rglob("*")) if p.is_file()]
+    out += [(p, f"agents/{p.name}") for p in sorted((root / "agents").glob("review-*.md"))]
+    return out
+
+
+def install_review_pack(repo: Path, *, dry_run: bool = False, remove: bool = False) -> list[Change]:
+    claude_dir = repo.resolve() / ".claude"
+    changes: list[Change] = []
+    for src, rel in pack_files():
+        dest = claude_dir / rel
+        existing = dest.read_text(encoding="utf-8") if dest.is_file() else None
+        if existing is not None and MARKER not in existing:
+            changes.append(Change("refused", dest))
+            continue
+        if remove:
+            if existing is not None:
+                changes.append(Change("remove", dest))
+                if not dry_run:
+                    dest.unlink()
+            continue
+        text = src.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + MARKER + "\n"
+        if existing == text:
+            changes.append(Change("unchanged", dest))
+            continue
+        changes.append(Change("write", dest))
+        if not dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(dest)
+    return changes

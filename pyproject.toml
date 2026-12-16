@@ -76,6 +76,10 @@ packages = ["code_intel", "pipeline", "search"]
 # Tests and the explorer's frontend sources stay in the sdist/repo, not the installed package.
 exclude = ["code_intel/tests", "code_intel/explorer/frontend"]
 
+[tool.hatch.build.targets.wheel.force-include]
+# the review skill pack, installed into a repository by `code-intel setup --review` (code_intel/review/install.py)
+"integrations/claude-code" = "code_intel/_integrations/claude-code"
+
 [tool.pytest.ini_options]
 testpaths = ["code_intel/tests"]
 # Only used with -n N (pytest-xdist): keep every test module on one worker, so module-scoped fixtures build once.
