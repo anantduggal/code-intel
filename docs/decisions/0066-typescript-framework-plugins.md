@@ -54,7 +54,7 @@ TS/JS differs from Python in four ways that shape the design:
 
 ## Evidence
 
-Measured with main at `aa3a1d3` (before) and this branch at `a48869c` (after). Every app is a pinned public clone
+Measured with main at `b0d88ea` (before) and this branch at `3c1a569` (after). Every app is a pinned public clone
 built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --frontend <clone> --db <out>/graph.db`.
 
 - **Routes:** scored against hand-listed routes (`eval/labels/routes/`; each file's header names the app, its tag and
@@ -78,23 +78,26 @@ built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --
   | App | Scope | Before | After |
   |---|---|---|---|
   | Express v5.1.0 examples | `frontend/examples` | 9 | 1 |
-  | Nest v11.2.14 samples | `frontend/sample` | 295 | 40 |
-  | immich v2.7.5 `server/` (sparse checkout) | `frontend/server` | 2,855 | 2,179 |
+  | Nest v11.2.14 samples | `frontend/sample` | 297 | 42 |
+  | immich v2.7.5 `server/` (sparse checkout) | `frontend/server` | 2,948 | 2,272 |
 
   What stays dead on immich comes mostly from its imports, which the build does not resolve yet (see below).
 - **next-learn and the walker fix:** its pnpm workspace lists `.` (the root is itself a package), and the build
-  indexed no TS/JS file: the build's node count goes from 56 to 563. Of the 26 symbols then reported dead, 15 are
-  imported through the app's `@/` tsconfig alias, which the import resolver does not follow in this layout; 9 are
-  really unused (the tutorial's starter app, whose calls sit in code the reader is told to uncomment later); 2 are
-  components used only as JSX elements in their own file. None of the three is a missing framework root.
+  indexed no TS/JS file: the build's node count goes from 56 to 563. Of the 31 symbols then reported dead, 19 are
+  reached only through the app's `@/` tsconfig alias, which the import resolver does not follow in this layout (two
+  of them are `ITEMS_PER_PAGE`, read only by such functions); 7 are really unused (the tutorial's starter app, whose
+  calls sit in code the reader is told to uncomment later); 4 are components used only as JSX elements in their own
+  file, a call-tracing gap. One is a framework root this plug-in misses: Next.js 16 renamed `middleware.ts` to
+  `proxy.ts`, and the plug-in knows only the old name, so `proxy.ts`'s `config` export is reported dead.
 - **Labels the extractor corrected:** the Nest labels first missed `09-babel-example`, a JavaScript app.
 - **immich, a large real app:** the controllers whose path is an enum imported through a tsconfig `paths` alias
   that the import resolver does not resolve yet have their routes marked `prefix_dynamic`, not given a wrong path.
   The `exclude` list of `setGlobalPrefix` is imported the same way, so the routes it names keep the `/api` prefix.
   `test_nest_enum_paths_prefix_exclusions_and_unreadable_paths` covers both with imports the resolver follows.
-- **Cost:** on immich, main against `5154f11` (the constructor rule since adds one name check per method),
-  `code-intel build ... --profile <out>/profile.json`, three runs per side, alternating, on a shared machine. The
-  framework endpoint stage (`entry_points`) went from 0.018-0.026 s to 0.27-0.86 s, and the alive stage
+- **Cost** (measured before the rebase onto `b0d88ea`; the plug-ins have since changed only by one debug log line on
+  an error path): on immich, main `aa3a1d3` against `5154f11` (the constructor rule since adds one name check per
+  method), `code-intel build ... --profile <out>/profile.json`, three runs per side, alternating, on a shared
+  machine. The framework endpoint stage (`entry_points`) went from 0.018-0.026 s to 0.27-0.86 s, and the alive stage
   (`dead_code`) from 0.030-0.059 s to 0.18-0.28 s. The whole build took 3.2-5.1 s before and 3.8-5.2 s after, inside
   its run-to-run spread. The query engine (decision 6) was chosen because, during development, a Python visit of
   every node was the slowest part of both stages; that version is not in the history, so no number is given for it.
