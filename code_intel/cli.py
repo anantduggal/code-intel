@@ -280,6 +280,43 @@ def _nothing_to_build(
     return True
 
 
+def _published_is_current(
+    repo_path: Path, published: Path | None, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
+    config: Path | None, no_language: tuple[str, ...], verbose: bool,
+) -> bool:
+    """The no-op fast path, checked against the published revision before anything is locked, staged or copied.
+
+    The same check also runs inside _try_incremental_build, against staging. With revisions it would pass there too:
+    staging holds the published manifest and, for an incremental build, a copy of its database. The wrapper would
+    then publish an identical revision: a database copy, a new CURRENT, and a state directory that is no longer
+    byte-identical. Checking here first keeps a no-op read-only (0.1 s of pipeline on Django; the rest is startup).
+    """
+    from code_intel.repo_config import ConfigError
+
+    stage("read_cache")
+    manifest = BuildManifest.load(published) if published is not None else None  # None: nothing built yet
+    if manifest is None:
+        return False
+    try:
+        scan = build_scan_context(repo_path, exclude, exclude_file, config)
+    except ConfigError:
+        return False  # the build reports it
+    if manifest.path_filter != scan.fingerprint():
+        return False
+    frontend_root = Path(frontend) if frontend else None
+    roots = [repo_path] + ([frontend_root] if frontend_root and frontend_root.exists() else [])
+    if not all(_worktree_clean(root) for root in roots):
+        return False
+    digest = _build_inputs_digest(scan, frontend_root, no_language)
+    if not _nothing_to_build(repo_path, published / "graph.db", published, frontend_root, manifest, digest):
+        return False
+    no_op()  # --profile reports mode "noop"
+    if verbose:
+        click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
+        click.echo("  [  0.0s] Incremental build complete")
+    return True
+
+
 def _try_incremental_build(
     repo_path: Path,
     db_path: Path,
@@ -704,6 +741,11 @@ def build(
 
     store = RevisionStore(Path(db).parent)
     started = time.perf_counter()
+    if incremental and _published_is_current(repo_path, store.input_dir(), frontend, exclude, exclude_file, config,
+                                             no_language, verbose):
+        current = store.current()
+        click.echo(f"Graph is current (revision {current.rev if current else 'legacy'}); nothing to build")
+        return
     try:
         with store.lock():
             staging = store.stage(seed_from=store.input_dir())
