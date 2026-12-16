@@ -79,6 +79,11 @@
   listed now and linked from the README; the first two also from the configuration and serving pages. The
   README's install line for semantic search is the local model (no API key) instead of the Gemini extra. A page left
   out of the nav now fails the strict build (`validation.nav.omitted_files`) and `test_docs_site`.
+- **`code-intel explore`: a 3D graph explorer in the browser.** Communities are stars; drill into one to see its
+  members, and click a node for its callers, callees and dead-code status. Three overlays draw an MCP tool's own
+  answer: a symbol's blast radius (`impact`), the dead code, and what a diff changes and may break
+  (`diff_impact`; uncommitted work by default, or a ref such as `main...HEAD`). It reads the graph through the
+  server's read-only bridge and fetches nothing from third parties (the Graph explorer page, `docs/explorer.md`).
 
 ## v2 — Cross-stack intelligence
 
