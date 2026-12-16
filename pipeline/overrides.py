@@ -25,7 +25,7 @@ from typing import Any, NamedTuple
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from pipeline.py_imports import bound_names, module_keys
+from pipeline.py_imports import bound_names, imported_module, module_keys, records
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,11 @@ class _Classes:
     def __init__(self, graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> None:
         self._symbols = symbol_by_id
         self._files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
-        self._own_modules = {key for fp in self._files if fp.endswith((".py", ".pyi")) for key in module_keys(fp)}
+        # class name -> module names (every path suffix) of the in-repo files that define a class of that name
+        self._class_modules: dict[str, set[str]] = defaultdict(set)
+        for sym in symbol_by_id.values():
+            if sym.kind == NodeKind.CLASS:
+                self._class_modules[sym.name.rsplit(".", 1)[-1]].update(module_keys(sym.file_path))
         self._parents: dict[str, set[str]] = defaultdict(set)
         for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
             target = symbol_by_id.get(edge.target_id)
@@ -108,7 +112,7 @@ class _Classes:
             expr = base.split("[", 1)[0].strip()
             if "=" in base or expr in ("", "object") or expr.rsplit(".", 1)[-1] in internal:
                 continue
-            target = self._outside_target(expr, bound)
+            target = self._outside_target(expr, bound, node.file_path)
             if target is not None:
                 out.append(_Base(expr, _stdlib_methods(target)))
         return out
@@ -118,17 +122,32 @@ class _Classes:
             self._bound[file_path] = bound_names(self._files.get(file_path))
         return self._bound[file_path]
 
-    def _outside_target(self, expr: str, bound: dict[str, str]) -> str | None:
+    def _outside_target(self, expr: str, bound: dict[str, str], file_path: str) -> str | None:
         """The dotted path of a base outside the repository, or None: in the repository (one the resolver did not
         link), or defined in the class's own file by an assignment, which cannot be followed."""
         root, _, rest = expr.partition(".")
-        if root not in bound:
-            return f"builtins.{expr}" if hasattr(builtins, root) else None
-        target = bound[root] + (f".{rest}" if rest else "")
+        if root in bound:
+            target = bound[root] + (f".{rest}" if rest else "")
+            return None if target.startswith(".") or self._in_repo(target) else target
+        if hasattr(builtins, root):
+            return f"builtins.{expr}"
+        # `from torch.nn import *` then `class Encoder(Module)`: the name can only have come from a star import
+        stars = [f"{m}.{expr}" for m in self._star_modules(file_path)]
+        return next((t for t in stars if not self._in_repo(t)), None)
+
+    def _in_repo(self, target: str) -> bool:
+        """Whether the class *target* names is defined in the repository: a class of that name in a module under
+        its top-level package. A path suffix alone is not enough: ``app/http.py`` does not define
+        ``http.server.HTTPServer``."""
         parts = target.split(".")
-        if target.startswith(".") or any(".".join(parts[:i]) in self._own_modules for i in range(1, len(parts))):
-            return None
-        return target
+        top = parts[0]
+        return any(key == top or key.startswith(f"{top}.") for key in self._class_modules.get(parts[-1], ()))
+
+    def _star_modules(self, file_path: str) -> list[str]:
+        node = self._files.get(file_path)
+        if node is None:
+            return []
+        return [m for rec in records(node) if rec.get("is_star") and (m := imported_module(file_path, rec))]
 
 
 @functools.cache

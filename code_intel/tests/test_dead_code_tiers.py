@@ -81,3 +81,31 @@ def test_the_tool_lists_the_unreachable_tier_after_the_confirmed_one(tmp_path: P
     assert out.startswith("# Dead code: 3 confirmed in 1 files; 3 unreachable")
     assert out.index("## Confirmed dead (3)") < out.index("## Unreachable (3)")
     assert "_Only dead code refers to these: delete them together with it._" in out
+
+
+def _loaded(tmp_path: Path, files: dict[str, str]) -> KuzuAdapter:
+    graph = build_python_graph(tmp_path / "repo", files)
+    db = KuzuAdapter(tmp_path / "graph.db")
+    db.init_db()
+    db.bulk_load(graph)
+    return db
+
+
+def test_the_two_dead_tiers_share_one_limit(tmp_path: Path) -> None:
+    # they split what used to be one list: a limit of 2 lists 2 symbols, not 2 per tier
+    out = format_dead_code(_loaded(tmp_path, {"shop/legacy.py": LEGACY, "shop/app.py": APP}), None, "", include_hints=False, limit=2)
+    assert isinstance(out, str)
+    assert sum(line.startswith("- L") for line in out.splitlines()) == 2
+    assert "## Unreachable (3)" in out and "... 3 more" in out
+
+
+def test_the_hints_count_the_unreachable_tier(tmp_path: Path) -> None:
+    files = {
+        "shop/legacy.py": "from shop.helpers import pad\n\n\ndef render_legacy(x):\n    return pad(x)\n",
+        "shop/helpers.py": "def pad(x):\n    return x\n",
+    }
+    out = format_dead_code(_loaded(tmp_path, files), "shop/helpers.py", "", include_hints=True)
+    assert isinstance(out, str)
+    assert "## Unreachable (1)" in out
+    assert "No dead code detected" not in out
+    assert "Delete the 1 unreachable symbol(s) together with the dead code that refers to them" in out

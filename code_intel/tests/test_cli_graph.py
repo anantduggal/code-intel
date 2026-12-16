@@ -158,6 +158,11 @@ def test_dead_lists_the_unreferenced_function(shop):
     assert "Confirmed dead" in run(shop, "dead").output
 
 
+def test_dead_accepts_the_import_kind(shop):
+    res = run(shop, "dead", "--kind", "import")
+    assert res.exit_code == 0, res.output
+
+
 def test_diff_impact_report(shop):
     r = run_json(shop, "diff-impact", "HEAD~1..HEAD")
     changed = {c["name"]: c for c in r["changed"]}

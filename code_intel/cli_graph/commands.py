@@ -158,7 +158,7 @@ def where(name: str, limit: int, db: str, repo: str, as_json: bool) -> None:
 @click.option("--tests", "include_tests", is_flag=True, default=False, help="Include symbols in test files")
 @click.option("--limit", default=50, show_default=True, help="Rows shown per tier")
 @click.option("--language", default=None, help="Only this language (python, typescript, javascript, go, rust, java)")
-@click.option("--kind", default=None, type=click.Choice(["function", "method", "class", "constant"]),
+@click.option("--kind", default=None, type=click.Choice(["function", "method", "class", "constant", "import"]),
               help="Only this kind of symbol")
 @_common
 def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, language: str | None, kind: str | None,

@@ -130,6 +130,20 @@ def test_a_one_character_prefix_counts_only_on_self(tmp_path: Path) -> None:
     assert _status(graph, "shop/caption.py:Ticket._stub:Method") == "dead"
 
 
+def test_a_one_character_prefix_on_self_outside_a_class_keeps_nothing_alive(tmp_path: Path) -> None:
+    # a module-level property factory: no class family scopes the read, and "_*" would reach every private name
+    source = (
+        "def _proxy(name):\n"
+        "    return property(lambda self: getattr(self, '_' + name))\n\n\n"
+        "def _never_called():\n"
+        "    return 1\n\n\n"
+        "SIZE = _proxy('size')\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/props.py": source})
+    assert _status(graph, "shop/props.py:_proxy:Function") == "alive"
+    assert _status(graph, "shop/props.py:_never_called:Function") == "dead"
+
+
 def test_setattr_with_a_prefix_keeps_nothing_alive(tmp_path: Path) -> None:
     # setattr(cls, "get_%s_display" % name, ...) creates attributes; it reads no existing method
     source = (

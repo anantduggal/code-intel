@@ -124,6 +124,77 @@ def test_each_dotted_import_needs_its_own_attribute_path(tmp_path: Path) -> None
     assert _dead_imports(graph, "shop/fetch.py") == {"urllib.parse": 1}
 
 
+def test_dotted_imports_stay_when_their_root_module_is_read_itself(tmp_path: Path) -> None:
+    # logging.getLogger() needs `logging` bound: deleting both submodule imports would unbind it (ruff agrees)
+    source = (
+        "import logging.handlers\n"
+        "import logging.config\n"
+        "import urllib.parse\n"
+        "import urllib.request\n"
+        "log = logging.getLogger()\n"
+        "page = urllib.request.urlopen\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/log.py": source})
+    assert _dead_imports(graph, "shop/log.py") == {"urllib.parse": 3}
+
+
+def test_an_import_under_a_global_declaration_binds_the_module_name(tmp_path: Path) -> None:
+    source = (
+        "np = None\n\n\ndef setup():\n    global np\n    import numpy as np\n    import json\n\n\ndef use():\n    return np.array([1])\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/num.py": source})
+    assert _dead_imports(graph, "shop/num.py") == {"json": 7}
+
+
+def test_noqa_on_the_first_line_of_a_parenthesised_import_keeps_every_name(tmp_path: Path) -> None:
+    source = "from json import (  # noqa: F401\n    dumps,\n    loads,\n)\nfrom os import (\n    sep,\n)\n"
+    graph = build_python_graph(tmp_path, {"shop/compat.py": source})
+    assert _dead_imports(graph, "shop/compat.py") == {"sep": 6}
+
+
+def test_a_class_body_import_is_a_class_attribute_and_is_not_reported(tmp_path: Path) -> None:
+    source = "import os\n\n\nclass Codec:\n    import json\n\n    def dump(self):\n        return self.json.dumps({})\n"
+    graph = build_python_graph(tmp_path, {"shop/codec.py": source})
+    assert _dead_imports(graph, "shop/codec.py") == {"os": 1}
+
+
+def test_a_name_read_through_a_package_attribute_chain_keeps_the_submodules_import(tmp_path: Path) -> None:
+    files = {
+        "app/__init__.py": "from . import money\n",
+        "app/money.py": "from decimal import Decimal\nfrom fractions import Fraction\n",
+        "app/cart.py": "import app\n\n\ndef total():\n    return app.money.Decimal(1)\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _dead_imports(graph, "app/money.py") == {"Fraction": 2}
+
+
+def test_a_string_argument_of_a_generic_type_is_a_forward_reference_and_a_dict_key_is_not(tmp_path: Path) -> None:
+    source = (
+        "from typing import TYPE_CHECKING, Optional, TypeAlias\n"
+        "if TYPE_CHECKING:\n"
+        "    from shop.models import Order, Refund, Invoice\n"
+        "MaybeOrder = Optional['Order']\n"
+        "RefundRef: TypeAlias = 'Refund'\n"
+        "HANDLERS = {}\n"
+        "pick = HANDLERS['Invoice']\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/types.py": source, "shop/models.py": "class Order: ...\n"})
+    assert _dead_imports(graph, "shop/types.py") == {"Invoice": 3}
+
+
+def test_every_way_of_building_dunder_all_exports_its_names(tmp_path: Path) -> None:
+    source = (
+        "from json import dumps\n"
+        "from os import sep\n"
+        "from re import sub\n"
+        "from io import StringIO\n"
+        "__all__ = ['dumps'] + ['sep']\n"
+        "__all__.append('sub')\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/api.py": source})
+    assert _dead_imports(graph, "shop/api.py") == {"StringIO": 4}
+
+
 def test_imports_in_a_package_init_are_not_reported(tmp_path: Path) -> None:
     files = {
         "shop/__init__.py": "from shop.cart import Cart\nimport json\n",

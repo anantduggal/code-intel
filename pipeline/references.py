@@ -112,26 +112,50 @@ def read_names_in_source(source: bytes, parser: Parser | None = None) -> Iterato
 
 
 def module_dunder_all(root: Any) -> list[str]:
-    """String entries of module-level ``__all__ = [...]`` / ``__all__ += [...]`` assignments."""
+    """String entries of module-level ``__all__``: ``= [...]``, ``+= [...]``, ``= [...] + [...]``,
+    ``.extend([...])`` and ``.append("x")``."""
     out: list[str] = []
     for stmt in root.named_children:
-        value = _dunder_all_value(stmt)
-        for item in value.named_children if value is not None else ():
+        expr = stmt.named_children[0] if stmt.type == "expression_statement" and stmt.named_children else None
+        for item in _dunder_all_items(expr) if expr is not None else ():
             entry = _string_value(item)
             if entry and entry not in out:
                 out.append(entry)
     return out
 
 
-def _dunder_all_value(stmt: Any) -> Any | None:
-    """The right side of ``__all__ = ...`` / ``__all__ += ...`` when *stmt* is one."""
-    expr = stmt.named_children[0] if stmt.type == "expression_statement" and stmt.named_children else None
-    if expr is None or expr.type not in ("assignment", "augmented_assignment"):
-        return None
-    left = expr.child_by_field_name("left")
-    if left is None or left.type != "identifier" or _text(left) != "__all__":
-        return None
-    return expr.child_by_field_name("right")
+def _dunder_all_items(expr: Any) -> list[Any]:
+    """The string nodes *expr* adds to ``__all__``, when it is an assignment to it or an extend / append call."""
+    if expr.type in ("assignment", "augmented_assignment"):
+        left, right = expr.child_by_field_name("left"), expr.child_by_field_name("right")
+        is_all = left is not None and left.type == "identifier" and _text(left) == "__all__"
+        return list(_all_items(right)) if is_all and right is not None else []
+    return _dunder_all_grown(expr) if expr.type == "call" else []
+
+
+def _dunder_all_grown(call: Any) -> list[Any]:
+    """``__all__.extend([...])`` -> its strings; ``__all__.append("x")`` -> that string."""
+    fn, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
+    if fn is None or args is None or args.type != "argument_list" or _text(fn) not in _ALL_GROWERS:
+        return []
+    positional = _positional(args)
+    if not positional:
+        return []
+    return [positional[0]] if _text(fn) == "__all__.append" else list(_all_items(positional[0]))
+
+
+#: Calls that add to ``__all__``
+_ALL_GROWERS = frozenset({"__all__.extend", "__all__.append"})
+
+
+def _all_items(value: Any) -> Iterator[Any]:
+    """The string items of an ``__all__`` value: a list or tuple of strings, or a ``+`` of them."""
+    if value.type == "binary_operator":
+        for side in (value.child_by_field_name("left"), value.child_by_field_name("right")):
+            if side is not None:
+                yield from _all_items(side)
+        return
+    yield from (item for item in value.named_children if _string_value(item))
 
 
 def _text(node: Any) -> str:
@@ -200,6 +224,13 @@ def _is_self(node: Any) -> bool:
         obj, attr = node.child_by_field_name("object"), node.child_by_field_name("attribute")
         return obj is not None and attr is not None and _text(attr) == "__class__" and _is_self(obj)
     return node.type == "call" and _is_type_of_self(node)
+
+
+def _inside_class(node: Any) -> bool:
+    cur = node.parent
+    while cur is not None and cur.type != "class_definition":
+        cur = cur.parent
+    return cur is not None
 
 
 def _is_type_of_self(call: Any) -> bool:
@@ -294,6 +325,29 @@ def _type_strings(node: Any) -> Iterator[Read]:
             yield Read(m.group(), _line(sub), ANNOT)
 
 
+def _read_subscript(node: Any, store: bool) -> Iterator[Read]:
+    # `MaybeOrder = Optional['Order']` outside an annotation: a string argument of a generic type is a forward
+    # reference too. Only of a generic: `handlers['refund']` reads no name.
+    if _names_a_generic(node.child_by_field_name("value")):
+        for sub in node.children_by_field_name("subscript"):
+            for part in sub.named_children if sub.type == "list" else (sub,):
+                if part.type == "string":
+                    yield from _type_strings(part)
+    yield from _read_children(node, store)
+
+
+#: Lower-case builtins that take type arguments (``list['Order']``)
+_LOWER_GENERICS = frozenset({"list", "dict", "set", "frozenset", "tuple", "type"})
+
+
+def _names_a_generic(value: Any) -> bool:
+    """``Optional``, ``typing.List``, ``list``: a name that looks like a generic type (CamelCase, not CONSTANT_CASE)."""
+    if value is None or value.type not in ("identifier", "attribute"):
+        return False
+    name = _text(value).rsplit(".", 1)[-1]
+    return name in _LOWER_GENERICS or (name[:1].isupper() and not name.isupper())
+
+
 def _read_definition(node: Any, _store: bool) -> Iterator[Read]:
     name = node.child_by_field_name("name")
     for child in node.children:
@@ -320,15 +374,16 @@ def _read_assignment(node: Any, _store: bool) -> Iterator[Read]:
     if left is not None:
         # ``x += 1`` reads x; ``x = 1`` does not (but ``a.b = 1`` reads a)
         yield from _reads(left, store=(node.type == "assignment"))
-        if right is not None and left.type == "identifier" and _text(left) == "__all__":
-            yield from _all_entries(right)
+        yield from _all_reads(_dunder_all_items(node))
+    if ann is not None and right is not None and right.type == "string" and _text(ann).rsplit(".", 1)[-1] == "TypeAlias":
+        yield from _type_strings(right)  # `OrderRef: TypeAlias = "Order"`: a forward reference
     for part in (ann, right):
         if part is not None:
             yield from _reads(part, store=False)
 
 
-def _all_entries(value: Any) -> Iterator[Read]:
-    for item in value.named_children:
+def _all_reads(items: list[Any]) -> Iterator[Read]:
+    for item in items:
         entry = _string_value(item)
         if entry:
             yield Read(entry, _line(item), ALL)
@@ -369,6 +424,8 @@ def _string_arg_reads(fn: Any, args: Any) -> Iterator[Read]:
         yield from _type_string_args(fname, args)
     if fn.type == "identifier" and fname in _ATTR_STRING_FUNCS:
         yield from _attribute_string_arg(fname, args)
+    if _text(fn) in _ALL_GROWERS:
+        yield from _all_reads(_dunder_all_items(fn.parent))
 
 
 def _type_string_args(fname: str, args: Any) -> Iterator[Read]:
@@ -393,8 +450,10 @@ def _attribute_string_arg(fname: str, args: Any) -> Iterator[Read]:
     elif fname in ("getattr", "hasattr"):  # setattr with a prefix creates names, reads none
         prefix = _string_prefix(positional[1])
         on_self = _is_self(positional[0])
-        # one character is enough on self: getattr(self, "_" + style) reaches only that class family's _* methods
-        if prefix and (on_self or len(prefix) >= 2):
+        # one character is enough on self in a class: getattr(self, "_" + style) reaches only that class family's _*
+        # methods. Outside a class (a property factory's lambda) no family scopes it, and "_*" would reach every
+        # private name.
+        if prefix and (len(prefix) >= 2 or (on_self and _inside_class(positional[1]))):
             yield Read(f"{'self.' if on_self else ''}{prefix}*", _line(positional[1]), STRING)
 
 
@@ -454,6 +513,7 @@ _READERS: dict[str, Reader] = {
     "keyword_argument": _read_value,
     "call": _read_call,
     "string": _read_string,
+    "subscript": _read_subscript,
     **dict.fromkeys(_TARGET_GROUPS, _read_targets),
     **dict.fromkeys(("global_statement", "nonlocal_statement", "comment", "keyword_identifier"), _read_nothing),
 }

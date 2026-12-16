@@ -21,7 +21,7 @@ import logging
 import time
 from collections import defaultdict
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from mcp.types import CallToolResult
 
@@ -225,8 +225,14 @@ def _why(sym: dict[str, Any]) -> str:
     return sym.get("dead_evidence") or sym.get("dead_reason") or ""
 
 
-def _listing(title: str, symbols: list[dict[str, Any]], limit: int, budget: int) -> tuple[list[str], int]:
-    """Markdown for one tier, grouped by file, cut at ``limit`` symbols or ``budget`` characters. Returns lines, shown."""
+class _Listed(NamedTuple):
+    lines: list[str]
+    shown: int  # symbols listed
+    used: int  # characters spent on headings and rows
+
+
+def _listing(title: str, symbols: list[dict[str, Any]], limit: int, budget: int) -> _Listed:
+    """Markdown for one tier, grouped by file, cut at ``limit`` symbols or ``budget`` characters."""
     lines = [f"## {title} ({len(symbols)})", ""]
     shown, used = 0, 0
     for file_path, syms in _by_file(symbols):
@@ -245,7 +251,7 @@ def _listing(title: str, symbols: list[dict[str, Any]], limit: int, budget: int)
         lines.append("")
     if len(symbols) > shown:
         lines += [_rest(symbols, shown), ""]
-    return lines, shown
+    return _Listed(lines, shown, used)
 
 
 def _row(sym: dict[str, Any]) -> str:
@@ -302,7 +308,7 @@ def format_dead_code(
     show_possibly = bool({"all", "possibly_dead"} & set(include or []))
     parts += _tier_lines(data, limit, show_possibly)
     if include_hints:
-        parts.append(dead_code_hints(len(data["confirmed"]), len(data["possibly"])))
+        parts.append(dead_code_hints(len(data["confirmed"]), len(data["possibly"]), len(data["unreachable"])))
     return "\n".join(parts)
 
 
@@ -329,19 +335,26 @@ def _title(data: dict[str, Any], path: str | None, kind: str | list[str] | None)
 
 
 def _tier_lines(data: dict[str, Any], limit: int, show_possibly: bool) -> list[str]:
-    confirmed, unreachable, possibly = data["confirmed"], data["unreachable"], data["possibly"]
-    out = _listing("Confirmed dead", confirmed, limit, CHAR_BUDGET)[0] if confirmed else ["No confirmed dead code.\n"]
-    if unreachable:
-        lines = _listing("Unreachable", unreachable, limit, CHAR_BUDGET)[0]
-        out += [lines[0], "_Only dead code refers to these: delete them together with it._", *lines[1:]]
+    possibly = data["possibly"]
+    out = _dead_tier_lines(data["confirmed"], data["unreachable"], limit)
     if show_possibly:
-        out += _listing("Possibly dead", possibly, limit, CHAR_BUDGET)[0] if possibly else ["## Possibly dead (0)\n"]
+        out += _listing("Possibly dead", possibly, limit, CHAR_BUDGET).lines if possibly else ["## Possibly dead (0)\n"]
     elif possibly:
         out.append(f"_{len(possibly)} possibly dead (test-only callers, one low-confidence caller, deprecated) not "
                    "listed: include=[\"possibly_dead\"] lists them._\n")
     if data["counts"]["hidden_test_symbols"]:
         out.append(f"_{data['counts']['hidden_test_symbols']} dead symbols in test files not listed: include_tests=true._\n")
     return out
+
+
+def _dead_tier_lines(confirmed: list[dict[str, Any]], unreachable: list[dict[str, Any]], limit: int) -> list[str]:
+    """Confirmed dead, then Unreachable. The two tiers split what used to be one list, so they share its ``limit``
+    and character budget: the unreachable tier gets what the confirmed one leaves."""
+    first = _listing("Confirmed dead", confirmed, limit, CHAR_BUDGET) if confirmed else _Listed(["No confirmed dead code.\n"], 0, 0)
+    if not unreachable:
+        return first.lines
+    rest = _listing("Unreachable", unreachable, limit - first.shown, CHAR_BUDGET - first.used).lines
+    return [*first.lines, rest[0], "_Only dead code refers to these: delete them together with it._", *rest[1:]]
 
 
 def forbid_unknown_arguments(mcp: Any, tool_name: str) -> None:
