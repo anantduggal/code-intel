@@ -1,0 +1,33 @@
+id: click-impact-resolve-color-default
+repo: click
+class: impact
+smoke: true
+question: >-
+  If `resolve_color_default` (defined in `src/click/globals.py`) were deleted, which code in the repository would
+  break? Include every function or method whose body uses it, and every module whose module-level code (for
+  example an import statement) uses it.
+answer_spec: >-
+  List functions and methods as `path:QualifiedName`; for a module whose top-level code uses it, give
+  `path:<module>`. Do not list `src/click/globals.py` itself unless something else in that file uses it.
+truth:
+  items:
+    - src/click/termui.py:echo_via_pager
+    - src/click/termui.py:progressbar
+    - src/click/utils.py:echo
+    - src/click/exceptions.py:ClickException.__init__
+    - src/click/termui.py:<module>
+    - src/click/utils.py:<module>
+    - src/click/exceptions.py:<module>
+  source: hand
+  method: >-
+    grep -rnw resolve_color_default . over *.py, *.rst, *.md: 4 calls + 3 imports outside the definition
+    (src/click/globals.py:54); nothing in tests, examples or docs; not re-exported from src/click/__init__.py.
+    Call sites mapped with eval/agent_ab/enclosing.py.
+  evidence:
+    - "src/click/termui.py:266 color = resolve_color_default(color) (echo_via_pager)"
+    - "src/click/termui.py:415 color = resolve_color_default(color) (progressbar)"
+    - "src/click/utils.py:308 color = resolve_color_default(color) (echo)"
+    - "src/click/exceptions.py:35 self.show_color = resolve_color_default() (ClickException.__init__)"
+    - "src/click/termui.py:12 from .globals import resolve_color_default"
+    - "src/click/utils.py:19 from .globals import resolve_color_default"
+    - "src/click/exceptions.py:6 from .globals import resolve_color_default"

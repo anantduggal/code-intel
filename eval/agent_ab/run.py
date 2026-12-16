@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Agent A/B runner: does a coding agent answer code questions better, cheaper or faster with code-intel?
+
+Each task (``tasks/*.yaml``) is run under one or more arms with Claude Code headless
+(``claude -p --output-format stream-json``):
+
+* ``A``: grep / read only (Read, Grep, Glob, read-only Bash). No MCP server. Works without code-intel installed.
+* ``B``: A + the code-intel MCP server (stdio), pointed at a graph prebuilt from the same commit.
+* ``C``: B + a one-paragraph steering note that says when to use the code-intel tools (the adoption question).
+* ``P``: A + a placebo MCP server with the same tool names and schemas that returns nothing useful.
+
+Every run happens in a fresh, opaque temp directory that holds only an export of the subject repo at the task's
+pinned commit (``git archive``: tracked files, no ``.git``, no history), so nothing from our own folders can leak in.
+The graph and the MCP config live outside that directory.
+
+Output, under ``--out``:
+* ``results.jsonl``: one row per (task, arm, seed): score, tokens, turns, tool calls, wall time, adoption.
+* ``raw/<task>__<arm>__s<seed>.jsonl``: the raw stream-json transcript (and ``.stderr``).
+* ``batch.json``: the batch's config (model, code-intel sha, arms, seeds, task ids, the exact claude argv shape).
+
+Resumable: a (task, arm, seed) already in ``results.jsonl`` is skipped unless ``--force``.
+
+Typical use::
+
+    python eval/agent_ab/run.py --smoke --arms A,B --seeds 1 --model claude-sonnet-5-5 --out eval/agent_ab/runs/smoke1
+    python eval/agent_ab/report.py eval/agent_ab/runs/smoke1
+
+``--dry-run`` prints the claude commands without running them; ``--claude-bin`` swaps in another binary (tests use
+a stub that replays a canned transcript).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from score import extract_answer, score_items  # noqa: E402
+
+REPO_ROOT = HERE.parent.parent  # the code-intel checkout under test
+MCP_SERVER_NAME = "codeintel"
+MCP_PREFIX = f"mcp__{MCP_SERVER_NAME}__"
+
+READ_ONLY_BASH = [
+    "ls", "cat", "head", "tail", "wc", "find", "grep", "egrep", "rg", "sed -n", "awk", "sort", "uniq", "cut",
+    "tree", "file", "stat", "du", "pwd", "echo", "basename", "dirname", "realpath", "diff", "xargs grep",
+]
+BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash"]
+
+STEERING_NOTE = (
+    "This repository has been indexed by code-intel, a code knowledge graph, available as MCP tools named "
+    f"{MCP_PREFIX}*. Use them for structural questions before grepping: `context` for a symbol's callers, callees "
+    "and types; `impact` for what breaks if a symbol changes (its blast radius); `query` to find where something is "
+    "defined or handled; `dead_code` for unused symbols; `cypher` for anything else about the graph. Tool results "
+    "carry file paths and line numbers, so read only the code you need to confirm. The graph can miss some calls "
+    "(for example through untyped variables), so confirm with Grep or Read when a result looks incomplete."
+)
+
+PROMPT_TEMPLATE = """\
+You are answering a question about the code in the current directory, which holds {describe}. \
+Do not modify any files.
+
+Question: {question}
+
+{answer_spec}
+
+When you are done, end your reply with exactly one fenced JSON block of this form:
+```json
+{{"answer": ["path/to/file.py:QualifiedName", "..."]}}
+```
+Each item is a path relative to the repository root, a colon, and the qualified name inside that file: \
+`function_name`, `ClassName`, or `ClassName.method_name` (nested: `Outer.Inner.method`). Use `<module>` for code at \
+module level. List each item once. If nothing qualifies, answer with an empty list.
+"""
+
+DEFAULT_ANSWER_SPEC = "Answer with the set of code symbols the question asks for."
+
+
+# --------------------------------------------------------------------------------------------- tasks / fixtures
+
+
+def load_fixtures(path: str | None = None) -> dict[str, dict]:
+    return yaml.safe_load(Path(path or HERE / "fixtures.yaml").read_text())
+
+
+def load_tasks(patterns: list[str]) -> list[dict]:
+    paths: list[str] = []
+    for pat in patterns:
+        paths.extend(sorted(glob.glob(pat)))
+    tasks = []
+    for p in paths:
+        t = yaml.safe_load(Path(p).read_text())
+        t["_file"] = p
+        for k in ("id", "repo", "class", "question", "truth"):
+            if k not in t:
+                raise SystemExit(f"{p}: missing key {k!r}")
+        if not isinstance(t["truth"].get("items"), list):
+            raise SystemExit(f"{p}: truth.items must be a list")
+        tasks.append(t)
+    ids = [t["id"] for t in tasks]
+    dup = [i for i, n in Counter(ids).items() if n > 1]
+    if dup:
+        raise SystemExit(f"duplicate task ids: {dup}")
+    return tasks
+
+
+# --------------------------------------------------------------------------------------------- repos and graphs
+
+
+def _git(*args: str, cwd: Path | None = None) -> str:
+    env = dict(os.environ)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    out = subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def ensure_source(cache: Path, name: str, fx: dict, local: dict[str, str]) -> Path:
+    """A git checkout of the fixture at its sha, under ``cache/src`` (the graph is built from it)."""
+    dest = cache / "src" / f"{name}@{fx['sha'][:7]}"
+    if (dest / ".git").exists():
+        if _git("rev-parse", "HEAD", cwd=dest) == fx["sha"]:
+            return dest
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    src = local.get(name) or fx["url"]
+    tmp = dest.with_name(dest.name + ".part")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    print(f"[prep] clone {name} from {src} at {fx['sha'][:10]}", flush=True)
+    _git("clone", "--quiet", "--no-checkout", src, str(tmp))
+    try:
+        _git("checkout", "--quiet", fx["sha"], cwd=tmp)
+    except subprocess.CalledProcessError:
+        _git("fetch", "--quiet", "--depth", "1", "origin", fx["sha"], cwd=tmp)
+        _git("checkout", "--quiet", fx["sha"], cwd=tmp)
+    if _git("rev-parse", "HEAD", cwd=tmp) != fx["sha"]:
+        raise SystemExit(f"{name}: checkout is not at {fx['sha']}")
+    tmp.rename(dest)
+    return dest
+
+
+def ensure_export(cache: Path, name: str, fx: dict, src: Path) -> Path:
+    """Tracked files only, no .git: the template every run's work dir is copied from."""
+    dest = cache / "export" / f"{name}@{fx['sha'][:7]}"
+    if (dest / ".complete").exists():
+        return dest
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    arch = subprocess.run(["git", "archive", "--format=tar", fx["sha"]], cwd=src, check=True, capture_output=True)
+    subprocess.run(["tar", "-x", "-C", str(dest)], input=arch.stdout, check=True)
+    (dest / ".complete").write_text(fx["sha"])
+    return dest
+
+
+def repo_files(export: Path) -> set[str]:
+    out = set()
+    for p in export.rglob("*"):
+        if p.is_file() and p.name != ".complete":
+            out.add(p.relative_to(export).as_posix())
+    return out
+
+
+def code_intel_version(ci_root: Path) -> str:
+    try:
+        sha = _git("rev-parse", "--short=12", "HEAD", cwd=ci_root)
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", "code_intel", "pipeline",
+                                "search"], cwd=ci_root, capture_output=True, text=True).stdout.strip()
+        return sha + ("-dirty" if dirty else "")
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return "unknown"
+
+
+def ci_python(ci_root: Path, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    venv = ci_root / ".venv" / "bin" / "python"
+    if not venv.exists():
+        print(f"[prep] uv sync in {ci_root}", flush=True)
+        subprocess.run(["uv", "sync", "--python", "3.12", "--frozen"], cwd=ci_root, check=True)
+    return str(venv)
+
+
+def ensure_graph(cache: Path, name: str, fx: dict, src: Path, py: str, ci_ver: str, rebuild: bool) -> Path:
+    """Build (once per subject sha × code-intel version) the graph the B/C arms serve."""
+    gdir = cache / "graphs" / f"{name}@{fx['sha'][:7]}__ci-{ci_ver}"
+    db = gdir / "graph.db"
+    if (gdir / ".complete").exists() and not rebuild and not ci_ver.endswith("-dirty"):
+        return db
+    if gdir.exists():
+        shutil.rmtree(gdir)
+    gdir.mkdir(parents=True)
+    print(f"[prep] build graph {gdir.name}", flush=True)
+    t0 = time.time()
+    log = gdir / "build.log"
+    with log.open("w") as fh:
+        r = subprocess.run([py, "-m", "code_intel.cli", "build", "--repo", str(src), "--db", str(db)],
+                           cwd=str(gdir), stdout=fh, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        raise SystemExit(f"graph build failed for {name}; see {log}")
+    (gdir / ".complete").write_text(json.dumps({"ci": ci_ver, "sha": fx["sha"], "build_s": round(time.time() - t0, 1)}))
+    return db
+
+
+# --------------------------------------------------------------------------------------------- one run
+
+
+def build_prompt(task: dict, fx: dict) -> str:
+    return PROMPT_TEMPLATE.format(
+        describe=fx["describe"],
+        question=task["question"].strip(),
+        answer_spec=(task.get("answer_spec") or DEFAULT_ANSWER_SPEC).strip(),
+    )
+
+
+def mcp_config(arm: str, py: str, db_copy: Path | None, specs: Path | None = None) -> dict:
+    if arm in ("B", "C"):
+        return {"mcpServers": {MCP_SERVER_NAME: {"type": "stdio", "command": py,
+                                                  "args": ["-m", "code_intel.mcp.server", "--db", str(db_copy)],
+                                                  "env": {"PYTHONUNBUFFERED": "1"}}}}
+    if arm == "P":
+        return {"mcpServers": {MCP_SERVER_NAME: {"type": "stdio", "command": py,
+                                                  "args": [str(HERE / "placebo_server.py"), "--specs", str(specs)],
+                                                  "env": {"PYTHONUNBUFFERED": "1"}}}}
+    return {"mcpServers": {}}
+
+
+def claude_argv(args: argparse.Namespace, arm: str, prompt: str, mcp_cfg_path: Path) -> list[str]:
+    allowed = list(BUILTIN_TOOLS[:3]) + [f"Bash({c}:*)" for c in READ_ONLY_BASH]
+    if arm in ("B", "C", "P"):
+        allowed.append(f"mcp__{MCP_SERVER_NAME}")
+    argv = [
+        args.claude_bin, "-p", prompt,
+        "--output-format", "stream-json", "--verbose",
+        "--model", args.model,
+        "--max-turns", str(args.max_turns),
+        "--strict-mcp-config", "--mcp-config", str(mcp_cfg_path),
+        "--tools", ",".join(BUILTIN_TOOLS),
+        "--allowedTools", ",".join(allowed),
+        "--permission-mode", "dontAsk",
+        "--no-session-persistence",
+    ]
+    if args.isolation == "settings":
+        argv += ["--setting-sources", "project,local", "--disable-slash-commands"]
+    elif args.isolation == "bare":
+        argv += ["--bare"]
+    if args.effort:
+        argv += ["--effort", args.effort]
+    if args.max_budget_usd:
+        argv += ["--max-budget-usd", str(args.max_budget_usd)]
+    if arm == "C":
+        argv += ["--append-system-prompt", STEERING_NOTE]
+    return argv
+
+
+def parse_stream(lines: list[str]) -> dict[str, Any]:
+    """Pull tokens, turns, tool calls, the final text and MCP status out of a stream-json transcript."""
+    tool_calls: Counter[str] = Counter()
+    ci_seq: list[str] = []
+    final_text = ""
+    last_assistant_text = ""
+    result: dict[str, Any] = {}
+    init: dict[str, Any] = {}
+    assistant_msgs = 0
+    usage_sum = Counter()
+    seen_msg_ids: set[str] = set()
+    tool_errors = 0
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            ev = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        typ = ev.get("type")
+        if typ == "system" and ev.get("subtype") == "init":
+            init = ev
+        elif typ == "assistant":
+            msg = ev.get("message") or {}
+            mid = msg.get("id")
+            if mid and mid not in seen_msg_ids:
+                seen_msg_ids.add(mid)
+                assistant_msgs += 1
+                for k, v in (msg.get("usage") or {}).items():
+                    if isinstance(v, (int, float)):
+                        usage_sum[k] += v
+            texts = []
+            for blk in msg.get("content") or []:
+                if blk.get("type") == "tool_use":
+                    name = blk.get("name", "?")
+                    tool_calls[name] += 1
+                    if name.startswith(MCP_PREFIX):
+                        ci_seq.append(name[len(MCP_PREFIX):])
+                elif blk.get("type") == "text":
+                    texts.append(blk.get("text", ""))
+            if texts:
+                last_assistant_text = "\n".join(texts)
+        elif typ == "user":
+            for blk in (ev.get("message") or {}).get("content") or []:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result" and blk.get("is_error"):
+                    tool_errors += 1
+        elif typ == "result":
+            result = ev
+    final_text = result.get("result") or last_assistant_text
+    usage = result.get("usage") or dict(usage_sum)
+    inp = int(usage.get("input_tokens", 0) or 0)
+    cc = int(usage.get("cache_creation_input_tokens", 0) or 0)
+    cr = int(usage.get("cache_read_input_tokens", 0) or 0)
+    out = int(usage.get("output_tokens", 0) or 0)
+    mcp_status = {s.get("name"): s.get("status") for s in (init.get("mcp_servers") or [])}
+    ci_tools_listed = sorted(t[len(MCP_PREFIX):] for t in (init.get("tools") or []) if t.startswith(MCP_PREFIX))
+    return {
+        "final_text": final_text,
+        "result_subtype": result.get("subtype"),
+        "is_error": bool(result.get("is_error")) if result else True,
+        "num_turns": result.get("num_turns", assistant_msgs),
+        "duration_ms": result.get("duration_ms"),
+        "duration_api_ms": result.get("duration_api_ms"),
+        "cost_usd": result.get("total_cost_usd"),
+        "tokens": {"input": inp, "cache_creation": cc, "cache_read": cr, "output": out,
+                   "total_in": inp + cc + cr, "total": inp + cc + cr + out},
+        "tool_calls": dict(tool_calls),
+        "n_tool_calls": sum(tool_calls.values()),
+        "n_ci_calls": len(ci_seq),
+        "ci_sequence": ci_seq,
+        "used_ci": bool(ci_seq),
+        "tool_errors": tool_errors,
+        "mcp_status": mcp_status,
+        "ci_tools_listed": ci_tools_listed,
+        "model_reported": init.get("model"),
+        "has_result_event": bool(result),
+    }
+
+
+def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict) -> dict:
+    fx = ctx["fixtures"][task["repo"]]
+    export: Path = ctx["exports"][task["repo"]]
+    raw_dir = Path(args.out) / "raw"
+    tag = f"{task['id']}__{arm}__s{seed}"
+    base = Path(tempfile.mkdtemp(prefix="ab-"))
+    work = base / Path(task["repo"]).name.replace("@", "-")
+    side = Path(tempfile.mkdtemp(prefix="ab-side-"))  # MCP config + graph copy, outside the work dir
+    try:
+        shutil.copytree(export, work, ignore=shutil.ignore_patterns(".complete"))
+        db_copy = None
+        if arm in ("B", "C"):
+            gsrc = ctx["graphs"][task["repo"]]
+            db_copy = side / "graph" / gsrc.name
+            shutil.copytree(gsrc.parent, side / "graph", ignore=shutil.ignore_patterns("build.log", ".complete"))
+        cfg = side / "mcp.json"
+        cfg.write_text(json.dumps(mcp_config(arm, ctx["py"], db_copy, ctx.get("specs"))))
+        prompt = build_prompt(task, fx)
+        argv = claude_argv(args, arm, prompt, cfg)
+        if args.dry_run:
+            print(f"[dry] {tag}: cwd={work}\n      " + " ".join(_shq(a) for a in argv), flush=True)
+            return {}
+        env = dict(os.environ)
+        env["AGENT_AB_SEED"] = str(seed)
+        env.pop("CLAUDECODE", None)  # not a nested session
+        t0 = time.time()
+        try:
+            proc = subprocess.run(argv, cwd=str(work), env=env, capture_output=True, text=True,
+                                  timeout=args.timeout, stdin=subprocess.DEVNULL)
+            rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as e:
+            rc = -9
+            stdout = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+            stderr = (e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")) + "\n[timeout]"
+        wall = time.time() - t0
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        (raw_dir / f"{tag}.jsonl").write_text(stdout)
+        if stderr:
+            (raw_dir / f"{tag}.stderr").write_text(stderr)
+        parsed = parse_stream(stdout.splitlines())
+        answer, how = extract_answer(parsed["final_text"])
+        score = score_items(answer or [], task["truth"]["items"], ctx["files"][task["repo"]])
+        final_text = parsed.pop("final_text")
+        row = {
+            "task_id": task["id"], "class": task["class"], "repo": task["repo"], "arm": arm, "seed": seed,
+            "model": args.model, "ci_version": ctx["ci_ver"], "subject_sha": fx["sha"],
+            "exit_code": rc, "wall_s": round(wall, 2),
+            "answer": answer, "answer_parse": how, "answer_ok": answer is not None,
+            "f1": score["lenient"]["f1"], "precision": score["lenient"]["precision"],
+            "recall": score["lenient"]["recall"], "f1_strict": score["strict"]["f1"],
+            "score": score, **parsed,
+            "final_text_tail": final_text[-1500:] if final_text else "",
+            "workdir_name": work.name, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        if arm in ("B", "C", "P") and parsed["mcp_status"].get(MCP_SERVER_NAME) not in ("connected", None):
+            row["mcp_warning"] = f"MCP server status {parsed['mcp_status'].get(MCP_SERVER_NAME)!r}"
+        return row
+    finally:
+        if not args.keep_workdirs:
+            shutil.rmtree(base, ignore_errors=True)
+            shutil.rmtree(side, ignore_errors=True)
+
+
+def _shq(a: str) -> str:
+    if a and all(c.isalnum() or c in "-_./=:,@" for c in a):
+        return a
+    return "'" + a.replace("'", "'\\''") + "'"
+
+
+# --------------------------------------------------------------------------------------------- main
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tasks", nargs="*", default=[str(HERE / "tasks" / "*.yaml")], help="task yaml globs")
+    ap.add_argument("--task-ids", default="", help="comma list of task ids to keep")
+    ap.add_argument("--smoke", action="store_true", help="only tasks marked smoke: true")
+    ap.add_argument("--classes", default="", help="comma list of task classes to keep")
+    ap.add_argument("--arms", default="A,B", help="comma list from A,B,C,P")
+    ap.add_argument("--seeds", type=int, default=1, help="repeats per (task, arm)")
+    ap.add_argument("--model", default="claude-sonnet-5-5")
+    ap.add_argument("--effort", default="", help="optional --effort level passed to claude")
+    ap.add_argument("--max-turns", type=int, default=40)
+    ap.add_argument("--max-budget-usd", type=float, default=0.0, help="optional per-run budget cap")
+    ap.add_argument("--timeout", type=int, default=900, help="seconds per run")
+    ap.add_argument("--jobs", type=int, default=1, help="runs in parallel")
+    ap.add_argument("--out", required=True, help="batch output dir")
+    ap.add_argument("--fixtures", default=None, help="fixtures yaml (default: fixtures.yaml next to this file)")
+    ap.add_argument("--cache", default=str(Path.home() / ".cache" / "code-intel-agent-ab"))
+    ap.add_argument("--local-src", action="append", default=[], help="NAME=PATH: clone fixture NAME from a local repo")
+    ap.add_argument("--ci-python", default=None, help="python of the code-intel install under test")
+    ap.add_argument("--rebuild-graphs", action="store_true")
+    ap.add_argument("--isolation", choices=["settings", "bare", "none"], default="settings",
+                    help="settings: skip user settings/hooks/plugins/skills (default); bare: claude --bare "
+                         "(needs ANTHROPIC_API_KEY); none: the caller's full config")
+    ap.add_argument("--claude-bin", default="claude")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true", help="re-run jobs already in results.jsonl")
+    ap.add_argument("--keep-workdirs", action="store_true")
+    args = ap.parse_args(argv)
+
+    if os.sep in args.claude_bin:  # runs start in the work dir, so a relative path must be made absolute
+        args.claude_bin = str(Path(args.claude_bin).resolve())
+    arms = [a.strip().upper() for a in args.arms.split(",") if a.strip()]
+    bad = [a for a in arms if a not in ("A", "B", "C", "P")]
+    if bad:
+        raise SystemExit(f"unknown arms {bad}")
+    tasks = load_tasks(args.tasks)
+    if args.smoke:
+        tasks = [t for t in tasks if t.get("smoke")]
+    if args.task_ids:
+        keep = {x.strip() for x in args.task_ids.split(",")}
+        tasks = [t for t in tasks if t["id"] in keep]
+    if args.classes:
+        keep = {x.strip() for x in args.classes.split(",")}
+        tasks = [t for t in tasks if t["class"] in keep]
+    if not tasks:
+        raise SystemExit("no tasks selected")
+
+    fixtures = load_fixtures(args.fixtures)
+    cache = Path(args.cache).expanduser()
+    local = dict(x.split("=", 1) for x in args.local_src)
+    need_graph = any(a in ("B", "C", "P") for a in arms)  # P copies the real server's tool surface
+    need_py = need_graph
+    py = ci_python(REPO_ROOT, args.ci_python) if need_py else sys.executable
+    ci_ver = code_intel_version(REPO_ROOT)
+
+    exports, graphs, files = {}, {}, {}
+    for name in sorted({t["repo"] for t in tasks}):
+        fx = fixtures[name]
+        src = ensure_source(cache, name, fx, local)
+        exports[name] = ensure_export(cache, name, fx, src)
+        files[name] = repo_files(exports[name])
+        if need_graph:
+            graphs[name] = ensure_graph(cache, name, fx, src, py, ci_ver, args.rebuild_graphs)
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    specs = None
+    if "P" in arms:
+        specs = out / "placebo_specs.json"
+        if not specs.exists():
+            gdb = next(iter(graphs.values()))
+            tmpg = Path(tempfile.mkdtemp(prefix="ab-spec-"))
+            shutil.copytree(gdb.parent, tmpg / "g", ignore=shutil.ignore_patterns("build.log", ".complete"))
+            subprocess.run([py, str(HERE / "placebo_server.py"), "--dump", "--db", str(tmpg / "g" / gdb.name),
+                            "--specs", str(specs), "--python", py], check=True, capture_output=True)
+            shutil.rmtree(tmpg, ignore_errors=True)
+    res_path = out / "results.jsonl"
+    done = set()
+    if res_path.exists() and not args.force:
+        for ln in res_path.read_text().splitlines():
+            try:
+                r = json.loads(ln)
+                if not r.get("harness_error"):
+                    done.add((r["task_id"], r["arm"], r["seed"]))
+            except (json.JSONDecodeError, KeyError):
+                pass
+    jobs = [(t, a, s) for s in range(1, args.seeds + 1) for t in tasks for a in arms
+            if (t["id"], a, s) not in done]
+    batch = {
+        "model": args.model, "ci_version": ci_ver, "arms": arms, "seeds": args.seeds, "max_turns": args.max_turns,
+        "isolation": args.isolation, "tasks": [t["id"] for t in tasks], "n_jobs_pending": len(jobs),
+        "steering_note_sha": hashlib.sha256(STEERING_NOTE.encode()).hexdigest()[:12],
+        "prompt_template_sha": hashlib.sha256(PROMPT_TEMPLATE.encode()).hexdigest()[:12],
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    if not args.dry_run:
+        (out / "batch.json").write_text(json.dumps(batch, indent=2))
+    print(f"[run] {len(jobs)} runs ({len(done)} already done): {len(tasks)} tasks × arms {arms} × {args.seeds} seeds, "
+          f"model {args.model}, code-intel {ci_ver}", flush=True)
+
+    ctx = {"fixtures": fixtures, "exports": exports, "graphs": graphs, "files": files, "py": py, "ci_ver": ci_ver,
+           "specs": specs}
+    lock = threading.Lock()
+    n_done = 0
+
+    def _do(job):
+        t, a, s = job
+        try:
+            row = run_one(args, t, a, s, ctx)
+        except Exception as e:  # keep the batch going; record the failure
+            row = {"task_id": t["id"], "class": t["class"], "repo": t["repo"], "arm": a, "seed": s,
+                   "model": args.model, "ci_version": ci_ver, "harness_error": repr(e)}
+        return job, row
+
+    with cf.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
+        for job, row in ex.map(_do, jobs) if args.jobs <= 1 else (f.result() for f in
+                                                                  cf.as_completed([ex.submit(_do, j) for j in jobs])):
+            if not row:
+                continue
+            with lock:
+                n_done += 1
+                with res_path.open("a") as fh:
+                    fh.write(json.dumps(row) + "\n")
+            t, a, s = job
+            flag = "" if row.get("answer_ok") else " [no answer]"
+            if row.get("harness_error"):
+                flag = f" [harness error {row['harness_error'][:80]}]"
+            print(f"[{n_done}/{len(jobs)}] {t['id']} {a} s{s}: F1 {row.get('f1')} turns {row.get('num_turns')} "
+                  f"tok_in {row.get('tokens', {}).get('total_in')} ci_calls {row.get('n_ci_calls')} "
+                  f"{row.get('wall_s')}s{flag}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,29 @@
+id: click-dead-candidates-1
+repo: click
+class: is-dead
+smoke: true
+question: >-
+  Which of these five symbols are dead code, meaning that deleting it would break or change nothing: not the
+  library, not its public API, not the tests, examples or docs?
+  (1) `STDIN_FILENO` in `src/click/_winconsole.py`;
+  (2) `_get_text_stdout` in `src/click/_winconsole.py`;
+  (3) `menu` in `examples/termui/termui.py`;
+  (4) `convert_rotation` in `examples/imagepipe/imagepipe.py`;
+  (5) `TextWrapper._handle_long_word` in `src/click/_textwrap.py`.
+  A symbol is alive if anything calls or references it (including as a callback or a dict value), registers it
+  (for example with a decorator), relies on it as an override that a base class or the standard library calls, or
+  if it is public API of the library.
+answer_spec: >-
+  List only the dead ones, as `path:QualifiedName`. If none is dead, answer with an empty list.
+truth:
+  items:
+    - src/click/_winconsole.py:STDIN_FILENO
+  source: labels
+  method: >-
+    eval/labels/click-dead.tsv (two blind labellers, kappa 1.00) for (1)-(4); (5) hand-verified.
+  evidence:
+    - "(1) dead: git grep -w STDIN_FILENO finds only the definition at src/click/_winconsole.py:60 (labels row src.click._winconsole:STDIN_FILENO)"
+    - "(2) alive: src/click/_winconsole.py:245 value in the _stream_factories dict, looked up and called at :272"
+    - "(3) alive: examples/termui/termui.py:144 @cli.command() registers menu"
+    - "(4) alive: examples/imagepipe/imagepipe.py:191 callback=convert_rotation"
+    - "(5) alive: src/click/_textwrap.py:7 overrides textwrap.TextWrapper._handle_long_word, which the standard library's TextWrapper._wrap_chunks calls"

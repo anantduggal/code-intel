@@ -1,0 +1,24 @@
+id: click-trace-runner-to-callback
+repo: click
+class: trace-flow
+smoke: true
+question: >-
+  Trace the call chain from `CliRunner.invoke` (in `src/click/testing.py`) to the line that finally calls a
+  plain (non-group) command's callback function. List every function or method on that chain, both ends included,
+  in call order.
+answer_spec: >-
+  List the functions and methods on the chain, in order, as `path:QualifiedName`. Only the frames on the direct
+  chain: not helpers that are called and return before the chain continues.
+truth:
+  items:
+    - src/click/testing.py:CliRunner.invoke
+    - src/click/core.py:BaseCommand.main
+    - src/click/core.py:Command.invoke
+    - src/click/core.py:Context.invoke
+  source: hand
+  method: read the code along the chain; each hop has its call line below.
+  evidence:
+    - "src/click/testing.py:412 return_value = cli.main(args=args or (), prog_name=prog_name, **extra) (CliRunner.invoke -> BaseCommand.main)"
+    - "src/click/core.py:1082 rv = self.invoke(ctx) (BaseCommand.main -> Command.invoke for a plain command)"
+    - "src/click/core.py:1443 return ctx.invoke(self.callback, **ctx.params) (Command.invoke -> Context.invoke)"
+    - "src/click/core.py:788 return __callback(*args, **kwargs) (Context.invoke calls the callback)"

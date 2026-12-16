@@ -1,0 +1,30 @@
+id: click-who-calls-split-opt
+repo: click
+class: who-calls
+smoke: true
+question: >-
+  Which functions or methods directly call `split_opt` (defined in `src/click/parser.py`)? Consider the whole
+  repository: library code, tests, examples and docs.
+answer_spec: >-
+  List the calling functions or methods (the def that contains each call site), not the call lines themselves.
+truth:
+  items:
+    - src/click/core.py:MultiCommand.resolve_command
+    - src/click/core.py:Option._parse_decls
+    - src/click/core.py:Option.get_help_record
+    - src/click/parser.py:normalize_opt
+    - src/click/parser.py:Option.__init__
+    - src/click/formatting.py:join_options
+  source: hand
+  method: >-
+    grep -rnE '\bsplit_opt\(' --include='*.py' . (7 call sites, all under src/; none in tests/examples/docs);
+    each site mapped to its enclosing def with eval/agent_ab/enclosing.py. Other mentions are imports only
+    (core.py:29, formatting.py:6).
+  evidence:
+    - "src/click/core.py:1753 if split_opt(cmd_name)[0]: (MultiCommand.resolve_command)"
+    - "src/click/core.py:2664 possible_names.append(split_opt(first)) (Option._parse_decls)"
+    - "src/click/core.py:2675 possible_names.append(split_opt(decl)) (Option._parse_decls)"
+    - "src/click/core.py:2817 default_string = split_opt( (Option.get_help_record)"
+    - "src/click/parser.py:123 prefix, opt = split_opt(opt) (normalize_opt)"
+    - "src/click/parser.py:176 prefix, value = split_opt(opt) (parser Option.__init__)"
+    - "src/click/formatting.py:293 prefix = split_opt(opt)[0] (join_options)"

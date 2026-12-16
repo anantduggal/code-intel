@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Report for an agent A/B batch: per-arm table, paired deltas vs arm A with bootstrap 95% CIs over tasks, and a
+per-class breakdown.
+
+    python eval/agent_ab/report.py <batch dir or results.jsonl> [more ...] [--out report.md] [--json report.json]
+
+Pairing: each metric is first averaged over seeds per (task, arm). A delta X-A is then the per-task difference,
+over the tasks both arms ran; its CI is a percentile bootstrap that resamples tasks (10,000 draws, fixed seed).
+Runs with a harness error are dropped; runs that ended without a parseable answer score F1 = 0 and are counted
+in "no answer".
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+from collections import defaultdict
+from pathlib import Path
+from statistics import mean
+
+METRICS = [
+    # key, label, getter, format
+    ("f1", "F1", lambda r: r.get("f1") or 0.0, "{:.3f}"),
+    ("precision", "precision", lambda r: r.get("precision") or 0.0, "{:.3f}"),
+    ("recall", "recall", lambda r: r.get("recall") or 0.0, "{:.3f}"),
+    ("tok_in", "tokens in", lambda r: (r.get("tokens") or {}).get("total_in", 0), "{:,.0f}"),
+    ("tok_out", "tokens out", lambda r: (r.get("tokens") or {}).get("output", 0), "{:,.0f}"),
+    ("cost", "cost $", lambda r: r.get("cost_usd") or 0.0, "{:.3f}"),
+    ("turns", "turns", lambda r: r.get("num_turns") or 0, "{:.1f}"),
+    ("tools", "tool calls", lambda r: r.get("n_tool_calls") or 0, "{:.1f}"),
+    ("wall", "wall s", lambda r: r.get("wall_s") or 0.0, "{:.0f}"),
+]
+DELTA_KEYS = ["f1", "recall", "precision", "tok_in", "tok_out", "cost", "turns", "wall"]
+BOOT = 10_000
+
+
+def load(paths: list[str]) -> list[dict]:
+    rows = []
+    for p in paths:
+        f = Path(p)
+        if f.is_dir():
+            f = f / "results.jsonl"
+        for ln in f.read_text().splitlines():
+            if ln.strip():
+                rows.append(json.loads(ln))
+    # last write wins for a (task, arm, seed, model, ci_version)
+    dedup = {}
+    for r in rows:
+        dedup[(r["task_id"], r["arm"], r["seed"], r.get("model"), r.get("ci_version"))] = r
+    return list(dedup.values())
+
+
+def per_task(rows: list[dict], key: str) -> dict[str, dict[str, float]]:
+    """{arm: {task: mean over seeds}}"""
+    get = next(m[2] for m in METRICS if m[0] == key)
+    acc: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        acc[r["arm"]][r["task_id"]].append(float(get(r)))
+    return {a: {t: mean(v) for t, v in d.items()} for a, d in acc.items()}
+
+
+def boot_ci(diffs: list[float], seed: int = 7) -> tuple[float, float]:
+    if len(diffs) < 2:
+        return (float("nan"), float("nan"))
+    rng = random.Random(seed)
+    n = len(diffs)
+    means = sorted(sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(BOOT))
+    return means[int(0.025 * BOOT)], means[int(0.975 * BOOT) - 1]
+
+
+def fmt(v: float, f: str) -> str:
+    if v != v:  # nan
+        return "n/a"
+    return f.format(v)
+
+
+def build(rows: list[dict]) -> tuple[str, dict]:
+    ok = [r for r in rows if not r.get("harness_error")]
+    errs = [r for r in rows if r.get("harness_error")]
+    arms = sorted({r["arm"] for r in ok}, key=lambda a: "ABCP".find(a) if a in "ABCP" else 9)
+    models = sorted({r.get("model") for r in ok})
+    civ = sorted({r.get("ci_version") for r in ok})
+    tasks = sorted({r["task_id"] for r in ok})
+    out: dict = {"models": models, "ci_versions": civ, "n_tasks": len(tasks), "arms": {}, "deltas": {},
+                 "classes": {}}
+    lines = ["# Agent A/B report", "",
+             f"- model: {', '.join(map(str, models))}; code-intel: {', '.join(map(str, civ))}",
+             f"- {len(tasks)} tasks, {len(ok)} runs ({len(errs)} harness errors dropped)", ""]
+
+    # ---- per-arm table
+    hdr = ["arm", "runs", "no answer"] + [m[1] for m in METRICS] + ["adoption %", "ci calls/run"]
+    lines += ["## Per arm (mean per run)", "", "| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
+    for a in arms:
+        rs = [r for r in ok if r["arm"] == a]
+        noans = sum(1 for r in rs if not r.get("answer_ok"))
+        vals = {m[0]: mean(float(m[2](r)) for r in rs) for m in METRICS}
+        adopt = (100.0 * mean(1.0 if r.get("used_ci") else 0.0 for r in rs)) if a != "A" else float("nan")
+        cicalls = mean(float(r.get("n_ci_calls") or 0) for r in rs) if a != "A" else float("nan")
+        out["arms"][a] = {"runs": len(rs), "no_answer": noans, **vals, "adoption_pct": adopt, "ci_calls": cicalls}
+        cells = [a, str(len(rs)), str(noans)] + [fmt(vals[m[0]], m[3]) for m in METRICS] + \
+                [fmt(adopt, "{:.0f}"), fmt(cicalls, "{:.1f}")]
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
+
+    # ---- paired deltas vs A
+    if "A" in arms and len(arms) > 1:
+        lines += ["## Paired deltas vs arm A (mean over tasks, bootstrap 95% CI over tasks)", "",
+                  "| delta | tasks | " + " | ".join(next(m[1] for m in METRICS if m[0] == k) for k in DELTA_KEYS)
+                  + " |", "|" + "---|" * (len(DELTA_KEYS) + 2)]
+        for a in arms:
+            if a == "A":
+                continue
+            cells = [f"{a}-A"]
+            out["deltas"][f"{a}-A"] = {}
+            n_common = None
+            for k in DELTA_KEYS:
+                pt = per_task(ok, k)
+                common = sorted(set(pt.get("A", {})) & set(pt.get(a, {})))
+                n_common = len(common)
+                diffs = [pt[a][t] - pt["A"][t] for t in common]
+                d = mean(diffs) if diffs else float("nan")
+                lo, hi = boot_ci(diffs)
+                base = mean(pt["A"][t] for t in common) if common else float("nan")
+                rel = (d / base * 100) if base and base == base and k not in ("f1", "recall", "precision") else None
+                out["deltas"][f"{a}-A"][k] = {"mean": d, "ci95": [lo, hi], "n": len(common), "rel_pct": rel}
+                f = next(m[3] for m in METRICS if m[0] == k)
+                cell = f"{fmt(d, f)} [{fmt(lo, f)}, {fmt(hi, f)}]"
+                if rel is not None:
+                    cell += f" ({rel:+.0f}%)"
+                cells.append(cell)
+            cells.insert(1, str(n_common))
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+        # paired win/tie/loss on F1
+        pt = per_task(ok, "f1")
+        wl = []
+        for a in arms:
+            if a == "A":
+                continue
+            common = set(pt.get("A", {})) & set(pt.get(a, {}))
+            w = sum(1 for t in common if pt[a][t] > pt["A"][t] + 1e-9)
+            lo_ = sum(1 for t in common if pt[a][t] < pt["A"][t] - 1e-9)
+            wl.append(f"{a} vs A on F1: {w} better / {len(common) - w - lo_} tied / {lo_} worse")
+            out["deltas"][f"{a}-A"]["f1_wtl"] = [w, len(common) - w - lo_, lo_]
+        lines += ["- " + x for x in wl] + [""]
+
+    # ---- per class
+    classes = sorted({r["class"] for r in ok})
+    lines += ["## Per class (mean F1 | mean tokens in | adoption %)", "",
+              "| class | tasks | " + " | ".join(arms) + " | " +
+              " | ".join(f"F1 {a}-A" for a in arms if a != "A") + " |",
+              "|" + "---|" * (2 + len(arms) + len([a for a in arms if a != "A"]))]
+    for c in classes:
+        rc = [r for r in ok if r["class"] == c]
+        ntask = len({r["task_id"] for r in rc})
+        cells = [c, str(ntask)]
+        out["classes"][c] = {"tasks": ntask}
+        for a in arms:
+            ra = [r for r in rc if r["arm"] == a]
+            if not ra:
+                cells.append("-")
+                continue
+            f1 = mean(r.get("f1") or 0.0 for r in ra)
+            tok = mean((r.get("tokens") or {}).get("total_in", 0) for r in ra)
+            ad = 100.0 * mean(1.0 if r.get("used_ci") else 0.0 for r in ra)
+            cells.append(f"{f1:.2f} \\| {tok/1000:.0f}k" + (f" \\| {ad:.0f}%" if a != "A" else ""))
+            out["classes"][c][a] = {"f1": f1, "tok_in": tok, "adoption_pct": ad}
+        pt_f1 = per_task(rc, "f1")
+        for a in arms:
+            if a == "A":
+                continue
+            common = sorted(set(pt_f1.get("A", {})) & set(pt_f1.get(a, {})))
+            diffs = [pt_f1[a][t] - pt_f1["A"][t] for t in common]
+            if diffs:
+                lo, hi = boot_ci(diffs)
+                cells.append(f"{mean(diffs):+.2f} [{fmt(lo, '{:+.2f}')}, {fmt(hi, '{:+.2f}')}]")
+            else:
+                cells.append("-")
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
+
+    # ---- code-intel tool use
+    tool_use: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for r in ok:
+        for name in r.get("ci_sequence") or []:
+            tool_use[r["arm"]][name] += 1
+    if tool_use:
+        lines += ["## code-intel tool calls by name", ""]
+        for a in arms:
+            if a in tool_use:
+                lines.append(f"- {a}: " + ", ".join(f"{k} {v}" for k, v in sorted(tool_use[a].items(),
+                                                                                 key=lambda kv: -kv[1])))
+        lines.append("")
+    out["tool_use"] = {a: dict(v) for a, v in tool_use.items()}
+
+    # ---- per task
+    lines += ["## Per task (F1 mean over seeds; tokens in, k)", "",
+              "| task | class | " + " | ".join(arms) + " |", "|" + "---|" * (2 + len(arms))]
+    f1t, tokt = per_task(ok, "f1"), per_task(ok, "tok_in")
+    cls = {r["task_id"]: r["class"] for r in ok}
+    for t in tasks:
+        cells = [t, cls[t]]
+        for a in arms:
+            if t in f1t.get(a, {}):
+                cells.append(f"{f1t[a][t]:.2f} ({tokt[a][t]/1000:.0f}k)")
+            else:
+                cells.append("-")
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.append("")
+
+    warn = [r for r in ok if r.get("mcp_warning")]
+    if warn or errs:
+        lines += ["## Problems", ""]
+        for r in warn:
+            lines.append(f"- {r['task_id']} {r['arm']} s{r['seed']}: {r['mcp_warning']}")
+        for r in errs:
+            lines.append(f"- {r['task_id']} {r['arm']} s{r['seed']}: harness error {r['harness_error'][:200]}")
+        lines.append("")
+    return "\n".join(lines), out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("inputs", nargs="+")
+    ap.add_argument("--out", default=None, help="write markdown here (default: <first batch dir>/report.md)")
+    ap.add_argument("--json", default=None)
+    a = ap.parse_args()
+    rows = load(a.inputs)
+    md, data = build(rows)
+    first = Path(a.inputs[0])
+    base = first if first.is_dir() else first.parent
+    out = Path(a.out) if a.out else base / "report.md"
+    out.write_text(md)
+    Path(a.json or out.with_suffix(".json")).write_text(json.dumps(data, indent=1, default=str))
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

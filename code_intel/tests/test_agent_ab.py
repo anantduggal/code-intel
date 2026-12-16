@@ -1,0 +1,161 @@
+"""Tests for the agent A/B harness (eval/agent_ab): scorer, transcript parser, report, task files, and one
+end-to-end batch through run.py with a fake claude binary on a tiny shop-domain repo (arm A: no code-intel)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+AB = ROOT / "eval" / "agent_ab"
+sys.path.insert(0, str(AB))
+
+import report  # noqa: E402
+import run  # noqa: E402
+from score import extract_answer, parse_item, score_items  # noqa: E402
+
+FILES = {"src/shop/cart.py", "src/shop/checkout.py", "tests/test_cart.py"}
+
+
+def test_parse_item_normalises_paths_and_symbols():
+    assert parse_item("src/shop/cart.py:Cart.total").key() == "src/shop/cart.py:Cart.total"
+    assert parse_item("./src/shop/cart.py::Cart.total()").key() == "src/shop/cart.py:Cart.total"
+    assert parse_item("`src/shop/cart.py:shop.cart.Cart.total`").key() == "src/shop/cart.py:Cart.total"
+    assert parse_item("src/shop/cart.py:42:Cart.total").key() == "src/shop/cart.py:Cart.total"
+    assert parse_item("/tmp/ab-x/shop/src/shop/cart.py:Cart.total", FILES).key() == "src/shop/cart.py:Cart.total"
+    assert parse_item("shop/cart.py:Cart.total", FILES).key() == "src/shop/cart.py:Cart.total"
+    assert parse_item("src/shop/cart.py:<module>").symbol == "<module>"
+    assert parse_item("no separator") is None
+    assert parse_item("src/shop/cart.py:42") is None
+
+
+def test_score_strict_vs_lenient_and_one_to_one():
+    truth = ["src/shop/cart.py:Cart.total", "src/shop/checkout.py:checkout", "src/shop/cart.py:Cart.add"]
+    pred = ["src/shop/cart.py:total", "src/shop/checkout.py:checkout", "src/shop/checkout.py:checkout",
+            "src/shop/cart.py:Cart.remove"]
+    s = score_items(pred, truth, FILES)
+    assert s["strict"]["tp"] == 1 and s["strict"]["fp"] == 2
+    assert s["lenient"]["tp"] == 2 and s["lenient"]["fp"] == 1 and s["lenient"]["fn"] == 1
+    assert s["lenient"]["f1"] == pytest.approx(2 * (2 / 3) * (2 / 3) / (4 / 3), abs=1e-3)
+
+
+def test_lenient_bare_name_needs_a_unique_truth_match():
+    truth = ["src/shop/cart.py:Cart.total", "src/shop/cart.py:Order.total"]
+    s = score_items(["src/shop/cart.py:total"], truth, FILES)
+    assert s["lenient"]["tp"] == 0  # ambiguous: two truth items end with .total
+
+
+def test_empty_truth_and_empty_answer_is_perfect():
+    s = score_items([], [], FILES)
+    assert s["lenient"]["f1"] == 1.0
+    assert score_items(["src/shop/cart.py:Cart"], [], FILES)["lenient"]["f1"] == 0.0
+
+
+def test_extract_answer_takes_the_last_json_block():
+    text = 'first ```json\n{"answer": ["a.py:x"]}\n``` then\n```json\n{"answer": ["b.py:y", "c.py:z"]}\n```'
+    assert extract_answer(text) == (["b.py:y", "c.py:z"], "fenced")
+    assert extract_answer('the answer is ["a.py:x"]')[0] == ["a.py:x"]
+    assert extract_answer("no json here")[0] is None
+
+
+def test_parse_stream_counts_tokens_turns_and_code_intel_calls():
+    lines = [
+        json.dumps({"type": "system", "subtype": "init", "tools": ["Read", "mcp__codeintel__impact"],
+                    "mcp_servers": [{"name": "codeintel", "status": "connected"}], "model": "m"}),
+        json.dumps({"type": "assistant", "message": {"id": "1", "usage": {"input_tokens": 3, "output_tokens": 4},
+                                                     "content": [{"type": "tool_use", "name": "mcp__codeintel__impact"},
+                                                                 {"type": "tool_use", "name": "Grep"}]}}),
+        json.dumps({"type": "result", "subtype": "success", "num_turns": 3, "total_cost_usd": 0.5, "result": "ok",
+                    "usage": {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 30,
+                              "output_tokens": 40}}),
+    ]
+    p = run.parse_stream(lines)
+    assert p["tokens"] == {"input": 10, "cache_creation": 20, "cache_read": 30, "output": 40, "total_in": 60,
+                           "total": 100}
+    assert p["num_turns"] == 3 and p["used_ci"] and p["ci_sequence"] == ["impact"]
+    assert p["tool_calls"] == {"mcp__codeintel__impact": 1, "Grep": 1}
+    assert p["mcp_status"] == {"codeintel": "connected"} and p["ci_tools_listed"] == ["impact"]
+
+
+def test_claude_argv_arms():
+    class A:
+        claude_bin, model, max_turns, isolation, effort, max_budget_usd = "claude", "m", 5, "settings", "", 0
+
+    a = run.claude_argv(A, "A", "q", Path("/x/mcp.json"))
+    c = run.claude_argv(A, "C", "q", Path("/x/mcp.json"))
+    assert "--strict-mcp-config" in a and "--append-system-prompt" not in a
+    assert "mcp__codeintel" not in a[a.index("--allowedTools") + 1]
+    assert "mcp__codeintel" in c[c.index("--allowedTools") + 1]
+    assert c[c.index("--append-system-prompt") + 1] == run.STEERING_NOTE
+    assert a[a.index("--tools") + 1] == "Read,Grep,Glob,Bash"
+    assert run.mcp_config("A", "py", None) == {"mcpServers": {}}
+
+
+def test_task_files_are_well_formed():
+    fixtures = run.load_fixtures()
+    tasks = run.load_tasks([str(AB / "tasks" / "*.yaml")])
+    assert len(tasks) >= 5
+    for t in tasks:
+        assert t["repo"] in fixtures
+        assert t["truth"]["source"] in {"hand", "labels", "oracle"}
+        assert t["truth"].get("evidence"), t["id"]
+        for item in t["truth"]["items"]:
+            assert parse_item(item) is not None, (t["id"], item)
+    assert sum(1 for t in tasks if t.get("smoke")) == 5
+
+
+def test_end_to_end_batch_with_fake_claude(tmp_path):
+    """run.py on a tiny local git repo, arm A, 2 seeds, with a fake claude; then report.py."""
+    repo = tmp_path / "shop"
+    (repo / "src" / "shop").mkdir(parents=True)
+    (repo / "src" / "shop" / "cart.py").write_text("class Cart:\n    def total(self):\n        return 0\n")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com"}
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, env=env)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, env=env, capture_output=True,
+                         text=True).stdout.strip()
+    fx = tmp_path / "fixtures.yaml"
+    fx.write_text(yaml.safe_dump({"shop": {"url": str(repo), "sha": sha, "describe": "a tiny shop library"}}))
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks" / "t.yaml").write_text(yaml.safe_dump({
+        "id": "shop-who-calls", "repo": "shop", "class": "who-calls", "question": "Who calls Cart.total?",
+        "truth": {"items": ["src/shop/cart.py:Cart.total"], "source": "hand", "evidence": ["x"]}}))
+    out = tmp_path / "out"
+    cmd = [sys.executable, str(AB / "run.py"), "--tasks", str(tmp_path / "tasks" / "*.yaml"), "--fixtures", str(fx),
+           "--arms", "A", "--seeds", "2", "--out", str(out), "--cache", str(tmp_path / "cache"),
+           "--claude-bin", str(AB / "testdata" / "fake_claude.py")]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr + r.stdout
+    rows = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    assert len(rows) == 2 and all(x["f1"] == 1.0 and x["answer_ok"] and not x["used_ci"] for x in rows)
+    assert rows[0]["tokens"]["total_in"] == 2015 and rows[0]["num_turns"] == 2
+    # resumable: a second invocation runs nothing new
+    r2 = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    assert "0 runs (2 already done)" in r2.stdout
+    md, data = report.build(report.load([str(out)]))
+    assert data["arms"]["A"]["f1"] == 1.0 and "| A | 2 | 0 |" in md
+
+
+def test_report_paired_deltas_and_ci():
+    rows = []
+    for i in range(6):
+        for arm, f1, tok in (("A", 0.5, 1000), ("B", 0.7, 600)):
+            rows.append({"task_id": f"t{i}", "class": "who-calls" if i < 3 else "impact", "arm": arm, "seed": 1,
+                         "model": "m", "ci_version": "v", "f1": f1, "answer_ok": True,
+                         "tokens": {"total_in": tok, "output": 10}, "num_turns": 3, "used_ci": arm == "B",
+                         "n_ci_calls": 1 if arm == "B" else 0, "ci_sequence": ["impact"] if arm == "B" else []})
+    md, data = report.build(rows)
+    d = data["deltas"]["B-A"]
+    assert d["f1"]["mean"] == pytest.approx(0.2) and d["f1"]["ci95"][0] == pytest.approx(0.2)
+    assert d["tok_in"]["rel_pct"] == pytest.approx(-40.0)
+    assert d["f1_wtl"] == [6, 0, 0]
+    assert data["arms"]["B"]["adoption_pct"] == 100.0

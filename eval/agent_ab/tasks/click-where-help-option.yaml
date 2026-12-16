@@ -1,0 +1,20 @@
+id: click-where-help-option
+repo: click
+class: localization
+smoke: true
+question: >-
+  When a user passes `--help` to a click command, where is that handled? Name exactly two things: (1) the method
+  that creates the `--help` option object for a command, and (2) the callback that runs when the flag is given,
+  prints the help page and exits.
+answer_spec: >-
+  Two items, as `path:QualifiedName`.
+truth:
+  items:
+    - src/click/core.py:Command.get_help_option
+    - src/click/decorators.py:HelpOption.show_help
+  source: hand
+  method: read src/click/core.py and src/click/decorators.py.
+  evidence:
+    - "src/click/core.py:1296 def get_help_option(self, ctx) ... self._help_option = HelpOption(help_options) (:1317)"
+    - "src/click/decorators.py:542 kwargs.setdefault(\"callback\", self.show_help) (HelpOption.__init__)"
+    - "src/click/decorators.py:547-551 def show_help(ctx, param, value): echo(ctx.get_help(), ...); ctx.exit()"

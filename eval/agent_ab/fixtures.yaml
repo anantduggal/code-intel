@@ -1,0 +1,16 @@
+# Subject repos for the agent A/B tasks. Public repos only, pinned to a full commit sha.
+click:
+  url: https://github.com/pallets/click
+  sha: 934813e4d421071a1b3db3973c02fe2721359a6e
+  tag: "8.1.8"
+  describe: "pallets/click 8.1.8, a Python library for building command-line interfaces"
+rich:
+  url: https://github.com/Textualize/rich
+  sha: 43d3b04725ab9731727fb1126e35980c62f32377
+  tag: v13.9.4
+  describe: "Textualize/rich v13.9.4, a Python library for rich text and formatting in the terminal"
+code-intel:
+  url: https://github.com/anantduggal/code-intel
+  sha: d5d1d2c59fbf57e62c667e6e39b4b3c6abd746ef
+  tag: d5d1d2c
+  describe: "code-intel at commit d5d1d2c, a Python code-intelligence engine (CLI plus an MCP server)"
