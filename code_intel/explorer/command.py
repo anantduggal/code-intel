@@ -57,7 +57,9 @@ def explore(port: int, db: str, no_browser: bool) -> None:
 
     url = f"http://localhost:{actual_port}/explorer/"
     click.echo(f"Graph explorer: {url}\n  DB: {db_path}\nPress Ctrl+C to stop.")
-    app = create_serve_app(db_path)
+    # The state path, not the resolved revision: the server then follows CURRENT and serves each new build without a
+    # restart (a revision path would pin it to the graph it started on).
+    app = create_serve_app(Path(db))
     if not no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=actual_port, log_level="warning")

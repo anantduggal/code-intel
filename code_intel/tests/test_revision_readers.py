@@ -12,6 +12,8 @@ forgets to resolve fails here.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from click.testing import CliRunner
 
@@ -108,3 +110,19 @@ def test_adapter_opened_on_the_state_path_reads_the_published_revision(published
     rows = adapter.query("MATCH (n:CodeNode) WHERE n.name = 'pay' RETURN count(n)")
     assert rows and rows[0][0] == 1  # `pay` exists only in the second (published) revision
     assert not db.exists()  # nothing was created at the state root
+
+
+def test_explore_serves_the_state_path_so_it_follows_new_revisions(published, monkeypatch):
+    """`explore` must hand the server the state path: a resolved revision path pins it to the graph it started on."""
+    import code_intel.explorer.app as app_module
+    import code_intel.explorer.command as command
+
+    repo, db = published
+    seen = {}
+    monkeypatch.setattr(command, "STATIC_DIR", repo.path)  # any directory with an index.html
+    (repo.path / "index.html").write_text("<html></html>")
+    monkeypatch.setattr(app_module, "create_serve_app", lambda path, **kw: seen.setdefault("db", Path(path)))
+    monkeypatch.setattr(command.uvicorn, "run", lambda *a, **kw: None)
+    res = CliRunner().invoke(cli, ["explore", "--db", str(db), "--no-browser"], catch_exceptions=False)
+    assert res.exit_code == 0, res.output
+    assert seen["db"] == db
