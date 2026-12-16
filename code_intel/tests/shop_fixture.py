@@ -110,6 +110,8 @@ def _module(path: str) -> str:
 def _nodes_for_file(path: str, source: str) -> list[Node]:
     is_test = path.startswith("tests/")
     nodes = [Node(id=f"{path}:{path}:File", name=Path(path).name, kind=NodeKind.FILE, file_path=path)]
+    if not path.endswith(".py"):
+        return nodes  # docs and data files are File nodes only
     tree = ast.parse(source)
     for top in tree.body:
         if isinstance(top, ast.FunctionDef):
@@ -150,6 +152,8 @@ def _def_node(path: str, fn: ast.FunctionDef | ast.ClassDef, key: str, kind: Nod
 
 def _call_edges(path: str, source: str, by_tail: dict[str, list[str]]) -> list[Edge]:
     edges: list[Edge] = []
+    if not path.endswith(".py"):
+        return edges
     tree = ast.parse(source)
     for top in tree.body:
         scopes: list[tuple[str, ast.AST]] = []

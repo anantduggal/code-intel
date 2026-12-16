@@ -16,6 +16,8 @@ from search.text_repr import generate_body_representations
 logger = logging.getLogger(__name__)
 
 BODY_INDEX_FILE = "bm25_body.json"
+MANIFEST_FILE = "search_manifest.json"
+_MANIFEST_FORMAT = 1
 
 
 def default_source_roots(repo_root: str | Path | None, frontend_root: str | Path | None = None) -> dict[str, Path]:
@@ -42,6 +44,7 @@ def write_search_indexes(
     - ``symbols.json``: identity, location and filter fields for every node, plus exact-name lookup.
     - ``bm25_body.json`` (when ``source_roots`` is given): BM25 over body records -- graph header + metadata + source.
       Rebuilt in full on every build, because a header lists callers that other files' changes can alter.
+    - ``search_manifest.json``: where the source lives (for the literal retriever at query time).
 
     The embedding index is built separately because it needs an embedding provider.  ``build_bm25`` is injectable so
     callers (and their tests) control how the keyword indexes are built.
@@ -53,3 +56,27 @@ def write_search_indexes(
     SymbolIndex.from_graph(graph).save(output_dir / SYMBOLS_FILE)
     if source_roots:
         build_bm25(generate_body_representations(graph, source_roots)).save(output_dir / BODY_INDEX_FILE)
+    manifest = {
+        "format": _MANIFEST_FORMAT,
+        "source_roots": {prefix: str(Path(root).resolve()) for prefix, root in (source_roots or {}).items()},
+    }
+    (output_dir / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2))
+
+
+def load_source_roots(index_dir: str | Path, repo_root: str | Path | None = None) -> dict[str, Path]:
+    """Source roots recorded at build time, keeping only those that still exist; ``repo_root`` fills a missing ``""``.
+
+    The literal retriever reads source from these roots, so an index whose repo has moved still works when the
+    server is told where the repo is now.
+    """
+    roots: dict[str, Path] = {}
+    path = Path(index_dir) / MANIFEST_FILE
+    if path.exists():
+        try:
+            recorded = json.loads(path.read_text()).get("source_roots", {})
+            roots = {prefix: Path(root) for prefix, root in recorded.items() if Path(root).is_dir()}
+        except (OSError, ValueError):
+            logger.warning("Unreadable search manifest at %s", path, exc_info=True)
+    if "" not in roots and repo_root is not None and Path(repo_root).is_dir():
+        roots[""] = Path(repo_root)
+    return roots

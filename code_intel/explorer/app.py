@@ -45,9 +45,10 @@ from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
-from search.build import BODY_INDEX_FILE
+from search.build import BODY_INDEX_FILE, load_source_roots
 from search.engine import SearchEngine
 from search.hybrid import SearchResult
+from search.literal import LiteralIndex
 from search.symbols import load_symbol_index
 
 logger = logging.getLogger(__name__)
@@ -222,12 +223,15 @@ def register_tools(
                 body_index = BM25Index.load(body_path)
             except Exception:
                 logger.warning("Failed to load body index from %s", body_path, exc_info=True)
+        symbols = load_symbol_index(db_path.parent) if db_path else None
+        roots = load_source_roots(db_path.parent, repo_path) if db_path else {}
         search_engine = SearchEngine(
             meta=bm25_index,
             text_reprs=text_reprs,
-            symbols=load_symbol_index(db_path.parent) if db_path else None,
+            symbols=symbols,
             semantic=semantic,
             body=body_index,
+            literal=LiteralIndex(symbols, roots) if symbols is not None and roots else None,
         )
         logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
 

@@ -7,7 +7,9 @@
    repo is.
 2. **Retrieval.** Each available retriever returns a ranked list ``FUSION_DEPTH`` deep: BM25 over the metadata
    records (name, path, signature, docstring), BM25 over the body records (graph header + metadata + source) and,
-   when an embedding provider is configured, semantic search.
+   when an embedding provider is configured, semantic search.  When the query reads as text from the code (several
+   words, punctuation), the literal retriever adds the symbols whose source contains it verbatim, at weight 2:
+   it is a short, precise list, and an exact phrase match is stronger evidence than shared words.
 3. **Fusion.** Standard weighted reciprocal rank fusion (``search.hybrid.rrf_fuse``).
 4. **Filtering and the cut** to ``top_k``.
 """
@@ -21,8 +23,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from search.bm25 import BM25Index
-from search.build import BODY_INDEX_FILE
+from search.build import BODY_INDEX_FILE, load_source_roots
 from search.hybrid import FUSION_DEPTH, SearchResult, rrf_fuse
+from search.literal import LiteralIndex, looks_like_literal
 from search.symbols import SymbolIndex, load_symbol_index
 
 logger = logging.getLogger(__name__)
@@ -30,6 +33,9 @@ logger = logging.getLogger(__name__)
 SemanticSearch = Callable[[str, int], list[tuple[str, float]]]
 
 _SNIPPET_CHARS = 200
+
+#: RRF weight of the literal list (measured: unweighted, the long BM25 lists still outvote an exact phrase match).
+LITERAL_WEIGHT = 2.0
 
 
 @dataclass
@@ -39,6 +45,7 @@ class SearchEngine:
     symbols: SymbolIndex | None = None
     semantic: SemanticSearch | None = None
     body: BM25Index | None = None
+    literal: LiteralIndex | None = None
 
     def search(self, query: str, top_k: int = 10, mode: str = "bm25", include_tests: bool = True) -> list[SearchResult]:
         """Search with ``mode`` = ``"bm25"`` (lexical), ``"hybrid"`` (lexical + semantic) or ``"semantic"``."""
@@ -59,6 +66,10 @@ class SearchEngine:
                 names.append("body")
                 lists.append([d for d, _ in self.body.search(query, top_k=depth)])
                 weights.append(1.0)
+            if self.literal is not None and looks_like_literal(query):
+                names.append("literal")
+                lists.append(self.literal.search(query, top_k=depth))
+                weights.append(LITERAL_WEIGHT)
         if mode in ("hybrid", "semantic"):
             assert self.semantic is not None
             names.append("semantic")
@@ -109,8 +120,11 @@ def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = Non
     meta = BM25Index.load(index_dir / "bm25_index.json")
     body_path = index_dir / BODY_INDEX_FILE
     body = BM25Index.load(body_path) if body_path.exists() else None
+    symbols = load_symbol_index(index_dir)
+    roots = load_source_roots(index_dir, repo_root)
+    literal = LiteralIndex(symbols, roots) if symbols is not None and roots else None
     text_reprs: dict[str, str] = {}
     repr_path = index_dir / "text_representations.json"
     if repr_path.exists():
         text_reprs = json.loads(repr_path.read_text())
-    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=load_symbol_index(index_dir), semantic=semantic, body=body)
+    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=symbols, semantic=semantic, body=body, literal=literal)
