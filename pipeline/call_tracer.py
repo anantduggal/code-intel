@@ -204,6 +204,18 @@ def _build_import_name_index(
             if len(target_parts) < 3:
                 continue
             local_name = target_parts[1]
+            if target_parts[2] == NodeKind.FILE:
+                # A module import binds the module's name, not the file's node name.
+                if edge.metadata.get("import_style") == "import":
+                    import_path = edge.metadata.get("import_path") or ""
+                    if "." in import_path:
+                        continue  # ``import a.b`` binds ``a``, which is not this target
+                    local_name = import_path
+                else:  # ``from pkg import mod`` / ``from . import mod``
+                    module_file = Path(target_parts[0])
+                    local_name = module_file.parent.name if module_file.stem == "__init__" else module_file.stem
+                if not local_name:
+                    continue
 
         key = (file_path, local_name)
         if edge.metadata.get("deferred"):
@@ -983,7 +995,9 @@ def _resolve_call(
         return edge
 
     # Tier 2: Import-resolved (confidence 1.0)
-    edge = _resolve_tier2(call, import_name_index, class_method_index)
+    # ``x.m()`` where x is bound in the caller's scope is not the imported x
+    receiver_local = call.call_type == "attribute" and call.receiver in call.local_names
+    edge = None if receiver_local else _resolve_tier2(call, import_name_index, class_method_index, same_file_index)
     if edge is not None:
         stats.resolved += 1
         stats.import_resolved += 1
@@ -1046,6 +1060,7 @@ def _resolve_tier2(
     call: RawCall,
     import_name_index: dict[tuple[str, str], str],
     class_method_index: dict[tuple[str, str], str],
+    same_file_index: dict[tuple[str, str], str] | None = None,
 ) -> Edge | None:
     """Tier 2: Import-resolved (confidence 1.0)."""
     if call.call_type == "simple":
@@ -1063,8 +1078,16 @@ def _resolve_tier2(
     if call.call_type == "attribute" and call.receiver:
         target_id = import_name_index.get((call.caller_file, call.receiver))
         if target_id is not None:
-            # The import resolves to a class/module -- look up the method on it
+            # The import resolves to a class -- look up the method on it -- or to a
+            # module: a name it defines at top level, else one it imports (re-export).
             method_id = class_method_index.get((target_id, call.call_name))
+            if method_id is None and target_id.endswith(f":{NodeKind.FILE}") and same_file_index is not None:
+                module_file = target_id.rsplit(":", 2)[0]
+                method_id = same_file_index.get((module_file, call.call_name)) or import_name_index.get(
+                    (module_file, call.call_name)
+                )
+                if method_id is not None and method_id.endswith(f":{NodeKind.FILE}"):
+                    method_id = None  # a submodule, not a callable
             if method_id is not None:
                 return Edge(
                     source_id=call.caller_node_id,
