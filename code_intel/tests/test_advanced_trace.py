@@ -196,11 +196,42 @@ def test_unknown_symbol_and_same_symbol_are_explained(adapter) -> None:
 def test_follows_overrides_in_subclasses(adapter) -> None:
     result = trace(adapter, "Job.run", "stamp")
     assert result.paths, format_trace(result)
-    assert _ids(result.paths[0]) == ["shop/jobs.py:Job.run:Method", "shop/jobs.py:Job.step:Method",
-                                     "shop/jobs.py:StampJob.step:Method", "shop/cart.py:stamp:Function"]
-    assert result.paths[0].hops[2].via == "override"
+    # The graph's own override_dispatch edge (self.step() may run StampJob.step) is the shortest path ...
+    assert _ids(result.paths[0]) == ["shop/jobs.py:Job.run:Method", "shop/jobs.py:StampJob.step:Method",
+                                     "shop/cart.py:stamp:Function"]
+    assert result.paths[0].hops[1].via == "dispatch"
+    assert "may dispatch to this override" in format_trace(result)
+    # ... and the trace's own override hop from the base method is still listed.
+    by_ids = {tuple(_ids(p)): p for p in result.paths}
+    via_base = by_ids[("shop/jobs.py:Job.run:Method", "shop/jobs.py:Job.step:Method",
+                       "shop/jobs.py:StampJob.step:Method", "shop/cart.py:stamp:Function")]
+    assert via_base.hops[2].via == "override"
     assert "override of Job.step" in format_trace(result)
 
+
+
+def test_goes_through_a_nested_def_to_what_it_calls(tmp_path) -> None:
+    graph = build_python_graph(tmp_path / "repo", {
+        "shop/__init__.py": "",
+        "shop/receipts.py": "def format_receipt(order):\n    return str(order)\n",
+        "shop/tools.py": (
+            "from shop.receipts import format_receipt\n\n\n"
+            "def register_tools(app):\n"
+            "    @app.tool()\n"
+            "    def receipt_tool(order):\n"
+            "        return format_receipt(order)\n"
+            "    return receipt_tool\n"
+        ),
+    })
+    db = KuzuAdapter(tmp_path / "graph.db")
+    db.init_db()
+    db.bulk_load(graph)
+    result = trace(db, "register_tools", "format_receipt")
+    assert result.paths, format_trace(result)
+    assert _ids(result.paths[0]) == ["shop/tools.py:register_tools:Function",
+                                     "shop/tools.py:register_tools.receipt_tool:Function",
+                                     "shop/receipts.py:format_receipt:Function"]
+    assert "nested def in register_tools" in format_trace(result)
 
 def test_near_misses_resolve_or_suggest(adapter) -> None:
     near = resolve(adapter, "BaseJob.run")  # no such class, but one method named run
