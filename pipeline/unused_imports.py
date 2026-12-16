@@ -145,8 +145,7 @@ class _Scopes:
 
     def reached(self, name: str, scope: tuple[int, int] | None) -> bool:
         """Whether a use of *name* (a bound name or an ``a.b`` chain) resolves to the import made in *scope*."""
-        key = name.split(".", 1)[0]
-        return any(self._owner(key, line) == scope for line in self._uses.get(name, ()))
+        return bool(self._lines(name, scope))
 
     def only_through(self, root: str, scope: tuple[int, int] | None, submodules: set[str]) -> bool:
         """Whether *root* is read in *scope* only through *submodules* (``a.x`` chains of the ``import a.x`` there).
@@ -155,8 +154,12 @@ class _Scopes:
         chains = [k for k in self._uses if k.startswith(f"{root}.")]
         if any(self.reached(k, scope) for k in chains if ".".join(k.split(".", 2)[:2]) not in submodules):
             return False
-        chained = {ln for k in chains for ln in self._uses[k] if self._owner(root, ln) == scope}
-        return all(ln in chained for ln in self._uses.get(root, ()) if self._owner(root, ln) == scope)
+        return self._lines(root, scope) <= set().union(*(self._lines(k, scope) for k in chains))
+
+    def _lines(self, name: str, scope: tuple[int, int] | None) -> set[int]:
+        """The lines that use *name* where its first part resolves to the import made in *scope*."""
+        key = name.split(".", 1)[0]
+        return {line for line in self._uses.get(name, ()) if self._owner(key, line) == scope}
 
     def _owner(self, name: str, line: int) -> tuple[int, int] | None:
         spans = [s for s in self._local.get(name, ()) if s[0] <= line <= s[1]]
@@ -183,17 +186,24 @@ def _bindings(stmt: Any) -> Iterator[_Binding]:
     outer = _declared_outer(func) if func is not None else set()
     plain = stmt.type == "import_statement"
     for c in stmt.named_children if plain else stmt.children_by_field_name("name"):
-        if c.type == "dotted_name":
-            symbol, line, bound, unaliased = _text(c), _line(c), _text(c).split(".", 1)[0], plain
-        elif c.type == "aliased_import":
-            name, alias = c.child_by_field_name("name"), c.child_by_field_name("alias")
-            if name is None or alias is None or _text(name) == _text(alias):
-                continue  # `import x as x`: an explicit re-export
-            symbol, line, bound, unaliased = _text(name), _line(name), _text(alias), False
-        else:
+        if (named := _imported_name(c, plain)) is None:
             continue
+        symbol, line, bound, unaliased = named
         # `global np` / `nonlocal np` in the function: the import binds the outer name, which other scopes read
         yield _Binding(symbol, line, bound, flags, unaliased, None if bound in outer else scope, _line(stmt))
+
+
+def _imported_name(c: Any, plain: bool) -> tuple[str, int, str, bool] | None:
+    """(symbol, line, bound name, unaliased) of one name an import statement binds; None for anything else and for
+    ``import x as x``, an explicit re-export."""
+    if c.type == "dotted_name":
+        return _text(c), _line(c), _text(c).split(".", 1)[0], plain
+    if c.type != "aliased_import":
+        return None
+    name, alias = c.child_by_field_name("name"), c.child_by_field_name("alias")
+    if name is None or alias is None or _text(name) == _text(alias):
+        return None
+    return _text(name), _line(name), _text(alias), False
 
 
 def _declared_outer(func: Any) -> set[str]:
