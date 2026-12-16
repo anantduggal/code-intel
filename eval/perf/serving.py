@@ -19,9 +19,9 @@ from pathlib import Path
 
 def samples(state):
     from code_intel.constants import EdgeType, NodeKind
-    from code_intel.graph import KnowledgeGraph
+    from code_intel.graph_diff import load_graph
 
-    graph, _ = KnowledgeGraph.deserialize(state / "graph.pickle")
+    graph = load_graph(state)  # a state directory reads its published revision
     nodes = {n.id: n for n in graph.iter_nodes()}
     incoming = {}
     for edge in graph.iter_edges():

@@ -58,8 +58,9 @@ class QuerySet:
 
 
 def load_graph(index_dir: Path) -> KnowledgeGraph:
-    graph, _ = KnowledgeGraph.deserialize(Path(index_dir) / "graph.pickle")
-    return graph
+    from code_intel.graph_diff import load_graph as load_pickle
+
+    return load_pickle(index_dir)  # a state directory reads its published revision
 
 
 def is_test_node(node: Node) -> bool:
