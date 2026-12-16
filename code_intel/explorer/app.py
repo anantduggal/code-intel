@@ -615,6 +615,7 @@ def create_mcp_server(
     adapter: KuzuAdapter | None = None,
     allowed_hosts: list[str] | None = None,
     allowed_origins: list[str] | None = None,
+    repo_path: str | Path | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with registered tools.
 
@@ -635,8 +636,10 @@ def create_mcp_server(
         adapter = KuzuAdapter(db_path)
         adapter.init_db(read_only=True)
 
-    # Derive repo_path from db_path: .code-intel/graph.db -> parent of .code-intel
-    repo_path = str(db_path.parent.parent)
+    # The repo the graph was built from (detect_changes / diff_impact run git there): --repo, else the build manifest.
+    from pipeline.fingerprint import resolve_repo_root
+
+    repo_path = str(resolve_repo_root(db_path, repo_path))
 
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -658,6 +661,7 @@ def create_serve_app(
     allowed_hosts: tuple[str, ...] = (),
     cors_origins: tuple[str, ...] = (),
     token: str | None = None,
+    repo_path: str | Path | None = None,
 ) -> FastAPI:
     """Create the full FastAPI application wrapping the MCP server.
 
@@ -685,6 +689,7 @@ def create_serve_app(
         adapter=adapter,
         allowed_hosts=[h for n in names for h in (n, f"{n}:*")],
         allowed_origins=list(LOOPBACK_ORIGINS) + list(cors_origins),
+        repo_path=repo_path,
     )
 
     # CRITICAL: streamable_http_app() must be called BEFORE the lifespan
@@ -725,7 +730,9 @@ def create_serve_app(
     # into direct adapter calls so the frontend doesn't need MCP session setup.
     _adapter = adapter  # the same read-only connection as the MCP tools
 
-    _engine = load_search_engine(db_path.parent, db_path.parent.parent) if (db_path.parent / "bm25_index.json").exists() else None
+    from pipeline.fingerprint import resolve_repo_root
+
+    _engine = load_search_engine(db_path.parent, resolve_repo_root(db_path, repo_path)) if (db_path.parent / "bm25_index.json").exists() else None
 
     @app.post("/api/mcp")
     async def api_mcp_bridge(req: dict[str, Any]) -> dict[str, Any]:

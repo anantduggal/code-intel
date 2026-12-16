@@ -982,14 +982,15 @@ _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 @cli.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
+@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (env CODE_INTEL_DB)")
+@click.option("--repo", envvar="CODE_INTEL_REPO", default=None, help="Repository the graph was built from (env CODE_INTEL_REPO; default: recorded at build time)")
 @click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
 @click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
 @click.option("--cors-origin", "cors_origins", multiple=True, help="Browser origin allowed by CORS (repeatable; default none)")
 @click.option("--verbose", is_flag=True, default=False, help="Show full request/response logging")
 def serve(
-    port: int, host: str, db: str, token: str | None, allowed_hosts: tuple[str, ...], cors_origins: tuple[str, ...],
-    verbose: bool,
+    port: int, host: str, db: str, repo: str | None, token: str | None, allowed_hosts: tuple[str, ...],
+    cors_origins: tuple[str, ...], verbose: bool,
 ) -> None:
     """Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise."""
     # Imported here: fastapi + mcp cost ~0.35-1 s at import, which every other command would pay.
@@ -1015,7 +1016,8 @@ def serve(
         )
 
     app = create_serve_app(
-        db_path, verbose=verbose, host=host, allowed_hosts=allowed_hosts, cors_origins=cors_origins, token=token
+        db_path, verbose=verbose, host=host, allowed_hosts=allowed_hosts, cors_origins=cors_origins, token=token,
+        repo_path=repo,
     )
     uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")
 

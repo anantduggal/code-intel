@@ -69,6 +69,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["code_intel", "pipeline", "search"]
+# Tests and the explorer's frontend sources stay in the sdist/repo, not the installed package.
+exclude = ["code_intel/tests", "code_intel/explorer/frontend"]
 
 [tool.pytest.ini_options]
 testpaths = ["code_intel/tests"]

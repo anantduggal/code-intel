@@ -55,6 +55,9 @@ class BuildManifest:
     # languages): an incremental build with the same commit, the same digest and a clean worktree is a
     # no-op. None (older manifests) never matches.
     inputs_digest: str | None = None
+    # Absolute roots of the repositories the graph was built from; the MCP tools run git there.
+    repo_root: str | None = None
+    frontend_root: str | None = None
 
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""
@@ -285,4 +288,18 @@ def create_manifest(
         edge_count=graph_edge_count,
         symbol_names=extract_symbol_names(symbol_table),
         pickle_checksum=None,  # Phase 45 will populate this
+        repo_root=str(be_repo.resolve()),
+        frontend_root=str(fe_repo.resolve()) if fe_repo and fe_repo.exists() else None,
     )
+
+
+def resolve_repo_root(db_path: Path, explicit: str | Path | None = None) -> Path:
+    """The repository a graph belongs to: ``explicit`` (``--repo`` / ``CODE_INTEL_REPO``) when given, else the root
+    recorded in the build manifest next to the database when it still exists, else the folder above the database
+    folder (the ``<repo>/.code-intel/graph.db`` layout)."""
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    manifest = BuildManifest.load(Path(db_path).parent)
+    if manifest is not None and manifest.repo_root and Path(manifest.repo_root).is_dir():
+        return Path(manifest.repo_root)
+    return Path(db_path).resolve().parent.parent

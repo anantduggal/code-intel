@@ -28,9 +28,16 @@ _DEFAULT_DB_PATH = ".code-intel/graph.db"
 @click.command("mcp-stdio")
 @click.option(
     "--db",
+    envvar="CODE_INTEL_DB",
     default=_DEFAULT_DB_PATH,
     show_default=True,
-    help="Path to KuzuDB database directory.",
+    help="Path to KuzuDB database directory (env CODE_INTEL_DB).",
+)
+@click.option(
+    "--repo",
+    envvar="CODE_INTEL_REPO",
+    default=None,
+    help="Repository the graph was built from (env CODE_INTEL_REPO; default: the root recorded at build time).",
 )
 @click.option(
     "--verbose",
@@ -38,7 +45,7 @@ _DEFAULT_DB_PATH = ".code-intel/graph.db"
     default=False,
     help="Enable verbose (DEBUG) logging.",
 )
-def cli(db: str, verbose: bool) -> None:
+def cli(db: str, repo: str | None, verbose: bool) -> None:
     """Start the code-intelligence MCP server over stdio transport."""
     db_path = Path(db)
     if not db_path.exists():
@@ -48,7 +55,7 @@ def cli(db: str, verbose: bool) -> None:
         )
         sys.exit(1)
 
-    mcp = create_mcp_server(db_path, verbose=verbose)
+    mcp = create_mcp_server(db_path, verbose=verbose, repo_path=repo)
     mcp.run(transport="stdio")
 
 
