@@ -1,6 +1,6 @@
 # 0016. Nested defs are their own symbols
 
-**Status:** Accepted (`5e83556`). Extends [0003](0003-resolution-tiers-and-confidence.md).
+**Status:** Accepted (`e0596df`). Extends [0003](0003-resolution-tiers-and-confidence.md).
 
 ## Context
 
@@ -61,18 +61,27 @@ How common nested defs are, in non-test code, by a tree-sitter count:
 
 ## Evidence
 
-- **Call-site recall against Jedi** (`python eval/jedi_recall.py`). A call whose caller or callee has no graph node
-  counts as a miss (`cea7ca5`). Graphs before (`63c7780`) → after (TBD):
+- **Call-site recall against Jedi** (`python eval/jedi_recall.py --db <graph.db> --src <repo>`, non-test call sites).
+  A call whose caller or callee has no graph node counts as a miss (`4ab368c`). Graphs before nested defs
+  (`0960c8b`) → after (`62ab9b5`):
 
-  | | Before | After | Callers nested in a def | Callers under a module-level if/try |
-  |---|---|---|---|---|
-  | click | 0.853 | TBD | 0/30 → TBD | 0/7 → TBD |
-  | rich | 0.852 | TBD | 0/62 → TBD | 0/9 → TBD |
+  | | Before | After | Callers nested in a def | Callers under a module-level block | Pairs with a node-less end |
+  |---|---|---|---|---|---|
+  | click | 0.853 | 0.930 | 0/30 → 27/30 | 0/7 → 7/7 | 56 → 0 |
+  | rich | 0.852 | 0.916 | 0/62 → 54/62 | 0/9 → 7/9 | 124 → 3 |
 
-- **Depth-3 impact recall:** click 0.482 → TBD; rich 0.786 → TBD.
-- **The A/B cases on code-intel:** impact on the four targets reaches the true nested caller in TBD of 6 pairs
-  (main: TBD).
-- **Dead code:** labelled confirmed-dead precision TBD; true dead symbols lost TBD (`python eval/score_labels.py`).
+- **Depth-3 impact recall** (same command, micro over called definitions):
+  - click: 0.482 → 0.798, with affected tests found 0.293 → 0.740;
+  - rich: 0.786 → 0.834, with affected tests 0.806 → 0.838.
+- **Precision:** Jedi's precision of all CALLS edges is 1.000 on click, rich and code-intel (`python eval/jedi_calls.py
+  edges`). `code-intel check` gives 0 violations on all three.
+- **The A/B cases on code-intel:** code-intel was built at `62ab9b5`'s own source. Depth-3 impact on the four A/B
+  targets reaches the nested caller in 5 of 5 (target, caller) pairs, against 0 of 5 on main `ac7dd61`. A sixth
+  pair from the A/B's older source has no call path in today's source, on either graph.
+- **Dead code** (`python eval/score_labels.py`): labelled confirmed-dead precision stays 1.0 on all three repos, and 0
+  true dead symbols are lost. The three labelled call edges whose call sits in a nested def are kept, now coming from
+  that def. code-intel gains one dead symbol, `register_synthesize_tool.synthesize_feature_tool`, a closure of an
+  owner that is labelled truly dead.
 
 ## Consequences
 
