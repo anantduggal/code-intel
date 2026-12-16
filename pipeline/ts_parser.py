@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from tree_sitter import Language, Parser
+from tree_sitter import Language, Parser, Tree
 from tree_sitter_typescript import language_tsx, language_typescript
 
 from code_intel.constants import EdgeType, NodeKind
@@ -19,6 +19,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_files import frontend_files
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
 # JSX) use the TSX grammar, which parses plain JavaScript as well.
@@ -472,17 +473,10 @@ def parse_ts_repo(
     tsx_parser = Parser(TSX_LANGUAGE)
     ts_parser_obj = Parser(TS_LANGUAGE)
 
-    for node in list(graph.iter_nodes()):  # snapshot: loop adds nodes
-        if node.kind != NodeKind.FILE:
+    for node in frontend_files(graph, changed_files):
+        file_path = node.file_path
+        if Path(file_path).suffix not in _TS_EXTENSIONS:
             continue
-        if not node.file_path.startswith("frontend/"):
-            continue
-        if Path(node.file_path).suffix not in _TS_EXTENSIONS:
-            continue
-        if changed_files is not None and node.file_path not in changed_files:
-            continue
-
-        file_path = node.file_path  # e.g. "frontend/packages/app/src/foo.ts"
         real_path = frontend_root / file_path.removeprefix("frontend/")
 
         # Read file bytes
@@ -491,20 +485,11 @@ def parse_ts_repo(
         except OSError:
             continue
 
-        # Select grammar based on file extension
-        if Path(file_path).suffix in _TS_GRAMMAR_EXTENSIONS:
-            tree = ts_parser_obj.parse(source)
-        else:
-            tree = tsx_parser.parse(source)
+        parser = ts_parser_obj if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else tsx_parser
+        tree = parser.parse(source)
         PARSED[file_path] = (source, tree)
 
-        # A parse error drops only the top-level statement it sits in (an ERROR node), not the file: the grammar
-        # fails on some valid TS (newline-separated call signatures in type literals), which used to hide whole
-        # modules. The File node says so, for `check` and for anyone wondering why a definition is missing.
-        if tree.root_node.has_error:
-            node.metadata = {**(node.metadata or {}), "parse_error": True}
-
-        # Extract symbols and DEFINES edges
+        _update_file_metadata(node, tree, source)
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path)
 
         for sym_node in symbol_nodes:
@@ -513,14 +498,19 @@ def parse_ts_repo(
         for edge in defines_edges:
             graph.add_edge(edge)
 
-        # Collect import metadata and store on File node
-        imports = _extract_imports(tree, source)
-        if imports:
-            if node.metadata is None:
-                node.metadata = {}
-            node.metadata["imports"] = imports
-
     return graph, symbol_table
+
+
+def _update_file_metadata(node: Node, tree: Tree, source: bytes) -> None:
+    # Valid declarations around a syntax error remain useful. Keep them and
+    # expose the partial parse to callers that check the file's completeness.
+    if tree.root_node.has_error:
+        node.metadata = {**(node.metadata or {}), "parse_error": True}
+    imports = _extract_imports(tree, source)
+    if imports:
+        if node.metadata is None:
+            node.metadata = {}
+        node.metadata["imports"] = imports
 
 
 def _extract_ts_symbols(
