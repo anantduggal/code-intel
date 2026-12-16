@@ -18,6 +18,11 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
+from pipeline.ts_file_walker import _TS_EXTENSIONS
+
+# The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
+# JSX) use the TSX grammar, which parses plain JavaScript as well.
+_TS_GRAMMAR_EXTENSIONS = frozenset({".ts", ".mts", ".cts"})
 
 TSX_LANGUAGE = Language(language_tsx())
 TS_LANGUAGE = Language(language_typescript())
@@ -464,7 +469,7 @@ def parse_ts_repo(
             continue
         if not node.file_path.startswith("frontend/"):
             continue
-        if not (node.file_path.endswith(".ts") or node.file_path.endswith(".tsx")):
+        if Path(node.file_path).suffix not in _TS_EXTENSIONS:
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
@@ -479,10 +484,10 @@ def parse_ts_repo(
             continue
 
         # Select grammar based on file extension
-        if file_path.endswith(".tsx"):
-            tree = tsx_parser.parse(source)
-        else:
+        if Path(file_path).suffix in _TS_GRAMMAR_EXTENSIONS:
             tree = ts_parser_obj.parse(source)
+        else:
+            tree = tsx_parser.parse(source)
 
         # Skip files with parse errors entirely (no partial entries)
         if tree.root_node.has_error:
@@ -1018,6 +1023,9 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
     imports: list[dict[str, Any]] = []
 
     for child in tree.root_node.children:
+        if child.type in ("lexical_declaration", "variable_declaration"):
+            imports.extend(_extract_require(child))
+            continue
         if child.type != "import_statement":
             continue
 
@@ -1071,3 +1079,33 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
         })
 
     return imports
+
+
+def _extract_require(decl: Any) -> list[dict[str, Any]]:
+    """CommonJS imports from a top-level declaration: ``const x = require('./m')`` / ``const { a, b } = require('./m')``."""
+    out: list[dict[str, Any]] = []
+    for d in decl.children:
+        if d.type != "variable_declarator":
+            continue
+        value = d.child_by_field_name("value")
+        if value is None or value.type != "call_expression":
+            continue
+        fn = value.child_by_field_name("function")
+        args = value.child_by_field_name("arguments")
+        if fn is None or fn.text != b"require" or args is None:
+            continue
+        strings = [a for a in args.children if a.type == "string"]
+        if len(strings) != 1:
+            continue
+        module_path = strings[0].text.decode("utf-8", errors="replace").strip("'\"`")
+        name = d.child_by_field_name("name")
+        specifiers: list[dict[str, Any]] = []
+        if name is not None and name.type == "identifier":
+            specifiers.append({"name": name.text.decode("utf-8", errors="replace"), "type_only": False})
+        elif name is not None and name.type == "object_pattern":
+            for p in name.children:
+                key = p if p.type == "shorthand_property_identifier_pattern" else p.child_by_field_name("key") if p.type == "pair_pattern" else None
+                if key is not None:
+                    specifiers.append({"name": key.text.decode("utf-8", errors="replace"), "type_only": False})
+        out.append({"source": module_path, "specifiers": specifiers, "type_only": False})
+    return out

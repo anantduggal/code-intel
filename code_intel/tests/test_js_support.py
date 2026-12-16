@@ -1,0 +1,182 @@
+"""Plain JavaScript (.js/.jsx/.mjs/.cjs) goes through the TS walker, parser and resolver.
+
+The fixture is a tiny shop site of browser ES modules: no package.json, no pnpm workspace.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.graph_diff import load_graph
+from pipeline.fingerprint import _is_ts_source
+from pipeline.ts_file_walker import walk_ts_repo
+from pipeline.ts_parser import _extract_imports, TSX_LANGUAGE
+from tree_sitter import Parser
+
+FILES = {
+    "js/cart.js": """
+        export function addToCart(cart, product) {
+          cart.items.push(product);
+          return cart;
+        }
+
+        export function cartTotal(cart) {
+          return cart.items.reduce((sum, p) => sum + priceOf(p), 0);
+        }
+
+        function priceOf(product) {
+          return product.price;
+        }
+    """,
+    "js/checkout.js": """
+        import { addToCart, cartTotal } from './cart.js';
+        import { formatPrice } from './format';
+
+        export function checkout(cart, product) {
+          addToCart(cart, product);
+          return formatPrice(cartTotal(cart));
+        }
+    """,
+    "js/format.mjs": """
+        export function formatPrice(n) {
+          return `$${n.toFixed(2)}`;
+        }
+    """,
+    "js/components/Widget.js": """
+        import { checkout } from '../checkout.js';
+
+        export function Widget({ cart, product }) {
+          return <button onClick={() => checkout(cart, product)}>Buy</button>;
+        }
+    """,
+    "js/components/Shop.jsx": """
+        import { Widget } from './Widget.js';
+
+        export function Shop({ cart, products }) {
+          return <ul>{products.map((p) => <Widget cart={cart} product={p} />)}</ul>;
+        }
+    """,
+    "js/legacy.cjs": """
+        const { cartTotal } = require('./cart.js');
+        const format = require('./format.mjs');
+
+        function legacyTotal(cart) {
+          return cartTotal(cart);
+        }
+
+        module.exports = { legacyTotal };
+    """,
+    "js/cart.test.js": "import { addToCart } from './cart.js';\n",
+    "vendor/lib.min.js": "function a(){return 1}\n",
+    "index.html": '<script type="module" src="js/checkout.js"></script>\n',
+}
+
+
+def _site(root: Path) -> Path:
+    site = root / "site"
+    for rel, text in FILES.items():
+        p = site / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(text).lstrip())
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q"], cwd=site, check=True)
+    subprocess.run([*g, "add", "-A"], cwd=site, check=True)
+    subprocess.run([*g, "commit", "-q", "-m", "init"], cwd=site, check=True)
+    return site
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory):
+    root = tmp_path_factory.mktemp("js")
+    site = _site(root)
+    db = root / "out" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(site), "--frontend", str(site), "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    return site, load_graph(db.parent)
+
+
+def _dump(graph) -> str:
+    lines = [n.id for n in sorted(graph.iter_nodes(), key=lambda n: n.id)]
+    lines += [f"{e.type}: {e.source_id} -> {e.target_id}" for e in graph.iter_edges() if str(e.type) in ("CALLS", "IMPORTS", "RENDERS")]
+    return "\n".join(lines)
+
+
+def test_walker_takes_js_without_a_workspace(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    files = sorted(n.file_path for n in walk_ts_repo(site, subdirs=None).iter_nodes() if str(n.kind) == "File")
+    assert files == [
+        "frontend/js/cart.js",
+        "frontend/js/checkout.js",
+        "frontend/js/components/Shop.jsx",
+        "frontend/js/components/Widget.js",
+        "frontend/js/format.mjs",
+        "frontend/js/legacy.cjs",
+    ]  # test files and minified bundles are excluded, like their TS counterparts
+
+
+def test_change_detection_matches_the_walker() -> None:
+    assert _is_ts_source("js/cart.js") and _is_ts_source("a/b.cjs") and _is_ts_source("c.mjs") and _is_ts_source("d.jsx")
+    assert not _is_ts_source("js/cart.test.js") and not _is_ts_source("vendor/lib.min.js") and not _is_ts_source("x.json")
+
+
+def test_symbols_from_js_with_jsx(built) -> None:
+    _, graph = built
+    names = {(n.file_path.removeprefix("frontend/"), n.name) for n in graph.iter_nodes() if str(n.kind) not in ("File", "Folder")}
+    for want in [
+        ("js/cart.js", "addToCart"),
+        ("js/cart.js", "priceOf"),
+        ("js/checkout.js", "checkout"),
+        ("js/format.mjs", "formatPrice"),
+        ("js/components/Widget.js", "Widget"),  # JSX inside a .js file parses with the TSX grammar
+        ("js/components/Shop.jsx", "Shop"),
+        ("js/legacy.cjs", "legacyTotal"),
+    ]:
+        assert want in names, _dump(graph)
+
+
+def test_imports_resolve_with_and_without_extension(built) -> None:
+    _, graph = built
+    imports = {(e.source_id.split(":")[0], e.target_id.split(":")[0]) for e in graph.iter_edges() if str(e.type) == "IMPORTS"}
+    f = "frontend/js/"
+    for want in [
+        (f + "checkout.js", f + "cart.js"),  # './cart.js' (ES module specifier with extension)
+        (f + "checkout.js", f + "format.mjs"),  # './format' (extension probed)
+        (f + "components/Widget.js", f + "checkout.js"),  # '../checkout.js'
+        (f + "legacy.cjs", f + "cart.js"),  # CommonJS require
+    ]:
+        assert want in imports, _dump(graph)
+
+
+def _calls(graph) -> set[tuple[str, str]]:
+    return {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.iter_edges() if str(e.type) == "CALLS"}
+
+
+def test_imported_symbols_link_files_to_definitions(built) -> None:
+    _, graph = built
+    calls = _calls(graph)
+    for want in [("checkout.js", "addToCart"), ("checkout.js", "formatPrice"), ("Widget.js", "checkout"), ("legacy.cjs", "cartTotal")]:
+        assert want in calls, _dump(graph)
+    renders = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.iter_edges() if str(e.type) == "RENDERS"}
+    assert ("Shop", "Widget") in renders, _dump(graph)
+
+
+@pytest.mark.xfail(strict=True, reason="TS/JS in-body call tracing is not implemented yet (DESIGN C7a)")
+def test_function_level_calls(built) -> None:
+    _, graph = built
+    calls = _calls(graph)
+    assert ("checkout", "addToCart") in calls and ("cartTotal", "priceOf") in calls
+
+
+def test_commonjs_require_shapes() -> None:
+    src = b"const a = require('./a');\nconst { b, c: d } = require(\"./b.js\");\nlet x = foo('./c');\n"
+    tree = Parser(TSX_LANGUAGE).parse(src)
+    assert _extract_imports(tree, src) == [
+        {"source": "./a", "specifiers": [{"name": "a", "type_only": False}], "type_only": False},
+        {"source": "./b.js", "specifiers": [{"name": "b", "type_only": False}, {"name": "c", "type_only": False}], "type_only": False},
+    ]

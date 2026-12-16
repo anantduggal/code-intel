@@ -24,11 +24,17 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from pipeline.symbol_table import SymbolTable
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
 # TypeScript module resolution probe order
-_TS_PROBE_EXTENSIONS = [".ts", ".tsx", "/index.ts", "/index.tsx"]
+_TS_PROBE_EXTENSIONS = [
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+    "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs",
+]  # fmt: skip
+# An ES-module specifier names the emitted file (``./cart.js``); in a TS project that is the ``.ts`` source.
+_EMITTED_TO_SOURCE = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
 
 # Packages where lib/ is build output (not source). Subpath imports
 # referencing lib/ should be mapped to src/ equivalent.
@@ -333,10 +339,19 @@ def _probe_ts_file(base_path: str, graph: KnowledgeGraph) -> str | None:
     ``/index.ts``, ``/index.tsx`` in order. Returns the first match
     that exists as a File node in the graph, or None.
     """
+    def exists(candidate: str) -> bool:
+        return graph.get_node(f"{candidate}:{Path(candidate).name}:File") is not None
+
+    suffix = Path(base_path).suffix
+    if suffix in _TS_EXTENSIONS and exists(base_path):  # explicit extension: ./cart.js
+        return base_path
+    for src_ext in _EMITTED_TO_SOURCE.get(suffix, ()):  # ./cart.js -> ./cart.ts
+        candidate = base_path[: -len(suffix)] + src_ext
+        if exists(candidate):
+            return candidate
     for ext in _TS_PROBE_EXTENSIONS:
         candidate = base_path + ext
-        node_id = f"{candidate}:{Path(candidate).name}:File"
-        if graph.get_node(node_id):
+        if exists(candidate):
             return candidate
     return None
 
@@ -482,6 +497,9 @@ def _resolve_package_entry(pkg_dir: str, graph: KnowledgeGraph) -> str | None:
         f"frontend/{pkg_dir}/index.ts",
         f"frontend/{pkg_dir}/index.tsx",
         f"frontend/{pkg_dir}/lib/index.ts",
+        f"frontend/{pkg_dir}/src/index.js",
+        f"frontend/{pkg_dir}/index.js",
+        f"frontend/{pkg_dir}/lib/index.js",
     ]:
         node_id = f"{entry_path}:{Path(entry_path).name}:File"
         if graph.get_node(node_id):

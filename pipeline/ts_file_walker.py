@@ -25,10 +25,18 @@ from code_intel.models import Edge, Node
 
 logger = logging.getLogger(__name__)
 
-_TS_EXTENSIONS: frozenset[str] = frozenset({".ts", ".tsx"})
+# TypeScript and plain JavaScript (ES modules, CommonJS, JSX) share one walker, parser and resolver.
+TS_ONLY_EXTENSIONS: frozenset[str] = frozenset({".ts", ".tsx", ".mts", ".cts"})
+JS_EXTENSIONS: frozenset[str] = frozenset({".js", ".jsx", ".mjs", ".cjs"})
+_TS_EXTENSIONS: frozenset[str] = TS_ONLY_EXTENSIONS | JS_EXTENSIONS
 
 # Patterns to exclude after git ls-files returns results
-_EXCLUDE_SUFFIXES = (".d.ts", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".stories.ts", ".stories.tsx")
+_EXCLUDE_SUFFIXES = (
+    ".d.ts", ".d.mts", ".d.cts",
+    ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".stories.ts", ".stories.tsx",
+    ".test.js", ".test.jsx", ".test.mjs", ".spec.js", ".spec.jsx", ".spec.mjs", ".stories.js", ".stories.jsx",
+    ".min.js", ".min.mjs",
+)  # fmt: skip
 _EXCLUDE_DIR_SEGMENTS = ("__tests__", "__mocks__", "node_modules")
 _EXCLUDE_DIR_RE = re.compile(r"(?:^|/)(?:dist|build)/")
 
@@ -64,7 +72,7 @@ def _discover_packages(frontend_root: Path) -> list[str]:
     """
     workspace_file = frontend_root / "pnpm-workspace.yaml"
     if not workspace_file.exists():
-        logger.warning("pnpm-workspace.yaml not found at %s", frontend_root)
+        logger.info("pnpm-workspace.yaml not found at %s -- walking the whole repository", frontend_root)
         return []
 
     with open(workspace_file) as f:
@@ -210,8 +218,8 @@ def walk_ts_repo(
         # Backward compatibility: single subdir
         dirs_to_walk = [subdir]
     elif subdirs is None:
-        # Auto-discover from pnpm-workspace.yaml
-        dirs_to_walk = _discover_packages(frontend_root)
+        # Auto-discover from pnpm-workspace.yaml; without one (a plain JS/TS project), walk the whole repo
+        dirs_to_walk = _discover_packages(frontend_root) or [""]
     else:
         dirs_to_walk = list(subdirs)  # type: ignore[arg-type]
 
@@ -236,7 +244,7 @@ def walk_ts_repo(
         # Check if file is under any of the requested subdirectories
         in_scope = False
         for d in dirs_to_walk:
-            if f.startswith(d + "/") or f == d:
+            if d == "" or f.startswith(d + "/") or f == d:
                 in_scope = True
                 break
         if not in_scope:

@@ -310,11 +310,12 @@ class TestScopeDetectChangesExtensions:
         assert ".tsx" in _GRAPH_EXTENSIONS
 
     def test_graph_extensions_no_other_extensions(self) -> None:
-        """_GRAPH_EXTENSIONS does not include unrelated extensions."""
+        """_GRAPH_EXTENSIONS holds the parsed source extensions only (plain JavaScript is parsed since JS support)."""
         from code_intel.mcp.tools.detect_changes import _GRAPH_EXTENSIONS
 
-        assert ".js" not in _GRAPH_EXTENSIONS
+        assert {".js", ".jsx", ".mjs", ".cjs"} <= _GRAPH_EXTENSIONS
         assert ".json" not in _GRAPH_EXTENSIONS
+        assert ".md" not in _GRAPH_EXTENSIONS
 
 
 class TestScopeBuildClauseIntegration:

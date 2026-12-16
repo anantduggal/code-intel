@@ -14,9 +14,10 @@ from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 # File extensions that map to graph symbols.
-_GRAPH_EXTENSIONS = {".py", ".ts", ".tsx"}
+_GRAPH_EXTENSIONS = {".py", *_TS_EXTENSIONS}
 
 
 def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
@@ -109,13 +110,13 @@ def format_detect_changes(
             parts.append(detect_changes_hints(0, 0))
         return "\n".join(parts)
 
-    # Separate graph-trackable files (.py, .ts, .tsx) from others
+    # Separate graph-trackable files (.py and the TS/JS extensions) from others
     graph_files = [f for f in all_changed if any(f.endswith(ext) for ext in _GRAPH_EXTENSIONS)]
     non_graph_files = [f for f in all_changed if not any(f.endswith(ext) for ext in _GRAPH_EXTENSIONS)]
 
     # Apply scope filter to graph_files before mapping
     if scope == "fe":
-        graph_files = [f for f in graph_files if f.endswith((".ts", ".tsx"))]
+        graph_files = [f for f in graph_files if f.endswith(tuple(_TS_EXTENSIONS))]
     elif scope == "be":
         graph_files = [f for f in graph_files if f.endswith(".py")]
     elif scope == "cross":
