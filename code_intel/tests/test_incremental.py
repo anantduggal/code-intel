@@ -1028,6 +1028,14 @@ class TestGlobalStagesRecomputed:
         assert g.node_count == 1 and g.edge_count == 0
         assert g.get_node("a.py:f:Function").metadata == {"is_pydantic": False}
 
+    def test_clear_layer2_restores_none_where_layer2_created_the_metadata(self) -> None:
+        """A Folder gets metadata only from the dead-code rollup; once cleared it is stored as a full build stores it."""
+        g = KnowledgeGraph()
+        g.add_node(_make_node("shop:shop:Folder", name="shop", kind=NodeKind.FOLDER, file_path="shop"))
+        g.get_node("shop:shop:Folder").metadata = {"dead_status": "dead", "dead_reason": "all files dead"}
+        g.clear_layer2()
+        assert g.get_node("shop:shop:Folder").metadata is None
+
 
 # ---------------------------------------------------------------------------
 # TestIncrementalCorrectness

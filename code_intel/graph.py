@@ -159,6 +159,12 @@ class KnowledgeGraph:
             if n.metadata:
                 for key in [k for k in n.metadata if k.startswith(("dead_", "alive_"))]:
                     del n.metadata[key]
+                if not n.metadata:
+                    # Layer-2 stages create the dict on a node that has none (dead code: `if node.metadata is None:
+                    # node.metadata = {}`), so a dict they alone filled was None before them. The database stores
+                    # None as NULL and {} as "{}": leaving {} differed from a full build (`check --strict` on every
+                    # stored column, a Folder whose files stopped being all dead).
+                    n.metadata = None
         return len(gone), before - len(self._edges)
 
     def normalize_for_storage(self) -> tuple[int, int, int]:
