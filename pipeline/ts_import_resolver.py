@@ -183,7 +183,7 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
     """
     workspace_file = frontend_root / "pnpm-workspace.yaml"
     if not workspace_file.exists():
-        logger.warning("pnpm-workspace.yaml not found at %s", frontend_root)
+        logger.info("pnpm-workspace.yaml not found at %s -- no workspace packages", frontend_root)  # most repositories
         return {}
 
     with open(workspace_file) as f:

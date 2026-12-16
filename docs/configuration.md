@@ -30,6 +30,21 @@ disabled = ["go"]      # or: enabled = ["python"]
 
 Pass another file with `code-intel build --config PATH`.
 
+## Languages
+
+`build --repo R` builds every language R holds that a plug-in reads (`code-intel languages`): Python, Go, Rust,
+Java and TypeScript/JavaScript, each file at its own path in R (`src/cart.ts:addToCart:Function`). A language left
+out by `[languages]` or `--no-language` is not built.
+
+- `--frontend PATH` is deprecated. It still builds PATH's TypeScript/JavaScript under `frontend/` beside `--repo`,
+  as before, and prints a warning. For a frontend in another repository, list both as `[[repos]]` (below).
+- `--incremental` in a repository with TypeScript/JavaScript stays incremental for Python changes. A changed TS/JS
+  file rebuilds in full, as a changed Go, Rust or Java file does.
+- Feature flags are detected only with `--frontend`: they pair a fixed flag file in each of two repositories.
+- A repository that tracks any TS/JS gets it built, so a Python project's bundled or static `.js` files join its
+  graph too. Leave them out with an `exclude` pattern.
+  ([decision 0053](decisions/0053-ts-js-at-its-real-paths.md))
+
 ## Several repositories
 
 List each repository as its own `[[repos]]` entry, and `build` puts them all in one graph:
@@ -59,9 +74,8 @@ code-intel build --repo FOLDER_WITH_THE_TOML --db graph/graph.db
 - A TypeScript/JavaScript API call links to the route it calls in any repository (`CALLS_ENDPOINT`).
 - Communities and processes are computed once, over the whole graph.
 - `workspace.json` next to the database lists every repository with its root and mount.
-- Each repository must be inside a git work tree. One with TypeScript/JavaScript and a real top-level `frontend/`
-  folder is refused: list that folder as its own `[[repos]]` entry. `[frameworks]` settings come from each
-  repository's own `.code-intel.toml`.
+- Each repository must be inside a git work tree. `[frameworks]` settings come from each repository's own
+  `.code-intel.toml`.
 - Limits today: feature flags are not detected, `--incremental` runs a full build, `--frontend` is refused (add the
   frontend as another `[[repos]]` entry), and `--enrich` is skipped. Commands that read source files or run git
   (the explorer, module docs, `detect_changes`, `review`, `pr`) and the MCP `scope` filter (`fe` / `be` / `cross`)

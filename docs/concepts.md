@@ -83,5 +83,5 @@ The same input always gives the same answer, byte for byte: [decision 0008](deci
 
 ## Scope
 
-Tools accept `scope`: `be` (the main repository), `fe` (a frontend repository given with `--frontend`, mounted
-under `frontend/`), or `cross` (things shared by both, such as feature flags).
+Tools accept `scope`: `be` (the main repository, every language in it), `fe` (a frontend repository given with the
+deprecated `--frontend`, mounted under `frontend/`), or `cross` (things shared by both, such as feature flags).

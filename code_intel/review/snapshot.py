@@ -127,13 +127,15 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
 
 
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
-    """The review stages over the files under *root* (``files`` = tracked list; None lists them with git)."""
-    from pipeline.build import build_languages, legacy_plans
+    """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
+    TS/JS at its real paths, as ``code-intel build --repo`` builds it."""
+    from pipeline.build import legacy_plans
     from pipeline.dead_code import detect_dead_code
     from pipeline.entry_points import detect_entry_points
     from pipeline.heritage import analyze_heritage
     from pipeline.languages import load_plugins
     from pipeline.scan import build_scan_context
+    from pipeline.ts_real_paths import ts_source
     from pipeline.type_analyzer import analyze_types
 
     scan = build_scan_context(root)
@@ -141,9 +143,10 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
         scan.scanner._cache[root.resolve()] = list(files)
     plugins = load_plugins()
     cfg = scan.config
-    disabled = set(getattr(cfg, "languages_disabled", ()) or ())
-    plans = legacy_plans(root, None, plugins, disabled=disabled, scan=scan, log=log)
-    lang = build_languages(plans)
+    disabled: set[str] = set(getattr(cfg, "languages_disabled", ()) or ())
+    ts, scan = ts_source(root, None, plugins, disabled, scan)
+    plans = legacy_plans(root, ts.root, plugins, disabled=disabled, scan=scan, log=log)
+    lang = ts.build_languages(plans)
     graph, symtab = lang.graph, lang.symtab
     graph = detect_entry_points(graph, root)
     graph = analyze_heritage(graph, symtab, root)

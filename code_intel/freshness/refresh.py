@@ -21,6 +21,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, compute_storage_delta, storage_fingerprint
@@ -63,6 +64,9 @@ from pipeline.type_analyzer import analyze_types
 from search.bm25 import build_bm25_index
 from search.build import default_source_roots, write_embedding_index, write_search_indexes
 from search.text_repr import generate_text_representations
+
+if TYPE_CHECKING:
+    from pipeline.ts_real_paths import TsSource
 
 Log = Callable[[str], None]
 
@@ -149,13 +153,17 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
         config_bytes = Path(source).read_bytes() if source else b""
     except OSError:
         config_bytes = b"unreadable"
+    # Without --frontend a build looks for the repository's own TS/JS (pipeline.ts_real_paths), known before any file
+    # is read: what it finds is fixed by the commit, and a language switched off changes --no-language or the config.
+    # A graph from before builds looked has no "ts:own", so it is never kept as current.
+    ts_part = str(frontend_root.resolve()) if frontend_root else "ts:own"
     h = hashlib.sha256()
     for part in (
         code_intel.__version__,
         f"graph-format-{GRAPH_FORMAT}",
         scan.fingerprint() or "",
         str(source or ""),
-        str(frontend_root.resolve()) if frontend_root else "",
+        ts_part,
         ",".join(sorted(no_language)),
     ):
         h.update(part.encode() + b"\0")
@@ -255,12 +263,14 @@ def refresh(
     scan: ScanContext | None = None,
     digest: str | None = None,
     disabled: AbstractSet[str] = frozenset(),
+    *,
+    ts: TsSource | None = None,
 ) -> Fallback | None:
     """Bring the graph stored next to ``db_path`` up to date with the working tree; None when it is.
 
     ``digest`` is the build's inputs digest (None when the worktree is dirty). ``disabled`` names the language
-    plug-ins switched off (--no-language, [languages]); the caller validates the names. Exceptions propagate: the
-    caller treats any of them as a fallback too.
+    plug-ins switched off (--no-language, [languages]); the caller validates the names. ``ts`` is where the build
+    reads TS/JS (``pipeline.ts_real_paths``). Exceptions propagate: the caller treats any of them as a fallback too.
     """
     output_dir = db_path.parent
     stage("read_cache")
@@ -273,22 +283,26 @@ def refresh(
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
         return None
+    # The stored graph's TS/JS layout must be this build's. Asked only here: finding it lists the files
+    ts_real_paths = ts is not None and ts.real_paths
+    if manifest.ts_at_real_paths != ts_real_paths:
+        return Fallback("The repository's own TS/JS was built or left out last time, and is not now")
     work = _load_stored_graph(output_dir, db_path, manifest)
     if isinstance(work, Fallback):
         return work
-    changes = _find_changes(repo_path, frontend_root, work, scan, log)
+    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths)
     if isinstance(changes, Fallback):
         return changes
     cascade = _invalidate(work, changes, repo_path, log)
     if isinstance(cascade, Fallback):
         return cascade
-    _reparse(work, changes, cascade, repo_path, frontend_root, scan, log, disabled)
+    _reparse(work, changes, cascade, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     _reresolve(work, changes, cascade, repo_path, frontend_root, log)
     _reanalyze_changed(work, changes, cascade, repo_path, frontend_root, log)
     _recompute_global(work, changes, repo_path, log)
     delta_files = changes.paths
     checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
-    _write_search_and_manifest(work, delta, output_dir, repo_path, frontend_root, scan, digest, checksum, log)
+    _write_search_and_manifest(work, delta, output_dir, repo_path, frontend_root, scan, digest, checksum, log, ts_real_paths)
     log("Incremental build complete")
     return None
 
@@ -339,13 +353,14 @@ def _find_changes(
     work: _Work,
     scan: ScanContext,
     log: Log,
+    ts_real_paths: bool = False,
 ) -> _Changes | Fallback:
     """Files changed since the stored build: committed, uncommitted now, or uncommitted when it was built."""
     stage("git_diff")
     manifest = work.manifest
     graph_files = {n.file_path for n in work.graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path}
     be, be_head, be_dirty = _backend_changes(repo_path, manifest, graph_files, scan, log)
-    other = changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan, be_dirty)
+    other = changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan, be_dirty, ts_real_paths)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     fe, fe_head = _frontend_changes(frontend_root, manifest, graph_files, scan)
@@ -372,7 +387,7 @@ def _backend_changes(
     changed = compute_changed_files(repo_path, manifest.be_commit_sha, head, scan.source_predicate("be", _is_python_source))
     # A full build reads the working tree, so re-read every file that is dirty now or was dirty when the stored
     # graph was built (the graph holds those edits).
-    dirty = frozenset(worktree_changed_paths(repo_path)) | {p for p in manifest.dirty_files if not p.startswith("frontend/")}
+    dirty = frozenset(worktree_changed_paths(repo_path)) | (set(manifest.dirty_files) - _stored_frontend_dirty(manifest))
     if dirty:
         n_dirty = merge_worktree_changes(changed, set(dirty), scan.source_predicate("be", _is_python_source), repo_path, graph_files)
         log(f"{n_dirty} uncommitted (or previously uncommitted) source file(s) to re-read")
@@ -390,13 +405,17 @@ def _frontend_changes(
         return ChangedFileSet(), ""
     fe_head = _git_rev_parse(frontend_root)
     changed = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, scan.source_predicate("fe", _is_ts_source))
-    fe_dirty = set(worktree_changed_paths(frontend_root)) | {
-        p.removeprefix("frontend/") for p in manifest.dirty_files if p.startswith("frontend/")
-    }
+    fe_dirty = set(worktree_changed_paths(frontend_root)) | {p.removeprefix("frontend/") for p in _stored_frontend_dirty(manifest)}
     if fe_dirty:
         fe_files = {p.removeprefix("frontend/") for p in graph_files if p.startswith("frontend/")}
         merge_worktree_changes(changed, fe_dirty, scan.source_predicate("fe", _is_ts_source), frontend_root, fe_files)
     return changed, fe_head
+
+
+def _stored_frontend_dirty(manifest: BuildManifest) -> set[str]:
+    """Stored dirty paths of the --frontend repository: those under "frontend/" when the graph had one; else, like
+    any path of a repository's own frontend/ folder, they are the root's."""
+    return {p for p in manifest.dirty_files if manifest.frontend_root and p.startswith("frontend/")}
 
 
 def _too_broad(changes: _Changes, graph: KnowledgeGraph) -> Fallback | None:
@@ -431,11 +450,15 @@ def changed_by_full_build_languages(
     new_sha: str,
     scan: ScanContext,
     dirty: AbstractSet[str] = frozenset(),
+    ts_at_real_paths: bool = False,
 ) -> list[str]:
-    """Changed root-repo files (committed or ``dirty``) owned by a language plug-in other than python/typescript."""
+    """Changed root-repo files (committed or ``dirty``) owned by a language plug-in with no incremental path here (full
+    builds only): all but python, and typescript too when the root's own TS/JS is at its real paths (its incremental
+    steps read frontend/)."""
     from pipeline.languages import load_plugins
 
-    plugins = [p for p in load_plugins() if p.id not in ("python", "typescript")]
+    incremental = ("python",) if ts_at_real_paths else ("python", "typescript")
+    plugins = [p for p in load_plugins() if p.id not in incremental]
     if not plugins:
         return []
     owned = scan.source_predicate("be", lambda rel: any(p.owns(rel) for p in plugins))
@@ -510,11 +533,13 @@ def _reparse(
     scan: ScanContext,
     log: Log,
     disabled: AbstractSet[str] = frozenset(),
+    ts_real_paths: bool = False,
 ) -> None:
     """Re-read the changed files (and the file/folder skeleton) and re-parse them with the cascade."""
     manifest = work.manifest
     if not changes.be.is_empty or changes.be_head != manifest.be_commit_sha or changes.be_dirty:
-        _resync_structure(work, changes, repo_path, scan, log, disabled)  # sizes of non-source files change too
+        # sizes of non-source files change too
+        _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths)
     if not changes.be.is_empty:
         stage("parse")
         python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
@@ -525,16 +550,37 @@ def _reparse(
         _reparse_frontend(work, changes, cascade, frontend_root, scan, log)
 
 
-def _resync_structure(work: _Work, changes: _Changes, repo_path: Path, scan: ScanContext, log: Log, disabled: AbstractSet[str]) -> None:
+def _resync_structure(
+    work: _Work,
+    changes: _Changes,
+    repo_path: Path,
+    scan: ScanContext,
+    log: Log,
+    disabled: AbstractSet[str],
+    ts_real_paths: bool = False,
+) -> None:
     log("Refreshing tracked files and folders...")
     stage("walk")
-    fresh_walk = _root_walk(repo_path, scan, disabled)
+    fresh_walk, in_scope = _root_skeleton(repo_path, scan, disabled, ts_real_paths)
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
             work.graph.add_node(node)
     # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
-    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=in_backend_tree)
+    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=in_scope)
     log(f"File structure synced: {sync_stats}")
+
+
+def _root_skeleton(
+    repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], ts_real_paths: bool
+) -> tuple[KnowledgeGraph, Callable[[str], bool]]:
+    """The root repository's File/Folder walk, and the part of the graph it covers: all but a ``--frontend`` tree, or,
+    when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked and moved there too)."""
+    walk = _root_walk(repo_path, scan, disabled)  # the enabled plug-ins' files, as a full build walks
+    if not ts_real_paths:
+        return walk, in_backend_tree
+    from pipeline.ts_real_paths import skeleton_at_real_paths
+
+    return skeleton_at_real_paths(walk, repo_path, scan), lambda _path: True
 
 
 def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str]) -> KnowledgeGraph:
@@ -707,6 +753,7 @@ def _write_search_and_manifest(
     digest: str | None,
     checksum: str,
     log: Log,
+    ts_real_paths: bool = False,
 ) -> None:
     """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
@@ -740,5 +787,6 @@ def _write_search_and_manifest(
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.inputs_digest = digest
+    manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)

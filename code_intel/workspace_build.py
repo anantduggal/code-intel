@@ -1,6 +1,7 @@
 """``code-intel build`` when ``.code-intel.toml`` lists several ``[[repos]]``.
 
-Each repository is built on its own through the single build's stages: languages, entry points, API clients (TS/JS),
+Each repository is built on its own through the single build's stages: languages (TS/JS at its real paths, as
+``build --repo`` builds it: :mod:`pipeline.ts_real_paths`), entry points, API clients (TS/JS),
 heritage, types, dead code and coupling. Between entry points and API clients each one waits for the others, so an API
 call can link to a route another repository serves. Each graph then moves under its mount and joins the others
 (:class:`pipeline.workspace_graph.WorkspaceGraph`); communities and processes run once, on the merged graph. Dead code
@@ -28,7 +29,8 @@ from code_intel.cli import _fail  # the CLI's one error style; cli imports this 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
-from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph, stamp_derived
+from pipeline.ts_real_paths import build_languages_at_real_paths, map_api_clients_at_real_paths
+from pipeline.workspace_graph import RepoGraph, WorkspaceGraph, stamp_derived
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -122,12 +124,11 @@ class _RepoBuild:
     @classmethod
     def start(cls, repo: RepoMount, plugins: list[LanguagePlugin], disabled: set[str], scan: ScanContext, log: Log) -> _RepoBuild:
         """Languages and entry points, which finds the routes the repository serves."""
-        from pipeline.build import build_languages
         from pipeline.entry_points import detect_entry_points
 
         log(f"Repository {repo.name} ({repo.root}) -> {repo.mount or '/'}")
         plans = _plans(repo, plugins, disabled, scan, log)
-        built = build_languages(plans)
+        built = build_languages_at_real_paths(plans)
         has_ts = any(plan.ctx.side == "fe" for plan in plans)
         return cls(repo, detect_entry_points(built.graph, repo.root), built.symtab, has_ts)
 
@@ -143,11 +144,11 @@ class _RepoBuild:
 
         graph, root = self.graph, self.repo.root
         if self.has_ts:
-            _map_api_clients(graph, root, endpoints)
+            map_api_clients_at_real_paths(graph, root, endpoints)
         graph = analyze_heritage(graph, self.symtab, root)
         graph = analyze_types(graph, self.symtab, root)
         graph = detect_coupling(detect_dead_code(graph, root), root)
-        return RepoGraph(self.repo.name, self.repo.mount, graph, self.symtab, self.has_ts)
+        return RepoGraph(self.repo.name, self.repo.mount, graph, self.symtab)
 
 
 def _plans(repo: RepoMount, plugins: list[LanguagePlugin], disabled: set[str], scan: ScanContext, log: Log) -> list[RepoPlan]:
@@ -157,33 +158,7 @@ def _plans(repo: RepoMount, plugins: list[LanguagePlugin], disabled: set[str], s
         plans = repo_plans(repo, plugins, disabled=disabled, scan=scan, log=log)
     except ValueError as exc:  # select_plugins: an unknown language in the entry's `languages`
         _fail(f"[[repos]] {repo.name}: {exc}")
-    if any(plan.ctx.side == "fe" for plan in plans) and (repo.root / FRONTEND).exists():
-        # TS/JS is built under frontend/ (the single-repository layout), so a real top-level frontend/ folder would
-        # share its paths and folder ids: once built, the two cannot be told apart.
-        _fail(
-            f"[[repos]] {repo.name}: its top-level {FRONTEND}/ folder clashes with the layout TS/JS is built in",
-            "list that folder as its own [[repos]] entry, or leave typescript out of this entry's languages",
-        )
     return plans
-
-
-def _map_api_clients(graph: KnowledgeGraph, root: Path, endpoints: list[Node]) -> None:
-    """Add the API calls of the TS/JS under ``root``, linked to the routes any repository of the workspace serves.
-
-    map_api_clients reads only Endpoint nodes and adds APICall nodes and their CALLS_ENDPOINT edges, so it runs on a
-    graph of every repository's endpoints, and only what it adds joins ``graph``. An edge to another repository's
-    endpoint finds that node in the merge: endpoint ids carry no path."""
-    from pipeline.api_client_mapper import map_api_clients
-
-    routes = KnowledgeGraph()
-    for node in endpoints:
-        routes.add_node(node)
-    map_api_clients(routes, root)
-    for node in routes.iter_nodes():
-        if node.kind == NodeKind.API_CALL:
-            graph.add_node(node)
-    for edge in routes.iter_edges():
-        graph.add_edge(edge)
 
 
 def _report_excluded(scans: dict[str, ScanContext]) -> None:

@@ -242,13 +242,15 @@ def test_a_repository_outside_git_is_an_error(tmp_path: Path) -> None:
     assert "[[repos]] plain: " in _build_fails(ws, tmp_path)
 
 
-def test_a_top_level_frontend_folder_beside_a_ts_build_is_refused(tmp_path: Path) -> None:
-    """TS/JS is built under frontend/, so a real frontend/ folder would share its paths; listing that folder as its
-    own [[repos]] entry is the way out, and the message says so."""
+def test_a_top_level_frontend_folder_keeps_its_python_and_its_ts_apart(tmp_path: Path) -> None:
+    """TS/JS is built alone before it joins the other languages, so a real frontend/ folder is just a folder."""
     ws = _workspace(tmp_path / "ws")
-    _git_repo(ws / "full", {"frontend/src/a.ts": "export const a = 1;\n", "server/b.py": "def b():\n    return 2\n"})
+    _git_repo(ws / "full", {"frontend/src/a.ts": "export function a() {\n  return 1;\n}\n", "frontend/b.py": "def b():\n    return 2\n"})
     (ws / ".code-intel.toml").write_text(_TOML + '\n[[repos]]\nname = "full"\npath = "full"\n')
-    assert "[[repos]] full: its top-level frontend/ folder clashes" in _build_fails(ws, tmp_path)
+    db = tmp_path / "out" / "graph.db"
+    _build("--repo", str(ws), "--db", str(db))
+    functions = {n.id for n in load_graph(db.parent).iter_nodes() if n.kind == NodeKind.FUNCTION}
+    assert {"full/frontend/src/a.ts:a:Function", "full/frontend/b.py:b:Function"} <= functions
 
 
 def test_coupling_paths_are_relative_to_a_sub_folder_repository(tmp_path: Path) -> None:
@@ -291,7 +293,7 @@ def two_ts_repos() -> WorkspaceGraph:
     merged = WorkspaceGraph()
     for name, mount in (("web", "web/"), ("admin", "apps/admin/")):
         g, st = _ts_repo()
-        merged.add(RepoGraph(name, mount, g, st, has_ts=True))
+        merged.add(RepoGraph(name, mount, g, st, ts_under_frontend=True))
     return merged
 
 
@@ -321,7 +323,7 @@ def test_a_folder_holding_two_mounts_is_one_shared_node_with_one_edge_per_child(
     merged = WorkspaceGraph()
     for name in ("a", "b"):
         g, st = _ts_repo()
-        merged.add(RepoGraph(name, f"svc/{name}/", g, st, has_ts=True))
+        merged.add(RepoGraph(name, f"svc/{name}/", g, st, ts_under_frontend=True))
     svc = merged.graph.get_node("svc:svc:Folder")
     assert svc is not None and _repo(svc) == "shared"
     children = sorted(e.target_id for e in merged.graph.iter_edges() if e.source_id == svc.id)
@@ -342,7 +344,7 @@ def test_symbols_follow_their_nodes_to_the_mount(two_ts_repos: WorkspaceGraph) -
 def test_at_the_root_mount_the_ts_root_folder_and_its_edges_disappear() -> None:
     g, st = _ts_repo()
     merged = WorkspaceGraph()
-    merged.add(RepoGraph("one", "", g, st, has_ts=True))
+    merged.add(RepoGraph("one", "", g, st, ts_under_frontend=True))
     assert merged.graph.get_node("src:src:Folder") is not None and merged.graph.get_node("frontend:frontend:Folder") is None
     assert not any("frontend" in (e.source_id + e.target_id) for e in merged.graph.iter_edges())
 
@@ -356,20 +358,21 @@ def test_merge_keeps_a_function_that_calls_itself() -> None:
     g.add_node(walk)
     g.add_edge(Edge(source_id=walk.id, target_id=walk.id, type=EdgeType.CALLS))
     merged = WorkspaceGraph()
-    merged.add(RepoGraph("router", "router/", g, SymbolTable(), has_ts=False))
+    merged.add(RepoGraph("router", "router/", g, SymbolTable()))
     assert [(e.source_id, e.target_id) for e in merged.graph.iter_edges() if e.type == EdgeType.CALLS] == [
         ("router/tree.go:walk:Function", "router/tree.go:walk:Function")
     ]
 
 
 @pytest.mark.parametrize(
-    ("mount", "has_ts", "path", "expected"),
+    ("mount", "ts_under_frontend", "path", "expected"),
     [
+        ("", True, "frontend/src/cart.ts", "src/cart.ts:save:Function"),  # TS/JS to its real paths
         ("store/", False, "src/cart.ts", "store/src/cart.ts:save:Function"),  # a repository under its mount
-        ("shop/", True, "frontend/src/cart.ts", "shop/src/cart.ts:save:Function"),  # its TS/JS under the mount
+        ("shop/", True, "frontend/src/cart.ts", "shop/src/cart.ts:save:Function"),  # both
     ],
 )
-def test_a_use_moves_with_the_node_it_names_declared_before_or_after(mount: str, has_ts: bool, path: str, expected: str) -> None:
+def test_a_use_moves_with_the_node_it_names_declared_before_or_after(mount: str, ts_under_frontend: bool, path: str, expected: str) -> None:
     """A plug-in's ``dead_code_refs`` (decision 0060) name nodes by id, so they move with them. The user is declared
     before the function it uses, so the move must know every id first."""
     g = KnowledgeGraph()
@@ -383,6 +386,6 @@ def test_a_use_moves_with_the_node_it_names_declared_before_or_after(mount: str,
     g.add_node(user)
     g.add_node(Node(id=f"{path}:save:Function", name="save", kind=NodeKind.FUNCTION, file_path=path))
     merged = WorkspaceGraph()
-    merged.add(RepoGraph("shop", mount, g, SymbolTable(), has_ts=has_ts))
+    merged.add(RepoGraph("shop", mount, g, SymbolTable(), ts_under_frontend=ts_under_frontend))
     moved_user = merged.graph.get_node(expected.replace(":save:", ":cart:"))
     assert moved_user is not None and (moved_user.metadata or {}).get("dead_code_refs") == [expected]

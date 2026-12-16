@@ -61,6 +61,9 @@ class BuildManifest:
     # Graph paths (frontend ones under "frontend/") whose working-tree text differed from HEAD when this graph was
     # built: the graph holds their uncommitted edits, so the next incremental build must read them again.
     dirty_files: list[str] = field(default_factory=list)
+    # The graph holds the root repository's own TS/JS at its real paths (pipeline.ts_real_paths); an incremental
+    # build that would not falls back to a full one, and one that would re-walks that TS/JS too.
+    ts_at_real_paths: bool = False
 
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""

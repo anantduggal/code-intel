@@ -31,6 +31,7 @@ import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -93,26 +94,32 @@ def check_doc(fact: dict, src: Checkout) -> tuple[bool, str]:
     return (want in have, "" if want in have else "docstring differs")
 
 
-def indexed_source_extensions(root: Path) -> frozenset[str]:
-    """The extensions of the files a page counts in the checkout at *root*: the ones the pages call source that a
-    build of *root* walks. A plain build parses TypeScript and JavaScript only in a ``--frontend`` repository and walks
-    no ``.pyi`` stubs, so a script or a stub beside Python code is not one of its page's files. (Languages switched off
-    in ``.code-intel.toml`` or by ``--no-language`` are not known here.)"""
+def indexed_source(root: Path) -> Callable[[str], bool]:
+    """Is a tracked file one a page counts in the checkout at *root*: a file the pages call source that a build of
+    *root* indexes? The root walk's extensions for every language but TS/JS, which a build parses at its real paths
+    (decision 0053) and filters per file as the TS walk does: a script beside Python code is one of its page's files,
+    a ``.d.ts`` declaration or a minified bundle is not. No build walks ``.pyi`` stubs.
+    (Languages switched off in ``.code-intel.toml`` or by ``--no-language`` are not known here.)"""
     from code_intel.synthesis.module_docs import SOURCE_EXTENSIONS
     from pipeline.build import legacy_plans
     from pipeline.languages import load_plugins
+    from pipeline.scan import build_scan_context
+    from pipeline.ts_real_paths import ts_source
 
-    root_plan, *_ = legacy_plans(root, None, load_plugins(), disabled=set())
-    return SOURCE_EXTENSIONS & root_plan.walk_extensions
+    plugins = load_plugins()
+    ts, _ = ts_source(root, None, plugins, set(), build_scan_context(root))  # the choice `build --repo` makes
+    root_plan, *_ = legacy_plans(root, None, plugins, disabled=set())  # every language but TS/JS
+    walked = SOURCE_EXTENSIONS & root_plan.walk_extensions
+    return lambda rel: posixpath.splitext(rel)[1] in walked or (ts.real_paths and ts.walks(rel))
 
 
 def tracked_source_files(root: Path) -> dict[str, list[str]]:
     """Folder -> the tracked files directly in it that a page of that folder counts."""
     out = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=True).stdout
-    extensions = indexed_source_extensions(root)
+    indexed = indexed_source(root)
     files: dict[str, list[str]] = defaultdict(list)
     for rel in out.splitlines():
-        if posixpath.splitext(rel)[1] in extensions:
+        if indexed(rel):
             files[posixpath.dirname(rel)].append(rel)
     return files
 
