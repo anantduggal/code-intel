@@ -216,7 +216,7 @@ def _go_package_comment(text: str) -> str:
 
 
 def _leading_block_comment(text: str) -> str:
-    m = re.match(r"\s*/\*\*(.*?)\*/", text, re.S)
+    m = re.match(r"\s*/\*\*(.*?)\*/", text, re.DOTALL)
     if not m:
         return ""
     body = [re.sub(r"^\s*\*\s?", "", ln) for ln in m.group(1).splitlines()]

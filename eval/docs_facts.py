@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check the pages ``code-intel docs`` wrote against oracles that do not come from the graph.
 
 Every page lists its facts in ``docs.json``. This script grades them:
@@ -201,7 +200,12 @@ def _executed_callables(src: Path, cov_json: Path) -> dict[str, set[tuple[int, i
 
 def grade_test_reach(graph, src: Path, cov_json: Path) -> dict:
     """Precision / recall of the pages' "reached from tests" estimate against coverage.py."""
-    from code_intel.synthesis.module_docs import CALLABLE_KINDS, _Index, _Sources, is_test_path
+    from code_intel.synthesis.module_docs import (
+        CALLABLE_KINDS,
+        _Index,
+        _Sources,
+        is_test_path,
+    )
 
     idx = _Index(graph, _Sources(src, None))
     ran = _executed_callables(src, cov_json)

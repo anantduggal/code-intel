@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate the docs site's reference pages from the code itself, so they cannot drift from it.
 
     python tools/docs_gen.py                 # docs/reference/{cli,mcp-tools,languages}.md
@@ -14,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import os
 import subprocess
 import sys
 import tempfile
@@ -101,25 +101,45 @@ def mcp_reference() -> str:
     from mcp.server.fastmcp import FastMCP
 
     from code_intel.explorer.app import register_tools
+    from code_intel.mcp.surface import CORE_TOOLS, ENV_VAR, OPTIONAL_TOOLS
 
-    mcp = FastMCP("code-intel-docs")
-    register_tools(mcp, adapter=None)
-    tools = asyncio.run(mcp.list_tools())
+    saved = os.environ.get(ENV_VAR)
+    os.environ[ENV_VAR] = "all"  # document the opt-in tools too; the table says which are served by default
+    try:
+        mcp = FastMCP("code-intel-docs")
+        register_tools(mcp, adapter=None)
+        tools = asyncio.run(mcp.list_tools())
+    finally:
+        if saved is None:
+            os.environ.pop(ENV_VAR, None)
+        else:
+            os.environ[ENV_VAR] = saved
+    order = {name: i for i, name in enumerate(CORE_TOOLS + OPTIONAL_TOOLS)}
+    tools.sort(key=lambda t: order.get(t.name, len(order)))
+    unlisted = [n for n in OPTIONAL_TOOLS if n not in {t.name for t in tools}]
     out = [
         "# MCP tools",
         "",
         GENERATED,
         "",
-        f"The {len(tools)} tools a default install registers (`code-intel serve`, or stdio via "
-        "`python -m code_intel.mcp.server`). The intent tools appear only with the `intent` extra and `PINECONE_API_KEY`.",
+        (f"A server serves the {len(CORE_TOOLS)} **core** tools by default, so an agent's context carries few tool "
+        f"definitions. The **opt-in** tools are served when `{ENV_VAR}` names them "
+        f"(`{ENV_VAR}=core,dead_code,coupling`) or is `all`."),
         "",
-        "| Tool | What it does |",
-        "|---|---|",
+        "| Tool | Served | What it does |",
+        "|---|---|---|",
     ]
     for t in tools:
         first = (t.description or "").strip().splitlines()[0] if t.description else ""
-        out.append(f"| [`{t.name}`](#{t.name}) | {_cell(first)} |")
+        served = "core" if t.name in CORE_TOOLS else "opt-in"
+        out.append(f"| [`{t.name}`](#{t.name}) | {served} | {_cell(first)} |")
     out.append("")
+    if unlisted:
+        out += [
+            "Also opt-in, and registered only with the `intent` extra and `PINECONE_API_KEY`: "
+            + ", ".join(f"`{n}`" for n in unlisted) + ".",
+            "",
+        ]
     for t in tools:
         out += [f"## {t.name}", ""]
         desc = inspect.cleandoc(t.description or "")
@@ -180,8 +200,8 @@ def languages_reference() -> str:
         "",
         GENERATED,
         "",
-        "Language support is a plug-in each. `code-intel languages` lists them on your install; `--no-language ID` "
-        "or `[languages]` in `.code-intel.toml` switches one off.",
+        ("Language support is a plug-in each. `code-intel languages` lists them on your install; `--no-language ID` "
+        "or `[languages]` in `.code-intel.toml` switches one off."),
         "",
         "| Id | Language | Extensions | Maturity | Grammar installed | Source |",
         "|---|---|---|---|---|---|",

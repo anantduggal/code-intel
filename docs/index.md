@@ -16,13 +16,14 @@ python -m code_intel.mcp.server --db .code-intel/graph.db   # MCP over stdio for
 
 | Question | Tool |
 |---|---|
-| Where is the code that does X? | `query`: exact names, literal text, then BM25 (and embeddings, if enabled) |
-| Who calls this, and what does it call? | `context` |
-| What breaks if I change this? | `impact`, `diff_impact` for a whole diff |
-| What did this diff touch? | `detect_changes` |
-| Is this dead? | `dead_code`, with the reason |
-| What changes together with this file? | `coupling` |
+| Where is the code that does X? | `search`: exact names, literal text, then BM25 (and embeddings, if enabled) |
+| Who calls this? | `callers`, with file:line |
+| Tell me about this symbol | `context`: signature, docstring, callers, callees |
+| What breaks if I change this? | `impact`: ranked callers by file, plus the tests to run |
 | Anything else in the graph | `cypher` (read-only) |
+
+Those five are served by default. Opt-in (`CODE_INTEL_TOOLS`): `diff_impact` for a whole diff, `detect_changes`,
+`dead_code` with the reason, `coupling` and more ([MCP tools](reference/mcp-tools.md)).
 
 ## How good the answers are
 

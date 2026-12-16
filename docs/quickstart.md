@@ -45,8 +45,12 @@ Or serve it over HTTP on localhost:
 code-intel serve --db click/.code-intel/graph.db --port 8765
 ```
 
-The agent now has `query`, `context`, `impact`, `diff_impact`, `dead_code` and the other
-[MCP tools](reference/mcp-tools.md).
+The agent now has the five core tools: `search`, `callers`, `context`, `impact` and `cypher`. Set
+`CODE_INTEL_TOOLS=core,dead_code,diff_impact` (or `all`) to add opt-in ones; the [MCP tool reference](reference/mcp-tools.md)
+lists them all.
+
+`code-intel setup --repo click` does the registration for Claude Code, Codex and Cursor in one step, and adds
+short rules on when to use which tool (`--dry-run` shows the changes first).
 
 ## 5. Keep it fresh
 

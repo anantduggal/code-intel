@@ -4,6 +4,7 @@ exists or is generated, the reference generator covers every command and tool, a
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import shlex
 from pathlib import Path
@@ -36,7 +37,7 @@ def _docs_gen():
 def _shell_lines(text: str) -> list[str]:
     """Command lines in ```bash / ```console blocks, continuation lines joined, comments and prompts stripped."""
     lines: list[str] = []
-    for block in re.findall(r"```(?:bash|console|sh)\n(.*?)```", text, re.S):
+    for block in re.findall(r"```(?:bash|console|sh)\n(.*?)```", text, re.DOTALL):
         joined = block.replace("\\\n", " ")
         for raw in joined.splitlines():
             line = raw.strip().removeprefix("$ ")
@@ -87,7 +88,7 @@ def test_every_command_and_flag_in_the_docs_exists(page: Path) -> None:
 
 @pytest.mark.parametrize("page", _hand_written(), ids=lambda p: str(p.relative_to(ROOT)))
 def test_every_relative_link_resolves(page: Path) -> None:
-    text = re.sub(r"```.*?```", "", page.read_text(encoding="utf-8"), flags=re.S)
+    text = re.sub(r"```.*?```", "", page.read_text(encoding="utf-8"), flags=re.DOTALL)
     broken = []
     for target in re.findall(r"\]\(([^)\s]+)\)", text):
         if re.match(r"[a-z]+:", target) or target.startswith("#"):
@@ -102,7 +103,7 @@ def test_every_relative_link_resolves(page: Path) -> None:
 
 
 def test_nav_pages_exist_or_are_generated() -> None:
-    nav = re.findall(r":\s*([\w./-]+\.md)\s*$", (ROOT / "mkdocs.yml").read_text(encoding="utf-8"), re.M)
+    nav = re.findall(r":\s*([\w./-]+\.md)\s*$", (ROOT / "mkdocs.yml").read_text(encoding="utf-8"), re.MULTILINE)
     assert "index.md" in nav and "benchmarks.md" in nav
     missing = [p for p in nav if not (DOCS / p).exists() and p not in GENERATED_PAGES]
     assert not missing, f"mkdocs.yml lists pages that are neither in docs/ nor generated: {missing}"
@@ -117,22 +118,28 @@ def test_cli_reference_covers_every_command_and_option() -> None:
                 assert f"`{p.opts[0]}`" in page, (name, p.opts[0])
 
 
-def test_mcp_reference_covers_every_registered_tool() -> None:
+def test_mcp_reference_covers_every_registered_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 
     from mcp.server.fastmcp import FastMCP
 
     from code_intel.explorer.app import register_tools
+    from code_intel.mcp.surface import CORE_TOOLS, OPTIONAL_TOOLS
 
+    page = _docs_gen().mcp_reference()
+    monkeypatch.setenv("CODE_INTEL_TOOLS", "all")
     mcp = FastMCP("t")
     register_tools(mcp, adapter=None)
     tools = asyncio.run(mcp.list_tools())
-    page = _docs_gen().mcp_reference()
-    assert tools
+    assert {t.name for t in tools} >= set(CORE_TOOLS)
     for t in tools:
         assert f"## {t.name}\n" in page
+        served = "core" if t.name in CORE_TOOLS else "opt-in"
+        assert f"| [`{t.name}`](#{t.name}) | {served} |" in page
         for pname in (t.inputSchema or {}).get("properties", {}):
             assert f"| `{pname}` |" in page, (t.name, pname)
+    for name in OPTIONAL_TOOLS:
+        assert f"`{name}`" in page, name
 
 
 def test_languages_reference_lists_every_plugin_and_level() -> None:
@@ -162,12 +169,11 @@ def test_numbers_come_from_the_script() -> None:
 
 def test_docs_examples_run_on_a_fixture_repo(tmp_path: Path) -> None:
     """The quickstart's build -> docs sequence, on a tiny repo instead of a clone."""
+    import subprocess
+
     from click.testing import CliRunner
 
     from code_intel.tests.graph_fixture import write_repo
-
-    import os
-    import subprocess
 
     repo = write_repo(tmp_path / "shop", {
         "shop/__init__.py": '"""A tiny shop."""\n',
