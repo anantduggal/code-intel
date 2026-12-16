@@ -9,7 +9,8 @@ code-intel explore        # serves the graph on localhost and opens http://local
 
 `code-intel serve` serves the same page at `/explorer/`, next to the MCP endpoint.
 
-The explorer reads the graph through the read-only `/api/mcp` bridge, so it sees exactly what an agent sees. It adds
+The explorer reads the graph through the read-only `/api/mcp` bridge (cypher, plus the server's own search and
+impact), so it sees exactly what an agent sees. It adds
 nothing to build time or to the MCP tools.
 
 ## What you can do
@@ -25,6 +26,10 @@ nothing to build time or to the MCP tools.
 - **Node detail.** Click a node. The right panel lists its callers, callees, imports, type uses and subclasses
   (click one to jump to it, even when it is outside the view). It also shows the file and line, the docstring, the
   community and the dead-code status. Double-click a node to pull in its 1-hop neighbours.
+- **Blast radius.** With a node selected, press `i` (or "Show blast radius"). Everything that may break if it
+  changes lights up in the `impact` tool's own tiers: will break, likely affected, may need testing, plus what the
+  node calls. Dependents that are off screen are pulled in on shells around it, one shell per depth, and the panel
+  lists each tier.
 - **Search.** Press `/` or Cmd/Ctrl+K for the header search. It resolves a name through the server's search engine
   (exact names first) and falls back to a plain name match when the graph has no search index. Arrow keys and Enter
   pick a hit, and the explorer jumps into its community with the hit selected.
@@ -36,6 +41,8 @@ nothing to build time or to the MCP tools.
   validator as the agent's `cypher` tool. The bridge caps each query at 1000 rows, so the page pages with `SKIP`.
 - The search box uses the bridge's `query` branch: the same engine as the agent's `query` tool, about 25 ms per
   search on django.
+- The blast radius uses the bridge's `impact` branch, which runs the `impact` tool's own traversal and returns it
+  as JSON (ranked, at most 2000 symbols, counts always complete): 110-160 ms for a hub on django.
 - No graph data leaves the machine, and the fonts are bundled: the page fetches nothing from third parties.
 - On django 5.1 (50k nodes, 135k edges) the galaxy loads in about 0.8 s. A community's first page takes about
   1.2 s, each further page about 0.3 s, and a node's detail panel about 50 ms.

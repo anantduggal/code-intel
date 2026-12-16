@@ -9,6 +9,7 @@ import type {
   GraphEdge,
   GraphNode,
   GraphTotals,
+  ImpactResult,
   NodeConnection,
   NodeInfo,
   SearchHit,
@@ -347,6 +348,11 @@ export async function searchSymbols(text: string, limit = 12): Promise<SearchHit
       communityName: r.kind === "Community" ? r.name : r.cname,
     }];
   });
+}
+
+/** The blast radius, straight from the server's `impact` tool BFS (same tiers an agent sees). */
+export async function fetchImpact(id: string, maxDepth = 3): Promise<ImpactResult> {
+  return callTool<ImpactResult>("impact", { symbol_id: id, max_depth: maxDepth });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

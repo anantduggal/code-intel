@@ -177,3 +177,23 @@ def test_search_box_queries(db):
         needle = _lit("it's")
         quoted = _rows(client, f"MATCH (n:CodeNode) WHERE lower(n.name) CONTAINS lower({needle}) RETURN n.id AS id LIMIT 12")
         assert quoted == [{"id": "shop/odd.py:it's_odd:Function"}]
+
+
+def test_impact_branch_matches_the_impact_tool(db):
+    """The overlay's blast radius is the `impact` tool's own BFS: same members, same tiers, ranked, capped."""
+    from code_intel.mcp.tools.impact import _batch_bfs
+
+    seed = "shop/cart.py:cart_total:Function"
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        out = _tool(client, "impact", {"symbol_id": seed, "max_depth": 3})
+    payload = json.loads(out["result"]["content"][0]["text"])
+    adapter = KuzuAdapter(db)
+    adapter.init_db(read_only=True)
+    tiers = _batch_bfs(adapter, seed, 3)
+    assert payload["counts"] == {t: len(v) for t, v in tiers.items()}
+    assert {s["id"] for s in payload["affected"]} == {s["id"] for v in tiers.values() for s in v}
+    assert {s["name"] for s in payload["affected"]} == {"add_item", "remove_item", "apply_discount", "place_order"}
+    assert all(s["depth"] == 1 and s["tier"] == "WILL BREAK" for s in payload["affected"])
+    assert payload["total"] == 4 and payload["truncated"] is False and payload["callees"] == []
+    order = [(-s["path_confidence"], s["depth"], s["id"]) for s in payload["affected"]]
+    assert order == sorted(order)

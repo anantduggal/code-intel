@@ -10,18 +10,20 @@ import {
   fetchCommunityMembers,
   fetchDegrees,
   fetchEdgesTouching,
+  fetchImpact,
   fetchNodeConnections,
   fetchNodeInfo,
   useGraphData,
 } from "@/hooks/useGraphData";
-import { getRepoColor } from "@/lib/colors";
+import { IMPACT_COLORS, getRepoColor } from "@/lib/colors";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
-import type { CommunitySummary, FocusRequest, GraphData, GraphEdge, GraphNode, NodeConnection, View } from "@/lib/types";
+import type { CommunitySummary, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, View } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilterPanel } from "./FilterPanel";
 import { GalaxyNav } from "./GalaxyNav";
 import { GraphScene, computeCameraTarget, computeNodeFocusTarget, type CameraTarget } from "./GraphScene";
+import { ImpactSection } from "./ImpactSection";
 import { Legend } from "./Legend";
 import { NodeDetailPanel } from "./NodeDetailPanel";
 import { Sidebar } from "./Sidebar";
@@ -31,6 +33,15 @@ const RIGHT_W = 330;
 const MAX_RENDERED_NODES = 80_000;
 const MAX_REVEALED = 6;
 const EXPAND_LIMIT = 60;
+/** Blast-radius symbols pulled into the view when they are not on screen (highest-confidence first). */
+const IMPACT_PULL_LIMIT = 150;
+
+interface ImpactState {
+  seed: string;
+  result: ImpactResult | null;
+  loading: boolean;
+  error: string | null;
+}
 
 interface Props {
   view: View;
@@ -67,6 +78,9 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const [revealed, setRevealed] = useState<Set<string>>(new Set());
   const [streaming, setStreaming] = useState(false);
   const [loadedMembers, setLoadedMembers] = useState(0);
+  const [impact, setImpact] = useState<ImpactState | null>(null);
+  const impactRef = useRef<ImpactState | null>(null);
+  impactRef.current = impact;
 
   const dataRef = useRef<GraphData | null>(null);
   dataRef.current = data;
@@ -232,7 +246,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     if (!cur || !sel) return;
     const ids = new Set([sel, ...conns.map((c) => c.id)]);
     const present = new Set(cur.nodes.filter((n) => ids.has(n.id)).map((n) => n.id));
-    setHighlighted(present);
+    if (!impactRef.current?.result) setHighlighted(present);
     const node = cur.nodes.find((n) => n.id === sel);
     if (node) setCameraTarget(computeNodeFocusTarget(node, cur.nodes.filter((n) => present.has(n.id) && n.id !== sel)));
   }, []);
@@ -299,7 +313,75 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     [setData],
   );
 
+  /** Show (or hide) the selected node's blast radius: the impact tool's tiers, pulled into view on depth shells. */
+  const toggleImpact = useCallback(async () => {
+    const seed = selectedRef.current;
+    if (!seed) return;
+    if (impactRef.current?.seed === seed) {
+      setImpact(null);
+      setHighlighted(null);
+      return;
+    }
+    setImpact({ seed, result: null, loading: true, error: null });
+    try {
+      const result = await fetchImpact(seed);
+      if (selectedRef.current !== seed) return;
+      const cur = dataRef.current;
+      if (!cur) return;
+      const anchor = cur.nodes.find((n) => n.id === seed);
+      const center: [number, number, number] = anchor ? [anchor.x, anchor.y, anchor.z] : [0, 0, 0];
+      const have = new Set(cur.nodes.map((n) => n.id));
+      const missing = result.affected.filter((s) => !have.has(s.id)).slice(0, IMPACT_PULL_LIMIT);
+      const missingCallees = result.callees.filter((c) => !have.has(c.id)).slice(0, 20);
+      const degrees = await fetchDegrees([...missing, ...missingCallees].map((s) => s.id)).catch(() => new Map<string, number>());
+      const byDepth = new Map<number, ImpactSymbol[]>();
+      for (const s of missing) byDepth.set(s.depth, [...(byDepth.get(s.depth) ?? []), s]);
+      const placed: GraphNode[] = [];
+      for (const [depth, list] of byDepth) {
+        const shell = fibonacciShell(center, 24 * depth + 4 * Math.sqrt(list.length), list.length);
+        list.forEach((s, i) => placed.push({ ...connectionNode({ ...s, type: s.via, direction: "in", file_path: s.file_path }, degrees.get(s.id) ?? 0), x: shell[i][0], y: shell[i][1], z: shell[i][2] }));
+      }
+      const inner = fibonacciShell(center, 12, missingCallees.length);
+      missingCallees.forEach((c, i) => placed.push({ ...connectionNode({ ...c, type: "CALLS", direction: "out", file_path: c.file_path }, degrees.get(c.id) ?? 0), x: inner[i][0], y: inner[i][1], z: inner[i][2] }));
+      const shownAfter = new Set([...have, ...placed.map((n) => n.id)]);
+      const edges = await fetchEdgesTouching([seed, ...placed.map((n) => n.id)], shownAfter).catch(() => [] as GraphEdge[]);
+      if (selectedRef.current !== seed) return;
+      setData((d) => (d ? mergeInto(d, placed, edges) : d));
+      const blast = new Set([seed, ...result.affected.map((s) => s.id), ...result.callees.map((c) => c.id)]);
+      setHighlighted(blast);
+      setImpact({ seed, result, loading: false, error: null });
+      setCameraTarget(computeCameraTarget([...cur.nodes, ...placed], blast));
+    } catch (e) {
+      setImpact({ seed, result: null, loading: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  }, [setData]);
+
+  const tinted = useMemo(() => {
+    const r = impact?.result;
+    if (!r) return null;
+    const m = new Map<string, string>();
+    r.callees.forEach((c) => m.set(c.id, IMPACT_COLORS.callee));
+    r.affected.forEach((s) => m.set(s.id, IMPACT_COLORS[s.tier]));
+    m.set(r.symbol_id, IMPACT_COLORS.seed);
+    return m;
+  }, [impact]);
+
+  const emphasisedEdges = useMemo(() => {
+    if (!tinted || !data) return null;
+    return new Set(data.edges.filter((e) => tinted.has(e.source) && tinted.has(e.target)).map((e) => `${e.source}|${e.target}`));
+  }, [tinted, data]);
+
+  const focusId = useCallback(
+    (id: string) => {
+      const n = dataRef.current?.nodes.find((x) => x.id === id);
+      if (n) select(n);
+      else void placeById(id);
+    },
+    [select, placeById],
+  );
+
   const clearSelection = useCallback(() => {
+    setImpact(null);
     setSelectedId(null);
     setHighlighted(null);
     setFocusedCommunity(null);
@@ -308,11 +390,13 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !(e.target instanceof HTMLInputElement)) clearSelection();
+      if (e.target instanceof HTMLInputElement) return;
+      if (e.key === "Escape") clearSelection();
+      if (e.key === "i" && !e.metaKey && !e.ctrlKey && selectedRef.current && !selectedRef.current.endsWith(":Community")) void toggleImpact();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [clearSelection]);
+  }, [clearSelection, toggleImpact]);
 
   // ---- filtering
   const labelCounts = useMemo(() => {
@@ -358,6 +442,8 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
             <GraphScene
               data={filteredData}
               highlighted={highlighted}
+              tinted={tinted}
+              emphasisedEdges={emphasisedEdges}
               selectedId={selectedId}
               hovered={hovered}
               showLabels={showLabels}
@@ -459,6 +545,16 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
             onClose={clearSelection}
             onNavigate={navigateToConnection}
             onConnections={onConnections}
+            impact={
+              <ImpactSection
+                result={impact?.seed === selectedId ? impact.result : null}
+                loading={impact?.seed === selectedId && impact.loading}
+                error={impact?.seed === selectedId ? impact.error : null}
+                active={impact?.seed === selectedId && !!impact.result}
+                onToggle={() => void toggleImpact()}
+                onNavigate={focusId}
+              />
+            }
             onOpenCommunity={(id, name) => {
               if (view.kind === "community" && id === view.communityId) return;
               onDrill(id, name);
@@ -518,7 +614,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
             ? "Click a star to focus · double-click to drill in · fly close to bloom its members"
             : "Click a node for callers & callees · double-click to pull in neighbours · Esc clears"}
         </div>
-        <Legend mode={mode} />
+        <Legend mode={mode} overlay={impact?.result ? "impact" : null} />
       </div>
 
       {/* loading / error / empty */}

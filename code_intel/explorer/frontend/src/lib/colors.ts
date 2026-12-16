@@ -85,3 +85,12 @@ export function regionsFor(dirsByCommunity: string[][]): string[] {
     return share > 0.4 && parts.length > 1 ? parts.slice(0, 2).join("/") : first;
   });
 }
+
+/** Blast-radius tiers (the impact tool's own), plus the seed and what it calls. */
+export const IMPACT_COLORS = {
+  seed: "#ffffff",
+  "WILL BREAK": "#ff4d4d",
+  "LIKELY AFFECTED": "#ffa53d",
+  "MAY NEED TESTING": "#ffe27a",
+  callee: "#6cc4ff",
+} as const;

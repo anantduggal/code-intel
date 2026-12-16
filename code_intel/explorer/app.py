@@ -55,6 +55,7 @@ from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.feature_flag import register_feature_flag_tool
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees
 from code_intel.mcp.tools.impact_answer import format_impact_answer
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
@@ -567,6 +568,32 @@ def _build_process_groups(
     return groups if groups else None
 
 
+#: Most dependents one /api/mcp `impact` answer carries (the counts always cover all of them).
+IMPACT_MAX_SYMBOLS = 2000
+
+
+def impact_payload(adapter: KuzuAdapter, symbol_id: str, max_depth: int = 3) -> dict[str, Any]:
+    """The `impact` tool's blast radius as JSON for the explorer's overlay: the same BFS and tiers, ranked
+    tier first, then path confidence (high first), then depth; plus what the symbol calls (downstream)."""
+    depth = max(1, min(int(max_depth), 5))
+    tiers = _batch_bfs(adapter, symbol_id, depth)
+    counts = {t: len(tiers[t]) for t in _TIER_ORDER}
+    ranked = [
+        {**sym, "tier": tier}
+        for tier in _TIER_ORDER
+        for sym in sorted(tiers[tier], key=lambda s: (-s["path_confidence"], s["depth"], s["id"]))
+    ]
+    return {
+        "symbol_id": symbol_id,
+        "max_depth": depth,
+        "counts": counts,
+        "total": len(ranked),
+        "truncated": len(ranked) > IMPACT_MAX_SYMBOLS,
+        "affected": ranked[:IMPACT_MAX_SYMBOLS],
+        "callees": _batch_callees(adapter, symbol_id),
+    }
+
+
 def create_mcp_server(
     db_path: Path,
     verbose: bool = False,
@@ -734,6 +761,9 @@ def create_serve_app(
                     {"id": symbol_id},
                 )
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
+            elif tool_name == "impact":
+                payload = impact_payload(_adapter, str(tool_args.get("symbol_id", "")), tool_args.get("max_depth", 3))
+                content = [{"type": "text", "text": json.dumps(payload, default=str)}]
             elif tool_name == "dead_code":
                 top_k = tool_args.get("top_k", 50)
                 rows = _query_as_dicts(

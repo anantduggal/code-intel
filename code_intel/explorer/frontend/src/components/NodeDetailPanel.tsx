@@ -13,8 +13,8 @@ interface Props {
   onOpenCommunity?: (id: string, name: string) => void;
   /** Called once the connections are known (the workspace uses them to highlight). */
   onConnections?: (c: NodeConnection[]) => void;
-  /** Extra panel sections (overlays such as impact add theirs here). */
-  children?: React.ReactNode;
+  /** The blast-radius block (rendered above the connections). */
+  impact?: React.ReactNode;
 }
 
 /** How a (direction, edge type) group reads to a person. */
@@ -42,7 +42,7 @@ const GROUP_NAMES: Record<string, string> = {
 };
 const ORDER = ["in:CALLS", "out:CALLS", "in:EXTENDS", "out:EXTENDS", "in:IMPLEMENTS", "out:IMPLEMENTS", "in:USES_TYPE", "out:USES_TYPE", "in:IMPORTS", "out:IMPORTS"];
 
-export function NodeDetailPanel({ nodeId, onClose, onNavigate, onOpenCommunity, onConnections, children }: Props) {
+export function NodeDetailPanel({ nodeId, onClose, onNavigate, onOpenCommunity, onConnections, impact }: Props) {
   const [info, setInfo] = useState<NodeInfo | null>(null);
   const [conns, setConns] = useState<NodeConnection[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -139,7 +139,7 @@ export function NodeDetailPanel({ nodeId, onClose, onNavigate, onOpenCommunity, 
       </div>
       <ScrollArea className="min-h-0 flex-1">
         <div className="px-2 py-2">
-          {children}
+          {impact}
           {error && <div className="px-2 py-4 text-xs text-destructive">{error}</div>}
           {!conns && !error && <div className="px-2 py-4 text-xs text-muted-foreground">Loading connections…</div>}
           {conns && conns.length === 0 && <div className="px-2 py-4 text-xs text-muted-foreground">No connections in the graph.</div>}

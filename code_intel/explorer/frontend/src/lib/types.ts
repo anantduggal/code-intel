@@ -85,3 +85,28 @@ export interface FocusRequest {
   id: string;
   nonce: number;
 }
+
+export type ImpactTier = "WILL BREAK" | "LIKELY AFFECTED" | "MAY NEED TESTING";
+
+export interface ImpactSymbol {
+  id: string;
+  name: string;
+  kind: string;
+  file_path: string;
+  start_line: number | null;
+  depth: number;
+  path_confidence: number;
+  via: string;
+  is_test: boolean;
+  tier: ImpactTier;
+}
+
+export interface ImpactResult {
+  symbol_id: string;
+  max_depth: number;
+  counts: Record<ImpactTier, number>;
+  total: number;
+  truncated: boolean;
+  affected: ImpactSymbol[];
+  callees: { id: string; name: string; kind: string; file_path: string; start_line: number | null }[];
+}
