@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("jedi")
 
 from eval.jedi_calls import Oracle
-from eval.jedi_recall import _upstream
+from eval.jedi_recall import _innermost, _source_scopes, _upstream
 
 SHOP = (
     "class Widget:\n"            # 1
@@ -43,3 +43,35 @@ def test_upstream_is_transitive_to_the_depth_and_skips_the_target() -> None:
     up = {"t": {"a", "t"}, "a": {"b"}, "b": {"c"}, "c": {"t"}}
     assert _upstream(up, "t", 1) == {"a"}
     assert _upstream(up, "t", 3) == {"a", "b", "c"}
+
+
+def test_source_scopes_name_nested_defs_and_bucket_them_from_the_source(tmp_path: Path) -> None:
+    (tmp_path / "shop").mkdir()
+    (tmp_path / "shop" / "flow.py").write_text(
+        "def register(app):\n"          # 1
+        "    def tool(order):\n"        # 2
+        "        return order\n"        # 3
+        "    return tool\n"             # 4
+        "\n\n"                          # 5-6
+        "try:\n"                        # 7
+        "    from fast import total\n"  # 8
+        "except ImportError:\n"         # 9
+        "    def total(order):\n"       # 10
+        "        return order\n"        # 11
+        "\n\n"                          # 12-13
+        "class Cart:\n"                 # 14
+        "    def add(self):\n"          # 15
+        "        def check():\n"        # 16
+        "            return 1\n"        # 17
+        "        return check()\n"      # 18
+    )
+    where: dict[str, str] = {}
+    scopes = _source_scopes(tmp_path, "shop/flow.py", where)
+    assert _innermost(scopes, "shop/flow.py", 3) == "shop/flow.py:register.tool:Function"
+    assert _innermost(scopes, "shop/flow.py", 17) == "shop/flow.py:Cart.add.check:Function"
+    assert _innermost(scopes, "shop/flow.py", 18) == "shop/flow.py:Cart.add:Method"
+    assert where == {
+        "shop/flow.py:register.tool:Function": "in a def",
+        "shop/flow.py:Cart.add.check:Function": "in a def",
+        "shop/flow.py:total:Function": "under if/try",
+    }
