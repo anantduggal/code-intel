@@ -609,10 +609,10 @@ def _name_read_demotions(
     """Dead candidates whose bare name is read outside their own definition -> reason.
 
     Uses the ``name_reads`` that pipeline/references.py stores on File nodes (no-op
-    without them). A read anywhere counts (vulture's rule): a dead ``foo`` stays
-    confirmed only if no ``foo`` / ``x.foo`` / ``getattr(x, "foo")`` / ``__all__``
-    entry exists outside its own span, so self-recursion does not count. Callees of a
-    demoted symbol are demoted too: if the caller may be alive, so may they.
+    without them). A dead ``foo`` stays confirmed only if no ``foo`` / ``x.foo`` /
+    ``getattr(x, "foo")`` / ``__all__`` entry exists outside its own span in live code:
+    self-recursion and reads from other dead symbols do not count. Callees of a kept
+    symbol are kept too: if the caller may be alive, so may they.
     """
     reads: dict[str, list[tuple[str, int]]] = defaultdict(list)
     for node in graph.iter_nodes():
@@ -622,24 +622,44 @@ def _name_read_demotions(
     if not reads:
         return {}
 
-    demoted: dict[str, str] = {}
-    for nid in sorted(dead_candidates):
-        node = symbol_by_id[nid]
-        bare = node.name.rsplit(".", 1)[-1]
-        start, end = node.start_line or 0, node.end_line or node.start_line or 0
-        for file_path, line in sorted(reads.get(bare, ())):
-            if file_path == node.file_path and start <= line <= end:
-                continue
-            demoted[nid] = f"name '{bare}' is read at {file_path}:{line} (unresolved)"
-            break
+    # A read inside a dead function body keeps nothing alive. Without this, a dead module's helper called by its
+    # dead sibling was kept (planted unused_module: 0/6 found on click, rich and code-intel at 81a8c9a). The read is
+    # charged to its innermost enclosing function or method. Reads in module-level and class-level code count,
+    # because that code runs at import: `HANDLERS = {"x": handler}` is how registries are built, and they are read
+    # dynamically.
+    spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    for sid, sym in symbol_by_id.items():
+        if sym.start_line and sym.kind in (NodeKind.FUNCTION, NodeKind.METHOD):
+            spans[sym.file_path].append((sym.start_line, sym.end_line or sym.start_line, sid))
 
+    def enclosing(file_path: str, line: int) -> str | None:
+        inside = [(e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e]
+        return min(inside)[1] if inside else None
+
+    wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
+    owner = {(f, ln): enclosing(f, ln) for name in wanted & reads.keys() for f, ln in reads[name]}
+
+    demoted: dict[str, str] = {}
     changed = True
-    while changed:
+    while changed:  # fixed point: a symbol kept alive here makes the reads inside it count on the next pass
         changed = False
+        for nid in sorted(dead_candidates - demoted.keys()):
+            node = symbol_by_id[nid]
+            bare = node.name.rsplit(".", 1)[-1]
+            start, end = node.start_line or 0, node.end_line or node.start_line or 0
+            for file_path, line in sorted(reads.get(bare, ())):
+                if file_path == node.file_path and start <= line <= end:
+                    continue
+                reader = owner[(file_path, line)]
+                if reader is not None and reader in dead_candidates and reader not in demoted:
+                    continue
+                demoted[nid] = f"name '{bare}' is read at {file_path}:{line} (unresolved)"
+                changed = True
+                break
         for nid in sorted(dead_candidates - demoted.keys()):
             via = next((c for c in sorted(callers_of.get(nid, ())) if c in demoted), None)
             if via is not None:
-                demoted[nid] = f"reached from possibly-alive {symbol_by_id[via].name}"
+                demoted[nid] = f"reached from kept-alive {symbol_by_id[via].name}"
                 changed = True
     logger.info("Name-read rule: %d dead symbols demoted to suspected", len(demoted))
     return demoted
@@ -778,6 +798,40 @@ def _detect_deprecated(
                     break
 
     return deprecated
+
+
+# ---------------------------------------------------------------------------
+# Evidence for a dead verdict
+# ---------------------------------------------------------------------------
+
+
+def _dead_evidence(node: Node, callers: set[str], symbol_by_id: dict[str, Node], in_cycle: bool) -> str:
+    """Why this symbol is dead, as the checks that came back empty, so a reader can audit the verdict.
+
+    Every dead symbol has passed the same gates: no CALLS edge from live code, no read of its name outside its
+    own definition (the name-read rule), and none of the liveness roots (exports, public API, entry points,
+    framework decorators, protocol methods, configured whitelists). The text names them, plus the dead callers
+    of a transitively dead symbol, because "dead" without a reason is not something a developer deletes on.
+    """
+    def ref(cid: str) -> str:
+        c = symbol_by_id.get(cid)
+        return f"{c.name} ({c.file_path}:{c.start_line})" if c else cid
+
+    if not callers:
+        head = "0 callers"
+    elif in_cycle:
+        head = f"only called inside a dead cycle ({', '.join(ref(c) for c in sorted(callers)[:3])})"
+    else:
+        head = f"only called by dead code: {', '.join(ref(c) for c in sorted(callers)[:3])}"
+        if len(callers) > 3:
+            head += f" and {len(callers) - 3} more"
+    parts = [head, "0 name reads outside its definition", "not exported, not an entry point"]
+    decorators = [d for d in (node.decorators or []) if d]
+    if decorators:
+        parts.append("decorators " + ", ".join(f"@{d.lstrip('@')}" for d in decorators[:2]) + " (no known registry)")
+    else:
+        parts.append("no registry / framework decorator")
+    return "; ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1362,10 +1416,13 @@ def detect_dead_code(
     scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons, callers_of)
     dead_candidates.update(scc_dead)
 
-    # 5b. Name-read rule: a dead verdict is only "possibly dead" if the symbol's
-    # name is read anywhere outside its own definition (unresolved liveness signal)
-    name_read_suspects = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
-    dead_candidates -= name_read_suspects.keys()
+    # 5b. Name-read rule: a zero-caller symbol whose name is read anywhere outside its own definition is ALIVE,
+    # not "possibly dead". Why: an unresolved read is a gap in the call graph (a value reference, an attribute
+    # call the resolver missed), not evidence of death. On click 8.1.8 the old "possibly dead" tier listed 51
+    # such symbols and nearly all were alive (convert/_clamp overrides, Config, the Windows console classes).
+    # The read is kept as ``dead_gap`` so the gaps can be reported to the call-graph owners and counted.
+    name_read_gaps = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
+    dead_candidates -= name_read_gaps.keys()
 
     # 6. Suspected detection
     test_node_ids: set[str] = set()
@@ -1403,11 +1460,11 @@ def detect_dead_code(
             else:
                 node.metadata["dead_reason"] = "transitively dead: all callers dead"
                 node.metadata["dead_detail"] = "orphaned_chain"
-        elif nid in name_read_suspects:
-            node.metadata["dead_status"] = "suspected"
-            node.metadata["dead_confidence"] = 0.6
-            node.metadata["dead_reason"] = name_read_suspects[nid]
-            node.metadata["dead_detail"] = "name_read"
+            node.metadata["dead_evidence"] = _dead_evidence(node, callers, symbol_by_id, nid in scc_dead)
+        elif nid in name_read_gaps:
+            node.metadata["dead_status"] = "alive"
+            node.metadata["alive_reason"] = f"kept alive: {name_read_gaps[nid]}"
+            node.metadata["dead_gap"] = name_read_gaps[nid]
         elif nid in suspected:
             node.metadata["dead_status"] = "suspected"
             node.metadata["dead_confidence"] = 0.7

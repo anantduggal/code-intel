@@ -98,7 +98,8 @@ def test_result_equivalence(tmp_path):
     adapter = _build_mixed_graph(tmp_path / "db_equiv")
     results = _query_dead_symbols(adapter, None)
 
-    expected_keys = {"id", "name", "kind", "file_path", "start_line", "dead_status", "dead_reason", "dead_detail"}
+    expected_keys = {"id", "name", "kind", "file_path", "start_line", "end_line", "dead_status", "dead_reason",
+                     "dead_detail", "dead_evidence"}
     valid_statuses = {"dead", "suspected", "deprecated"}
 
     for r in results:
@@ -123,7 +124,8 @@ def test_dead_detail_expanded(tmp_path):
 
     # Expanded view should show bracket tags
     expanded = format_dead_code(adapter, None, "", include_hints=False, include=["all"])
-    assert "[confirmed]" in expanded, f"Missing [confirmed] in expanded output:\n{expanded}"
+    # possibly-dead rows carry their detail tag; confirmed rows sit under their own heading, untagged
+    assert "[confirmed]" not in expanded, f"[confirmed] tag in expanded output:\n{expanded}"
     assert "[test_only]" in expanded, f"Missing [test_only] in expanded output:\n{expanded}"
 
     # Compact mode must NOT show bracket tags

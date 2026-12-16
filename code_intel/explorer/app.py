@@ -51,7 +51,7 @@ from code_intel.mcp.tools.callers import format_callers
 from code_intel.mcp.tools.context import format_context
 from code_intel.mcp.tools.coupling import format_coupling
 from code_intel.mcp.tools.cypher import _inject_limit, format_cypher, validate_read_query
-from code_intel.mcp.tools.dead_code import format_dead_code
+from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
@@ -425,27 +425,42 @@ def register_tools(
             staleness_header, include_hints=include_hints, include=include, scope=scope,
         )
 
-    @mcp.tool()
+    @mcp.tool(structured_output=False)
     async def dead_code(
-        path: str | None = None, scope: str | None = None, include_hints: bool = True, include: list[str] | None = None
-    ) -> str:
-        """Find unreachable symbols: confirmed dead and possibly dead with exemption reasoning.
+        path: str | None = None,
+        language: str | None = None,
+        kind: str | None = None,
+        limit: int = 30,
+        include_tests: bool = False,
+        include: list[str] | None = None,
+        include_hints: bool = True,
+        scope: str | None = None,
+    ) -> str | CallToolResult:
+        """Code to delete: confirmed-dead symbols grouped by file, each with path:line, kind and the evidence.
 
         Args:
-            path: File path prefix to scope analysis (e.g. "app/api/"). Default: entire codebase.
-            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
-                "cross" (shared feature flags), or null (all repos, partitioned in output).
-            include_hints: Set false to suppress Next Steps section.
-            include: Sections to expand. Default compact counts.
-                Use ["all"] for full output, or selective tags: confirmed, possibly_dead.
+            path: File or folder prefix (e.g. "app/api/"). Default: the whole graph.
+            language: Only this language: python, typescript, javascript, go, rust, java.
+            kind: Only this kind: function, method, class, constant.
+            limit: Most symbols listed (default 30); the rest are counted.
+            include_tests: Also list dead symbols in test files (default false).
+            include: ["possibly_dead"] adds the possibly-dead tier (test-only callers, one low-confidence
+                caller, deprecated); ["all"] the same. Default: confirmed only.
+            include_hints: Set false to drop the Next Steps section.
+            scope: Deprecated alias for language: "be" = python, "fe" = typescript/javascript.
 
-        Output: Confirmed and possibly dead symbol lists with file locations and reasons.
+        Output: "# Dead code: N confirmed in M files", then per file (densest first) one line per symbol:
+            "- L<line> `name` (Kind): 0 callers; 0 name reads outside its definition; not exported, ...".
+        Unknown arguments or values are an error (bad_input), never ignored.
 
-        Related: context (verify if truly unreachable) | query (search for usages) | impact (check dependents)
+        Related: context (inspect one symbol) | callers (who calls it) | impact (what depends on it)
         """
         return format_dead_code(
-            adapter, path, staleness_header, include_hints=include_hints, include=include, scope=scope
+            adapter, path, staleness_header, include_hints=include_hints, include=include, scope=scope,
+            language=language, kind=kind, limit=limit, include_tests=include_tests,
         )
+
+    forbid_unknown_arguments(mcp, "dead_code")
 
     @mcp.tool()
     async def coupling(file_path: str, scope: str | None = None, include_hints: bool = True) -> str:

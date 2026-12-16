@@ -166,7 +166,7 @@ def render_dead(out: Out, d: dict[str, Any], limit: int, show_possibly: bool) ->
     out.line()
     shown = d["confirmed"][:limit]
     out.table(f"Confirmed dead ({c['confirmed']})", ["symbol", "kind", "where", "why"],
-              [[label(r), r["kind"], loc(r), r.get("dead_detail") or r.get("dead_reason") or ""] for r in shown],
+              [[label(r), r["kind"], loc(r), r.get("dead_evidence") or r.get("dead_reason") or ""] for r in shown],
               styles=["red"] * len(shown), more=c["confirmed"] - len(shown))
     if show_possibly:
         shown = d["possibly"][:limit]
