@@ -1058,7 +1058,7 @@ def serve(
         f"  DB:           {db_path}\n"
         f"  MCP endpoint: http://{shown}:{port}/mcp\n"
         f"  Health:       http://{shown}:{port}/health\n"
-        "Press Ctrl+C to stop. Restart after `code-intel build` to pick up a new graph."
+        "Press Ctrl+C to stop. Graphs published by `code-intel build` are picked up without a restart."
     )
     if host not in _LOOPBACK_BINDS:
         click.echo(
@@ -1069,9 +1069,9 @@ def serve(
         )
 
     app = create_serve_app(
-        db_path, verbose=verbose, host=host, allowed_hosts=allowed_hosts, cors_origins=cors_origins, token=token,
+        Path(db), verbose=verbose, host=host, allowed_hosts=allowed_hosts, cors_origins=cors_origins, token=token,
         repo_path=repo,
-    )
+    )  # follows the published revision (hot reload)
     uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")
 
 
