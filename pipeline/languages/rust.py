@@ -86,10 +86,24 @@ class Module:
     inline: bool = False
     items: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))
     cfg: tuple[str, ...] = ()  # cfg(...) gates on the `mod` declarations that lead here
+    uses: list[Use] = field(default_factory=list)  # module-level `use` bindings (incl. `pub use` re-exports)
 
     @property
     def qual(self) -> str:
         return "::".join((self.crate.name, *self.path))
+
+
+@dataclass
+class Use:
+    """One binding of a ``use`` tree: ``use a::{b::C as D, e::*}`` -> (D, a::b::C), (*, a::e)."""
+
+    name: str  # the local name ("*" for a glob, "_" for an anonymous import)
+    path: tuple[str, ...]  # segments; a leading "" is a global path (``::serde``)
+    glob: bool
+    module: Module  # the scope it is resolved in
+    file: str  # graph path of the file it is written in
+    line: int
+    target: tuple | None = None  # resolved: ("module", Module) | ("item", Item) | ("variant", Item, name) | ("external", segs)
 
 
 @dataclass
@@ -100,6 +114,9 @@ class Item:
     module: Module
     owner: str | None = None  # self type (impl members) or trait name (trait members)
     trait: str | None = None  # trait name, for members of `impl Trait for Type`
+    members: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))  # types/traits: assoc items
+    traits: list[Item] = field(default_factory=list)  # types: module traits implemented for it
+    owner_item: Item | None = None  # impl/trait members: the resolved self type or trait
 
 
 @dataclass
@@ -212,7 +229,11 @@ class _RepoState:
     crates: list[Crate] = field(default_factory=list)
     modules: dict[str, Module] = field(default_factory=dict)  # graph path of a module's own file -> module
     items: dict[str, Item] = field(default_factory=dict)  # node id -> item
-    impl_links: list[tuple[str, Module, str]] = field(default_factory=list)  # (method id, impl module, self type)
+    # impl members: (node id, impl module, self type name, self type path, trait path or None)
+    impl_links: list[tuple[str, Module, str, tuple[str, ...] | None, tuple[str, ...] | None]] = field(default_factory=list)
+    impls: list[tuple[Module, tuple[str, ...] | None, tuple[str, ...] | None]] = field(default_factory=list)
+    uses: list[Use] = field(default_factory=list)  # every binding, module- and function-level
+    fn_uses: dict[str, list[Use]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> its body's uses
     fn_macros: dict[str, list[tuple[str, list, bool]]] = field(default_factory=dict)  # name -> (crate root, rules, test)
 
 
@@ -220,7 +241,7 @@ class RustPlugin(BaseLanguagePlugin):
     id = "rust"
     display_name = "Rust"
     extensions = SPEC.extensions
-    maturity = "L1"
+    maturity = "L2"
     grammar_module = SPEC.grammar_module
 
     def __init__(self) -> None:
@@ -279,6 +300,51 @@ class RustPlugin(BaseLanguagePlugin):
         orphans = sum(1 for f in st.files.values() if f.orphan)
         ctx.log(f"Parsed {len(st.files)} Rust files: {len(crates)} crates, {len(st.items)} definitions"
                 + (f", {orphans} files outside every crate's module tree" if orphans else ""))
+        return graph
+
+    # -- imports -------------------------------------------------------------------------------------------------
+    def resolve_imports(self, graph, symtab, ctx):
+        """IMPORTS: file -> the file defining each used item or module (re-exports followed to the definition);
+        file -> one ExternalModule per external crate. Uses inside function bodies count for their file."""
+        st = self.state(ctx)
+        if not st.files:
+            return graph
+        res = getattr(self, "_resolver", None) or Resolver(st)
+        seen_edges: set[tuple[str, str]] = set()
+        externals: set[str] = set()
+        stats: dict[str, int] = defaultdict(int)
+        for use in st.uses:
+            use.target = res.resolve(use.module, use.path)
+            src_id = f"{use.file}:{use.file.rsplit('/', 1)[-1]}:File"
+            meta = {"language": "rust", "path": "::".join(use.path), "name": use.name, "line": use.line}
+            if use.glob:
+                meta["glob"] = True
+            if use.target is None:
+                stats["unresolved"] += 1
+                continue
+            if use.target[0] == "external":
+                crate = next((s for s in use.target[1] if s), "")
+                if not crate:
+                    continue
+                ext_id = f"<external>:{crate}:ExternalModule"
+                if crate not in externals:
+                    externals.add(crate)
+                    graph.add_node(Node(id=ext_id, name=crate, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
+                                        metadata={"language": "rust"}))
+                key = (src_id, ext_id)
+                stats["external"] += 1
+            else:
+                dst = res.target_file(use.target)
+                if dst is None or dst == use.file:
+                    stats["same_file"] += 1
+                    continue
+                key = (src_id, f"{dst}:{dst.rsplit('/', 1)[-1]}:File")
+                stats["first_party"] += 1
+            if key not in seen_edges:
+                seen_edges.add(key)
+                graph.add_edge(Edge(source_id=key[0], target_id=key[1], type=EdgeType.IMPORTS, metadata=meta))
+        ctx.log("Rust imports: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()))
+                + f"; {len(seen_edges)} edges, {len(externals)} external crates")
         return graph
 
     # module tree ------------------------------------------------------------------------------------------------
@@ -421,19 +487,48 @@ class RustPlugin(BaseLanguagePlugin):
         emitter.items(root, rf.module, prefix="", parent_id=fnode.id, is_test=rf.is_test)
 
     def _link_impls(self, graph, st: _RepoState) -> None:
-        """DEFINES from the impl's self type when the crate defines it (same module first), else from the file."""
+        """Resolve each impl's self type and trait by path; DEFINES from the type when the workspace defines it, else
+        from the file. Records each type's associated items and implemented traits (method lookup in L3)."""
+        res = Resolver(st)
+        self._resolver = res
         by_crate: dict[str, dict[str, list[Item]]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
             if item.kind in ("struct", "union", "enum", "trait", "alias"):
                 by_crate[item.module.crate.root][item.name].append(item)
-        for method_id, module, self_type in st.impl_links:
+        for item in st.items.values():  # trait members belong to their trait
+            if item.kind in ("method", "assoc_const") and item.owner_item is not None:
+                item.owner_item.members[item.name].append(item)
+        cache: dict[tuple, Item | None] = {}
+
+        def type_item(module: Module, path, name: str) -> Item | None:
+            key = (id(module), path, name)
+            if key not in cache:
+                t = res.resolve(module, path) if path else None
+                found = t[1] if t is not None and t[0] == "item" and t[1].kind in _TYPE_KINDS else None
+                if found is None:  # no path (a primitive, tuple, ...) or unresolved: a same-name type of the crate
+                    cands = by_crate[module.crate.root].get(name, [])
+                    same = [c for c in cands if c.module is module]
+                    found = same[0] if same else (cands[0] if len(cands) == 1 else None)
+                cache[key] = found
+            return cache[key]
+
+        for method_id, module, self_type, self_path, trait_path in st.impl_links:
             name = self_type.split("<", 1)[0].rsplit(".", 1)[-1]
-            cands = by_crate[module.crate.root].get(name, [])
-            same = [c for c in cands if c.module is module]
-            pick = same[0] if same else (cands[0] if len(cands) == 1 else None)
+            owner = type_item(module, self_path, name)
+            item = st.items.get(method_id)
             node = graph.get_node(method_id)
-            parent = pick.node_id if pick is not None else f"{node.file_path}:{node.file_path.rsplit('/', 1)[-1]}:File"
+            parent = owner.node_id if owner is not None else f"{node.file_path}:{node.file_path.rsplit('/', 1)[-1]}:File"
             graph.add_edge(Edge(source_id=parent, target_id=method_id, type=EdgeType.DEFINES))
+            if owner is not None and item is not None:
+                item.owner_item = owner
+                owner.members[item.name].append(item)
+        for module, self_path, trait_path in st.impls:
+            if not self_path or not trait_path:
+                continue
+            owner = type_item(module, self_path, self_path[-1])
+            t = res.resolve(module, trait_path)
+            if owner is not None and t is not None and t[0] == "item" and t[1].kind == "trait" and t[1] not in owner.traits:
+                owner.traits.append(t[1])
 
 
 def _normpath(p: str) -> str:
@@ -518,6 +613,196 @@ def _pick_rule(rules: list[tuple[list[str], int | None]], args: list[str]) -> in
                 and literal_ok(parts):
             return idx
     return None
+
+
+_TYPE_KINDS = frozenset({"struct", "union", "enum", "trait", "alias"})
+_EXTERN_PRELUDE = frozenset({"std", "core", "alloc", "proc_macro", "test"})
+_PATH_NODES = frozenset({"identifier", "type_identifier", "crate", "self", "super", "metavariable"})
+
+
+def _segs(node, src: bytes) -> tuple[str, ...]:
+    """Segments of a path node (scoped identifiers, type paths); a leading ``::`` gives a first segment ""."""
+    if node is None:
+        return ()
+    t = node.type
+    if t in ("scoped_identifier", "scoped_type_identifier"):
+        path, name = node.child_by_field_name("path"), node.child_by_field_name("name")
+        head = _segs(path, src) if path is not None else ("",)
+        return head + ((text(name, src),) if name is not None else ())
+    if t == "generic_type":
+        return _segs(node.child_by_field_name("type"), src)
+    if t in _PATH_NODES:
+        return (text(node, src),)
+    return (text(node, src),)
+
+
+def _flatten_use(node, src: bytes, prefix: tuple[str, ...]) -> list[tuple[str, tuple[str, ...], bool]]:
+    """(local name, path, glob) for every leaf of a use tree."""
+    t = node.type
+    if t in ("line_comment", "block_comment"):
+        return []
+    if t == "use_as_clause":
+        path = prefix + _segs(node.child_by_field_name("path"), src)
+        if path and path[-1] == "self":
+            path = path[:-1]
+        alias = node.child_by_field_name("alias")
+        return [(text(alias, src), path, False)] if alias is not None and path else []
+    if t == "use_wildcard":
+        inner = next(iter(node.named_children), None)
+        return [("*", prefix + (_segs(inner, src) if inner is not None else ()), True)]
+    if t == "scoped_use_list":
+        p, lst = node.child_by_field_name("path"), node.child_by_field_name("list")
+        base = prefix + (_segs(p, src) if p is not None else ())
+        return [x for c in (lst.named_children if lst is not None else []) for x in _flatten_use(c, src, base)]
+    if t == "use_list":
+        return [x for c in node.named_children for x in _flatten_use(c, src, prefix)]
+    segs = prefix + _segs(node, src)
+    if segs and segs[-1] == "self":  # `{self}` imports the module itself
+        segs = segs[:-1]
+    return [(segs[-1], segs, False)] if segs and segs[-1] else []
+
+
+class Resolver:
+    """Rust path resolution over the workspace's module tree.
+
+    Targets: ("module", Module) | ("item", Item) | ("variant", enum Item, name) | ("external", segments). A path
+    starts at ``crate``/``$crate``, ``self``, ``super``, a global ``::name``, a name in the module's scope (items,
+    child modules, ``use`` bindings, glob imports; visibility is not checked), a dependency of the crate (a
+    workspace crate by package name, else external) or std/core/alloc.
+    """
+
+    def __init__(self, st: _RepoState) -> None:
+        self.st = st
+        self.lib_of_package = {c.package: c for c in st.crates if c.kind == "lib"}
+        self.root_of = {c.root: st.modules[c.root] for c in st.crates if c.root in st.modules}
+        self.stats: dict[str, int] = defaultdict(int)
+
+    def crate_root(self, module: Module) -> Module:
+        while module.parent is not None:
+            module = module.parent
+        return module
+
+    def extern(self, module: Module, name: str):
+        pkg = module.crate.deps.get(name)
+        if pkg is not None:
+            lib = self.lib_of_package.get(pkg)
+            if lib is not None and lib.root in self.root_of:
+                return ("module", self.root_of[lib.root])
+            return ("external", (name,))
+        if name in _EXTERN_PRELUDE:
+            return ("external", (name,))
+        return None
+
+    def resolve(self, module: Module, segs: tuple[str, ...], seen: set | None = None, *, macro: bool = False,
+                ns: str = "any"):
+        """Resolve a path. ``ns`` is the namespace of the last segment: "type", "value" or "any" (a ``use``); every
+        earlier segment names a module or a type (``search::run()`` is the module ``search``, not ``fn search``)."""
+        if not segs:
+            return None
+        seen = set() if seen is None else seen
+        first, rest = segs[0], segs[1:]
+        if first == "":
+            if not rest:
+                return None
+            cur, rest = self.extern(module, rest[0]) or ("external", (rest[0],)), rest[1:]
+        elif first in ("crate", "$crate"):
+            cur = ("module", self.crate_root(module))
+        elif first == "self":
+            cur = ("module", module)
+        elif first == "super":
+            cur = ("module", module.parent or module)
+        else:
+            cur = (self.in_module(module, first, seen, macro=macro and not rest, ns=ns if not rest else "type")
+                   or self.extern(module, first))
+        for i, seg in enumerate(rest):
+            if cur is None:
+                return None
+            if seg == "super" and cur[0] == "module":
+                cur = ("module", cur[1].parent or cur[1])
+                continue
+            if seg == "self":
+                continue
+            last = i == len(rest) - 1
+            cur = self.member(cur, seg, seen, macro=macro and last, ns=ns if last else "type")
+        return cur
+
+    def member(self, target, seg: str, seen: set, *, macro: bool = False, ns: str = "any"):
+        kind = target[0]
+        if kind == "module":
+            return self.in_module(target[1], seg, seen, macro=macro, ns=ns)
+        if kind == "external":
+            return ("external", (*target[1], seg))
+        if kind == "item":
+            it = target[1]
+            if it.kind in _TYPE_KINDS:
+                found = it.members.get(seg)
+                if found:
+                    return ("item", found[0])
+                for tr in it.traits:  # a trait's default method reached through the type
+                    found = tr.members.get(seg)
+                    if found:
+                        return ("item", found[0])
+                if it.kind == "enum":
+                    return ("variant", it, seg)
+        return None
+
+    def in_module(self, module: Module, name: str, seen: set, *, macro: bool = False, ns: str = "any"):
+        """``seen`` holds the lookups on the current resolution stack (a re-export cycle ends there)."""
+        key = (id(module), name, macro, ns)
+        if key in seen or len(seen) > 48:
+            return None
+        seen.add(key)
+        try:
+            return self._in_module(module, name, seen, macro=macro, ns=ns)
+        finally:
+            seen.discard(key)
+
+    @staticmethod
+    def _pick(items: list[Item], ns: str) -> Item | None:
+        if ns == "type":
+            return next((i for i in items if i.kind in _TYPE_KINDS), None)
+        if ns == "value":  # functions, consts and statics first; a struct name can be its constructor
+            return next((i for i in items if i.kind not in _TYPE_KINDS), None) or (items[0] if items else None)
+        return items[0] if items else None
+
+    def _in_module(self, module: Module, name: str, seen: set, *, macro: bool = False, ns: str = "any"):
+        if macro:
+            items = module.items.get(name + "!")
+            if items:
+                return ("item", items[0])
+        else:
+            pick = self._pick(module.items.get(name) or [], ns)
+            if pick is not None:
+                return ("item", pick)
+            if ns != "value" and name in module.children:
+                return ("module", module.children[name])
+        for use in module.uses:
+            if not use.glob and use.name == name:
+                t = self.resolve(use.module, use.path, seen, macro=macro, ns=ns)
+                if t is not None:
+                    return t
+        if not macro and ns == "any":
+            items = module.items.get(name + "!")  # `use crate::some_macro;`
+            if items:
+                return ("item", items[0])
+        for use in module.uses:
+            if use.glob:
+                t = self.resolve(use.module, use.path, seen, ns="type")
+                if t is not None and t[0] == "module":
+                    found = self.in_module(t[1], name, seen, macro=macro, ns=ns)
+                    if found is not None:
+                        return found
+                elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type":
+                    return ("variant", t[1], name)
+        return None
+
+    def target_file(self, target) -> str | None:
+        if target is None or target[0] == "external":
+            return None
+        if target[0] == "module":
+            return target[1].file
+        item = target[1]
+        return item.node_id.rsplit(":", 2)[0] if item.node_id else item.module.file
 
 
 class _Emitter:
@@ -662,9 +947,15 @@ class _Emitter:
             name = self.t(name_node)
             qual = self._q(module, prefix, f"{name}!")
             item = Item(name, "macro", "", module)
-            self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
-                      parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
+            node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
+                             parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
             module.items[name + "!"].append(item)
+            if any(re.match(r"macro_export\b", a) for a in (node.decorators or [])):  # lives at the crate root
+                root = module
+                while root.parent is not None:
+                    root = root.parent
+                if root is not module:
+                    root.items[name + "!"].append(item)
         elif t == "mod_item" and name_node is not None:
             body = child.child_by_field_name("body")
             if body is not None and not in_fn:
@@ -681,8 +972,17 @@ class _Emitter:
             self_type = self._type_name(ty)
             trait_node = child.child_by_field_name("trait")
             trait = _norm(self.t(trait_node)) if trait_node is not None else None
+            paths = (self._type_path(ty), self._type_path(trait_node) if trait_node is not None else None)
+            self.st.impls.append((module, *paths))
             self._members(body, module, prefix=prefix, owner=self_type, trait=trait, parent_id=None, is_test=is_test,
-                          trait_body=False)
+                          trait_body=False, paths=paths)
+        elif t in ("use_declaration", "extern_crate_declaration"):
+            for use in self._uses(child, module):
+                self.st.uses.append(use)
+                if in_fn:
+                    self.st.fn_uses[parent_id].append(use)
+                else:
+                    module.uses.append(use)
         elif (t == "macro_invocation" or t == "expression_statement" and child.named_child_count == 1
               and child.named_children[0].type == "macro_invocation") and not in_fn:
             self._macro_fn(child, child if t == "macro_invocation" else child.named_children[0], module, prefix=prefix,
@@ -766,8 +1066,31 @@ class _Emitter:
             return self.t(ty)
         return _norm(self.t(ty))
 
+    def _uses(self, decl, module: Module) -> list[Use]:
+        line = decl.start_point[0] + 1
+        if decl.type == "extern_crate_declaration":  # extern crate foo [as bar];
+            name = decl.child_by_field_name("name")
+            alias = decl.child_by_field_name("alias")
+            if name is None or self.t(name) == "self":
+                return []
+            return [Use(self.t(alias or name), ("", self.t(name)), False, module, self.rf.path, line)]
+        arg = decl.child_by_field_name("argument")
+        if arg is None:
+            return []
+        return [Use(n, p, g, module, self.rf.path, line) for n, p, g in _flatten_use(arg, self.src, ())]
+
+    def _type_path(self, ty) -> tuple[str, ...] | None:
+        """Path segments of a (self or trait) type: ``&mut foo::Bar<T>`` -> (foo, Bar); None for non-path types."""
+        while ty is not None and ty.type in ("reference_type", "pointer_type"):
+            ty = ty.child_by_field_name("type")
+        if ty is not None and ty.type == "generic_type":
+            ty = ty.child_by_field_name("type")
+        if ty is None or ty.type not in ("type_identifier", "scoped_type_identifier"):
+            return None
+        return _segs(ty, self.src)
+
     def _members(self, body, module: Module, *, prefix: str, owner: str, trait: str | None, parent_id: str | None,
-                 is_test: bool, trait_body: bool) -> None:
+                 is_test: bool, trait_body: bool, paths: tuple = (None, None)) -> None:
         if trait_body:
             sym_owner, qual_owner = f"{prefix}{owner}", self._q(module, prefix, f"{owner}")
         elif trait is not None:
@@ -796,7 +1119,9 @@ class _Emitter:
                                  qual=f"{qual_owner}::{name}", decl=m, parent_id=parent_id or "", is_test=is_test,
                                  meta=meta, params=params, is_async=is_async, item=item)
                 if parent_id is None:
-                    self.st.impl_links.append((node.id, module, owner))
+                    self.st.impl_links.append((node.id, module, owner, *paths))
+                else:  # a trait's own member
+                    item.owner_item = self.st.items.get(parent_id)
                 if m.type == "function_item":
                     self._nested(m, module, f"{sym_owner}.{name}.", node.id, node.is_test)
             elif m.type == "const_item" and not trait_body:
@@ -805,4 +1130,4 @@ class _Emitter:
                                  qual=f"{qual_owner}::{name}", decl=m, parent_id=parent_id or "", is_test=is_test,
                                  meta={"owner": owner}, item=item)
                 if parent_id is None:
-                    self.st.impl_links.append((node.id, module, owner))
+                    self.st.impl_links.append((node.id, module, owner, *paths))

@@ -127,6 +127,11 @@ FILES = {
 
         pub async fn checkout() {}
 
+        /// Shares its name with `mod pricing`: a path through `pricing::` names the module.
+        pub fn pricing() -> u32 {
+            0
+        }
+
         pub fn outer() -> u32 {
             fn inner() -> u32 {
                 1
@@ -155,14 +160,20 @@ FILES = {
         }
     """,
     "crates/cart/src/item.rs": """
+        use crate::pricing::discount;
+
         pub struct Item {
             pub sku: String,
         }
 
         impl Item {
             pub fn price(&self) -> u32 {
-                1
+                discount(10)
             }
+        }
+
+        impl crate::Owner {
+            pub fn greet(&self) {}
         }
     """,
     "crates/cart/src/pricing/mod.rs": """
@@ -189,13 +200,18 @@ FILES = {
         path = "src/main.rs"
     """,
     "crates/orders/src/lib.rs": """
-        use shop_cart::{Cart, Priced};
+        extern crate shop_cart as cart_crate;
+
+        use std::collections::HashMap;
+        use shop_cart::{Cart, Item, Priced};
+        use widgets::Gizmo;
 
         mod a;
         #[path = "nested/deep.rs"]
         mod deep;
 
         pub fn place(c: &mut Cart) -> u32 {
+            use crate::a::in_a;
             c.add("widget");
             c.price()
         }
@@ -340,6 +356,31 @@ def test_defines_edges(built) -> None:
         assert pair in defines, pair
 
 
+def test_imports(built) -> None:
+    _repo_path, _db, g = built
+    imports = {(e.source_id.split(":")[0], e.target_id): e for e in g.iter_edges() if e.type == EdgeType.IMPORTS}
+    pairs = set(imports)
+    o, c = "crates/orders/src/lib.rs", "crates/cart/src"
+    assert (o, f"{c}/lib.rs:lib.rs:File") in pairs  # Cart, Priced: a workspace dependency by package name
+    assert (o, f"{c}/item.rs:item.rs:File") in pairs  # Item through `pub use item::Item` to its definition
+    assert (o, "<external>:std:ExternalModule") in pairs
+    assert (o, "<external>:widgets:ExternalModule") in pairs  # renamed dependency (package widget-kit)
+    assert (o, "crates/orders/src/a.rs:a.rs:File") in pairs  # a `use` inside a function body
+    assert (f"{c}/lib.rs", f"{c}/item.rs:item.rs:File") in pairs  # pub use item::Item
+    assert (f"{c}/item.rs", f"{c}/pricing/mod.rs:mod.rs:File") in pairs  # module `pricing`, not `fn pricing`
+    assert not any(src == dst.split(":")[0] for src, dst in pairs)  # no self-imports (`use super::*` in tests)
+    edge = imports[(o, f"{c}/item.rs:item.rs:File")]
+    assert edge.metadata["path"] == "shop_cart::Item" and edge.metadata["language"] == "rust"
+    ext = g.get_node("<external>:widgets:ExternalModule")
+    assert ext.kind == NodeKind.EXTERNAL_MODULE
+
+
+def test_impl_of_a_type_from_another_module(built) -> None:
+    _repo_path, _db, g = built
+    defines = {(e.source_id, e.target_id) for e in g.iter_edges() if e.type == EdgeType.DEFINES}
+    assert ("crates/cart/src/lib.rs:Owner:Class", "crates/cart/src/item.rs:Owner.greet:Method") in defines
+
+
 def test_orphan_file_keeps_a_path_module(built) -> None:
     _repo_path, _db, g = built
     n = _node(g, "crates/cart/src/stray.rs:unreachable:Function")
@@ -458,10 +499,15 @@ def test_scip_oracle_decodes_and_scores(tmp_path: Path, built) -> None:
     repo_path, db, _g = built
     pre = "rust-analyzer cargo shop-orders 0.1.0 "
     place, cart_add = pre + "place().", "rust-analyzer cargo shop-cart 0.1.0 impl#[Cart]add()."
+    lines = textwrap.dedent(FILES["crates/orders/src/lib.rs"]).lstrip().splitlines()
+    fn_line = next(i for i, ln in enumerate(lines) if ln.startswith("pub fn place"))
+    add_line = next(i for i, ln in enumerate(lines) if "c.add(" in ln)
+    use_line = next(i for i, ln in enumerate(lines) if ln.startswith("use shop_cart::{Cart"))
+    col = lines[use_line].index("Cart")
     orders = (_field(1, "crates/orders/src/lib.rs") + _field(4, "rust")
-              + _field(2, _occ([6, 7, 12], place, roles=1, enclosing=[6, 0, 9, 1]))
-              + _field(2, _occ([7, 6, 9], cart_add))
-              + _field(2, _occ([0, 15, 19], "rust-analyzer cargo shop-cart 0.1.0 Cart#"))
+              + _field(2, _occ([fn_line, 7, 12], place, roles=1, enclosing=[fn_line, 0, fn_line + 4, 1]))
+              + _field(2, _occ([add_line, lines[add_line].index("add"), lines[add_line].index("add") + 3], cart_add))
+              + _field(2, _occ([use_line, col, col + 4], "rust-analyzer cargo shop-cart 0.1.0 Cart#"))
               + _field(3, _field(1, place) + _field(5, 17) + _field(6, "place")))
     cart = (_field(1, "crates/cart/src/lib.rs")
             + _field(2, _occ([60, 11, 14], cart_add, roles=1, enclosing=[60, 4, 62, 5]))
