@@ -159,3 +159,9 @@ export interface ChangesResult {
   truncated: boolean;
   affected: ChangesSymbol[];
 }
+
+/**
+ * The view-wide overlay open in the workspace. App keeps it, because a drill (or the way back out) mounts a new
+ * workspace: the new one opens the same overlay for its own view.
+ */
+export type Overlay = { kind: "dead" } | { kind: "changes"; ref: string } | null;
