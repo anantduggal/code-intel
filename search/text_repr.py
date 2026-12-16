@@ -136,6 +136,60 @@ def _repr_process(node: Node) -> str:
     return " ".join(p for p in parts if p)
 
 
+#: Type definitions (interfaces, type aliases, enums) are short, and their field / member names are what people
+#: search for, so their source goes into the record, capped.
+_TYPE_SOURCE_CHARS = 1000
+
+
+def _repr_ts_function(node: Node) -> str:
+    """Component / Hook: like a function, plus the kind word ("component", "hook") and the layer."""
+    layer = (node.metadata or {}).get("layer", "")
+    return " ".join(p for p in (_repr_function(node), node.kind.value.lower(), layer) if p)
+
+
+def _repr_type_definition(node: Node) -> str:
+    """Interface / TypeAlias / Enum: name, path, kind word, docstring, and the (short) definition itself."""
+    parts: list[str] = [node.name, node.file_path, node.kind.value.lower()]
+    if node.docstring:
+        parts.append(node.docstring)
+    if node.source:
+        parts.append(node.source[:_TYPE_SOURCE_CHARS])
+    return " ".join(parts)
+
+
+def _repr_feature_flag(node: Node) -> str:
+    meta = node.metadata or {}
+    parts: list[str] = [str(meta.get("flag_key") or node.name), "feature flag"]
+    for key in ("be_enum_name", "be_enum_class", "flag_category", "schema_type"):
+        if meta.get(key):
+            parts.append(str(meta[key]))
+    values = meta.get("possible_values")
+    if isinstance(values, list) and values:
+        parts.append(" ".join(str(v) for v in values[:20]))
+    return " ".join(parts)
+
+
+def _repr_api_call(node: Node) -> str:
+    """A client-side HTTP call: method, URL path, the calling function and its file."""
+    meta = node.metadata or {}
+    parts: list[str] = [
+        node.name,
+        meta.get("url_path", ""),
+        meta.get("func_name", ""),
+        node.file_path,
+        "api call",
+    ]
+    return " ".join(p for p in parts if p)
+
+
+def _repr_generic(node: Node) -> str:
+    """Fallback for a kind with no tailored builder: every node stays findable by name, path and docstring."""
+    parts: list[str] = [node.name, node.file_path, node.kind.value.lower()]
+    if node.docstring:
+        parts.append(node.docstring)
+    return " ".join(p for p in parts if p)
+
+
 # ---------------------------------------------------------------------------
 # Dispatch table: NodeKind -> representation builder
 # ---------------------------------------------------------------------------
@@ -154,6 +208,13 @@ _REPR_DISPATCH: dict[NodeKind, Callable[[Node], str]] = {
     NodeKind.RAYSERVE_DEPLOYMENT: _repr_rayserve_deployment,
     NodeKind.COMMUNITY: _repr_community,
     NodeKind.PROCESS: _repr_process,
+    NodeKind.COMPONENT: _repr_ts_function,
+    NodeKind.HOOK: _repr_ts_function,
+    NodeKind.INTERFACE: _repr_type_definition,
+    NodeKind.TYPE_ALIAS: _repr_type_definition,
+    NodeKind.ENUM: _repr_type_definition,
+    NodeKind.FEATURE_FLAG: _repr_feature_flag,
+    NodeKind.API_CALL: _repr_api_call,
 }
 
 
@@ -167,16 +228,12 @@ def generate_text_representations(graph: KnowledgeGraph) -> dict[str, str]:
 
     Returns a mapping of node_id -> text string suitable for BM25 indexing.
     Each node kind has a tailored template that puts the most searchable
-    fields (name, file_path) first.
+    fields (name, file_path) first; a kind without one gets name + path + docstring, so no node is unfindable.
     """
     result: dict[str, str] = {}
 
     for node in graph.iter_nodes():
-        repr_fn = _REPR_DISPATCH.get(node.kind)
-        if repr_fn is None:
-            logger.debug("No text repr for kind %s", node.kind)
-            continue
-        text = repr_fn(node)
+        text = _REPR_DISPATCH.get(node.kind, _repr_generic)(node)
         if text:
             result[node.id] = text
 
@@ -189,7 +246,10 @@ def generate_text_representations(graph: KnowledgeGraph) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 #: Kinds whose source body is added to their body record.
-BODY_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
+BODY_KINDS = frozenset({
+    NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
+    NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM,
+})
 
 #: Body text is cut at this many characters (bodies past it are rare; see the eval's body census).
 BODY_MAX_CHARS = 4000
