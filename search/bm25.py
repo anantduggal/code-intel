@@ -104,22 +104,29 @@ class BM25Index:
         rows = {i: d for d in doc_ids if (i := self.index_of(d)) is not None}
         if not rows:
             return out
-        wanted = np.fromiter(rows, dtype=np.int64)
+        # slot[row] = position in ``names`` for the wanted rows, -1 elsewhere: one gather per posting list instead of
+        # an np.isin sort per token (~300 distinct tokens x 100 results for an issue: 7 ms -> under 2 ms on Django).
+        names = list(rows.values())
+        slot = np.full(self.doc_count, -1, dtype=np.int64)
+        slot[np.fromiter(rows, dtype=np.int64)] = np.arange(len(names))
+
+        def mark(token: str, ids: np.ndarray) -> None:
+            hit = slot[ids]
+            for j in hit[hit >= 0]:
+                out[names[j]].add(token)
+
         if self._postings is not None:
             for token in tokens:
                 for ids, _ in self._postings.live(token):
-                    for i in wanted[np.isin(wanted, ids)]:
-                        out[rows[int(i)]].add(token)
+                    mark(token, ids)
             return out
         if self._engine is None:
             return out
         indices, indptr = self._engine.scores["indices"], self._engine.scores["indptr"]
         for token in tokens:
             tid = self._engine.vocab_dict.get(token)
-            if tid is None:
-                continue
-            for i in wanted[np.isin(wanted, indices[indptr[tid] : indptr[tid + 1]])]:
-                out[rows[int(i)]].add(token)
+            if tid is not None:
+                mark(token, indices[indptr[tid] : indptr[tid + 1]])
         return out
 
     def mask(self, allowed: Collection[str]) -> np.ndarray:
