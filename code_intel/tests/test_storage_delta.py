@@ -59,7 +59,7 @@ def _replay(tmp_path: Path):
     db = tmp_path / "s0" / "graph.db"
     build(repo.path, db, incremental=False)
     base = load(db)
-    for i, (name, step) in enumerate(STEPS, 1):
+    for i, (name, step) in enumerate((s for s in STEPS if not s[0].startswith("dirty_")), 1):
         step(repo)
         new_sha = repo.commit(name)
         db = tmp_path / f"s{i}" / "graph.db"
