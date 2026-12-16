@@ -28,6 +28,7 @@ from mcp.types import CallToolResult
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.hints import dead_code_hints
+from pipeline.unused_imports import DeadImport
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +44,10 @@ LANGUAGES = frozenset(LANGUAGE_OF_SUFFIX.values())
 LEGACY_SCOPE: dict[str, frozenset[str] | None] = {
     "be": frozenset({"python"}), "fe": frozenset({"typescript", "javascript"}), "cross": None,
 }
-KINDS = {"function": "Function", "method": "Method", "class": "Class", "constant": "Constant"}
+KINDS = {"function": "Function", "method": "Method", "class": "Class", "constant": "Constant", "import": "Import"}
 INCLUDE_TAGS = frozenset({"confirmed", "possibly_dead", "all"})
+#: The ``dead_detail`` of a dead symbol that only dead code refers to: the unreachable tier.
+UNREACHABLE_DETAIL = "orphaned_chain"
 DEFAULT_LIMIT = 30
 #: Listing budget in characters (~1.5k tokens): enough for 30 symbols with evidence; the rest is summarised.
 CHAR_BUDGET = 6000
@@ -53,10 +56,12 @@ _TEST_PARTS = frozenset({"tests", "test", "testing", "__tests__", "spec"})
 
 
 def language_of(path: str) -> str:
+    """The ``language`` filter's name for *path*, from its suffix; "" when no language filter covers it."""
     return LANGUAGE_OF_SUFFIX.get(PurePosixPath(path).suffix, "")
 
 
 def is_test_path(path: str) -> bool:
+    """Whether *path* is a test file by its directory or file name, in any of the languages dead code covers."""
     p = PurePosixPath(path)
     name = p.name
     return (bool(_TEST_PARTS & set(p.parts[:-1])) or name.startswith("test_") or name == "conftest.py"
@@ -97,6 +102,26 @@ def _query_dead_symbols(
     return results
 
 
+def _query_dead_imports(adapter: KuzuAdapter, path: str | None) -> list[dict[str, Any]]:
+    """Imports nothing reads, as symbol-shaped rows (kind ``Import``). They are stored on their File node
+    (``dead_imports``, pipeline/unused_imports.py); an import is not a graph node."""
+    where = "WHERE n.kind = 'File' AND n.metadata CONTAINS '\"dead_imports\"'"
+    params: dict[str, Any] = {}
+    if path:
+        where += " AND starts_with(n.file_path, $path)"
+        params["path"] = path
+    rows = adapter.query(f"MATCH (n:CodeNode) {where} RETURN n.file_path, n.metadata", params)
+    results: list[dict[str, Any]] = []
+    for file_path, raw in rows:
+        for d in (DeadImport(*row) for row in (json.loads(raw) if raw else {}).get("dead_imports") or []):
+            results.append({
+                "id": f"{file_path}:{d.bound}@{d.line}:Import", "name": d.symbol, "kind": "Import",
+                "file_path": file_path, "start_line": d.line, "end_line": d.line, "dead_status": "dead",
+                "dead_reason": "unused import", "dead_detail": "", "dead_evidence": d.evidence,
+            })
+    return results
+
+
 class BadArgument(ValueError):
     """An argument value the tool cannot use; the message says which values it takes."""
 
@@ -131,29 +156,61 @@ def dead_code_data(
     Raises BadArgument for a language, kind or legacy scope value the tool does not know.
     """
     langs = _languages(language, scope)
-    kinds: tuple[str, ...] | None = None
-    if kind:
-        names = [kind] if isinstance(kind, str) else list(kind)
-        bad = [k for k in names if k.lower() not in KINDS]
-        if bad:
-            raise BadArgument(f"kind {bad[0]!r} is not one of: {', '.join(KINDS)}")
-        kinds = tuple(KINDS[k.lower()] for k in names)
-    syms = _query_dead_symbols(adapter, path, kinds=kinds)
-    if langs is not None:
-        syms = [s for s in syms if language_of(s["file_path"] or "") in langs]
-    hidden_tests = 0
-    if not include_tests:
-        kept = [s for s in syms if not is_test_path(s["file_path"] or "")]
-        hidden_tests = sum(1 for s in syms if s["dead_status"] == "dead") - sum(1 for s in kept if s["dead_status"] == "dead")
-        syms = kept
-    order = lambda s: (s["file_path"] or "", s["start_line"] or 0, s["name"] or "")  # noqa: E731
-    confirmed = sorted((s for s in syms if s["dead_status"] == "dead"), key=order)
-    possibly = sorted(({**s, "status": s["dead_status"]} for s in syms if s["dead_status"] != "dead"), key=order)
+    kinds = _kinds(kind)
+    syms = _dead_symbols(adapter, path, kinds, langs)
+    syms, hidden_tests = (syms, 0) if include_tests else _without_tests(syms)
+    confirmed, unreachable, possibly = _tiers(syms)
     return {
-        "path": path or "", "languages": sorted(langs) if langs else [], "confirmed": confirmed, "possibly": possibly,
-        "counts": {"confirmed": len(confirmed), "possibly": len(possibly), "hidden_test_symbols": hidden_tests,
-                   "files": len({s["file_path"] for s in confirmed})},
+        "path": path or "", "languages": sorted(langs) if langs else [], "confirmed": confirmed,
+        "unreachable": unreachable, "possibly": possibly,
+        "counts": {"confirmed": len(confirmed), "unreachable": len(unreachable), "possibly": len(possibly),
+                   "hidden_test_symbols": hidden_tests, "files": len({s["file_path"] for s in confirmed})},
     }
+
+
+def _dead_symbols(
+    adapter: KuzuAdapter, path: str | None, kinds: tuple[str, ...] | None, langs: frozenset[str] | None
+) -> list[dict[str, Any]]:
+    """Dead and possibly-dead symbols and unused imports under *path*, of *kinds* in *langs* (None: any)."""
+    syms = _query_dead_symbols(adapter, path, kinds=kinds)
+    if kinds is None or "Import" in kinds:
+        syms += _query_dead_imports(adapter, path)
+    return syms if langs is None else [s for s in syms if language_of(s["file_path"] or "") in langs]
+
+
+def _kinds(kind: str | list[str] | None) -> tuple[str, ...] | None:
+    """The node kinds a ``kind`` argument names (None: every kind); BadArgument for a name not in KINDS."""
+    if not kind:
+        return None
+    names = [kind] if isinstance(kind, str) else list(kind)
+    bad = [k for k in names if k.lower() not in KINDS]
+    if bad:
+        raise BadArgument(f"kind {bad[0]!r} is not one of: {', '.join(KINDS)}")
+    return tuple(KINDS[k.lower()] for k in names)
+
+
+def _without_tests(syms: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """The symbols outside test paths, and how many confirmed-dead ones that hid."""
+    kept = [s for s in syms if not is_test_path(s["file_path"] or "")]
+    hidden = sum(1 for s in syms if s["dead_status"] == "dead") - sum(1 for s in kept if s["dead_status"] == "dead")
+    return kept, hidden
+
+
+Tiers = tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]
+
+
+def _tiers(syms: list[dict[str, Any]]) -> Tiers:
+    """(confirmed: dead and nothing refers to it; unreachable: dead, and only dead code refers to it; possibly dead
+    with its ``status``), each in listing order (docs/decisions/0072-dead-code-tiers.md)."""
+    dead = [s for s in syms if s["dead_status"] == "dead"]
+    confirmed = sorted((s for s in dead if s.get("dead_detail") != UNREACHABLE_DETAIL), key=_listing_order)
+    unreachable = sorted((s for s in dead if s.get("dead_detail") == UNREACHABLE_DETAIL), key=_listing_order)
+    possibly = sorted(({**s, "status": s["dead_status"]} for s in syms if s["dead_status"] != "dead"), key=_listing_order)
+    return confirmed, unreachable, possibly
+
+
+def _listing_order(sym: dict[str, Any]) -> tuple[str, int, str]:
+    return sym["file_path"] or "", sym["start_line"] or 0, sym["name"] or ""
 
 
 def _by_file(symbols: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
@@ -181,19 +238,25 @@ def _listing(title: str, symbols: list[dict[str, Any]], limit: int, budget: int)
         for s in syms:
             if shown >= limit or used >= budget:
                 break
-            tag = s.get("dead_detail") or s.get("status") if s.get("status") and s["status"] != "dead" else ""
-            status = f" [{tag}]" if tag else ""
-            row = f"- L{s['start_line']} `{s['name']}` ({s['kind']}){status}: {_why(s)}"
+            row = _row(s)
             lines.append(row)
             used += len(row)
             shown += 1
         lines.append("")
-    rest = len(symbols) - shown
-    if rest > 0:
-        files_left = len({s["file_path"] for s in symbols}) - len({s["file_path"] for s in _shown(symbols, shown)})
-        lines.append(f"... {rest} more in {max(files_left, 1)} files: narrow with path= or raise limit=.")
-        lines.append("")
+    if len(symbols) > shown:
+        lines += [_rest(symbols, shown), ""]
     return lines, shown
+
+
+def _row(sym: dict[str, Any]) -> str:
+    tag = sym.get("dead_detail") or sym.get("status") if sym.get("status") and sym["status"] != "dead" else ""
+    status = f" [{tag}]" if tag else ""
+    return f"- L{sym['start_line']} `{sym['name']}` ({sym['kind']}){status}: {_why(sym)}"
+
+
+def _rest(symbols: list[dict[str, Any]], shown: int) -> str:
+    files_left = len({s["file_path"] for s in symbols}) - len({s["file_path"] for s in _shown(symbols, shown)})
+    return f"... {len(symbols) - shown} more in {max(files_left, 1)} files: narrow with path= or raise limit=."
 
 
 def _shown(symbols: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
@@ -219,56 +282,66 @@ def format_dead_code(
     limit: int = DEFAULT_LIMIT,
     include_tests: bool = False,
 ) -> str | CallToolResult:
-    """Confirmed-dead symbols (always listed), plus the possibly-dead tier when ``include`` asks for it.
+    """Confirmed-dead and unreachable symbols (always listed), plus the possibly-dead tier when ``include`` asks
+    for it.
 
     ``include`` tags: ``confirmed`` (the default), ``possibly_dead``, ``all``. An unknown tag, language, kind or
     legacy scope value is a ``bad_input`` error, not silently ignored.
     """
-    tags = set(include or [])
-    unknown = sorted(tags - INCLUDE_TAGS)
+    error = _argument_error(include, limit)
+    if error is not None:
+        return error
+    try:
+        data = dead_code_data(adapter, path, language=language, kind=kind, include_tests=include_tests, scope=scope)
+    except BadArgument as exc:
+        return tool_error(Status.BAD_INPUT, str(exc) + ".", reason=str(exc))
+    parts: list[str] = [staleness_header] if staleness_header else []
+    parts.append(_title(data, path, kind))
+    if scope is not None:
+        parts.append(f"_scope={scope!r} is deprecated: use language= (be = python, fe = typescript/javascript)._\n")
+    show_possibly = bool({"all", "possibly_dead"} & set(include or []))
+    parts += _tier_lines(data, limit, show_possibly)
+    if include_hints:
+        parts.append(dead_code_hints(len(data["confirmed"]), len(data["possibly"])))
+    return "\n".join(parts)
+
+
+def _argument_error(include: list[str] | None, limit: int) -> CallToolResult | None:
+    unknown = sorted(set(include or []) - INCLUDE_TAGS)
     if unknown:
         return tool_error(Status.BAD_INPUT, f"Unknown include tag {unknown[0]!r}; use: {', '.join(sorted(INCLUDE_TAGS))}.",
                           argument="include", value=unknown[0])
     if limit < 1:
         return tool_error(Status.BAD_INPUT, "limit must be >= 1.", argument="limit", value=limit)
-    try:
-        data = dead_code_data(adapter, path, language=language, kind=kind, include_tests=include_tests, scope=scope)
-    except BadArgument as exc:
-        return tool_error(Status.BAD_INPUT, str(exc) + ".", reason=str(exc))
+    return None
 
-    show_possibly = "all" in tags or "possibly_dead" in tags
-    confirmed, possibly, counts = data["confirmed"], data["possibly"], data["counts"]
-    parts: list[str] = [staleness_header] if staleness_header else []
+
+def _title(data: dict[str, Any], path: str | None, kind: str | list[str] | None) -> str:
     filters = [f"path `{path}`"] if path else []
     if data["languages"]:
         filters.append("language " + ", ".join(data["languages"]))
     if kind:
         filters.append("kind " + (kind if isinstance(kind, str) else ", ".join(kind)))
     scope_txt = f" ({'; '.join(filters)})" if filters else ""
-    parts.append(f"# Dead code{scope_txt}: {counts['confirmed']} confirmed in {counts['files']} files\n")
-    if scope is not None:
-        parts.append(f"_scope={scope!r} is deprecated: use language= (be = python, fe = typescript/javascript)._\n")
+    counts = data["counts"]
+    unreachable = f"; {counts['unreachable']} unreachable" if counts["unreachable"] else ""
+    return f"# Dead code{scope_txt}: {counts['confirmed']} confirmed in {counts['files']} files{unreachable}\n"
 
-    if confirmed:
-        lines, _ = _listing("Confirmed dead", confirmed, limit, CHAR_BUDGET)
-        parts.extend(lines)
-    else:
-        parts.append("No confirmed dead code.\n")
 
+def _tier_lines(data: dict[str, Any], limit: int, show_possibly: bool) -> list[str]:
+    confirmed, unreachable, possibly = data["confirmed"], data["unreachable"], data["possibly"]
+    out = _listing("Confirmed dead", confirmed, limit, CHAR_BUDGET)[0] if confirmed else ["No confirmed dead code.\n"]
+    if unreachable:
+        lines = _listing("Unreachable", unreachable, limit, CHAR_BUDGET)[0]
+        out += [lines[0], "_Only dead code refers to these: delete them together with it._", *lines[1:]]
     if show_possibly:
-        if possibly:
-            lines, _ = _listing("Possibly dead", possibly, limit, CHAR_BUDGET)
-            parts.extend(lines)
-        else:
-            parts.append("## Possibly dead (0)\n")
+        out += _listing("Possibly dead", possibly, limit, CHAR_BUDGET)[0] if possibly else ["## Possibly dead (0)\n"]
     elif possibly:
-        parts.append(f"_{len(possibly)} possibly dead (test-only callers, one low-confidence caller, deprecated) not "
-                     "listed: include=[\"possibly_dead\"] lists them._\n")
-    if counts["hidden_test_symbols"]:
-        parts.append(f"_{counts['hidden_test_symbols']} dead symbols in test files not listed: include_tests=true._\n")
-    if include_hints:
-        parts.append(dead_code_hints(len(confirmed), len(possibly)))
-    return "\n".join(parts)
+        out.append(f"_{len(possibly)} possibly dead (test-only callers, one low-confidence caller, deprecated) not "
+                   "listed: include=[\"possibly_dead\"] lists them._\n")
+    if data["counts"]["hidden_test_symbols"]:
+        out.append(f"_{data['counts']['hidden_test_symbols']} dead symbols in test files not listed: include_tests=true._\n")
+    return out
 
 
 def forbid_unknown_arguments(mcp: Any, tool_name: str) -> None:

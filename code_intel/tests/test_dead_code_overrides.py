@@ -1,0 +1,110 @@
+"""A method that overrides a method of a base class defined outside the repository is called by that base's code.
+
+A stdlib or builtin base is read from the interpreter, so only real overrides are kept; a third-party base cannot be
+listed where the graph is built, so every method of a class built on one is kept, with the base named."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from code_intel.tests.graph_fixture import build_python_graph, dead_status
+
+MODELS = (
+    "import torch\n"
+    "from torch import nn\n"
+    "from transformers import Trainer as HFTrainer\n"
+    "\n\n"
+    "class Encoder(nn.Module):\n"
+    "    def forward(self, x):\n"
+    "        return self._scale(x)\n"
+    "\n"
+    "    def _scale(self, x):\n"
+    "        return x\n"
+    "\n\n"
+    "class Head(torch.nn.Module):\n"
+    "    def forward(self, x):\n"
+    "        return x\n"
+    "\n\n"
+    "class BaseTrainer(HFTrainer):\n"
+    "    def compute_loss(self, model, inputs):\n"
+    "        return 0\n"
+    "\n\n"
+    "class GRPOTrainer(BaseTrainer):\n"
+    "    def _get_train_sampler(self):\n"
+    "        return None\n"
+    "\n\n"
+    "def build():\n"
+    "    return Encoder(), Head(), GRPOTrainer()\n"
+)
+
+SERVER = (
+    "from http.server import HTTPServer\n"
+    "from socketserver import ThreadingMixIn\n"
+    "\n\n"
+    "class QuietServer(ThreadingMixIn, HTTPServer):\n"
+    "    def handle_error(self, request, client_address):\n"
+    "        pass\n"
+    "\n"
+    "    def stale_helper(self):\n"
+    "        return 1\n"
+    "\n\n"
+    "class PaymentError(Exception):\n"
+    "    def with_traceback(self, tb):\n"
+    "        return self\n"
+    "\n"
+    "    def describe(self):\n"
+    "        return 'payment failed'\n"
+    "\n\n"
+    "def serve():\n"
+    "    raise PaymentError(QuietServer)\n"
+)
+
+
+def _reason(graph, node_id: str) -> str:
+    return (graph.get_node(node_id).metadata or {}).get("alive_reason", "")
+
+
+def test_methods_of_classes_on_third_party_bases_stay_alive(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, {"app/models.py": MODELS, "main.py": "from app.models import build\nbuild()\n"})
+    for qual in ("Encoder.forward", "Head.forward", "BaseTrainer.compute_loss"):
+        assert dead_status(graph, f"app/models.py:{qual}:Method") == "alive", qual
+    assert "nn.Module" in _reason(graph, "app/models.py:Encoder.forward:Method")
+    # through an in-repo parent: GRPOTrainer -> BaseTrainer -> transformers.Trainer
+    assert dead_status(graph, "app/models.py:GRPOTrainer._get_train_sampler:Method") == "alive"
+    assert "HFTrainer" in _reason(graph, "app/models.py:GRPOTrainer._get_train_sampler:Method")
+    # what an override calls is alive with it
+    assert dead_status(graph, "app/models.py:Encoder._scale:Method") == "alive"
+
+
+def test_stdlib_bases_keep_only_real_overrides(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, {"app/server.py": SERVER, "main.py": "from app.server import serve\nserve()\n"})
+    assert dead_status(graph, "app/server.py:QuietServer.handle_error:Method") == "alive"
+    assert "overrides HTTPServer.handle_error" in _reason(graph, "app/server.py:QuietServer.handle_error:Method")
+    assert dead_status(graph, "app/server.py:PaymentError.with_traceback:Method") == "alive"
+    assert dead_status(graph, "app/server.py:QuietServer.stale_helper:Method") == "dead"
+    assert dead_status(graph, "app/server.py:PaymentError.describe:Method") == "dead"
+
+
+def test_an_in_repo_base_is_not_outside_the_repo(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "app/base.py": "class Plugin:\n    def run(self):\n        return 1\n",
+            # the base is imported by its absolute in-repo path and also defined under a second name
+            "app/impl.py": (
+                "from app.base import Plugin\n"
+                "Base = Plugin\n"
+                "\n\n"
+                "class Echo(Plugin):\n"
+                "    def unused(self):\n"
+                "        return 2\n"
+                "\n\n"
+                "class Other(Base):\n"
+                "    def also_unused(self):\n"
+                "        return 3\n"
+            ),
+            "main.py": "from app.impl import Echo, Other\nEcho().run()\nOther()\n",
+        },
+    )
+    assert dead_status(graph, "app/impl.py:Echo.unused:Method") == "dead"
+    assert dead_status(graph, "app/impl.py:Other.also_unused:Method") == "dead"

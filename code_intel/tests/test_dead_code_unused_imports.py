@@ -1,0 +1,148 @@
+"""Imports nothing reads are dead code; re-exports and imports kept on purpose are not.
+
+Each test pairs an import that must stay alive with one that is really unused, so a rule cannot pass by keeping
+everything. The cross-module cases are what one file cannot see: ruff F401 and pyflakes report a re-export as unused.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from code_intel.db import KuzuAdapter
+from code_intel.graph import KnowledgeGraph
+from code_intel.mcp.tools.dead_code import dead_code_data
+from code_intel.tests.graph_fixture import build_python_graph
+
+
+def _dead_imports(graph: KnowledgeGraph, file_path: str) -> dict[str, int]:
+    """symbol -> line of each dead import in *file_path*."""
+    node = graph.get_node(f"{file_path}:{file_path}:File") or next(
+        n for n in graph.iter_nodes() if n.kind == "File" and n.file_path == file_path
+    )
+    return {symbol: line for symbol, line, _bound, _why in (node.metadata or {}).get("dead_imports", [])}
+
+
+def test_an_import_nothing_reads_is_dead_with_its_line_and_evidence(tmp_path: Path) -> None:
+    cart = (
+        "import json\n"
+        "import os\n"
+        "from decimal import Decimal, ROUND_HALF_UP\n\n\n"
+        "def total(resp):\n"
+        "    resp.json()\n"  # an attribute named json is not the json module
+        "    return round(1, ROUND_HALF_UP) if os.sep else 0\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/cart.py": cart})
+    assert _dead_imports(graph, "shop/cart.py") == {"json": 1, "Decimal": 3}
+    node = next(n for n in graph.iter_nodes() if n.kind == "File" and n.file_path == "shop/cart.py")
+    assert "`json` is never read in this file, and no module imports it from here" in str(node.metadata["dead_imports"])
+
+
+def test_a_reexport_is_alive_and_its_unused_neighbour_is_not(tmp_path: Path) -> None:
+    files = {
+        "shop/__init__.py": "",
+        "shop/currency.py": "class Money:\n    pass\n\n\nclass Rate:\n    pass\n",
+        "shop/money.py": "from shop.currency import Money, Rate\n",
+        "shop/cart.py": "from shop.money import Money\n\n\ndef price():\n    return Money()\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _dead_imports(graph, "shop/money.py") == {"Rate": 1}
+
+
+def test_a_relative_reexport_and_an_attribute_read_through_the_module_keep_imports_alive(tmp_path: Path) -> None:
+    files = {
+        "shop/__init__.py": "",
+        "shop/money.py": "from decimal import Decimal\nfrom fractions import Fraction\nfrom enum import Enum\n",
+        "shop/cart.py": "from .money import Decimal\n\n\ndef price():\n    return Decimal(1)\n",
+        "shop/report.py": "from shop import money\n\n\ndef ratio():\n    return money.Fraction(1, 2)\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _dead_imports(graph, "shop/money.py") == {"Enum": 3}
+
+
+def test_imports_kept_on_purpose_are_not_dead(tmp_path: Path) -> None:
+    source = (
+        "import readline  # noqa: F401\n"
+        "import shop_plugins as shop_plugins\n"
+        "from typing import Any as Any\n"
+        "import csv\n"
+        "import sqlite3\n"
+        "try:\n"
+        "    import ujson\n"
+        "    FAST = True\n"
+        "except ImportError:\n"
+        "    FAST = False\n"
+        "__all__ = ['csv']\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/io.py": source})
+    assert _dead_imports(graph, "shop/io.py") == {"sqlite3": 5}
+
+
+def test_imports_used_only_as_types_are_alive(tmp_path: Path) -> None:
+    source = (
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING, TypeVar, cast\n"
+        "if TYPE_CHECKING:\n"
+        "    from shop.models import Order, Refund, Coupon, Basket\n\n"
+        "T = TypeVar('T', bound='Basket')\n\n\n"
+        "def apply(order: 'Order', item: Refund):\n"
+        "    return cast('list[Coupon]', [order, item])\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/apply.py": source, "shop/models.py": "class Order:\n    pass\n"})
+    assert _dead_imports(graph, "shop/apply.py") == {}
+    graph = build_python_graph(tmp_path / "b", {"shop/apply.py": source.replace(", item: Refund", ", item")})
+    assert _dead_imports(graph, "shop/apply.py") == {"Refund": 4}
+
+
+def test_an_import_shadowed_by_a_local_import_of_the_same_name_is_not_reported(tmp_path: Path) -> None:
+    # ruff reports the module-level Group (the read belongs to the function's own import), but a text search finds
+    # the read, and labelers split on such duplicates: the evidence does not settle it, so it is not listed
+    source = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from shop.render import Group, Panel\n\n\n"
+        "class Screen:\n"
+        "    def __init__(self, items):\n"
+        "        from shop.render import Group\n"
+        "        self.group = Group(*items)\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/screen.py": source})
+    assert _dead_imports(graph, "shop/screen.py") == {"Panel": 3}
+    node = next(n for n in graph.iter_nodes() if n.kind == "File" and n.file_path == "shop/screen.py")
+    assert ["Group", 3, "Group", "tc,shadowed"] in node.metadata["unread_imports"]
+
+
+def test_a_functions_own_unread_import_is_dead_even_when_the_name_is_read_elsewhere(tmp_path: Path) -> None:
+    # main's `import json` binds a local nothing in main reads; the reads in dump belong to the module's import
+    source = "import json\n\n\ndef dump(order):\n    return json.dumps(order)\n\n\ndef main(order):\n    import json\n    return order\n"
+    graph = build_python_graph(tmp_path, {"shop/cli.py": source})
+    assert _dead_imports(graph, "shop/cli.py") == {"json": 9}
+
+
+def test_each_dotted_import_needs_its_own_attribute_path(tmp_path: Path) -> None:
+    source = "import urllib.parse\nimport urllib.request\n\n\ndef fetch(url):\n    return urllib.request.urlopen(url)\n"
+    graph = build_python_graph(tmp_path, {"shop/fetch.py": source})
+    assert _dead_imports(graph, "shop/fetch.py") == {"urllib.parse": 1}
+
+
+def test_imports_in_a_package_init_are_not_reported(tmp_path: Path) -> None:
+    files = {
+        "shop/__init__.py": "from shop.cart import Cart\nimport json\n",
+        "shop/cart.py": "import json\n\n\nclass Cart:\n    pass\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _dead_imports(graph, "shop/__init__.py") == {}
+    assert _dead_imports(graph, "shop/cart.py") == {"json": 1}
+
+
+def test_dead_code_data_lists_dead_imports_with_the_symbols(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path / "repo", {"shop/cart.py": "import json\n\n\ndef _unused():\n    return 1\n"})
+    db = KuzuAdapter(tmp_path / "graph.db")
+    db.init_db()
+    db.bulk_load(graph)
+    data = dead_code_data(db)
+    names = {(s["kind"], s["name"], s["start_line"]) for s in data["confirmed"]}
+    assert ("Import", "json", 1) in names and ("Function", "_unused", 4) in names
+    only = dead_code_data(db, kind="import")
+    assert [(s["name"], s["dead_evidence"]) for s in only["confirmed"]] == [
+        ("json", "`json` is never read in this file, and no module imports it from here")
+    ]
