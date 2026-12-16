@@ -99,6 +99,27 @@ diff --git a/pkg/new.py b/pkg/new.py
 """
 
 
+def test_the_sign_test_is_exact_and_two_sided():
+    assert metrics.sign_test(3, 0) == 0.25  # 2 * (1/2)^3
+    assert metrics.sign_test(9, 1) == 2 * (1 + 10) / 2**10
+    assert metrics.sign_test(4, 4) == 1.0
+    assert metrics.sign_test(0, 0) == 1.0
+
+
+def test_few_discordant_tasks_are_judged_by_the_sign_test_many_by_the_bootstrap():
+    few = metrics.paired_test([1, 1, 1, 0], [0, 0, 0, 0])
+    assert (few.method, few.won, few.lost, few.p) == ("sign", 3, 0, 0.25)
+    many = metrics.paired_test([1] * 12 + [0] * 8, [0] * 20)
+    assert (many.method, many.won, many.lost) == ("bootstrap", 12, 0)
+    assert 0 < many.p < 0.001  # every resample favours a, and the estimate never claims p = 0
+    assert many.lo > 0
+
+
+def test_holm_judges_the_primary_metrics_together():
+    assert metrics.holm({"func@5": 0.01, "file@5": 0.04}) == {"func@5": 0.02, "file@5": 0.04}
+    assert metrics.holm({"func@5": 0.03, "file@5": 0.02}) == {"file@5": 0.04, "func@5": 0.04}  # never below a smaller p's
+
+
 def test_gold_from_a_patch_takes_existing_innermost_definitions():
     defs = {"pkg/m.py": [("K", 9, 16), ("K.a", 10, 11), ("K.b", 13, 14), ("top", 19, 21)]}
     gold = metrics.gold_from_patch(_PATCH, lambda path: defs.get(path, []))

@@ -43,6 +43,10 @@ TOP_K = 100
 #: The metrics of a task whose code could not be checked out or built: a miss everywhere, never left out
 BUILD_FAILED: dict[str, float | None] = dict.fromkeys(metrics.task_metrics({level: [None] for level in metrics.LEVELS}), 0.0)
 _REPORT = ("file@1", "file@5", "module@10", "func@1", "func@5", "func@10", "func_all@10", "func_mrr")
+#: The metrics a claim rests on, judged together (Holm) at two-sided alpha 0.05: the functions to change in the
+#: first five, and their files in the first five.
+PRIMARY = ("func@5", "file@5")
+ALPHA = 0.05
 
 
 def load_tasks(path: Path, ids: set[str] | None = None) -> list[dict[str, Any]]:
@@ -185,9 +189,9 @@ def summarize(results: dict[str, dict[str, Any]]) -> dict[str, dict[str, float |
     return out
 
 
-def compare(results: dict[str, dict[str, Any]], baseline: dict[str, dict[str, Any]]) -> list[str]:
-    """One line per metric: this run minus ``baseline``, paired bootstrap 95%, over the tasks both scored."""
-    lines = []
+def paired(results: dict[str, dict[str, Any]], baseline: dict[str, dict[str, Any]]) -> dict[str, tuple[metrics.Paired, int]]:
+    """Per metric: this run against ``baseline`` over the tasks both scored, and how many those are."""
+    out = {}
     for name in _REPORT:
         both = [
             t
@@ -197,8 +201,22 @@ def compare(results: dict[str, dict[str, Any]], baseline: dict[str, dict[str, An
         if both:
             a = [results[t]["metrics"][name] for t in both]
             b = [baseline[t]["metrics"][name] for t in both]
-            diff, lo, hi = metrics.paired_bootstrap(a, b)
-            lines.append(f"  {name:12s} {diff:+.3f} [{lo:+.3f}, {hi:+.3f}]  n={len(both)}")
+            out[name] = (metrics.paired_test(a, b), len(both))
+    return out
+
+
+def compare(results: dict[str, dict[str, Any]], baseline: dict[str, dict[str, Any]]) -> list[str]:
+    """One line per metric: this run minus ``baseline`` with its 95% interval, the tasks won / lost, and the p-value;
+    the primary metrics also get the Holm-adjusted p-value and a verdict."""
+    tests = paired(results, baseline)
+    adjusted = metrics.holm({name: tests[name][0].p for name in PRIMARY if name in tests})
+    lines = []
+    for name, (t, n) in tests.items():
+        line = f"  {name:12s} {t.diff:+.3f} [{t.lo:+.3f}, {t.hi:+.3f}]  won {t.won} / lost {t.lost}  p={t.p:.4f} ({t.method})  n={n}"
+        if name in adjusted:
+            verdict = "significant" if adjusted[name] < ALPHA else "not significant"
+            line += f"  Holm p={adjusted[name]:.4f}: {verdict}"
+        lines.append(line)
     return lines
 
 
@@ -244,7 +262,11 @@ def main(argv: list[str] | None = None) -> int:
     for name, row in summary.items():
         print(f"  {name:12s} {row['hits']:>4}/{row['n']:<4} = {row['mean']:.3f}")
     if args.baseline:
-        print(f"this run minus {args.baseline.name}, paired bootstrap 95% (5000 resamples, seed 7):")
+        print(
+            f"this run minus {args.baseline.name}: bootstrap 95% interval (5000 resamples, seed 7); p from the bootstrap "
+            f"with >= {metrics.MIN_DISCORDANT_FOR_BOOTSTRAP} discordant tasks, else the exact sign test; "
+            f"Holm across {', '.join(PRIMARY)} at two-sided alpha {ALPHA}:"
+        )
         print("\n".join(compare(results, json.loads(args.baseline.read_text())["tasks"])))
     if args.out:
         meta = {
