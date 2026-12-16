@@ -36,13 +36,27 @@ def test_review_pack_install_is_idempotent_and_safe(tmp_path):
     assert own.exists() and not (tmp_path / ".claude/skills/code-intel-review/SKILL.md").exists()
 
 
-def test_review_agents_have_frontmatter():
+# What a reviewer may run: reading tools, git's read commands, code-intel's review and why, and code-intel's MCP tools.
+# The docs and the skill promise read-only reviewers; this is the check that keeps the promise.
+_READ_ONLY = {"Read", "Grep", "Glob"}
+_READ_ONLY_BASH = {"git diff", "git show", "git log", "code-intel review", "code-intel why"}
+
+
+def test_review_agents_have_frontmatter_and_read_only_tools():
+    import re
+
     from code_intel.review.install import pack_files
 
-    for src, rel in pack_files():
-        if rel.startswith("agents/"):
-            head = src.read_text().split("---")[1]
-            assert "name: " + src.stem in head and "description: " in head and "tools: " in head
+    agents = [src for src, rel in pack_files() if rel.startswith("agents/")]
+    assert len(agents) == 5
+    for src in agents:
+        head = src.read_text().split("---")[1]
+        assert "name: " + src.stem in head and "description: " in head and "tools: " in head
+        tools = [t.strip() for t in re.search(r"^tools: (.*)$", head, re.MULTILINE).group(1).split(",")]
+        for tool in tools:
+            bash = re.fullmatch(r"Bash\((.+?):\*\)", tool)
+            ok = tool in _READ_ONLY or tool.startswith("mcp__codeintel__") or (bash and bash.group(1) in _READ_ONLY_BASH)
+            assert ok, f"{src.name}: {tool!r} is not a read-only tool"
 
 
 def test_setup_review_installs_the_pack_next_to_the_mcp_setup(tmp_path):
