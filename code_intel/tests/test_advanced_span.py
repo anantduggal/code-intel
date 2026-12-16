@@ -193,7 +193,7 @@ def test_cli_span_text_json_and_exit_codes(shop) -> None:
     from code_intel.cli import cli
 
     _INDEXES.clear()
-    _, repo, db = shop
+    _, _repo, db = shop
     runner = CliRunner()
     out = runner.invoke(cli, ["span", "orders.place", "--db", str(db)])
     assert out.exit_code == 0, out.output

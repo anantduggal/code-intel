@@ -453,4 +453,4 @@ def format_trace(result: TraceResult, *, token_budget: int = DEFAULT_TOKEN_BUDGE
     return budget.text()
 
 
-__all__ = ["TraceResult", "TracePath", "Hop", "trace", "find_paths", "format_trace", "describe_candidates"]
+__all__ = ["Hop", "TracePath", "TraceResult", "describe_candidates", "find_paths", "format_trace", "trace"]

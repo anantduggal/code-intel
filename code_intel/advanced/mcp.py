@@ -69,7 +69,7 @@ def enabled_advanced_tools(repo_path: str | Path | None = None, env: Mapping[str
 
 def register_advanced_tools(
     mcp: object,
-    adapter: "KuzuAdapter",
+    adapter: KuzuAdapter,
     repo_path: str | None = None,
     staleness_header: str = "",
     enabled: Iterable[str] | None = None,
@@ -80,7 +80,12 @@ def register_advanced_tools(
     registered: list[str] = []
 
     if "trace" in names:
-        from code_intel.advanced.trace import DEFAULT_MAX_HOPS, DEFAULT_MAX_PATHS, format_trace, trace as run_trace
+        from code_intel.advanced.trace import (
+            DEFAULT_MAX_HOPS,
+            DEFAULT_MAX_PATHS,
+            format_trace,
+        )
+        from code_intel.advanced.trace import trace as run_trace
 
         async def trace(
             source: str,

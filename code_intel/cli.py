@@ -560,10 +560,14 @@ def cli() -> None:
     pass
 
 
-# Advanced graph tools (trace, span, ...) register themselves: code_intel/advanced/cli.py
-from code_intel.advanced.cli import register_cli as _register_advanced_cli  # noqa: E402
+def _register_advanced_commands() -> None:
+    """Advanced graph tools (trace, span, ...) register themselves: code_intel/advanced/cli.py."""
+    from code_intel.advanced.cli import register_cli
 
-_register_advanced_cli(cli)
+    register_cli(cli)
+
+
+_register_advanced_commands()
 
 
 @cli.command()

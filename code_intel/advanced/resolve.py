@@ -15,6 +15,7 @@ before classes and other kinds, shorter paths first. Callers decide what to do w
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -101,6 +102,11 @@ def qualified_name(node_id: str, file_path: str | None, name: str) -> str:
     return name
 
 
+def _line(value: Any) -> int | None:
+    """A line number from a Kuzu INT64 column (None, or NaN from a pandas load, mean no line)."""
+    return int(value) if isinstance(value, (int, float)) and not math.isnan(value) else None
+
+
 def _row_to_info(row: list[Any]) -> NodeInfo:
     start, end = row[4], row[5]
     return NodeInfo(
@@ -108,8 +114,8 @@ def _row_to_info(row: list[Any]) -> NodeInfo:
         name=row[1] or "",
         kind=row[2] or "",
         file_path=row[3] or "",
-        start_line=int(start) if isinstance(start, (int, float)) and start == start else None,
-        end_line=int(end) if isinstance(end, (int, float)) and end == end else None,
+        start_line=_line(start),
+        end_line=_line(end),
         is_test=bool(row[6]),
     )
 

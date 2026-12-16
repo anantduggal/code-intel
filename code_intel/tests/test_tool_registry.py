@@ -64,7 +64,7 @@ def test_readme_documents_every_tool_and_no_others():
     text = README.read_text()
     section = text[text.index("## MCP server"):]
     section = section[: section.index("\n## ", 4)]
-    listed = set(re.findall(r"^\| `([a-z_]+)` \|", section, flags=re.M))
+    listed = set(re.findall(r"^\| `([a-z_]+)` \|", section, flags=re.MULTILINE))
     assert set(CORE_TOOLS) | (set(OPTIONAL_TOOLS) - set(ADVANCED_TOOLS)) <= listed <= set(CORE_TOOLS) | set(OPTIONAL_TOOLS)
 
 

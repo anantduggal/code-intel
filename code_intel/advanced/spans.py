@@ -389,8 +389,8 @@ def format_span(result: SpanResult, *, token_budget: int = DEFAULT_TOKEN_BUDGET)
         head = (f"\n{i}. {sym.qualified} [{sym.kind}] {sym.location}" if sym else f"\n{i}. (no symbol) {s.file_path}")
         name_note = f' as "{s.name}"' if s.name != result.query else ""
         bound = f", bound to `{s.binding}`" if s.binding else ""
-        lines = [head, f"   span at {s.file_path}:{s.line} ({s.form}{', dynamic name' if s.dynamic else ''}{bound})"
-                       f"{name_note}"]
+        dyn = ", dynamic name" if s.dynamic else ""
+        lines = [head, f"   span at {s.file_path}:{s.line} ({s.form}{dyn}{bound}){name_note}"]
         if sym and sym.kind != "File":
             if m.caller_count:
                 top = ", ".join(f"{c.qualified} [{c.location}]" for c in m.callers)
