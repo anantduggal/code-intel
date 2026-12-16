@@ -602,7 +602,7 @@ def why(
     t0 = time.perf_counter()
     res = resolve(adapter, symbol)
     result = WhyResult(query=symbol, resolution=res)
-    if not res.found or res.ambiguous and not res.best:
+    if not res.found or (res.ambiguous and not res.best):
         result.elapsed_ms = (time.perf_counter() - t0) * 1000
         return result
     node = res.best
