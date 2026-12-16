@@ -1,12 +1,7 @@
 """Resolve TypeScript imports into graph edges with confidence scoring.
 
-Two-pass architecture:
-1. Build workspace index (pnpm packages), per-package tsconfig indexes, SuffixIndex
-2. Resolve each File node's import metadata to edges
-
-Pipeline stage: takes a KnowledgeGraph with File + symbol nodes and a SymbolTable,
-resolves TS import specifiers to target files, and returns resolution results.
-Edge creation is handled by Plan 02; this module provides the resolution infrastructure.
+Ordinary imports use direct file probes. Only JSX and hook placeholders
+require a name search across the frontend graph.
 """
 
 from __future__ import annotations
@@ -17,14 +12,16 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import yaml
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge
+from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_files import frontend_files
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +84,7 @@ def resolve_ts_imports(
     """Resolve TS imports and create IMPORTS/CALLS/USES_TYPE edges.
 
     Three-pass architecture:
-    1. Build workspace index (pnpm packages), per-package tsconfig indexes, SuffixIndex
+    1. Load package and path-alias configuration
     2. Resolve each File node's import metadata to edges
     3. Patch ``__unresolved__`` targets from Phase 37
 
@@ -107,97 +104,69 @@ def resolve_ts_imports(
     workspace = _build_workspace_index(frontend_root)
     tsconfigs = _load_tsconfigs(frontend_root, workspace)
     LOADED[frontend_root.resolve()] = (workspace, tsconfigs)  # for the call tracer, which runs next
-    suffix_index = _build_suffix_index(graph)
 
-    logger.info(
-        "TS import resolver initialized: %d packages, %d tsconfigs, %d suffix entries",
-        len(workspace),
-        len(tsconfigs),
-        len(suffix_index),
-    )
+    logger.info("TS import resolver initialized: %d packages, %d tsconfigs", len(workspace), len(tsconfigs))
 
-    # Pass 2: Resolve imports and create edges
-    edges_created = 0
-    imports_seen: set[tuple[str, str]] = set()  # deduplicate File->File IMPORTS edges
+    before = graph.edge_count
+    for node in frontend_files(graph, changed_files):
+        if node.metadata and "imports" in node.metadata:
+            config = _find_tsconfig_for_file(node.file_path, tsconfigs)
+            _link_imports(graph, node, node.metadata["imports"], workspace, config, frontend_root)
+    logger.info("TS import resolver created %d edges", graph.edge_count - before)
 
-    for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.startswith("frontend/"):
-            continue
-        if changed_files is not None and node.file_path not in changed_files:
-            continue
-        if not node.metadata or "imports" not in node.metadata:
-            continue
-
-        # Determine which package this file belongs to for tsconfig lookup
-        tsconfig = _find_tsconfig_for_file(node.file_path, tsconfigs)
-
-        for import_entry in node.metadata["imports"]:
-            specifier = import_entry["source"]
-            import_level_type_only = import_entry.get("type_only", False)
-
-            # Skip third-party imports entirely
-            if _is_third_party(specifier, workspace):
-                continue
-
-            # Resolve the import specifier to a target file
-            target_file, confidence, resolution_method = _resolve_import_specifier(
-                specifier, node.file_path, tsconfig, workspace, suffix_index, graph, frontend_root,
-            )
-            if target_file is None:
-                continue
-
-            # Create file-level IMPORTS edge (deduplicated)
-            source_file_id = f"{node.file_path}:{Path(node.file_path).name}:File"
-            target_file_id = f"{target_file}:{Path(target_file).name}:File"
-            imports_key = (source_file_id, target_file_id)
-            if imports_key not in imports_seen:
-                imports_seen.add(imports_key)
-                graph.add_edge(Edge(
-                    source_id=source_file_id,
-                    target_id=target_file_id,
-                    type=EdgeType.IMPORTS,
-                    confidence=confidence,
-                    metadata={"resolution_method": resolution_method, "source_specifier": specifier},
-                ))
-                edges_created += 1
-
-            # Create symbol-level edges for each specifier
-            for spec in import_entry.get("specifiers", []):
-                spec_name = spec["name"]
-                is_type = spec.get("type_only", False) or import_level_type_only
-
-                # Look up target symbol in the graph
-                target_sym_id = _find_symbol_in_file(spec_name, target_file, graph)
-                if target_sym_id is None:
-                    continue
-
-                # Determine edge type
-                edge_type = EdgeType.USES_TYPE if is_type else EdgeType.CALLS
-
-                # Source: the importing File node (we don't know which specific symbol context)
-                graph.add_edge(Edge(
-                    source_id=source_file_id,
-                    target_id=target_sym_id,
-                    type=edge_type,
-                    confidence=confidence,
-                    metadata={
-                        "import_style": "named",
-                        "resolution_method": resolution_method,
-                        "source_specifier": specifier,
-                        **({"resolution_tier": "import_resolved"} if edge_type == EdgeType.CALLS else {}),
-                    },
-                ))
-                edges_created += 1
-
-    logger.info("TS import resolver created %d edges", edges_created)
-
-    # Pass 3: Patch __unresolved__ targets
-    resolved_count, total_count = _patch_unresolved_targets(graph, suffix_index)
+    resolved_count, total_count = _patch_unresolved_targets(graph)
     if total_count > 0:
         pct = (resolved_count / total_count) * 100
         logger.info("Resolved %d of %d unresolved targets (%.0f%%)", resolved_count, total_count, pct)
 
     return graph
+
+
+class _Specifier(TypedDict):
+    name: str
+    type_only: NotRequired[bool]
+
+
+class _Import(TypedDict):
+    source: str
+    type_only: NotRequired[bool]
+    specifiers: NotRequired[list[_Specifier]]
+
+
+def _link_imports(
+    graph: KnowledgeGraph,
+    node: Node,
+    imports: list[_Import],
+    workspace: dict[str, str],
+    config: TsconfigPaths | None,
+    root: Path,
+) -> None:
+    # One file-level edge per destination. Named specifiers in subsequent
+    # imports of the same module can still contribute new symbol edges.
+    seen: set[str] = set()
+    source = f"{node.file_path}:{Path(node.file_path).name}:File"
+    for item in imports:
+        specifier = item["source"]
+        if _is_third_party(specifier, workspace):
+            continue
+        target, confidence, method = _resolve_import_specifier(specifier, node.file_path, config, workspace, {}, graph, root)
+        if target is None:
+            continue
+        metadata = {"resolution_method": method, "source_specifier": specifier}
+        if target not in seen:
+            seen.add(target)
+            destination = f"{target}:{Path(target).name}:File"
+            graph.add_edge(Edge(source, destination, EdgeType.IMPORTS, confidence, metadata))
+        for spec in item.get("specifiers", []):
+            symbol = _find_symbol_in_file(spec["name"], target, graph)
+            if symbol is None:
+                continue
+            is_type = spec.get("type_only", False) or item.get("type_only", False)
+            kind = EdgeType.USES_TYPE if is_type else EdgeType.CALLS
+            details = {"import_style": "named", **metadata}
+            if not is_type:
+                details["resolution_tier"] = "import_resolved"
+            graph.add_edge(Edge(source, symbol, kind, confidence, details))
 
 
 # ---------------------------------------------------------------------------
@@ -870,36 +839,22 @@ def _build_name_index(graph: KnowledgeGraph) -> dict[str, list[str]]:
 
 def _patch_unresolved_targets(
     graph: KnowledgeGraph,
-    suffix_index: dict[str, list[str]],
+    suffix_index: dict[str, list[str]] | None = None,
 ) -> tuple[int, int]:
-    """Patch ``__unresolved__:{Name}`` edge targets to real node IDs.
+    """Return the number of placeholder edges resolved and the number examined."""
+    prefix = "__unresolved__:"
+    pending = [edge for edge in graph.iter_edges() if edge.target_id.startswith(prefix)]
+    if not pending:
+        return 0, 0
 
-    Scans all edges for targets starting with ``__unresolved__:``, extracts
-    the symbol name, and looks up matching nodes via the suffix index and
-    graph node probing.
-
-    Args:
-        graph: The knowledge graph to patch in-place.
-        suffix_index: Basename/stem -> file path index.
-
-    Returns:
-        Tuple of (resolved_count, total_unresolved_count).
-    """
-    # Pre-build name index for O(1) fallback lookups (replaces O(n) graph scan)
+    # Direct module imports probe file IDs and never need a symbol-name index.
+    # Only a parser placeholder justifies scanning the full frontend graph.
+    if suffix_index is None:
+        suffix_index = _build_suffix_index(graph)
     name_index = _build_name_index(graph)
-
     resolved = 0
-    total = 0
-
-    for edge in graph._edges:
-        if not edge.target_id.startswith("__unresolved__:"):
-            continue
-        total += 1
-
-        symbol_name = edge.target_id.removeprefix("__unresolved__:")
-
-        # Look up by symbol name in suffix index (stem matches file names)
-        # Then probe for symbol node within those files
+    for edge in pending:
+        symbol_name = edge.target_id.removeprefix(prefix)
         resolved_id = _resolve_symbol_by_name(symbol_name, suffix_index, name_index, graph)
         # The TS call tracer re-resolves these sites through the file's imports and drops a name match it disagrees
         # with (pipeline/languages/ts_calls.py).
@@ -910,7 +865,7 @@ def _patch_unresolved_targets(
         else:
             logger.debug("Unresolved target stays dangling: __unresolved__:%s", symbol_name)
 
-    return resolved, total
+    return resolved, len(pending)
 
 
 def _resolve_symbol_by_name(
