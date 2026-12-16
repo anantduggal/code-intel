@@ -158,6 +158,45 @@ def test_why_ignores_lines_a_formatter_added(shop):
     assert not [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
 
 
+def test_why_looks_past_a_formatter_to_the_commit_that_wrote_the_line(shop):
+    # The guard is written for a reason, then a formatter rewrites its line. Plain blame stops at the formatter,
+    # which says nothing; blame past it reaches the reason, and the evidence names the commit it looked past.
+    import subprocess
+
+    _change(shop, "shop/pricing.py", "    return round(value, 2)", "    value = value  or 0\n    return round(value, 2)")
+    subprocess.run(["git", "commit", "-q", "--amend", "-m", "Fix crash on None prices (#12)"], cwd=shop.path,
+                   check=True, capture_output=True)
+    _change(shop, "shop/pricing.py", "    value = value  or 0\n", "    value = value or 0\n")
+    subprocess.run(["git", "commit", "-q", "--amend", "-m", "style: run black"], cwd=shop.path, check=True,
+                   capture_output=True)
+    black = _sha(shop.path, "HEAD")
+    _change(shop, "shop/pricing.py", "    value = value or 0\n", "")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+    assert "#12" in f.title and "Fix crash on None prices" in f.title
+    assert f.evidence[0].fact == f"git blame: {f.facts['commit'][:8]}, past formatting {black[:8]}"
+    assert f.facts["past_formatting"] == [black]
+
+
+def test_why_skips_the_commits_in_git_blame_ignore_revs_and_survives_unknown_ones(shop):
+    # A project lists its formatter passes in .git-blame-ignore-revs; a sha this clone lacks must not break blame.
+    import subprocess
+
+    _change(shop, "shop/pricing.py", "    return round(value, 2)", "    value = value  or 0\n    return round(value, 2)")
+    subprocess.run(["git", "commit", "-q", "--amend", "-m", "Fix crash on None prices (#12)"], cwd=shop.path,
+                   check=True, capture_output=True)
+    _change(shop, "shop/pricing.py", "    value = value  or 0\n", "    value = value or 0\n")
+    subprocess.run(["git", "commit", "-q", "--amend", "-m", "Tidy pricing"], cwd=shop.path, check=True,
+                   capture_output=True)  # a reformat whose subject does not say so: only the file knows
+    tidy = _sha(shop.path, "HEAD")
+    (shop.path / ".git-blame-ignore-revs").write_text(f"# formatter passes\n{tidy}\n{'0' * 39}1  # not in this clone\n")
+    shop.commit("list the formatter pass")
+    _change(shop, "shop/pricing.py", "    value = value or 0\n", "")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [f] = [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+    assert "#12" in f.title
+
+
 # ── through the commands ─────────────────────────────────────────────────────
 
 
