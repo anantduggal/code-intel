@@ -405,9 +405,6 @@ def _resolve_relative(
     import_dir = str(Path(importing_file).parent)
     # Resolve the relative path
     resolved = str(Path(import_dir) / specifier)
-    # Normalize (handle ../): use PurePosixPath for consistent forward slashes
-    resolved = str(Path(resolved).resolve()) if ".." in specifier else resolved
-
     # For ../ paths, manually resolve relative to import_dir
     if ".." in specifier:
         parts = import_dir.split("/")

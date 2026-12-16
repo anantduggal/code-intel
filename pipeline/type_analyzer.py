@@ -62,6 +62,7 @@ def analyze_types(
 
     # Cache parsed files to avoid re-parsing the same file for multiple functions
     parsed_cache: dict[str, Any] = {}
+    definitions: dict[str, dict[tuple[str, int, int], Any]] = {}
     parser = Parser(PY_LANGUAGE)
 
     uses_type_count = 0
@@ -80,7 +81,9 @@ def analyze_types(
         if tree is None:
             continue
 
-        func_ast = _find_function_node(tree.root_node, node.name, node.start_line, node.end_line)
+        if node.file_path not in definitions:
+            definitions[node.file_path] = _index_functions(tree.root_node)
+        func_ast = definitions[node.file_path].get((node.name, node.start_line, node.end_line))
         if func_ast is None:
             continue
 
@@ -218,17 +221,9 @@ def _get_parsed_tree(
     return tree
 
 
-def _find_function_node(
-    root: Any,
-    func_name: str,
-    start_line: int,
-    end_line: int,
-) -> Any | None:
-    """Find a function/method definition in the AST by name and line range.
-
-    Walks the AST recursively, handles decorated definitions, and matches
-    by both name and line range for disambiguation.
-    """
+def _index_functions(root: Any) -> dict[tuple[str, int, int], Any]:
+    """Index the same top-level and class definitions in source order, once per file."""
+    result = {}
     for child in root.children:
         actual = child
         if child.type == "decorated_definition":
@@ -244,18 +239,15 @@ def _find_function_node(
             name = name_node.text.decode("utf-8", errors="replace")
             node_start = actual.start_point[0] + 1
             node_end = actual.end_point[0] + 1
-            if name == func_name and node_start == start_line and node_end == end_line:
-                return actual
+            result.setdefault((name, node_start, node_end), actual)
 
         elif actual.type == "class_definition":
             # Recurse into class body for methods
             body = actual.child_by_field_name("body")
             if body:
-                result = _find_function_node(body, func_name, start_line, end_line)
-                if result is not None:
-                    return result
-
-    return None
+                for key, function in _index_functions(body).items():
+                    result.setdefault(key, function)
+    return result
 
 
 # ---------------------------------------------------------------------------

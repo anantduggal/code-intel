@@ -10,7 +10,7 @@ dependencies = [
     "click>=8.0",
     # Graph database (KuzuDB is archived upstream: pin the last release; wheels exist for cp311-cp313 only)
     "kuzu==0.11.3",
-    "pandas>=2.0,<3.0",
+    "pyarrow>=24,<27",
     "numpy>=1.24,<2.1",
     # AST parsing
     "tree-sitter>=0.23",

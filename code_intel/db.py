@@ -4,19 +4,23 @@ import json
 import logging
 import os
 import random
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from code_intel.freshness.delta import StorageDelta
 
 import kuzu
-import pandas as pd
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, GraphDelta, Node
 
-# Maximum rows per COPY FROM batch — avoids KuzuDB segfaults on large DataFrames.
+logger = logging.getLogger(__name__)
+
+# Bound temporary Arrow buffers independently of the DELETE parameter limit.
+_COPY_ROWS = 1_000_000
 _BATCH_SIZE = 2000
 
 
@@ -73,6 +77,7 @@ class KuzuAdapter:
 
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = str(db_path)
+        self._patched = False
         self._db: kuzu.Database | None = None
         self._conn: kuzu.Connection | None = None
 
@@ -132,85 +137,70 @@ class KuzuAdapter:
         )
 
     def bulk_load(self, graph: KnowledgeGraph) -> None:
-        """Flush a KnowledgeGraph into KuzuDB via DataFrame COPY FROM.
+        """Load nodes before relations, skipping unresolved endpoints."""
+        self._copy_nodes(graph.nodes())
+        self._copy_edges(graph.iter_edges(), graph.node_ids())
 
-        Loads nodes and edges in batches of :data:`_BATCH_SIZE` to avoid
-        KuzuDB segfaults on large DataFrames.  Edges are deduplicated by
-        ``(source_id, target_id, type)``, keeping the highest confidence.
-        """
+    def _copy_nodes(self, nodes: list[Node]) -> None:
+        """Use typed Arrow arrays even when an entire column is null."""
+        import pyarrow as pa
+
         conn = self._get_conn()
-
-        # -- Nodes (batched) --
-        nodes = graph.nodes()
-        for i in range(0, len(nodes), _BATCH_SIZE):
-            node_batch = nodes[i : i + _BATCH_SIZE]
-            self._load_node_batch(conn, node_batch)
-
-        # -- Edges (deduplicate, filter dangling, then batch) --
-        edges = graph.edges()
-        if edges:
-            # Use graph's internal dict keys for O(1) membership check
-            node_ids = graph.node_ids()
-
-            deduped: dict[tuple[str, str, str], Edge] = {}
-            dangling_count = 0
-            for edge in edges:
-                # Skip edges with unresolved or missing targets/sources
-                if edge.source_id not in node_ids or edge.target_id not in node_ids:
-                    dangling_count += 1
-                    continue
-                key = (edge.source_id, edge.target_id, edge.type.value)
-                existing = deduped.get(key)
-                if existing is None or edge.confidence > existing.confidence:
-                    deduped[key] = edge
-
-            if dangling_count:
-                logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling_count)
-
-            deduped_edges = list(deduped.values())
-            for i in range(0, len(deduped_edges), _BATCH_SIZE):
-                edge_batch = deduped_edges[i : i + _BATCH_SIZE]
-                self._load_edge_batch(conn, edge_batch)
-
-    @staticmethod
-    def _load_node_batch(conn: kuzu.Connection, batch: list[Node]) -> None:
-        """COPY FROM a single batch of nodes."""
-        nodes_df = pd.DataFrame(  # noqa: F841 (referenced by name in COPY FROM)
-            {
+        for start in range(0, len(nodes), _COPY_ROWS):
+            batch = nodes[start:start + _COPY_ROWS]
+            metadata = [json.dumps(n.metadata) if n.metadata is not None else None for n in batch]
+            node_table = pa.table({
                 "id": [n.id for n in batch],
                 "name": [n.name for n in batch],
                 "kind": [n.kind.value for n in batch],
                 "file_path": [n.file_path for n in batch],
-                "start_line": [float(n.start_line) if n.start_line is not None else float("nan") for n in batch],
-                "end_line": [float(n.end_line) if n.end_line is not None else float("nan") for n in batch],
-                "docstring": [n.docstring for n in batch],
-                "size_bytes": [float(n.size_bytes) if n.size_bytes is not None else float("nan") for n in batch],
-                "line_count": [float(n.line_count) if n.line_count is not None else float("nan") for n in batch],
-                "qualified_name": [n.qualified_name for n in batch],
-                "decorators": [json.dumps(n.decorators) if n.decorators is not None else None for n in batch],
-                "parameters": [n.parameters for n in batch],
-                "is_async": [n.is_async for n in batch],
-                "is_test": [n.is_test for n in batch],
-                "source": [n.source for n in batch],
-                "repo": [_derive_repo(n.id, n.kind.value, json.dumps(n.metadata) if n.metadata else None) for n in batch],
-                "metadata": [json.dumps(n.metadata) if n.metadata is not None else None for n in batch],
-            }
-        )
-        conn.execute("COPY CodeNode FROM nodes_df")
+                "start_line": pa.array([n.start_line for n in batch], pa.int64()),
+                "end_line": pa.array([n.end_line for n in batch], pa.int64()),
+                "docstring": pa.array([n.docstring for n in batch], pa.string()),
+                "size_bytes": pa.array([n.size_bytes for n in batch], pa.int64()),
+                "line_count": pa.array([n.line_count for n in batch], pa.int64()),
+                "qualified_name": pa.array([n.qualified_name for n in batch], pa.string()),
+                "decorators": pa.array([json.dumps(n.decorators) if n.decorators is not None else None
+                                        for n in batch], pa.string()),
+                "parameters": pa.array([n.parameters for n in batch], pa.string()),
+                "is_async": pa.array([n.is_async for n in batch], pa.bool_()),
+                "is_test": pa.array([n.is_test for n in batch], pa.bool_()),
+                "source": pa.array([n.source for n in batch], pa.string()),
+                "repo": [_derive_repo(n.id, n.kind.value, meta) for n, meta in zip(batch, metadata)],
+                "metadata": pa.array(metadata, pa.string()),
+            })
+            conn.execute("COPY CodeNode FROM node_table")
 
-    @staticmethod
-    def _load_edge_batch(conn: kuzu.Connection, batch: list[Edge]) -> None:
-        """COPY FROM a single batch of edges."""
-        edges_df = pd.DataFrame(  # noqa: F841 (referenced by name in COPY FROM)
-            {
+    def _copy_edges(self, edges: Iterable[Edge], node_ids: set[str]) -> int:
+        """Keep the highest-confidence edge per triple, first on ties."""
+        import pyarrow as pa
+
+        best: dict[tuple[str, str, EdgeType], Edge] = {}
+        dangling = 0
+        for edge in edges:
+            if edge.source_id not in node_ids or edge.target_id not in node_ids:
+                dangling += 1
+                continue
+            key = (edge.source_id, edge.target_id, edge.type)
+            previous = best.get(key)
+            if previous is None or edge.confidence > previous.confidence:
+                best[key] = edge
+        if dangling:
+            logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
+
+        conn = self._get_conn()
+        unique = list(best.values())
+        for start in range(0, len(unique), _COPY_ROWS):
+            batch = unique[start:start + _COPY_ROWS]
+            edge_table = pa.table({
                 "from": [e.source_id for e in batch],
                 "to": [e.target_id for e in batch],
                 "type": [e.type.value for e in batch],
-                "confidence": [e.confidence for e in batch],
+                "confidence": pa.array([e.confidence for e in batch], pa.float64()),
                 "metadata": [json.dumps(e.metadata) for e in batch],
-            }
-        )
-        conn.execute("COPY CodeRelation FROM edges_df")
+            })
+            conn.execute("COPY CodeRelation FROM edge_table")
+        return len(unique)
 
     def drop_and_recreate(self) -> None:
         """Drop all tables and recreate the schema.
@@ -282,18 +272,91 @@ class KuzuAdapter:
             conn.execute("ROLLBACK")
             raise
 
+    def apply_delta(self, graph: KnowledgeGraph, delta: StorageDelta | None) -> None:
+        """Patch a private DB copy seeded from the same normalized base as delta.
+
+        Replacing nodes drops unchanged relationships. Restore each incident edge
+        from the final graph. Plain DELETE handles changes between stable nodes.
+        For broad reanalysis a bulk replacement costs less than many deletes.
+        A failed write must discard staging, never publish partial results.
+        """
+        if self._patched:
+            raise RuntimeError("Open a new private database for each revision")
+        if delta is None or delta.full:
+            self.drop_and_recreate()
+            self.bulk_load(graph)
+            return
+
+        if delta.files_changed:
+            file_count = sum(n.kind == NodeKind.FILE for n in graph.iter_nodes())
+            if len(delta.files_changed) * 20 > file_count:
+                self.drop_and_recreate()
+                self.bulk_load(graph)
+                return
+        upserts = {n.id for n in delta.nodes_upsert}
+        remove = upserts.union(delta.nodes_delete)
+        # Kuzu 0.11.3 overcounts relationships after detaching a self-loop.
+        # Broad updates are also cheaper as bulk replacements.
+        if len(remove) > max(100, graph.node_count // 20) or (remove and self.query(
+            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
+            "WHERE a.id IN $ids AND a.id = b.id RETURN a.id LIMIT 1", {"ids": list(remove)}
+        )):
+            self.drop_and_recreate()
+            self.bulk_load(graph)
+            return
+        if not remove and not delta.edges_upsert and not delta.edges_delete:
+            return
+        self._patched = True
+        if remove:
+            # DETACH can double count edges between removed nodes, even without
+            # a self-loop. Delete each relationship once before removing nodes.
+            ids = {"ids": list(remove)}
+            self.query(
+                "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
+                "WHERE a.id IN $ids OR b.id IN $ids DELETE r", ids,
+            )
+            self.query("MATCH (n:CodeNode) WHERE n.id IN $ids DELETE n", ids)
+
+        # An edge can change confidence or metadata without changing its key.
+        edges = {(e.source_id, e.target_id, e.type.value): e for e in delta.edges_upsert}
+        unlink = [{"src": a, "dst": b, "kind": kind}
+                  for a, b, kind in set(delta.edges_delete).union(edges)
+                  if a not in remove and b not in remove]
+        for offset in range(0, len(unlink), _BATCH_SIZE):
+            self.query(
+                "UNWIND $rows AS item MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
+                "WHERE a.id = item.src AND b.id = item.dst AND r.type = item.kind DELETE r",
+                {"rows": unlink[offset:offset + _BATCH_SIZE]},
+            )
+        if upserts:
+            self._copy_nodes(list(delta.nodes_upsert))
+            for edge in graph.iter_edges():
+                if edge.source_id in upserts or edge.target_id in upserts:
+                    key = edge.source_id, edge.target_id, edge.type.value
+                    if key not in edges or edges[key].confidence < edge.confidence:
+                        edges[key] = edge
+        if edges:
+            self._copy_edges(edges.values(), graph.node_ids())
+
+        # The writer receives a normalized graph. Never publish a revision with
+        # counters that disagree with its logical rows (Kuzu 0.11.3).
+        if self.query("MATCH ()-[r:CodeRelation]->() RETURN count(r)") != [[graph.edge_count]]:
+            logger.warning("Relationship count drifted during delta write. Replacing the staged tables.")
+            self.drop_and_recreate()
+            self.bulk_load(graph)
+
     def delta_load(self, delta: GraphDelta, graph: KnowledgeGraph) -> None:
         """Apply a GraphDelta to KuzuDB via batch DELETE, COPY FROM, and UNWIND SET.
 
         Orchestrates 4 steps:
         1. DETACH DELETE removed nodes (cascades to connected edges)
-        2. COPY FROM added nodes (reuses _load_node_batch)
-        3. COPY FROM added edges (dedup + dangling filter, reuses _load_edge_batch)
+        2. COPY FROM added nodes (reuses _copy_nodes)
+        3. COPY FROM added edges (dedup + dangling filter, reuses _copy_edges)
         4. UNWIND SET for metadata-only modifications
 
         Args:
             delta: The structural diff to apply.
-            graph: The new (target) graph state, used for node_ids membership checks.
+            graph: Target graph, retained for compatibility with existing callers.
         """
         import time
 
@@ -312,67 +375,17 @@ class KuzuAdapter:
         t1 = time.time()
         logger.info("Delta step 1 (DETACH DELETE %d nodes): %.1fs", len(delta.removed_node_ids), t1 - t0)
 
-        # Step 2: COPY FROM for added nodes (reuse _load_node_batch)
-        if delta.added_nodes:
-            for i in range(0, len(delta.added_nodes), _BATCH_SIZE):
-                batch = delta.added_nodes[i : i + _BATCH_SIZE]
-                self._load_node_batch(conn, batch)
-
+        self._copy_nodes(delta.added_nodes)
         t2 = time.time()
         logger.info("Delta step 2 (COPY FROM %d nodes): %.1fs", len(delta.added_nodes), t2 - t1)
 
-        # Step 3: COPY FROM for added edges (dedup + dangling filter, then _load_edge_batch)
-        # Use KuzuDB's actual node IDs for dangling filter, not in-memory graph.
-        # The in-memory graph may contain nodes that were never persisted to KuzuDB
-        # (e.g., Folder nodes from walk_repo that were filtered during incremental re-walk).
-        deduped_edges: list[Edge] = []
+        # Incremental walks can contain folders that were never persisted.
+        added_count = 0
         if delta.added_edges:
-            kuzu_node_ids: set[str] = set()
-            t_q = time.time()
-            result = conn.execute("MATCH (n:CodeNode) RETURN n.id")
-            for row in result.get_all():
-                kuzu_node_ids.add(row[0])
-            logger.info("Delta step 3a (KuzuDB node ID query, %d nodes): %.1fs", len(kuzu_node_ids), time.time() - t_q)
-
-            graph_node_ids = graph.node_ids()
-            dangling_count = 0
-            deduped: dict[tuple[str, str, str], Edge] = {}
-            for edge in delta.added_edges:
-                if edge.source_id not in kuzu_node_ids or edge.target_id not in kuzu_node_ids:
-                    dangling_count += 1
-                    # Log details for first few dangling edges to aid debugging
-                    if dangling_count <= 5:
-                        in_graph_src = edge.source_id in graph_node_ids
-                        in_graph_tgt = edge.target_id in graph_node_ids
-                        in_kuzu_src = edge.source_id in kuzu_node_ids
-                        in_kuzu_tgt = edge.target_id in kuzu_node_ids
-                        logger.warning(
-                            "Delta dangling edge: %s -> %s (%s) | "
-                            "src in_graph=%s in_kuzu=%s | tgt in_graph=%s in_kuzu=%s",
-                            edge.source_id[:60],
-                            edge.target_id[:60],
-                            edge.type.value,
-                            in_graph_src,
-                            in_kuzu_src,
-                            in_graph_tgt,
-                            in_kuzu_tgt,
-                        )
-                    continue
-                key = (edge.source_id, edge.target_id, edge.type.value)
-                existing = deduped.get(key)
-                if existing is None or edge.confidence > existing.confidence:
-                    deduped[key] = edge
-
-            if dangling_count:
-                logger.warning("Delta: filtered %d dangling edges (in-memory but not in KuzuDB)", dangling_count)
-
-            deduped_edges = list(deduped.values())
-            for i in range(0, len(deduped_edges), _BATCH_SIZE):
-                batch = deduped_edges[i : i + _BATCH_SIZE]
-                self._load_edge_batch(conn, batch)
-
+            stored_ids = {row[0] for row in self.query("MATCH (n:CodeNode) RETURN n.id")}
+            added_count = self._copy_edges(delta.added_edges, stored_ids)
         t3 = time.time()
-        logger.info("Delta step 3 (COPY FROM %d edges, %d dangling filtered): %.1fs", len(deduped_edges), dangling_count if delta.added_edges else 0, t3 - t2)
+        logger.info("Delta step 3 (COPY FROM %d edges): %.1fs", added_count, t3 - t2)
 
         # Step 4: Batch SET for metadata-only modifications (UNWIND per D-13)
         if delta.modified_nodes:
@@ -391,7 +404,7 @@ class KuzuAdapter:
             len(delta.removed_node_ids),
             len(delta.added_nodes),
             len(delta.modified_nodes),
-            len(deduped_edges),
+            added_count,
         )
 
     def _sanity_check(self, graph: KnowledgeGraph) -> bool:

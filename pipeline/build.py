@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from code_intel.graph import KnowledgeGraph
+from code_intel.profiling import stage
 from pipeline.languages import PHASES, LanguagePlugin, RepoCtx
 from pipeline.symbol_table import SymbolTable
 
@@ -81,6 +82,7 @@ def build_languages(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
     graph = KnowledgeGraph()
     symtab = SymbolTable()
     result = LanguageBuild(graph, symtab)
+    stage("walk")
     for plan in plans:
         if plan.full_walk:
             _merge(graph, walk_root(plan))
@@ -90,6 +92,7 @@ def build_languages(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
                 if part is not None:
                     _merge(graph, part)
     for phase in PHASES:
+        stage(phase)
         for plan in plans:
             for plugin in plan.plugins:
                 graph = getattr(plugin, phase)(graph, symtab, plan.ctx)

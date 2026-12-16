@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from code_intel.extras import require
+from code_intel.extras import MissingExtraError, has_extra, require
 
 if TYPE_CHECKING:
     from google import genai
@@ -41,14 +41,16 @@ MAX_WORKERS = 8
 
 def _init_genai_client() -> genai.Client:
     """Initialize the Google Gemini client from environment credentials."""
-    genai = require("embeddings", "google.genai")
-    service_account = require("embeddings", "google.oauth2.service_account")
     creds_json = os.environ.get("GCP_CREDENTIALS_JSON") or os.environ.get("GOOGLE_CREDENTIALS_JSON")
     if not creds_json:
+        if not has_extra("embeddings"):
+            raise MissingExtraError("embeddings", "google.genai")
         raise ValueError(
             "GCP_CREDENTIALS_JSON or GOOGLE_CREDENTIALS_JSON environment variable is required for embeddings. Please ensure Secrets is properly configured."
         )
 
+    genai = require("embeddings", "google.genai")
+    service_account = require("embeddings", "google.oauth2.service_account")
     try:
         creds_data = json.loads(creds_json)
         creds = service_account.Credentials.from_service_account_info(creds_data, scopes=["https://www.googleapis.com/auth/cloud-platform"])

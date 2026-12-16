@@ -17,6 +17,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -64,9 +65,9 @@ from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
 from search.build import BODY_INDEX_FILE, load_source_roots
-from search.engine import SearchEngine, load_search_engine
+from search.engine import SearchEngine, load_search_engine, looks_like_identifier
 from search.hybrid import SearchResult
-from search.literal import LiteralIndex
+from search.literal import LiteralIndex, looks_like_literal
 from search.symbols import load_symbol_index
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,10 @@ def register_tools(
         repo_path: Path to the git repository root (for staleness detection).
         db_path: Path to the KuzuDB database directory (for index loading).
     """
+    if db_path:
+        from code_intel.mcp.hubs import load_hubs
+
+        adapter.impact_hubs, adapter.process_names = load_hubs(db_path.parent)
     # -- Compute staleness once (cached as closure variable) --
     staleness_header = ""
     if repo_path and db_path:
@@ -194,6 +199,7 @@ def register_tools(
     # -- One search engine: exact-name pinning + BM25 (+ semantic when embeddings are available) --
     embeddings_available = embedding_index is not None and genai_client is not None
     search_engine: SearchEngine | None = None
+    roots = load_source_roots(db_path.parent, repo_path) if db_path else {}
     if bm25_index is not None:
         semantic = None
         if embeddings_available and embedding_index is not None and cached_embed is not None:
@@ -210,7 +216,6 @@ def register_tools(
             except Exception:
                 logger.warning("Failed to load body index from %s", body_path, exc_info=True)
         symbols = load_symbol_index(db_path.parent) if db_path else None
-        roots = load_source_roots(db_path.parent, repo_path) if db_path else {}
         search_engine = SearchEngine(
             meta=bm25_index,
             text_reprs=text_reprs,
@@ -220,6 +225,26 @@ def register_tools(
             literal=LiteralIndex(symbols, roots) if symbols is not None and roots else None,
         )
         logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
+
+    # This closure, the adapter and both indexes belong to one server revision.
+    # Replacing the revision retires the cache. Never cache live literal searches
+    # or provider results, which can change independently of the graph.
+    @lru_cache(maxsize=256)
+    def identifier_results(text: str, limit: int, tests: bool, kinds: tuple[str, ...], scope: str | None):
+        assert search_engine is not None
+        return search_engine.search(text, top_k=limit, mode="bm25", include_tests=tests, kinds=kinds, scope=scope)
+
+    def ranked(text, mode, limit, tests, kinds, scope):
+        assert search_engine is not None
+        # A compound identifier absent from the symbol table can fall back
+        # to live source, even if it doesn't look like a literal.
+        if (mode == "bm25" and 0 < limit <= 50 and len(text) <= 256
+                and len(kinds or ()) <= 32 and sum(map(len, kinds or ())) <= 256
+                and (scope is None or len(scope) <= 32) and not looks_like_literal(text)
+                and (search_engine.literal is None or not looks_like_identifier(text)
+                     or (search_engine.symbols and search_engine.symbols.exact(text)))):
+            return identifier_results(text, limit, tests, tuple(kinds or ()), scope)
+        return search_engine.search(text, top_k=limit, mode=mode, include_tests=tests, kinds=kinds, scope=scope)
 
     @mcp.tool()
     async def query(
@@ -263,20 +288,15 @@ def register_tools(
             return staleness_header + error
 
         assert search_engine is not None
+        filter_scope = scope if search_engine.can_filter else None
         try:
-            results = search_engine.search(
-                query,
-                top_k=top_k,
-                mode=effective_mode,
-                include_tests=include_tests,
-                kinds=kinds,
-                scope=scope if search_engine.can_filter else None,
-            )
+            results = ranked(query, effective_mode, top_k, include_tests, kinds, filter_scope)
         except ValueError as exc:
             return staleness_header + str(exc)
 
         # Optional process grouping via Cypher
-        process_groups = _build_process_groups(results, adapter)
+        needs_groups = include_hints or bool({"all", "process_groups"}.intersection(include or ()))
+        process_groups = _build_process_groups(results, adapter) if needs_groups else None
 
         # Build warning prefix if fallback
         warning = _HYBRID_FALLBACK_WARNING if fallback else ""
@@ -296,7 +316,7 @@ def register_tools(
             return tool_error(Status.NO_INDEX, "Search index not available. Run `code-intel build` first.")
         mode = "hybrid" if embeddings_available else "bm25"
         try:
-            results = search_engine.search(query, top_k=10, mode=mode, kinds=kinds)
+            results = ranked(query, mode, 10, True, kinds, None)
         except ValueError as exc:
             return tool_error(Status.BAD_INPUT, str(exc))
         return format_query_results(
@@ -325,7 +345,8 @@ def register_tools(
         if r.node_id is None:
             return _unresolved(r)
         return r.message + format_context(
-            r.node_id, adapter, staleness_header, include_hints=False, include=include or ["callers", "callees"]
+            r.node_id, adapter, staleness_header, include_hints=False, include=include or ["callers", "callees"],
+            source_roots=roots,
         )
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
@@ -500,17 +521,21 @@ def _build_process_groups(
     node_ids = [r.node_id for r in results]
     result_map = {r.node_id: r for r in results}
 
-    # Query STEP_IN_PROCESS edges for all result node_ids
-    try:
-        rows = adapter.query(
-            "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) "
-            "WHERE r.type = 'STEP_IN_PROCESS' AND sym.id IN $node_ids "
-            "RETURN sym.id, proc.name",
-            {"node_ids": node_ids},
-        )
-    except Exception:
-        logger.warning("Process grouping query failed", exc_info=True)
-        return None
+    names = getattr(adapter, "process_names", None)
+    if isinstance(names, dict):
+        rows = [(node_id, name) for node_id in node_ids for name in names.get(node_id, ())]
+    else:
+        # Query STEP_IN_PROCESS edges for all result node_ids
+        try:
+            rows = adapter.query(
+                "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) "
+                "WHERE r.type = 'STEP_IN_PROCESS' AND sym.id IN $node_ids "
+                "RETURN sym.id, proc.name",
+                {"node_ids": node_ids},
+            )
+        except Exception:
+            logger.warning("Process grouping query failed", exc_info=True)
+            return None
 
     if not rows:
         return None

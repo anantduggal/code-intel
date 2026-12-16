@@ -6,10 +6,14 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from code_intel.freshness.delta import StorageDelta
 
 from code_intel.graph import KnowledgeGraph
 from search.bm25 import build_bm25_index
+from search.segments import write_segments
 from search.symbols import SYMBOLS_FILE, SymbolIndex
 from search.text_repr import generate_body_representations
 from search.tokenizer import TOKENIZER_VERSION
@@ -39,6 +43,7 @@ def write_search_indexes(
     text_reprs: dict[str, str],
     build_bm25: Callable[[dict[str, str]], Any] = build_bm25_index,
     source_roots: dict[str, Path] | None = None,
+    delta: StorageDelta | None = None,
 ) -> None:
     """Write the lexical search artifacts for ``graph``.
 
@@ -46,22 +51,40 @@ def write_search_indexes(
     - ``text_representations.json``: those representations (result snippets).
     - ``symbols.json``: identity, location and filter fields for every node, plus exact-name lookup.
     - ``bm25_body.json`` (when ``source_roots`` is given): BM25 over body records -- graph header + metadata + source.
-      Rebuilt in full on every build, because a header lists callers that other files' changes can alter.
+      Dirty IDs include neighboring callers and callees whose headers changed.
     - ``search_manifest.json``: where the source lives (for the literal retriever at query time).
     - ``names.json``: definition name -> count, the agent hook's cheap "is this a symbol?" gate.
 
     The embedding index is built separately because it needs an embedding provider.  ``build_bm25`` is injectable so
     callers (and their tests) control how the keyword indexes are built.
     """
+    from code_intel.mcp.hubs import save_hubs
+
     output_dir = Path(output_dir)
-    build_bm25(text_reprs).save(output_dir / "bm25_index.json")
+    save_hubs(graph, output_dir)
+
+    def write_index(filename: str, render=None) -> None:
+        if build_bm25 is not build_bm25_index:
+            build_bm25(render(None) if render else text_reprs).save(output_dir / filename)
+            return
+        incremental = delta is not None and not delta.full
+        count = write_segments(
+            output_dir / filename, text_reprs, incremental=incremental,
+            dirty=delta.search_dirty if incremental else None, render=render,
+        )
+        logger.info("%s: indexed %d of %d documents", filename, count, len(text_reprs))
+
+    write_index("bm25_index.json")
     with open(output_dir / "text_representations.json", "w") as f:
         json.dump(text_reprs, f)
     symbols = SymbolIndex.from_graph(graph)
     symbols.save(output_dir / SYMBOLS_FILE)
     (output_dir / NAMES_FILE).write_text(json.dumps({"format": 1, "names": symbols.name_counts()}))
     if source_roots:
-        build_bm25(generate_body_representations(graph, source_roots)).save(output_dir / BODY_INDEX_FILE)
+        def render_body(only):
+            return generate_body_representations(graph, source_roots, metadata=text_reprs, only=only)
+
+        write_index(BODY_INDEX_FILE, render_body)
     manifest = {
         "format": _MANIFEST_FORMAT,
         "tokenizer": TOKENIZER_VERSION,

@@ -38,6 +38,19 @@ DEFAULT_NAMES: frozenset[str] = frozenset(
 )
 
 
+def count_lines(path: Path) -> int:
+    """Match universal newlines, including mixed CR, LF and CRLF across chunks."""
+    total = 0
+    last = b""
+    with path.open("rb") as stream:
+        while data := stream.read(256 * 1024):
+            total += data.count(b"\n") + data.count(b"\r") - data.count(b"\r\n")
+            if last == b"\r" and data.startswith(b"\n"):
+                total -= 1
+            last = data[-1:]
+    return total + int(last not in (b"", b"\n", b"\r"))
+
+
 def walk_repo(
     repo_path: Path,
     extensions: frozenset[str] | None = None,
@@ -112,7 +125,7 @@ def walk_repo(
         stat = abs_path.stat()
         size_bytes = stat.st_size
         try:
-            line_count = sum(1 for _ in abs_path.open(errors="replace"))
+            line_count = count_lines(abs_path)
         except OSError:
             line_count = 0
         graph.add_node(

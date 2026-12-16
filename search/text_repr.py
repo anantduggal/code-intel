@@ -266,7 +266,10 @@ def resolve_source_path(file_path: str, source_roots: dict[str, Path]) -> Path |
     return None
 
 
-def generate_body_representations(graph: KnowledgeGraph, source_roots: dict[str, Path]) -> dict[str, str]:
+def generate_body_representations(
+    graph: KnowledgeGraph, source_roots: dict[str, Path], *,
+    metadata: dict[str, str] | None = None, only: set[str] | None = None,
+) -> dict[str, str]:
     """Searchable records that add context and source to each symbol, for a second BM25 index.
 
     A record is a header built from the graph (file, enclosing class, signature, top callers and callees,
@@ -279,11 +282,13 @@ def generate_body_representations(graph: KnowledgeGraph, source_roots: dict[str,
     """
     from code_intel.constants import EdgeType
 
-    meta = generate_text_representations(graph)
+    meta = generate_text_representations(graph) if metadata is None else metadata
     callers: dict[str, list[tuple[float, str]]] = {}
     callees: dict[str, list[tuple[float, str]]] = {}
     community: dict[str, str] = {}
     for edge in graph.iter_edges():
+        if only is not None and edge.source_id not in only and edge.target_id not in only:
+            continue
         if edge.type == EdgeType.CALLS and edge.confidence >= _HEADER_MIN_CONFIDENCE:
             callees.setdefault(edge.source_id, []).append((edge.confidence, edge.target_id))
             callers.setdefault(edge.target_id, []).append((edge.confidence, edge.source_id))
@@ -317,6 +322,8 @@ def generate_body_representations(graph: KnowledgeGraph, source_roots: dict[str,
                 lines_cache[node.file_path] = []
         lines = lines_cache[node.file_path]
         skip = method_spans.get(node.id, []) if node.kind == NodeKind.CLASS else []
+        if not skip and node.start_line > 0:
+            return "\n".join(lines[node.start_line - 1:node.end_line])[:BODY_MAX_CHARS]
         kept = [
             lines[i - 1]
             for i in range(node.start_line, min(node.end_line, len(lines)) + 1)
@@ -326,6 +333,8 @@ def generate_body_representations(graph: KnowledgeGraph, source_roots: dict[str,
 
     result: dict[str, str] = {}
     for node_id, text in meta.items():
+        if only is not None and node_id not in only:
+            continue
         node = graph.get_node(node_id)
         if node is None or node.kind not in BODY_KINDS:
             result[node_id] = text

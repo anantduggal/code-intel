@@ -16,7 +16,7 @@ import json
 import logging
 import re
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 from code_intel.constants import NodeKind
@@ -114,7 +114,11 @@ class SymbolIndex:
         return cls(entries)
 
     def save(self, path: str | Path) -> None:
-        data = {"format": _FORMAT, "entries": [list(asdict(e).values()) for e in self.entries.values()]}
+        # SymbolEntry is flat. Preserve field order without recursive copies.
+        from operator import attrgetter
+
+        row = attrgetter(*(f.name for f in fields(SymbolEntry)))
+        data = {"format": _FORMAT, "entries": [row(e) for e in self.entries.values()]}
         Path(path).write_text(json.dumps(data))
         logger.info("Saved symbol index (%d entries) to %s", len(self.entries), path)
 

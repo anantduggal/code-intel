@@ -34,6 +34,7 @@ import uvicorn
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.explorer.app import create_serve_app
 from code_intel.graph import KnowledgeGraph
+from code_intel.profiling import full_fallback, profile_build, stage
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
@@ -221,6 +222,7 @@ def _try_incremental_build(
     from code_intel.db import KuzuAdapter
 
     # Step 1: Load manifest (D-17)
+    stage("read_cache")
     manifest = BuildManifest.load(output_dir)
     if manifest is None:
         _log("No manifest found -- falling back to full build")
@@ -258,6 +260,7 @@ def _try_incremental_build(
     graph, symbol_table = KnowledgeGraph.deserialize(pickle_path)
 
     # Step 4: Compute changed file sets
+    stage("git_diff")
     be_head = _git_rev_parse(repo_path)
     be_changes = compute_changed_files(repo_path, manifest.be_commit_sha, be_head, scan.source_predicate("be", _is_python_source))
     other = _changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan)
@@ -318,9 +321,11 @@ def _try_incremental_build(
     )
 
     # Step 9: Save old graph for later diff
+    stage("snapshot")
     old_graph = copy.deepcopy(graph)
 
     # Definition names the previous build saw in changed files (for the name-keyed cascade).
+    stage("cascade")
     old_def_names = graph_definition_names(graph, be_changed_paths)
     tracked_py = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.endswith(".py")}
 
@@ -366,6 +371,7 @@ def _try_incremental_build(
     all_py_reprocess = (be_changed_paths | {f for f in cascade_files if f.endswith(".py")}) - be_gone_paths
     if run_py_stages:
         _log("Re-walking and re-parsing changed Python files...")
+        stage("walk")
         fresh_walk = walk_repo(repo_path, **scan.walk_kwargs("be", repo_path))
         for node in fresh_walk.iter_nodes():
             if node.file_path in be_changed_paths:
@@ -373,6 +379,7 @@ def _try_incremental_build(
         # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
         sync_stats = sync_file_structure(graph, fresh_walk, in_scope=_in_backend_tree)
         _log(f"File structure synced: {sync_stats}")
+        stage("parse")
         graph, new_st = parse_repo(graph, repo_path, changed_files=all_py_reprocess)
         for qname, node in new_st.items():
             symbol_table.add(node)
@@ -384,6 +391,7 @@ def _try_incremental_build(
     }
     if run_ts_stages and frontend_root:
         _log("Re-walking and re-parsing changed TypeScript files...")
+        stage("walk")
         ts_walk = walk_ts_repo(frontend_root, subdirs=None, **scan.walk_kwargs("fe", frontend_root))
         for node in ts_walk.iter_nodes():
             if node.file_path in fe_changed_paths:
@@ -395,6 +403,7 @@ def _try_incremental_build(
                 if (node := graph.get_node(nid)) is not None
             ):
                 graph.add_edge(edge)
+        stage("parse")
         graph, ts_st = parse_ts_repo(graph, frontend_root, changed_files=all_ts_reprocess)
         for qname, node in ts_st.items():
             symbol_table.add(node)
@@ -402,42 +411,55 @@ def _try_incremental_build(
     # Step 16: Re-resolve imports/calls scoped to changed + cascade files
     if run_py_stages:
         _log("Re-resolving Python imports and calls...")
+        stage("resolve_imports")
         graph = resolve_imports(graph, symbol_table, repo_path, changed_files=all_py_reprocess)
+        stage("trace_calls")
         graph = trace_calls(graph, symbol_table, repo_path, changed_files=all_py_reprocess)
         graph = collect_name_reads(graph, repo_path, changed_files=all_py_reprocess)
     if run_ts_stages and frontend_root:
         _log("Re-resolving TypeScript imports...")
+        stage("resolve_imports")
         graph = resolve_ts_imports(graph, symbol_table, frontend_root, changed_files=all_ts_reprocess)
 
     # Step 17: Scoped analysis stages — only run when files changed (Bug 1 fix)
     if total_changed > 0:
         if run_ts_stages and frontend_root:
             _log("Re-detecting feature flags and API clients...")
+            stage("flags")
             graph = detect_feature_flags(graph, frontend_root, repo_path)
+            stage("api_clients")
             graph = map_api_clients(graph, frontend_root)
         _log("Re-detecting entry points...")
+        stage("entry_points")
         graph = detect_entry_points(graph, repo_path, changed_files=all_changed_paths)
 
         _log("Running scoped analysis stages...")
         # Cascade files lost all their outgoing edges above (remove_edges_for_sources), so
         # heritage and type edges must be rebuilt for them too, not only for changed files.
         reanalyze = all_changed_paths | cascade_files
+        stage("heritage")
         graph = analyze_heritage(graph, symbol_table, repo_path, changed_files=reanalyze)
+        stage("types")
         graph = analyze_types(graph, symbol_table, repo_path, changed_files=reanalyze)
         # Cascade files lost their outgoing COUPLED_WITH edges with the rest. Drop every coupling
         # edge touching changed or cascade files and recompute exactly that set, once per pair.
         graph.remove_edges_touching_files(EdgeType.COUPLED_WITH, reanalyze)
+        stage("coupling")
         graph = detect_coupling(graph, repo_path, changed_files=reanalyze)
 
     # Step 18: Preliminary edge delta for smart-skip decision
+    stage("delta")
     prelim_delta = graph.diff(old_graph, changed_files=all_changed_paths)
     _log(f"Edge delta: {prelim_delta.edge_delta_count}, entry point changed: {prelim_delta.entry_point_changed}")
 
     # Step 19: Smart-skip global stages (D-18)
     if prelim_delta.edge_delta_count > INCREMENTAL_EDGE_DELTA_THRESHOLD or prelim_delta.entry_point_changed:
         _log("Running graph-global stages (edge delta exceeds threshold or entry points changed)...")
+        stage("communities")
         graph = detect_communities(graph, repo_path)
+        stage("processes")
         graph = detect_processes(graph, repo_path)
+        stage("dead_code")
         graph = detect_dead_code(graph, repo_path)
     else:
         _log("Skipping graph-global stages (edge delta below threshold)")
@@ -449,12 +471,14 @@ def _try_incremental_build(
 
     # Step 20: Persist
     _log("Serializing pickle...")
+    stage("serialize")
     new_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
 
     # Rebuild KuzuDB from the in-memory graph (drop + bulk_load).
     # Profiling showed COPY FROM into populated tables is ~10x slower per batch
     # than into empty tables. Since the pickle has the authoritative graph state,
     # full rebuild from memory is both simpler and faster than delta operations.
+    stage("database")
     _log("Rebuilding KuzuDB from graph...")
     adapter = KuzuAdapter(db_path)
     adapter.init_db()
@@ -463,6 +487,7 @@ def _try_incremental_build(
 
     # Step 21: Search indexes (D-06/D-07/D-08)
     _log("Updating search indexes...")
+    stage("search_text")
     text_repr_path = output_dir / "text_representations.json"
     existing_text_reprs: dict[str, str] = {}
     if text_repr_path.exists():
@@ -482,6 +507,7 @@ def _try_incremental_build(
 
     # Write updated dict and rebuild BM25 + symbol index fully (D-07)
     _log("Rebuilding BM25 index...")
+    stage("search_index")
     write_search_indexes(graph, output_dir, existing_text_reprs, build_bm25=build_bm25_index,
         source_roots=default_source_roots(repo_path, frontend_root),
     )
@@ -489,6 +515,7 @@ def _try_incremental_build(
     # Rebuild embedding index fully (D-08)
     _log("Rebuilding embedding index...")
     try:
+        stage("embeddings")
         embedding = build_embedding_index(existing_text_reprs, cache_dir=output_dir)
         embedding.save(output_dir / "embedding_index")
     except Exception as exc:
@@ -496,6 +523,7 @@ def _try_incremental_build(
 
     # Step 23: Write manifest with updated pickle_checksum
     _log("Writing build manifest...")
+    stage("manifest")
     manifest_out = create_manifest(
         be_repo=repo_path,
         fe_repo=frontend_root,
@@ -551,6 +579,7 @@ def cli() -> None:
 @click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
 @click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
+@profile_build
 def build(
     repo: str,
     db: str,
@@ -612,7 +641,9 @@ def build(
     if incremental_succeeded:
         return
 
-    # -- Full build path (unchanged) --
+    if incremental:
+        full_fallback()
+    stage("initialize_db")
     start = time.time()
 
     if verbose:
@@ -652,63 +683,78 @@ def build(
     # -- Feature flag detection (v1.2 Phase 39) --
     if frontend_root and frontend_root.exists():
         _log("Detecting feature flags...")
+        stage("flags")
         graph = detect_feature_flags(graph, frontend_root, repo_path)
         _log(f"Feature flags detected, {graph.node_count} nodes, {graph.edge_count} edges")
 
     # ── Entry points (Phase 17+18) ──
     _log("Detecting entry points...")
+    stage("entry_points")
     graph = detect_entry_points(graph, repo_path)
 
     # -- API client mapping (v1.2 Phase 40) --
     if frontend_root and frontend_root.exists():
         _log("Mapping API clients...")
+        stage("api_clients")
         graph = map_api_clients(graph, frontend_root)
         _log(f"API clients mapped, {graph.node_count} nodes, {graph.edge_count} edges")
 
     # ── Analysis stages (Phases 6-10) ──
     _log("Analyzing heritage...")
+    stage("heritage")
     graph = analyze_heritage(graph, symbol_table, repo_path)
 
     _log("Analyzing types...")
+    stage("types")
     graph = analyze_types(graph, symbol_table, repo_path)
 
     _log("Detecting communities...")
+    stage("communities")
     graph = detect_communities(graph, repo_path)
 
     _log("Detecting processes...")
+    stage("processes")
     graph = detect_processes(graph, repo_path)
 
     _log("Detecting dead code...")
+    stage("dead_code")
     graph = detect_dead_code(graph, repo_path)
 
     _log("Analyzing change coupling...")
+    stage("coupling")
     graph = detect_coupling(graph, repo_path)
 
     # ── Graph quality validation ──
     _log("Validating graph quality...")
+    stage("validation")
     depth_stats = validate_call_depth(graph)
     build_stats = compute_build_stats(graph)
 
     # ── Persist graph to KuzuDB ──
     _log("Saving to KuzuDB...")
+    stage("database")
     adapter.bulk_load(graph)
 
     # ── Serialize pickle for incremental builds (Phase 46) ──
     pickle_path = output_dir / "graph.pickle"
     _log("Serializing graph pickle...")
+    stage("serialize")
     pickle_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
 
     # ── Search indexes (Phase 11) ──
     _log("Building text representations...")
+    stage("search_text")
     text_reprs = generate_text_representations(graph)
 
     _log("Building BM25 + symbol indexes...")
+    stage("search_index")
     write_search_indexes(graph, output_dir, text_reprs, build_bm25=build_bm25_index,
         source_roots=default_source_roots(repo_path, frontend_root),
     )
 
     _log("Building embedding index...")
     try:
+        stage("embeddings")
         embedding = build_embedding_index(text_reprs, cache_dir=output_dir)
         embedding.save(output_dir / "embedding_index")
         _log("Embedding index saved")
@@ -717,6 +763,7 @@ def build(
 
     # ── Intent enrichment (Phase 14 + 21, gated on --enrich) ──
     if enrich:
+        stage("enrichment")
         _log("Running intent enrichment pipeline...")
 
         pinecone_key = os.getenv("PINECONE_API_KEY")
@@ -836,6 +883,7 @@ def build(
 
     # ── Write build manifest (Phase 44) ──
     _log("Writing build manifest...")
+    stage("manifest")
     manifest_out = create_manifest(
         be_repo=repo_path,
         fe_repo=frontend_root,

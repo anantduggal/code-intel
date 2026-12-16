@@ -13,7 +13,7 @@ CALLERS_DESCRIPTION = "Who calls X? Direct callers with file:line. X: a name (Ca
 
 IMPACT_DESCRIPTION = "What breaks if I change X? Dependent production code by file, then the tests to run."
 
-CONTEXT_DESCRIPTION = "Tell me about X: signature, docstring, callers, callees. include: heritage, types, processes, all."
+CONTEXT_DESCRIPTION = "Tell me about X: signature, docstring, callers, callees. include: heritage, types, processes, skills, all."
 
 #: What a model needs to write most queries. The full schema (every kind and edge type) is in the reply to a query
 #: that fails, and in repo://schema.

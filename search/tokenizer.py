@@ -13,6 +13,7 @@ No stemming and no stop words.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 #: Recorded with every BM25 index; an index built with another version is flagged for a rebuild.
 TOKENIZER_VERSION = "ident-v1"
@@ -30,26 +31,28 @@ _CAMEL_SPLIT = re.compile(
 )
 
 
-def _camel_parts(part: str) -> list[str]:
-    return [p.lower() for p in _CAMEL_SPLIT.sub(" ", part).split()]
+def _split_word(word: str) -> tuple[str, ...]:
+    whole = word.lower()
+    parts = []
+    for piece in word.split("_"):
+        if piece:
+            parts.append(piece.lower())
+            camel = _CAMEL_SPLIT.sub(" ", piece).split()
+            if len(camel) > 1:
+                parts.extend(p.lower() for p in camel)
+    if not parts:  # only underscores
+        return ()
+    return (whole, *(part for part in parts if part != whole))
+
+
+# Keep large literals out of the bounded identifier cache.
+_identifier = lru_cache(maxsize=65_536)(_split_word)
 
 
 def tokenize(text: str) -> list[str]:
-    """Tokens of ``text``: each word whole, then its snake_case and camelCase parts (see the module docstring)."""
+    """Emit whole words and their snake_case and camelCase parts, in order."""
     tokens: list[str] = []
     for word in _WORD_SPLIT.split(text):
-        if not word:
-            continue
-        whole = word.lower()
-        snake = [p for p in word.split("_") if p]
-        if not snake:  # only underscores
-            continue
-        parts: list[str] = []
-        for piece in snake:
-            parts.append(piece.lower())  # __init__ -> init
-            camel = _camel_parts(piece)
-            if len(camel) > 1:
-                parts.extend(camel)
-        tokens.append(whole)
-        tokens.extend(p for p in parts if p != whole)
+        if word:
+            tokens.extend(_identifier(word) if len(word) <= 96 else _split_word(word))
     return tokens

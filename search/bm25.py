@@ -24,6 +24,7 @@ import bm25s
 import numpy as np
 
 from search.tokenizer import TOKENIZER_VERSION, tokenize
+from search.segments import FORMAT, Postings
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ class BM25Index:
         self.doc_ids: list[str] = []
         #: Tokenizer the index was built with (None: an index from before versions were recorded).
         self.tokenizer: str | None = TOKENIZER_VERSION
+        self._postings: Postings | None = None
         self._pending: list[list[str]] = []
         self._engine: bm25s.BM25 | None = None
         self._index_of: dict[str, int] | None = None
@@ -79,17 +81,25 @@ class BM25Index:
 
     def has_term(self, token: str) -> bool:
         """True when some document contains ``token`` (an already tokenized term)."""
+        if self._postings is not None:
+            return any(len(ids) for ids, _ in self._postings.live(token))
         return self._engine is not None and token in self._engine.vocab_dict
 
     def terms_in(self, doc_ids: Sequence[str], tokens: Sequence[str]) -> dict[str, set[str]]:
         """For each of ``doc_ids``, the subset of ``tokens`` its document contains."""
         out: dict[str, set[str]] = {d: set() for d in doc_ids}
-        if self._engine is None:
-            return out
         rows = {i: d for d in doc_ids if (i := self.index_of(d)) is not None}
         if not rows:
             return out
         wanted = np.fromiter(rows, dtype=np.int64)
+        if self._postings is not None:
+            for token in tokens:
+                for ids, _ in self._postings.live(token):
+                    for i in wanted[np.isin(wanted, ids)]:
+                        out[rows[int(i)]].add(token)
+            return out
+        if self._engine is None:
+            return out
         indices, indptr = self._engine.scores["indices"], self._engine.scores["indptr"]
         for token in tokens:
             tid = self._engine.vocab_dict.get(token)
@@ -114,13 +124,16 @@ class BM25Index:
         ``allow`` is an optional boolean mask (see ``mask``): documents outside it are dropped *before* the top-k cut,
         so a filter never shortens the result list while other matching documents exist.
         """
-        if self._engine is None:
+        tokens = tokenize(query)
+        if self._postings is not None:
+            scores = self._postings.scores(tokens, self.k1, self.b)
+        elif self._engine is not None:
+            tokens = [t for t in tokens if t in self._engine.vocab_dict]
+            if not tokens:
+                return []
+            scores = self._engine.get_scores(tokens)
+        else:
             return []
-        vocab = self._engine.vocab_dict
-        tokens = [t for t in tokenize(query) if t in vocab]
-        if not tokens:
-            return []
-        scores = self._engine.get_scores(tokens)
         if allow is not None:
             scores = np.where(allow, scores, 0.0)
         hits = np.flatnonzero(scores > 0)
@@ -138,6 +151,8 @@ class BM25Index:
 
     def save(self, path: str | Path) -> None:
         """Write the JSON header at ``path`` and the score matrix beside it."""
+        if self._postings is not None:
+            raise ValueError("Use write_segments to update a segmented index")
         path = Path(path)
         arrays = self._arrays_dir(path)
         if arrays.exists():
@@ -164,9 +179,11 @@ class BM25Index:
         index = cls(k1=data.get("k1", 1.5), b=data.get("b", 0.75))
         index.doc_ids = list(data["doc_ids"])
         index.tokenizer = data.get("tokenizer")
-        if data.get("format") == _FORMAT:
+        if data.get("format") == FORMAT:
+            index._postings = Postings(path, data)
+        elif data.get("format") == _FORMAT:
             if data.get("arrays"):
-                index._engine = bm25s.BM25.load(str(path.with_name(data["arrays"])))
+                index._engine = bm25s.BM25.load(str(path.with_name(data["arrays"])), mmap=True)
         elif "inverted_index" in data:
             # Index written by an earlier version: rebuild the matrix from its postings (same tokens, same tf).
             docs: list[list[str]] = [[] for _ in index.doc_ids]

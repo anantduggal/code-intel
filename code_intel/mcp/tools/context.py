@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of
 from code_intel.mcp.hints import context_hints
+from code_intel.mcp.skills import scoped_guidance
 from code_intel.mcp.scope import ScopeType, build_scope_clause
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,7 @@ def format_context(
     include_hints: bool = True,
     include: list[str] | None = None,
     scope: ScopeType = None,
+    source_roots: dict[str, Path] | None = None,
 ) -> str:
     """Build a 360-degree context view for a symbol.
 
@@ -63,7 +66,8 @@ def format_context(
         include_hints: Include the Next Steps hint section (default True).
         include: Sections to expand. None = compact overview with counts only.
             ``["all"]`` = full output. ``["callers"]`` = expand only callers.
-            Valid tags: callers, callees, processes, community, heritage, types, all.
+            Valid tags: callers, callees, processes, community, heritage, types, skills, all.
+        source_roots: Source directories for optional skill discovery.
         scope: Repo filter for callers/callees/outgoing edges. None = all repos.
 
     Returns:
@@ -216,6 +220,13 @@ def format_context(
         parts.append("")
     else:
         parts.append(f"Types: {len(types)}")
+
+    if source_roots and (expand_all or "skills" in expand):
+        references = scoped_guidance(file_path, source_roots)
+        if references:
+            parts.append("## Local guidance (paths only)")
+            parts.extend(f"- `{ref}`" for ref in references)
+            parts.append("")
 
     # -- Next-step hints --
     if include_hints:

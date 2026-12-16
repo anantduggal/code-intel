@@ -23,6 +23,7 @@ import yaml
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.file_walker import count_lines
 
 logger = logging.getLogger(__name__)
 
@@ -38,28 +39,12 @@ _EXCLUDE_SUFFIXES = (
     ".test.js", ".test.jsx", ".test.mjs", ".spec.js", ".spec.jsx", ".spec.mjs", ".stories.js", ".stories.jsx",
     ".min.js", ".min.mjs",
 )  # fmt: skip
-_EXCLUDE_DIR_SEGMENTS = ("__tests__", "__mocks__", "node_modules")
-_EXCLUDE_DIR_RE = re.compile(r"(?:^|/)(?:dist|build)/")
+_EXCLUDE_DIR_RE = re.compile(r"(?:^|/)(?:(?:dist|build)/|(?:__tests__|__mocks__|node_modules)(?:/|$))")
 
 
 def _should_exclude(rel_path: str) -> bool:
-    """Return True if the file should be excluded from the TS graph."""
-    # Suffix-based exclusions
-    for suffix in _EXCLUDE_SUFFIXES:
-        if rel_path.endswith(suffix):
-            return True
-
-    # Directory segment exclusions
-    parts = rel_path.split("/")
-    for part in parts:
-        if part in _EXCLUDE_DIR_SEGMENTS:
-            return True
-
-    # dist/ and build/ exclusions (but NOT packages/core/lib/)
-    if _EXCLUDE_DIR_RE.search(rel_path):
-        return True
-
-    return False
+    """Apply the suffix tuple and directory exclusions without per-path loops."""
+    return rel_path.endswith(_EXCLUDE_SUFFIXES) or bool(_EXCLUDE_DIR_RE.search(rel_path))
 
 
 def _discover_packages(frontend_root: Path) -> list[str]:
@@ -302,7 +287,7 @@ def walk_ts_repo(
             size_bytes = 0
 
         try:
-            line_count = sum(1 for _ in abs_path.open(errors="replace"))
+            line_count = count_lines(abs_path)
         except OSError:
             line_count = 0
 

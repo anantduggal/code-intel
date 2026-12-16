@@ -444,9 +444,16 @@ def _batch_bfs(
         Dict mapping tier names to lists of caller dicts (with ``depth`` and
         ``path_confidence`` fields).
     """
-    tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
-    # A class or file changes with its members: their dependents are its dependents.
+    hubs = getattr(adapter, "impact_hubs", None)
+    if max_depth == 3 and isinstance(hubs, dict) and symbol_id in hubs:
+        return hubs[symbol_id]
     seeds = {symbol_id, *_seed_members(adapter, symbol_id)}
+    return _traverse(seeds, max_depth, lambda ids: _batch_query_callers(adapter, ids))
+
+
+def _traverse(seeds, max_depth, callers_for):
+    """Share path confidence, depth and tier rules between hot and cold searches."""
+    tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
     visited: set[str] = set(seeds)
     current_level: set[str] = set(seeds)
     cumulative_conf: dict[str, float] = {sid: 1.0 for sid in seeds}
@@ -454,7 +461,7 @@ def _batch_bfs(
     tier_placement: dict[str, tuple[str, int]] = {}
 
     for depth in range(1, max_depth + 1):
-        callers = _batch_query_callers(adapter, list(current_level))
+        callers = callers_for(list(current_level))
         next_level: set[str] = set()
 
         # First pass: compute best cumulative per unique caller_id at this level
