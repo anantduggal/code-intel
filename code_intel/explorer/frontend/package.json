@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --test src/lib/*.test.ts"
+    "test": "node --test src/lib/*.test.ts",
+    "replay": "node scripts/replay.mjs"
   },
   "dependencies": {
     "@fontsource/inter": "^5.2.5",
@@ -33,6 +34,7 @@
     "@types/react-dom": "^19.1.0",
     "@types/three": "~0.183.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "esbuild": "0.25.12",
     "tailwindcss": "^4.1.0",
     "typescript": "~5.8.3",
     "vite": "^6.4.0"

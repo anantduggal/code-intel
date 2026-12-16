@@ -51,7 +51,8 @@ nothing to build time or to the MCP tools.
   nodes with a `dead_reason` and a dead, suspected or deprecated status): 48 ms for the galaxy counts and 19 ms for a
   community on django, matching the tool's 225 confirmed and 5,457 possibly dead.
 - No graph data leaves the machine, and the fonts are bundled: the page fetches nothing from third parties.
-- On django 5.1 (50k nodes, 135k edges; two runs of the page's own data layer against the real app) the galaxy loads in 0.5-0.8 s. A community's first page takes 0.7-1.2 s, each further page
+- On django 5.1 (50k nodes, 135k edges; two runs of the page's own data layer against the real app, which
+  `npm run replay -- <graph.db>` in `code_intel/explorer/frontend` reproduces) the galaxy loads in 0.5-0.8 s. A community's first page takes 0.7-1.2 s, each further page
   0.2-0.3 s, and a node's detail panel 50-60 ms.
 
 ## Building the frontend
