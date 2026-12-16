@@ -1,6 +1,7 @@
 # 0075. A broad except says why and leaves a trace
 
-**Status:** Proposed (ruff rules BLE001, S110, S112 and G in `[tool.ruff.lint] select`). Extends
+**Status:** Accepted (c80f571, 0277108, f5078eb: ruff rules BLE001, S110, S112 and G in `[tool.ruff.lint] select`,
+and the shrink-only list in `[tool.ruff.lint.per-file-ignores]` of `pyproject.toml`). Extends
 [0011](0011-quality-gates-that-ratchet.md).
 
 ## Context
