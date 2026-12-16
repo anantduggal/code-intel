@@ -5,6 +5,8 @@ It finds code from a description, where the words of the question don't match th
 "open a file in the user's text editor" also brings up `Editor.edit` and `Editor.get_editor`, which BM25 alone
 leaves out of the top 5.
 
+The reasons behind each default, and the alternatives that lost: [decision 0045](decisions/0045-local-embeddings.md).
+
 ## Use it
 
 ```sh
