@@ -64,19 +64,19 @@ def _git(*args: str | Path) -> None:
     subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
 
 
-def checkout_and_build(repos: Path, work: Path, repo: str, sha: str) -> tuple[Path, Path]:
+def checkout_and_build(repos: Path, work: Path, repo: str, sha: str, timeout: float | None = None) -> tuple[Path, Path]:
     """(index dir, source root) of ``repo`` at ``sha``: a detached worktree built once with ``code-intel build``.
 
     The graph database is deleted after the build. Scoring reads only the search indexes (and graph.pickle for a
     rebuild), and the database is the largest artifact: 47 of 128 MB on a Django build, which adds up over hundreds of
-    base commits."""
+    base commits. A build slower than ``timeout`` seconds raises ``subprocess.TimeoutExpired``, a counted miss."""
     src = work / sha / "src"
     db = src / ".code-intel" / "graph.db"
     if not (src / ".code-intel" / "symbols.json").exists():
         if not src.exists():
             _git("-C", repos / repo.replace("/", "__"), "worktree", "add", "--detach", src, sha)
         cmd = [sys.executable, "-m", "code_intel.cli", "build", "--repo", str(src), "--db", str(db)]
-        done = subprocess.run(cmd, capture_output=True, text=True)
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         # search_manifest.json is the build's last search artifact. A crash after it, at interpreter exit (seen as
         # SIGSEGV with tqdm installed beside bm25s), leaves a complete index: say so and use it.
         if done.returncode and not (db.parent / "search_manifest.json").exists():
@@ -165,8 +165,8 @@ def run_tasks(args: argparse.Namespace, tasks: list[dict[str, Any]], sets: dict[
             if args.graphs is not None:
                 index_dir, src = index_from_graph(args.graphs, args.sources, args.work, sha, args.rebuild)
             else:
-                index_dir, src = checkout_and_build(args.repos, args.work, task["repo"], sha)
-        except subprocess.CalledProcessError as exc:  # no checkout or no build: a miss at every level, counted
+                index_dir, src = checkout_and_build(args.repos, args.work, task["repo"], sha, args.build_timeout)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:  # no checkout or build: a counted miss
             print(f"{task['instance_id']}: {exc.cmd[:3]} failed: {exc.stderr!r:.300}", file=sys.stderr)
             results[task["instance_id"]] = TaskResult("build failed", metrics.Gold(), {}, BUILD_FAILED, [], 0.0)
             continue
@@ -229,6 +229,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--sources", type=Path, help="with --graphs: source trees, <dir>/<sha>/")
     ap.add_argument("--work", type=Path, required=True, help="worktrees, builds and indexes (kept between runs)")
     ap.add_argument("--rebuild", action="store_true", help="with --graphs: write the search indexes again")
+    ap.add_argument("--build-timeout", type=float, help="seconds a build may take; a slower one is a counted miss")
     ap.add_argument("--set", dest="sets", action="append", default=[], metavar="FIELD=JSON", help="engine field")
     ap.add_argument("--mode", default="bm25", choices=("bm25", "hybrid"))
     ap.add_argument("--out", type=Path)
