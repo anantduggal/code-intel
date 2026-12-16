@@ -78,6 +78,16 @@ def register_advanced_tools(
     """Register the enabled advanced tools on ``mcp``; returns their names. Nothing is loaded until a tool runs."""
     names = list(enabled) if enabled is not None else enabled_advanced_tools(repo_path)
     registered: list[str] = []
+    roots_cache: dict[str, dict[str, Path]] = {}
+
+    def _roots() -> dict[str, Path]:
+        # Source roots recorded at build time (graph path prefix -> directory), read once per server.
+        if "roots" not in roots_cache:
+            from search.build import load_source_roots
+
+            index_dir = Path(db_path).parent if db_path else (Path(repo_path) / ".code-intel" if repo_path else None)
+            roots_cache["roots"] = load_source_roots(index_dir, repo_path) if index_dir else {}
+        return roots_cache["roots"]
 
     if "trace" in names:
         from code_intel.advanced.trace import (
@@ -121,16 +131,6 @@ def register_advanced_tools(
     if "span" in names:
         from code_intel.advanced.spans import find_span, format_span
 
-        roots_cache: dict[str, dict[str, Path]] = {}
-
-        def _roots() -> dict[str, Path]:
-            if "roots" not in roots_cache:
-                from search.build import load_source_roots
-
-                index_dir = Path(db_path).parent if db_path else (Path(repo_path) / ".code-intel" if repo_path else None)
-                roots_cache["roots"] = load_source_roots(index_dir, repo_path) if index_dir else {}
-            return roots_cache["roots"]
-
         async def span(name: str = "", max_sites: int = 5, token_budget: int = DEFAULT_TOKEN_BUDGET) -> str:
             """Which code emits this trace span? Maps a span name from a failing e2e trace or a slow production trace
             to the function that creates it, with its callers and the tests that reach it.
@@ -152,6 +152,36 @@ def register_advanced_tools(
 
         mcp.add_tool(span, name="span")  # type: ignore[attr-defined]
         registered.append("span")
+
+    if "why" in names:
+        from code_intel.advanced.why import DEFAULT_MAX_COMMITS, format_why
+        from code_intel.advanced.why import why as run_why
+
+        async def why(
+            symbol: str,
+            max_commits: int = DEFAULT_MAX_COMMITS,
+            history: bool = True,
+            token_budget: int = DEFAULT_TOKEN_BUDGET,
+        ) -> str:
+            """Why is this code the way it is? The history behind a symbol's current lines, every line cited.
+
+            Gives the commit that introduced it, the commits that changed it with their PR and issue numbers and the
+            reasons their messages state, the why-comments in the code (NOTE / HACK / TODO / "because ..."), and the
+            docs that mention it. Read from local git history (git log -L + blame); no network.
+
+            Args:
+                symbol: A name ("checkout"), "Class.method", "path/file.py:name", a file path or a node id.
+                max_commits: Most commits listed (default 8); mechanical ones (formatters, typing passes) are folded.
+                history: False skips the full history walk and answers from blame alone (faster on huge histories).
+                token_budget: Answer size cap in tokens (default 1500).
+
+            Related: context (what it does, who calls it) | impact (what breaks if it changes)
+            """
+            result = run_why(adapter, symbol, _roots(), max_commits=max_commits, history=history)
+            return staleness_header + format_why(result, token_budget=token_budget, max_commits=max_commits)
+
+        mcp.add_tool(why, name="why")  # type: ignore[attr-defined]
+        registered.append("why")
 
     if registered:
         logger.info("Advanced tools served: %s", ", ".join(registered))

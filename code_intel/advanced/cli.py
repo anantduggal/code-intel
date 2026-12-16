@@ -3,6 +3,7 @@
     code-intel trace checkout apply_discount
     code-intel trace shop/api.py:create_order OrderService.place --json
     code-intel span checkout.place_order
+    code-intel why Cart.total
 """
 
 from __future__ import annotations
@@ -87,7 +88,40 @@ def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget:
         sys.exit(2)
 
 
-COMMANDS = (trace_cmd, span_cmd)
+@click.command("why")
+@click.argument("symbol")
+@click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")
+@click.option("--repo", default=None, help="Repository root the graph was built from (default: the folder above .code-intel)")
+@click.option("--commits", "max_commits", default=8, show_default=True, help="Most commits listed")
+@click.option("--timeout", "timeout_s", default=5.0, show_default=True,
+              help="Seconds for the full history walk (git log -L) before answering from blame alone")
+@click.option("--blame-only", is_flag=True, default=False, help="Skip the history walk: only the commits that own today's lines")
+@click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
+              help="Answer size cap in tokens (estimated at 4 chars per token)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s: float, blame_only: bool,
+            token_budget: int, as_json: bool) -> None:
+    """Why is SYMBOL the way it is? The commits, PRs, issues and stated reasons behind its current lines.
+
+    Every line cites a commit, a PR or issue number, or a file:line. Read from local git history (git log -L and
+    blame); comments in the code that say why and docs that mention the symbol are included. No network.
+    """
+    from code_intel.advanced.why import format_why, why
+    from search.build import load_source_roots
+
+    db_path = Path(db)
+    adapter = _open(db)
+    roots = load_source_roots(db_path.parent, repo or db_path.resolve().parent.parent)
+    result = why(adapter, symbol, roots, max_commits=max_commits, timeout_s=timeout_s, history=not blame_only)
+    if as_json:
+        click.echo(json.dumps(result.as_dict(), indent=2))
+    else:
+        click.echo(format_why(result, token_budget=token_budget, max_commits=max_commits))
+    if result.node is None:
+        sys.exit(2)
+
+
+COMMANDS = (trace_cmd, span_cmd, why_cmd)
 
 
 def register_cli(group: click.Group) -> None:

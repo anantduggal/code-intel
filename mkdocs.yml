@@ -53,6 +53,7 @@ nav:
   - Pull requests: pull-requests.md
   - Call paths (trace): trace.md
   - Span names (span): span.md
+  - Why code is the way it is (why): why.md
   - Configuration: configuration.md
   - Frameworks, flags and API calls: frameworks.md
   - Intent layer (optional): intent.md

@@ -174,7 +174,7 @@ def test_span_is_opt_in_and_served_on_request(shop, monkeypatch) -> None:
 
     adapter, repo, db = shop
     assert "span" not in enabled_advanced_tools(repo, env={})
-    assert enabled_advanced_tools(repo, env={"CODE_INTEL_TOOLS": "advanced"}) == ["trace", "span"]
+    assert "span" in enabled_advanced_tools(repo, env={"CODE_INTEL_TOOLS": "advanced"})  # the group grows
     monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)
     assert "span" not in {t.name for t in asyncio.run(create_mcp_server(db).list_tools())}
 

@@ -6,9 +6,10 @@ small; the CLI commands are always available.
 
 - ``trace``: the call paths from one symbol to another, shortest first.
 - ``span``: which code emits a trace span name, with its callers and the tests that reach it.
+- ``why``: why a symbol is the way it is: the commits, PRs, issues and stated reasons behind its current lines.
 """
 
 from __future__ import annotations
 
 #: Every advanced tool, in the order the server registers them.
-ADVANCED_TOOLS: tuple[str, ...] = ("trace", "span")
+ADVANCED_TOOLS: tuple[str, ...] = ("trace", "span", "why")
