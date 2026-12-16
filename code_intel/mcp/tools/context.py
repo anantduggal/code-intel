@@ -14,11 +14,14 @@ import time
 from typing import Any
 
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.formatting import format_count_header, format_symbol_ref
+from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of
 from code_intel.mcp.hints import context_hints
 from code_intel.mcp.scope import ScopeType, build_scope_clause
 
 logger = logging.getLogger(__name__)
+
+#: Docstring characters shown; the rest is summarised as "(+N chars)" (a long docstring buried the callers).
+_DOCSTRING_CHARS = 600
 
 # KuzuAdapter.find_node returns n.* columns in this order:
 _COL_ID = 0
@@ -103,27 +106,34 @@ def format_context(
     if parameters:
         parts.append(f"**Signature:** {parameters}")
     if docstring:
+        if len(docstring) > _DOCSTRING_CHARS:
+            docstring = docstring[:_DOCSTRING_CHARS].rstrip() + f" ... (+{len(docstring) - _DOCSTRING_CHARS} chars)"
         parts.append(f"**Docstring:**\n```\n{docstring}\n```")
     parts.append("")
 
     # Q2: callers + callees in one UNION ALL query (always run)
     callers, callees = _query_callers_callees(adapter, symbol_id, _TOP_N, scope=scope)
+    n_callers, n_callees = _count_callers_callees(adapter, symbol_id, scope=scope)
 
-    # -- Callers --
+    # -- Callers (the count is the true total, not the length of the capped list) --
     if expand_all or "callers" in expand:
-        parts.append(format_count_header("Callers", len(callers), truncated=(len(callers) == _TOP_N)))
+        parts.append(format_total_header("Callers", n_callers, len(callers)))
         parts.append(_format_edge_list(callers) if callers else "(none)")
+        if n_callers > len(callers):
+            parts.append(f"+{n_callers - len(callers)} more: the callers tool lists them all.")
         parts.append("")
     else:
-        parts.append(f"Callers: {len(callers)}")
+        parts.append(f"Callers: {n_callers}")
 
     # -- Callees --
     if expand_all or "callees" in expand:
-        parts.append(format_count_header("Callees", len(callees), truncated=(len(callees) == _TOP_N)))
+        parts.append(format_total_header("Callees", n_callees, len(callees)))
         parts.append(_format_edge_list(callees) if callees else "(none)")
+        if n_callees > len(callees):
+            parts.append(f"+{n_callees - len(callees)} more.")
         parts.append("")
     else:
-        parts.append(f"Callees: {len(callees)}")
+        parts.append(f"Callees: {n_callees}")
 
     # Q3: outgoing non-CALLS edges (processes, community, heritage parents, types)
     outgoing = _query_outgoing_edges(adapter, symbol_id, scope=scope)
@@ -336,10 +346,28 @@ def _query_community_peers(
     return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3]} for r in rows]
 
 
+def _count_callers_callees(adapter: KuzuAdapter, symbol_id: str, scope: ScopeType = None) -> tuple[int, int]:
+    """True numbers of distinct callers and callees (the lists themselves are capped at the top N)."""
+    caller_clause, caller_params = build_scope_clause("caller", scope, param_name="scope_caller")
+    callee_clause, callee_params = build_scope_clause("callee", scope, param_name="scope_callee")
+    n_callers = adapter.query(
+        "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
+        f"WHERE target.id = $sid AND r.type = 'CALLS'{caller_clause} RETURN count(DISTINCT caller.id)",
+        {"sid": symbol_id, **caller_params},
+    )[0][0]
+    n_callees = adapter.query(
+        "MATCH (source:CodeNode)-[r:CodeRelation]->(callee:CodeNode) "
+        f"WHERE source.id = $sid AND r.type = 'CALLS'{callee_clause} RETURN count(DISTINCT callee.id)",
+        {"sid": symbol_id, **callee_params},
+    )[0][0]
+    return int(n_callers), int(n_callees)
+
+
 def _format_edge_list(edges: list[dict[str, Any]]) -> str:
-    """Format a list of edge results as markdown bullets."""
+    """One bullet per edge: the name tools accept back (``Cart.add_item``) and file:line; doubtful edges marked."""
     lines: list[str] = []
     for e in edges:
-        ref = format_symbol_ref(e["name"], e["file_path"], e["start_line"])
-        lines.append(f"- {ref} (confidence: {e['confidence']:.1f})")
+        ref = format_symbol_ref(qualified_name_of(e["id"], e["name"]), e["file_path"], e["start_line"])
+        conf = e.get("confidence")
+        lines.append(f"- {ref}" + (" (uncertain)" if conf is not None and conf < 0.8 else ""))
     return "\n".join(lines)

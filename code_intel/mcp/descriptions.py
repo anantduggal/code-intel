@@ -19,8 +19,8 @@ CALLERS_DESCRIPTION = (
 )
 
 IMPACT_DESCRIPTION = (
-    "What breaks if I change X? Everything that depends on X, directly or through other code, grouped into will "
-    "break / likely affected / may need testing, with file:line. X is a name or an id from search; max_depth "
+    "What breaks if I change X? The production code that depends on X, directly or through other code, most "
+    "certain first and grouped by file, then the test files to run. X is a name or an id from search; max_depth "
     "limits the hops."
 )
 

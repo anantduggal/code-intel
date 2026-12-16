@@ -193,11 +193,11 @@ class TestContextBatching:
         assert output.count("(none)") >= 4  # callers, callees, community, heritage or types
 
     def test_count_header_format(self, tmp_path):
-        """Truncated callers show 'Top 10', non-truncated callees show count."""
+        """Truncated callers show the true total and how many are listed; non-truncated callees show the count."""
         adapter = self._build_context_graph(tmp_path / "db_headers")
         output = format_context(self.TARGET_ID, adapter, staleness_header="", include=["all"])
 
-        # 12 callers, top 10 shown -> "Top 10 Callers"
-        assert "## Top 10 Callers" in output
+        # 12 callers, top 10 shown: the header states the true total (it used to say "Top 10" and hide the 12)
+        assert "## Callers (12, showing 10)" in output
         # 3 callees, all shown -> "## Callees (3)"
         assert "## Callees (3)" in output

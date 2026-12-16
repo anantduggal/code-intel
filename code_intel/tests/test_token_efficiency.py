@@ -396,8 +396,8 @@ class TestScopedContext:
         assert "Heritage: 2" in output
         assert "Types: 1" in output
 
-        # Should NOT have full caller/callee listings with confidence values
-        assert "confidence:" not in output
+        # Should NOT have full caller/callee listings
+        assert "- caller_0 [" not in output
 
     def test_context_include_all(self, tmp_path):
         """include=['all'] returns full output matching pre-phase-29 behavior."""
@@ -412,17 +412,16 @@ class TestScopedContext:
         assert "## Heritage" in output
         assert "## Types" in output
 
-        # Full output has confidence values for callers
-        assert "confidence:" in output
+        # Full output lists the callers
+        assert "- caller_0 [" in output
 
     def test_context_include_callers_only(self, tmp_path):
         """include=['callers'] expands only callers section."""
         adapter = self._build_context_graph(tmp_path / "db_ctx_callers")
         output = format_context(self.TARGET_ID, adapter, "", include=["callers"])
 
-        # Callers expanded: should have full refs with confidence
-        assert "caller_0" in output
-        assert "confidence:" in output
+        # Callers expanded: one row per caller, with file:line
+        assert "- caller_0 [" in output
 
         # Other sections still compact
         assert "Callees: 2" in output
@@ -434,7 +433,7 @@ class TestScopedContext:
         output = format_context(self.TARGET_ID, adapter, "", include=["callers", "heritage"])
 
         # Both expanded
-        assert "confidence:" in output  # callers expanded
+        assert "- caller_0 [" in output  # callers expanded
         assert "BaseHandler" in output  # heritage expanded
         assert "ChildHandler" in output
 
@@ -450,7 +449,7 @@ class TestScopedContext:
 
         # Should be compact (same as default)
         assert "Callers: 3" in output
-        assert "confidence:" not in output
+        assert "- caller_0 [" not in output
 
     # -- impact: compact default (include=None) --
 

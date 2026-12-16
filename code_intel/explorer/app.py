@@ -53,6 +53,7 @@ from code_intel.mcp.tools.feature_context import register_feature_context_tool
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.feature_flag import register_feature_flag_tool
 from code_intel.mcp.tools.impact import format_impact
+from code_intel.mcp.tools.impact_answer import format_impact_answer
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
 from code_intel.mcp.tools.query import format_query_results
@@ -322,9 +323,9 @@ def register_tools(
         r = _resolve(symbol_id)
         if r.node_id is None:
             return staleness_header + r.message
-        return r.message + format_impact(
-            r.node_id, adapter, max_depth, staleness_header, include_hints=False,
-            include=include or ["will_break", "likely_affected"],
+        return r.message + format_impact_answer(
+            r.node_id, adapter, max_depth, staleness_header,
+            symbols=search_engine.symbols if search_engine is not None else None, include=include,
         )
 
     @mcp.tool()

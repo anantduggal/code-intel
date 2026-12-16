@@ -57,6 +57,18 @@ def format_symbol_table(rows: list[list[Any]], headers: list[str]) -> str:
     return "\n".join(lines)
 
 
+def qualified_name_of(node_id: str, fallback: str = "") -> str:
+    """The name part of a ``file_path:Name:Kind`` id -- ``Cart.add_item`` for a method -- which tools accept back."""
+    if node_id.count(":") >= 2:
+        return node_id.rsplit(":", 1)[0].split(":", 1)[1]
+    return fallback or node_id
+
+
+def format_total_header(label: str, total: int, shown: int) -> str:
+    """``## Callers (12)``, or ``## Callers (12, showing 10)`` when the list is cut: the count is always the total."""
+    return f"## {label} ({total})" if shown >= total else f"## {label} ({total}, showing {shown})"
+
+
 def format_count_header(label: str, count: int, truncated: bool = False) -> str:
     """Format a section header with count information.
 

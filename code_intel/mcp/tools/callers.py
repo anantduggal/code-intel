@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from code_intel.mcp.formatting import format_symbol_ref
+from code_intel.mcp.formatting import format_symbol_ref, qualified_name_of
 
 #: Most callers listed in one answer (the total is always given).
 MAX_CALLERS = 50
@@ -23,7 +23,7 @@ def format_callers(node_id: str, adapter: Any, staleness_header: str = "", limit
         "ORDER BY c.file_path, c.start_line",
         {"id": node_id},
     )
-    name = node_id.split(":")[-2] if node_id.count(":") >= 2 else node_id
+    name = qualified_name_of(node_id)
     file_path = node_id.split(":")[0]
     start = target[4] if len(target) > 4 and isinstance(target[4], int) else None
     head = f"## Callers of {format_symbol_ref(name, file_path, start)}: {len(rows)}\n"
@@ -32,7 +32,7 @@ def format_callers(node_id: str, adapter: Any, staleness_header: str = "", limit
     lines = [head]
     for n, (cid, cname, ckind, cpath, cline, conf) in enumerate(rows[:limit], 1):
         doubt = " (uncertain)" if conf is not None and conf < _CONFIDENT else ""
-        lines.append(f"{n}. {format_symbol_ref(cname, cpath, cline)} ({ckind}){doubt} -- id `{cid}`")
+        lines.append(f"{n}. {format_symbol_ref(qualified_name_of(cid, cname), cpath, cline)} ({ckind}){doubt}")
     if len(rows) > limit:
         lines.append(f"\n{len(rows) - limit} more not shown. For all of them use cypher, or impact for transitive callers.")
     return staleness_header + "\n".join(lines)
