@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.graph_fixture import build_python_graph, dead_status
 from pipeline.references import read_names_in_source
 
 ORDERS = (
@@ -166,3 +166,28 @@ def test_definitions_stores_params_and_keywords_are_not_reads() -> None:
     names = {name for name, _line in read_names_in_source(src.encode())}
     assert {"DEFAULT", "compute", "order", "lines", "subtotal", "rate"} <= names
     assert not {"total", "discount", "paid", "scale", "line_item", "tax_rate", "region", "legacy"} & names
+
+
+def test_a_read_inside_an_f_string_counts() -> None:
+    src = b'LIMIT = 5\n\ndef show(order):\n    return f"{order.total:>{WIDTH}} of {_MAX_ITEMS} {fmt(order)!r}"\n'
+    names = {name for name, _line in read_names_in_source(src)}
+    assert {"WIDTH", "_MAX_ITEMS", "fmt", "order", "total"} <= names
+    assert "LIMIT" not in names
+
+
+def test_a_private_constant_is_a_dead_code_candidate(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/limits.py": (
+                "_MAX_ITEMS = 50\n"
+                "_UNUSED_LIMIT = 9\n"
+                "\n\n"
+                "def banner(count):\n"
+                "    return f\"{count} of {_MAX_ITEMS}\"\n"
+            ),
+            "shop/app.py": "from shop.limits import banner\n\n\nif __name__ == '__main__':\n    banner(1)\n",
+        },
+    )
+    assert dead_status(graph, "shop/limits.py:_UNUSED_LIMIT:Constant") == "dead"
+    assert dead_status(graph, "shop/limits.py:_MAX_ITEMS:Constant") != "dead"

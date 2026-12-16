@@ -26,7 +26,7 @@ _SKIP_SUFFIXES = ("_pb2.py",)
 _SKIP_PREFIXES = ("alembic/versions/",)
 
 # ALL_CAPS constant name regex
-_CONSTANT_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
+_CONSTANT_RE = re.compile(r"^_?[A-Z][A-Z0-9_]+$")  # a private ``_LIMIT`` is a constant too
 
 # Max lines for full body capture (CONTEXT.md: <=10 lines = full body)
 _FULL_BODY_MAX_LINES = 10
