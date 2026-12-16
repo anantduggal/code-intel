@@ -110,7 +110,7 @@ runs:
         fail=""
         for check in ${{ inputs.fail-on }}; do fail="$fail --fail-on $check"; done
         review=()
-        # Through env, not ${{ }} in the script: click's Choice rejects anything but comment / request-changes.
+        # Through env, not an inline expression in the script: click's Choice rejects anything but comment / request-changes.
         [ "$REVIEW" = "true" ] && review=(--review --review-event "$REVIEW_EVENT")
         code-intel pr --post --db "${{ inputs.graph-dir }}/graph.db" --output "$out" $fail "${review[@]}" \
           --note "${{ steps.build.outputs.mode }} build in ${{ steps.build.outputs.seconds }} s"
