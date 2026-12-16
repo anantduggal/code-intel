@@ -7,15 +7,16 @@ exact row delta), search indexes and manifest. The result equals a full build of
 (decision 0041). When the change is too broad for this to pay, or a stored input is missing, it returns a `Fallback`
 naming why, and the caller runs a full build into the same staging directory.
 
-``published_is_current()`` is the no-op check the build runs first: the same commit, the same inputs and a clean tree
-mean the published graph already is what a build would produce.
+``matching_revision()`` is the check the build runs first: the same commit, the same inputs and a clean tree mean a
+stored graph already is what a build would produce. The published one means nothing to do; a kept older one (a switch
+back to a commit built before) only needs CURRENT pointed at it again.
 """
 
 from __future__ import annotations
 
 import hashlib
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
@@ -207,42 +208,40 @@ def graph_is_current(
     return not manifest.fe_commit_sha
 
 
-def published_is_current(
+def matching_revision(
     repo_path: Path,
-    published: Path | None,
+    candidates: Sequence[Path],
     frontend: str,
     exclude: tuple[str, ...],
     exclude_file: Path | None,
     config: Path | None,
     no_language: tuple[str, ...],
-) -> bool:
-    """The no-op check, run against the published revision before anything is locked, staged or copied.
+) -> Path | None:
+    """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
 
-    refresh() runs the same check against staging. With revisions it would pass there too, and the build would then
-    publish an identical revision (a database copy and a new CURRENT). Checking here first keeps a no-op read-only.
+    It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
+    only after staging, and the build would then publish an identical copy.
     """
     from code_intel.repo_config import ConfigError
 
     stage("read_cache")
-    if published is None:  # nothing built yet
-        return False
-    manifest = BuildManifest.load(published)
-    if manifest is None:
-        return False
+    if not candidates:  # nothing built yet
+        return None
     try:
         scan = build_scan_context(repo_path, exclude, exclude_file, config)
     except ConfigError:
-        return False  # the build reports it
-    if manifest.path_filter != scan.fingerprint():
-        return False
+        return None  # the build reports it
     frontend_root = Path(frontend) if frontend else None
     if not worktrees_clean(repo_path, frontend_root):
-        return False
+        return None
     digest = inputs_digest(scan, frontend_root, no_language)
-    if not graph_is_current(repo_path, published / "graph.db", frontend_root, manifest, digest):
-        return False
-    no_op()  # --profile reports mode "noop"
-    return True
+    for path in candidates:
+        manifest = BuildManifest.load(path)
+        if manifest is None or manifest.path_filter != scan.fingerprint():
+            continue
+        if graph_is_current(repo_path, path / "graph.db", frontend_root, manifest, digest):
+            return path
+    return None
 
 
 # ── the refresh ──────────────────────────────────────────────────────────────────────────────────────────────────

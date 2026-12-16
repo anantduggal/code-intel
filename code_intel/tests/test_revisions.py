@@ -17,6 +17,7 @@ from code_intel.freshness.revisions import (
     resolve_graph,
     state_dir_of,
 )
+from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo
 
 
@@ -209,3 +210,57 @@ def test_current_carries_the_layer2_state(tmp_path: Path) -> None:
     assert json.loads((store.state_dir / CURRENT_FILE).read_text())["layer2"] == "pending"
     _publish(store, "c" * 40, "no layer2 key")
     assert "layer2" not in json.loads((store.state_dir / CURRENT_FILE).read_text())
+
+
+def _rev(db: Path) -> str:
+    return json.loads((db.parent / CURRENT_FILE).read_text())["rev"]
+
+
+def test_reuse_order_is_the_current_state_then_the_kept_revisions_newest_first(tmp_path: Path) -> None:
+    store = RevisionStore(tmp_path / ".code-intel")
+    a, b, c = (_publish(store, sha * 40, sha) for sha in "abc")
+    assert store.reuse_order() == [c, b, a]
+    store.republish(a, "a" * 40)
+    assert store.current().path == a and store.reuse_order() == [a, c, b]  # type: ignore[union-attr]
+
+
+def test_switching_back_to_a_built_commit_publishes_its_revision_again(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    db = tmp_path / ".code-intel" / "graph.db"
+    first = repo.git("rev-parse", "HEAD")
+    assert _build(repo, db).exit_code == 0
+    first_rev = _rev(db)
+    repo.write("shop/products/pricing.py", "def price(amount):\n    return amount * 3\n")
+    repo.commit("reprice")
+    assert _build(repo, db, "--incremental").exit_code == 0
+    second_rev = _rev(db)
+
+    repo.git("checkout", "-q", first)
+    res = _build(repo, db, "--incremental", "--verbose")
+    assert res.exit_code == 0 and "published again" in res.output, res.output
+    assert _rev(db) == first_rev and len(RevisionStore(db.parent).revisions()) == 2  # nothing was built
+    fresh = tmp_path / "fresh" / "graph.db"
+    assert _build(repo, fresh).exit_code == 0
+    assert diff_graphs(load_graph(db.parent), load_graph(fresh.parent), all_columns=True).identical
+
+    repo.git("checkout", "-q", "-")  # and back again
+    assert "again; nothing to build" in _build(repo, db, "--incremental").output and _rev(db) == second_rev
+
+
+def test_a_kept_revision_is_not_reused_for_other_inputs_or_a_dirty_tree(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    db = tmp_path / ".code-intel" / "graph.db"
+    first = repo.git("rev-parse", "HEAD")
+    assert _build(repo, db).exit_code == 0
+    repo.write("shop/products/pricing.py", "def price(amount):\n    return amount * 3\n")
+    repo.commit("reprice")
+    assert _build(repo, db, "--incremental").exit_code == 0
+    repo.git("checkout", "-q", first)
+
+    other_inputs = _build(repo, db, "--incremental", "--exclude", "shop/products/")
+    assert other_inputs.exit_code == 0 and "again" not in other_inputs.output, other_inputs.output
+
+    repo.write("shop/products/pricing.py", "def price(amount):\n    return amount * 5\n")  # uncommitted
+    dirty = _build(repo, db, "--incremental")
+    assert dirty.exit_code == 0 and "again" not in dirty.output, dirty.output
+    assert any("amount * 5" in (n.source or "") for n in load_graph(db.parent).iter_nodes())

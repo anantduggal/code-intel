@@ -85,6 +85,13 @@ def no_op() -> None:
         profile.mode = "noop"
 
 
+def reused() -> None:
+    """Mark the build as a switch back to a kept revision: CURRENT was pointed at it again, nothing was built."""
+    profile = _current.get()
+    if profile is not None:
+        profile.mode = "reuse"
+
+
 def profile_build(build):
     @click.option("--profile", type=click.Path(path_type=Path, dir_okay=False), metavar="NEW_FILE",
                   help="Write stage times and peak RSS as JSON to a new file.")

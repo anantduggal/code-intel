@@ -128,6 +128,14 @@ class RevisionStore:
         names = [p.name for p in self.graphs.iterdir() if p.is_dir() and not p.name.startswith(STAGING_PREFIX)]
         return sorted(names, key=_published_key)
 
+    def reuse_order(self) -> list[Path]:
+        """Where a build may find its result already made: the current state, then the other kept revisions, newest
+        first (a switch back to a branch usually returns to a recent build)."""
+        cur = self.current()
+        first = self.input_dir()
+        kept = [self.graphs / name for name in reversed(self.revisions()) if not cur or name != cur.rev]
+        return ([first] if first else []) + kept
+
     # -- writing ------------------------------------------------------------
 
     def stage(self, seed_from: Path | None = None, seed_db: bool = False) -> Path:
@@ -162,21 +170,28 @@ class RevisionStore:
         see it without opening the revision.
         """
         now = datetime.now(UTC)
-        rev = f"{now:%Y%m%dT%H%M%S%fZ}-{(sha or 'nogit')[:12]}"
-        record: dict[str, object] = {"rev": rev, "sha": sha, "published_at": now.isoformat()}
+        target = self.graphs / f"{now:%Y%m%dT%H%M%S%fZ}-{(sha or 'nogit')[:12]}"
+        os.replace(staging, target)
+        return self._point_current(target, sha, now)
+
+    def republish(self, revision: Path, sha: str) -> Revision:
+        """Point CURRENT at a kept revision again: a switch back to a commit that was built before. It keeps its name,
+        so servers that still hold it open need not reload anything but CURRENT."""
+        return self._point_current(revision, sha, datetime.now(UTC))
+
+    def _point_current(self, target: Path, sha: str, now: datetime) -> Revision:
+        record: dict[str, object] = {"rev": target.name, "sha": sha, "published_at": now.isoformat()}
         with contextlib.suppress(OSError, ValueError, AttributeError):
-            layer2 = json.loads((staging / "manifest.json").read_text()).get("layer2")
+            layer2 = json.loads((target / "manifest.json").read_text()).get("layer2")
             if layer2 is not None:
                 record["layer2"] = layer2
-        target = self.graphs / rev
-        os.replace(staging, target)
         tmp = self.state_dir / f".{CURRENT_FILE}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
             json.dump(record, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_dir / CURRENT_FILE)
-        return Revision(rev=rev, path=target, sha=sha, published_at=str(record["published_at"]))
+        return Revision(rev=target.name, path=target, sha=sha, published_at=str(record["published_at"]))
 
     @staticmethod
     def discard(staging: Path) -> None:
