@@ -22,7 +22,10 @@ A symbol is confirmed dead only when every gate came back empty:
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
 
-A symbol whose only callers are themselves dead is "transitively dead", and its evidence names those callers.
+A symbol whose only callers are themselves dead is "transitively dead", and its evidence names those callers. When
+a name read was found but did not count, the evidence says why: "its class SegmentSuite is dead, so it cannot run",
+or "its name is read only inside dead code (render_legacy at shop/legacy.py:6)". For a language whose name reads are
+not collected yet, it says so instead of claiming zero reads.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
 have a single low-confidence caller, or that are deprecated. `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
