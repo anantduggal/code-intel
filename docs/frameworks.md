@@ -1,23 +1,70 @@
 # Frameworks, flags and API calls
 
-## Entry points and alive roots
+## Framework plug-ins: endpoints and alive roots
 
-A function that a framework calls is alive even when no code in the repository calls it. The build recognizes:
+A framework calls some of your code for you: route handlers, ORM hooks, CLI commands, test fixtures, migration
+steps. Plain call graphs miss those calls, so the handlers look unused and the routes are missing. Framework
+plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
 
-| Framework | Recognized by | Becomes |
+- **Endpoints.** Each route becomes an `Endpoint` node (`endpoint:{METHOD}:{path}`) with a `ROUTES_TO` edge to its
+  handler.
+  - The path includes its full mount prefix (FastAPI `include_router`, Flask `register_blueprint`, Django
+    `include()`), resolved from literals, f-strings and string constants, including a settings object's
+    defaults.
+  - Every parameter style is written as `{name}` (`<int:id>`, `:id`, `[id]`, `(?P<id>…)`), so frontend calls and
+    backend routes can be matched; the declared form stays in `raw_path`.
+  - A prefix that cannot be resolved statically is marked `prefix_dynamic`.
+- **Alive roots.** These are the functions, methods and classes the framework calls. Each one is alive with an
+  `alive_reason` that names the rule, for example `alive_framework: route GET /orders/{order_id}`.
+
+Rules that match base classes and names run only when the repository uses the plug-in's packages. A base class
+counts only when it resolves outside the repository, so a project's own `BaseCommand` is not taken for Django's.
+
+| Plug-in | Routes | Alive |
 |---|---|---|
-| FastAPI | `@router.get/post/put/delete/patch`, `@app.<method>` | an `Endpoint` node (`ROUTES_TO` the handler) |
-| Temporal | `@workflow.defn`, `@activity.defn` | `Workflow` / `Activity` nodes |
-| Ray Serve | `@serve.deployment`, `@serve.ingress` | a deployment node |
-| Flask | `@<blueprint>.route(...)` | an alive root |
-| click / typer | `@click.command`, `@<group>.command()`, `@<group>.group()`, `@<app>.command()` | an alive root (shown as an entry point in the generated docs) |
-| Celery | `@app.task`, `@shared_task` | an alive root |
-| signals | `@receiver`, `@connect`, `@on_event` | an alive root |
-| pytest | `test_*` functions, `@pytest.fixture` | test roots |
-| console scripts | `[project.scripts]` in `pyproject.toml`, `setup.cfg` entry points | alive roots |
+| `fastapi` | `APIRouter` / `FastAPI` objects, found by their constructor or one import away. Verbs, `api_route`, `websocket`, prefixes across `include_router` | Route handlers, exception handlers, middleware |
+| `flask` | `Flask` / `Blueprint` / `Quart` objects, `route` and verb shortcuts, `add_url_rule` with `MethodView.as_view`, `register_blueprint(url_prefix=)`, routes inside `create_app()` | Request hooks, `MethodView` methods, app factories |
+| `django` | `urlpatterns` with `path` / `re_path` / `url`, and `include()` chains from `ROOT_URLCONF` (at most 8 mount points per URLconf, so include cycles stay bounded). Function views (`require_*`, `api_view` methods), class-based views (one route per defined verb), DRF routers (list/detail, `@action`, the `DefaultRouter` API root) | Models, managers, admin, forms, serializers, permissions, middleware, commands, migrations, app configs, template tags, dotted paths named in settings |
+| `celery` | none | `@*.task`, `periodic_task`, dramatiq / rq / huey actors, signal receivers, `Task` subclasses |
+| `cli` | none | Click / Typer commands and callbacks, `typer.run`, `fire.Fire`, argparse `set_defaults(func=)` |
+| `pytest` | none | Fixtures, hook implementations, `test_*` functions, `Test*` classes, unittest `TestCase` methods |
+| `temporal` | `Workflow` / `Activity` nodes | `@workflow.defn` / `@activity.defn` with their `run` / `signal` / `query` / `update` |
+| `ray` | Ray Serve deployment nodes | `@serve.deployment`, `@ray.remote` |
+| `alembic` | none | `upgrade` / `downgrade` in revision files, `env.py` hooks |
+| `model-libraries` | none | Pydantic validators and serializers, SQLAlchemy `validates` / event listeners, Marshmallow hooks, Strawberry / Graphene resolvers |
+| `python-core` | none | `@property`, signal handlers |
+| `config` | Route decorators from `.code-intel.toml` | Decorators and names from `.code-intel.toml` |
 
-Anything else that keeps code alive (a plug-in loader, a registry keyed by string) goes in the
-[dead-code allowlist](configuration.md#dead-code-allowlist).
+You can configure your own conventions in `.code-intel.toml`. With no config the `config` plug-in adds nothing.
+
+```toml
+[frameworks]
+disabled = ["ray"]                 # or: enabled = ["fastapi", "pytest"]
+
+[dead_code]
+alive_decorators = ["@pipeline_step", "@jobs.*"]   # fnmatch on the decorator name
+alive_patterns = ["handle_*", "on_*_event"]          # fnmatch on a function / method / class name
+
+[[entry_points.decorators]]       # a homegrown route decorator
+decorator = "@api_endpoint"
+method = "POST"                   # or: method_kw = "method"
+path_arg = 0                      # or: path_kw = "path"
+```
+
+The `pyproject.toml` [dead-code allowlist](configuration.md#dead-code-allowlist) works alongside these.
+
+Routes are scored against hand-listed routes of public apps at pinned tags with `eval/score_routes.py`, using the
+truth files in `eval/labels/routes/`:
+
+```bash
+code-intel build --repo <clone> --db <out>/graph.db
+python eval/score_routes.py --graph <out> --repo <clone> --truth eval/labels/routes/<app>.tsv [--under backend/]
+```
+
+Each plug-in's time is logged under `pipeline.frameworks.stage`. A failing plug-in is logged and skipped; it never
+fails the build. To write a plug-in, subclass `BaseFrameworkPlugin` (`pipeline/frameworks/base.py`) and register
+it in `_builtins()` (`pipeline/frameworks/__init__.py`), or ship it under the `code_intel.frameworks` entry-point
+group (see `CONTRIBUTING.md`).
 
 ## Feature flags
 
