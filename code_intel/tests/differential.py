@@ -175,6 +175,20 @@ def _co_change(n: int) -> Callable[[Repo], None]:
     return apply
 
 
+_WORKFLOW = ".github/workflows/tests.yaml"
+
+
+def _step_non_source_added(repo: Repo) -> None:
+    """A commit that touches no Python file: CI config and docs only."""
+    repo.write(_WORKFLOW, "name: tests\non: [push]\n")
+    repo.write("docs/orders.md", "# Orders\n")
+
+
+def _step_non_source_edited(repo: Repo) -> None:
+    """File size and line count of a non-source file change; no Python file does (Codex 01:13)."""
+    repo.write(_WORKFLOW, "name: tests\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n")
+
+
 STEPS: list[tuple[str, Callable[[Repo], None]]] = [
     ("add_module", _step_add_module),
     ("ambiguity", _step_ambiguity),
@@ -188,6 +202,8 @@ STEPS: list[tuple[str, Callable[[Repo], None]]] = [
     ("coupled_cascade", _step_coupled_cascade),
     ("external_type_added", _step_external_type_added),
     ("external_type_removed", _step_external_type_removed),
+    ("non_source_added", _step_non_source_added),
+    ("non_source_edited", _step_non_source_edited),
 ]
 
 
