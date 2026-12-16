@@ -59,6 +59,16 @@ _ELEM_CALLBACKS = frozenset({
 _ELEM_RESULTS = frozenset({"find", "findLast", "at", "pop", "shift"})
 _SAME_RESULTS = frozenset({"filter", "slice", "concat", "reverse", "sort", "toSorted", "toReversed"})
 _UNKNOWN = ("unknown",)
+# Subtrees no runtime call can sit in: type syntax and imports. The walk skips them (and leaves) because its cost is
+# per visited node: on TanStack query (510 files) this cut the walk's visits from 142k, with identical edges.
+_NO_CALLS = frozenset({
+    "type_annotation", "type_arguments", "type_parameters", "interface_declaration", "type_alias_declaration",
+    "import_statement", "ambient_declaration", "implements_clause", "extends_type_clause", "type_predicate_annotation",
+    "asserts_annotation", "comment", "predefined_type", "type_identifier", "nested_type_identifier", "generic_type",
+    "object_type", "union_type", "intersection_type", "function_type", "constructor_type", "array_type",
+    "tuple_type", "readonly_type", "lookup_type", "index_type_query", "conditional_type", "literal_type",
+    "parenthesized_type", "type_query", "infer_type", "template_literal_type",
+})
 _MAX_DEPTH = 400
 _MAX_CHAIN = 12
 
@@ -105,8 +115,14 @@ class TsCallTracer:
         self._tsr = tsr
         self._ts_ext = _TS_GRAMMAR_EXTENSIONS
         self._parsers = {"ts": Parser(TS_LANGUAGE), "tsx": Parser(TSX_LANGUAGE)}
-        self.workspace = tsr._build_workspace_index(frontend_root)
-        self.tsconfigs = tsr._load_tsconfigs(frontend_root, self.workspace)
+        # The import resolver ran moments ago on the same root and left its package index and tsconfigs here, so
+        # the tracer does not read and JSONC-parse ~200 files a second time. Recomputed when absent.
+        loaded = tsr.LOADED.pop(Path(frontend_root).resolve(), None)
+        if loaded is not None:
+            self.workspace, self.tsconfigs = loaded
+        else:
+            self.workspace = tsr._build_workspace_index(frontend_root)
+            self.tsconfigs = tsr._load_tsconfigs(frontend_root, self.workspace)
         self.suffix_index = tsr._build_suffix_index(graph)
         self.modules: dict[str, Module | None] = {}
         self._targets: dict[tuple[str, str], Module | None] = {}
@@ -132,16 +148,18 @@ class TsCallTracer:
         if path in self.modules:
             return self.modules[path]
         self.modules[path] = None
-        try:
-            source = (self.root / path.removeprefix("frontend/")).read_bytes()
-        except OSError:
-            return None
         from pipeline.ts_parser import PARSED
 
         cached = PARSED.pop(path, None)
-        if cached is not None and cached[0] == source:
+        if cached is not None:
+            # Parsed earlier in this build: the very tree the graph's definitions came from. Re-reading the file to
+            # compare cost one open per file (0.1 s on 510 files) and could only disagree if it changed mid-build.
             tree = cached[1]
         else:
+            try:
+                source = (self.root / path.removeprefix("frontend/")).read_bytes()
+            except OSError:
+                return None
             tree = self._parsers["ts" if Path(path).suffix in self._ts_ext else "tsx"].parse(source)
         m = Module(path=path, tree=tree)
         self._index(m)
@@ -710,6 +728,8 @@ def _declared_names(body: Any) -> set[str]:
         n = stack.pop()
         for c in n.named_children:
             t = c.type
+            if not c.named_child_count or t in _NO_CALLS:
+                continue  # declarations are never leaves and never sit in type syntax (same filter as the walk)
             if t in ("function_declaration", "generator_function_declaration", "class_declaration", "abstract_class_declaration"):
                 name = c.child_by_field_name("name")
                 if name is not None:
@@ -812,7 +832,8 @@ class _Walker:
                 info = self.tr.class_info(self.m, node)
             self.classes.append(info)
             for c in node.named_children:
-                self.walk(c, depth + 1)
+                if c.named_child_count and c.type not in _NO_CALLS:
+                    self.walk(c, depth + 1)
             self.classes.pop()
             return
         if t in _FUNCTIONS:
@@ -856,7 +877,9 @@ class _Walker:
         elif t in ("jsx_opening_element", "jsx_self_closing_element"):
             self.jsx(node)
         for c in node.named_children:
-            self.walk(c, depth + 1)
+            # A leaf (no named children) holds no call, and walk() acts on no leaf type.
+            if c.named_child_count and c.type not in _NO_CALLS:
+                self.walk(c, depth + 1)
 
     def function(self, node: Any, depth: int) -> None:
         scope: dict[str, Any] = {}
@@ -1122,5 +1145,8 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
         added = tracer.run(changed_files)
     finally:
         PARSED.clear()  # trees are only shared within one build
+        from pipeline import ts_import_resolver as tsr
+
+        tsr.LOADED.clear()
     logger.info("TS call tracer: %d edges (%s)", added, dict(tracer.stats.most_common(12)))
     return {"edges": added, **tracer.stats}

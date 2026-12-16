@@ -73,6 +73,11 @@ class ResolvedImport:
 # ---------------------------------------------------------------------------
 
 
+# frontend root -> (package index, tsconfigs) of the last resolve_ts_imports run, handed to the call tracer of the
+# same build (pipeline.languages.ts_calls pops it and clears it), so neither is loaded twice.
+LOADED: dict[Path, tuple[dict[str, str], dict]] = {}
+
+
 def resolve_ts_imports(
     graph: KnowledgeGraph,
     symbol_table: SymbolTable,
@@ -101,6 +106,7 @@ def resolve_ts_imports(
     # Pass 1: Build indexes
     workspace = _build_workspace_index(frontend_root)
     tsconfigs = _load_tsconfigs(frontend_root, workspace)
+    LOADED[frontend_root.resolve()] = (workspace, tsconfigs)  # for the call tracer, which runs next
     suffix_index = _build_suffix_index(graph)
 
     logger.info(
