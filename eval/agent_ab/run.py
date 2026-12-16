@@ -370,6 +370,8 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
     usage_sum = Counter()
     seen_msg_ids: set[str] = set()
     tool_errors = 0
+    ci_ids: set[str] = set()
+    ci_errors = 0
     for ln in lines:
         ln = ln.strip()
         if not ln:
@@ -401,6 +403,8 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
                     tool_calls[name] += 1
                     if name.startswith(MCP_PREFIX):
                         ci_seq.append(name[len(MCP_PREFIX):])
+                        if blk.get("id"):
+                            ci_ids.add(blk["id"])
                 elif blk.get("type") == "text":
                     texts.append(blk.get("text", ""))
             if texts:
@@ -409,6 +413,7 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
             for blk in (ev.get("message") or {}).get("content") or []:
                 if isinstance(blk, dict) and blk.get("type") == "tool_result" and blk.get("is_error"):
                     tool_errors += 1
+                    ci_errors += blk.get("tool_use_id") in ci_ids
         elif typ == "result":
             result = ev
     final_text = result.get("result") or last_assistant_text
@@ -438,6 +443,7 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
         "ci_sequence": ci_seq,
         "used_ci": bool(ci_seq),
         "tool_errors": tool_errors,
+        "ci_errors": ci_errors,
         "mcp_status": mcp_status,
         "ci_tools_listed": ci_tools_listed,
         "model_reported": init.get("model"),

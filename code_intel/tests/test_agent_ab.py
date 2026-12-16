@@ -297,3 +297,16 @@ def test_ci_ref_needs_src_and_sha(tmp_path):
     for bad in ("d5d1d2c", "https://example.com/repo.git@d5d1d2c", "@abcdef1"):
         with pytest.raises(SystemExit):
             run.ensure_ci_ref(tmp_path, bad)
+
+
+def test_parse_stream_counts_errors_of_code_intel_calls_only():
+    lines = [
+        json.dumps({"type": "assistant", "message": {"id": "1", "usage": {}, "content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp__codeintel__impact"},
+            {"type": "tool_use", "id": "t2", "name": "Grep"}]}}),
+        json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": True},
+            {"type": "tool_result", "tool_use_id": "t2", "is_error": True}]}}),
+    ]
+    p = run.parse_stream(lines)
+    assert p["tool_errors"] == 2 and p["ci_errors"] == 1
