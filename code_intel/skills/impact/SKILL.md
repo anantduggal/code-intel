@@ -18,7 +18,7 @@ then check each level with `code-intel sites`, which joins the graph with a word
 2. **Level 1, checked:** `code-intel sites <X>`. Its graph-confirmed callers, plus every open line you read and
    decide (unresolved calls, references, strings, graph-only), are level 1. Where `sites` names a nested def
    (`outer.inner`), it replaces `outer`.
-3. **Level 2, checked:** for EACH level-1 caller `C`, run `code-intel sites <C>` (use `path:line` of one of its call lines from step 2 if the name is
+3. **Level 2, checked:** for EACH level-1 caller `C`, run `code-intel sites <C>`, all of them in one message (use `path:line` of one of its call lines from step 2 if the name is
    common; for a nested def `outer.inner` with no graph node, use `--name inner`). Its callers are level 2. Go one
    level further only if the question asks for depth 3.
 4. **Tests to run:** the impact line "Tests that reach it", plus `--tests` hits from step 2. Run the narrowest first.
