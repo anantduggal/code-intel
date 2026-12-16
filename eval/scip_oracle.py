@@ -355,6 +355,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
                                                                      descriptor_name(occ.symbol)), occ.enclosing)
     profile = PROFILES.get(language)
     sep = profile.path_separator if profile is not None else "::"
+    call_after = profile.call_after if profile is not None and profile.call_after is not None else _CALL_AFTER
     if profile is not None and profile.rename is not None:
         for d in defs.values():
             d.name = profile.rename(d, defs)
@@ -403,7 +404,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
             if target_def.cls not in callables:
                 continue
             after = text[end : end + 200]
-            in_call = bool(_MACRO_AFTER.match(after)) if target_def.cls == "macro" else bool(_CALL_AFTER.match(after))
+            in_call = bool(_MACRO_AFTER.match(after)) if target_def.cls == "macro" else bool(call_after.match(after))
             if not in_call:
                 notes["fn_reference_not_call"] += 1
                 continue
@@ -431,6 +432,8 @@ class LanguageProfile:
     rename: Callable[[Definition, dict[str, Definition]], str] | None = None  # name a graph node carries (`<init>`)
     import_line: re.Pattern | None = None  # one match per import statement; None: the built-in Rust `use` scanner
     path_separator: str = "::"  # a name followed by this inside an import is a path segment, not a leaf
+    # what follows a function reference in call position; None: Rust's `f(`, `f::<T>(`. Java needs `new Foo<>(..)`.
+    call_after: re.Pattern | None = None
 
 
 PROFILES: dict[str, LanguageProfile] = {}

@@ -524,6 +524,47 @@ def test_scip_oracle_decodes_and_scores(tmp_path: Path, built) -> None:
     assert main(["--index", str(index), "--repo", str(repo_path), "--graph", str(db.parent)]) == 0
 
 
+def test_scip_profile_call_after(tmp_path: Path) -> None:
+    """A profile's call_after decides what must follow a reference for it to count as a call: Java's
+    ``new Box<>(1)`` is one only with a pattern that allows the diamond before ``(``."""
+    import re
+
+    from eval import scip_oracle as so
+
+    lines = ["class A {", "  void f() { g(); new Box<>(1); }", "  void g() {}", "}", "class Box { Box(int x) {} }"]
+    (tmp_path / "A.java").write_text("\n".join(lines) + "\n")
+    f, g, ctor = "semanticdb maven . . A#f().", "semanticdb maven . . A#g().", "semanticdb maven . . Box#`<init>`()."
+
+    def occ(line: int, word: str, symbol: str, *, after: int = 0, role: int = 0, enclosing=None) -> so.Occurrence:
+        col = lines[line].index(word, after)
+        return so.Occurrence(line, col, line, col + len(word), symbol, role, enclosing)
+
+    doc = so.Document(path="A.java", language="java", occurrences=[
+        occ(1, "f", f, role=so.DEFINITION, enclosing=(1, 2, 1, len(lines[1]))),
+        occ(2, "g", g, role=so.DEFINITION, enclosing=(2, 2, 2, len(lines[2]))),
+        occ(4, "Box", ctor, after=6, role=so.DEFINITION, enclosing=(4, 12, 4, len(lines[4]) - 2)),
+        occ(1, "g", g, after=10),
+        occ(1, "Box", ctor),
+    ])
+    index = so.ScipIndex(documents=[doc])
+    base = so.PROFILES["java"]
+
+    def callees(profile: so.LanguageProfile) -> set[str]:
+        so.register_profile("java", profile)
+        return {(caller, callee) for _p, _l, caller, callee in so.build_truth(index, tmp_path, "java").call_sites}
+
+    try:
+        default = callees(base)
+        diamond = callees(so.LanguageProfile(extensions=base.extensions, def_filter=base.def_filter,
+                                             rename=base.rename, import_line=base.import_line,
+                                             path_separator=base.path_separator,
+                                             call_after=re.compile(r"\s*(?:<[^;{}()]*>\s*)?\(")))
+    finally:
+        so.register_profile("java", base)
+    assert default == {(f, g)}
+    assert diamond == {(f, g), (f, ctor)}
+
+
 def test_scip_typed_ranges_decode(tmp_path: Path) -> None:
     """Newer indexers leave the packed range empty and send typed range submessages (fields 8-11)."""
     from eval.scip_oracle import load_index
