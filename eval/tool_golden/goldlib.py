@@ -59,14 +59,14 @@ class RepoIndex:
     def _walk(self, rel: str, node: ast.AST, stack: list[str], cls: ast.ClassDef | None) -> None:
         for ch in ast.iter_child_nodes(node):
             if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                qual = ".".join(stack + [ch.name])
+                qual = ".".join([*stack, ch.name])
                 if isinstance(ch, ast.ClassDef):
                     kind = "Class"
                 else:
                     kind = "Method" if isinstance(node, ast.ClassDef) else "Function"
                 first = min([ch.lineno] + [d.lineno for d in ch.decorator_list])
                 self.defs.append(Def(rel, qual, kind, ch.lineno, first, ch.end_lineno or ch.lineno, ch))
-                self._walk(rel, ch, stack + [ch.name], ch if isinstance(ch, ast.ClassDef) else cls)
+                self._walk(rel, ch, [*stack, ch.name], ch if isinstance(ch, ast.ClassDef) else cls)
             else:
                 self._walk(rel, ch, stack, cls)
 
@@ -295,8 +295,14 @@ def score(q: dict, text: str, idx: RepoIndex) -> dict:
         hits = ranked_hits(text, idx)
         truth = q["truth"][0]
         rank = next((i + 1 for i, h in enumerate(hits) if h == truth), None)
-        return {"metric": 1.0 if rank == 1 else 0.0, "hit1": rank == 1, "hit5": bool(rank and rank <= 5),
-                "rr": 1.0 / rank if rank else 0.0, "rank": rank, "n_results": len(hits)}
+        return {
+            "metric": 1.0 if rank == 1 else 0.0,
+            "hit1": rank == 1,
+            "hit5": bool(rank and rank <= 5),
+            "rr": 1.0 / rank if rank else 0.0,
+            "rank": rank,
+            "n_results": len(hits),
+        }
     if op == "callers":
         text = sections(text, ("caller",))
     elif op == "callees":
@@ -309,7 +315,12 @@ def score(q: dict, text: str, idx: RepoIndex) -> dict:
         at_k["recall"] = at_k["tp"] / min(k, len(q["truth"])) if q["truth"] else 1.0
         p, r = at_k["precision"], at_k["recall"]
         at_k["f1"] = 2 * p * r / (p + r) if p + r else 0.0
-        return {"metric": at_k["f1"], **{f"{a}_at_k": b for a, b in at_k.items()},
-                "f1_set": prf(items, q["truth"])["f1"], "file_items": files, "pred": items[:50]}
+        return {
+            "metric": at_k["f1"],
+            **{f"{a}_at_k": b for a, b in at_k.items()},
+            "f1_set": prf(items, q["truth"])["f1"],
+            "file_items": files,
+            "pred": items[:50],
+        }
     s = prf(items, q["truth"])
     return {"metric": s["f1"], **s, "exact": s["f1"] == 1.0, "file_items": files, "pred": items[:50]}

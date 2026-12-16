@@ -41,8 +41,34 @@ MAX_AST_FILES = 3  # edited files given a fresh parse per call
 REFRESH_EVERY_S = 600
 
 HIT = re.compile(r"^(.+?):(\d+):")
-STOP = {"def", "class", "self", "cls", "import", "from", "return", "async", "await", "lambda", "None", "True", "False",
-        "and", "not", "for", "with", "yield", "raise", "except", "elif", "else", "while", "pass", "print", "super"}
+STOP = {
+    "def",
+    "class",
+    "self",
+    "cls",
+    "import",
+    "from",
+    "return",
+    "async",
+    "await",
+    "lambda",
+    "None",
+    "True",
+    "False",
+    "and",
+    "not",
+    "for",
+    "with",
+    "yield",
+    "raise",
+    "except",
+    "elif",
+    "else",
+    "while",
+    "pass",
+    "print",
+    "super",
+}
 
 
 def idents(pattern: str) -> list[str]:
@@ -90,12 +116,17 @@ class Index:
 
     def enclosing(self, rel: str, line: int):
         return self.con.execute(
-            "SELECT qual, kind, start, sid FROM defs WHERE path = ? AND start <= ? AND end >= ? "
-            "ORDER BY start DESC LIMIT 1", (rel, line, line)).fetchone()
+            "SELECT qual, kind, start, sid FROM defs WHERE path = ? AND start <= ? AND end >= ? ORDER BY start DESC LIMIT 1",
+            (rel, line, line),
+        ).fetchone()
 
     def callees(self, rel: str, line: int) -> list[str]:
-        return [r[0] for r in self.con.execute(
-            "SELECT DISTINCT callee_qual FROM calls WHERE path = ? AND line = ? ORDER BY callee_qual", (rel, line))]
+        return [
+            r[0]
+            for r in self.con.execute(
+                "SELECT DISTINCT callee_qual FROM calls WHERE path = ? AND line = ? ORDER BY callee_qual", (rel, line)
+            )
+        ]
 
     def n_callers(self, sid: str) -> int:
         r = self.con.execute("SELECT n_callers FROM names WHERE sid = ?", (sid,)).fetchone()
@@ -116,7 +147,7 @@ def _ast_enclosing(path: str, lines: list[int]) -> dict[int, str]:
     def walk(node, stack):
         for ch in ast.iter_child_nodes(node):
             if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                q = stack + [ch.name]
+                q = [*stack, ch.name]
                 first = min([ch.lineno] + [d.lineno for d in ch.decorator_list])
                 spans.append((first, ch.end_lineno or ch.lineno, ".".join(q)))
                 walk(ch, q)
@@ -184,8 +215,9 @@ def hit_lines(idx: Index, content: str, cwd: str) -> tuple[list[str], dict]:
             if ast_files < MAX_AST_FILES:
                 ast_files += 1
                 enc = _ast_enclosing(os.path.join(idx.root, rel), by_file[rel])
-                rows = [f"  {ln}: in {enc[ln]} (file edited since the graph was built; callee not resolved)"
-                        for ln in by_file[rel] if ln in enc]
+                rows = [
+                    f"  {ln}: in {enc[ln]} (file edited since the graph was built; callee not resolved)" for ln in by_file[rel] if ln in enc
+                ]
         if rows:
             out.append(rel)
             out.extend(rows)
@@ -202,17 +234,19 @@ def ident_lines(idx: Index, pattern: str) -> list[str]:
             break
         rows = idx.con.execute(
             "SELECT sid, path, start, kind, n_callers, (path LIKE '%test%') AS t FROM names WHERE name = ? "
-            "ORDER BY t, n_callers DESC, path LIMIT ?", (name, MAX_DEFS + 1)).fetchall()
+            "ORDER BY t, n_callers DESC, path LIMIT ?",
+            (name, MAX_DEFS + 1),
+        ).fetchall()
         if not rows:
             continue
         total = idx.con.execute("SELECT count(*) FROM names WHERE name = ?", (name,)).fetchone()[0]
-        out.append(f"`{name}`: {total} definition(s) in the graph" + (", showing the first {MAX_DEFS}"
-                                                                     if total > MAX_DEFS else ""))
+        out.append(f"`{name}`: {total} definition(s) in the graph" + (", showing the first {MAX_DEFS}" if total > MAX_DEFS else ""))
         for sid, path, start, kind, n, _t in rows[:MAX_DEFS]:
-            qual = sid.rsplit(":", 1)[0][len(path) + 1:]
+            qual = sid.rsplit(":", 1)[0][len(path) + 1 :]
             callers = idx.con.execute(
-                "SELECT caller_qual, path, min(line) FROM calls WHERE callee = ? GROUP BY caller "
-                "ORDER BY path, min(line) LIMIT ?", (sid, MAX_CALLERS)).fetchall()
+                "SELECT caller_qual, path, min(line) FROM calls WHERE callee = ? GROUP BY caller ORDER BY path, min(line) LIMIT ?",
+                (sid, MAX_CALLERS),
+            ).fetchall()
             line = f"- {path}:{qual} ({kind}, line {start}): {n} resolved caller(s)"
             if callers:
                 line += ": " + "; ".join(f"{cq} ({cp}:{cl})" for cq, cp, cl in callers)
@@ -242,10 +276,27 @@ def maybe_refresh(idx: Index, index_path: str) -> bool:
     try:
         with open(lock, "w") as fh:
             fh.write(str(os.getpid()))
-        subprocess.Popen([m["python"], "-P", "-m", "code_intel.agent.grep_index", "--db", m["db"], "--repo",
-                          m["root"], "--out", index_path, "--python", m["python"]],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, cwd=os.path.dirname(index_path) or ".")
+        subprocess.Popen(
+            [
+                m["python"],
+                "-P",
+                "-m",
+                "code_intel.agent.grep_index",
+                "--db",
+                m["db"],
+                "--repo",
+                m["root"],
+                "--out",
+                index_path,
+                "--python",
+                m["python"],
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=os.path.dirname(index_path) or ".",
+        )
     except OSError:
         return False
     return True
@@ -278,8 +329,10 @@ def annotate(data: dict, index_path: str) -> tuple[str, dict]:
     il = ident_lines(idx, ti.get("pattern") or "")
     stats["idents"] = sum(1 for x in il if x.startswith("`"))
     if il:
-        parts.append("code-intel graph, definitions named in the pattern and their resolved callers (calls through "
-                     "self, super() and subclasses included; dynamic calls may be missing):")
+        parts.append(
+            "code-intel graph, definitions named in the pattern and their resolved callers (calls through "
+            "self, super() and subclasses included; dynamic calls may be missing):"
+        )
         parts.extend(il)
     if not parts:
         return "", stats
@@ -301,16 +354,14 @@ def main(argv: list[str]) -> int:
         data = json.load(sys.stdin)
         text, stats = annotate(data, index_path)
         if text:
-            sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-                                                                "additionalContext": text}}))
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
     except Exception as e:  # noqa: BLE001 -- a hook must never break the agent's Grep
         stats = {"error": f"{type(e).__name__}: {e}"[:200]}
     log = os.environ.get("CODE_INTEL_HOOK_LOG")
     if log:
         try:
             with open(log, "a") as fh:
-                fh.write(json.dumps({"ms": round((time.perf_counter() - t0) * 1000, 2), "chars": len(text),
-                                     **stats}) + "\n")
+                fh.write(json.dumps({"ms": round((time.perf_counter() - t0) * 1000, 2), "chars": len(text), **stats}) + "\n")
         except OSError:
             pass
     return 0

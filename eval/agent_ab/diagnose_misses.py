@@ -35,9 +35,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "tool_golden"))
-import run
-from goldlib import RepoIndex, parse_items
-from score import parse_item
+import run  # noqa: E402
+from goldlib import RepoIndex, parse_items  # noqa: E402
+from score import parse_item  # noqa: E402
 
 
 def transcript_calls(path: Path) -> list[dict]:
@@ -74,7 +74,7 @@ def transcript_calls(path: Path) -> list[dict]:
                         pass
                 by_id[c["tool_use_id"]]["text"] = t
     for i, rec in enumerate(calls):
-        rec["after"] = order[i + 1:]
+        rec["after"] = order[i + 1 :]
     return calls
 
 
@@ -108,8 +108,7 @@ def diagnose(row: dict, task: dict, idx: RepoIndex, files: set[str], raw: Path) 
         """The innermost enclosing Function/Method of a nested def that a code-intel reply named instead of it."""
         rel, qual = item.split(":", 1)
         outer = [f"{rel}:{'.'.join(qual.split('.')[:i])}" for i in range(1, qual.count(".") + 1)]
-        hits = [o for o in outer if o in tool_items and o in idx.by_item and
-                idx.by_item[o].kind in ("Function", "Method")]
+        hits = [o for o in outer if o in tool_items and o in idx.by_item and idx.by_item[o].kind in ("Function", "Method")]
         return hits[-1] if hits else None
 
     fn, fp, outers = [], [], {}
@@ -136,13 +135,28 @@ def diagnose(row: dict, task: dict, idx: RepoIndex, files: set[str], raw: Path) 
     checked_after = last_ci is not None and any(t in ("Grep", "Read", "Bash", "Glob") for t in calls[last_ci]["after"])
     # "stopped early": the answer is exactly what code-intel said, code-intel lacked a gold item, and the agent never
     # checked it with grep/read; a run that verified and still missed is an agent miss, not over-trust
-    stopped = (bool(ci) and all(any(_same(a, x) for x in tool_items) for a in (answer[:k] if k else answer))
-               and any(c == "graph: missing" or c.startswith("graph: nested") for _, c in fn) and not checked_after)
-    return {"task": row["task_id"], "arm": row["arm"], "seed": row["seed"], "f1": row["f1"], "k": k,
-            "turns": row.get("num_turns"), "ci_calls": [f"{c['tool'][len(run.MCP_PREFIX):]}({json.dumps(c['input'])[:80]})"
-                                                       for c in ci],
-            "n_truth": (sc.get("n_truth")), "n_answer": len(answer), "n_tool_items": len(tool_items),
-            "fn": fn, "fp": fp, "stopped_early": stopped, "checked_after_ci": checked_after}
+    stopped = (
+        bool(ci)
+        and all(any(_same(a, x) for x in tool_items) for a in (answer[:k] if k else answer))
+        and any(c == "graph: missing" or c.startswith("graph: nested") for _, c in fn)
+        and not checked_after
+    )
+    return {
+        "task": row["task_id"],
+        "arm": row["arm"],
+        "seed": row["seed"],
+        "f1": row["f1"],
+        "k": k,
+        "turns": row.get("num_turns"),
+        "ci_calls": [f"{c['tool'][len(run.MCP_PREFIX) :]}({json.dumps(c['input'])[:80]})" for c in ci],
+        "n_truth": (sc.get("n_truth")),
+        "n_answer": len(answer),
+        "n_tool_items": len(tool_items),
+        "fn": fn,
+        "fp": fp,
+        "stopped_early": stopped,
+        "checked_after_ci": checked_after,
+    }
 
 
 def main() -> int:
@@ -158,8 +172,15 @@ def main() -> int:
     tasks = {t["id"]: t for t in run.load_tasks([a.tasks])}
     fixtures = run.load_fixtures(None)
     rows = [json.loads(x) for x in (Path(a.runs) / "results.jsonl").read_text().splitlines() if x.strip()]
-    rows = [r for r in rows if not r.get("harness_error") and r["arm"] in a.arms.split(",")
-            and r["class"] == a.cls and r["f1"] <= a.max_f1 and r["task_id"] in tasks]
+    rows = [
+        r
+        for r in rows
+        if not r.get("harness_error")
+        and r["arm"] in a.arms.split(",")
+        and r["class"] == a.cls
+        and r["f1"] <= a.max_f1
+        and r["task_id"] in tasks
+    ]
     idxs, files = {}, {}
     out = []
     for r in sorted(rows, key=lambda r: (r["task_id"], r["arm"], r["seed"])):
@@ -170,14 +191,19 @@ def main() -> int:
         raw = Path(a.runs) / "raw" / f"{r['task_id']}__{r['arm']}__s{r['seed']}.jsonl"
         out.append(diagnose(r, tasks[r["task_id"]], idxs[repo], files[repo], raw))
     causes = Counter(c.split(" (")[0] for d in out for _, c in d["fn"] + d["fp"])  # by cause, not per symbol
-    lines = [f"# Misses: {a.runs} arms {a.arms}, class {a.cls}, F1 ≤ {a.max_f1}: {len(out)} runs", "",
-             "| task | arm s | F1 | turns | code-intel calls | FN (cause) | FP (cause) | stopped early |",
-             "|---|---|---|---|---|---|---|---|"]
+    lines = [
+        f"# Misses: {a.runs} arms {a.arms}, class {a.cls}, F1 ≤ {a.max_f1}: {len(out)} runs",
+        "",
+        "| task | arm s | F1 | turns | code-intel calls | FN (cause) | FP (cause) | stopped early |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
     for d in out:
         fn = "; ".join(f"{t.split(':', 1)[1]} ({c})" for t, c in d["fn"]) or "-"
         fp = "; ".join(f"{t.split(':', 1)[1]} ({c})" for t, c in d["fp"]) or "-"
-        lines.append(f"| {d['task']} | {d['arm']} s{d['seed']} | {d['f1']:.2f} | {d['turns']} | "
-                     f"{', '.join(d['ci_calls']) or '-'} | {fn} | {fp} | {'yes' if d['stopped_early'] else 'no'} |")
+        lines.append(
+            f"| {d['task']} | {d['arm']} s{d['seed']} | {d['f1']:.2f} | {d['turns']} | "
+            f"{', '.join(d['ci_calls']) or '-'} | {fn} | {fp} | {'yes' if d['stopped_early'] else 'no'} |"
+        )
     lines += ["", "Causes over all FN + FP items:", ""] + [f"- {c}: {n}" for c, n in causes.most_common()]
     md = "\n".join(lines) + "\n"
     if a.md:
