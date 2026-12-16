@@ -9,7 +9,7 @@
  {"q": "look up who calls and what is called for top matches to add context", "gold": ["code_intel/agent/augmentation.py:enrich_symbols:Function"]},
  {"q": "keep only frontend or backend results", "gold": ["code_intel/mcp/scope.py:filter_results_by_scope:Function"]},
  {"q": "list files added modified removed or renamed between two commits", "gold": ["pipeline/fingerprint.py:compute_changed_files:Function", "pipeline/fingerprint.py:_parse_git_diff_output:Function"]},
- {"q": "find dependent files that must be reprocessed when a file changes", "gold": ["code_intel/cli.py:_compute_cascade_set:Function"]},
+ {"q": "find dependent files that must be reprocessed when a file changes", "gold": ["code_intel/freshness/refresh.py:cascade_files:Function"]},
  {"q": "files that tend to be modified in the same commits", "gold": ["pipeline/coupling.py:detect_coupling:Function"]},
  {"q": "flag functions that nothing ever calls", "gold": ["pipeline/dead_code.py:detect_dead_code:Function"]},
  {"q": "group symbols into clusters by modularity", "gold": ["pipeline/community.py:detect_communities:Function"]},

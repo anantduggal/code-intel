@@ -306,7 +306,7 @@ class TestScopedResolvers:
 
 
 class TestIncrementalFallbacks:
-    """Test that _try_incremental_build returns False for various fallback conditions."""
+    """refresh() hands the build to a full build, saying why, when it cannot or should not patch the graph."""
 
     def _make_minimal_graph(self) -> KnowledgeGraph:
         """Build a small graph with 10 FILE nodes for fallback ratio testing."""
@@ -320,25 +320,24 @@ class TestIncrementalFallbacks:
             ))
         return g
 
-    def test_missing_manifest_returns_false(self, tmp_path: Path) -> None:
-        """No manifest.json in output_dir -> returns False."""
-        from code_intel.cli import _try_incremental_build
+    def test_without_a_manifest_it_falls_back(self, tmp_path: Path) -> None:
+        """No manifest next to the database: nothing to start from."""
+        from code_intel.freshness.refresh import Fallback, refresh
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=None,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is False
+        assert isinstance(result, Fallback)
+        assert 'No manifest found' in result.reason
 
-    def test_pickle_checksum_mismatch_returns_false(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Manifest has pickle_checksum='abc123' but actual pickle has different checksum -> False."""
+    def test_a_pickle_the_manifest_does_not_describe_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The manifest records checksum 'abc123'; the pickle on disk has another."""
         import pickle
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import Fallback, refresh
 
         # Create a manifest with a known checksum
         manifest_data = {
@@ -362,23 +361,22 @@ class TestIncrementalFallbacks:
             pickle.dump((graph, st), f, protocol=5)
 
         # Mock _git_sha_exists to return True
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=None,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is False
+        assert isinstance(result, Fallback)
+        assert 'Pickle checksum mismatch' in result.reason
 
-    def test_high_file_pct_returns_false(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """More than 30% of files changed -> returns False."""
+    def test_more_than_30_percent_of_files_changed_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """More than 30% of the files changed: a full build costs about the same."""
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import Fallback, refresh
 
         graph = self._make_minimal_graph()
         st = SymbolTable()
@@ -399,35 +397,34 @@ class TestIncrementalFallbacks:
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
         # Mock git operations
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 5)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 5)
 
         # Mock compute_changed_files to return 5 changed files (50% of 10 -> >30%)
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(
                 modified=["file0.py", "file1.py", "file2.py", "file3.py", "file4.py"],
             ),
         )
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=None,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is False
+        assert isinstance(result, Fallback)
+        assert 'files changed (' in result.reason
 
-    def test_high_commit_count_returns_false(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """>100 commits behind -> returns False."""
+    def test_more_than_100_commits_behind_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """More than 100 commits behind the stored graph."""
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import Fallback, refresh
 
         graph = self._make_minimal_graph()
         st = SymbolTable()
@@ -445,32 +442,31 @@ class TestIncrementalFallbacks:
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 200)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 200)
 
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(modified=["file0.py"]),
         )
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=None,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is False
+        assert isinstance(result, Fallback)
+        assert 'commits behind (>100)' in result.reason
 
-    def test_cascade_cap_exceeded_returns_false(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """>500 cascade files -> returns False."""
+    def test_more_than_500_files_to_re_resolve_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Changed plus cascade files over 500."""
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import Fallback, refresh
 
         graph = self._make_minimal_graph()
         st = SymbolTable()
@@ -488,32 +484,31 @@ class TestIncrementalFallbacks:
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 5)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 5)
 
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(modified=["file0.py"]),
         )
 
-        # Mock _compute_cascade_set to return 501 files
+        # 501 files import a removed symbol
         monkeypatch.setattr(
-            "code_intel.cli._compute_cascade_set",
+            "code_intel.freshness.refresh.cascade_files",
             lambda *args, **kwargs: {f"cascade{i}.py" for i in range(501)},
         )
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=None,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is False
+        assert isinstance(result, Fallback)
+        assert 'Cascade set too large (' in result.reason
 
 
 # ---------------------------------------------------------------------------
@@ -522,11 +517,11 @@ class TestIncrementalFallbacks:
 
 
 class TestCascadeSet:
-    """Test _compute_cascade_set one-level cascade per D-03."""
+    """cascade_files: one level of importers and callers of removed symbols (D-03)."""
 
     def test_finds_importers_of_removed_symbols(self) -> None:
         """If b.py:func was removed and a.py imports it, cascade includes a.py."""
-        from code_intel.cli import _compute_cascade_set
+        from code_intel.freshness.refresh import cascade_files
 
         g = KnowledgeGraph()
         # a.py still in graph, b.py's func removed
@@ -535,23 +530,23 @@ class TestCascadeSet:
         # Edge: a.py:func imports b.py:func (which is removed)
         g.add_edge(_make_edge("a.py:func:Function", "b.py:func:Function", EdgeType.IMPORTS))
 
-        result = _compute_cascade_set(g, {"b.py:func:Function", "b.py:b.py:File"})
+        result = cascade_files(g, {"b.py:func:Function", "b.py:b.py:File"})
         assert "a.py" in result
 
     def test_empty_when_no_importers(self) -> None:
         """No edges referencing removed symbols -> empty cascade."""
-        from code_intel.cli import _compute_cascade_set
+        from code_intel.freshness.refresh import cascade_files
 
         g = KnowledgeGraph()
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
         g.add_edge(_make_edge("a.py:func:Function", "c.py:func:Function", EdgeType.CALLS))
 
-        result = _compute_cascade_set(g, {"b.py:func:Function"})
+        result = cascade_files(g, {"b.py:func:Function"})
         assert result == set()
 
     def test_ignores_file_nodes_in_removed(self) -> None:
         """File node IDs (ending in :File) should not trigger cascade."""
-        from code_intel.cli import _compute_cascade_set
+        from code_intel.freshness.refresh import cascade_files
 
         g = KnowledgeGraph()
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
@@ -559,7 +554,7 @@ class TestCascadeSet:
         g.add_edge(_make_edge("a.py:a.py:File", "b.py:b.py:File", EdgeType.IMPORTS))
 
         # Only File nodes in removed set
-        result = _compute_cascade_set(g, {"b.py:b.py:File"})
+        result = cascade_files(g, {"b.py:b.py:File"})
         assert result == set()
 
 
@@ -575,7 +570,7 @@ class TestManifestWrite:
         """Successful incremental build saves manifest with non-None pickle_checksum."""
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         # Build a small graph
         g = KnowledgeGraph()
@@ -601,35 +596,32 @@ class TestManifestWrite:
         # Create an existing text_representations.json
         (tmp_path / "text_representations.json").write_text(json.dumps({}))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 1)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 1)
 
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(),  # No changes
         )
 
         # Mock walk_repo, parse_repo, etc. for the success path
-        monkeypatch.setattr("code_intel.cli.walk_repo", lambda *args, **kwargs: KnowledgeGraph())
-        monkeypatch.setattr("code_intel.cli.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
-        monkeypatch.setattr("code_intel.cli.resolve_imports", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.trace_calls", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_entry_points", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.analyze_heritage", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.analyze_types", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_coupling", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_communities", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_processes", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_dead_code", lambda *args, **kwargs: args[0])
-        _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
-        monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
-        monkeypatch.setattr("code_intel.cli.compute_build_stats", lambda *args: {"nodes_by_kind": {}, "edges_by_type": {}})
-        monkeypatch.setattr("code_intel.cli.generate_text_representations", lambda *args: {})
-        monkeypatch.setattr("code_intel.cli.build_bm25_index", lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})())
-        monkeypatch.setattr("code_intel.cli.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
+        monkeypatch.setattr("code_intel.freshness.refresh.walk_repo", lambda *args, **kwargs: KnowledgeGraph())
+        monkeypatch.setattr("code_intel.freshness.refresh.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
+        monkeypatch.setattr("code_intel.freshness.refresh.resolve_imports", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.trace_calls", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_entry_points", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.analyze_heritage", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.analyze_types", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_coupling", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_communities", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_processes", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_dead_code", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.generate_text_representations", lambda *args: {})
+        monkeypatch.setattr("code_intel.freshness.refresh.build_bm25_index", lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})())
+        monkeypatch.setattr("search.embeddings.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
 
         # Mock KuzuAdapter
         mock_adapter = type("MockAdapter", (), {
@@ -644,7 +636,7 @@ class TestManifestWrite:
         from pipeline.fingerprint import BuildManifest
 
         monkeypatch.setattr(
-            "code_intel.cli.create_manifest",
+            "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
                 be_commit_sha="bbb222",
                 fe_commit_sha="",
@@ -654,15 +646,13 @@ class TestManifestWrite:
             ),
         )
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=None,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
 
         # Verify manifest was saved with pickle_checksum
         saved_manifest = json.loads((tmp_path / "manifest.json").read_text())
@@ -689,7 +679,7 @@ class TestCouplingStage:
         """
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         g = KnowledgeGraph()
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
@@ -710,33 +700,30 @@ class TestCouplingStage:
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
         (tmp_path / "text_representations.json").write_text(json.dumps({}))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: head)
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 0 if head == "aaa111" else 1)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: head)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 0 if head == "aaa111" else 1)
 
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(),
         )
 
-        monkeypatch.setattr("code_intel.cli.walk_repo", lambda *args, **kwargs: KnowledgeGraph())
-        monkeypatch.setattr("code_intel.cli.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
-        monkeypatch.setattr("code_intel.cli.resolve_imports", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.trace_calls", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_entry_points", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.analyze_heritage", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.analyze_types", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_communities", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_processes", lambda *args, **kwargs: args[0])
-        monkeypatch.setattr("code_intel.cli.detect_dead_code", lambda *args, **kwargs: args[0])
-        _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
-        monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
-        monkeypatch.setattr("code_intel.cli.compute_build_stats", lambda *args: {"nodes_by_kind": {}, "edges_by_type": {}})
-        monkeypatch.setattr("code_intel.cli.generate_text_representations", lambda *args: {})
-        monkeypatch.setattr("code_intel.cli.build_bm25_index", lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})())
-        monkeypatch.setattr("code_intel.cli.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
+        monkeypatch.setattr("code_intel.freshness.refresh.walk_repo", lambda *args, **kwargs: KnowledgeGraph())
+        monkeypatch.setattr("code_intel.freshness.refresh.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
+        monkeypatch.setattr("code_intel.freshness.refresh.resolve_imports", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.trace_calls", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_entry_points", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.analyze_heritage", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.analyze_types", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_communities", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_processes", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_dead_code", lambda *args, **kwargs: args[0])
+        monkeypatch.setattr("code_intel.freshness.refresh.generate_text_representations", lambda *args: {})
+        monkeypatch.setattr("code_intel.freshness.refresh.build_bm25_index", lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})())
+        monkeypatch.setattr("search.embeddings.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
 
         mock_adapter = type("MockAdapter", (), {
             "init_db": lambda self: None,
@@ -750,7 +737,7 @@ class TestCouplingStage:
         from pipeline.fingerprint import BuildManifest as _BM
 
         monkeypatch.setattr(
-            "code_intel.cli.create_manifest",
+            "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: _BM(
                 be_commit_sha="bbb222",
                 fe_commit_sha="",
@@ -766,17 +753,15 @@ class TestCouplingStage:
             coupling_called["called"] = True
             return args[0]
 
-        monkeypatch.setattr("code_intel.cli.detect_coupling", mock_detect_coupling)
+        monkeypatch.setattr("code_intel.freshness.refresh.detect_coupling", mock_detect_coupling)
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=None,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
         assert coupling_called["called"] is expect_coupling
 
 
@@ -793,7 +778,7 @@ def _setup_incremental_env(
     fe_changes: ChangedFileSet | None = None,
     graph: KnowledgeGraph | None = None,
 ) -> dict[str, dict[str, bool]]:
-    """Set up a complete mocked environment for _try_incremental_build integration tests.
+    """Set up a complete mocked environment for refresh() integration tests.
 
     Returns a tracker dict: {"stage_name": {"called": bool}} so tests can assert
     which stages were and were not called.
@@ -827,9 +812,9 @@ def _setup_incremental_env(
     (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
     (tmp_path / "text_representations.json").write_text(json.dumps({}))
 
-    monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-    monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-    monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 1)
+    monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+    monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+    monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 1)
 
     # Track which changes return which file set
     change_call_count = {"count": 0}
@@ -841,7 +826,7 @@ def _setup_incremental_env(
             return be_changes
         return fe_changes
 
-    monkeypatch.setattr("code_intel.cli.compute_changed_files", mock_compute_changed_files)
+    monkeypatch.setattr("code_intel.freshness.refresh.compute_changed_files", mock_compute_changed_files)
 
     # Track which stages are called
     tracker: dict[str, dict[str, bool]] = {}
@@ -865,18 +850,15 @@ def _setup_incremental_env(
         return _mock
 
     for stage_name in tracker:
-        monkeypatch.setattr(f"code_intel.cli.{stage_name}", make_tracker(stage_name))
+        monkeypatch.setattr(f"code_intel.freshness.refresh.{stage_name}", make_tracker(stage_name))
 
-    _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
-    monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
-    monkeypatch.setattr("code_intel.cli.compute_build_stats", lambda *args: {"nodes_by_kind": {}, "edges_by_type": {}})
-    monkeypatch.setattr("code_intel.cli.generate_text_representations", lambda *args: {})
+    monkeypatch.setattr("code_intel.freshness.refresh.generate_text_representations", lambda *args: {})
     monkeypatch.setattr(
-        "code_intel.cli.build_bm25_index",
+        "code_intel.freshness.refresh.build_bm25_index",
         lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})(),
     )
     monkeypatch.setattr(
-        "code_intel.cli.build_embedding_index",
+        "search.embeddings.build_embedding_index",
         lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
     )
 
@@ -888,7 +870,7 @@ def _setup_incremental_env(
     })()
     monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
     monkeypatch.setattr(
-        "code_intel.cli.create_manifest",
+        "code_intel.freshness.refresh.create_manifest",
         lambda **kwargs: BuildManifest(
             be_commit_sha="bbb222",
             fe_commit_sha="ccc333",
@@ -911,7 +893,7 @@ class TestCrossRepoStageSkip:
 
     def test_be_only_change_skips_ts_stages(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """BE changes only: parse_ts_repo NOT called, parse_repo IS called."""
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         # Create a graph with many BE files (to stay below 30% threshold)
         g = KnowledgeGraph()
@@ -928,15 +910,13 @@ class TestCrossRepoStageSkip:
             graph=g,
         )
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=tmp_path / "frontend",
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
         assert tracker["parse_repo"]["called"] is True
         assert tracker["resolve_imports"]["called"] is True
         assert tracker["trace_calls"]["called"] is True
@@ -946,7 +926,7 @@ class TestCrossRepoStageSkip:
 
     def test_fe_only_change_skips_py_stages(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """FE changes only: parse_repo NOT called, parse_ts_repo IS called."""
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         # Create a graph with many FE files (to stay below 30% threshold)
         g = KnowledgeGraph()
@@ -969,15 +949,13 @@ class TestCrossRepoStageSkip:
             graph=g,
         )
 
-        result = _try_incremental_build(
+        result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
-            output_dir=tmp_path,
             frontend_root=frontend_dir,
-            verbose=False,
-            _log=lambda msg: None,
+            log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
         # Py stages should NOT be called
         assert tracker["parse_repo"]["called"] is False
         assert tracker["resolve_imports"]["called"] is False
@@ -1008,7 +986,7 @@ class TestGlobalStagesRecomputed:
     def test_global_stages_run_iff_files_changed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, be_changes: ChangedFileSet, expect: bool
     ) -> None:
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         g = KnowledgeGraph()
         for i in range(10):
@@ -1017,11 +995,10 @@ class TestGlobalStagesRecomputed:
 
         tracker = _setup_incremental_env(tmp_path, monkeypatch, be_changes=be_changes, graph=g)
 
-        result = _try_incremental_build(
-            repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
-            frontend_root=None, verbose=False, _log=lambda msg: None,
+        result = refresh(
+            repo_path=tmp_path, db_path=tmp_path / "graph.db", frontend_root=None, log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
         assert tracker["detect_communities"]["called"] is expect
         assert tracker["detect_processes"]["called"] is expect
         assert tracker["detect_dead_code"]["called"] is expect
@@ -1075,7 +1052,7 @@ class TestIncrementalCorrectness:
         """Incremental build on controlled fixture produces same node IDs as full rebuild."""
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         # Build an original graph: 10 files with functions + edges
         # Need >=10 FILE nodes so 1 changed file = 10% < 30% threshold
@@ -1107,15 +1084,15 @@ class TestIncrementalCorrectness:
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
         (tmp_path / "text_representations.json").write_text(json.dumps({}))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 1)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 1)
 
         from pipeline.fingerprint import BuildManifest, ChangedFileSet
 
         # Modify f1.py (1 of 10 files = 10% < 30% threshold)
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(modified=["f1.py"]),
         )
 
@@ -1129,7 +1106,7 @@ class TestIncrementalCorrectness:
                 )
             return g
 
-        monkeypatch.setattr("code_intel.cli.walk_repo", mock_walk_repo)
+        monkeypatch.setattr("code_intel.freshness.refresh.walk_repo", mock_walk_repo)
 
         # Mock parse_repo to re-add Function nodes for the changed file
         def mock_parse_repo(graph, repo_path, **kwargs):
@@ -1142,7 +1119,7 @@ class TestIncrementalCorrectness:
                                 qualified_name=f"{fname}:func"))
             return (graph, new_st)
 
-        monkeypatch.setattr("code_intel.cli.parse_repo", mock_parse_repo)
+        monkeypatch.setattr("code_intel.freshness.refresh.parse_repo", mock_parse_repo)
 
         # Mock other stages to pass through
         for stage in [
@@ -1150,20 +1127,15 @@ class TestIncrementalCorrectness:
             "analyze_heritage", "analyze_types", "detect_coupling",
             "detect_communities", "detect_processes", "detect_dead_code",
         ]:
-            monkeypatch.setattr(f"code_intel.cli.{stage}", lambda *args, **kwargs: args[0])
+            monkeypatch.setattr(f"code_intel.freshness.refresh.{stage}", lambda *args, **kwargs: args[0])
 
-        _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
-        monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
+        monkeypatch.setattr("code_intel.freshness.refresh.generate_text_representations", lambda *args: {})
         monkeypatch.setattr(
-            "code_intel.cli.compute_build_stats", lambda *args: {"nodes_by_kind": {}, "edges_by_type": {}}
-        )
-        monkeypatch.setattr("code_intel.cli.generate_text_representations", lambda *args: {})
-        monkeypatch.setattr(
-            "code_intel.cli.build_bm25_index",
+            "code_intel.freshness.refresh.build_bm25_index",
             lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})(),
         )
         monkeypatch.setattr(
-            "code_intel.cli.build_embedding_index",
+            "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
@@ -1174,18 +1146,17 @@ class TestIncrementalCorrectness:
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
-            "code_intel.cli.create_manifest",
+            "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
                 be_commit_sha="bbb222", fe_commit_sha="", build_timestamp="2026-01-01T00:00:00Z",
                 node_count=kwargs.get("graph_node_count", 0), edge_count=kwargs.get("graph_edge_count", 0),
             ),
         )
 
-        result = _try_incremental_build(
-            repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
-            frontend_root=None, verbose=False, _log=lambda msg: None,
+        result = refresh(
+            repo_path=tmp_path, db_path=tmp_path / "graph.db", frontend_root=None, log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
 
         # Verify the resulting graph via the new pickle
         new_graph, _ = KnowledgeGraph.deserialize(tmp_path / "graph.pickle")
@@ -1212,7 +1183,7 @@ class TestIncrementalTextRepresentations:
         """Removed nodes have their entries deleted from text_representations.json."""
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         # Build a graph with many files (to stay below 30% threshold when removing 1)
         g = KnowledgeGraph()
@@ -1250,15 +1221,15 @@ class TestIncrementalTextRepresentations:
         }
         (tmp_path / "text_representations.json").write_text(json.dumps(existing_text_reprs))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 1)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 1)
 
         from pipeline.fingerprint import BuildManifest, ChangedFileSet
 
         # Simulate b.py being removed
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(removed=["b.py"]),
         )
 
@@ -1269,30 +1240,25 @@ class TestIncrementalTextRepresentations:
                 walked.add_node(_make_node(f"{path}:{path}:File", name=path, kind=NodeKind.FILE, file_path=path))
             return walked
 
-        monkeypatch.setattr("code_intel.cli.walk_repo", mock_walk)
-        monkeypatch.setattr("code_intel.cli.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
+        monkeypatch.setattr("code_intel.freshness.refresh.walk_repo", mock_walk)
+        monkeypatch.setattr("code_intel.freshness.refresh.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
         for stage in [
             "resolve_imports", "trace_calls", "detect_entry_points",
             "analyze_heritage", "analyze_types", "detect_coupling",
             "detect_communities", "detect_processes", "detect_dead_code",
         ]:
-            monkeypatch.setattr(f"code_intel.cli.{stage}", lambda *args, **kwargs: args[0])
+            monkeypatch.setattr(f"code_intel.freshness.refresh.{stage}", lambda *args, **kwargs: args[0])
 
         monkeypatch.setattr(
-            "code_intel.cli.generate_text_representations",
+            "code_intel.freshness.refresh.generate_text_representations",
             lambda graph: {n.id: f"file {n.name}" for n in graph.iter_nodes() if n.kind == NodeKind.FILE},
         )
-        _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
-        monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
         monkeypatch.setattr(
-            "code_intel.cli.compute_build_stats", lambda *args: {"nodes_by_kind": {}, "edges_by_type": {}}
-        )
-        monkeypatch.setattr(
-            "code_intel.cli.build_bm25_index",
+            "code_intel.freshness.refresh.build_bm25_index",
             lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})(),
         )
         monkeypatch.setattr(
-            "code_intel.cli.build_embedding_index",
+            "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
@@ -1303,18 +1269,17 @@ class TestIncrementalTextRepresentations:
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
-            "code_intel.cli.create_manifest",
+            "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
                 be_commit_sha="bbb222", fe_commit_sha="", build_timestamp="2026-01-01T00:00:00Z",
                 node_count=kwargs.get("graph_node_count", 0), edge_count=kwargs.get("graph_edge_count", 0),
             ),
         )
 
-        result = _try_incremental_build(
-            repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
-            frontend_root=None, verbose=False, _log=lambda msg: None,
+        result = refresh(
+            repo_path=tmp_path, db_path=tmp_path / "graph.db", frontend_root=None, log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
 
         # Verify: b.py entries removed, a.py entries preserved
         updated = json.loads((tmp_path / "text_representations.json").read_text())
@@ -1327,7 +1292,7 @@ class TestIncrementalTextRepresentations:
         """New nodes in changed files get text_repr entries added."""
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         # Original graph has 10 files (so 1 added file = 10% < 30% threshold)
         g = KnowledgeGraph()
@@ -1355,15 +1320,15 @@ class TestIncrementalTextRepresentations:
         existing_text_reprs = {"a.py:a.py:File": "file a.py"}
         (tmp_path / "text_representations.json").write_text(json.dumps(existing_text_reprs))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 1)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 1)
 
         from pipeline.fingerprint import BuildManifest, ChangedFileSet
 
         # Simulate d.py being added
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(added=["d.py"]),
         )
 
@@ -1373,7 +1338,7 @@ class TestIncrementalTextRepresentations:
             walked.add_node(_make_node("d.py:d.py:File", name="d.py", kind=NodeKind.FILE, file_path="d.py"))
             return walked
 
-        monkeypatch.setattr("code_intel.cli.walk_repo", mock_walk)
+        monkeypatch.setattr("code_intel.freshness.refresh.walk_repo", mock_walk)
 
         def mock_parse(graph, rp, **kw):
             # Add a Function node for d.py
@@ -1381,35 +1346,30 @@ class TestIncrementalTextRepresentations:
             graph.add_node(node)
             return (graph, SymbolTable())
 
-        monkeypatch.setattr("code_intel.cli.parse_repo", mock_parse)
+        monkeypatch.setattr("code_intel.freshness.refresh.parse_repo", mock_parse)
 
         for stage in [
             "resolve_imports", "trace_calls", "detect_entry_points",
             "analyze_heritage", "analyze_types", "detect_coupling",
             "detect_communities", "detect_processes", "detect_dead_code",
         ]:
-            monkeypatch.setattr(f"code_intel.cli.{stage}", lambda *args, **kwargs: args[0])
+            monkeypatch.setattr(f"code_intel.freshness.refresh.{stage}", lambda *args, **kwargs: args[0])
 
         # generate_text_representations returns entries for d.py nodes
         monkeypatch.setattr(
-            "code_intel.cli.generate_text_representations",
+            "code_intel.freshness.refresh.generate_text_representations",
             lambda *args: {
                 "a.py:a.py:File": "file a.py",
                 "d.py:d.py:File": "file d.py",
                 "d.py:new_func:Function": "function new_func in d.py",
             },
         )
-        _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
-        monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
         monkeypatch.setattr(
-            "code_intel.cli.compute_build_stats", lambda *args: {"nodes_by_kind": {}, "edges_by_type": {}}
-        )
-        monkeypatch.setattr(
-            "code_intel.cli.build_bm25_index",
+            "code_intel.freshness.refresh.build_bm25_index",
             lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})(),
         )
         monkeypatch.setattr(
-            "code_intel.cli.build_embedding_index",
+            "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
@@ -1420,18 +1380,17 @@ class TestIncrementalTextRepresentations:
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
-            "code_intel.cli.create_manifest",
+            "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
                 be_commit_sha="bbb222", fe_commit_sha="", build_timestamp="2026-01-01T00:00:00Z",
                 node_count=kwargs.get("graph_node_count", 0), edge_count=kwargs.get("graph_edge_count", 0),
             ),
         )
 
-        result = _try_incremental_build(
-            repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
-            frontend_root=None, verbose=False, _log=lambda msg: None,
+        result = refresh(
+            repo_path=tmp_path, db_path=tmp_path / "graph.db", frontend_root=None, log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
 
         # Verify: a.py preserved, d.py entries added
         updated = json.loads((tmp_path / "text_representations.json").read_text())
@@ -1447,7 +1406,7 @@ class TestIncrementalTextRepresentations:
         """
         import json
 
-        from code_intel.cli import _try_incremental_build
+        from code_intel.freshness.refresh import refresh
 
         # 10 filler files + a.py + b.py = 12 FILE nodes; 1 modified = 8% < 30%
         g = KnowledgeGraph()
@@ -1480,15 +1439,15 @@ class TestIncrementalTextRepresentations:
         }
         (tmp_path / "text_representations.json").write_text(json.dumps(existing_text_reprs))
 
-        monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 1)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
+        monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
+        monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 1)
 
         from pipeline.fingerprint import BuildManifest, ChangedFileSet
 
         # Only b.py changed
         monkeypatch.setattr(
-            "code_intel.cli.compute_changed_files",
+            "code_intel.freshness.refresh.compute_changed_files",
             lambda *args, **kwargs: ChangedFileSet(modified=["b.py"]),
         )
 
@@ -1497,35 +1456,30 @@ class TestIncrementalTextRepresentations:
             walked.add_node(_make_node("b.py:b.py:File", name="b.py", kind=NodeKind.FILE, file_path="b.py"))
             return walked
 
-        monkeypatch.setattr("code_intel.cli.walk_repo", mock_walk)
-        monkeypatch.setattr("code_intel.cli.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
+        monkeypatch.setattr("code_intel.freshness.refresh.walk_repo", mock_walk)
+        monkeypatch.setattr("code_intel.freshness.refresh.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
 
         for stage in [
             "resolve_imports", "trace_calls", "detect_entry_points",
             "analyze_heritage", "analyze_types", "detect_coupling",
             "detect_communities", "detect_processes", "detect_dead_code",
         ]:
-            monkeypatch.setattr(f"code_intel.cli.{stage}", lambda *args, **kwargs: args[0])
+            monkeypatch.setattr(f"code_intel.freshness.refresh.{stage}", lambda *args, **kwargs: args[0])
 
         # generate_text_representations returns regenerated texts
         monkeypatch.setattr(
-            "code_intel.cli.generate_text_representations",
+            "code_intel.freshness.refresh.generate_text_representations",
             lambda *args: {
                 "a.py:a.py:File": "REGENERATED a.py text",
                 "b.py:b.py:File": "REGENERATED b.py text",
             },
         )
-        _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
-        monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
         monkeypatch.setattr(
-            "code_intel.cli.compute_build_stats", lambda *args: {"nodes_by_kind": {}, "edges_by_type": {}}
-        )
-        monkeypatch.setattr(
-            "code_intel.cli.build_bm25_index",
+            "code_intel.freshness.refresh.build_bm25_index",
             lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})(),
         )
         monkeypatch.setattr(
-            "code_intel.cli.build_embedding_index",
+            "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
@@ -1536,18 +1490,17 @@ class TestIncrementalTextRepresentations:
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
-            "code_intel.cli.create_manifest",
+            "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
                 be_commit_sha="bbb222", fe_commit_sha="", build_timestamp="2026-01-01T00:00:00Z",
                 node_count=kwargs.get("graph_node_count", 0), edge_count=kwargs.get("graph_edge_count", 0),
             ),
         )
 
-        result = _try_incremental_build(
-            repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
-            frontend_root=None, verbose=False, _log=lambda msg: None,
+        result = refresh(
+            repo_path=tmp_path, db_path=tmp_path / "graph.db", frontend_root=None, log=lambda msg: None,
         )
-        assert result is True
+        assert result is None
 
         # Verify: the sidecar is exactly the regenerated text (a.py's old text is gone)
         updated = json.loads((tmp_path / "text_representations.json").read_text())

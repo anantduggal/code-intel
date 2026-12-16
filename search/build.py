@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -108,6 +109,34 @@ def write_search_indexes(
         "source_roots": {prefix: str(Path(root).resolve()) for prefix, root in (source_roots or {}).items()},
     }
     (output_dir / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2))
+
+
+def write_embedding_index(text_reprs: dict[str, str], output_dir: Path, log: Callable[[str], None]) -> bool:
+    """Build and save the cloud embedding index (``embedding_index``) when credentials are set; True if it was saved.
+
+    Embeddings are optional, so without credentials the build is quiet: one verbose line (``log``) when the extra is
+    installed, and a full build's note names the local route instead (``cli._semantic_search_step``). With
+    credentials, a failure (a malformed key, the extra not installed) warns on stderr and names the way out: BM25 and
+    exact-name search do not need the index.
+    """
+    from code_intel.extras import has_extra
+    from search.embeddings import build_embedding_index, embeddings_configured
+
+    if not embeddings_configured():
+        if has_extra("embeddings"):
+            log("Embedding index skipped (no embedding credentials configured)")
+        return False
+    log("Building embedding index...")
+    try:
+        build_embedding_index(text_reprs, cache_dir=output_dir).save(output_dir / "embedding_index")
+    except Exception as exc:  # noqa: BLE001 - any failure of the optional cloud step leaves a working graph
+        # As click.echo(err=True): this module does not depend on click.
+        print(f"  Warning: Embedding index skipped ({exc})", file=sys.stderr, flush=True)
+        print("  Next: fix what the warning names, or unset GCP_CREDENTIALS_JSON: BM25 and exact-name search "
+              "work without it", file=sys.stderr, flush=True)
+        return False
+    log("Embedding index saved")
+    return True
 
 
 def _embed_locally(
