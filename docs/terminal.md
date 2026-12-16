@@ -37,7 +37,8 @@ name such as `run` or `get` answers a different question with full confidence.
 
 `impact` and `diff-impact` group dependents by how sure the graph is that a change reaches them. Each edge has a
 confidence: how surely the build resolved its target (1.0 when certain, lower when the target was inferred), times a
-weight for its type (calls, subclassing and implementations 1.0, imports 0.9, type uses 0.8). A dependent's
+weight for its type (calls, subclassing and implementations 1.0, imports 0.9, type uses 0.8, and 0.9 from a nested
+def to the def that holds it, which returns or registers it). A dependent's
 confidence is the product along its best path from what changed:
 
 - **will break**: 0.7 or more, for example a direct, resolved call;

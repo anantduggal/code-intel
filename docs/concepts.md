@@ -22,7 +22,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 
 | Edge type | Meaning |
 |---|---|
-| `CONTAINS`, `DEFINES` | folder → file → symbol; class → method |
+| `CONTAINS`, `DEFINES` | folder → file → symbol; class → method; def → a def nested in it (`outer.inner`) |
 | `IMPORTS` | file → file or external module |
 | `CALLS` | caller → callee, with a resolution tier and the call line |
 | `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
@@ -40,7 +40,8 @@ Each `CALLS` edge records how it was resolved (`resolution_tier`) and a confiden
 |---|---:|---|
 | `same_file` | 1.0 | a plain call to a definition in the same file |
 | `import_resolved` | 1.0 | a call through an import the resolver followed to its definition |
-| `receiver_method` | 0.8 | a method call on `self`/`cls`, or on a variable whose type is known (`x: T`, `x = T(...)`) |
+| `receiver_method` | 0.8 | a method call on `self`/`cls`, or on a receiver whose type the code declares: an annotation, `x = T(...)`, a return annotation (`make().m()`), a typed attribute (`self.console.print()`) |
+| `override_dispatch` | 0.6 | the same call also reaching each in-repo override of the method in a subclass of the declared type |
 | `global_fuzzy` | 0.5 | a last-resort match on the name alone |
 
 A call the resolver cannot place is left out rather than guessed. `eval/jedi_calls.py` grades every edge
