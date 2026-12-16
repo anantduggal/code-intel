@@ -31,6 +31,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.explorer.changes import changes_payload
 from code_intel.extras import MissingExtraError, has_module
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
@@ -748,6 +749,9 @@ def create_serve_app(
 
     from pipeline.fingerprint import resolve_repo_root
 
+    # The repo the changes overlay diffs, found as create_mcp_server finds it (--repo / CODE_INTEL_REPO, the root the
+    # build recorded, then the folder above .code-intel), so a graph stored elsewhere still diffs its own repo.
+    _repo_path = str(resolve_repo_root(db_path, repo_path))
     _engine = load_search_engine(db_path.parent, resolve_repo_root(db_path, repo_path)) if (db_path.parent / "bm25_index.json").exists() else None
 
     @app.post("/api/mcp")
@@ -799,6 +803,10 @@ def create_serve_app(
                     {"id": symbol_id},
                 )
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
+            elif tool_name == "changes":
+                # The changes overlay: a diff's blast radius as lists (diff_impact's pieces; see changes.py).
+                payload = changes_payload(_adapter, _repo_path, tool_args.get("ref"), tool_args.get("max_depth", 3))
+                content = [{"type": "text", "text": json.dumps(payload, default=str)}]
             elif tool_name == "impact":
                 payload = impact_payload(_adapter, str(tool_args.get("symbol_id", "")), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]

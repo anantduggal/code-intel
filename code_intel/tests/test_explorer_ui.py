@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -225,3 +226,61 @@ def test_dead_code_overlay_selects_what_the_dead_code_tool_reports(db):
     tool = _query_dead_symbols(adapter, None)
     assert {m["id"] for m in members} == {t["id"] for t in tool} == {"shop/odd.py:it's_odd:Function"}
     assert json.loads(members[0]["metadata"])["dead_reason"] == tool[0]["dead_reason"]
+
+
+def _git_repo_with_a_change(root: Path) -> dict[str, str]:
+    """Commit the fixture's three files, then edit shop/orders.py in the working tree (a neutral, isolated git)."""
+    import os
+    import subprocess
+
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "shop",
+           "GIT_AUTHOR_EMAIL": "shop@example.invalid", "GIT_COMMITTER_NAME": "shop",
+           "GIT_COMMITTER_EMAIL": "shop@example.invalid"}
+    for rel in ("shop/cart.py", "shop/orders.py", "shop/odd.py"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("# v1\n")
+    for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "v1"]):
+        subprocess.run(["git", *cmd], cwd=root, check=True, env=env)
+    (root / "shop/orders.py").write_text("# v2\n")
+    return env
+
+
+def _payload(client: TestClient, name: str, arguments: dict) -> dict:
+    out = _tool(client, name, arguments)
+    assert "result" in out, out
+    return json.loads(out["result"]["content"][0]["text"])
+
+
+def test_changes_overlay_is_the_diff_impact_tools_answer(db, monkeypatch):
+    from code_intel.explorer.changes import changes_payload
+    from code_intel.mcp.tools.diff_impact import format_diff_impact
+
+    root = db.parent.parent
+    env = _git_repo_with_a_change(root)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", env["GIT_CONFIG_GLOBAL"])
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        payload = _payload(client, "changes", {"ref": "", "max_depth": 3})
+        bad = _payload(client, "changes", {"ref": "--output=/tmp/x"})
+    assert payload["status"] == "ok" and payload["files"] == ["shop/orders.py"]
+    assert {c["name"] for c in payload["changed"]} == {"place_order", "cancel_order", "order_total"}
+    # order_total's callers: the two other changed functions (drawn as changes) and it's_odd (a casualty).
+    flagged = {a["name"]: a["changed"] for a in payload["affected"]}
+    assert flagged == {"place_order": True, "cancel_order": True, "it's_odd": False}
+    assert bad["status"] == "bad_ref"
+
+    adapter = KuzuAdapter(db)
+    adapter.init_db(read_only=True)
+    text = format_diff_impact(adapter, str(root), None, 3, "", include_hints=False)
+    assert f"**{payload['total']} symbols affected**" in text
+    for tier, n in payload["counts"].items():
+        assert (f"{n} {tier}" in text) == (n > 0), (tier, n, text)
+    assert changes_payload(adapter, str(root), None)["counts"] == payload["counts"]
+
+    # A graph stored outside its repo diffs the repo it is served for, as the MCP tools do (resolve_repo_root).
+    elsewhere = db.parent.parent.parent / "graphs"
+    shutil.copytree(db.parent, elsewhere / ".code-intel")
+    with TestClient(create_serve_app(elsewhere / ".code-intel" / db.name, repo_path=root), base_url=LOCAL) as client:
+        moved = _payload(client, "changes", {"ref": "", "max_depth": 3})
+    assert moved["files"] == ["shop/orders.py"] and moved["counts"] == payload["counts"]
+

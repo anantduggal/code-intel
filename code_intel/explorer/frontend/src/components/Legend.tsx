@@ -1,6 +1,19 @@
 import { DEAD_COLORS, IMPACT_COLORS, STELLAR_LEGEND } from "@/lib/colors";
 
-export function Legend({ mode, overlay }: { mode: "galaxy" | "community"; overlay?: "impact" | "dead" | null }) {
+export function Legend({ mode, overlay }: { mode: "galaxy" | "community"; overlay?: "impact" | "changes" | "dead" | null }) {
+  if (overlay === "changes") {
+    const dot = (c: string) => ({ background: c, boxShadow: `0 0 6px ${c}` });
+    return (
+      <div className="glass-soft pointer-events-auto flex items-center gap-4 rounded-full px-4 py-1.5 text-[11px] text-muted-foreground">
+        <span>changes</span>
+        <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={dot(IMPACT_COLORS.seed)} />changed</span>
+        <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={dot(IMPACT_COLORS["WILL BREAK"])} />will break</span>
+        <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={dot(IMPACT_COLORS["LIKELY AFFECTED"])} />likely affected</span>
+        <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={dot(IMPACT_COLORS["MAY NEED TESTING"])} />may need testing</span>
+        {mode === "galaxy" && <span>· a star takes its most severe member</span>}
+      </div>
+    );
+  }
   if (overlay === "dead") {
     return (
       <div className="glass-soft pointer-events-auto flex items-center gap-4 rounded-full px-4 py-1.5 text-[11px] text-muted-foreground">

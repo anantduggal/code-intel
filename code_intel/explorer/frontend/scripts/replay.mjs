@@ -4,7 +4,8 @@
 // latencies in docs/explorer.md and decision 0014 come from this script.
 //
 // usage (in code_intel/explorer/frontend, after npm ci):
-//   npm run replay -- <graph.db> [--community <id>] [--impact <symbol id>] [--search a,b,c]
+//   npm run replay -- <graph.db> [--community <id>] [--impact <symbol id>] [--search a,b,c] [--ref <git ref>]
+// --ref also times the changes overlay for that diff ("" = uncommitted work); the repo is the graph's own.
 // The Python side runs as `uv run python`; set CODE_INTEL_PYTHON to use another interpreter.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -25,7 +26,7 @@ const flag = (name) => {
 };
 const db = argv.find((a, i) => !a.startsWith("--") && !argv[i - 1]?.startsWith("--"));
 if (!db) {
-  console.error("usage: npm run replay -- <graph.db> [--community <id>] [--impact <symbol id>] [--search a,b,c]");
+  console.error("usage: npm run replay -- <graph.db> [--community <id>] [--impact <symbol id>] [--search a,b,c] [--ref <git ref>]");
   process.exit(2);
 }
 
@@ -119,6 +120,14 @@ try {
   console.log(`    ${sum[0]} confirmed dead, ${sum[1]} possibly dead, in ${dead.length} communities`);
   const deadHere = await time(`dead code: members of ${target.id}`, () => m.fetchDeadMembers(target.id));
   console.log(`    ${deadHere.length} flagged`);
+  const ref = flag("ref");
+  if (ref !== undefined) {
+    const ch = await time(`changes: ${JSON.stringify(ref)}`, () => m.fetchChanges(ref));
+    console.log(`    ${ch.files.length} files, ${ch.changed_total} changed symbols (radius from ${ch.analysed}); ${Object.entries(ch.counts).map(([k, v]) => `${v} ${k.toLowerCase()}`).join(", ")}`);
+    const ids = [...new Set([...ch.changed.map((c) => c.id), ...ch.affected.map((a) => a.id)])];
+    const where = await time("changes: communities of those symbols", () => m.fetchCommunitiesOf(ids));
+    console.log(`    ${new Set(where.values()).size} communities touched`);
+  }
 } finally {
   stopping = true;
   child.kill();
