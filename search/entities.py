@@ -26,6 +26,7 @@ specificity filter keeps the gain and drops those.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from search.symbols import SymbolIndex
@@ -84,11 +85,12 @@ class EntityLinker:
         self._files = {e.file_path: e.id for e in self.symbols.entries.values() if e.kind == "File"}
 
     def _definitions(self, name: str) -> list[str]:
-        ids = []
-        for i in self.symbols.exact(name):
-            e = self.symbols.entries[i]
-            if not e.is_test and e.kind != "File" and name in (e.name, e.key):
-                ids.append(i)
+        """The non-test definitions spelled exactly ``name``, or none when more than ``max_definitions`` share it."""
+        ids = [
+            i
+            for i in self.symbols.exact(name)
+            if not (e := self.symbols.entries[i]).is_test and e.kind != "File" and name in (e.name, e.key)
+        ]
         return ids if 0 < len(ids) <= self.max_definitions else []
 
     def _file(self, path: str) -> str | None:
@@ -108,27 +110,45 @@ class EntityLinker:
 
     def link(self, text: str, allowed: set[str] | None = None) -> list[str]:
         """Definitions (and files) that ``text`` names, in order of first mention, at most ``max_linked``."""
-        linked: list[str] = []
-
-        def add(ids: list[str]) -> None:
-            for i in ids:
-                if i not in linked and (allowed is None or i in allowed):
-                    linked.append(i)
-
+        linked = _Linked(self.max_linked, allowed)
         for path in mentioned_paths(text):
-            add([self._files[p] for p in (path, path.lstrip("./")) if p in self._files][:1])
+            linked.add([self._files[p] for p in (path, path.lstrip("./")) if p in self._files][:1])
         for name in mentioned_names(text):
-            for kind, value in self._candidates(name):
-                if kind == "file":
-                    file_id = self._file(value)
-                    if file_id is not None:
-                        add([file_id])
-                        break
-                    continue
-                ids = self._definitions(value)
-                if ids:
-                    add(ids)
-                    break
-            if len(linked) >= self.max_linked:
+            if linked.full:
                 break
-        return linked[: self.max_linked]
+            linked.add(self._named(name))
+        return linked.ids
+
+    def _named(self, name: str) -> list[str]:
+        """What one mentioned name links to: the first of its candidate lookups (``_candidates``) that finds anything."""
+        for kind, value in self._candidates(name):
+            ids = self._lookup(kind, value)
+            if ids:
+                return ids
+        return []
+
+    def _lookup(self, kind: str, value: str) -> list[str]:
+        if kind == "file":
+            file_id = self._file(value)
+            return [file_id] if file_id is not None else []
+        return self._definitions(value)
+
+
+class _Linked:
+    """Linked ids in the order they were linked: each once, only allowed ones, and at most ``cap``."""
+
+    def __init__(self, cap: int, allowed: set[str] | None) -> None:
+        self.ids: list[str] = []
+        self._cap = cap
+        self._allowed = allowed
+
+    @property
+    def full(self) -> bool:
+        return len(self.ids) >= self._cap
+
+    def add(self, ids: Iterable[str]) -> None:
+        for i in ids:
+            if self.full:
+                return
+            if i not in self.ids and (self._allowed is None or i in self._allowed):
+                self.ids.append(i)

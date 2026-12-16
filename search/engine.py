@@ -133,9 +133,7 @@ class SearchEngine:
             allowed = {
                 e.id
                 for e in self.symbols.entries.values()
-                if (include_tests or not e.is_test)
-                and (not kind_set or e.kind.lower() in kind_set)
-                and (scope is None or e.repo == scope)
+                if (include_tests or not e.is_test) and (not kind_set or e.kind.lower() in kind_set) and (scope is None or e.repo == scope)
             }
             if len(self._filters) >= 16:
                 self._filters.pop(next(iter(self._filters)))
@@ -160,36 +158,17 @@ class SearchEngine:
         ``include_tests=False`` drops test code, ``kinds`` keeps only those node kinds (e.g. ``["Class"]``), and
         ``scope`` keeps only nodes whose repo is ``scope`` -- all before ranking.
         """
-        if mode not in ("bm25", "hybrid", "semantic"):
-            raise ValueError(f"Unknown search mode: {mode!r}. Must be 'hybrid', 'bm25', or 'semantic'.")
-        if mode in ("hybrid", "semantic") and self.semantic is None:
-            raise ValueError(f"mode={mode!r} needs an embedding provider")
+        self._check_mode(mode)
         if mode != "semantic" and self.is_unknown_identifier(query):
             return []
         depth = max(top_k, FUSION_DEPTH)
         flt = self._allowed(include_tests, kinds, scope)
         allowed, meta_mask, body_mask = flt if flt is not None else (None, None, None)
-
-        names: list[str] = []
-        lists: list[list[str]] = []
-        weights: list[float] = []
-        literal_hits: list[str] = []
         long_query = len(query.split()) >= self.long_query_words
-        meta_weight = self.long_meta_weight if long_query and self.body is not None else 1.0
-        if mode in ("bm25", "hybrid") and meta_weight > 0:
-            names.append("meta")
-            lists.append([d for d, _ in self.meta.search(query, top_k=depth, allow=meta_mask)])
-            weights.append(meta_weight)
+        lists = _RankedLists()
+        literal_hits: list[str] = []
         if mode in ("bm25", "hybrid"):
-            if self.body is not None:
-                names.append("body")
-                lists.append([d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
-                weights.append(1.0)
-            if self.literal is not None and looks_like_literal(query):
-                literal_hits = self.literal.search(query, top_k=depth, allow=allowed)
-                names.append("literal")
-                lists.append(literal_hits)
-                weights.append(LITERAL_WEIGHT)
+            literal_hits = self._lexical_lists(query, depth, long_query, allowed, meta_mask, body_mask, lists)
         # When the semantic list is left out of hybrid:
         # - Text that occurs verbatim in the code (a pasted error message or log line) is answered by the literal
         #   list; semantic neighbours only outvote it. Measured on click with granite: fusing them anyway took literal
@@ -197,14 +176,9 @@ class SearchEngine:
         # - A name that no lexical list matches gets no semantic guesses. Nearest neighbours always exist, so they
         #   would undo the "no results" answer for an unknown name (code-intel nonsense set: zero results 4/20 -> 0/20
         #   with them, 4/20 kept without).
-        name_unmatched = looks_like_identifier(query) and not any(lists)
+        name_unmatched = looks_like_identifier(query) and not any(lists.lists)
         if mode == "semantic" or (mode == "hybrid" and not literal_hits and not name_unmatched):
-            assert self.semantic is not None
-            names.append("semantic")
-            # the vector index has no mask: over-fetch, then filter
-            hits = [d for d, _ in self.semantic(query, depth if allowed is None else depth * 5)]
-            lists.append([d for d in hits if allowed is None or d in allowed][:depth])
-            weights.append(self.semantic_weight)
+            lists.add("semantic", self._semantic_list(query, depth, allowed), self.semantic_weight)
 
         pinned = self.symbols.exact(query) if (self.symbols is not None and mode != "semantic") else []
         if allowed is not None:
@@ -212,58 +186,114 @@ class SearchEngine:
         linked: list[str] = []
         # Verbatim code is answered by the literal list, as for the semantic list: linking the names in a pasted line
         # and expanding them took one rich literal query off hit@1 (0.988 -> 0.975).
-        if (self.entity_mode != "off" and self.symbols is not None and mode != "semantic" and is_natural_language(query)
-                and not literal_hits):
-            linked = [d for d in self._entity_linker().link(query, allowed) if d not in pinned]
-            if self.entity_mode == "rrf" and linked:
-                names.append("entity")
-                lists.append(linked)
-                weights.append(self.entity_weight)
-            elif self.entity_mode == "pin":
-                pinned = pinned + linked
-            if self.expand_members and linked and "body" in names:
-                members = self._members_in(linked, lists[names.index("body")])
-                if members:
-                    names.append("members")
-                    lists.append(members)
-                    weights.append(1.0)
-            if self.neighbours is not None and linked and "body" in names:
-                near = {n for i in linked for n in self.neighbours(i)} - set(linked)
-                hood = [d for d in lists[names.index("body")] if d in near]
-                if hood:
-                    names.append("neighbours")
-                    lists.append(hood)
-                    weights.append(1.0)
-        fused = rrf_fuse(lists, weights=weights)
+        if (
+            self.entity_mode != "off"
+            and self.symbols is not None
+            and mode != "semantic"
+            and is_natural_language(query)
+            and not literal_hits
+        ):
+            linked, pinned = self._entity_lists(query, allowed, pinned, lists)
+        fused = lists.fuse()
         if long_query and include_tests and self.long_test_penalty != 1.0 and self.symbols is not None:
             fused = self._demote_tests(fused, self.long_test_penalty)
-        by_id = {doc_id: (score, ranks) for doc_id, score, ranks in fused}
-
-        pinned_set = set(pinned)
-        ordered: list[str] = list(dict.fromkeys(pinned)) + [d for d, _, _ in fused if d not in pinned_set]
-
-        results: list[SearchResult] = []
-        for doc_id in ordered[:top_k]:
-            entry = self.symbols.get(doc_id) if self.symbols is not None else None
-            score, ranks = by_id.get(doc_id, (0.0, [None] * len(lists)))
-            rank_of = dict(zip(names, ranks))
-            sources = tuple(n for n, r in rank_of.items() if r is not None)
-            if doc_id in pinned_set:
-                sources = ("entity" if doc_id in linked else "exact", *sources)
-            results.append(
-                SearchResult(
-                    node_id=doc_id,
-                    score=score,
-                    bm25_rank=rank_of.get("meta"),
-                    semantic_rank=rank_of.get("semantic"),
-                    text_snippet=self.text_reprs.get(doc_id, "")[:_SNIPPET_CHARS],
-                    sources=sources,
-                    start_line=entry.start_line if entry is not None else None,
-                )
-            )
+        results = self._results(fused, lists.names, pinned, linked, top_k)
         if mode != "semantic":
             results = self._with_matched_terms(query, results)
         return results
+
+    def _check_mode(self, mode: str) -> None:
+        if mode not in ("bm25", "hybrid", "semantic"):
+            raise ValueError(f"Unknown search mode: {mode!r}. Must be 'hybrid', 'bm25', or 'semantic'.")
+        if mode in ("hybrid", "semantic") and self.semantic is None:
+            raise ValueError(f"mode={mode!r} needs an embedding provider")
+
+    def _semantic_list(self, query: str, depth: int, allowed: set[str] | None) -> list[str]:
+        """The embedding index's nearest ``depth`` allowed ids. It has no mask, so it over-fetches, then filters."""
+        assert self.semantic is not None
+        hits = [d for d, _ in self.semantic(query, depth if allowed is None else depth * 5)]
+        return [d for d in hits if allowed is None or d in allowed][:depth]
+
+    def _results(
+        self,
+        fused: list[tuple[str, float, list[int | None]]],
+        names: list[str],
+        pinned: list[str],
+        linked: list[str],
+        top_k: int,
+    ) -> list[SearchResult]:
+        """The first ``top_k`` results: pinned ids first, then the fused order, each with the lists that found it."""
+        by_id = {doc_id: (score, ranks) for doc_id, score, ranks in fused}
+        pinned_set = set(pinned)
+        ordered: list[str] = list(dict.fromkeys(pinned)) + [d for d, _, _ in fused if d not in pinned_set]
+        results: list[SearchResult] = []
+        for doc_id in ordered[:top_k]:
+            score, ranks = by_id.get(doc_id, (0.0, [None] * len(names)))
+            pin = ("entity" if doc_id in linked else "exact",) if doc_id in pinned_set else ()
+            results.append(self._result(doc_id, score, dict(zip(names, ranks)), pin))
+        return results
+
+    def _result(self, doc_id: str, score: float, rank_of: dict[str, int | None], pin: tuple[str, ...]) -> SearchResult:
+        """One result: ``pin`` ("exact" / "entity") then the names of the lists that ranked it, as its sources."""
+        entry = self.symbols.get(doc_id) if self.symbols is not None else None
+        return SearchResult(
+            node_id=doc_id,
+            score=score,
+            bm25_rank=rank_of.get("meta"),
+            semantic_rank=rank_of.get("semantic"),
+            text_snippet=self.text_reprs.get(doc_id, "")[:_SNIPPET_CHARS],
+            sources=(*pin, *(n for n, r in rank_of.items() if r is not None)),
+            start_line=entry.start_line if entry is not None else None,
+        )
+
+    def _lexical_lists(
+        self,
+        query: str,
+        depth: int,
+        long_query: bool,
+        allowed: set[str] | None,
+        meta_mask: np.ndarray | None,
+        body_mask: np.ndarray | None,
+        lists: _RankedLists,
+    ) -> list[str]:
+        """Add the BM25 lists (metadata, bodies) and the literal list to ``lists``; return the literal hits."""
+        meta_weight = self.long_meta_weight if long_query and self.body is not None else 1.0
+        if meta_weight > 0:
+            lists.add("meta", [d for d, _ in self.meta.search(query, top_k=depth, allow=meta_mask)], meta_weight)
+        if self.body is not None:
+            lists.add("body", [d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
+        if self.literal is None or not looks_like_literal(query):
+            return []
+        literal_hits = self.literal.search(query, top_k=depth, allow=allowed)
+        lists.add("literal", literal_hits, LITERAL_WEIGHT)
+        return literal_hits
+
+    def _entity_lists(self, query: str, allowed: set[str] | None, pinned: list[str], lists: _RankedLists) -> tuple[list[str], list[str]]:
+        """Link the names an issue-like query mentions and add the lists they lead to; return (linked, pinned)."""
+        linker = self._entity_linker()
+        linked = [d for d in linker.link(query, allowed) if d not in pinned]
+        if self.entity_mode == "rrf" and linked:
+            lists.add("entity", linked, self.entity_weight)
+        elif self.entity_mode == "pin":
+            pinned = pinned + linked
+        body = lists.get("body")
+        if not linked or body is None:
+            return linked, pinned
+        for name, ids in (("members", self._member_list(linked, body)), ("neighbours", self._near(linked, body))):
+            if ids:
+                lists.add(name, ids)
+        return linked, pinned
+
+    def _member_list(self, linked: list[str], body: list[str]) -> list[str]:
+        """The methods of linked classes and the definitions of linked files, as the body list ranks them."""
+        return self._members_in(linked, body) if self.expand_members else []
+
+    def _near(self, linked: list[str], body: list[str]) -> list[str]:
+        """The callers and callees of the linked definitions, as the body list ranks them."""
+        if self.neighbours is None:
+            return []
+        near = {n for i in linked for n in self.neighbours(i)} - set(linked)
+        return [d for d in body if d in near]
 
     def _members_in(self, linked: list[str], ranked: list[str]) -> list[str]:
         """The ids of ``ranked`` that belong to a linked class (its methods) or a linked file, in ``ranked`` order."""
@@ -333,6 +363,25 @@ class SearchEngine:
         return [replace(r, matched_terms=tuple(t for t in terms if t in found[r.node_id])) for r in results]
 
 
+@dataclass
+class _RankedLists:
+    """The ranked id lists one query fuses, each with its name (a result's ``sources``) and its RRF weight."""
+
+    names: list[str] = field(default_factory=list)
+    lists: list[list[str]] = field(default_factory=list)
+    weights: list[float] = field(default_factory=list)
+
+    def add(self, name: str, ids: list[str], weight: float = 1.0) -> None:
+        self.names.append(name)
+        self.lists.append(ids)
+        self.weights.append(weight)
+
+    def get(self, name: str) -> list[str] | None:
+        return self.lists[self.names.index(name)] if name in self.names else None
+
+    def fuse(self) -> list[tuple[str, float, list[int | None]]]:
+        return rrf_fuse(self.lists, weights=self.weights)
+
 
 def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = None, semantic: SemanticSearch | None = None) -> SearchEngine:
     """Load every search artifact in ``index_dir`` (a ``.code-intel`` directory) into one engine.
@@ -351,8 +400,15 @@ def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = Non
     repr_path = index_dir / "text_representations.json"
     if repr_path.exists():
         text_reprs = json.loads(repr_path.read_text())
-    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=symbols, semantic=semantic, body=body, literal=literal,
-                        neighbours=load_engine_neighbours(index_dir, symbols))
+    return SearchEngine(
+        meta=meta,
+        text_reprs=text_reprs,
+        symbols=symbols,
+        semantic=semantic,
+        body=body,
+        literal=literal,
+        neighbours=load_engine_neighbours(index_dir, symbols),
+    )
 
 
 def load_engine_neighbours(index_dir: str | Path, symbols: SymbolIndex | None) -> Callable[[str], list[str]] | None:
