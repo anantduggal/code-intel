@@ -152,29 +152,44 @@ def _jedi_sites(src: Path, files: list[str]) -> list[dict]:
     return out
 
 
-def _source_scopes(src: Path, rel: str) -> list[tuple[int, int, str]]:
+_MODULE_BLOCKS = ("if_statement", "try_statement", "with_statement", "for_statement", "while_statement")
+
+
+def _source_scopes(src: Path, rel: str, where: dict[str, str] | None = None) -> list[tuple[int, int, str]]:
     """(start, end, node id) of every def and class in the file as the source nests them: ``outer.inner`` for a
-    def in a def, ``Cls.m`` for a method; the id the graph would give it if it extracted every scope."""
+    def in a def, ``Cls.m`` for a method; the id the graph would give it if it extracted every scope.
+
+    ``where`` (if given) gets ``"in a def"`` for a scope inside a def (a nested def, a class in a def) and
+    ``"under if/try"`` for a module-level def or class inside a module-level block, from the source alone, so the
+    buckets mean the same thing whatever the graph extracts."""
     try:
         tree = Parser(PY).parse((src / rel).read_bytes())
     except OSError:
         return []
     out: list[tuple[int, int, str]] = []
-    stack = [(tree.root_node, "", False)]  # (node, enclosing qualified name, directly in a class body)
+    # (node, enclosing qualified name, directly in a class body, inside a def, under a module-level block)
+    stack = [(tree.root_node, "", False, False, False)]
     while stack:
-        node, qual, in_class = stack.pop()
+        node, qual, in_class, in_def, blocked = stack.pop()
         if node.type in ("function_definition", "class_definition"):
             name = node.child_by_field_name("name")
             if name is not None:
                 q = f"{qual}.{name.text.decode()}" if qual else name.text.decode()
                 kind = "Class" if node.type == "class_definition" else ("Method" if in_class else "Function")
-                out.append((node.start_point[0] + 1, node.end_point[0] + 1, f"{rel}:{q}:{kind}"))
+                nid = f"{rel}:{q}:{kind}"
+                out.append((node.start_point[0] + 1, node.end_point[0] + 1, nid))
+                if where is not None and in_def:
+                    where[nid] = "in a def"
+                elif where is not None and blocked and not qual:
+                    where[nid] = "under if/try"
                 body = node.child_by_field_name("body")
                 if body is not None:
-                    stack.extend((c, q, node.type == "class_definition") for c in body.children)
+                    inner_def = in_def or node.type == "function_definition"
+                    stack.extend((c, q, node.type == "class_definition", inner_def, False) for c in body.children)
                 continue
         for c in node.children:  # a decorator wrapper keeps "directly in a class body"; any other statement ends it
-            stack.append((c, qual, in_class and node.type == "decorated_definition"))
+            stack.append((c, qual, in_class and node.type == "decorated_definition", in_def,
+                          blocked or (not qual and node.type in _MODULE_BLOCKS)))
     return out
 
 
@@ -249,7 +264,7 @@ def main() -> None:
     # as runs before 2026-12-16 01:45 did.
     truth: dict[tuple[str, str], tuple[str, str, bool]] = {}
     lenient: dict[tuple[str, str], bool] = {}
-    nested_sites: set[tuple[str, str]] = set()
+    where: dict[str, str] = {}  # caller id -> "in a def" | "under if/try" (from the source, see _source_scopes)
     scopes: dict[str, list[tuple[int, int, str]]] = {}
     for r in sites:
         rel, line = r["file"], r["line"]
@@ -258,7 +273,7 @@ def main() -> None:
         if target is None or rel not in by_file:
             continue
         if rel not in scopes:
-            scopes[rel] = _source_scopes(src, rel)
+            scopes[rel] = _source_scopes(src, rel, where)
         caller = _innermost(scopes[rel], rel, line)
         loose = _enclosing(by_file[rel], rel, line)
         if loose != target:
@@ -266,8 +281,6 @@ def main() -> None:
         if caller == target:
             continue  # recursion: the graph records no self-edge
         truth.setdefault((caller, target), (f"{rel}:{line}", r["shape"], _is_test_path(rel)))
-        if caller.count(".") > loose.count(".") and caller != loose:
-            nested_sites.add((caller, target))
 
     graded = {k: v for k, v in truth.items() if args.include_tests or not v[2]}
     hit = {k for k in graded if k in edges}
@@ -278,9 +291,10 @@ def main() -> None:
           f"missed {len(graded) - len(hit)}")
     for shape, n in by_shape.most_common():
         print(f"    {shape:10s} {hit_shape[shape]:5d}/{n:<5d} {hit_shape[shape] / n:.3f}")
-    nest = {k for k in nested_sites if k in graded}
-    print(f"    {'in nested':10s} {len(nest & hit):5d}/{len(nest):<5d} (callers the graph does not extract: nested defs, "
-          f"defs under if/try, classes in defs)")
+    for bucket in ("in a def", "under if/try"):
+        sel = {k for k in graded if where.get(k[0]) == bucket}
+        print(f"    {bucket:12s} {len(sel & hit):5d}/{len(sel):<5d} {len(sel & hit) / max(len(sel), 1):.3f} "
+              f"(caller {'nested in a def' if bucket == 'in a def' else 'a module def inside a module-level if/try/with'})")
     loose_graded = {k for k, t in lenient.items() if args.include_tests or not t}
     print(f"  lenient (caller = innermost extracted symbol): {len(loose_graded & edges)}/{len(loose_graded)} = "
           f"{len(loose_graded & edges) / max(len(loose_graded), 1):.3f}")
