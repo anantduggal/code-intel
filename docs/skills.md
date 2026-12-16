@@ -91,7 +91,8 @@ outside git). Every hit lands in exactly one class:
 | reference | a use that is not a call (passed, assigned, an attribute) |
 | name-string | a string literal that is exactly the name (`getattr`, a registry, a config key) |
 | import, definition | an import or re-export; a `def` / `class` of the name |
-| text | prose in a string or a comment |
+| local | Python: a parameter, a `name=` label, or a name its function assigns for itself; never the symbol (not with `--name`) |
+| text | prose in a string or a comment (in C-like languages, a trailing `//` or `/*` comment too) |
 | unindexed | a file in a language the graph does not parse (docs, config) |
 | graph-only | an edge into the symbol from a def with no code use of a searched name (an alias, a dynamic call) |
 

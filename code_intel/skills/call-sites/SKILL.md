@@ -25,6 +25,7 @@ hit in one class; your job is to decide only the lines it could not.
      line's receiver plainly has the target's type.
    - `UNRESOLVED CALLS`, `OTHER CODE REFERENCES`, `STRING LITERALS THAT ARE EXACTLY THE NAME`, `GRAPH-ONLY`: open.
      Read 3-5 lines around each. The receiver's type, the object passed, or the `getattr` / registry decides.
+   - `LOCAL NAMES`: a parameter or local variable that shares the name. Not a use; skip it.
    - Imports, definitions, prose in strings / comments, unindexed files: not calls. For a rename or removal they
      are sites to change too.
 4. **Answer** with the enclosing defs (the `in …` column), innermost def first: a call inside a nested function
