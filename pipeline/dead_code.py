@@ -1253,8 +1253,12 @@ def detect_dead_code(
     symbol_ids: set[str] = set()
     for node in graph.iter_nodes():
         # a language plug-in below L3 marks its symbols calls_traced=False: with no CALLS edges, every one of
-        # them would look dead, so they are left out (no dead_status, reported as alive)
-        if node.kind in _SYMBOL_KINDS and not (node.metadata and node.metadata.get("calls_traced") is False):
+        # them would look dead, so they are left out (no dead_status, reported as alive). A plug-in whose calls are
+        # traced but whose entry points are not modelled yet marks dead_code_roots=False, for the same reason
+        # (docs/decisions/0012-dead-code-roots-before-dead-code.md)
+        meta = node.metadata or {}
+        skipped = meta.get("calls_traced") is False or meta.get("dead_code_roots") is False
+        if node.kind in _SYMBOL_KINDS and not skipped:
             symbol_by_id[node.id] = node
             symbol_ids.add(node.id)
 

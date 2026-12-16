@@ -67,6 +67,7 @@ nav:
       - decisions/0006-calls-traced-below-l3.md
       - decisions/0007-dead-code-bars-and-the-deletion-oracle.md
       - decisions/0008-deterministic-outputs.md
+      - decisions/0012-dead-code-roots-before-dead-code.md
   - "Code map of code-intel": code-map/index.md
   - Contributing: contributing.md
   - Changelog: changelog.md

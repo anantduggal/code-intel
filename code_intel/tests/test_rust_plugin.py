@@ -537,6 +537,18 @@ def test_trace_takes_rust_paths(built) -> None:
     assert "crates/cart/src/lib.rs:Cart.total:Method" in res.output
 
 
+def test_dead_code_skips_rust_until_its_roots_are_modelled(built) -> None:
+    """Without Rust roots (trait impls, `main`, the pub API) dead code would call most Rust fns dead, so the plug-in
+    marks its symbols dead_code_roots=False and dead code leaves them out (docs/decisions/0012)."""
+    _repo, _db, g = built
+    rust = [n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "rust"
+            and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD)]
+    assert rust and all(n.metadata["dead_code_roots"] is False for n in rust)
+    assert not [n.id for n in rust if n.metadata.get("dead_status") == "dead"]
+    unused = _node(g, "crates/cart/src/stray.rs:unreachable:Function")  # no caller, yet not reported
+    assert "dead_status" not in unused.metadata or unused.metadata["dead_status"] != "dead"
+
+
 def test_orphan_file_keeps_a_path_module(built) -> None:
     _repo_path, _db, g = built
     n = _node(g, "crates/cart/src/stray.rs:unreachable:Function")

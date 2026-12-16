@@ -14,6 +14,7 @@ readable later.
 | [0006](0006-calls-traced-below-l3.md) | `calls_traced: false` for languages whose calls are not traced yet | Accepted |
 | [0007](0007-dead-code-bars-and-the-deletion-oracle.md) | Dead code graded by a deletion oracle against pre-registered bars | Accepted (bars); in progress (oracles) |
 | [0008](0008-deterministic-outputs.md) | One input, one output: deterministic tool answers and generated docs | Accepted |
+| [0012](0012-dead-code-roots-before-dead-code.md) | A language joins dead code when its roots are modelled, not when its calls are traced | Accepted |
 
 Each record has five parts:
 - **Context**: the problem and the evidence that it mattered.

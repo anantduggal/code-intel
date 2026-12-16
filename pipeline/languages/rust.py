@@ -957,7 +957,11 @@ class _Emitter:
                     qualified_name=qual, decorators=attrs or None, parameters=params, is_async=is_async,
                     is_test=test, source=self.t(decl)[:_SOURCE_CAP],
                     metadata={"language": "rust", "visibility": self._vis(decl), "exported": self._vis(decl) == "pub",
-                              "crate": self.rf.module.crate.name, "module": self.rf.module.qual, **meta})
+                              "crate": self.rf.module.crate.name, "module": self.rf.module.qual,
+                              # Rust roots (trait impls called through the trait or by std, `main`, the pub API of
+                              # a lib, #[no_mangle]) are not modelled yet: without them dead code calls 1449 of
+                              # ripgrep's 3555 fns dead. Dead code skips these symbols (docs/decisions/0012).
+                              "dead_code_roots": False, **meta})
         if self.rf.orphan:
             node.metadata["orphan"] = True
         self.graph.add_node(node)

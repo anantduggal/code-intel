@@ -60,6 +60,11 @@ rust-analyzer index of the default features does not see. The calls phase takes 
 - **Only test-generating macros are expanded.** Items made by other `macro_rules!`, by proc macros or by
   `include!` of build output are not in the graph.
 - **Visibility is not checked.** Code that compiles only names items it can see.
+- **Dead code skips Rust symbols for now.** Trait impl methods, `main`, a library's public API and `#[no_mangle]`
+  functions are live without a caller in the graph, and dead code does not model those Rust roots yet. Reporting
+  them would call most Rust functions dead, so they are left out until L4
+  ([decision 0012](decisions/0012-dead-code-roots-before-dead-code.md)). `callers` still shows when a function has
+  no callers.
 - **No edge without a type.** A receiver typed only by its later use (`v.sort_by(|a, b| a.name()..)` on an
   un-annotated `Vec`), or by a proc macro's output, makes no edge. Calls into `std` and external crates make no
   edge either, because those crates have no nodes.

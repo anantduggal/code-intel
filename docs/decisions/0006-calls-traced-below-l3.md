@@ -1,6 +1,6 @@
 # 0006. `calls_traced: false` for languages whose calls are not traced yet
 
-**Status:** Accepted (Java plug-in, `9f4b937`).
+**Status:** Accepted (Java plug-in, `9f4b937`). Refined by [0012](0012-dead-code-roots-before-dead-code.md): calls traced is necessary but not sufficient for dead code.
 
 ## Context
 
