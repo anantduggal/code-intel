@@ -1,0 +1,237 @@
+"""Issue localization: rank a repo's code for each issue with code-intel search and score it like LocAgent.
+
+Usage (from the code-intel checkout)::
+
+    uv run --python 3.12 python eval/localization/run.py --tasks lite.parquet --repos clones/ --work /tmp/loc \\
+        [--ids split.txt] [--set long_query_words=20 ...] [--mode bm25|hybrid] [--out result.json] \\
+        [--baseline before.json]
+
+Tasks: a ``.parquet`` or ``.jsonl`` file with ``instance_id``, ``repo`` (``owner/name``), ``base_commit``,
+``problem_statement`` and either ``edit_functions`` (LocAgent's filtered SWE-bench sets, e.g. ``czlll/SWE-bench_Lite``)
+or ``patch`` (SWE-bench Verified and others; gold from ``metrics.gold_from_patch``). Download it yourself: this
+script never touches the network.
+
+Code: ``--repos DIR`` holds one clone per repo, named ``owner__name``. Each base commit is checked out as a detached
+worktree under ``--work`` and built with ``code-intel build``. Builds are kept, so a rerun only searches.
+``--graphs DIR --sources DIR`` instead reuses graphs built elsewhere (``DIR/<sha>/graph.pickle`` and the source tree
+``DIR/<sha>/``) and rebuilds only the search indexes, with the code under test.
+
+Scoring: ``metrics.py`` (LocAgent's Acc@k with deduplicated, ``__init__``-folded predictions; MRR; all-gold recall).
+``--baseline`` adds the paired bootstrap (5000 resamples, seed 7) of this run minus that one, per metric, over the
+tasks both scored. The query is the issue text, the top 100 results are kept, and the search runs with its defaults
+unless ``--set`` changes an engine field.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import metrics
+
+TOP_K = 100
+_REPORT = ("file@1", "file@5", "module@10", "func@1", "func@5", "func@10", "func_all@10", "func_mrr")
+
+
+def load_tasks(path: Path, ids: set[str] | None = None) -> list[dict[str, Any]]:
+    if path.suffix == ".parquet":
+        import pyarrow.parquet as pq
+
+        rows = pq.read_table(path).to_pylist()
+    else:
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    rows = [r for r in rows if ids is None or r["instance_id"] in ids]
+    return sorted(rows, key=lambda r: r["instance_id"])
+
+
+def _git(*args: str | Path) -> None:
+    subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
+
+
+def checkout_and_build(repos: Path, work: Path, repo: str, sha: str) -> tuple[Path, Path]:
+    """(index dir, source root) of ``repo`` at ``sha``: a detached worktree built once with ``code-intel build``."""
+    src = work / sha / "src"
+    db = src / ".code-intel" / "graph.db"
+    if not (src / ".code-intel" / "symbols.json").exists():
+        if not src.exists():
+            _git("-C", repos / repo.replace("/", "__"), "worktree", "add", "--detach", src, sha)
+        cmd = [sys.executable, "-m", "code_intel.cli", "build", "--repo", str(src), "--db", str(db)]
+        subprocess.run(cmd, check=True, capture_output=True)
+    return db.parent, src
+
+
+def index_from_graph(graphs: Path, sources: Path, work: Path, sha: str, rebuild: bool) -> tuple[Path, Path]:
+    """(index dir, source root) from a graph built elsewhere: only the search indexes are written, with this code."""
+    from code_intel.graph import KnowledgeGraph
+    from search.build import write_search_indexes
+    from search.text_repr import generate_text_representations
+
+    out = work / sha / "index"
+    if rebuild or not (out / "symbols.json").exists():
+        out.mkdir(parents=True, exist_ok=True)
+        graph, _ = KnowledgeGraph.deserialize(graphs / sha / "graph.pickle")
+        write_search_indexes(graph, out, generate_text_representations(graph), source_roots={"": sources / sha})
+    return out, sources / sha
+
+
+def definitions_from(index_dir: Path) -> metrics.Definitions:
+    """(qualified name, first line, last line) of the definitions in one file, from the built symbol index."""
+    from search.symbols import SymbolIndex
+
+    by_file: dict[str, list[tuple[str, int, int]]] = {}
+    for e in SymbolIndex.load(index_dir / "symbols.json").entries.values():
+        if e.kind in ("Function", "Method", "Class") and e.start_line and e.end_line:
+            by_file.setdefault(e.file_path, []).append((e.key, e.start_line, e.end_line))
+    return lambda path: by_file.get(path, [])
+
+
+def parse_sets(pairs: list[str]) -> dict[str, Any]:
+    """``FIELD=VALUE`` pairs -> {field: value}, the value read as JSON when it parses (``20``, ``true``) else a string."""
+    out: dict[str, Any] = {}
+    for pair in pairs:
+        name, _, value = pair.partition("=")
+        try:
+            out[name] = json.loads(value)
+        except ValueError:
+            out[name] = value
+    return out
+
+
+@dataclass
+class TaskResult:
+    gold_source: str
+    gold: metrics.Gold
+    ranks: dict[str, list[int | None]]
+    metrics: dict[str, float | None]
+    top: list[str]
+    seconds: float
+
+
+def task_gold(task: dict[str, Any], index_dir: Path) -> tuple[metrics.Gold, str]:
+    """LocAgent's ``edit_functions`` when the task has them, else the gold derived from its patch."""
+    edit_functions = list(task.get("edit_functions") or [])
+    if edit_functions:
+        return metrics.gold_from_edit_functions(edit_functions), "edit_functions"
+    return metrics.gold_from_patch(task.get("patch") or "", definitions_from(index_dir)), "patch"
+
+
+def rank(engine: Any, text: str, mode: str) -> tuple[list[str], float]:
+    """The engine's top ``TOP_K`` node ids for ``text`` and the seconds it took. A failed search ranks nothing, which
+    scores as a miss (as in LocAgent's scorer), and is reported on stderr."""
+    start = time.perf_counter()
+    try:
+        ids = [r.node_id for r in engine.search(text, top_k=TOP_K, mode=mode)]
+    except Exception as exc:  # any failure is one task's miss, never the end of the run
+        print(f"search failed: {exc!r}", file=sys.stderr)
+        ids = []
+    return ids, time.perf_counter() - start
+
+
+def run_tasks(args: argparse.Namespace, tasks: list[dict[str, Any]], sets: dict[str, Any]) -> dict[str, TaskResult]:
+    from search.engine import load_search_engine
+
+    results: dict[str, TaskResult] = {}
+    for task in tasks:
+        sha = task["base_commit"]
+        if args.graphs is not None:
+            index_dir, src = index_from_graph(args.graphs, args.sources, args.work, sha, args.rebuild)
+        else:
+            index_dir, src = checkout_and_build(args.repos, args.work, task["repo"], sha)
+        gold, source = task_gold(task, index_dir)
+        engine = load_search_engine(index_dir, src)
+        for name, value in sets.items():
+            setattr(engine, name, value)
+        ids, seconds = rank(engine, task["problem_statement"], args.mode)
+        ranks = metrics.gold_ranks(gold, metrics.fold(ids))
+        results[task["instance_id"]] = TaskResult(source, gold, ranks, metrics.task_metrics(ranks), ids[:20], seconds)
+    return results
+
+
+def summarize(results: dict[str, dict[str, Any]]) -> dict[str, dict[str, float | int]]:
+    """Per metric: the mean over the tasks it applies to, as hits / n."""
+    out: dict[str, dict[str, float | int]] = {}
+    for name in _REPORT:
+        value, hits, n = metrics.mean(t["metrics"][name] for t in results.values())
+        out[name] = {"mean": value, "hits": hits, "n": n}
+    return out
+
+
+def compare(results: dict[str, dict[str, Any]], baseline: dict[str, dict[str, Any]]) -> list[str]:
+    """One line per metric: this run minus ``baseline``, paired bootstrap 95%, over the tasks both scored."""
+    lines = []
+    for name in _REPORT:
+        both = [
+            t
+            for t in sorted(results)
+            if t in baseline and results[t]["metrics"][name] is not None and baseline[t]["metrics"][name] is not None
+        ]
+        if both:
+            a = [results[t]["metrics"][name] for t in both]
+            b = [baseline[t]["metrics"][name] for t in both]
+            diff, lo, hi = metrics.paired_bootstrap(a, b)
+            lines.append(f"  {name:12s} {diff:+.3f} [{lo:+.3f}, {hi:+.3f}]  n={len(both)}")
+    return lines
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tasks", type=Path, required=True)
+    ap.add_argument("--ids", type=Path, help="file of instance ids to keep, one per line")
+    ap.add_argument("--repos", type=Path, help="one clone per repo, named owner__name")
+    ap.add_argument("--graphs", type=Path, help="prebuilt graphs: <dir>/<sha>/graph.pickle")
+    ap.add_argument("--sources", type=Path, help="with --graphs: source trees, <dir>/<sha>/")
+    ap.add_argument("--work", type=Path, required=True, help="worktrees, builds and indexes (kept between runs)")
+    ap.add_argument("--rebuild", action="store_true", help="with --graphs: write the search indexes again")
+    ap.add_argument("--set", dest="sets", action="append", default=[], metavar="FIELD=JSON", help="engine field")
+    ap.add_argument("--mode", default="bm25", choices=("bm25", "hybrid"))
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--baseline", type=Path, help="an earlier --out to compare with (paired bootstrap)")
+    args = ap.parse_args(argv)
+    if (args.repos is None) == (args.graphs is None) or (args.graphs is not None and args.sources is None):
+        ap.error("give either --repos, or --graphs with --sources")
+    from search.engine import SearchEngine
+
+    unknown = [name for name in parse_sets(args.sets) if name not in SearchEngine.__dataclass_fields__]
+    if unknown:
+        ap.error(f"the search engine has no field {unknown[0]!r}")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    ids = set(args.ids.read_text().split()) if args.ids else None
+    sets = parse_sets(args.sets)
+    results = {k: asdict(v) for k, v in run_tasks(args, load_tasks(args.tasks, ids), sets).items()}
+    summary = summarize(results)
+    print(f"n={len(results)} tasks ({args.tasks.name}{', ' + args.ids.name if args.ids else ''})")
+    for name, row in summary.items():
+        print(f"  {name:12s} {row['hits']:>4}/{row['n']:<4} = {row['mean']:.3f}")
+    if args.baseline:
+        print(f"this run minus {args.baseline.name}, paired bootstrap 95% (5000 resamples, seed 7):")
+        print("\n".join(compare(results, json.loads(args.baseline.read_text())["tasks"])))
+    if args.out:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=Path(__file__).parent)
+        meta = {
+            "code_commit": head.stdout.strip() or None,
+            "tasks_file": args.tasks.name,
+            "tasks_sha256": hashlib.sha256(args.tasks.read_bytes()).hexdigest(),
+            "ids": sorted(ids) if ids else None,
+            "mode": args.mode,
+            "sets": sets,
+            "top_k": TOP_K,
+        }
+        args.out.write_text(json.dumps({"meta": meta, "summary": summary, "tasks": results}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
