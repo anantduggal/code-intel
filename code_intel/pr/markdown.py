@@ -140,12 +140,12 @@ def _render(r: dict[str, Any], links: _Links, title: str, footer: str, limit: in
         rows = [[f"`{_label(x)}`", links.loc(x["file_path"], x["start_line"]), x["callers"],
                  "⚠️ none" if x["untested"] else ", ".join(f"`{t}`" for t in x["tests"][:3])]
                 for x in r["hubs"][:limit]]
-        lines += _table(["symbol", "where", "callers", "tests that reach it"], rows) + [""]
+        lines += [*_table(["symbol", "where", "callers", "tests that reach it"], rows), ""]
 
     lines += ["#### Suggested tests", ""]
     if r["tests"]:
         shown = r["tests"][:25]
-        lines += ["```bash", "python -m pytest " + " ".join(shown), "```"] + _more(len(r["tests"]) - len(shown), "more test files")
+        lines += ["```bash", "python -m pytest " + " ".join(shown), "```", *_more(len(r["tests"]) - len(shown), "more test files")]
     else:
         lines.append("No test in the graph reaches the changed symbols.")
     lines.append("")

@@ -231,7 +231,7 @@ def removed_definitions(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, A
     cands: dict[str, dict[str, Any]] = {}
     for d in diffs:
         for name, old_line in d.removed_defs:
-            if name in d.added_defs or name.startswith("__") and name.endswith("__"):
+            if name in d.added_defs or (name.startswith("__") and name.endswith("__")):
                 continue
             cands.setdefault(name, {"name": name, "file_path": d.old_path or d.path, "old_line": old_line})
     if not cands:

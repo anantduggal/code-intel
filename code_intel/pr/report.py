@@ -106,7 +106,7 @@ def build_report(
     # Tests: test files that reach a changed symbol, closest first, then test files the diff edits.
     test_hits: dict[str, tuple[int, float]] = {}
     tests_for: dict[str, set[str]] = {}
-    for sid, entry in merged.items():
+    for _sid, entry in merged.items():
         sym = entry["sym"]
         fp = sym.get("file_path") or ""
         if sym.get("is_test") or _is_test_path(fp):

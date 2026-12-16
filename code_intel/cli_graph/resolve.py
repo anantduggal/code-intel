@@ -170,7 +170,7 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
                 message=f"`{m.group('file')}` matches {len(paths)} files; give more of the path.",
             )
 
-    if "/" in q or re.search(r"\.[A-Za-z]{1,5}$", q) and not re.search(r"\.[A-Za-z_]\w*\.[A-Za-z_]", q):
+    if "/" in q or (re.search(r"\.[A-Za-z]{1,5}$", q) and not re.search(r"\.[A-Za-z_]\w*\.[A-Za-z_]", q)):
         paths = _file_paths_matching(adapter, q)
         if len(paths) == 1:
             rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path = $p RETURN n.id", {"p": paths[0]})
