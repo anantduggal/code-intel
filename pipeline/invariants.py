@@ -296,6 +296,66 @@ def node_key_attrs(node) -> tuple:
     )
 
 
+#: Every column the database stores for a node (KuzuAdapter's node rows; ``repo`` is derived from id, kind and metadata).
+STORED_NODE_COLUMNS = ("name", "kind", "file_path", "start_line", "end_line", "docstring", "size_bytes", "line_count",
+                       "qualified_name", "decorators", "parameters", "is_async", "is_test", "source", "metadata")
+
+
+def _stored_value(value: object) -> object:
+    value = getattr(value, "value", value)  # enums are stored by value
+    return json.dumps(value) if isinstance(value, (dict, list, tuple)) else value  # JSON as stored, key order kept
+
+
+def stored_node_row(node) -> tuple:
+    """The node's database row, column by column (:data:`STORED_NODE_COLUMNS`)."""
+    return tuple(_stored_value(getattr(node, c, None)) for c in STORED_NODE_COLUMNS)
+
+
+def stored_edge_rows(graph: KnowledgeGraph) -> dict[tuple[str, str, str], tuple]:
+    """The edge rows the database keeps: one per (source, target, type), highest confidence first on ties, none dangling."""
+    ids = graph.node_ids()
+    kept: dict[tuple[str, str, str], object] = {}
+    for e in graph.iter_edges():
+        if e.source_id not in ids or e.target_id not in ids:
+            continue
+        key = (e.source_id, e.target_id, e.type.value)
+        old = kept.get(key)
+        if old is None or e.confidence > old.confidence:  # type: ignore[attr-defined]
+            kept[key] = e
+    return {k: (e.confidence, json.dumps(e.metadata)) for k, e in kept.items()}  # type: ignore[attr-defined]
+
+
+def stored_rows_violations(graph: KnowledgeGraph, baseline: KnowledgeGraph, *, examples: int = 5) -> list[Violation]:
+    """Every stored node and edge column equals the baseline's, Layer 2 included (what a full write would store)."""
+    out: list[Violation] = []
+    nodes, base = {n.id: n for n in graph.iter_nodes()}, {n.id: n for n in baseline.iter_nodes()}
+    for check, ids in (("strict_stored_missing_nodes", base.keys() - nodes.keys()),
+                       ("strict_stored_extra_nodes", nodes.keys() - base.keys())):
+        if ids:
+            out.append(Violation(check, "stored node rows (any kind) present on one side only", len(ids),
+                                 sorted(ids)[:examples]))
+    columns: Counter = Counter()
+    differing: list[str] = []
+    for node_id in sorted(nodes.keys() & base.keys()):
+        a, b = stored_node_row(nodes[node_id]), stored_node_row(base[node_id])
+        if a != b:
+            cols = [c for c, x, y in zip(STORED_NODE_COLUMNS, a, b) if x != y]
+            columns.update(cols)
+            differing.append(f"{node_id} [{', '.join(cols)}]")
+    if differing:
+        out.append(Violation("strict_stored_columns", f"stored node columns differ, by column {dict(columns)}",
+                             len(differing), differing[:examples]))
+    ge, be = stored_edge_rows(graph), stored_edge_rows(baseline)
+    keys = (be.keys() - ge.keys()) | (ge.keys() - be.keys())
+    changed = sorted(k for k in ge.keys() & be.keys() if ge[k] != be[k])
+    if keys or changed:
+        types = dict(Counter(k[2] for k in (*keys, *changed)))
+        sample = [f"{s} -[{t}]-> {d}" for s, d, t in sorted(keys | set(changed))[:examples]]
+        out.append(Violation("strict_stored_edges", f"stored edge rows (key, confidence, metadata) differ by type {types}",
+                             len(keys) + len(changed), sample))
+    return out
+
+
 def _coupling_pairs(graph: KnowledgeGraph) -> Counter:
     return Counter(
         (*sorted((e.source_id, e.target_id)), (e.metadata or {}).get("co_change_count"))
@@ -313,9 +373,10 @@ def strict_violations(graph: KnowledgeGraph, baseline: KnowledgeGraph, *, exampl
     """Exact comparison against a baseline of the same commit (normally a full build).
 
     Fails on any difference in Layer-1 nodes (id, kind, path, span), their key attributes,
-    the Layer-1 edge multiset (with confidence and resolution tier), and co-change coupling
-    (pairs and counts; deterministic from git history). Layer-2 differences are reported by
-    :func:`layer2_report`, not here.
+    the Layer-1 edge multiset (with confidence and resolution tier), co-change coupling
+    (pairs and counts; deterministic from git history), and -- the final word -- every stored
+    column of every node and edge row, Layer 2 included (:func:`stored_rows_violations`).
+    :func:`layer2_report` adds Layer-2 counts for diagnosis.
     """
     out: list[Violation] = []
     d = diff_layer1(graph, baseline)
@@ -345,6 +406,7 @@ def strict_violations(graph: KnowledgeGraph, baseline: KnowledgeGraph, *, exampl
         diff = (bc - gc) + (gc - bc)
         out.append(Violation("strict_coupling", "COUPLED_WITH pairs or co-change counts differ",
                              sum(diff.values()), [f"{a} ~ {b} ({n})" for a, b, n in sorted(diff, key=str)[:examples]]))
+    out.extend(stored_rows_violations(graph, baseline, examples=examples))
     return out
 
 
