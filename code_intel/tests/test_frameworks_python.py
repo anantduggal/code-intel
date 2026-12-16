@@ -297,6 +297,33 @@ def test_django_urlconfs_includes_views_and_drf_router(tmp_path: Path) -> None:
     assert graph.get_node("endpoint:ANY:/legacy/{slug}/").metadata["raw_path"] == "/legacy/(?P<slug>[\\w-]+)/$"
 
 
+def test_django_include_cycle_is_bounded(tmp_path: Path) -> None:
+    # Django's own tests/urlpatterns_reverse URLconfs include each other; unbounded expansion gave 43,526 routes
+    files = {
+        "shop/__init__.py": "",
+        "shop/views.py": "def cart(request):\n    return request\n",
+        "shop/urls.py": (
+            "from django.urls import include, path\nfrom shop import views\n\n"
+            'urlpatterns = [path("cart/", views.cart), path("shop/", include("shop.more_urls"))]\n'
+        ),
+        "shop/more_urls.py": (
+            "from django.urls import include, path\n\n"
+            'urlpatterns = [path("again/", include("shop.urls"))]\n'
+        ),
+    }
+    graph = build_python_graph(tmp_path / "plain", files)
+    paths = sorted(p for (m, p) in _routes(graph) if m == "ANY")
+    assert paths[0] == "/cart/"  # no settings: the cycle is entered at urls.py
+    assert "/shop/again/cart/" in paths
+    assert len(paths) <= 8
+    # ROOT_URLCONF decides the entry when settings name one
+    files["shop/settings.py"] = 'ROOT_URLCONF = "shop.more_urls"\n'
+    graph = build_python_graph(tmp_path / "named", files)
+    paths = sorted(p for (m, p) in _routes(graph) if m == "ANY")
+    assert paths[0] == "/again/cart/"
+    assert len(paths) <= 8
+
+
 def test_django_conventions_keep_framework_code_alive(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path, DJANGO)
     v = "shop/orders/views.py"

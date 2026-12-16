@@ -15,6 +15,7 @@ import re
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any
 
 from code_intel.constants import NodeKind
@@ -26,7 +27,11 @@ from pipeline.frameworks.pyindex import py_index
 _HTTP = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
 _ROUTE_FUNCS = {"path": "angle", "re_path": "regex", "url": "regex"}
 _DOTTED = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
-_MAX_PREFIXES = 8  # mount points kept per URLconf (real projects mount one a handful of times)
+# Mount points kept per URLconf. Real projects mount a URLconf once or twice (the three eval apps: at most 2), but
+# include() can form cycles: Django 5.1.4's tests/urlpatterns_reverse URLconfs include each other, and unbounded
+# expansion gave one URLconf 2,593 prefixes, 43,526 routes in all, and a process-detection stall. With 8: 947.
+_MAX_PREFIXES = 8
+_ROOT_URLCONF = re.compile(rb"""\bROOT_URLCONF\s*=\s*["']([A-Za-z_][\w.]*)["']""")
 
 # DRF viewset actions -> (method, detail route?)
 _VIEWSET_ACTIONS = {
@@ -248,9 +253,11 @@ class DjangoPlugin(BaseFrameworkPlugin):
                 if target != fp:
                     included_by[target].append((fp, pre, style))
         # Breadth-first from the root URLconfs: shortest mount chains first, at most _MAX_PREFIXES per URLconf, so
-        # include cycles (a URLconf reachable from itself) stay bounded.
+        # include cycles (a URLconf reachable from itself) stay bounded. Roots are the URLconfs settings name as
+        # ROOT_URLCONF (Django serves those at / even when something else includes them) and those nobody includes.
         out: dict[str, list[tuple[str, str]]] = {fp: [] for fp in confs}
-        roots = [fp for fp in confs if not included_by.get(fp)]
+        named = self._root_urlconfs(ctx, confs)
+        roots = [fp for fp in confs if fp in named or not included_by.get(fp)]
         queue: deque[tuple[str, str, str]] = deque((fp, "", "angle") for fp in roots)
         for fp in roots:
             out[fp].append(("", "angle"))
@@ -267,9 +274,24 @@ class DjangoPlugin(BaseFrameworkPlugin):
             unreached = [fp for fp in confs if not out[fp]]
             if not unreached:
                 break
-            # a cycle nobody outside includes: serve its first member at the root
-            out[unreached[0]].append(("", "angle"))
-            queue.append((unreached[0], "", "angle"))
+            # A cycle that no root reaches and no settings name. Serve one member at /, preferring the likeliest
+            # project URLconf: a urls.py, then the shallowest path (alphabetical order picked a nested include).
+            entry = min(unreached, key=lambda f: (PurePosixPath(f).name != "urls.py", f.count("/"), f))
+            out[entry].append(("", "angle"))
+            queue.append((entry, "", "angle"))
+        return out
+
+    def _root_urlconfs(self, ctx: FrameworkCtx, confs: dict[str, _UrlConf]) -> set[str]:
+        """URLconf files named by ``ROOT_URLCONF = "pkg.urls"`` anywhere in the repo (settings modules vary)."""
+        out: set[str] = set()
+        for fp in ctx.files("python", scan_only=False):
+            src = ctx.source(fp)
+            if src is None or b"ROOT_URLCONF" not in src:
+                continue
+            for m in _ROOT_URLCONF.finditer(src):
+                target = ctx.py_module_file(m.group(1).decode(), near=fp)
+                if target in confs:
+                    out.add(target)
         return out
 
     # -- DRF routers ---------------------------------------------------------------------------------------

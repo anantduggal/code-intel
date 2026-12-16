@@ -209,7 +209,7 @@ class FrameworkCtx:
         """Every framework (out-of-repo) base name a class derives from, through its in-repo bases.
 
         A base that names an in-repo class is followed, not counted: a repository's own ``BaseCommand`` is not
-        Django's.
+        Django's. Matching by simple name alone marked 6 click 8.1.8 classes "django: management command".
         """
         memo = self.__dict__.setdefault("_ancestry_memo", {})
         if cls.id in memo:
