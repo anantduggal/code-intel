@@ -33,11 +33,11 @@ from code_intel.companions.cli import companions
 from code_intel.contextpack import pack, plan
 from code_intel.explorer.command import register as register_explorer
 from code_intel.extras import has_extra
-from code_intel.freshness.refresh import inputs_digest, published_is_current, refresh, worktrees_clean
+from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
 from code_intel.freshness.revisions import BuildLocked, Revision, RevisionStore, resolve_graph
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph
-from code_intel.profiling import full_fallback, profile_build, stage
+from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
 from code_intel.scip.cli import register as register_scip
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
@@ -282,16 +282,12 @@ def _publish_build(
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
     config: Path | None, no_language: tuple[str, ...],
 ) -> tuple[str, Revision | None]:
-    """Build into a staging revision and publish it, or find the published one current. Returns the build's mode
-    (full, incremental or current) and the revision now published."""
-    if incremental and published_is_current(repo_path, store.input_dir(), frontend, exclude, exclude_file, config,
-                                            no_language):
-        if verbose:
-            click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
-            click.echo("  [  0.0s] Incremental build complete")
-        current = store.current()
-        click.echo(f"Graph is current (revision {current.rev if current else 'legacy'}); nothing to build")
-        return "current", current
+    """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
+    (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
+    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose)
+              if incremental else None)
+    if served is not None:
+        return served
     bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock():
@@ -314,6 +310,46 @@ def _publish_build(
         _fail(f"{exc}.", "try again when it finishes", code=3)
     click.echo(f"Published revision {revision.rev}")
     return ("incremental" if went_incremental else "full"), revision
+
+
+def _stored_graph_serves(
+    store: RevisionStore, repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
+    config: Path | None, no_language: tuple[str, ...], verbose: bool,
+) -> tuple[str, Revision | None] | None:
+    """When a stored graph already is this build's result: the mode and revision ``_publish_build`` reports; else None.
+
+    The published graph means nothing to do (mode "current"). A kept older revision (a switch back to a commit built
+    before) is published again (mode "reuse", as --profile names it): CURRENT points at it, which takes milliseconds
+    instead of a build.
+    """
+    started = time.perf_counter()
+    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language)
+    if match is None:
+        return None
+    if match == store.input_dir():
+        no_op()  # --profile reports mode "noop"
+        if verbose:
+            click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
+            click.echo("  [  0.0s] Incremental build complete")
+        current = store.current()
+        click.echo(f"Graph is current (revision {current.rev if current else 'legacy'}); nothing to build")
+        return "current", current
+    manifest = BuildManifest.load(match)
+    try:
+        with store.lock():
+            if not match.is_dir():  # a concurrent build's GC removed it since the check: build as usual
+                return None
+            revision = store.republish(match, manifest.be_commit_sha if manifest else "")
+    except BuildLocked:
+        return None  # the build path reports the lock
+    reused()  # --profile reports mode "reuse"
+    # Not an update for the SLO: this commit was built, and its commit -> queryable recorded, the first time.
+    record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
+                  incremental=True, update=False)
+    if verbose:
+        click.echo(f"  [  0.0s] Revision {revision.rev} was built for this commit and these inputs -- published again")
+    click.echo(f"Published revision {revision.rev} again; nothing to build")
+    return "reuse", revision
 
 
 @with_parse_session  # each file is tree-sitter-parsed once per build, shared by all stages
