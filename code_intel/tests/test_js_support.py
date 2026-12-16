@@ -11,14 +11,14 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from tree_sitter import Parser
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType
 from code_intel.graph_diff import load_graph
 from pipeline.fingerprint import _is_ts_source
 from pipeline.ts_file_walker import walk_ts_repo
-from pipeline.ts_parser import _extract_imports, TSX_LANGUAGE
-from tree_sitter import Parser
+from pipeline.ts_parser import TSX_LANGUAGE, _extract_imports
 
 FILES = {
     "js/cart.js": """

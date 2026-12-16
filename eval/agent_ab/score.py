@@ -17,8 +17,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
-from typing import Iterable
 
 _SEP_RE = re.compile(r"::|#")
 
@@ -172,8 +172,8 @@ def _match(preds: list[Item], truth: list[Item], lenient: bool) -> Score:
     for p in preds:
         hit = None
         for k, t in unmatched.items():
-            if t.path == p.path and (t.symbol == p.symbol or t.symbol.endswith("." + p.symbol) and "." in p.symbol
-                                     or p.symbol.endswith("." + t.symbol) and "." in t.symbol):
+            if t.path == p.path and (t.symbol == p.symbol or (t.symbol.endswith("." + p.symbol) and "." in p.symbol)
+                                     or (p.symbol.endswith("." + t.symbol) and "." in t.symbol)):
                 hit = k
                 break
         if hit is not None:

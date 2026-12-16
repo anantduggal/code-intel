@@ -111,7 +111,7 @@ def _classify_target(url_path: str) -> str:
     - amazonaws or s3. substring -> s3
     - Everything else -> external
     """
-    if url_path.startswith("/v1/") or url_path.startswith("/v2/"):
+    if url_path.startswith(("/v1/", "/v2/")):
         return "internal"
     if "amazonaws" in url_path or "s3." in url_path:
         return "s3"

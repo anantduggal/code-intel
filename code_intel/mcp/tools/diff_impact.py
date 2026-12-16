@@ -196,7 +196,7 @@ def format_diff_impact(
         per_symbol_tiers[sym["id"]] = _batch_bfs(adapter, sym["id"], max_depth)
 
     # Step 5: Merge results
-    merged_tiers, root_map = _merge_bfs_results(per_symbol_tiers)
+    merged_tiers, _root_map = _merge_bfs_results(per_symbol_tiers)
 
     # Step 5b: Filter merged tiers by scope (traverse all repos, filter display)
     if scope is not None:

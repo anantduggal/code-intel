@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from click.testing import CliRunner
@@ -26,7 +27,7 @@ class CartLangPlugin(BaseLanguagePlugin):
     display_name = "Cart"
     extensions = frozenset({".cart"})
     maturity = "L1"
-    calls: list[str] = []
+    calls: ClassVar[list[str]] = []
 
     def parse(self, graph, symtab, ctx):
         CartLangPlugin.calls.append(f"parse:{ctx.name}")

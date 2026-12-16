@@ -76,7 +76,7 @@ def detect_entry_points(
     parser = Parser(PY_LANGUAGE)
     stats = _Stats()
 
-    for file_path, node_names in candidates.items():
+    for file_path in candidates:
         try:
             source = (repo_path / file_path).read_bytes()
         except OSError:
@@ -107,7 +107,7 @@ def detect_entry_points(
 
 
 class _Stats:
-    __slots__ = ("endpoints", "workflows", "activities", "deployments", "skipped")
+    __slots__ = ("activities", "deployments", "endpoints", "skipped", "workflows")
 
     def __init__(self) -> None:
         self.endpoints = 0

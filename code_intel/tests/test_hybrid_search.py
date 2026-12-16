@@ -7,11 +7,9 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+from code_intel.mcp.tools.query import format_query_results
 from search.embeddings import make_cached_embed_query
 from search.hybrid import HybridSearch, SearchResult
-
-from code_intel.mcp.tools.query import format_query_results
-
 
 # ---------------------------------------------------------------------------
 # Fixtures

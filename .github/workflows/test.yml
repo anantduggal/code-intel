@@ -14,6 +14,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    # Config lives in pyproject.toml ([tool.ruff]). The version is pinned here and in the dev extra: bump both together.
+    name: ruff (lint + format ratchet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: ruff check
+        run: uvx ruff@0.14.14 check --output-format=github .
+
+      - name: ruff format --check
+        run: uvx ruff@0.14.14 format --check .
+
   pytest:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}

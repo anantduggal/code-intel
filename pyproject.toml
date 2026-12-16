@@ -57,6 +57,8 @@ dev = [
     "pytest-asyncio>=0.21",
     # Parallel test runs: `pytest -n 4` (CI uses -n auto). Modules stay whole on one worker (--dist loadfile).
     "pytest-xdist>=3.6",
+    # Lint + format (config: [tool.ruff] below); pinned to the version CI runs (.github/workflows/test.yml)
+    "ruff==0.14.14",
     # eval/jedi_calls.py grades CALLS edges against Jedi (MIT); never needed at runtime
     "jedi>=0.19",
     "code-intel[all]",
@@ -78,3 +80,128 @@ exclude = ["code_intel/tests", "code_intel/explorer/frontend"]
 testpaths = ["code_intel/tests"]
 # Only used with -n N (pytest-xdist): keep every test module on one worker, so module-scoped fixtures build once.
 addopts = "--dist loadfile"
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "C4", "PIE", "RUF"]
+ignore = [
+    "E501",                        # line length is the formatter's job
+    "B905",                        # zip(strict=True) would change behaviour on unequal inputs
+    "RUF001", "RUF002", "RUF003",  # typographic dashes and arrows in prose are intended
+]
+# noqa codes for rule families that are not enabled yet: keep them, don't flag them as unused
+external = ["BLE001", "C901", "S301"]
+
+[tool.ruff.lint.per-file-ignores]
+"code_intel/tests/**" = ["RUF059"]  # `nodes, edges = parse(...)` with one side unused is the test idiom
+
+[tool.ruff.lint.isort]
+known-first-party = ["code_intel", "pipeline", "search", "eval"]
+
+[tool.ruff.format]
+# Format ratchet. Every file not listed must stay `ruff format` clean (CI checks it). The files below predate the
+# formatter; a file leaves the list when it is formatted. To format them all at once (best at a quiet moment on
+# main, since it touches many lines): delete this list and run `ruff format .`.
+exclude = [
+    "code_intel/agent/augmentation.py",
+    "code_intel/cli.py",
+    "code_intel/db.py",
+    "code_intel/explorer/app.py",
+    "code_intel/graph_diff.py",
+    "code_intel/graph.py",
+    "code_intel/mcp/resources.py",
+    "code_intel/mcp/tools/api_surface.py",
+    "code_intel/mcp/tools/context.py",
+    "code_intel/mcp/tools/coupling.py",
+    "code_intel/mcp/tools/cypher.py",
+    "code_intel/mcp/tools/dead_code.py",
+    "code_intel/mcp/tools/diff_impact.py",
+    "code_intel/mcp/tools/feature_flag.py",
+    "code_intel/mcp/tools/impact.py",
+    "code_intel/mcp/tools/query.py",
+    "code_intel/tests/conftest.py",
+    "code_intel/tests/differential.py",
+    "code_intel/tests/shop_fixture.py",
+    "code_intel/tests/test_agent_ab.py",
+    "code_intel/tests/test_api_client_mapper.py",
+    "code_intel/tests/test_call_metadata.py",
+    "code_intel/tests/test_calls_local_alias.py",
+    "code_intel/tests/test_calls_module_scope_names.py",
+    "code_intel/tests/test_calls_shadowing.py",
+    "code_intel/tests/test_cli_command_registration.py",
+    "code_intel/tests/test_context.py",
+    "code_intel/tests/test_dead_code_filter.py",
+    "code_intel/tests/test_dead_code_public_api.py",
+    "code_intel/tests/test_dead_code_whitelist.py",
+    "code_intel/tests/test_decorator_calls.py",
+    "code_intel/tests/test_diff_impact.py",
+    "code_intel/tests/test_eval_oracle.py",
+    "code_intel/tests/test_feature_flag_detector.py",
+    "code_intel/tests/test_forward_bfs.py",
+    "code_intel/tests/test_go_plugin.py",
+    "code_intel/tests/test_graph_algorithms.py",
+    "code_intel/tests/test_graph_diff.py",
+    "code_intel/tests/test_hermetic_git.py",
+    "code_intel/tests/test_hybrid_search.py",
+    "code_intel/tests/test_impact_dependents.py",
+    "code_intel/tests/test_impact.py",
+    "code_intel/tests/test_incremental_differential.py",
+    "code_intel/tests/test_incremental.py",
+    "code_intel/tests/test_integration_e2e.py",
+    "code_intel/tests/test_integration_pipeline.py",
+    "code_intel/tests/test_invariants.py",
+    "code_intel/tests/test_languages.py",
+    "code_intel/tests/test_module_and_class_body_calls.py",
+    "code_intel/tests/test_module_attribute_calls.py",
+    "code_intel/tests/test_name_cascade.py",
+    "code_intel/tests/test_optional_extras.py",
+    "code_intel/tests/test_schema.py",
+    "code_intel/tests/test_scope.py",
+    "code_intel/tests/test_search_filters.py",
+    "code_intel/tests/test_security_s1.py",
+    "code_intel/tests/test_structure_sync.py",
+    "code_intel/tests/test_token_efficiency.py",
+    "code_intel/tests/test_ts_import_resolver.py",
+    "code_intel/tests/test_ts_parser.py",
+    "code_intel/tests/test_workspace_config.py",
+    "eval/agent_ab/check_tasks.py",
+    "eval/agent_ab/oracle_truth.py",
+    "eval/agent_ab/reparse.py",
+    "eval/agent_ab/report.py",
+    "eval/agent_ab/run.py",
+    "eval/agent_ab/score.py",
+    "eval/agent_ab/testdata/fake_claude.py",
+    "eval/impact_refs.py",
+    "eval/jedi_calls.py",
+    "eval/oracle/__main__.py",
+    "eval/oracle/checkers/pyright.py",
+    "eval/oracle/core.py",
+    "eval/oracle/go_truth.py",
+    "eval/retrieval/run.py",
+    "eval/score_labels.py",
+    "pipeline/build.py",
+    "pipeline/call_tracer.py",
+    "pipeline/community.py",
+    "pipeline/coupling.py",
+    "pipeline/dead_code.py",
+    "pipeline/entry_points.py",
+    "pipeline/feature_flag_detector.py",
+    "pipeline/import_resolver.py",
+    "pipeline/invariants.py",
+    "pipeline/languages/go.py",
+    "pipeline/parser.py",
+    "pipeline/process_detector.py",
+    "pipeline/references.py",
+    "pipeline/structure_sync.py",
+    "pipeline/ts_import_resolver.py",
+    "pipeline/ts_parser.py",
+    "pipeline/validation.py",
+    "search/embeddings.py",
+    "search/engine.py",
+    "search/literal.py",
+    "search/symbols.py",
+    "search/text_repr.py",
+]

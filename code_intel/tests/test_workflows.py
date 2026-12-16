@@ -29,7 +29,7 @@ def _triggers(wf: dict) -> dict:
     if isinstance(trig, str):
         return {trig: None}
     if isinstance(trig, list):
-        return {t: None for t in trig}
+        return dict.fromkeys(trig)
     return dict(trig or {})
 
 
@@ -101,3 +101,12 @@ def test_rebuild_graph_vendor_steps_are_secret_gated() -> None:
 def test_rebuild_graph_uploads_artifact() -> None:
     uses = [s.get("uses", "") for s in _steps(_load("rebuild-graph.yml"))]
     assert any(u.startswith("actions/upload-artifact@") for u in uses)
+
+
+def test_lint_job_runs_the_ruff_pinned_in_the_dev_extra() -> None:
+    with open(ROOT / "pyproject.toml", "rb") as f:
+        dev = tomllib.load(f)["project"]["optional-dependencies"]["dev"]
+    pinned = next(d.split("==", 1)[1] for d in dev if d.startswith("ruff=="))
+    runs = [s.get("run", "") for s in _load("test.yml")["jobs"]["lint"]["steps"]]
+    assert any(f"ruff@{pinned} check" in r for r in runs), runs
+    assert any(f"ruff@{pinned} format --check" in r for r in runs), runs

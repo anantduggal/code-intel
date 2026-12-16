@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -284,7 +284,7 @@ def write_feature_doc(
     result: SynthesisResult,
     ctx: AssembledContext,
     docs_dir: Path,
-    index: "FeatureIndex",
+    index: FeatureIndex,
     feature_store: FeatureStore | None = None,
 ) -> Path:
     """Persist synthesized feature documentation to markdown, JSON index, and Pinecone.
@@ -310,7 +310,7 @@ def write_feature_doc(
     from code_intel.synthesis.prompts import insert_wikilinks
 
     slug = generate_slug(result.feature_name)
-    date_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    date_str = datetime.now(tz=UTC).strftime("%Y-%m-%d")
 
     # Infer scope type
     scope_desc = ctx.scope_description
@@ -328,7 +328,7 @@ def write_feature_doc(
     key_symbols = [s["name"] for s in ctx.changed_symbols[:10]]
 
     # Parse the existing markdown to get the body
-    existing_fm, body = _parse_frontmatter(result.markdown)
+    _existing_fm, body = _parse_frontmatter(result.markdown)
 
     # Build enriched frontmatter
     enriched_fm: dict[str, Any] = {

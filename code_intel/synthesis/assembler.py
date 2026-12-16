@@ -137,7 +137,7 @@ def assemble_context(
     entry_points, key_functions, helpers = _classify_and_fetch_code(adapter, symbols)
 
     return AssembledContext(
-        scope_description=scope_desc if not scope.isdigit() else scope_desc,
+        scope_description=scope_desc,
         changed_files=files,
         changed_symbols=symbols,
         blast_radius=blast_radius,

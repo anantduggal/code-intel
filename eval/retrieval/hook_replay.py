@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from queries import SYMBOL_KINDS, is_test_node, load_graph  # noqa: E402
+from queries import SYMBOL_KINDS, is_test_node, load_graph
 
 GENERIC_BASH = [
     "git status",

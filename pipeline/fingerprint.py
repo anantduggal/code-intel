@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
 
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
 from pipeline.symbol_table import SymbolTable
@@ -283,7 +283,7 @@ def create_manifest(
     return BuildManifest(
         be_commit_sha=_git_rev_parse(be_repo),
         fe_commit_sha=_git_rev_parse(fe_repo) if fe_repo and fe_repo.exists() else "",
-        build_timestamp=datetime.now(timezone.utc).isoformat(),
+        build_timestamp=datetime.now(UTC).isoformat(),
         node_count=graph_node_count,
         edge_count=graph_edge_count,
         symbol_names=extract_symbol_names(symbol_table),

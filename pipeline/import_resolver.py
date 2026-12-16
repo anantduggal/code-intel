@@ -234,7 +234,7 @@ def _build_reexport_map(
     reexport_map: ReExportMap = {}
     unresolved_modules = set(init_modules.keys())
 
-    for pass_num in range(3):
+    for _ in range(3):
         progress = False
         still_unresolved: set[str] = set()
 

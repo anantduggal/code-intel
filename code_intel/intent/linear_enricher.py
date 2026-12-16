@@ -198,7 +198,7 @@ def _try_pr_body_scan(pr_body: str, pr_comments: list[str]) -> str | None:
 
     Returns the first Linear issue identifier found, or None.
     """
-    texts = [pr_body] + pr_comments
+    texts = [pr_body, *pr_comments]
 
     for text in texts:
         if not text:

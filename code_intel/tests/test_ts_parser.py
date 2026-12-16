@@ -309,12 +309,12 @@ import { Bar } from './utils'"""
         assert len(imports) == 2
 
         # First import: type-only
-        type_import = [i for i in imports if i["source"] == "./types"][0]
+        type_import = next(i for i in imports if i["source"] == "./types")
         assert type_import["type_only"] is True
         assert any(s["name"] == "Foo" and s["type_only"] is True for s in type_import["specifiers"])
 
         # Second import: value import
-        value_import = [i for i in imports if i["source"] == "./utils"][0]
+        value_import = next(i for i in imports if i["source"] == "./utils")
         assert value_import["type_only"] is False
         assert any(s["name"] == "Bar" and s["type_only"] is False for s in value_import["specifiers"])
 
@@ -1136,8 +1136,9 @@ class TestIntegration:
             assert "__mocks__" not in fid, f"Mock file leaked: {fid}"
             assert "node_modules" not in fid, f"node_modules leaked: {fid}"
             assert not fid.endswith(".d.ts:File"), f"Declaration file leaked: {fid}"
+            path = fid.rsplit(":", 2)[0]  # File ids are "<path>:<name>:File"
             for suffix in (".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".stories.ts", ".stories.tsx"):
-                assert not any(fid.endswith(f"{suffix}:{Path(suffix).name}:File") for _ in [1]), True
+                assert not path.endswith(suffix), f"Test/story file leaked: {fid}"
 
 
 # ---------------------------------------------------------------------------

@@ -72,7 +72,7 @@ def test_attrs_detects_changed_fields(base: KnowledgeGraph) -> None:
 def test_ignore_kinds_and_types(base: KnowledgeGraph) -> None:
     a = _fn("place_order")
     folder = Node(id="shop:shop:Folder", name="shop", kind=NodeKind.FOLDER, file_path="shop")
-    after = _graph(list(base.iter_nodes()) + [folder], [(e.source_id, e.target_id, e.type) for e in base.iter_edges()] + [(folder.id, a.id, EdgeType.CONTAINS)])
+    after = _graph([*base.iter_nodes(), folder], [(e.source_id, e.target_id, e.type) for e in base.iter_edges()] + [(folder.id, a.id, EdgeType.CONTAINS)])
     assert not diff_graphs(base, after).identical
     assert diff_graphs(base, after, ignore_kinds=frozenset({"Folder"}), ignore_types=frozenset({"CONTAINS"})).identical
 

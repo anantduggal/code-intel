@@ -43,7 +43,7 @@ def normalise(name: str) -> str:
 
 
 def in_module(key: str, module: str) -> bool:
-    return key == module or key.startswith(module + ".") or key.startswith(module + "/")
+    return key == module or key.startswith((module + ".", module + "/"))
 
 
 def load_truth(path: Path, module: str, *, static_only: bool = False) -> tuple[set[tuple[str, str]], Counter]:

@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from queries import QuerySet, build_query_sets, is_test_node, load_graph  # noqa: E402
+from queries import QuerySet, build_query_sets, is_test_node, load_graph
 
 Retriever = Callable[[str, int, bool], list[str]]
 

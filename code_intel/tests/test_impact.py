@@ -16,7 +16,6 @@ import pytest
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge, Node
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
     _TIER_MAY_NEED_TESTING,
@@ -26,6 +25,7 @@ from code_intel.mcp.tools.impact import (
     _classify_tier,
     format_impact,
 )
+from code_intel.models import Edge, Node
 
 
 @pytest.mark.parametrize(

@@ -31,8 +31,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from code_intel.db import KuzuAdapter  # noqa: E402
-from code_intel.mcp.tools import impact  # noqa: E402
+from code_intel.db import KuzuAdapter
+from code_intel.mcp.tools import impact
 
 
 def _truth(src: Path, symbols: list[tuple[str, str, str, int]]) -> dict[str, set[str]]:

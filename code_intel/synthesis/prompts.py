@@ -8,7 +8,7 @@ for synthesis output.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from code_intel.synthesis.assembler import AssembledContext
@@ -230,7 +230,7 @@ def render_markdown(result: dict[str, Any], ctx: AssembledContext) -> str:
     slug = re.sub(r"[^a-z0-9-]", "", feature_name.lower().replace(" ", "-")).strip("-")
     if not slug:
         slug = "feature"
-    date_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    date_str = datetime.now(tz=UTC).strftime("%Y-%m-%d")
 
     # Infer scope type from scope description
     scope_desc = ctx.scope_description

@@ -35,7 +35,7 @@ def _norm(s: str) -> str:
 def check(task: dict, root: Path) -> tuple[list[str], list[str]]:
     errs, warns = [], []
     items = task["truth"]["items"]
-    backed = {i: False for i in items}
+    backed = dict.fromkeys(items, False)
     for ev in task["truth"].get("evidence") or []:
         m = EV_RE.search(ev.strip().strip('"'))
         if not m:
@@ -53,7 +53,7 @@ def check(task: dict, root: Path) -> tuple[list[str], list[str]]:
         code = re.sub(r"\s*\([^()]*\)\s*$", "", rest).strip()
         code = code.split(" (")[0] if " (" in code and code.endswith(")") else code
         snippet = _norm(code)[:40].rstrip(".")
-        prose = task["class"] == "is-dead" or m.start() > 0 and not ev.strip().strip('"')[: m.start()].strip(" -")
+        prose = task["class"] == "is-dead" or (m.start() > 0 and not ev.strip().strip('"')[: m.start()].strip(" -"))
         if snippet and not prose and not _norm(src[line - 1]).startswith(snippet[: max(8, min(len(snippet), 30))]):
             # allow the quote to be any substring of the line, or of the next 2 lines (multi-line statements)
             window = _norm(" ".join(src[line - 1: line + 2]))

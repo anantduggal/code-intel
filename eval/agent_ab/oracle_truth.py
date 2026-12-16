@@ -28,7 +28,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from enclosing import enclosing  # noqa: E402
+from enclosing import enclosing
 
 SENTINEL = "__oracle_req"
 CONFIG = {"include": ["."], "exclude": ["**/node_modules", "**/__pycache__", "**/.*"], "typeCheckingMode": "basic",
@@ -40,8 +40,8 @@ def _run_pyright(pyright: str, root: Path) -> list[dict]:
                        capture_output=True, text=True)
     try:
         return json.loads(r.stdout).get("generalDiagnostics", [])
-    except json.JSONDecodeError:
-        raise SystemExit(f"pyright failed: {r.stderr[:500]}")
+    except json.JSONDecodeError as err:
+        raise SystemExit(f"pyright failed: {r.stderr[:500]}") from err
 
 
 def _key(d: dict, root: Path) -> tuple:
@@ -94,7 +94,7 @@ def mutate(src: str, qual: str, mode: str, sentinel: str = SENTINEL) -> tuple[st
         trailing = before[len(stripped):]  # keep the newline + indent before a ')' on its own line
         sep = "" if stripped.endswith("(") else (" " if stripped.endswith(",") else ", ")
         new = stripped + sep + text + trailing + seg[close:]
-    out = lines[: node.lineno - 1] + [new] + lines[node.lineno - 1 + len(seg_lines):]
+    out = [*lines[: node.lineno - 1], new, *lines[node.lineno - 1 + len(seg_lines):]]
     joined = "".join(out)
     if joined.count("\n") != src.count("\n"):
         raise SystemExit("mutation changed the line count")
@@ -242,7 +242,7 @@ def impact_bfs(src_root: Path, work: Path, pyright: str, base: set, target: str,
                 # auto only when the call can only mean this def: a bare call of a repo-unique function name, or
                 # self./cls. inside the target's own class with a repo-unique name. str.rstrip etc. stay in review.
                 own_class = cls is not None and rel == crel and it.split(":", 1)[1].startswith(cls + ".")
-                if unique and (how == "bare" and cls is None or how == "self" and own_class):
+                if unique and ((how == "bare" and cls is None) or (how == "self" and own_class)):
                     auto.append(entry)
                     res[callee] = sorted(set(res[callee]) | {(rel, line)})
                 else:
@@ -333,7 +333,7 @@ def main() -> int:
             continue
         for n in ast.walk(tree):
             line = None
-            if isinstance(n, ast.Name) and n.id == name or isinstance(n, ast.Attribute) and n.attr == name:
+            if (isinstance(n, ast.Name) and n.id == name) or (isinstance(n, ast.Attribute) and n.attr == name):
                 line = n.lineno
             elif isinstance(n, ast.alias) and n.name.split(".")[-1] == name:
                 line = n.lineno

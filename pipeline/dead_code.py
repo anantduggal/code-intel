@@ -21,9 +21,9 @@ import os
 import re
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
 
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -1027,7 +1027,7 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
             bare = method.name.rsplit(".", 1)[-1]
             if bare in _IO_METHODS:
                 io_methods[edge.source_id].append((edge.target_id, bare))
-    for cls_id, methods in io_methods.items():
+    for methods in io_methods.values():
         names = {bare for _, bare in methods}
         if len(names) >= 2 and names & _IO_READ_WRITE:
             for mid, bare in methods:

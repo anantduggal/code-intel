@@ -15,8 +15,8 @@ from mcp.types import CallToolResult
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Node
 from code_intel.mcp.tools.cypher import format_cypher, validate_read_query
+from code_intel.models import Node
 
 LOCAL = "http://127.0.0.1:8000"
 

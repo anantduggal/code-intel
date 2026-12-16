@@ -8,8 +8,8 @@ the count header uses "Top N X" when truncated at _TOP_N, "X (N)" otherwise.
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge, Node
 from code_intel.mcp.tools.context import format_context
+from code_intel.models import Edge, Node
 
 
 class TestContextBatching:

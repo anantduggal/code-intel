@@ -43,7 +43,6 @@ from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, _
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
 from pipeline.api_client_mapper import map_api_clients
 from pipeline.call_tracer import trace_calls
-from pipeline.references import collect_name_reads
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -63,11 +62,12 @@ from pipeline.fingerprint import (
 )
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
-from pipeline.parser import parse_repo
 from pipeline.name_cascade import changed_definition_names, files_mentioning, graph_definition_names
+from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
-from pipeline.structure_sync import sync_file_structure
+from pipeline.references import collect_name_reads
 from pipeline.scan import ScanContext, build_scan_context
+from pipeline.structure_sync import sync_file_structure
 from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_import_resolver import resolve_ts_imports
 from pipeline.ts_parser import parse_ts_repo
@@ -102,7 +102,7 @@ def _validate_db(db: str) -> Path:
     return db_path
 
 
-def _backfill_cross_references(store: "IntentStore", enrichment_state: "EnrichmentState") -> int:
+def _backfill_cross_references(store: IntentStore, enrichment_state: EnrichmentState) -> int:
     """Re-upsert existing commit/PR records with cross-reference metadata.
 
     For each entry in enrichment_state.enrichment_links, search for existing
@@ -442,7 +442,7 @@ def _try_incremental_build(
         _log(f"File structure synced: {sync_stats}")
         stage("parse")
         graph, new_st = parse_repo(graph, repo_path, changed_files=all_py_reprocess)
-        for qname, node in new_st.items():
+        for _qname, node in new_st.items():
             symbol_table.add(node)
 
     # Step 15: Re-parse changed TS files
@@ -466,7 +466,7 @@ def _try_incremental_build(
                 graph.add_edge(edge)
         stage("parse")
         graph, ts_st = parse_ts_repo(graph, frontend_root, changed_files=all_ts_reprocess)
-        for qname, node in ts_st.items():
+        for _qname, node in ts_st.items():
             symbol_table.add(node)
 
     # Step 16: Re-resolve imports/calls scoped to changed + cascade files
@@ -624,7 +624,6 @@ def _disabled_languages(plugins, no_language: tuple[str, ...], scan: ScanContext
 @click.group()
 def cli() -> None:
     """Code Intelligence CLI."""
-    pass
 
 
 def _register_advanced_commands() -> None:

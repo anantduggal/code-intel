@@ -62,7 +62,7 @@ def _init_genai_client() -> genai.Client:
         return genai.Client(credentials=creds, vertexai=True, project=project_id, location="us-central1")
 
     except json.JSONDecodeError as e:
-        raise ValueError(f"Invalid JSON in GCP_CREDENTIALS_JSON/GOOGLE_CREDENTIALS_JSON: {e}")
+        raise ValueError(f"Invalid JSON in GCP_CREDENTIALS_JSON/GOOGLE_CREDENTIALS_JSON: {e}") from e
 
 
 def _clean_text(text: str) -> str:

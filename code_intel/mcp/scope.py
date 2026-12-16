@@ -6,7 +6,8 @@ formatting for the repo-scoped MCP tools.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
 # Type alias for the scope parameter accepted by all MCP tools.
 ScopeType = Literal["fe", "be", "cross"] | None

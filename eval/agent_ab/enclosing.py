@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import argparse
 import ast
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 
-@lru_cache(maxsize=None)
+@cache
 def _spans(path: str) -> list[tuple[int, int, str]]:
     tree = ast.parse(Path(path).read_text(encoding="utf-8", errors="replace"))
     out: list[tuple[int, int, str]] = []

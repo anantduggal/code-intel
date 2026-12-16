@@ -116,42 +116,42 @@ INITIAL_FILES: dict[str, str] = {
 }
 
 
-def _step_add_module(repo: "Repo") -> None:
+def _step_add_module(repo: Repo) -> None:
     repo.write("shop/invoice/__init__.py", "")
     repo.write("shop/invoice/render.py", 'def render_invoice():\n    return "invoice"\n')
 
 
-def _step_ambiguity(repo: "Repo") -> None:
+def _step_ambiguity(repo: Repo) -> None:
     repo.write("shop/widget/reminders.py", 'def format_reminder_text():\n    return "widget"\n')
 
 
-def _step_cascade(repo: "Repo") -> None:
+def _step_cascade(repo: Repo) -> None:
     text = (repo.path / "shop/core/base.py").read_text()
     repo.write("shop/core/base.py", "TABLE_PREFIX = 'shop_'\n\n\n" + text)
 
 
-def _step_delete(repo: "Repo") -> None:
+def _step_delete(repo: Repo) -> None:
     repo.git("rm", "-q", "shop/products/pricing.py")
 
 
-def _step_rename(repo: "Repo") -> None:
+def _step_rename(repo: Repo) -> None:
     (repo.path / "shop/marketing").mkdir(parents=True, exist_ok=True)
     repo.write("shop/marketing/__init__.py", "")
     repo.git("mv", "shop/widget/banner.py", "shop/marketing/banner.py")
 
 
-def _step_comment_only(repo: "Repo") -> None:
+def _step_comment_only(repo: Repo) -> None:
     text = (repo.path / "shop/orders/models.py").read_text()
     repo.write("shop/orders/models.py", "# Order models.\n# Persisted via BaseModel.\n" + text)
 
 
-def _step_coupled_cascade(repo: "Repo") -> None:
+def _step_coupled_cascade(repo: Repo) -> None:
     text = (repo.path / "shop/orders/models.py").read_text()
     repo.write("shop/orders/models.py", text + "\n\ndef order_count():\n    return 0\n")
 
 
-def _co_change(n: int) -> Callable[["Repo"], None]:
-    def apply(repo: "Repo") -> None:
+def _co_change(n: int) -> Callable[[Repo], None]:
+    def apply(repo: Repo) -> None:
         for rel in ("shop/cart/cart.py", "shop/checkout/flow.py"):
             text = (repo.path / rel).read_text()
             repo.write(rel, text + f"\n\nCHANGE_{n} = {n}\n")
@@ -159,7 +159,7 @@ def _co_change(n: int) -> Callable[["Repo"], None]:
     return apply
 
 
-STEPS: list[tuple[str, Callable[["Repo"], None]]] = [
+STEPS: list[tuple[str, Callable[[Repo], None]]] = [
     ("add_module", _step_add_module),
     ("ambiguity", _step_ambiguity),
     ("cascade", _step_cascade),

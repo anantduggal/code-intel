@@ -329,7 +329,7 @@ class GoPlugin(BaseLanguagePlugin):
         for fd in body.named_children:
             if fd.type != "field_declaration":
                 continue
-            names = [c for c in fd.children_by_field_name("name")]
+            names = list(fd.children_by_field_name("name"))
             tnode = fd.child_by_field_name("type")
             elem = self.elem_type(tnode, source, gf)
             if elem is not None:
@@ -376,7 +376,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     def _link_methods(self, graph) -> None:
         for pkg in self._packages.values():
-            for tname, info in pkg.types.items():
+            for info in pkg.types.values():
                 for mid in info.methods.values():
                     parent = info.node_id or f"{graph.get_node(mid).file_path}:{graph.get_node(mid).file_path.rsplit('/', 1)[-1]}:File"
                     graph.add_edge(Edge(source_id=parent, target_id=mid, type=EdgeType.DEFINES))
