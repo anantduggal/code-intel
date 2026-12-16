@@ -265,6 +265,14 @@ def _build_call_graph(graph: KnowledgeGraph) -> CallGraph:
     return cg
 
 
+
+def leiden_network(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
+    """The undirected weighted network Leiden partitions, as sorted (a, b, weight) with a < b.
+
+    Public so that a partition can be scored on exactly the network it was optimised for (code_intel.layer2_bands).
+    """
+    return _build_call_graph(graph).undirected_weights()
+
 def _run_leiden(call_graph: CallGraph, resolution: float) -> list[list[int]]:
     """Run Leiden (graspologic-native, MIT) on the call network.
 
