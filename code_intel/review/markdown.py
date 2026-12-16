@@ -50,7 +50,7 @@ def _n(n: int, word: str) -> str:
 
 
 def _more(n: int, what: str = "more") -> list[str]:
-    return [f"", f"<sub>…and {n} {what} (run `code-intel diff-impact --json` for everything)</sub>"] if n > 0 else []
+    return ["", f"<sub>…and {n} {what} (run `code-intel diff-impact --json` for everything)</sub>"] if n > 0 else []
 
 
 def render_markdown(
@@ -77,8 +77,8 @@ def _render(r: dict[str, Any], links: _Links, title: str, footer: str, limit: in
     c = r["counts"]
     lines: list[str] = [MARKER, f"### {title}", ""]
     if not r["changed"] and not r.get("removed"):
-        lines += ["No changed functions, methods or classes found in the graph for this diff "
-                  f"({c['files']} files changed).", ""]
+        lines += [("No changed functions, methods or classes found in the graph for this diff "
+                   f"({c['files']} files changed)."), ""]
         if footer:
             lines += [f"<sub>{footer}</sub>"]
         return "\n".join(lines) + "\n"
@@ -147,11 +147,11 @@ def _render(r: dict[str, Any], links: _Links, title: str, footer: str, limit: in
 
     if details and c["affected"]:
         lines += ["<details><summary>Every dependent, by tier</summary>", ""]
-        for key in TIER_LABEL:
+        for key, tier_label in TIER_LABEL.items():
             rows_all = r["tiers"][key]
             if not rows_all:
                 continue
-            lines += [f"**{TIER_ICON[key]} {TIER_LABEL[key]} ({len(rows_all)})**", ""]
+            lines += [f"**{TIER_ICON[key]} {tier_label} ({len(rows_all)})**", ""]
             rows = [[f"`{_label(x)}`", links.loc(x["file_path"], x["start_line"]), x["depth"],
                      f"{x['confidence']:.2f}", ", ".join(f"`{n}`" for n in x["reaches"][:2])] for x in rows_all[:50]]
             lines += _table(["symbol", "where", "depth", "confidence", "via changed"], rows) + _more(len(rows_all) - 50) + [""]

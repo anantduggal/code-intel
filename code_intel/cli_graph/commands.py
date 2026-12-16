@@ -37,14 +37,15 @@ def staleness_note(db: str, repo: str) -> str:
     try:
         manifest = json.loads((Path(db).parent / "manifest.json").read_text())
         built = manifest.get("be_commit_sha") or ""
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=10).stdout.strip()
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=10,
+                              check=False).stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
     if not built or not head or built == head:
         return ""
     try:
         n = subprocess.run(["git", "rev-list", "--count", f"{built}..{head}"], cwd=repo, capture_output=True,
-                           text=True, timeout=10).stdout.strip()
+                           text=True, timeout=10, check=False).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         n = ""
     behind = f"{n} commits behind HEAD" if n and n != "0" else f"built at {built[:8]}, HEAD is {head[:8]}"

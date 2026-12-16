@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from code_intel.cli_graph.resolve import caller_counts
 from code_intel.mcp.tools.dead_code import _query_dead_symbols
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
@@ -20,8 +21,6 @@ from code_intel.mcp.tools.impact import (
     _test_files,
     rank_impact_files,
 )
-
-from code_intel.cli_graph.resolve import caller_counts
 
 TIER_KEYS = {"WILL BREAK": "will_break", "LIKELY AFFECTED": "likely_affected", "MAY NEED TESTING": "may_need_testing"}
 

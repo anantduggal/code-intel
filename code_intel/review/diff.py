@@ -56,7 +56,7 @@ def run_git_diff(repo: str, spec: str | None) -> str:
         *git_diff_args(spec), "--",
     ]
     try:
-        proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise DiffError(f"git diff failed: {exc}") from exc
     if proc.returncode != 0:

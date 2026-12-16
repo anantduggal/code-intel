@@ -20,9 +20,21 @@ import json
 import time
 from typing import Any
 
-from code_intel.cli_graph.queries import TIER_KEYS, _slim, hub_scores, merge_tiers, sort_affected
+from code_intel.cli_graph.queries import (
+    TIER_KEYS,
+    _slim,
+    hub_scores,
+    merge_tiers,
+    sort_affected,
+)
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _is_test_path
-from code_intel.review.diff import FileDiff, line_in_diff, map_hunks_to_symbols, read_diff, removed_definitions
+from code_intel.review.diff import (
+    FileDiff,
+    line_in_diff,
+    map_hunks_to_symbols,
+    read_diff,
+    removed_definitions,
+)
 
 #: A changed symbol with at least this many direct callers is a hub.
 HUB_MIN_CALLERS = 8
@@ -87,8 +99,8 @@ def build_report(
         if sym["depth"] == 1 and not in_diff:
             outside.append(row)
     order = {k: i for i, k in enumerate(TIER_KEYS.values())}
-    for key in tiers:
-        tiers[key] = sort_affected(tiers[key])
+    for key, rows in tiers.items():
+        tiers[key] = sort_affected(rows)
     outside.sort(key=lambda r: (r["is_test"], order[r["tier"]], -r["confidence"], r["file_path"] or "", r["start_line"] or 0))
 
     # Tests: test files that reach a changed symbol, closest first, then test files the diff edits.

@@ -20,6 +20,7 @@ import click
 
 from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph, staleness_note
 
+
 def _transport() -> Any:
     """HTTP transport for the GitHub client: None (the network) except in tests, which patch this."""
     return None
@@ -30,7 +31,7 @@ FAIL_ON = ("none", "removed-referenced", "will-break-outside", "new-dead", "unte
 
 def _git(repo: str, *args: str) -> str:
     try:
-        proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""

@@ -1260,10 +1260,18 @@ def setup(repo: Path, db: str, agents: str, python_exe: str | None, dry_run: boo
         sys.exit(1)
 
 
-# Human graph commands (impact, callers, where, dead, diff-impact): code_intel/cli_graph/commands.py
-from code_intel.cli_graph.commands import register as _register_graph_commands  # noqa: E402
+def _register_graph_commands() -> None:
+    """Add the commands for people (impact, callers, where, dead, diff-impact, pr, review): cli_graph/commands.py.
 
-_register_graph_commands(cli)
+    In a function so the import sits after every @cli.command without an E402 noqa, and so those modules load
+    only once the core CLI exists (they import nothing from here).
+    """
+    from code_intel.cli_graph.commands import register
+
+    register(cli)
+
+
+_register_graph_commands()
 
 if __name__ == "__main__":
     cli()

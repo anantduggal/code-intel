@@ -161,10 +161,9 @@ def test_removed_symbol_still_referenced_is_reported(tmp_path):
     """A deleted function whose name another file still reads: the head graph has no node for it, the diff does."""
     from code_intel.db import KuzuAdapter
     from code_intel.review.report import build_report
-    from code_intel.tests.graph_fixture import build_python_graph
-    from code_intel.tests.review_fixture import BASE_FILES, git as g
-
-    from code_intel.tests.graph_fixture import write_repo
+    from code_intel.tests.graph_fixture import build_python_graph, write_repo
+    from code_intel.tests.review_fixture import BASE_FILES
+    from code_intel.tests.review_fixture import git as g
 
     root = tmp_path / "repo"
     base = {**BASE_FILES, "shop/promo.py": "def apply_promo(total):\n    return total * 0.9\n",
