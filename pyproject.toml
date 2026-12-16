@@ -28,6 +28,7 @@ dependencies = [
     "httpx>=0.24",
     # Config parsing
     "pyyaml>=6.0",
+    "bm25s>=0.3.17,<0.4",
 ]
 
 [project.optional-dependencies]

@@ -2,7 +2,6 @@
  {"q": "combine keyword and vector rankings into one ordered list", "gold": ["search/hybrid.py:_rrf_fuse:Function", "search/hybrid.py:HybridSearch._search_hybrid:Method"]},
  {"q": "avoid recomputing vectors for text that did not change between builds", "gold": ["search/embeddings.py:_EmbeddingCache:Class", "search/embeddings.py:build_embedding_index:Function", "search/embeddings.py:_EmbeddingCache.get:Method"]},
  {"q": "break identifiers into word pieces at case changes for keyword matching", "gold": ["search/tokenizer.py:tokenize:Function"]},
- {"q": "how rare a term is across all documents", "gold": ["search/bm25.py:_idf:Function"]},
  {"q": "bucket hits under the execution flow they participate in", "gold": ["search/hybrid.py:group_by_process:Function", "search/hybrid.py:build_symbol_to_processes:Function"]},
  {"q": "build the searchable string for each kind of node", "gold": ["search/text_repr.py:generate_text_representations:Function"]},
  {"q": "warn when the graph is older than the latest commit", "gold": ["code_intel/mcp/staleness.py:check_staleness:Function"]},
@@ -26,7 +25,6 @@
  {"q": "rank stored vectors by cosine similarity to a query vector", "gold": ["search/embeddings.py:EmbeddingIndex.search:Method"]},
  {"q": "link call sites to the function definitions they invoke", "gold": ["pipeline/call_tracer.py:trace_calls:Function"]},
  {"q": "truncate and collapse whitespace before sending text to the embedding model", "gold": ["search/embeddings.py:_clean_text:Function"]},
- {"q": "score one term for one document with length normalisation", "gold": ["search/bm25.py:_score_term:Function"]},
  {"q": "render search results as a numbered markdown list", "gold": ["code_intel/mcp/tools/query.py:format_query_results:Function"]},
  {"q": "apply only the changed nodes and edges to the database", "gold": ["code_intel/db.py:KuzuAdapter.delta_load:Method"]}
 ]

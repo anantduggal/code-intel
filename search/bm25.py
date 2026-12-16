@@ -1,156 +1,161 @@
+"""BM25 keyword index (Okapi BM25, k1=1.5, b=0.75) on the ``bm25s`` engine.
+
+Scoring is ``idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))`` with ``idf = ln((N - df + 0.5) / (df + 0.5) + 1)``
+-- bm25s ``method="atire", idf_method="lucene"`` -- the same scores the earlier pure-Python index produced.  Tokens
+come from ``search.tokenizer.tokenize`` on both sides.
+
+On disk, ``save(path)`` writes a small JSON header at ``path`` (doc ids and parameters) and the score matrix in a
+sibling ``<stem>.bm25s/`` directory, which loads an order of magnitude faster than the old all-JSON inverted index.
+``load`` still reads the old format (an ``inverted_index`` inside the JSON), so indexes built by earlier versions
+keep working until the next build.
+"""
+
 from __future__ import annotations
 
 import json
 import logging
-import math
-from dataclasses import dataclass, field
+import os
+import shutil
+from collections.abc import Collection
 from pathlib import Path
+from typing import Any
+
+import bm25s
+import numpy as np
 
 from search.tokenizer import tokenize
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# BM25 Okapi helpers
-# ---------------------------------------------------------------------------
+_FORMAT = "bm25s-v1"
 
 
-def _idf(doc_freq: int, total_docs: int) -> float:
-    """Inverse document frequency with standard BM25 Okapi formula."""
-    return math.log((total_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+def _model(k1: float, b: float) -> bm25s.BM25:
+    return bm25s.BM25(k1=k1, b=b, method="atire", idf_method="lucene")
 
 
-def _score_term(tf: int, idf: float, doc_len: int, avgdl: float, k1: float, b: float) -> float:
-    """BM25 Okapi score for a single term in a single document."""
-    numerator = tf * (k1 + 1)
-    denominator = tf + k1 * (1 - b + b * doc_len / max(avgdl, 1.0))
-    return idf * numerator / denominator
-
-
-# ---------------------------------------------------------------------------
-# BM25 Index
-# ---------------------------------------------------------------------------
-
-
-@dataclass
 class BM25Index:
-    """BM25 Okapi search index with inverted index for fast queries.
+    """BM25 index over documents identified by string ids.
 
-    Parameters:
-        k1: Term frequency saturation parameter (default 1.5).
-        b: Document length normalization parameter (default 0.75).
+    Build with ``add_document`` + ``build`` (or ``build_bm25_index``), query with ``search``.
     """
 
-    # Document data
-    doc_ids: list[str] = field(default_factory=list)
-    doc_lengths: list[int] = field(default_factory=list)
-    doc_count: int = 0
-    avgdl: float = 0.0
+    def __init__(self, k1: float = 1.5, b: float = 0.75):
+        self.k1 = k1
+        self.b = b
+        self.doc_ids: list[str] = []
+        self._pending: list[list[str]] = []
+        self._engine: bm25s.BM25 | None = None
+        self._index_of: dict[str, int] | None = None
 
-    # Inverted index: term -> {doc_index: term_frequency}
-    inverted_index: dict[str, dict[int, int]] = field(default_factory=dict)
-
-    # IDF cache: term -> idf_score (computed after all docs added)
-    idf_cache: dict[str, float] = field(default_factory=dict)
-
-    # Parameters
-    k1: float = 1.5
-    b: float = 0.75
+    @property
+    def doc_count(self) -> int:
+        return len(self.doc_ids)
 
     def add_document(self, doc_id: str, text: str) -> None:
-        """Add a document to the index. Call build() after all documents are added."""
-        tokens = tokenize(text)
-        doc_idx = self.doc_count
+        """Add a document. Call build() after all documents are added."""
         self.doc_ids.append(doc_id)
-        self.doc_lengths.append(len(tokens))
-        self.doc_count += 1
-
-        for token in tokens:
-            postings = self.inverted_index.setdefault(token, {})
-            postings[doc_idx] = postings.get(doc_idx, 0) + 1
+        self._pending.append(tokenize(text))
 
     def build(self) -> None:
-        """Compute average document length and IDF scores. Call after all documents are added."""
-        self.avgdl = sum(self.doc_lengths) / self.doc_count if self.doc_count > 0 else 0.0
-        self.idf_cache = {term: _idf(len(postings), self.doc_count) for term, postings in self.inverted_index.items()}
+        """Compute the score matrix. Call after all documents are added."""
+        if self.doc_ids and any(self._pending):
+            engine = _model(self.k1, self.b)
+            engine.index(self._pending, show_progress=False)
+            self._engine = engine
+        self._pending = []
 
-    def search(self, query: str, top_k: int = 20) -> list[tuple[str, float]]:
-        """Search the index and return top_k results as (doc_id, score) tuples sorted by relevance."""
-        tokens = tokenize(query)
-        if not tokens or self.doc_count == 0:
+    def index_of(self, doc_id: str) -> int | None:
+        if self._index_of is None:
+            self._index_of = {d: i for i, d in enumerate(self.doc_ids)}
+        return self._index_of.get(doc_id)
+
+    def mask(self, allowed: Collection[str]) -> np.ndarray:
+        """Boolean mask over this index's documents for a set of allowed doc ids (for ``search(allow=...)``)."""
+        mask = np.zeros(self.doc_count, dtype=bool)
+        for doc_id in allowed:
+            i = self.index_of(doc_id)
+            if i is not None:
+                mask[i] = True
+        return mask
+
+    def search(self, query: str, top_k: int = 20, allow: np.ndarray | None = None) -> list[tuple[str, float]]:
+        """Top ``top_k`` (doc_id, score) pairs with a positive score, best first.
+
+        ``allow`` is an optional boolean mask (see ``mask``): documents outside it are dropped *before* the top-k cut,
+        so a filter never shortens the result list while other matching documents exist.
+        """
+        if self._engine is None:
             return []
+        vocab = self._engine.vocab_dict
+        tokens = [t for t in tokenize(query) if t in vocab]
+        if not tokens:
+            return []
+        scores = self._engine.get_scores(tokens)
+        if allow is not None:
+            scores = np.where(allow, scores, 0.0)
+        hits = np.flatnonzero(scores > 0)
+        if hits.size == 0:
+            return []
+        if hits.size > top_k:
+            part = np.argpartition(-scores[hits], top_k - 1)[:top_k]
+            hits = hits[part]
+        order = hits[np.lexsort((hits, -scores[hits]))]  # score desc, then doc order (deterministic ties)
+        return [(self.doc_ids[i], float(scores[i])) for i in order[:top_k]]
 
-        # Collect candidate doc indices from inverted index
-        candidates: dict[int, float] = {}
-        for token in tokens:
-            if token not in self.inverted_index:
-                continue
-            idf = self.idf_cache.get(token, 0.0)
-            if idf == 0.0:
-                continue
-            for doc_idx, tf in self.inverted_index[token].items():
-                score = _score_term(tf, idf, self.doc_lengths[doc_idx], self.avgdl, self.k1, self.b)
-                candidates[doc_idx] = candidates.get(doc_idx, 0.0) + score
-
-        # Sort by score descending, return top_k
-        sorted_candidates = sorted(candidates.items(), key=lambda x: x[1], reverse=True)[:top_k]
-        return [(self.doc_ids[doc_idx], score) for doc_idx, score in sorted_candidates]
+    # -- persistence --
+    def _arrays_dir(self, path: Path) -> Path:
+        return path.with_name(path.stem + ".bm25s")
 
     def save(self, path: str | Path) -> None:
-        """Persist index to JSON file."""
-        data = {
+        """Write the JSON header at ``path`` and the score matrix beside it."""
+        path = Path(path)
+        arrays = self._arrays_dir(path)
+        if arrays.exists():
+            shutil.rmtree(arrays)
+        if self._engine is not None:
+            self._engine.save(str(arrays))
+        header: dict[str, Any] = {
+            "format": _FORMAT,
+            "arrays": arrays.name if self._engine is not None else None,
             "doc_ids": self.doc_ids,
-            "doc_lengths": self.doc_lengths,
-            "doc_count": self.doc_count,
-            "avgdl": self.avgdl,
-            "inverted_index": {term: {str(k): v for k, v in postings.items()} for term, postings in self.inverted_index.items()},
-            "idf_cache": self.idf_cache,
             "k1": self.k1,
             "b": self.b,
         }
-        with open(path, "w") as f:
-            json.dump(data, f)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(header))
+        os.replace(tmp, path)
         logger.info("Saved BM25 index (%d docs) to %s", self.doc_count, path)
 
     @classmethod
     def load(cls, path: str | Path) -> BM25Index:
-        """Load index from JSON file."""
-        with open(path) as f:
-            data = json.load(f)
-        index = cls(
-            doc_ids=data["doc_ids"],
-            doc_lengths=data["doc_lengths"],
-            doc_count=data["doc_count"],
-            avgdl=data["avgdl"],
-            inverted_index={term: {int(k): v for k, v in postings.items()} for term, postings in data["inverted_index"].items()},
-            idf_cache=data["idf_cache"],
-            k1=data["k1"],
-            b=data["b"],
-        )
+        path = Path(path)
+        data = json.loads(path.read_text())
+        index = cls(k1=data.get("k1", 1.5), b=data.get("b", 0.75))
+        index.doc_ids = list(data["doc_ids"])
+        if data.get("format") == _FORMAT:
+            if data.get("arrays"):
+                index._engine = bm25s.BM25.load(str(path.with_name(data["arrays"])))
+        elif "inverted_index" in data:
+            # Index written by an earlier version: rebuild the matrix from its postings (same tokens, same tf).
+            docs: list[list[str]] = [[] for _ in index.doc_ids]
+            for term, postings in data["inverted_index"].items():
+                for doc_idx, tf in postings.items():
+                    docs[int(doc_idx)].extend([term] * tf)
+            index._pending = docs
+            index.build()
+            logger.info("Converted a legacy BM25 index at %s in memory -- rebuild to store the faster format", path)
+        else:
+            raise ValueError(f"unrecognised BM25 index format in {path}")
         logger.info("Loaded BM25 index (%d docs) from %s", index.doc_count, path)
         return index
 
 
-# ---------------------------------------------------------------------------
-# Convenience builder for pipeline integration
-# ---------------------------------------------------------------------------
-
-
 def build_bm25_index(text_representations: dict[str, str], k1: float = 1.5, b: float = 0.75) -> BM25Index:
-    """Build a BM25 index from text representations.
-
-    Args:
-        text_representations: Mapping of node_id -> text (from generate_text_representations).
-        k1: BM25 term frequency saturation parameter.
-        b: BM25 document length normalization parameter.
-
-    Returns:
-        A built BM25Index ready for searching.
-    """
+    """Build a BM25 index from ``node_id -> text`` representations."""
     index = BM25Index(k1=k1, b=b)
     for doc_id, text in text_representations.items():
         index.add_document(doc_id, text)
     index.build()
-    logger.info("Built BM25 index: %d documents, %d unique terms", index.doc_count, len(index.inverted_index))
+    logger.info("Built BM25 index: %d documents", index.doc_count)
     return index
