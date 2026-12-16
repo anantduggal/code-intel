@@ -6,6 +6,8 @@ Tools:
     ci-proto8   main 81a8c9a + the call-graph resolver prototypes (protos 1-8 + value references;
                 work/arms/proto8-fullstack.diff): "the call graph after the resolver work lands", which separates how
                 much of dead-code quality is call-graph recall and how much is classification
+    ci-now      code-intel at the current main ($DEAD_EVAL_HOME/tools/main-now, a worktree moved to origin/main):
+                "main before this change" when main has moved since 81a8c9a; cached by its commit
     ci-lane     code-intel in this working tree (the change under test)
     vulture-60 / vulture-100   vulture 2.x at --min-confidence 60 / 100
 
@@ -33,6 +35,7 @@ CODE_INTEL_TOOLS = {
     "ci-main": HOME / "tools" / "main",
     "ci-base": HOME / "tools" / "base",
     "ci-proto8": HOME / "tools" / "proto8",
+    "ci-now": HOME / "tools" / "main-now",
     "ci-lane": LANE_CLONE,
 }
 VULTURE_TOOLS = {"vulture-60": 60, "vulture-100": 100}
@@ -195,7 +198,7 @@ def run_vulture(repo: Path, min_conf: int, paths: tuple[str, ...] = (".",), excl
 def vulture_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
     out: list[Flag] = []
     for r in rows:
-        what = _VULTURE_KIND.get(r["what"], r["what"])
+        what: str = _VULTURE_KIND.get(r["what"]) or r["what"]
         sym = None
         if what in ("function", "method", "class", "variable", "import"):
             sym = index.at(r["file"], r["line"], r["name"])
@@ -241,6 +244,11 @@ def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache:
     index = index or Index(inventory(repo))
     if tool == "ci-lane":
         tag = f"{tag}.{lane_digest()}"
+    elif tool == "ci-now":  # the checkout moves with main: its flags are valid only for the commit that made them
+        head = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=CODE_INTEL_TOOLS[tool], capture_output=True, text=True, env=git_env()
+        )
+        tag = f"{tag}.{head.stdout.strip()}"
     cache_file = WORK / "flags" / f"{tag}.{tool}.json"
     if cache and cache_file.exists():
         return [Flag(**d) for d in json.loads(cache_file.read_text())]

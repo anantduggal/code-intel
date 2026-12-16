@@ -741,7 +741,7 @@ def _score_row(c: dict, status: dict[str, str], verdicts: dict[str, dict[str, st
     }
 
 
-def report(tools: tuple[str, ...] = (*EVAL_TOOLS, "ci-lane")) -> str:
+def report(tools: tuple[str, ...] = (*EVAL_TOOLS, "ci-now", "ci-lane")) -> str:
     merged: dict[tuple[str, str, str], dict] = {}
     for scored_file in sorted(RESULTS.glob("history-cases-scored*.jsonl")):
         for line in scored_file.read_text().splitlines():
@@ -803,7 +803,7 @@ def report(tools: tuple[str, ...] = (*EVAL_TOOLS, "ci-lane")) -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("mine")
     m.add_argument("--repo", action="append", required=True)

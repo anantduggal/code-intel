@@ -28,7 +28,7 @@ from eval.dead.tools import ALL_TOOLS, CODE_INTEL_TOOLS, graded, run_tool
 
 SAMPLE = 50
 BASELINE_TOOLS = ("ci-base", "ci-main", "ci-proto8", "vulture-60", "vulture-100")
-TABLE_ORDER = ("ci-base", "ci-main", "ci-proto8", "ci-lane", "vulture-60", "vulture-100")
+TABLE_ORDER = ("ci-base", "ci-main", "ci-proto8", "ci-now", "ci-lane", "vulture-60", "vulture-100")
 MCP_KINDS = frozenset({"function", "method", "class"})  # the dead_code tool's query (code_intel/mcp/tools/dead_code.py:37)
 
 
@@ -60,7 +60,7 @@ def grade_repo(repo: str, tools: tuple[str, ...] = BASELINE_TOOLS, run_tests: bo
         flags = run_tool(tool, fx.checkout, tag, index)
         flags_by_tool[tool] = flags
         for tier in ("confirmed", "possibly"):
-            keys = [f.key for f in graded(flags, tier)]
+            keys = [f.key for f in graded(flags, tier) if f.key is not None]
             if keys:
                 samples[(tool, tier)] = sample_keys(keys, SAMPLE)
             # package code only: the view a library user runs (``vulture src/``); tests / examples / docs excluded
@@ -75,14 +75,14 @@ def grade_repo(repo: str, tools: tuple[str, ...] = BASELINE_TOOLS, run_tests: bo
         for tier in ("confirmed", "possibly", "confirmed_pkg", "possibly_pkg"):
             g = graded(flags, tier.removesuffix("_pkg"))
             if tier.endswith("_pkg"):
-                g = [f for f in g if _in_package(fx, f.key)]
+                g = [f for f in g if f.key is not None and _in_package(fx, f.key)]
             if not g and tier != "confirmed":
                 continue
             row[tier] = {
                 "flagged": len(g),
                 "by_kind": dict(sorted(Counter(f.kind for f in g).items())),
                 "mcp_visible": sum(f.kind in _mcp_kinds(tool) for f in g) if tool in CODE_INTEL_TOOLS else None,
-                "keys": sorted(f.key for f in g),
+                "keys": sorted(f.key for f in g if f.key is not None),
                 "precision": _precision(verdicts, samples.get((tool, tier), [])),
                 "sample": samples.get((tool, tier), []),
             }
