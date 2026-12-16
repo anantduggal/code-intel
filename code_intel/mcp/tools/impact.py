@@ -46,6 +46,10 @@ _DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
     "IMPORTS": 0.9,
     "USES_TYPE": 0.8,
 }
+# A def nested in a def is returned, passed or registered by its owner (``return wrapper``, a decorated tool
+# function inside ``register_*``), so the owner depends on it. Only DEFINES from a Function/Method to a Function
+# is such a nesting; a class's or file's DEFINES never count (members are seeds, see _seed_members).
+_NESTED_DEF_WEIGHT = 0.9
 
 # Downstream tier: what the symbol itself calls (depth 1), ranked after every caller.
 _TIER_CALLEES = "CALLS INTO (downstream)"
@@ -266,7 +270,8 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         return adapter.dependents(target_ids, _DEPENDENT_EDGE_WEIGHTS)
     rows = adapter.query(
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-        "WHERE target.id IN $target_ids AND r.type IN $types "
+        "WHERE target.id IN $target_ids AND (r.type IN $types OR (r.type = 'DEFINES' "
+        "AND caller.kind IN ['Function', 'Method'] AND target.kind = 'Function')) "
         "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, "
         "r.confidence, target.id, r.type, caller.is_test",
         {"target_ids": target_ids, "types": list(_DEPENDENT_EDGE_WEIGHTS)},
@@ -278,7 +283,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
             "kind": r[2],
             "file_path": r[3],
             "start_line": r[4],
-            "confidence": (1.0 if r[5] is None else r[5]) * _DEPENDENT_EDGE_WEIGHTS[r[7]],
+            "confidence": (1.0 if r[5] is None else r[5]) * _DEPENDENT_EDGE_WEIGHTS.get(r[7], _NESTED_DEF_WEIGHT),
             "target_id": r[6],
             "via": r[7],
             "is_test": bool(r[8]),

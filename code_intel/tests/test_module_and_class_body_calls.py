@@ -84,7 +84,10 @@ def test_calls_in_a_def_nested_in_a_module_level_block_are_kept(tmp_path: Path) 
             )
         },
     )
-    assert dead_status(graph, "shop/codec.py:parse:Function") == "alive"
+    # The fallback ``loads`` is a module function since 2026-12-16, and the call is kept, sourced from it.
+    calls = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == "CALLS"}
+    assert ("shop/codec.py:loads:Function", "shop/codec.py:parse:Function") in calls
+    assert dead_status(graph, "shop/codec.py:parse:Function") != "dead"
 
 
 def test_method_calls_are_still_attributed_to_the_method(tmp_path: Path) -> None:

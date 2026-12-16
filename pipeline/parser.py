@@ -155,7 +155,7 @@ def _extract_symbols(
     edges: list[Edge] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
 
-    for child in tree.root_node.children:
+    for child, top_level in _module_scope_statements(tree.root_node):
         actual = child
         decorators: list[str] = []
 
@@ -170,6 +170,7 @@ def _extract_symbols(
             func_node = _build_function_node(actual, source, file_path, module_path, decorators, is_test)
             nodes.append(func_node)
             edges.append(Edge(source_id=file_node_id, target_id=func_node.id, type=EdgeType.DEFINES))
+            _add_nested_functions(actual, func_node, source, file_path, module_path, is_test, nodes, edges)
 
         elif actual.type == "class_definition":
             cls_node, methods, method_edges = _build_class_node(actual, source, file_path, module_path, decorators, is_test)
@@ -178,13 +179,89 @@ def _extract_symbols(
             nodes.extend(methods)
             edges.extend(method_edges)
 
-        elif actual.type == "expression_statement":
+        elif actual.type == "expression_statement" and top_level:
             const = _try_extract_constant(actual, source, file_path, module_path, is_test)
             if const is not None:
                 nodes.append(const)
                 edges.append(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES))
 
-    return nodes, edges
+    # The same def in two branches (``if WIN: def getchar() ... else: def getchar()``) is one symbol: keep the
+    # last definition, as the graph's node store would, and one DEFINES edge per (owner, symbol).
+    by_id = {n.id: n for n in nodes}
+    seen_edges: set[tuple[str, str]] = set()
+    unique_edges = []
+    for e in edges:
+        if (e.source_id, e.target_id) not in seen_edges:
+            seen_edges.add((e.source_id, e.target_id))
+            unique_edges.append(e)
+    return list(by_id.values()), unique_edges
+
+
+# Module-level compound statements whose blocks still define module-scope names (``if sys.platform ...: def
+# getchar()``, ``try: ... except ImportError: def fallback()``). Their defs are ordinary module functions and
+# classes: before 2026-12-16 they were not extracted, so their calls were credited to the File and they had no
+# node at all (click: getchar, raw_terminal; rich: ColorBox under ``if __name__``).
+_MODULE_BLOCKS = frozenset({
+    "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause", "finally_clause",
+    "with_statement", "block",
+})
+
+
+def _module_scope_statements(root: Any) -> list[tuple[Any, bool]]:
+    """(statement, directly at module level) for module-scope statements, including those inside module-level
+    if/try/with blocks (never inside def/class bodies). Constants are only taken directly at module level."""
+    out: list[tuple[Any, bool]] = []
+    stack = [(c, True) for c in reversed(root.children)]
+    while stack:
+        node, top = stack.pop()
+        if node.type in _MODULE_BLOCKS:
+            stack.extend((c, False) for c in reversed(node.children))
+        else:
+            out.append((node, top))
+    return out
+
+
+def _add_nested_functions(
+    func_ts: Any, owner: Node, source: bytes, file_path: str, module_path: str, is_test: bool,
+    nodes: list[Node], edges: list[Edge],
+) -> None:
+    """Defs inside ``func_ts``'s body become Function nodes ``<owner qual>.<name>``, defined by the owner.
+
+    Why: their calls used to be credited to the outer def, so impact on a callee named the outer function
+    (agent A/B: impact(format_context_for_llm) answered register_synthesize_tool, not its nested tool function;
+    the impact-task F1 fell 0.94 -> 0.84 vs grep). 4-8 % of defs are nested (click 39, rich 54, django 354,
+    code-intel 80, eval/count_nested.py). ``nested_in`` marks them: they are not module-scope names, so name
+    indexes skip them, and the owner's DEFINES edge is what keeps a returned or registered closure alive.
+    Classes inside a def are not extracted (their calls stay with the def).
+    """
+    body = func_ts.child_by_field_name("body")
+    stack = list(body.children) if body is not None else []
+    while stack:
+        node = stack.pop()
+        decorators: list[str] = []
+        actual = node
+        if node.type == "decorated_definition":
+            decorators = _extract_decorators(node)
+            actual = node.child_by_field_name("definition")
+            if actual is None:
+                continue
+        if actual.type == "function_definition":
+            name_node = actual.child_by_field_name("name")
+            if name_node is None:
+                continue
+            owner_qual = owner.id.rsplit(":", 2)[1]
+            inner = _build_function_node(actual, source, file_path, module_path, decorators, is_test)
+            qual = f"{owner_qual}.{inner.name}"
+            inner.id = f"{file_path}:{qual}:{NodeKind.FUNCTION}"
+            inner.qualified_name = _qualified_name(module_path, qual)
+            inner.metadata = {**(inner.metadata or {}), "nested_in": owner.id}
+            nodes.append(inner)
+            edges.append(Edge(source_id=owner.id, target_id=inner.id, type=EdgeType.DEFINES))
+            _add_nested_functions(actual, inner, source, file_path, module_path, is_test, nodes, edges)
+            continue
+        if actual.type in ("class_definition", "lambda"):
+            continue
+        stack.extend(node.children)
 
 
 def _extract_decorators(decorated_node: Any) -> list[str]:
@@ -309,6 +386,7 @@ def _build_class_node(
                 method = _build_method_node(actual, source, file_path, module_path, full_cls_name, child_decorators, is_test)
                 methods.append(method)
                 method_edges.append(Edge(source_id=cls_node_obj.id, target_id=method.id, type=EdgeType.DEFINES))
+                _add_nested_functions(actual, method, source, file_path, module_path, is_test, methods, method_edges)
 
             elif actual.type == "class_definition":
                 nested_cls, nested_methods, nested_edges = _build_class_node(

@@ -35,15 +35,31 @@ DEMO = (
 
 
 def test_no_dangling_call_edges_from_an_unextracted_class(tmp_path: Path) -> None:
+    local = (
+        "\n\ndef build():\n"
+        "    class LocalBox:\n"
+        "        mark = Segment('z')\n"
+        "\n"
+        "        def render(self):\n"
+        "            return Style.parse('i')\n"
+        "    return LocalBox\n"
+    )
     graph = build_python_graph(
         tmp_path,
-        {"shop/__init__.py": "", "shop/segment.py": SEGMENT, "shop/style.py": STYLE, "shop/demo.py": DEMO},
+        {"shop/__init__.py": "", "shop/segment.py": SEGMENT, "shop/style.py": STYLE, "shop/demo.py": DEMO + local},
     )
-    assert graph.get_node("shop/demo.py:ColorBox:Class") is None  # precondition: the parser skips it
     assert _no_dangling_edges(graph) is None
-
     calls = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type.value == "CALLS"}
     file_id = "shop/demo.py:demo.py:File"
-    # The class body, its method and its nested class all run under the module.
-    assert (file_id, "shop/segment.py:Segment:Class") in calls
-    assert (file_id, "shop/style.py:Style.parse:Method") in calls
+    # A class under ``if __name__ == '__main__':`` is a module class since 2026-12-16: its body, method and
+    # nested class are their own callers.
+    box = "shop/demo.py:ColorBox:Class"
+    assert graph.get_node(box) is not None
+    assert (box, "shop/style.py:Style.parse:Method") in calls
+    assert ("shop/demo.py:ColorBox.render:Method", "shop/segment.py:Segment:Class") in calls
+    assert ("shop/demo.py:ColorBox.Inner:Class", "shop/segment.py:Segment:Class") in calls
+    assert (file_id, box) in calls
+    # A class inside a def is still not extracted: its calls run under the def, never from a missing node.
+    assert graph.get_node("shop/demo.py:LocalBox:Class") is None
+    assert ("shop/demo.py:build:Function", "shop/segment.py:Segment:Class") in calls
+    assert ("shop/demo.py:build:Function", "shop/style.py:Style.parse:Method") in calls
