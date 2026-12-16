@@ -548,16 +548,258 @@ def test_trace_takes_rust_paths(built) -> None:
     assert "crates/cart/src/lib.rs:Cart.total:Method" in res.output
 
 
-def test_dead_code_skips_rust_until_its_roots_are_modelled(built) -> None:
-    """Without Rust roots (trait impls, `main`, the pub API) dead code would call most Rust fns dead, so the plug-in
-    marks its symbols dead_code_roots=False and dead code leaves them out (docs/decisions/0012)."""
+def test_dead_code_keeps_rust_types_macros_and_orphans_out(built) -> None:
+    """Functions and methods enter dead code with their roots (docs/decisions/0060). Types, constants and macros keep
+    dead_code_roots=False (a struct literal, a const read and a macro use are not CALLS edges), and so do functions
+    of a file outside every module tree (docs/decisions/0012)."""
     _repo, _db, g = built
     rust = [n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "rust"
-            and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD)]
-    assert rust and all(n.metadata["dead_code_roots"] is False for n in rust)
-    assert not [n.id for n in rust if n.metadata.get("dead_status") == "dead"]
-    unused = _node(g, "crates/cart/src/stray.rs:unreachable:Function")  # no caller, yet not reported
-    assert "dead_status" not in unused.metadata or unused.metadata["dead_status"] != "dead"
+            and n.kind not in (NodeKind.FILE, NodeKind.EXTERNAL_MODULE)]
+    fns = [n for n in rust if n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and not n.metadata.get("macro")
+           and not n.metadata.get("orphan")]
+    assert fns and not [n.id for n in fns if "dead_code_roots" in n.metadata]
+    kept = [n for n in rust if n not in fns]
+    assert kept and all(n.metadata["dead_code_roots"] is False for n in kept)
+    stray = _node(g, "crates/cart/src/stray.rs:unreachable:Function")  # orphan file: no verdict
+    assert "dead_status" not in stray.metadata
+    assert _node(g, "crates/orders/src/main.rs:main:Function").metadata["alive_reason"].startswith("alive_entry")
+
+
+ROOTS = {
+    "Cargo.toml": """
+        [workspace]
+        members = ["crates/*"]
+    """,
+    "crates/catalog/Cargo.toml": """
+        [package]
+        name = "shop-catalog"
+        version = "0.1.0"
+    """,
+    "crates/catalog/src/lib.rs": """
+        pub mod api;
+        mod internal;
+
+        pub use internal::Exposed;
+
+        pub struct Catalog {
+            size: usize,
+        }
+
+        impl Catalog {
+            pub fn new() -> Self {
+                Catalog { size: helper() }
+            }
+
+            fn unused_private(&self) -> usize {
+                self.size
+            }
+
+            pub fn open(&self) -> internal::Session {
+                internal::Session
+            }
+        }
+
+        impl std::fmt::Display for Catalog {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "catalog")
+            }
+        }
+
+        fn helper() -> usize {
+            1
+        }
+
+        fn orphan_a() -> usize {
+            orphan_b()
+        }
+
+        fn orphan_b() -> usize {
+            0
+        }
+
+        fn as_value(x: usize) -> usize {
+            x
+        }
+
+        pub fn mapped() -> Option<usize> {
+            Some(1).map(as_value)
+        }
+
+        fn dead_user() -> Option<usize> {
+            Some(2).map(only_by_dead)
+        }
+
+        fn only_by_dead(x: usize) -> usize {
+            x
+        }
+
+        pub(crate) fn crate_only() {}
+
+        macro_rules! log_it {
+            ($($arg:tt)*) => {
+                $crate::logged()
+            };
+        }
+
+        pub fn uses_macro() {
+            log_it!();
+        }
+
+        fn logged() {}
+    """,
+    "crates/catalog/src/api.rs": """
+        pub fn listed() {}
+
+        fn hidden() {}
+
+        pub trait Store {
+            fn load(&self) -> u32;
+        }
+    """,
+    "crates/catalog/src/internal.rs": """
+        pub struct Exposed;
+
+        impl Exposed {
+            pub fn shown(&self) {}
+        }
+
+        pub struct Session;
+
+        impl Session {
+            pub fn close(&self) {}
+        }
+
+        pub struct Hidden;
+
+        impl Hidden {
+            pub fn never(&self) {}
+        }
+
+        pub fn private_mod_pub() {}
+
+        #[no_mangle]
+        pub extern "C" fn catalog_ffi() {}
+
+        trait Local {
+            fn go(&self);
+        }
+
+        impl Local for Hidden {
+            fn go(&self) {}
+        }
+    """,
+    "crates/tool/Cargo.toml": """
+        [package]
+        name = "shop-tool"
+        version = "0.1.0"
+    """,
+    "crates/tool/src/main.rs": """
+        struct Args {
+            #[arg(long, value_parser = parse_level)]
+            level: u8,
+        }
+
+        fn parse_level(s: &str) -> Result<u8, String> {
+            s.parse().map_err(|_| String::new())
+        }
+
+        fn main() {
+            run();
+        }
+
+        fn run() {}
+
+        pub fn bin_pub_unused() {}
+    """,
+}
+
+
+@pytest.fixture(scope="module")
+def roots_built(tmp_path_factory: pytest.TempPathFactory):
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    root = tmp_path_factory.mktemp("rust_roots")
+    repo = root / "shop"
+    for rel, src in ROOTS.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(src).lstrip())
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run([*g, "add", "-A"], cwd=repo, check=True)
+    subprocess.run([*g, "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    db = root / "out" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    return repo, db, load_graph(db.parent)
+
+
+def test_rust_dead_code_roots(roots_built) -> None:
+    """What rustc keeps alive without a call by name: `main`, trait impl items, the public API of a library (also
+    through a re-export or a public signature), foreign entry points, attribute-named functions; uses that are not
+    calls (a value, a macro body) keep a function alive only while their user is alive."""
+    _repo, _db, g = roots_built
+    lib, api, internal, tool = ("crates/catalog/src/lib.rs", "crates/catalog/src/api.rs",
+                                "crates/catalog/src/internal.rs", "crates/tool/src/main.rs")
+    rust = {n.id: n for n in g.iter_nodes() if (n.metadata or {}).get("language") == "rust"
+            and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and "dead_status" in n.metadata}
+    dead = {nid for nid, n in rust.items() if n.metadata["dead_status"] == "dead"}
+    assert dead == {
+        f"{lib}:Catalog.unused_private:Method", f"{lib}:orphan_a:Function", f"{lib}:orphan_b:Function",
+        f"{lib}:dead_user:Function", f"{lib}:only_by_dead:Function", f"{lib}:crate_only:Function",
+        f"{api}:hidden:Function", f"{internal}:Hidden.never:Method", f"{internal}:private_mod_pub:Function",
+        f"{tool}:bin_pub_unused:Function",
+    }, sorted(dead)
+    reason = {nid: n.metadata.get("alive_reason") or "" for nid, n in rust.items()}
+    expect = {
+        f"{tool}:main:Function": "alive_entry: `main` of the binary",
+        f"{lib}:<Catalog as std.fmt.Display>.fmt:Method": "alive_protocol: implements `std::fmt::Display`",
+        f"{internal}:<Hidden as Local>.go:Method": "alive_protocol",
+        f"{internal}:Local.go:Method": "alive_protocol: declared by `Local`",
+        f"{api}:Store.load:Method": "alive_public_api: member of the public trait",
+        f"{api}:listed:Function": "alive_public_api",
+        f"{internal}:Exposed.shown:Method": "alive_public_api",  # owner re-exported by `pub use`
+        f"{internal}:Session.close:Method": "alive_public_api",  # owner returned by a public method
+        f"{internal}:catalog_ffi:Function": "alive_exported",
+        f"{tool}:parse_level:Function": "alive_reference: named in an attribute at crates/tool/src/main.rs:2",
+    }
+    for nid, prefix in expect.items():
+        assert reason[nid].startswith(prefix), (nid, reason[nid])
+    for nid in (f"{lib}:helper:Function", f"{lib}:as_value:Function", f"{lib}:logged:Function", f"{tool}:run:Function"):
+        assert rust[nid].metadata["dead_status"] == "alive", nid  # called, passed as a value, called in a macro body
+    assert rust[f"{lib}:mapped:Function"].metadata["dead_code_refs"] == [f"{lib}:as_value:Function"]
+    assert not [e for e in g.iter_edges() if e.type == EdgeType.CALLS and e.target_id.endswith(":as_value:Function")]
+
+
+def test_rustc_oracle_scores_a_graph(roots_built, tmp_path: Path) -> None:
+    """eval/rustc_dead_code.py: rustc's warnings (primary spans) matched to graph functions; a flagged function
+    rustc does not warn is a false positive; plants count only when rustc confirms them."""
+    import json
+
+    from eval import rustc_dead_code as rdc
+
+    _repo, db, _g = roots_built
+    lib = "crates/catalog/src/lib.rs"
+    text = textwrap.dedent(ROOTS[lib]).lstrip().splitlines()
+
+    def at(name: str) -> dict:
+        return {"file": lib, "line": next(i + 1 for i, t in enumerate(text) if t.startswith(f"fn {name}(")), "name": name}
+
+    msgs = tmp_path / "rustc.jsonl"
+    rows = [{"target": "shop-catalog lib shop_catalog", "message": f"function `{n}` is never used", "spans": [at(n)]}
+            for n in ("orphan_a", "helper")]
+    msgs.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    plants = tmp_path / "plants.json"
+    plants.write_text(json.dumps([{**at("orphan_a"), "shape": "private_fn"}, {**at("orphan_b"), "shape": "orphan_chain"}]))
+    res = rdc.score(msgs, str(db.parent), plants)
+    assert res["rustc_dead"] == 2 and res["flagged_dead"] == 10
+    assert res["verdicts"] == {"dead": 1, "alive": 9}
+    assert res["missed"] == [f"{lib}:{at('helper')['line']} helper [alive: has live callers]"]  # rustc: dead; the graph: called
+    assert res["plants"]["confirmed_by_rustc"] == 1 and res["plants"]["found"] == 1  # orphan_b: rustc did not warn
+    from pipeline.languages.rust_calls import _transcriber
+
+    assert _transcriber(b"$crate::log($x); $( v.push($e); )* $($a),+") == b"crate::log(__ci_x);   v.push(__ci_e);    __ci_a "
 
 
 def test_heritage_types_and_methods_to_their_traits(built) -> None:
