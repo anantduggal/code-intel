@@ -76,7 +76,7 @@ description and check each one against the diff and both graphs:
 | `description-unclaimed-change` | a change with callers outside the diff, public reach or hub fan-in is never named, by symbol, class, file or module (a warning when that change also has a graph finding) |
 | `description-claim-unmet` | "rename A to B" or "remove X", and the diff does not do it |
 | `description-tests` | "adds tests" with no test file in the diff; a named test that does not exist, or that reaches none of the changed code |
-| `description-why` | lines this change removes were added by a commit that gave a reason (a fix, a workaround, `#123`), and the description does not address it (from `git blame` on the base) |
+| `description-why` | lines this change removes were added by a commit that gave a reason (a fix, a workaround, `#123`), and the description does not address it. The lines come from `git blame` on the base, and the commit message is read as [`code-intel why`](why.md) reads it: issue references, the sentence that states the reason (quoted), and formatter or typo commits skipped |
 
 Each finding quotes the sentence it comes from. Claims are read with patterns, not a model, so a reader can see why
 a finding fired. Fenced code, HTML comments (an unfilled template) and quoted replies are ignored. A conventional-commit
@@ -86,11 +86,44 @@ of the text that equals a symbol's name, its class or its file stem counts as na
 Where the description comes from:
 - `code-intel pr`: the pull request's title and body, from the GitHub event; without an event, the commit messages
   of the range.
-- `code-intel review --description FILE` (or `-` for stdin), or, with `--committed`, the commit messages of the
-  branch.
-- Uncommitted work has no description, so plain `code-intel review` skips these checks.
+- `code-intel prepush --description FILE`, or, with `--committed`, the commit messages of the branch.
+- `code-intel review --description FILE` (or `-` for stdin).
+- Uncommitted work has no description, so plain `code-intel review` and `code-intel prepush` skip these checks.
 
 The JSON report lists the claims it read under `description`.
+
+## Review with agents
+
+`code-intel setup --review` installs a review skill and five read-only reviewer agents into the repository's
+`.claude/` folder, next to what `code-intel setup` writes. Every reviewer starts from the graph facts instead of
+grepping:
+- `review-area` reviews one group of changed symbols that call each other, in depth;
+- `review-lens` looks across the whole change through one lens: consumers, contracts, state, failure or tests;
+- `review-owner` reviews as the maintainers would, and reads `code-intel why` for the reasons a changed hub or
+  public symbol is the way it is;
+- `review-premortem` writes the three most likely incidents after merge;
+- `review-crosscheck` verifies every finding against the code before it is reported.
+
+```bash
+code-intel setup --review                    # install or update; files without the pack's marker are never touched
+code-intel setup --review --dry-run          # show what would change
+code-intel setup --review --remove           # remove the pack's files
+code-intel review main...HEAD --context      # the packet the reviewers read: per changed symbol, the signature
+                                             # before and after, callers (marked outside the diff), tests, hunk
+```
+
+An optional model pass looks for what the graph cannot see, such as a wrong value, a swapped argument of the same
+type, or a branch that now does the wrong thing:
+
+```bash
+pip install 'code-intel[synthesis]'          # and set ANTHROPIC_API_KEY
+code-intel review main...HEAD --llm
+```
+
+The model gets the diff, the graph findings and the graph context. Each model finding is kept only when its
+`path:line` is in changed code, inside a changed symbol, or on a site the graph cited. Kept findings have rule `llm`
+and a lower confidence than firm graph evidence. Without the extra or the key, the review still runs and prints a
+warning that says why the model pass did not run.
 
 ## How well it works
 
@@ -109,3 +142,5 @@ The method and commands are in `eval/review/README.md`.
   line map, and binds calls with the language's rules instead of counting arguments.
 - [0031](decisions/0031-description-claims-by-pattern.md): the description is read with patterns, strict on
   contradictions and lenient on omissions.
+- [0032](decisions/0032-model-findings-kept-where-the-graph-can-place-them.md): a model's finding is kept only
+  where the graph can place it.
