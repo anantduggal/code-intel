@@ -73,6 +73,7 @@ def test_matched_terms_are_the_terms_each_document_contains(segmented):
 def test_literal_skip_keeps_matches_that_span_lines_and_drops_only_impossible_ones(tmp_path):
     root, index_dir, _ = build_shop_repo(tmp_path)
     literal = load_search_engine(index_dir, root).literal
+    assert literal is not None
     spanning = 'if qty <= 0:\n            raise ValueError("quantity must be a positive number of units")'
     assert literal.search(spanning)[0] == "shop/cart.py:Cart.add_item:Method"
     assert literal.search("self.items.append((product_id, qty))") == ["shop/cart.py:Cart.add_item:Method"]
