@@ -7,7 +7,7 @@ from click.testing import CliRunner
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.invariants import check_invariants, diff_layer1
+from pipeline.invariants import check_invariants, diff_layer1, layer2_report, search_ghosts, strict_violations
 from pipeline.symbol_table import SymbolTable
 
 
@@ -133,3 +133,86 @@ def test_remove_orphan_layer2_nodes() -> None:
     assert g.get_node("process:cart:Process") is not None
     assert check_invariants(g) == []
     assert g.remove_orphan_layer2_nodes() == (0, 0)
+
+
+def _strict(a: KnowledgeGraph, b: KnowledgeGraph) -> set[str]:
+    return {v.check for v in strict_violations(a, b)}
+
+
+def test_strict_is_exact_where_count_bands_are_not() -> None:
+    base = _shop_graph()
+    assert strict_violations(_shop_graph(), base) == []
+
+    conf = _shop_graph()  # same edge count, different confidence: the count band passes
+    conf._edges = [Edge(e.source_id, e.target_id, e.type, 0.5, e.metadata) if e.type == EdgeType.CALLS else e
+                   for e in conf.iter_edges()]
+    assert "edge_count_band:CALLS" not in _checks(conf, baseline=base)
+    assert _strict(conf, base) == {"strict_missing_edges", "strict_stale_edges"}
+
+    span = _shop_graph()
+    span.get_node("shop/cart.py:total:Function").end_line = 3
+    assert _strict(span, base) == {"strict_missing_nodes", "strict_stale_nodes"}
+
+    attrs = _shop_graph()
+    attrs.get_node("shop/cart.py:total:Function").parameters = "(self, cart)"
+    assert _strict(attrs, base) == {"strict_node_attrs"}
+
+    dead = _shop_graph()  # dead-code status is global analysis: reported, not failed
+    dead.get_node("shop/cart.py:total:Function").metadata = {"dead_status": "dead"}
+    assert strict_violations(dead, base) == []
+    assert layer2_report(dead, base) == {"dead_status:dead": (1, 0)}
+
+
+def test_strict_compares_coupling_exactly_and_reports_layer2() -> None:
+    def coupled(count: int) -> KnowledgeGraph:
+        g = _shop_graph()
+        g.add_node(Node(id="shop/order.py:order.py:File", name="order.py", kind=NodeKind.FILE,
+                        file_path="shop/order.py"))
+        g.add_edge(Edge("shop/cart.py:cart.py:File", "shop/order.py:order.py:File", EdgeType.COUPLED_WITH, 1.0,
+                        {"co_change_count": count}))
+        return g
+
+    assert strict_violations(coupled(3), coupled(3)) == []
+    assert _strict(coupled(4), coupled(3)) == {"strict_coupling"}
+
+    split = _shop_graph()
+    split.add_node(Node(id="community:1:Community", name="cart2", kind=NodeKind.COMMUNITY, file_path=""))
+    split.add_edge(Edge("shop/cart.py:total:Function", "community:1:Community", EdgeType.MEMBER_OF))
+    assert strict_violations(split, _shop_graph()) == []
+    assert layer2_report(split, _shop_graph()) == {"edges:MEMBER_OF": (2, 1), "nodes:Community": (2, 1)}
+
+
+def test_search_ghosts(tmp_path) -> None:
+    import json
+
+    g = _shop_graph()
+    assert search_ghosts(g, tmp_path) is None  # no sidecars: nothing to check
+    (tmp_path / "text_representations.json").write_text(json.dumps({"shop/cart.py:total:Function": "total"}))
+    (tmp_path / "bm25_index.json").write_text(json.dumps({"doc_ids": ["shop/cart.py:total:Function"]}))
+    assert search_ghosts(g, tmp_path) is None
+    (tmp_path / "bm25_index.json").write_text(json.dumps({"doc_ids": ["community:7:Community"]}))
+    v = search_ghosts(g, tmp_path)
+    assert v is not None and v.examples == ["community:7:Community"]
+
+
+def test_check_strict_command(tmp_path) -> None:
+    from code_intel.cli import cli
+
+    base, cand = tmp_path / "full", tmp_path / "inc"
+    base.mkdir()
+    cand.mkdir()
+    KnowledgeGraph.serialize(_shop_graph(), SymbolTable(), base / "graph.pickle")
+    g = _shop_graph()
+    g.get_node("shop/cart.py:total:Function").parameters = "(cart)"
+    KnowledgeGraph.serialize(g, SymbolTable(), cand / "graph.pickle")
+
+    lenient = CliRunner().invoke(cli, ["check", "--db", str(cand / "graph.db"), "--baseline", str(base / "graph.db")])
+    assert lenient.exit_code == 0, lenient.output
+    strict = CliRunner().invoke(cli, ["check", "--db", str(cand / "graph.db"), "--baseline", str(base / "graph.db"),
+                                      "--strict"])
+    assert strict.exit_code == 1 and "strict_node_attrs" in strict.output and "(strict)" in strict.output
+    same = CliRunner().invoke(cli, ["check", "--db", str(base / "graph.db"), "--baseline", str(base / "graph.db"),
+                                    "--strict"])
+    assert same.exit_code == 0, same.output
+    alone = CliRunner().invoke(cli, ["check", "--db", str(base / "graph.db"), "--strict"])
+    assert alone.exit_code == 2

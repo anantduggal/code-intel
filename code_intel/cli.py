@@ -1168,11 +1168,24 @@ def backfill_features(docs_dir: str) -> None:
 @click.option("--repo", default=None, help="Optional repo root: File nodes must be tracked at its HEAD")
 @click.option("--tolerance", default=0.10, show_default=True, help="Count-band tolerance against --baseline")
 @click.option("--frontend", default=None, help="Optional frontend repo root, mounted at frontend/ (with --repo)")
-def check(db: str, baseline: str | None, repo: str | None, tolerance: float, frontend: str | None = None) -> None:
+@click.option(
+    "--strict",
+    is_flag=True,
+    default=False,
+    help="Exact comparison with --baseline: Layer-1 nodes, key attributes, edges and coupling must match; "
+    "Layer-2 differences are reported, not failed",
+)
+def check(
+    db: str, baseline: str | None, repo: str | None, tolerance: float, frontend: str | None = None, strict: bool = False
+) -> None:
     """Check graph invariants; exit 1 on any violation."""
     import subprocess
 
-    from pipeline.invariants import check_invariants
+    from pipeline.invariants import check_invariants, layer2_report, search_ghosts, strict_violations
+
+    if strict and not baseline:
+        click.echo("Error: --strict needs --baseline (a full build of the same commit)", err=True)
+        sys.exit(2)
 
     def _load(path: str) -> KnowledgeGraph:
         pickle_path = Path(path).parent / "graph.pickle"
@@ -1192,9 +1205,17 @@ def check(db: str, baseline: str | None, repo: str | None, tolerance: float, fro
             out = subprocess.run(["git", "ls-files"], cwd=frontend, capture_output=True, text=True, check=True).stdout
             tracked |= {f"frontend/{p}" for p in out.splitlines()}
     violations = check_invariants(graph, baseline=base, tracked_files=tracked, tolerance=tolerance)
+    ghosts = search_ghosts(graph, Path(db).parent)
+    if ghosts:
+        violations.append(ghosts)
+    if strict and base is not None:
+        violations += strict_violations(graph, base)
+        for key, (have, want) in layer2_report(graph, base).items():
+            click.echo(f"INFO layer2 {key}: {have} vs baseline {want}")
     for v in violations:
         click.echo(f"FAIL {v}")
-    click.echo(f"{len(violations)} violations ({graph.node_count} nodes, {graph.edge_count} edges)")
+    mode = " (strict)" if strict else ""
+    click.echo(f"{len(violations)} violations{mode} ({graph.node_count} nodes, {graph.edge_count} edges)")
     sys.exit(1 if violations else 0)
 
 
