@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import random
 import re
@@ -33,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.tools import impact
+
+logger = logging.getLogger(__name__)
 
 
 def _truth(src: Path, symbols: list[tuple[str, str, str, int]]) -> dict[str, set[str]]:
@@ -59,7 +62,8 @@ def _truth(src: Path, symbols: list[tuple[str, str, str, int]]) -> dict[str, set
             continue
         try:
             refs = script.get_references(*hit, scope="project")
-        except Exception:  # noqa: BLE001, S112 - Jedi raises internal errors on unusual code; skip that symbol
+        except Exception:  # noqa: BLE001 - Jedi raises internal errors on unusual code; skip that symbol
+            logger.debug("Jedi references failed for %s in %s", name, file_path, exc_info=True)
             continue
         files = set()
         for r in refs:

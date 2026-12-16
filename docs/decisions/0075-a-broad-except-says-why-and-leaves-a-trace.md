@@ -35,7 +35,7 @@ A broad `except Exception` is allowed only as a deliberate boundary, and it must
   the arguments are formatted only when the record is emitted.
 
 The lint gate enforces this with ruff's BLE001, S110, S112 and G rules, as a ratchet like the formatter's in 0011.
-Twelve files that other open branches are changing keep their current handlers through
+Thirteen files that other open branches are changing keep their current handlers through
 `[tool.ruff.lint.per-file-ignores]`, which lists each file with only the codes it still violates. The list only
 shrinks: a file leaves it in the fix-up that follows its branch's merge.
 
@@ -60,7 +60,10 @@ shrinks: a file leaves it in the fix-up that follows its branch's merge.
   | G | 2 |
   | LOG | 0 |
 
-- This change fixes 18 findings in 10 files that no open branch is changing. The other 31 are in the 12 listed files.
+- This change fixes 18 findings in 10 files that no open branch is changing. The other 31 are in the 12 files listed
+  first. Code merged up to `2cbdfbb` added one more, an S112 in `eval/dead/deletion.py`, a module whose owner has
+  open changes beside it, so the list holds 13 files with 32 findings on `2cbdfbb`
+  (`ruff check --isolated --target-version py311 --select BLE001,S110,S112,G <the listed files>`).
 - No behaviour change beyond log output. Every handler keeps its type and its fallback, and only log calls and comments
   change. `python -m code_intel.graph_diff BEFORE AFTER --attrs` is IDENTICAL on click `934813e`, rich `43d3b04` and
   code-intel itself, and the full suite passes.
