@@ -12,10 +12,17 @@ def test_profile_is_opt_in_and_tracks_actual_build_path(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     repo = Repo(tmp_path / "shop")
     repo.write("cart.py", "def total(): return 42\n")
+    # Four more files, so the one-file edit below is 20% of the repo: above 30% an incremental build goes full (D-13).
+    for name in ("orders", "products", "checkout", "pricing"):
+        repo.write(f"{name}.py", f"def {name}_count(): return 0\n")
     repo.commit("add cart")
     runner = CliRunner()
     args = ["build", "--repo", str(repo.path), "--db", str(tmp_path / "index/graph.db")]
-    for mode in ("fallback", "incremental", "full"):
+    for mode in ("fallback", "incremental", "full", "noop"):
+        if mode == "incremental":
+            # A real one-file change: an unchanged repo takes the no-op fast path and never reaches the writers.
+            repo.write("cart.py", "def total(): return 43\n")
+            repo.commit("edit cart")
         path = tmp_path / f"{mode}.json"
         res = runner.invoke(cli, args + ([] if mode == "full" else ["--incremental"]) + ["--profile", str(path)])
         assert res.exit_code == 0, (res.output, res.exception)
@@ -24,6 +31,11 @@ def test_profile_is_opt_in_and_tracks_actual_build_path(tmp_path, monkeypatch):
         assert report["wall_s"] == pytest.approx(sum(s["wall_s"] for s in report["stages"]))
         assert report["peak_rss_bytes"] is None or report["peak_rss_bytes"] > 0
         stages = {s["stage"] for s in report["stages"]}
+        if mode == "noop":
+            # Nothing changed since the full build: the manifest/commit checks are all that runs.
+            assert stages <= {"setup", "read_cache"}, stages
+            assert report["wall_s"] < 1.0, report["wall_s"]
+            continue
         assert {"database", "search_index"} <= stages
         if mode != "incremental":
             assert {"walk", "parse", "resolve_imports", "trace_calls", "dead_code", "communities"} <= stages

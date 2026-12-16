@@ -64,6 +64,13 @@ def full_fallback() -> None:
         profile.mode = "fallback"
 
 
+def no_op() -> None:
+    """Mark the build as the no-op fast path: nothing changed, so nothing was written."""
+    profile = _current.get()
+    if profile is not None:
+        profile.mode = "noop"
+
+
 def profile_build(build):
     @click.option("--profile", type=click.Path(path_type=Path, dir_okay=False), metavar="NEW_FILE",
                   help="Write stage times and peak RSS as JSON to a new file.")

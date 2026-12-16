@@ -1,0 +1,125 @@
+"""SPEED #5: an incremental build with nothing to do returns at once and leaves the stored graph untouched."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.tests.differential import INITIAL_FILES, Repo
+
+FAST = "Nothing changed since the last build"
+
+
+@pytest.fixture(autouse=True)
+def _no_embedding_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _shop(tmp_path: Path) -> Repo:
+    repo = Repo(tmp_path / "repo")
+    for rel, text in INITIAL_FILES.items():
+        repo.write(rel, text)
+    repo.commit("initial shop")
+    return repo
+
+
+def _build(repo: Repo, db: Path, *extra: str):
+    res = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose", *extra])
+    assert res.exit_code == 0, res.output
+    return res
+
+
+def _digests(state: Path) -> dict[str, str]:
+    return {str(p.relative_to(state)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(state.rglob("*")) if p.is_file()}
+
+
+@pytest.fixture
+def built(tmp_path: Path) -> tuple[Repo, Path]:
+    repo = _shop(tmp_path)
+    db = tmp_path / ".code-intel" / "graph.db"
+    _build(repo, db)
+    return repo, db
+
+
+def test_noop_returns_fast_and_leaves_the_graph_byte_identical(built, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, db = built
+    before = _digests(db.parent)
+
+    def no_load(*args, **kwargs):
+        raise AssertionError("the no-op path must not load the graph")
+
+    monkeypatch.setattr("code_intel.cli.KnowledgeGraph.deserialize", no_load)
+    t = time.perf_counter()
+    res = _build(repo, db, "--incremental")
+    elapsed = time.perf_counter() - t
+    assert FAST in res.output and "Incremental build complete" in res.output
+    assert elapsed < 1.0, elapsed
+    assert _digests(db.parent) == before
+    assert "credential" not in res.output.lower()  # the gate's quiet no-op
+
+
+def _assert_rebuilds(repo: Repo, db: Path, *extra: str) -> str:
+    res = _build(repo, db, "--incremental", *extra)
+    assert FAST not in res.output, res.output
+    return res.output
+
+
+def test_a_new_commit_rebuilds(built) -> None:
+    repo, db = built
+    repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+    repo.commit("add discount")
+    out = _assert_rebuilds(repo, db)
+    assert "files changed" in out
+    assert FAST in _build(repo, db, "--incremental").output  # and then it is a no-op again
+
+
+def test_a_changed_config_file_rebuilds(built) -> None:
+    repo, db = built
+    (repo.path / ".code-intel.toml").write_text('[exclude]\npatterns = ["vendor/"]\n')
+    _assert_rebuilds(repo, db)
+
+
+def test_a_tool_version_bump_rebuilds(built, monkeypatch: pytest.MonkeyPatch) -> None:
+    import code_intel
+
+    repo, db = built
+    monkeypatch.setattr(code_intel, "__version__", code_intel.__version__ + ".post1")
+    _assert_rebuilds(repo, db)
+
+
+def test_a_dirty_worktree_rebuilds(built) -> None:
+    repo, db = built
+    path = repo.path / "shop" / "cart" / "cart.py"
+    path.write_text(path.read_text() + "\n# edited, not committed\n")
+    _assert_rebuilds(repo, db)
+
+
+def test_a_graph_built_from_a_dirty_tree_is_never_a_noop_base(built) -> None:
+    """Build on uncommitted edits, revert them: the graph holds the edits, so the next build must not skip."""
+    repo, db = built
+    path = repo.path / "shop" / "cart" / "cart.py"
+    clean = path.read_text()
+    path.write_text(clean + "\n\ndef uncommitted_helper():\n    return 1\n")
+    _build(repo, db)  # a full build reads the working tree
+    path.write_text(clean)  # clean again, same HEAD
+    _assert_rebuilds(repo, db)
+
+
+def test_other_options_and_old_manifests_rebuild(built) -> None:
+    repo, db = built
+    _assert_rebuilds(repo, db, "--exclude", "shop/products/")
+    _build(repo, db)  # back to the original inputs
+    assert FAST in _build(repo, db, "--incremental").output
+    manifest = db.parent / "manifest.json"
+    data = json.loads(manifest.read_text())
+    data.pop("inputs_digest")  # a manifest written before this change
+    manifest.write_text(json.dumps(data))
+    _assert_rebuilds(repo, db)

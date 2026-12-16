@@ -51,6 +51,10 @@ class BuildManifest:
     path_filter: str | None = None
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled
+    # languages): an incremental build with the same commit, the same digest and a clean worktree is a
+    # no-op. None (older manifests) never matches.
+    inputs_digest: str | None = None
 
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""

@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -34,7 +35,7 @@ import uvicorn
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.explorer.command import register as register_explorer
 from code_intel.graph import KnowledgeGraph
-from code_intel.profiling import full_fallback, profile_build, stage
+from code_intel.profiling import full_fallback, no_op, profile_build, stage
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
@@ -205,6 +206,58 @@ def _compute_cascade_set(
     return cascade_files
 
 
+def _build_inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = ()) -> str:
+    """Digest of what a build reads besides the repo's commit: tool version, config file, patterns, options."""
+    import code_intel
+
+    source = getattr(scan.config, "source", None) if scan.config is not None else None
+    try:
+        config_bytes = Path(source).read_bytes() if source else b""
+    except OSError:
+        config_bytes = b"unreadable"
+    h = hashlib.sha256()
+    for part in (code_intel.__version__, scan.fingerprint() or "", str(source or ""),
+                 str(frontend_root.resolve()) if frontend_root else "", ",".join(sorted(no_language))):
+        h.update(part.encode() + b"\0")
+    h.update(config_bytes)
+    return h.hexdigest()[:32]
+
+
+def _worktree_clean(root: Path) -> bool:
+    """No tracked file differs from HEAD (staged or not). Untracked files are not scanned, so they don't count."""
+    try:
+        out = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, capture_output=True, text=True,
+            timeout=60, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return not out.strip()
+
+
+def _nothing_to_build(
+    repo_path: Path, db_path: Path, output_dir: Path, frontend_root: Path | None, manifest: BuildManifest,
+    inputs_digest: str | None,
+) -> bool:
+    """True when the stored graph already is what a build would produce: same commit(s), same inputs, clean tree.
+
+    ``inputs_digest`` is None when the worktree is dirty now, and the manifest's is None when it was dirty at the
+    last build, so both builds must have read clean trees.
+    """
+    if not inputs_digest or manifest.inputs_digest != inputs_digest:
+        return False
+    if not (db_path.exists() and (output_dir / "graph.pickle").exists()):
+        return False
+    if _git_rev_parse(repo_path) != manifest.be_commit_sha:
+        return False
+    if frontend_root and frontend_root.exists():
+        if not manifest.fe_commit_sha or _git_rev_parse(frontend_root) != manifest.fe_commit_sha:
+            return False
+    elif manifest.fe_commit_sha:
+        return False
+    return True
+
+
 def _try_incremental_build(
     repo_path: Path,
     db_path: Path,
@@ -213,6 +266,7 @@ def _try_incremental_build(
     verbose: bool,
     _log: Callable[[str], None],
     scan: ScanContext | None = None,
+    inputs_digest: str | None = None,
 ) -> bool:
     """Attempt an incremental build. Returns True on success, False for fallback to full build.
 
@@ -240,6 +294,13 @@ def _try_incremental_build(
         if not _git_sha_exists(frontend_root, manifest.fe_commit_sha):
             _log(f"FE SHA {manifest.fe_commit_sha} not found -- falling back to full build")
             return False
+
+    # Step 2b: no-op fast path -- same commit(s), same inputs, clean worktree: the stored graph is current.
+    if _nothing_to_build(repo_path, db_path, output_dir, frontend_root, manifest, inputs_digest):
+        _log("Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
+        no_op()  # --profile reports mode "noop": no stage after read_cache ran
+        _log("Incremental build complete")
+        return True
 
     # Step 3: Load pickle and verify checksum (D-16)
     pickle_path = output_dir / "graph.pickle"
@@ -533,6 +594,7 @@ def _try_incremental_build(
     )
     manifest_out.pickle_checksum = new_checksum
     manifest_out.path_filter = scan.fingerprint()
+    manifest_out.inputs_digest = inputs_digest
     manifest_out.excluded = manifest.excluded
     manifest_out.save(output_dir)
 
@@ -622,6 +684,10 @@ def build(
 
     # ── Incremental build (Phase 46) ──
     frontend_root_inc = Path(frontend) if frontend else None
+    inputs_digest: str | None = _build_inputs_digest(scan, frontend_root_inc, no_language)
+    roots = [repo_path] + ([frontend_root_inc] if frontend_root_inc and frontend_root_inc.exists() else [])
+    if not all(_worktree_clean(root) for root in roots):
+        inputs_digest = None  # a graph read from uncommitted edits is never the base of a no-op
 
     incremental_succeeded = False
     if incremental:
@@ -644,6 +710,7 @@ def build(
                 verbose,
                 _log_inc,
                 scan,
+                inputs_digest,
             )
         except Exception as exc:
             click.echo(f"  Incremental build failed ({exc}), falling back to full build")
@@ -903,6 +970,7 @@ def build(
     )
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
+    manifest_out.inputs_digest = inputs_digest
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
