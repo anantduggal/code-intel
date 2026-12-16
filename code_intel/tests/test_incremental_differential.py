@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import pytest
 
+from code_intel.constants import EdgeType
 from code_intel.tests.differential import StepResult, run_replay
 from pipeline.invariants import check_invariants
 
@@ -185,6 +186,14 @@ def test_unchanged_importer_of_added_module(replay: list[StepResult]) -> None:
 
 def test_orphan_communities(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "orphan_communities")
+
+
+def test_coupling_matches_full(replay: list[StepResult]) -> None:
+    """Co-change coupling is deterministic from git history: it must match exactly."""
+    assert any(s.full.get_edges(edge_type=EdgeType.COUPLED_WITH) for s in replay), "fixture has no coupling"
+    bad = [(s.name, dict(s.coupling_missing), dict(s.coupling_stale)) for s in replay
+           if s.coupling_missing or s.coupling_stale]
+    assert bad == []
 
 
 @pytest.mark.xfail(strict=True, reason="incremental drops MEMBER_OF for changed symbols and skips Layer 2")

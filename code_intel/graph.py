@@ -117,6 +117,16 @@ class KnowledgeGraph:
                 community_members.setdefault(edge.target_id, set()).add(edge.source_id)
         return {cid: frozenset(members) for cid, members in community_members.items()}
 
+    def remove_edges_touching_files(self, edge_type: EdgeType, file_paths: set[str]) -> int:
+        """Remove edges of ``edge_type`` whose source or target File node is in ``file_paths``."""
+        file_ids = {nid for nid, n in self._nodes.items() if n.kind == NodeKind.FILE and n.file_path in file_paths}
+        before = len(self._edges)
+        self._edges = [
+            e for e in self._edges
+            if not (e.type == edge_type and (e.source_id in file_ids or e.target_id in file_ids))
+        ]
+        return before - len(self._edges)
+
     def remove_orphan_layer2_nodes(self) -> tuple[int, int]:
         """Remove Community nodes with no MEMBER_OF and Process nodes with no STEP_IN_PROCESS.
 

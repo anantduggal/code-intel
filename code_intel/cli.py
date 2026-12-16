@@ -398,7 +398,10 @@ def _try_incremental_build(
         reanalyze = all_changed_paths | cascade_files
         graph = analyze_heritage(graph, symbol_table, repo_path, changed_files=reanalyze)
         graph = analyze_types(graph, symbol_table, repo_path, changed_files=reanalyze)
-        graph = detect_coupling(graph, repo_path, changed_files=all_changed_paths)
+        # Cascade files lost their outgoing COUPLED_WITH edges with the rest. Drop every coupling
+        # edge touching changed or cascade files and recompute exactly that set, once per pair.
+        graph.remove_edges_touching_files(EdgeType.COUPLED_WITH, reanalyze)
+        graph = detect_coupling(graph, repo_path, changed_files=reanalyze)
 
     # Step 18: Preliminary edge delta for smart-skip decision
     prelim_delta = graph.diff(old_graph, changed_files=all_changed_paths)

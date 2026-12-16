@@ -12,18 +12,22 @@ Edit classes, each a known way an incremental build can drift:
   delete          a file is deleted
   rename          a file moves to a new folder
   comment_only    comments shift line numbers in a file
+  co_change_N     two files change together three times (git co-change coupling)
+  coupled_cascade a file both coupled files import changes: they become cascade files
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from click.testing import CliRunner
 
+from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
 from pipeline.invariants import Layer1Diff, Violation, check_invariants, diff_layer1
 
@@ -141,6 +145,20 @@ def _step_comment_only(repo: "Repo") -> None:
     repo.write("shop/orders/models.py", "# Order models.\n# Persisted via BaseModel.\n" + text)
 
 
+def _step_coupled_cascade(repo: "Repo") -> None:
+    text = (repo.path / "shop/orders/models.py").read_text()
+    repo.write("shop/orders/models.py", text + "\n\ndef order_count():\n    return 0\n")
+
+
+def _co_change(n: int) -> Callable[["Repo"], None]:
+    def apply(repo: "Repo") -> None:
+        for rel in ("shop/cart/cart.py", "shop/checkout/flow.py"):
+            text = (repo.path / rel).read_text()
+            repo.write(rel, text + f"\n\nCHANGE_{n} = {n}\n")
+
+    return apply
+
+
 STEPS: list[tuple[str, Callable[["Repo"], None]]] = [
     ("add_module", _step_add_module),
     ("ambiguity", _step_ambiguity),
@@ -148,6 +166,10 @@ STEPS: list[tuple[str, Callable[["Repo"], None]]] = [
     ("delete", _step_delete),
     ("rename", _step_rename),
     ("comment_only", _step_comment_only),
+    ("co_change_1", _co_change(1)),
+    ("co_change_2", _co_change(2)),
+    ("co_change_3", _co_change(3)),
+    ("coupled_cascade", _step_coupled_cascade),
 ]
 
 
@@ -189,11 +211,24 @@ class StepResult:
     tracked: set[str]
     incremental_path_taken: bool
     diff: Layer1Diff = field(init=False)
+    coupling_missing: Counter = field(init=False)
+    coupling_stale: Counter = field(init=False)
     violations: list[Violation] = field(init=False)
 
     def __post_init__(self) -> None:
         self.diff = diff_layer1(self.incremental, self.full)
+        inc_c, full_c = _coupling(self.incremental), _coupling(self.full)
+        self.coupling_missing, self.coupling_stale = full_c - inc_c, inc_c - full_c
         self.violations = check_invariants(self.incremental, baseline=self.full, tracked_files=self.tracked)
+
+
+def _coupling(graph: KnowledgeGraph) -> Counter:
+    """COUPLED_WITH pairs (unordered) with their co-change count: deterministic from git history."""
+    return Counter(
+        (tuple(sorted((e.source_id, e.target_id))), (e.metadata or {}).get("co_change_count"))
+        for e in graph.iter_edges()
+        if e.type == EdgeType.COUPLED_WITH
+    )
 
 
 def build(repo: Path, db: Path, *, incremental: bool) -> str:
