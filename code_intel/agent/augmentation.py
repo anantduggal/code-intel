@@ -3,20 +3,41 @@
 Provides the core pipeline for the PreToolUse hook: extract query terms from
 tool input, search the BM25 index, enrich top matches with graph context
 (callers, callees, processes, community), and format as compact markdown.
+
+The hook runs as a new process before many tool calls, and most of them (``git status``, ``grep TODO``) are not
+about a symbol. So it first checks the command's words against ``names.json`` (definition names, ~4 ms to load on
+Django). Only when some word is a known compound identifier or a rare defined name does it import the BM25 engine
+and the graph database. kuzu and pandas alone cost ~200 ms per process.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.staleness import check_staleness
-from search.bm25 import BM25Index
+
+if TYPE_CHECKING:  # imported lazily: only calls that pass the gate pay for them
+    from code_intel.db import KuzuAdapter
 
 logger = logging.getLogger(__name__)
+
+#: Same file as search.build.NAMES_FILE (not imported from there: search.build pulls in the BM25 engine).
+_NAMES_FILE = "names.json"
+
+#: A rare name is at least this long and defined at most _RARE_MAX_DEFS times.
+_RARE_MIN_LEN = 5
+_RARE_MAX_DEFS = 3
+
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_COMPOUND = re.compile(r"[A-Za-z0-9]_[A-Za-z0-9]|[a-z][A-Z]|\.|[A-Za-z][0-9]")
+_CAPITALIZED = re.compile(r"[A-Z][a-z0-9]")
+#: Words that read as names but are language constants or receivers in every Python and TypeScript file.
+_NOT_SYMBOLS = frozenset({"None", "True", "False", "self", "cls", "this", "null", "undefined"})
 
 # BM25 score threshold -- results below this are filtered out as noise.
 _MIN_SCORE = 1.0
@@ -74,6 +95,38 @@ def extract_query(tool_name: str, tool_input: dict[str, Any]) -> str:
         return command
 
     return ""
+
+
+def load_names(index_dir: Path) -> dict[str, int] | None:
+    """Definition name (lower-case) -> count from ``names.json``; None for an index built before it existed."""
+    try:
+        return json.loads((index_dir / _NAMES_FILE).read_text())["names"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def symbol_words(query: str, names: dict[str, int], plain_words: bool = True) -> list[str]:
+    """The words of ``query`` that name code and are defined in the index:
+
+    - a compound identifier (``apply_discount``, ``OrderService.place``, ``useDarkMode``, ``utf8``);
+    - a capitalized name (``Template``): a class, looked up on purpose;
+    - with ``plain_words``, a rare lowercase name (5+ chars, defined at most 3 times). Shell commands pass
+      ``plain_words=False``: their plain words are subcommands and flags (``git status``, ``npm run build``).
+    """
+    out: list[str] = []
+    for word in dict.fromkeys(_WORD.findall(query)):
+        tail = word.rsplit(".", 1)[-1]
+        if tail in _NOT_SYMBOLS:
+            continue
+        count = names.get(tail.lower(), 0)
+        if count == 0:
+            continue
+        compound = bool(_COMPOUND.search(word.strip("_")))
+        capitalized = bool(_CAPITALIZED.match(tail))
+        rare = plain_words and len(tail) >= _RARE_MIN_LEN and count <= _RARE_MAX_DEFS
+        if compound or capitalized or rare:
+            out.append(word)
+    return out
 
 
 def enrich_symbols(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -215,14 +268,33 @@ def augment_tool_call(event: dict[str, Any], project_dir: str) -> str | None:
         if not query:
             return None
 
+        # Gate: only commands that mention a symbol get context (no index or database is loaded otherwise)
+        names = load_names(bm25_path.parent)
+        if names is not None:
+            words = symbol_words(query, names, plain_words=event.get("tool_name") != "Bash")
+            if not words:
+                return None
+            query = " ".join(words)
+            wanted = {w.rsplit(".", 1)[-1].lower() for w in words}
+        else:
+            wanted = set()
+
         # BM25 search (AGENT-002)
+        from search.bm25 import BM25Index
+
         index = BM25Index.load(bm25_path)
         results = index.search(query, top_k=10)
 
-        # Score threshold filtering
+        # Score threshold filtering; definitions of the named symbols first
         relevant = [(doc_id, score) for doc_id, score in results if score >= _MIN_SCORE]
         if not relevant:
             return None
+
+        def _named(doc_id: str) -> bool:
+            parts = doc_id.rsplit(":", 2)
+            return len(parts) == 3 and parts[1].rsplit(".", 1)[-1].lower() in wanted
+
+        relevant.sort(key=lambda r: not _named(r[0]))
         relevant = relevant[:_MAX_RESULTS]
 
         # Staleness check (AGENT-005)
@@ -238,8 +310,10 @@ def augment_tool_call(event: dict[str, Any], project_dir: str) -> str | None:
                     staleness_banner = f"Warning: Graph is {commits_behind} commits behind HEAD. Consider running `code-intel build` to refresh.\n\n"
 
         # Graph enrichment (AGENT-003)
+        from code_intel.db import KuzuAdapter
+
         adapter = KuzuAdapter(db_path)
-        adapter.init_db()
+        adapter.init_db(read_only=True)
         symbol_ids = [doc_id for doc_id, _ in relevant]
         enriched = enrich_symbols(adapter, symbol_ids)
         context = format_augmented_context(enriched)

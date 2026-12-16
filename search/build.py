@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 BODY_INDEX_FILE = "bm25_body.json"
 MANIFEST_FILE = "search_manifest.json"
+#: Lower-cased definition name -> number of definitions; small and fast to load (the hook's gate reads only this).
+NAMES_FILE = "names.json"
 _MANIFEST_FORMAT = 1
 
 
@@ -46,6 +48,7 @@ def write_search_indexes(
     - ``bm25_body.json`` (when ``source_roots`` is given): BM25 over body records -- graph header + metadata + source.
       Rebuilt in full on every build, because a header lists callers that other files' changes can alter.
     - ``search_manifest.json``: where the source lives (for the literal retriever at query time).
+    - ``names.json``: definition name -> count, the agent hook's cheap "is this a symbol?" gate.
 
     The embedding index is built separately because it needs an embedding provider.  ``build_bm25`` is injectable so
     callers (and their tests) control how the keyword indexes are built.
@@ -54,7 +57,9 @@ def write_search_indexes(
     build_bm25(text_reprs).save(output_dir / "bm25_index.json")
     with open(output_dir / "text_representations.json", "w") as f:
         json.dump(text_reprs, f)
-    SymbolIndex.from_graph(graph).save(output_dir / SYMBOLS_FILE)
+    symbols = SymbolIndex.from_graph(graph)
+    symbols.save(output_dir / SYMBOLS_FILE)
+    (output_dir / NAMES_FILE).write_text(json.dumps({"format": 1, "names": symbols.name_counts()}))
     if source_roots:
         build_bm25(generate_body_representations(graph, source_roots)).save(output_dir / BODY_INDEX_FILE)
     manifest = {
