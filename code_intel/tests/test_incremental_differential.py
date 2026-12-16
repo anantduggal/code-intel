@@ -163,7 +163,6 @@ def _assert_class_clean(replay: list[StepResult], name: str) -> None:
     assert hits == [], f"{name} ({_BY_NAME[name].fix}):\n" + "\n".join(hits)
 
 
-@pytest.mark.xfail(strict=True, reason="cascade files lose EXTENDS/USES_TYPE (fix: heritage+types on cascade files)")
 def test_heritage_types_on_cascade_files(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "heritage_types_on_cascade_files")
 

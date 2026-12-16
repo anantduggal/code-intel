@@ -363,8 +363,11 @@ def _try_incremental_build(
         graph = detect_entry_points(graph, repo_path, changed_files=all_changed_paths)
 
         _log("Running scoped analysis stages...")
-        graph = analyze_heritage(graph, symbol_table, repo_path, changed_files=all_changed_paths)
-        graph = analyze_types(graph, symbol_table, repo_path, changed_files=all_changed_paths)
+        # Cascade files lost all their outgoing edges above (remove_edges_for_sources), so
+        # heritage and type edges must be rebuilt for them too, not only for changed files.
+        reanalyze = all_changed_paths | cascade_files
+        graph = analyze_heritage(graph, symbol_table, repo_path, changed_files=reanalyze)
+        graph = analyze_types(graph, symbol_table, repo_path, changed_files=reanalyze)
         graph = detect_coupling(graph, repo_path, changed_files=all_changed_paths)
 
     # Step 18: Preliminary edge delta for smart-skip decision
