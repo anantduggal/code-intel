@@ -26,11 +26,46 @@ disabled = ["go"]      # or: enabled = ["python"]
   bare glob matches file names. A repository's own `exclude` / `include` in `[[repos]]` add to the global ones.
 - `[languages]`: `enabled` keeps only the listed plug-ins; `disabled` drops some. Ids come from
   `code-intel languages`.
-- `build` indexes one repository today; several `[[repos]]` are rejected with a clear error until multi-repo
-  builds land. A second (frontend) repository is passed with `--frontend`.
 - Unknown keys are warnings, not errors, so a file written for a newer version still loads.
 
 Pass another file with `code-intel build --config PATH`.
+
+## Several repositories
+
+List each repository as its own `[[repos]]` entry, and `build` puts them all in one graph:
+
+```toml
+[[repos]]
+name = "api"
+path = "../api"            # relative to this file; a sub-folder of a git repository works too
+languages = ["python"]     # default ["auto"]: every plug-in, TypeScript/JavaScript included
+
+[[repos]]
+name = "web"
+path = "../web"
+mount = "web/"             # graph path prefix; default "<name>/"
+```
+
+```bash
+code-intel build --repo FOLDER_WITH_THE_TOML --db graph/graph.db
+```
+
+- Each repository is built on its own, exactly as a single-repository build would be, then placed under its
+  mount. A file's graph path is `<mount><path in its repository>`, TypeScript/JavaScript included (there is no
+  `frontend/` segment), so `web/src/cart.ts:addToCart:Function` is an id.
+- Each node's `repo` (the database column, and `metadata.repo`) is its repository's name. Ids that two repositories
+  share, such as an HTTP endpoint (`endpoint:…`) or an external package (`<external>:…`), become one node marked
+  `shared`. An external name two languages both use (`os` in Python and in Go) is one node too, for now.
+- A TypeScript/JavaScript API call links to the route it calls in any repository (`CALLS_ENDPOINT`).
+- Communities and processes are computed once, over the whole graph.
+- `workspace.json` next to the database lists every repository with its root and mount.
+- Each repository must be inside a git work tree. One with TypeScript/JavaScript and a real top-level `frontend/`
+  folder is refused: list that folder as its own `[[repos]]` entry. `[frameworks]` settings come from each
+  repository's own `.code-intel.toml`.
+- Limits today: feature flags are not detected, `--incremental` runs a full build, `--frontend` is refused (add the
+  frontend as another `[[repos]]` entry), and `--enrich` is skipped. Commands that read source files or run git
+  (the explorer, module docs, `detect_changes`, `review`, `pr`) and the MCP `scope` filter (`fe` / `be` / `cross`)
+  still assume one repository. One repository in the file, or none, builds exactly as before.
 
 ## Command-line equivalents
 

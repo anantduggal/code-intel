@@ -7,7 +7,8 @@
     calls      every (repository, plug-in), in order
 
 Language-independent stages (feature flags, entry points, API clients, heritage, types, communities, processes,
-dead code, coupling) run afterwards in ``code_intel.cli.build``.
+dead code, coupling) run afterwards: in ``code_intel.cli.build`` for one repository (``legacy_plans``), in
+``code_intel.workspace_build`` for several ``[[repos]]`` (``repo_plans``).
 """
 
 from __future__ import annotations
@@ -16,11 +17,16 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import stage
 from pipeline.languages import PHASES, LanguagePlugin, RepoCtx, all_extensions
 from pipeline.symbol_table import SymbolTable
+
+if TYPE_CHECKING:
+    from code_intel.workspace import RepoMount
+    from pipeline.scan import ScanContext
 
 
 @dataclass
@@ -143,4 +149,24 @@ def legacy_plans(
             fe_ctx = RepoCtx(name="frontend", root=frontend_root, mount="frontend/", side="fe", scan=scan,
                              workspace_root=repo_path, log=log)
             plans.append(RepoPlan(fe_ctx, fe_plugins, full_walk=False))
+    return plans
+
+
+def repo_plans(
+    repo: RepoMount,
+    plugins: list[LanguagePlugin],
+    *,
+    disabled: set[str],
+    scan: ScanContext,
+    log: Callable[[str], None],
+) -> list[RepoPlan]:
+    """One ``[[repos]]`` entry, laid out as ``build --repo X --frontend X`` lays out one repository: its languages
+    at the root, and TS/JS (when wanted) over the same folder under ``frontend/``. ``["auto"]`` means every plug-in."""
+    wanted = [p.id for p in plugins] if list(repo.spec.languages) in ([], ["auto"]) else list(repo.spec.languages)
+    root = RepoCtx(name=repo.name, root=repo.root, mount="", side="be", scan=scan, log=log)
+    plans = [RepoPlan(root, select_plugins(plugins, [w for w in wanted if w != "typescript"], disabled, log), full_walk=True)]
+    ts = select_plugins(plugins, ["typescript"], disabled, log) if "typescript" in wanted else []
+    if ts:
+        frontend = RepoCtx(name=repo.name, root=repo.root, mount="frontend/", side="fe", scan=scan, log=log)
+        plans.append(RepoPlan(frontend, ts, full_walk=False))
     return plans

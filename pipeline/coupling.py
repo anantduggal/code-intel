@@ -147,6 +147,7 @@ def _parse_git_log(repo_path: Path, max_commits: int) -> list[_CommitRecord]:
         "--no-merges",
         "--format=COMMIT%x00%H%x00%aI%x00%aN",
         "--name-only",
+        "--relative",  # paths relative to repo_path (a monorepo sub-root); no change at a git top level
         f"-n{max_commits}",
     ]
 

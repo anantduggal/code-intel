@@ -41,6 +41,7 @@ from code_intel.freshness.revisions import BuildLocked, Revision, RevisionStore,
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, stage
+from code_intel.repo_config import find_config
 from code_intel.scip.cli import register as register_scip
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.index import FeatureIndex
@@ -816,7 +817,10 @@ def build(
     revision instead of blocking the build. One build runs at a time per state directory.
     """
     repo_path = Path(repo).resolve()
-    _require_git_repo(repo_path)
+    # Fail before any state is created when --repo can be nothing we build. A folder with a config may list [[repos]]
+    # and need not be a repository itself; _build_into decides once the config is read.
+    if not (config or find_config(repo_path)):
+        _require_git_repo(repo_path)
     store = RevisionStore(Path(db).parent)
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
@@ -886,13 +890,22 @@ def _build_into(
 ) -> bool:
     """Run the build pipeline into the directory of ``db`` (a staging revision). True if it ran incrementally."""
     repo_path = Path(repo).resolve()
-    _require_git_repo(repo_path)
     from code_intel.repo_config import ConfigError
 
     try:
         scan = build_scan_context(repo_path, exclude, exclude_file, config)
     except ConfigError as exc:
         _fail(str(exc))
+    if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
+        from code_intel.workspace_build import build_workspace
+        from pipeline.languages import load_plugins
+
+        plugins = load_plugins()
+        disabled = _disabled_languages(plugins, no_language, scan)
+        build_workspace(scan, repo_path, Path(db), plugins=plugins, disabled=disabled, frontend=frontend,
+                        incremental=incremental, enrich=enrich, verbose=verbose)
+        return False  # several repositories always build in full
+    _require_git_repo(repo_path)
 
     db_path = Path(db)
     output_dir = db_path.parent

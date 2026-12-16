@@ -1,0 +1,228 @@
+"""Several repositories in one graph: each repository's own graph moves under its mount and joins the others.
+
+A repository is built alone, in the single-repository layout, where TS/JS sits under ``frontend/``. Merging moves
+every graph path to ``<mount><path inside the repository>``, so TS/JS loses its ``frontend/`` segment like any other
+file. Ids that carry a path (``path:name:Kind``, ``apicall:...:path:line``) move with it. Scheme ids (``flag:``,
+``endpoint:``, ``<external>:``, ``__unresolved__:``) stay as they are, so the same one in two repositories is one
+node, stamped ``shared``: that node is the link between repositories.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Collection
+from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
+from pipeline.symbol_table import SymbolTable
+
+FRONTEND = "frontend"  # where a single-repository build puts a repository's TS/JS
+SHARED = "shared"  # metadata.repo of a node that several repositories have
+ID_LISTS = ("dead_code_refs",)  # metadata keys that name other nodes by id (decision 0060): they move with those nodes
+
+
+@dataclass
+class RepoGraph:
+    """One repository, built on its own in the single-repository layout."""
+
+    name: str
+    mount: str  # "" (the workspace root) or a folder path ending in "/"
+    graph: KnowledgeGraph
+    symtab: SymbolTable
+    has_ts: bool  # its TS/JS was built, so its graph has a frontend/ folder to fold into the mount
+
+
+class WorkspaceGraph:
+    """The merged graph of several repositories, and which repository each of its nodes came from."""
+
+    def __init__(self) -> None:
+        self.graph = KnowledgeGraph()
+        self.symtab = SymbolTable()
+        self._owner: dict[str, str] = {}
+        self._contains: set[tuple[str, str]] = set()  # CONTAINS edges added so far, as (folder id, child id)
+
+    def add(self, repo: RepoGraph) -> None:
+        """Move ``repo`` under its mount and merge it in, stamping ``metadata.repo`` with its name.
+
+        Mounts never overlap (``Workspace.validate``), so an id another repository already added is a scheme id both
+        have; it stays one node, stamped ``shared``. An id the same repository added twice is one file that two
+        plug-in walks both emitted; the first copy stays."""
+        move = _Move(repo.mount, fold_frontend=repo.has_ts)
+        moved = [node for node in map(move.node, list(repo.graph.iter_nodes())) if node is not None]
+        # every id has moved now, so a use may name a node declared after it
+        added = [node.id for node in moved if self._claim(move.uses(node), repo.name)]
+        self._add_edges(repo.graph, move)
+        self._add_mount_folders(repo)
+        self._hang_top_level_under_mount(repo.mount, added)
+        # SymbolTable has no values(); a symbol follows its node to the mount, or is dropped with it.
+        for _qname, node in repo.symtab.items():
+            kept = self.graph.get_node(move.ids.get(node.id, ""))
+            if kept is not None:
+                self.symtab.add(kept)
+
+    def _claim(self, node: Node, repo: str) -> bool:
+        """Add ``node`` for ``repo`` and say True, or say False for an id the graph already has."""
+        prior = self._owner.get(node.id)
+        if prior is None:
+            self._owner[node.id] = repo
+            self.graph.add_node(replace(node, metadata={**(node.metadata or {}), "repo": repo}))
+            return True
+        if prior not in (repo, SHARED):
+            self._owner[node.id] = SHARED
+            kept = self.graph.get_node(node.id)
+            if kept is not None:
+                kept.metadata = {**(kept.metadata or {}), "repo": SHARED}
+        return False
+
+    def _add_edges(self, part: KnowledgeGraph, move: _Move) -> None:
+        for edge in part.iter_edges():
+            ends = move.edge(edge)
+            if ends is None or (edge.type == EdgeType.CONTAINS and ends in self._contains):
+                continue  # one folder edge that two plug-in walks both emitted is one edge
+            if edge.type == EdgeType.CONTAINS:
+                self._contains.add(ends)
+            self.graph.add_edge(replace(edge, source_id=ends[0], target_id=ends[1], metadata=dict(edge.metadata or {})))
+
+    def _add_mount_folders(self, repo: RepoGraph) -> None:
+        """Folders for the mount itself (``a`` and ``a/b`` for ``a/b/``), so nested paths keep a CONTAINS parent. A
+        folder that holds two repositories' mounts (``svc`` for ``svc/a/`` and ``svc/b/``) is one node, shared."""
+        for path, parent in mount_folders(repo.mount):
+            folder = folder_id(path)
+            self._claim(Node(id=folder, name=PurePosixPath(path).name, kind=NodeKind.FOLDER, file_path=path), repo.name)
+            if parent:
+                self._contain(folder_id(parent), folder)
+
+    def _hang_top_level_under_mount(self, mount: str, added: list[str]) -> None:
+        """The repository's top-level files and folders get the mount folder as their CONTAINS parent."""
+        top = mount.rstrip("/")
+        if not top:
+            return
+        has_parent = {child for _folder, child in self._contains}
+        for node_id in added:
+            node = self.graph.get_node(node_id)
+            if node is not None and node_id not in has_parent and _is_top_level(node, top):
+                self._contain(folder_id(top), node_id)
+
+    def _contain(self, folder: str, child: str) -> None:
+        if (folder, child) not in self._contains:
+            self._contains.add((folder, child))
+            self.graph.add_edge(Edge(source_id=folder, target_id=child, type=EdgeType.CONTAINS))
+
+
+class _Move:
+    """Graph paths and node ids of one repository, from its own layout to its mount."""
+
+    def __init__(self, mount: str, fold_frontend: bool) -> None:
+        self.mount = mount
+        self.fold_frontend = fold_frontend  # the repository's TS/JS sits under frontend/, which the mount replaces
+        self.ids: dict[str, str] = {}  # old id -> new id, for every node moved or kept
+        self.dropped: set[str] = set()  # ids with no node at the mount (the TS root folder at the root mount)
+
+    def path(self, path: str) -> str:
+        if not path or path.startswith(("<", "__unresolved__")):
+            return path
+        if self.fold_frontend and (path == FRONTEND or path.startswith(FRONTEND + "/")):
+            path = path[len(FRONTEND) + 1 :]
+            if not path:
+                return self.mount.rstrip("/")
+        return self.mount + path
+
+    def node(self, node: Node) -> Node | None:
+        """``node`` at the mount, or None for the TS walk's root folder, which is the repository itself."""
+        old = node.file_path or ""
+        new = self.path(old)
+        if self.fold_frontend and old == FRONTEND and node.kind == NodeKind.FOLDER:
+            self._fold_ts_root(node.id, new)
+            return None
+        if new == old:
+            self.ids[node.id] = node.id
+            return node
+        if node.kind == NodeKind.FOLDER:
+            node_id, name = folder_id(new), PurePosixPath(new).name
+        else:
+            node_id, name = _moved_id(node, old, new), node.name
+        self.ids[node.id] = node_id
+        return replace(node, id=node_id, name=name, file_path=new, qualified_name=_reprefix(node.qualified_name, old, new))
+
+    def edge(self, edge: Edge) -> tuple[str, str] | None:
+        """The moved (source, target), or None when an end has no node or the move folded two nodes into one.
+
+        A self-edge the repository already had (recursion) stays."""
+        src, tgt = self._end(edge.source_id), self._end(edge.target_id)
+        if src is None or tgt is None or (src == tgt and edge.source_id != edge.target_id):
+            return None
+        return src, tgt
+
+    def _end(self, node_id: str) -> str | None:
+        return None if node_id in self.dropped else self.ids.get(node_id, node_id)
+
+    def uses(self, node: Node) -> Node:
+        """``node`` with the ids its metadata names (``ID_LISTS``) moved too; a use of a node with no place at the mount
+        (the TS root folder) goes."""
+        lists = {key: refs for key in ID_LISTS if (refs := (node.metadata or {}).get(key))}
+        if not lists:
+            return node
+        moved = {key: [end for ref in refs if (end := self._end(ref)) is not None] for key, refs in lists.items()}
+        return replace(node, metadata={**(node.metadata or {}), **moved})
+
+    def _fold_ts_root(self, node_id: str, new: str) -> None:
+        if new:
+            self.ids[node_id] = folder_id(new)
+        else:
+            self.dropped.add(node_id)
+
+
+def stamp_derived(graph: KnowledgeGraph) -> None:
+    """Nodes the whole-graph stages add (communities, processes) take the repository of the nodes they link, or
+    ``shared`` when those come from several: the merge stamped every other node already."""
+    derived = {node.id: node for node in graph.iter_nodes() if not _repo_of(node)}
+    owners = _repos_linked(graph, derived.keys())
+    for node_id, node in derived.items():
+        repos = owners.get(node_id, set())
+        node.metadata = {**(node.metadata or {}), "repo": repos.pop() if len(repos) == 1 else SHARED}
+
+
+def _repos_linked(graph: KnowledgeGraph, ids: Collection[str]) -> dict[str, set[str]]:
+    """For each of ``ids``, the repositories of the nodes its edges reach, either way."""
+    linked: dict[str, set[str]] = defaultdict(set)
+    for edge in graph.iter_edges():
+        for end, other in ((edge.source_id, edge.target_id), (edge.target_id, edge.source_id)):
+            repo = _repo_of(graph.get_node(other)) if end in ids else None
+            if repo:
+                linked[end].add(repo)
+    return linked
+
+
+def _repo_of(node: Node | None) -> str | None:
+    return (node.metadata or {}).get("repo") if node is not None else None
+
+
+def mount_folders(mount: str) -> list[tuple[str, str]]:
+    """``a/b/`` -> [("a", ""), ("a/b", "a")]: (folder path, parent folder path) for each folder of the mount."""
+    parts = [p for p in mount.split("/") if p]
+    return [("/".join(parts[: i + 1]), "/".join(parts[:i])) for i in range(len(parts))]
+
+
+def folder_id(path: str) -> str:
+    """The id a Folder node at graph path ``path`` has in every build."""
+    return f"{path}:{PurePosixPath(path).name}:{NodeKind.FOLDER}"
+
+
+def _moved_id(node: Node, old: str, new: str) -> str:
+    """``node``'s id with its path moved, if it has one. An APICall id holds the path inside the repository, without
+    the ``frontend/`` its file_path has (``apicall:GET:/orders:src/api.ts:12``); scheme ids hold none."""
+    before = old.removeprefix(FRONTEND + "/") if node.kind == NodeKind.API_CALL else old
+    return node.id.replace(before, new, 1) if before in node.id else node.id
+
+
+def _is_top_level(node: Node, top: str) -> bool:
+    return node.kind in (NodeKind.FILE, NodeKind.FOLDER) and PurePosixPath(node.file_path).parent.as_posix() == top
+
+
+def _reprefix(qualified_name: str | None, old: str, new: str) -> str | None:
+    if old and qualified_name and qualified_name.startswith(old):
+        return new + qualified_name[len(old) :]
+    return qualified_name
