@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Planted-dead control: is truly dead code still caught, and does nothing live flip?
 
 Copies a subject checkout into a scratch git repo and builds it. It then plants about 20 symbols that
@@ -34,7 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.dead_code import _public_api_mode  # noqa: E402
+from pipeline.dead_code import _public_api_mode
 
 _GIT = ["git", "-c", "user.name=planted-dead", "-c", "user.email=planted-dead@localhost", "-c", "commit.gpgsign=false"]
 _SKIP_DIRS = {"tests", "test", "docs", "doc", "examples", "example", "benchmarks", "scripts", "tools"}
@@ -105,7 +104,7 @@ def _append(path: Path, text: str) -> None:
 def plant(repo: Path, before: dict[str, tuple[str, str, str]]) -> list[tuple[str, str]]:
     """Write the planted code into ``repo``; return [(symbol id, shape)]."""
     pkg = _package_dir(repo)
-    rel = lambda p: p.relative_to(repo).as_posix()  # noqa: E731
+    rel = lambda p: p.relative_to(repo).as_posix()
     public_mods = sorted(p for p in pkg.glob("*.py") if not p.stem.startswith("_"))
     if len(public_mods) < 2:
         raise SystemExit(f"need two public modules in {rel(pkg)}")

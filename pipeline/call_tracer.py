@@ -914,7 +914,7 @@ def _normalize_annotation(ann: str) -> str | None:
     """
     ann = ann.strip().strip("'\"").strip()
     for _ in range(4):
-        m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.S)
+        m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.DOTALL)
         if m is None or m.group(1).rsplit(".", 1)[-1] not in _TYPE_WRAPPERS:
             break
         args = [a.strip().strip("'\"").strip() for a in _split_top_level(m.group(2))]
@@ -945,7 +945,7 @@ def _element_type(ann: str) -> str | None:
     """What iterating an ``ann`` yields: ``list[T]``, ``Iterator[T]``, ``Generator[T, ...]``, ``tuple[T, ...]``."""
     ann = ann.strip().strip("'\"").strip()
     for _ in range(3):  # unwrap Optional[...] / X | None around the container
-        m = re.match(r"^(?:[\w.]*\.)?Optional\[(.*)\]$", ann, re.S)
+        m = re.match(r"^(?:[\w.]*\.)?Optional\[(.*)\]$", ann, re.DOTALL)
         if m is not None:
             ann = m.group(1).strip().strip("'\"")
             continue
@@ -954,7 +954,7 @@ def _element_type(ann: str) -> str | None:
             ann = parts[0]
             continue
         break
-    m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.S)
+    m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.DOTALL)
     if m is None:
         return None
     base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
@@ -972,7 +972,7 @@ def _is_type_of(ann: str) -> bool:
 
 def _tuple_item(ann: str, index: int) -> str | None:
     """Element ``index`` of a ``tuple[A, B]`` / ``Tuple[A, B]`` annotation (not ``tuple[A, ...]``)."""
-    m = re.match(r"^(?:[\w.]*\.)?(?:tuple|Tuple)\[(.*)\]$", ann.strip().strip("'\""), re.S)
+    m = re.match(r"^(?:[\w.]*\.)?(?:tuple|Tuple)\[(.*)\]$", ann.strip().strip("'\""), re.DOTALL)
     if m is None:
         return None
     items = _split_top_level(m.group(1))

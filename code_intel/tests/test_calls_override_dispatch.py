@@ -98,7 +98,7 @@ def test_incremental_adds_dispatch_to_an_override_in_another_file(tmp_path: Path
         ))
 
     for step in run_replay(tmp_path, [("base", add_base), ("override elsewhere", add_override_elsewhere)]):
-        calls = lambda keys: {k for k in keys if k[2] == "CALLS"}  # noqa: E731
+        calls = lambda keys: {k for k in keys if k[2] == "CALLS"}
         assert not calls(step.diff.missing_edges) and not calls(step.diff.stale_edges), step.name
     pairs = {(e.source_id, e.target_id) for e in step.incremental.iter_edges() if e.type == "CALLS"}
     assert ("shop/widgets.py:Widget.show:Method", "shop/promo.py:PromoWidget.render:Method") in pairs

@@ -24,6 +24,7 @@ Usage (from the repo root; the subject checkout must be at the sha the graph was
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -103,10 +104,9 @@ class Oracle:
                 eq = alias_line.find("=")
                 rhs = re.search(rf"\b{re.escape(leaf)}\b", alias_line[eq + 1:]) if eq >= 0 else None
                 if rhs is not None:
-                    try:
+                    # Jedi raises internal errors on unusual code; an alias it cannot follow adds nothing
+                    with contextlib.suppress(Exception):
                         found += list(script.goto(d.line, eq + 1 + rhs.start(), follow_imports=True))
-                    except Exception:  # noqa: BLE001
-                        pass
         if not found:
             return "UNKNOWN", "jedi found no definition"
         seen = []
@@ -205,7 +205,18 @@ def grade_edges(args: argparse.Namespace) -> None:
         "RETURN a.id, a.file_path, b.id, b.kind, b.file_path, r.metadata"
     )
     tally: Counter = Counter()
-    out = open(args.out, "w", encoding="utf-8") if args.out else None
+    with contextlib.ExitStack() as stack:
+        out = stack.enter_context(open(args.out, "w", encoding="utf-8")) if args.out else None
+        _grade_rows(res, out, tally, oracle, spans, override_check)
+    print(f"CALLS graded by jedi: {args.db}")
+    _report(tally, "tier")
+    a, x, d, u = (sum(v for (_, k), v in tally.items() if k == verdict) for verdict in VERDICTS)
+    print(f"  all edges={a + x + d + u} agree={a} dispatch={x} disagree={d} unknown={u} "
+          f"precision={(a + x) / (a + x + d):.3f}" if a + x + d else "  no edges")
+
+
+def _grade_rows(res, out, tally: Counter, oracle, spans: dict, override_check) -> None:
+    """Judge each CALLS row with Jedi, tally (tier, verdict), and write one JSON line per edge to ``out``."""
     while res.has_next():
         src_id, caller_file, dst_id, kind, callee_file, meta = res.get_next()
         meta = json.loads(meta) if meta else {}
@@ -221,13 +232,6 @@ def grade_edges(args: argparse.Namespace) -> None:
         if out:
             out.write(json.dumps({"source": src_id, "target": dst_id, "tier": tier, "line": line,
                                   "jedi": verdict, "where": where}) + "\n")
-    if out:
-        out.close()
-    print(f"CALLS graded by jedi: {args.db}")
-    _report(tally, "tier")
-    a, x, d, u = (sum(v for (_, k), v in tally.items() if k == verdict) for verdict in VERDICTS)
-    print(f"  all edges={a + x + d + u} agree={a} dispatch={x} disagree={d} unknown={u} "
-          f"precision={(a + x) / (a + x + d):.3f}" if a + x + d else "  no edges")
 
 
 def main() -> None:

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """CALLS precision and recall on PyCG's micro-benchmark (runtime-checked ground truth), per category.
 
 The benchmark (https://github.com/vitsalis/PyCG, evaluation/micro-benchmark/snippets/<category>/<case>/) holds
@@ -35,7 +34,7 @@ _GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM"
 
 def _module(rel: str) -> str:
     mod = rel[:-3].replace("/", ".") if rel.endswith(".py") else rel.replace("/", ".")
-    return mod[: -len(".__init__")] if mod.endswith(".__init__") else mod
+    return mod.removesuffix(".__init__")
 
 
 def _build(case: Path, scratch: Path):
@@ -99,6 +98,11 @@ def _edges(graph, exclude: frozenset[str]) -> set[tuple[str, str]]:
     return out
 
 
+def _in_program(name: str, modules: set[str]) -> bool:
+    """The benchmark scores edges between the case's own modules; builtins and stdlib are out of scope."""
+    return any(name == m or name.startswith(m + ".") for m in modules)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--bench", required=True, help="the micro-benchmark's snippets/ directory")
@@ -119,11 +123,10 @@ def main() -> None:
             category = case.parent.name
             truth_raw = json.loads(cg.read_text())
             modules = {_module(str(p.relative_to(case))) for p in case.rglob("*.py")}
-            in_prog = lambda n: any(n == m or n.startswith(m + ".") for m in modules)  # noqa: E731
-            truth = {(a, b) for a, bs in truth_raw.items() for b in bs if in_prog(a) and in_prog(b)}
+            truth = {(a, b) for a, bs in truth_raw.items() for b in bs if _in_program(a, modules) and _in_program(b, modules)}
             try:
                 pred = {(a, b) for a, b in _edges(_build(case, Path(tmp) / "case"), exclude)
-                        if in_prog(a) and in_prog(b)}
+                        if _in_program(a, modules) and _in_program(b, modules)}
             except Exception as exc:  # noqa: BLE001 - a case the pipeline cannot build counts as all-missed
                 pred = set()
                 rows.append({"case": f"{category}/{case.name}", "error": f"{type(exc).__name__}: {exc}"[:200]})

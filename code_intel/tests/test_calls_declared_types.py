@@ -268,7 +268,7 @@ def test_incremental_builds_keep_declared_type_edges(tmp_path: Path) -> None:
     steps = [("typed caller", add_typed_caller), ("caller only", touch_caller_only), ("return type", change_return_type)]
     for step in run_replay(tmp_path, steps):
         assert step.incremental_path_taken, step.name
-        calls = lambda keys: {k for k in keys if k[2] == "CALLS"}  # noqa: E731
+        calls = lambda keys: {k for k in keys if k[2] == "CALLS"}
         assert not calls(step.diff.missing_edges) and not calls(step.diff.stale_edges), step.name
         save = "shop/core/base.py:BaseModel.save:Method"
         has = {(e.source_id, e.target_id) for e in step.full.iter_edges() if e.type == "CALLS"}

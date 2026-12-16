@@ -115,7 +115,7 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
                             add(_text(left), _value_hints(right, {}, None))
         elif inner.type == "function_definition":
             decorators = [_text(c) for c in stmt.children if c.type == "decorator"] if stmt.type == "decorated_definition" else []
-            if any(d.startswith("@staticmethod") or d.startswith("@classmethod") for d in decorators):
+            if any(d.startswith(("@staticmethod", "@classmethod")) for d in decorators):
                 continue
             self_name, params = _param_annotations(inner)
             if not self_name:
