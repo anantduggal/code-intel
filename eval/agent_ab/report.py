@@ -81,7 +81,7 @@ def fmt(v: float, f: str) -> str:
 def build(rows: list[dict]) -> tuple[str, dict]:
     ok = [r for r in rows if not r.get("harness_error")]
     errs = [r for r in rows if r.get("harness_error")]
-    arms = sorted({r["arm"] for r in ok}, key=lambda a: "ABCPS".find(a) if a in "ABCPS" else 9)
+    arms = sorted({r["arm"] for r in ok}, key=lambda a: "ABCPSG".find(a) if a in "ABCPSG" else 9)
     models = sorted({r.get("model") for r in ok})
     civ = sorted({r.get("ci_version") for r in ok})
     tasks = sorted({r["task_id"] for r in ok})
@@ -193,6 +193,30 @@ def build(rows: list[dict]) -> tuple[str, dict]:
                               + (" (≈ 0: CLAUDE.md was NOT loaded, so these S runs do not test the setup)"
                                  if abs(block_tok) < 100 else ".")]
         lines.append("")
+
+    # ---- grep hook (arm G): the graph reaches the agent only as annotations on its own Grep results. Its effect on
+    # F1 / tokens / turns is the G row of the deltas-vs-A table; here: did the hook fire, how fast, how much it added.
+    g_rows = [r for r in ok if r["arm"] == "G"]
+    if g_rows:
+        greps = sum((r.get("tool_calls") or {}).get("Grep", 0) for r in g_rows)
+        calls = sum(int(r.get("hook_calls") or 0) for r in g_rows)
+        annotated = sum(int(r.get("hook_annotated") or 0) for r in g_rows)
+        chars = [int(r.get("hook_chars") or 0) for r in g_rows]
+        p50s = sorted(r["hook_ms_p50"] for r in g_rows if r.get("hook_ms_p50") is not None)
+        mx = max((r["hook_ms_max"] for r in g_rows if r.get("hook_ms_max") is not None), default=float("nan"))
+        fails = sum(int(r.get("hook_failures") or 0) + int(r.get("hook_errors") or 0) for r in g_rows)
+        out["grep_hook"] = {"runs": len(g_rows), "grep_calls": greps, "hook_calls": calls, "annotated": annotated,
+                            "chars_per_run_mean": mean(chars), "hook_ms_p50_median": p50s[len(p50s) // 2] if p50s else None,
+                            "hook_ms_max": mx, "failures": fails}
+        lines += ["## Grep hook (arm G = A + `code-intel setup --grep-hook`)", "",
+                  (f"- Fired on {calls} of {greps} Grep calls over {len(g_rows)} runs; {annotated} annotations added "
+                   f"({annotated / calls * 100 if calls else 0:.0f}% of calls); failures {fails}."),
+                  (f"- Added context: {mean(chars):,.0f} chars per run on average (≈ {mean(chars) / 4:,.0f} tokens, "
+                   "carried by every later request of the run)."),
+                  (f"- Hook work in-process: median of per-run p50 "
+                   f"{(p50s[len(p50s) // 2] if p50s else float('nan')):.1f} ms, max {mx:.1f} ms (interpreter start "
+                   "comes on top; see eval/agent_ab/grep_hook_bench.py)."),
+                  "- Answer quality, tokens and turns: the G row of the deltas-vs-A table above.", ""]
 
     # ---- tool-definition overhead: the turn-1 prompt grows by the MCP tool definitions + server instructions;
     # every later request re-sends them, so the overhead of a run is about (turn-1 delta) x (model requests)

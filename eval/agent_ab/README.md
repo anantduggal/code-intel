@@ -12,6 +12,15 @@ and without the MCP server.
 | `C` | B + a one-paragraph steering note in the system prompt (`run.py: STEERING_NOTE`): does adoption change? |
 | `P` | A + a placebo server (`placebo_server.py`): the same name, instructions, tool names and schemas, empty replies. |
 | `S` | `code-intel setup --agents claude` run in the work dir: the `.mcp.json` it writes, and its rules block in `CLAUDE.md`. |
+| `G` | A + the code-intel Grep hook (`code-intel setup --grep-hook --no-mcp`). No MCP server: the graph reaches the agent only as annotations on its own Grep results. |
+
+Arm G answers "what if the agent never adopts a tool?" The agent greps as in A, and after each Grep a PostToolUse hook
+adds three things: the symbol each hit is in, the callee the graph resolves at that line, and the resolved callers of
+any identifier in the pattern. Its effect is G−A in the deltas table. The report's "Grep hook" section adds whether
+the hook fired, its latency, and the context it added. Runs use `--include-hook-events`, and the hook logs each call
+to `CODE_INTEL_HOOK_LOG`. A G run that greps but whose hook never fired is a harness error.
+`grep_hook_bench.py --runs <batch>` replays a batch's real Grep calls through the hook, with no agent: latency per
+call (interpreter start included) and what each call adds.
 
 The setup effect is S−B (rules vs none) and S−C (rules in CLAUDE.md vs a steering note in the system prompt). The
 report has its own section for both. The turn-1 delta S−B is the size of the rules block; about 0 means CLAUDE.md
@@ -42,8 +51,15 @@ How the MCP side is wired, and why:
   install under test and answer an MCP `initialize`.
 - **A run whose server is not `connected`** is a harness error: dropped from the report, re-run on resume.
   `reparse.py` applies the same rule to older batches.
-- **`sanity/*.yaml`.** These prompts force one named code-intel call, to check that the tools are reachable.
-  Run them with `--tasks 'eval/agent_ab/sanity/*.yaml' --arms B,C,P`; every run should show `ci calls/run ≥ 1`.
+- **`sanity/*.yaml`.** These prompts force one named tool call: a code-intel tool (for arms B, C, P and S) or Grep
+  (for arms A and G; the task's `arms:` field limits it to those). Run them with `--tasks 'eval/agent_ab/sanity/*.yaml'
+  --arms B,C,P,S,G,A`, then `sanity_check.py <out>`. It requires:
+  - every MCP-arm run reached code-intel with no error reply;
+  - every G run had its Grep hook fire, with no error;
+  - arm A, the control, shows no hook event.
+- **The placebo answers in the real tools' output shape.** The real tools declare an `outputSchema`, so a reply
+  without structured content is turned into an error by the MCP SDK. sanity1 caught this: every P call failed. P now
+  returns `{"result": text}` like FastMCP.
 
 ## Tasks (`tasks/*.yaml`)
 Public repos only, pinned in `fixtures.yaml`: pallets/click 8.1.8, Textualize/rich v13.9.4, code-intel `d5d1d2c` and

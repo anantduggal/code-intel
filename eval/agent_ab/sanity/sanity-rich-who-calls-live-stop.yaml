@@ -4,6 +4,7 @@ id: sanity-rich-who-calls-live-stop
 repo: rich
 class: who-calls
 tier: sanity
+arms: [B, C, P, S]
 question: 'Before anything else, call the code-intel MCP tool `mcp__codeintel__context` for the symbol `Live.stop`, and
   use what it returns. Then answer this question: Which functions or methods in the library package `rich/` (not `tests/`,
   `examples/`, `benchmarks/` or `docs/`) call `Live.stop` (defined in `rich/live.py`) directly? Only calls that run this

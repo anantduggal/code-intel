@@ -62,9 +62,12 @@ READ_ONLY_BASH = [
     "tree", "file", "stat", "du", "pwd", "echo", "basename", "dirname", "realpath", "diff", "xargs grep",
 ]
 BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash"]
-ALL_ARMS = ("A", "B", "C", "P", "S")
+ALL_ARMS = ("A", "B", "C", "P", "S", "G")
 MCP_ARMS = ("B", "C", "P", "S")  # arms that have an MCP server
 REAL_SERVER_ARMS = ("B", "C", "S")  # arms that serve the real graph
+# G: arm A's tools, plus the code-intel Grep hook (`code-intel setup --grep-hook --no-mcp`). No MCP server: the
+# graph reaches the agent only through annotations on its own Grep results.
+HOOK_ARMS = ("G",)
 
 STEERING_NOTE = (
     "This repository has been indexed by code-intel, a code knowledge graph, available as MCP tools named "
@@ -280,6 +283,22 @@ def ensure_graph(cache: Path, name: str, fx: dict, src: Path, py: str, ci_ver: s
     return db
 
 
+def ensure_hook_index(py: str, gdb: Path, export: Path) -> Path:
+    """Arm G: the grep-hook index of a cached graph, built once (from the export, whose file stats every work dir
+    keeps: copytree copies mtimes)."""
+    idx = gdb.parent / "grep_hook.sqlite"
+    pk = gdb.parent / "graph.pickle"
+    if idx.exists() and pk.exists() and idx.stat().st_mtime_ns >= pk.stat().st_mtime_ns:
+        return idx
+    r = subprocess.run([py, "-P", "-m", "code_intel.agent.grep_index", "--db", str(gdb), "--repo", str(export),
+                        "--out", str(idx), "--python", py], capture_output=True, text=True, cwd=str(gdb.parent),
+                       check=False)
+    if r.returncode != 0:
+        raise SystemExit(f"[prep] grep-hook index failed for {gdb.parent.name}: {(r.stderr or r.stdout)[-400:]}")
+    print(f"[prep] grep-hook index {gdb.parent.name}: {r.stdout.strip().splitlines()[-1]}", flush=True)
+    return idx
+
+
 # --------------------------------------------------------------------------------------------- one run
 
 
@@ -354,6 +373,8 @@ def claude_argv(args: argparse.Namespace, arm: str, prompt: str, mcp_cfg_path: P
         argv += ["--max-budget-usd", str(args.max_budget_usd)]
     if arm == "C":
         argv += ["--append-system-prompt", STEERING_NOTE]
+    if arm in HOOK_ARMS:
+        argv += ["--include-hook-events"]  # hook_started / hook_response events in the transcript
     return argv
 
 
@@ -372,6 +393,9 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
     tool_errors = 0
     ci_ids: set[str] = set()
     ci_errors = 0
+    hook_events: Counter[str] = Counter()
+    hook_errors = 0
+    hook_ctx_chars = 0
     for ln in lines:
         ln = ln.strip()
         if not ln:
@@ -383,6 +407,17 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
         typ = ev.get("type")
         if typ == "system" and ev.get("subtype") == "init":
             init = ev
+        elif typ == "system" and ev.get("subtype") == "hook_response":
+            he = ev.get("hook_event") or "?"
+            hook_events[he] += 1
+            if ev.get("outcome") not in (None, "success") or ev.get("exit_code") not in (None, 0):
+                hook_errors += 1
+            if he == "PostToolUse" and ev.get("stdout"):
+                try:
+                    hso = json.loads(ev["stdout"]).get("hookSpecificOutput") or {}
+                    hook_ctx_chars += len(hso.get("additionalContext") or "")
+                except (json.JSONDecodeError, AttributeError):
+                    pass
         elif typ == "assistant":
             msg = ev.get("message") or {}
             mid = msg.get("id")
@@ -449,6 +484,9 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
         "model_reported": init.get("model"),
         "has_init": bool(init),
         "has_result_event": bool(result),
+        "hook_events": dict(hook_events),
+        "hook_errors": hook_errors,
+        "hook_ctx_chars": hook_ctx_chars,
     }
 
 
@@ -471,6 +509,52 @@ def apply_setup(py: str, work: Path, db_copy: Path, side: Path) -> tuple[Path, d
     return cfg, {"setup_rules_lines": block.count("\n") + 1,
                  "setup_rules_sha": hashlib.sha256(block.encode()).hexdigest()[:12],
                  "setup_output": p.stdout[-600:]}
+
+
+def apply_hook_setup(py: str, work: Path, gdb: Path, side: Path) -> dict:
+    """Arm G: `code-intel setup --grep-hook --no-mcp` in the work dir, against the cached graph (its hook index is
+    prebuilt, so setup only writes .claude/settings.local.json)."""
+    p = subprocess.run([py, "-P", "-m", "code_intel.cli", "setup", "--repo", str(work), "--db", str(gdb),
+                        "--agents", "claude", "--grep-hook", "--no-mcp", "--python", py], cwd=str(side),
+                       capture_output=True, text=True, timeout=300, check=False)
+    if p.returncode != 0:
+        raise RuntimeError(f"code-intel setup --grep-hook failed (exit {p.returncode}): {(p.stderr or p.stdout)[-400:]}")
+    settings = work / ".claude" / "settings.local.json"
+    cmds = [h.get("command", "") for g in json.loads(settings.read_text()).get("hooks", {}).get("PostToolUse", [])
+            for h in g.get("hooks", [])]
+    if not any("grep_hook.py" in c for c in cmds):
+        raise RuntimeError(f"code-intel setup wrote no Grep hook into {settings}")
+    if (work / ".mcp.json").exists() or (work / "CLAUDE.md").exists() and "code-intel:start" in (work / "CLAUDE.md").read_text():
+        raise RuntimeError("setup --no-mcp touched the MCP config or the rules")
+    return {"hook_setup_output": p.stdout[-600:],
+            "hook_command_sha": hashlib.sha256("\n".join(cmds).encode()).hexdigest()[:12]}
+
+
+def hook_stats(log: Path) -> dict:
+    """What the hook logged in one run (CODE_INTEL_HOOK_LOG): calls, latency, added characters."""
+    rows = []
+    if log.exists():
+        for ln in log.read_text().splitlines():
+            try:
+                rows.append(json.loads(ln))
+            except json.JSONDecodeError:
+                pass
+    ms = sorted(r.get("ms", 0.0) for r in rows)
+    return {"hook_calls": len(rows), "hook_annotated": sum(1 for r in rows if r.get("chars")),
+            "hook_chars": sum(int(r.get("chars", 0)) for r in rows),
+            "hook_ms_p50": ms[len(ms) // 2] if ms else None, "hook_ms_max": ms[-1] if ms else None,
+            "hook_failures": sum(1 for r in rows if r.get("error"))}
+
+
+def hook_problem(arm: str, row: dict) -> str:
+    """A G run that used Grep but whose hook never ran is an arm-A run: never score it as G."""
+    if arm not in HOOK_ARMS or not row.get("has_init"):
+        return ""
+    greps = (row.get("tool_calls") or {}).get("Grep", 0)
+    fired = (row.get("hook_events") or {}).get("PostToolUse", 0) or row.get("hook_calls", 0)
+    if greps and not fired:
+        return f"Grep hook never ran ({greps} Grep call(s), no PostToolUse hook event, empty hook log)"
+    return ""
 
 
 def mcp_problem(arm: str, parsed: dict) -> str:
@@ -500,7 +584,11 @@ def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict
             db_copy = side / "graph" / gsrc.name
             shutil.copytree(gsrc.parent, side / "graph", ignore=shutil.ignore_patterns("build.log", ".complete"))
         setup_info: dict[str, Any] = {}
-        if arm == "S":
+        if arm in HOOK_ARMS:
+            setup_info = apply_hook_setup(ctx["py"], work, ctx["graphs"][task["repo"]], side)
+            cfg = side / "mcp.json"
+            cfg.write_text(json.dumps(mcp_config(arm, ctx["py"], None)))
+        elif arm == "S":
             # `code-intel setup` exactly as a user runs it in their checkout: it writes .mcp.json and the managed rules
             # block in CLAUDE.md. The run then uses the server entry setup wrote (no harness-made MCP config).
             cfg, setup_info = apply_setup(ctx["py"], work, db_copy, side)
@@ -515,6 +603,8 @@ def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict
         env = dict(os.environ)
         env["AGENT_AB_SEED"] = str(seed)
         env.pop("CLAUDECODE", None)  # not a nested session
+        if arm in HOOK_ARMS:
+            env["CODE_INTEL_HOOK_LOG"] = str(side / "hook.log")
         t0 = time.time()
         try:
             proc = subprocess.run(argv, cwd=str(work), env=env, capture_output=True, text=True,
@@ -549,7 +639,11 @@ def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict
             "workdir_name": work.name, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             **setup_info,
         }
-        problem = mcp_problem(arm, parsed)
+        if task.get("sanity_tool"):
+            row["sanity_tool"] = task["sanity_tool"]
+        if arm in HOOK_ARMS:
+            row.update(hook_stats(side / "hook.log"))
+        problem = mcp_problem(arm, parsed) or hook_problem(arm, row)
         if problem:
             row["harness_error"] = problem
         return row
@@ -627,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     fixtures = load_fixtures(args.fixtures)
     cache = Path(args.cache).expanduser()
     local = dict(x.split("=", 1) for x in args.local_src)
-    need_graph = any(a in MCP_ARMS for a in arms)  # P copies the real server's tool surface
+    need_graph = any(a in MCP_ARMS or a in HOOK_ARMS for a in arms)  # P copies the real server's tool surface
     need_py = need_graph
     if args.ci_ref:  # serve (and build with) another code-intel commit, e.g. the base d5d1d2c or another lane's sha
         ci_root, ci_ver = ensure_ci_ref(cache, args.ci_ref)
@@ -637,6 +731,8 @@ def main(argv: list[str] | None = None) -> int:
         py = ci_python(REPO_ROOT, args.ci_python) if need_py else sys.executable
     if "S" in arms and not (ci_root / "code_intel" / "agent" / "setup.py").exists():
         raise SystemExit(f"arm S needs `code-intel setup`, which code-intel {ci_ver} does not have")
+    if "G" in arms and not (ci_root / "code_intel" / "agent" / "grep_hook.py").exists():
+        raise SystemExit(f"arm G needs `code-intel setup --grep-hook`, which code-intel {ci_ver} does not have")
 
     exports, graphs, files = {}, {}, {}
     for name in sorted({t["repo"] for t in tasks}):
@@ -651,6 +747,8 @@ def main(argv: list[str] | None = None) -> int:
                 if why:
                     raise SystemExit(f"[preflight] code-intel MCP server does not start for {name}: {why}")
                 print(f"[preflight] {name}: MCP server answers initialize", flush=True)
+            if any(a in HOOK_ARMS for a in arms) and not args.dry_run:
+                ensure_hook_index(py, graphs[name], exports[name])
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -674,8 +772,9 @@ def main(argv: list[str] | None = None) -> int:
                     done.add((r["task_id"], r["arm"], r["seed"]))
             except (json.JSONDecodeError, KeyError):
                 pass
+    # a task may name the arms it is for (the sanity tasks: MCP-forcing ones for B/C/P/S, the Grep one for A/G)
     jobs = [(t, a, s) for s in range(1, args.seeds + 1) for t in tasks for a in arms
-            if (t["id"], a, s) not in done]
+            if (t["id"], a, s) not in done and (not t.get("arms") or a in t["arms"])]
     batch = {
         "model": args.model, "ci_version": ci_ver, "arms": arms, "seeds": args.seeds, "max_turns": args.max_turns,
         "isolation": args.isolation, "tool_search": args.tool_search, "tasks": [t["id"] for t in tasks], "n_jobs_pending": len(jobs),
