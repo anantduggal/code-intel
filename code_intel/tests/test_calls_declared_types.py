@@ -53,187 +53,209 @@ def _targets(graph, caller: str) -> set[str]:
 
 
 def test_return_annotation_and_tuple_unpack(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from shop.models import get_cart, load\n\n\n"
-        "def run():\n"
-        "    cart = get_cart()\n"
-        "    cart.total()\n"
-        "    c, o = load()\n"
-        "    o.ship()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import get_cart, load\n\n\n"
+            "def run():\n"
+            "    cart = get_cart()\n"
+            "    cart.total()\n"
+            "    c, o = load()\n"
+            "    o.ship()\n"
+        ),
+    )
     assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:run:Function")
 
 
 def test_self_attribute_table_from_init_params_constructors_and_class_body(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from shop.models import Cart, Gateway, Order\n\n\n"
-        "class Checkout:\n"
-        "    order: Order\n"
-        "\n"
-        "    def __init__(self, gateway: Gateway, backup=None):\n"
-        "        self.gw = gateway or backup\n"
-        "        self.cart = Cart()\n"
-        "\n"
-        "    def pay(self):\n"
-        "        self.gw.charge()\n"
-        "        self.cart.total()\n"
-        "        self.order.ship()\n"
-        "\n\n"
-        "class GiftCheckout(Checkout):\n"
-        "    def wrap(self):\n"
-        "        return self.cart.total()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, Gateway, Order\n\n\n"
+            "class Checkout:\n"
+            "    order: Order\n"
+            "\n"
+            "    def __init__(self, gateway: Gateway, backup=None):\n"
+            "        self.gw = gateway or backup\n"
+            "        self.cart = Cart()\n"
+            "\n"
+            "    def pay(self):\n"
+            "        self.gw.charge()\n"
+            "        self.cart.total()\n"
+            "        self.order.ship()\n"
+            "\n\n"
+            "class GiftCheckout(Checkout):\n"
+            "    def wrap(self):\n"
+            "        return self.cart.total()\n"
+        ),
+    )
     assert {CHARGE, TOTAL, SHIP} <= _targets(g, "shop/flow.py:Checkout.pay:Method")
     assert TOTAL in _targets(g, "shop/flow.py:GiftCheckout.wrap:Method")  # attribute inherited from the base
 
 
 def test_super_cls_and_chained_receivers(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from shop.models import Cart, get_cart\n\n\n"
-        "class GiftCart(Cart):\n"
-        "    def total(self):\n"
-        "        return super().total() + 1\n"
-        "\n"
-        "    @classmethod\n"
-        "    def fresh(cls):\n"
-        "        return cls()\n"
-        "\n\n"
-        "def run():\n"
-        "    Cart().total()\n"
-        "    get_cart().total()\n"
-        "    Cart.restore([]).total()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, get_cart\n\n\n"
+            "class GiftCart(Cart):\n"
+            "    def total(self):\n"
+            "        return super().total() + 1\n"
+            "\n"
+            "    @classmethod\n"
+            "    def fresh(cls):\n"
+            "        return cls()\n"
+            "\n\n"
+            "def run():\n"
+            "    Cart().total()\n"
+            "    get_cart().total()\n"
+            "    Cart.restore([]).total()\n"
+        ),
+    )
     assert TOTAL in _targets(g, "shop/flow.py:GiftCart.total:Method")
     assert "shop/flow.py:GiftCart:Class" in _targets(g, "shop/flow.py:GiftCart.fresh:Method")
     assert TOTAL in _targets(g, "shop/flow.py:run:Function")
 
 
 def test_typing_wrappers_module_globals_except_as_and_aliases(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "import typing as t\n"
-        "from shop.models import Cart, Order, PaymentError\n\n"
-        "_order = Order()\n\n\n"
-        "def run(cart: t.Optional['Cart']):\n"
-        "    current = cart\n"
-        "    current.total()\n"
-        "    _order.ship()\n"
-        "    try:\n"
-        "        pass\n"
-        "    except PaymentError as err:\n"
-        "        err.retry()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "import typing as t\n"
+            "from shop.models import Cart, Order, PaymentError\n\n"
+            "_order = Order()\n\n\n"
+            "def run(cart: t.Optional['Cart']):\n"
+            "    current = cart\n"
+            "    current.total()\n"
+            "    _order.ship()\n"
+            "    try:\n"
+            "        pass\n"
+            "    except PaymentError as err:\n"
+            "        err.retry()\n"
+        ),
+    )
     assert {TOTAL, SHIP, "shop/models.py:PaymentError.retry:Method"} <= _targets(g, "shop/flow.py:run:Function")
 
 
 def test_method_return_types_and_with_as(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from shop.models import Cart\n\n\n"
-        "class Store:\n"
-        "    def cart(self) -> Cart:\n"
-        "        return Cart()\n"
-        "\n"
-        "    def open_cart(self) -> 'Cart':\n"
-        "        return Cart()\n"
-        "\n"
-        "    def run(self):\n"
-        "        with self.open_cart() as c:\n"
-        "            c.total()\n"
-        "\n\n"
-        "def outside(store: Store):\n"
-        "    picked = store.cart()\n"
-        "    picked.total()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart\n\n\n"
+            "class Store:\n"
+            "    def cart(self) -> Cart:\n"
+            "        return Cart()\n"
+            "\n"
+            "    def open_cart(self) -> 'Cart':\n"
+            "        return Cart()\n"
+            "\n"
+            "    def run(self):\n"
+            "        with self.open_cart() as c:\n"
+            "            c.total()\n"
+            "\n\n"
+            "def outside(store: Store):\n"
+            "    picked = store.cart()\n"
+            "    picked.total()\n"
+        ),
+    )
     assert TOTAL in _targets(g, "shop/flow.py:Store.run:Method")
     assert TOTAL in _targets(g, "shop/flow.py:outside:Function")
 
 
 def test_unknown_or_conflicting_types_give_no_edge(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from shop.models import Cart, Order\n\n\n"
-        "def make():\n"
-        "    return Cart()\n"
-        "\n\n"
-        "class Mixed:\n"
-        "    def __init__(self, flag):\n"
-        "        self.thing = Cart() if flag else None\n"
-        "        self.item = Cart()\n"
-        "        self.mystery = make()\n"
-        "\n"
-        "    def reset(self):\n"
-        "        self.item = Order()\n"
-        "\n"
-        "    def go(self):\n"
-        "        self.item.total()\n"
-        "        self.mystery.total()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, Order\n\n\n"
+            "def make():\n"
+            "    return Cart()\n"
+            "\n\n"
+            "class Mixed:\n"
+            "    def __init__(self, flag):\n"
+            "        self.thing = Cart() if flag else None\n"
+            "        self.item = Cart()\n"
+            "        self.mystery = make()\n"
+            "\n"
+            "    def reset(self):\n"
+            "        self.item = Order()\n"
+            "\n"
+            "    def go(self):\n"
+            "        self.item.total()\n"
+            "        self.mystery.total()\n"
+        ),
+    )
     assert _targets(g, "shop/flow.py:Mixed.go:Method") == set()
 
 
 def test_per_clause_except_for_elements_class_aliases_and_agreeing_hints(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "import typing as t\n"
-        "from shop.models import Cart, Order, PaymentError, get_cart\n\n"
-        "_Cart = Cart\n\n\n"
-        "def orders() -> t.List['Order']:\n"
-        "    return []\n"
-        "\n\n"
-        "def run(carts: 'list[Cart]', flag):\n"
-        "    try:\n"
-        "        pass\n"
-        "    except (KeyError, ValueError) as err:\n"
-        "        raise\n"
-        "    except PaymentError as err:\n"
-        "        err.retry()\n"
-        "    for o in orders():\n"
-        "        o.ship()\n"
-        "    for c in carts:\n"
-        "        c.total()\n"
-        "    _Cart.empty()\n"
-        "    picked = get_cart()\n"
-        "    if flag:\n"
-        "        picked = Cart()\n"
-        "    picked.total()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "import typing as t\n"
+            "from shop.models import Cart, Order, PaymentError, get_cart\n\n"
+            "_Cart = Cart\n\n\n"
+            "def orders() -> t.List['Order']:\n"
+            "    return []\n"
+            "\n\n"
+            "def run(carts: 'list[Cart]', flag):\n"
+            "    try:\n"
+            "        pass\n"
+            "    except (KeyError, ValueError) as err:\n"
+            "        raise\n"
+            "    except PaymentError as err:\n"
+            "        err.retry()\n"
+            "    for o in orders():\n"
+            "        o.ship()\n"
+            "    for c in carts:\n"
+            "        c.total()\n"
+            "    _Cart.empty()\n"
+            "    picked = get_cart()\n"
+            "    if flag:\n"
+            "        picked = Cart()\n"
+            "    picked.total()\n"
+        ),
+    )
     got = _targets(g, "shop/flow.py:run:Function")
     assert {"shop/models.py:PaymentError.retry:Method", SHIP, TOTAL, "shop/models.py:Cart.empty:Method"} <= got
 
 
 def test_class_attribute_holding_a_class_constructs_it(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "import typing as t\n"
-        "from shop.models import Cart, Order\n\n\n"
-        "class Store:\n"
-        "    cart_class: t.Type[Cart] = Cart\n"
-        "    order_class = Order\n"
-        "\n"
-        "    def open(self):\n"
-        "        cart = self.cart_class()\n"
-        "        cart.total()\n"
-        "        self.order_class().ship()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "import typing as t\n"
+            "from shop.models import Cart, Order\n\n\n"
+            "class Store:\n"
+            "    cart_class: t.Type[Cart] = Cart\n"
+            "    order_class = Order\n"
+            "\n"
+            "    def open(self):\n"
+            "        cart = self.cart_class()\n"
+            "        cart.total()\n"
+            "        self.order_class().ship()\n"
+        ),
+    )
     assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:Store.open:Method")
 
 
 def test_disagreeing_hints_still_give_no_edge(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from shop.models import Cart, Order\n\n\n"
-        "def run(flag):\n"
-        "    thing = Cart()\n"
-        "    if flag:\n"
-        "        thing = Order()\n"
-        "    thing.total()\n"
-        "    thing.ship()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, Order\n\n\n"
+            "def run(flag):\n"
+            "    thing = Cart()\n"
+            "    if flag:\n"
+            "        thing = Order()\n"
+            "    thing.total()\n"
+            "    thing.ship()\n"
+        ),
+    )
     assert _targets(g, "shop/flow.py:run:Function") & {TOTAL, SHIP} == set()
 
 
 def test_an_unannotated_parameter_is_not_a_class_alias(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from shop.models import Cart\n\n\n"
-        "def run(Cart):\n"
-        "    picked = Cart\n"
-        "    picked.total()\n"
-    ))
+    g = _graph(tmp_path, ("from shop.models import Cart\n\n\ndef run(Cart):\n    picked = Cart\n    picked.total()\n"))
     assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
 
 
@@ -243,19 +265,22 @@ def test_incremental_builds_keep_declared_type_edges(tmp_path: Path) -> None:
     from code_intel.tests.differential import run_replay
 
     def add_typed_caller(repo) -> None:
-        repo.write("shop/checkout/receipt.py", (
-            "from shop.products.catalog import find_product\n\n\n"
-            "class Receipt:\n"
-            "    def __init__(self):\n"
-            "        self.product = find_product(None, 'sku')\n"
-            "\n"
-            "    def keep(self):\n"
-            "        self.product.save()\n"
-            "\n\n"
-            "def issue():\n"
-            "    found = find_product(None, 'sku')\n"
-            "    found.save()\n"
-        ))
+        repo.write(
+            "shop/checkout/receipt.py",
+            (
+                "from shop.products.catalog import find_product\n\n\n"
+                "class Receipt:\n"
+                "    def __init__(self):\n"
+                "        self.product = find_product(None, 'sku')\n"
+                "\n"
+                "    def keep(self):\n"
+                "        self.product.save()\n"
+                "\n\n"
+                "def issue():\n"
+                "    found = find_product(None, 'sku')\n"
+                "    found.save()\n"
+            ),
+        )
 
     def touch_caller_only(repo) -> None:
         text = (repo.path / "shop/checkout/receipt.py").read_text()
@@ -266,9 +291,12 @@ def test_incremental_builds_keep_declared_type_edges(tmp_path: Path) -> None:
         repo.write("shop/products/catalog.py", text.replace("-> Product:", "-> 'Repository':"))
 
     steps = [("typed caller", add_typed_caller), ("caller only", touch_caller_only), ("return type", change_return_type)]
+
+    def calls(keys):
+        return {k for k in keys if k[2] == "CALLS"}
+
     for step in run_replay(tmp_path, steps):
         assert step.incremental_path_taken, step.name
-        calls = lambda keys: {k for k in keys if k[2] == "CALLS"}
         assert not calls(step.diff.missing_edges) and not calls(step.diff.stale_edges), step.name
         save = "shop/core/base.py:BaseModel.save:Method"
         has = {(e.source_id, e.target_id) for e in step.full.iter_edges() if e.type == "CALLS"}
@@ -280,29 +308,37 @@ def test_incremental_builds_keep_declared_type_edges(tmp_path: Path) -> None:
 
 
 def test_properties_conditionals_and_self_attribute_reads(tmp_path: Path) -> None:
-    g = _graph(tmp_path, (
-        "from typing import Optional\n"
-        "from shop.models import Cart, Order, get_cart\n\n\n"
-        "class Store:\n"
-        "    def __init__(self, cart: Optional[Cart] = None):\n"
-        "        self.cart = cart if cart is not None else get_cart()\n"
-        "\n"
-        "    @property\n"
-        "    def order(self) -> Order:\n"
-        "        return Order()\n"
-        "\n"
-        "    def run(self, flag):\n"
-        "        self.order.ship()\n"
-        "        self.cart.total()\n"
-        "        current = self.cart\n"
-        "        current.total()\n"
-        "        either = Cart() if flag else get_cart()\n"
-        "        either.total()\n"
-        "        mixed = Cart() if flag else Order()\n"
-        "        mixed.ship()\n"
-    ))
+    g = _graph(
+        tmp_path,
+        (
+            "from typing import Optional\n"
+            "from shop.models import Cart, Order, get_cart\n\n\n"
+            "class Store:\n"
+            "    def __init__(self, cart: Optional[Cart] = None):\n"
+            "        self.cart = cart if cart is not None else get_cart()\n"
+            "\n"
+            "    @property\n"
+            "    def order(self) -> Order:\n"
+            "        return Order()\n"
+            "\n"
+            "    def run(self, flag):\n"
+            "        self.order.ship()\n"
+            "        self.cart.total()\n"
+            "        current = self.cart\n"
+            "        current.total()\n"
+            "        either = Cart() if flag else get_cart()\n"
+            "        either.total()\n"
+            "        mixed = Cart() if flag else Order()\n"
+            "        mixed.ship()\n"
+        ),
+    )
     got = _targets(g, "shop/flow.py:Store.run:Method")
     assert {SHIP, TOTAL} <= got
-    rows = [(s, t, (e.metadata or {}).get("line")) for e in g.iter_edges() if e.type == "CALLS"
-            for s, t in [(e.source_id, e.target_id)] if s == "shop/flow.py:Store.run:Method" and t == SHIP]
+    rows = [
+        (s, t, (e.metadata or {}).get("line"))
+        for e in g.iter_edges()
+        if e.type == "CALLS"
+        for s, t in [(e.source_id, e.target_id)]
+        if s == "shop/flow.py:Store.run:Method" and t == SHIP
+    ]
     assert len(rows) == 1  # only self.order.ship(): ``mixed`` is Cart or Order, so it has no type

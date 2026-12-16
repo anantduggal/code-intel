@@ -847,12 +847,13 @@ def _collect_receiver_hints(
         visit(body)
     hints = dict(declared)
     for name, found in seen.items():
-        if name in hints or not found or None in found:
+        known = {h for h in found if h is not None}
+        if name in hints or not known or len(known) < len(found):  # an unknown assignment drops the name
             continue
-        if len(found) == 1:
-            hints[name] = next(iter(found))
+        if len(known) == 1:
+            hints[name] = next(iter(known))
         else:  # several assignments: kept only if they all resolve to one class
-            hints[name] = ("one_of", _SEP.join(_pack(h) for h in sorted(found)))
+            hints[name] = ("one_of", _SEP.join(_pack(h) for h in sorted(known)))
     bound = set(declared) | set(seen) | param_names
 
     def deref(hint: tuple[str, str], depth: int = 0) -> tuple[str, str] | None:
@@ -868,9 +869,10 @@ def _collect_receiver_hints(
             return deref(found, depth + 1) if found is not None and depth < 4 else None
         if hint[0] == "one_of":
             parts = [deref(_unpack(x), depth + 1) for x in hint[1].split(_SEP)]
-            if any(x is None for x in parts):
+            known = [x for x in parts if x is not None]
+            if len(known) < len(parts):
                 return None
-            return ("one_of", _SEP.join(_pack(x) for x in parts))
+            return ("one_of", _SEP.join(_pack(x) for x in known))
         if hint[0] == "elem":
             how, rest = _unpack(hint[1])
             if how != "name":
@@ -1056,8 +1058,9 @@ class _ClassResolver:
         if how == "call_item":
             index, inner_how, inner_text = text.split("|", 2)
             cls_id, fn, owner = self._callee(inner_how, inner_text, file_path, ctx_class, scope, depth)
-            ret = ((fn.metadata or {}).get("return_type") if fn is not None else None) or ""
-            item = _tuple_item(ret, int(index))
+            if fn is None:
+                return None
+            item = _tuple_item((fn.metadata or {}).get("return_type") or "", int(index))
             if item is None:
                 return None
             if owner is not None and item.strip("'\"") in _SELF_TYPES:
@@ -1080,7 +1083,7 @@ class _ClassResolver:
         if how in ("constructor", "call_attr"):
             _, fn, _ = self._callee(how, text, file_path, ctx_class, scope, depth)
             ret = (fn.metadata or {}).get("return_type") if fn is not None else None
-            return (ret, fn.file_path) if ret else (None, file_path)
+            return (ret, fn.file_path) if fn is not None and ret else (None, file_path)
         return None, file_path
 
     def _callee(
@@ -1173,9 +1176,10 @@ class _ClassResolver:
                     order.append(bid)
         # ``self.options`` where ``options`` is a ``@property`` (or cached_property) with a return type
         prop = self.graph.get_node(self.lookup(class_id, attr) or "")
-        if prop is not None and (prop.metadata or {}).get("return_type") and any(
+        ret = (prop.metadata or {}).get("return_type") if prop is not None else None
+        if prop is not None and ret and any(
                 d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in ("property", "cached_property") for d in prop.decorators or ()):
-            return ["annotation", prop.metadata["return_type"]], prop.file_path
+            return ["annotation", ret], prop.file_path
         return None, class_id.rsplit(":", 2)[0]
 
     def attr_type(self, class_id: str, attr: str, depth: int = 0) -> str | None:
@@ -1405,7 +1409,7 @@ def _except_binding(node: Any, name: bytes) -> tuple[str, str] | None:
         if cur.type == "except_clause":
             pattern = next((c for c in cur.named_children if c.type == "as_pattern"), None)
             alias = pattern.child_by_field_name("alias") if pattern is not None else None
-            if alias is not None and alias.named_children and alias.named_children[0].text == name:
+            if pattern is not None and alias is not None and alias.named_children and alias.named_children[0].text == name:
                 value = pattern.named_children[0]
                 if value.type in ("identifier", "attribute"):
                     return ("annotation", value.text.decode("utf-8", errors="replace"))

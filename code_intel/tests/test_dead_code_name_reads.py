@@ -179,13 +179,7 @@ def test_a_private_constant_is_a_dead_code_candidate(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,
         {
-            "shop/limits.py": (
-                "_MAX_ITEMS = 50\n"
-                "_UNUSED_LIMIT = 9\n"
-                "\n\n"
-                "def banner(count):\n"
-                "    return f\"{count} of {_MAX_ITEMS}\"\n"
-            ),
+            "shop/limits.py": ('_MAX_ITEMS = 50\n_UNUSED_LIMIT = 9\n\n\ndef banner(count):\n    return f"{count} of {_MAX_ITEMS}"\n'),
             "shop/app.py": "from shop.limits import banner\n\n\nif __name__ == '__main__':\n    banner(1)\n",
         },
     )
