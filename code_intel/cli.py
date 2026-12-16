@@ -10,7 +10,6 @@ Provides subcommands:
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import logging
@@ -83,7 +82,6 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"
 DEFAULT_PORT = 8765
 
 # Incremental build thresholds (Phase 46)
-INCREMENTAL_EDGE_DELTA_THRESHOLD = 100  # D-18: re-run global stages above this
 INCREMENTAL_FILE_PCT_THRESHOLD = 0.30  # D-13: >30% files -> full rebuild
 INCREMENTAL_COMMIT_THRESHOLD = 100  # D-14: >100 commits -> full rebuild
 INCREMENTAL_CASCADE_CAP = 500  # D-05: >500 cascade files -> full rebuild
@@ -399,10 +397,6 @@ def _try_incremental_build(
         f"(BE={be_changes.total_count}, FE={fe_changes.total_count})"
     )
 
-    # Step 9: Save old graph for later diff
-    stage("snapshot")
-    old_graph = copy.deepcopy(graph)
-
     # Definition names the previous build saw in changed files (for the name-keyed cascade).
     stage("cascade")
     old_def_names = graph_definition_names(graph, be_changed_paths)
@@ -534,22 +528,22 @@ def _try_incremental_build(
         graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
         graph = detect_coupling(graph, repo_path)
 
-    # Step 18: Preliminary edge delta for smart-skip decision
-    stage("delta")
-    prelim_delta = graph.diff(old_graph, changed_files=all_changed_paths)
-    _log(f"Edge delta: {prelim_delta.edge_delta_count}, entry point changed: {prelim_delta.entry_point_changed}")
-
-    # Step 19: Smart-skip global stages (D-18)
-    if prelim_delta.edge_delta_count > INCREMENTAL_EDGE_DELTA_THRESHOLD or prelim_delta.entry_point_changed:
-        _log("Running graph-global stages (edge delta exceeds threshold or entry points changed)...")
+    # Step 18-19: Layer 2 (communities, processes, dead code) is recomputed from the final
+    # Layer-1 graph exactly as a full build computes it, whenever anything changed. The old
+    # smart-skip (edge delta <= 100) kept communities whose members had moved, lost
+    # memberships of re-parsed symbols, and left dead-code marks stale until a full build.
+    # It costs about 3 s on a 50k-node graph.
+    if total_changed > 0:
+        _log("Recomputing graph-global stages (communities, processes, dead code)...")
+        graph.clear_layer2()
+        graph.normalize_for_storage()  # Layer 2 sees the stored graph (no duplicate/dangling edges)
+        graph.canonicalize_order()
         stage("communities")
         graph = detect_communities(graph, repo_path)
         stage("processes")
         graph = detect_processes(graph, repo_path)
         stage("dead_code")
         graph = detect_dead_code(graph, repo_path)
-    else:
-        _log("Skipping graph-global stages (edge delta below threshold)")
     # Removing changed symbols' MEMBER_OF / STEP_IN_PROCESS edges can leave empty
     # Community / Process nodes whichever branch ran above.
     orphan_c, orphan_p = graph.remove_orphan_layer2_nodes()
@@ -798,6 +792,8 @@ def build(
     graph = analyze_types(graph, symbol_table, repo_path)
 
     _log("Detecting communities...")
+    graph.normalize_for_storage()  # Layer 2 sees the stored graph (no duplicate/dangling edges)
+    graph.canonicalize_order()  # same Leiden input as an incremental build of the same content
     stage("communities")
     graph = detect_communities(graph, repo_path)
 

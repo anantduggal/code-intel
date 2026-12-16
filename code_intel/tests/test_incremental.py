@@ -982,93 +982,51 @@ class TestCrossRepoStageSkip:
 # ---------------------------------------------------------------------------
 
 
-class TestSmartSkip:
-    """Test D-18: graph-global stages skip when edge_delta <= 100."""
+class TestGlobalStagesRecomputed:
+    """Layer 2 (communities, processes, dead code) is recomputed whenever files changed.
 
-    def test_small_delta_skips_global_stages(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Small delta (edge_delta_count=5, no entry point change): global stages skipped."""
+    Replaces TestSmartSkip (D-18). Its threshold (edge delta <= 100 skips Layer 2) left
+    memberships, processes and dead-code marks stale until the next full build; the
+    incremental == full differential test showed it as the layer2_membership_lost class.
+    """
+
+    @pytest.mark.parametrize(
+        ("be_changes", "expect"),
+        [(ChangedFileSet(modified=["a.py"]), True), (ChangedFileSet(), False)],
+        ids=["files-changed", "nothing-changed"],
+    )
+    def test_global_stages_run_iff_files_changed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, be_changes: ChangedFileSet, expect: bool
+    ) -> None:
         from code_intel.cli import _try_incremental_build
-        from code_intel.models import GraphDelta
 
         g = KnowledgeGraph()
+        for i in range(10):
+            g.add_node(_make_node(f"f{i}.py:f{i}.py:File", name=f"f{i}.py", kind=NodeKind.FILE, file_path=f"f{i}.py"))
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
 
-        tracker = _setup_incremental_env(tmp_path, monkeypatch, graph=g)
-
-        # Mock diff() to return small delta
-        monkeypatch.setattr(
-            "code_intel.graph.KnowledgeGraph.diff",
-            lambda self, old, **kwargs: GraphDelta(
-                added_nodes=[], removed_node_ids=[], modified_nodes=[],
-                added_edges=[], removed_edge_keys=[], edge_delta_count=5,
-                entry_point_changed=False,
-            ),
-        )
+        tracker = _setup_incremental_env(tmp_path, monkeypatch, be_changes=be_changes, graph=g)
 
         result = _try_incremental_build(
             repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
             frontend_root=None, verbose=False, _log=lambda msg: None,
         )
         assert result is True
-        assert tracker["detect_communities"]["called"] is False
-        assert tracker["detect_processes"]["called"] is False
-        assert tracker["detect_dead_code"]["called"] is False
+        assert tracker["detect_communities"]["called"] is expect
+        assert tracker["detect_processes"]["called"] is expect
+        assert tracker["detect_dead_code"]["called"] is expect
 
-    def test_large_delta_runs_global_stages(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Large delta (edge_delta_count=200): global stages run."""
-        from code_intel.cli import _try_incremental_build
-        from code_intel.models import GraphDelta
-
+    def test_clear_layer2_removes_derived_state(self) -> None:
         g = KnowledgeGraph()
-        g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
-
-        tracker = _setup_incremental_env(tmp_path, monkeypatch, graph=g)
-
-        monkeypatch.setattr(
-            "code_intel.graph.KnowledgeGraph.diff",
-            lambda self, old, **kwargs: GraphDelta(
-                added_nodes=[], removed_node_ids=[], modified_nodes=[],
-                added_edges=[], removed_edge_keys=[], edge_delta_count=200,
-                entry_point_changed=False,
-            ),
-        )
-
-        result = _try_incremental_build(
-            repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
-            frontend_root=None, verbose=False, _log=lambda msg: None,
-        )
-        assert result is True
-        assert tracker["detect_communities"]["called"] is True
-        assert tracker["detect_processes"]["called"] is True
-        assert tracker["detect_dead_code"]["called"] is True
-
-    def test_entry_point_change_runs_global_stages(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """entry_point_changed=True overrides low edge_delta."""
-        from code_intel.cli import _try_incremental_build
-        from code_intel.models import GraphDelta
-
-        g = KnowledgeGraph()
-        g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
-
-        tracker = _setup_incremental_env(tmp_path, monkeypatch, graph=g)
-
-        monkeypatch.setattr(
-            "code_intel.graph.KnowledgeGraph.diff",
-            lambda self, old, **kwargs: GraphDelta(
-                added_nodes=[], removed_node_ids=[], modified_nodes=[],
-                added_edges=[], removed_edge_keys=[], edge_delta_count=5,
-                entry_point_changed=True,
-            ),
-        )
-
-        result = _try_incremental_build(
-            repo_path=tmp_path, db_path=tmp_path / "graph.db", output_dir=tmp_path,
-            frontend_root=None, verbose=False, _log=lambda msg: None,
-        )
-        assert result is True
-        assert tracker["detect_communities"]["called"] is True
-        assert tracker["detect_processes"]["called"] is True
-        assert tracker["detect_dead_code"]["called"] is True
+        g.add_node(_make_node("a.py:f:Function", name="f", kind=NodeKind.FUNCTION, file_path="a.py"))
+        g.get_node("a.py:f:Function").metadata = {"dead_status": "dead", "alive_reason": "x", "is_pydantic": False}
+        g.add_node(_make_node("community:0:Community", name="cart", kind=NodeKind.COMMUNITY, file_path=""))
+        g.add_node(_make_node("process:p:Process", name="p", kind=NodeKind.PROCESS, file_path=""))
+        g.add_edge(Edge("a.py:f:Function", "community:0:Community", EdgeType.MEMBER_OF))
+        g.add_edge(Edge("a.py:f:Function", "process:p:Process", EdgeType.STEP_IN_PROCESS))
+        assert g.clear_layer2() == (2, 2)
+        assert g.node_count == 1 and g.edge_count == 0
+        assert g.get_node("a.py:f:Function").metadata == {"is_pydantic": False}
 
 
 # ---------------------------------------------------------------------------

@@ -125,6 +125,42 @@ class KnowledgeGraph:
                 community_members.setdefault(edge.target_id, set()).add(edge.source_id)
         return {cid: frozenset(members) for cid, members in community_members.items()}
 
+    def canonicalize_order(self) -> None:
+        """Sort nodes by ID and edges by their full key.
+
+        Order-sensitive stages (Leiden's vertex order, first-on-ties choices) then
+        see the same input for the same graph content, whether the graph came from
+        a full build or from an incremental one that appended re-resolved edges.
+        """
+        self._nodes = dict(sorted(self._nodes.items()))
+        self._edges.sort(key=lambda e: (
+            e.source_id, e.target_id, e.type.value, -float(e.confidence),
+            json.dumps(e.metadata or {}, sort_keys=True, default=str),
+        ))
+
+    def clear_layer2(self) -> tuple[int, int]:
+        """Remove what global analysis derived, so it can be recomputed from scratch.
+
+        Community and Process nodes, MEMBER_OF and STEP_IN_PROCESS edges, and the
+        dead-code marks in node metadata (``dead_*``, ``alive_*``).
+
+        Returns:
+            (Layer-2 nodes removed, Layer-2 edges removed)
+        """
+        layer2_kinds = (NodeKind.COMMUNITY, NodeKind.PROCESS)
+        layer2_edges = (EdgeType.MEMBER_OF, EdgeType.STEP_IN_PROCESS)
+        gone = {nid for nid, n in self._nodes.items() if n.kind in layer2_kinds}
+        for nid in gone:
+            del self._nodes[nid]
+        before = len(self._edges)
+        self._edges = [e for e in self._edges
+                       if e.type not in layer2_edges and e.source_id not in gone and e.target_id not in gone]
+        for n in self._nodes.values():
+            if n.metadata:
+                for key in [k for k in n.metadata if k.startswith(("dead_", "alive_"))]:
+                    del n.metadata[key]
+        return len(gone), before - len(self._edges)
+
     def normalize_for_storage(self) -> tuple[int, int, int]:
         """Make the graph exactly what the database stores.
 

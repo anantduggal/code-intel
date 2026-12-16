@@ -196,12 +196,10 @@ def test_coupling_matches_full(replay: list[StepResult]) -> None:
     assert bad == []
 
 
-@pytest.mark.xfail(strict=True, reason="incremental drops MEMBER_OF for changed symbols and skips Layer 2")
 def test_layer2_membership_lost(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "layer2_membership_lost")
 
 
-@pytest.mark.xfail(strict=True, reason="end state: incremental == full on Layer 1, zero invariant violations")
 def test_incremental_equals_full(replay: list[StepResult]) -> None:
     for step in replay:
         assert step.diff.empty, (step.name, step.diff.summary())
@@ -246,6 +244,5 @@ def test_search_index_has_no_ghosts(replay) -> None:
     assert ghosts == []
 
 
-@pytest.mark.xfail(strict=True, reason="layer2_membership_lost: communities are not re-detected on small deltas")
 def test_search_index_layer2_matches_full(replay) -> None:
     assert _search_drift(replay, _is_layer2_id) == []
