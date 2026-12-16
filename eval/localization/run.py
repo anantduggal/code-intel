@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -39,6 +40,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import metrics
 
 TOP_K = 100
+#: The metrics of a task whose code could not be checked out or built: a miss everywhere, never left out
+BUILD_FAILED: dict[str, float | None] = dict.fromkeys(metrics.task_metrics({level: [None] for level in metrics.LEVELS}), 0.0)
 _REPORT = ("file@1", "file@5", "module@10", "func@1", "func@5", "func@10", "func_all@10", "func_mrr")
 
 
@@ -58,14 +61,26 @@ def _git(*args: str | Path) -> None:
 
 
 def checkout_and_build(repos: Path, work: Path, repo: str, sha: str) -> tuple[Path, Path]:
-    """(index dir, source root) of ``repo`` at ``sha``: a detached worktree built once with ``code-intel build``."""
+    """(index dir, source root) of ``repo`` at ``sha``: a detached worktree built once with ``code-intel build``.
+
+    The graph database is deleted after the build. Scoring reads only the search indexes (and graph.pickle for a
+    rebuild), and the database is the largest artifact: 47 of 128 MB on a Django build, which adds up over hundreds of
+    base commits."""
     src = work / sha / "src"
     db = src / ".code-intel" / "graph.db"
     if not (src / ".code-intel" / "symbols.json").exists():
         if not src.exists():
             _git("-C", repos / repo.replace("/", "__"), "worktree", "add", "--detach", src, sha)
         cmd = [sys.executable, "-m", "code_intel.cli", "build", "--repo", str(src), "--db", str(db)]
-        subprocess.run(cmd, check=True, capture_output=True)
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        # search_manifest.json is the build's last search artifact. A crash after it, at interpreter exit (seen as
+        # SIGSEGV with tqdm installed beside bm25s), leaves a complete index: say so and use it.
+        if done.returncode and not (db.parent / "search_manifest.json").exists():
+            raise subprocess.CalledProcessError(done.returncode, cmd, done.stdout, done.stderr)
+        if done.returncode:
+            print(f"{sha}: build exited {done.returncode} after writing its indexes; using them", file=sys.stderr)
+        for leftover in db.parent.glob("graph.db*"):
+            shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
     return db.parent, src
 
 
@@ -142,10 +157,15 @@ def run_tasks(args: argparse.Namespace, tasks: list[dict[str, Any]], sets: dict[
     results: dict[str, TaskResult] = {}
     for task in tasks:
         sha = task["base_commit"]
-        if args.graphs is not None:
-            index_dir, src = index_from_graph(args.graphs, args.sources, args.work, sha, args.rebuild)
-        else:
-            index_dir, src = checkout_and_build(args.repos, args.work, task["repo"], sha)
+        try:
+            if args.graphs is not None:
+                index_dir, src = index_from_graph(args.graphs, args.sources, args.work, sha, args.rebuild)
+            else:
+                index_dir, src = checkout_and_build(args.repos, args.work, task["repo"], sha)
+        except subprocess.CalledProcessError as exc:  # no checkout or no build: a miss at every level, counted
+            print(f"{task['instance_id']}: {exc.cmd[:3]} failed: {exc.stderr!r:.300}", file=sys.stderr)
+            results[task["instance_id"]] = TaskResult("build failed", metrics.Gold(), {}, BUILD_FAILED, [], 0.0)
+            continue
         gold, source = task_gold(task, index_dir)
         engine = load_search_engine(index_dir, src)
         for name, value in sets.items():
