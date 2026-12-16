@@ -150,6 +150,40 @@ def _jedi_sites(src: Path, files: list[str]) -> list[dict]:
     return out
 
 
+def _source_scopes(src: Path, rel: str) -> list[tuple[int, int, str]]:
+    """(start, end, node id) of every def and class in the file as the source nests them: ``outer.inner`` for a
+    def in a def, ``Cls.m`` for a method; the id the graph would give it if it extracted every scope."""
+    try:
+        tree = Parser(PY).parse((src / rel).read_bytes())
+    except OSError:
+        return []
+    out: list[tuple[int, int, str]] = []
+    stack = [(tree.root_node, "", False)]  # (node, enclosing qualified name, directly in a class body)
+    while stack:
+        node, qual, in_class = stack.pop()
+        if node.type in ("function_definition", "class_definition"):
+            name = node.child_by_field_name("name")
+            if name is not None:
+                q = f"{qual}.{name.text.decode()}" if qual else name.text.decode()
+                kind = "Class" if node.type == "class_definition" else ("Method" if in_class else "Function")
+                out.append((node.start_point[0] + 1, node.end_point[0] + 1, f"{rel}:{q}:{kind}"))
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    stack.extend((c, q, node.type == "class_definition") for c in body.children)
+                continue
+        for c in node.children:  # a decorator wrapper keeps "directly in a class body"; any other statement ends it
+            stack.append((c, qual, in_class and node.type == "decorated_definition"))
+    return out
+
+
+def _innermost(scopes: list[tuple[int, int, str]], rel: str, line: int) -> str:
+    best = None
+    for start, end, nid in scopes:
+        if start <= line <= end and (best is None or start >= best[0]):
+            best = (start, nid)
+    return best[1] if best else f"{rel}:{Path(rel).name}:File"
+
+
 def _upstream(up: dict[str, set[str]], target: str, depth: int) -> set[str]:
     seen: set[str] = set()
     frontier = {target}
@@ -162,6 +196,26 @@ def _upstream(up: dict[str, set[str]], target: str, depth: int) -> set[str]:
                     nxt.add(y)
         frontier = nxt
     return seen
+
+
+def _impact(pairs, up_g: dict[str, set[str]], depth: int) -> tuple[int, int, int, int, int, int]:
+    up_j: dict[str, set[str]] = defaultdict(set)
+    for caller, target in pairs:
+        up_j[target].add(caller)
+    test_node = lambda nid: _is_test_path(nid.split(":", 1)[0])  # noqa: E731
+    n = tot = got = complete = t_tot = t_got = 0
+    for target in sorted(up_j):
+        if test_node(target):
+            continue
+        want, have = _upstream(up_j, target, depth), _upstream(up_g, target, depth)
+        n += 1
+        tot += len(want)
+        got += len(want & have)
+        complete += want <= have
+        tests = {x for x in want if test_node(x)}
+        t_tot += len(tests)
+        t_got += len(tests & have)
+    return got, tot, complete, n, t_got, t_tot
 
 
 def main() -> None:
@@ -187,18 +241,31 @@ def main() -> None:
                 f.writelines(json.dumps(r) + "\n" for r in sites)
             os.replace(tmp, args.sites)
 
-    # Truth (caller, callee) pairs; test call sites feed impact (affected tests) always, call-site recall on request
+    # Truth (caller, callee) pairs; test call sites feed impact (affected tests) always, call-site recall on request.
+    # The caller is the innermost def in the SOURCE (``outer.inner`` for a nested def), so a graph that credits a
+    # nested def's calls to the outer def misses them. ``lenient`` takes the innermost symbol the graph extracted,
+    # as runs before 2026-12-16 01:45 did.
     truth: dict[tuple[str, str], tuple[str, str, bool]] = {}
+    lenient: dict[tuple[str, str], bool] = {}
+    nested_sites: set[tuple[str, str]] = set()
+    scopes: dict[str, list[tuple[int, int, str]]] = {}
     for r in sites:
         rel, line = r["file"], r["line"]
         target = next((t for drel, dline, name in r["defs"]
                        if (t := _definition_id(by_file.get(drel, ()), dline, name))), None)
         if target is None or rel not in by_file:
             continue
-        caller = _enclosing(by_file[rel], rel, line)
+        if rel not in scopes:
+            scopes[rel] = _source_scopes(src, rel)
+        caller = _innermost(scopes[rel], rel, line)
+        loose = _enclosing(by_file[rel], rel, line)
+        if loose != target:
+            lenient.setdefault((loose, target), _is_test_path(rel))
         if caller == target:
             continue  # recursion: the graph records no self-edge
         truth.setdefault((caller, target), (f"{rel}:{line}", r["shape"], _is_test_path(rel)))
+        if caller.count(".") > loose.count(".") and caller != loose:
+            nested_sites.add((caller, target))
 
     graded = {k: v for k, v in truth.items() if args.include_tests or not v[2]}
     hit = {k for k in graded if k in edges}
@@ -209,30 +276,23 @@ def main() -> None:
           f"missed {len(graded) - len(hit)}")
     for shape, n in by_shape.most_common():
         print(f"    {shape:10s} {hit_shape[shape]:5d}/{n:<5d} {hit_shape[shape] / n:.3f}")
+    nest = {k for k in nested_sites if k in graded}
+    print(f"    {'in nested':10s} {len(nest & hit):5d}/{len(nest):<5d} (callers the graph does not extract: nested defs, "
+          f"defs under if/try, classes in defs)")
+    loose_graded = {k for k, t in lenient.items() if args.include_tests or not t}
+    print(f"  lenient (caller = innermost extracted symbol): {len(loose_graded & edges)}/{len(loose_graded)} = "
+          f"{len(loose_graded & edges) / max(len(loose_graded), 1):.3f}")
 
     # Impact recall: each called non-test definition's upstream set (depth D) in Jedi's call graph vs the graph's
-    up_j: dict[str, set[str]] = defaultdict(set)
-    for caller, target in truth:
-        up_j[target].add(caller)
     up_g: dict[str, set[str]] = defaultdict(set)
     for a, b in edges:
         if a != b:
             up_g[b].add(a)
-    test_node = lambda nid: _is_test_path(nid.split(":", 1)[0])  # noqa: E731
-    n = tot = got = complete = t_tot = t_got = 0
-    for target in sorted(up_j):
-        if test_node(target):
-            continue
-        want, have = _upstream(up_j, target, args.depth), _upstream(up_g, target, args.depth)
-        n += 1
-        tot += len(want)
-        got += len(want & have)
-        complete += want <= have
-        tests = {x for x in want if test_node(x)}
-        t_tot += len(tests)
-        t_got += len(tests & have)
-    print(f"  impact recall (depth {args.depth}, micro) {got}/{tot} = {got / max(tot, 1):.3f}; targets with complete "
-          f"upstream {complete}/{n} = {complete / max(n, 1):.3f}; affected tests {t_got}/{t_tot} = {t_got / max(t_tot, 1):.3f}")
+    for label, pairs in (("impact recall", truth), ("lenient impact", lenient)):
+        got, tot, complete, n, t_got, t_tot = _impact(pairs, up_g, args.depth)
+        print(f"  {label} (depth {args.depth}, micro) {got}/{tot} = {got / max(tot, 1):.3f}; targets with complete "
+              f"upstream {complete}/{n} = {complete / max(n, 1):.3f}; affected tests {t_got}/{t_tot} = "
+              f"{t_got / max(t_tot, 1):.3f}")
     if args.misses:
         with open(args.misses, "w", encoding="utf-8") as f:
             f.write("caller\tcallee\tsite\tshape\n")
