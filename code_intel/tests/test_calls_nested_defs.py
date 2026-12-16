@@ -102,6 +102,26 @@ def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path) 
     assert affected[OUTER]["depth"] == 2 and affected[OUTER]["via"] == "DEFINES"
 
 
+def test_served_impact_follows_a_nested_def_like_the_database(tmp_path: Path) -> None:
+    """The in-memory snapshot the MCP server answers from applies the same nested-def rule as the Kuzu query."""
+    from code_intel.db import KuzuAdapter
+    from code_intel.mcp.serving import ServingGraph
+    from code_intel.mcp.tools.impact import _batch_bfs, format_impact
+    from code_intel.mcp.tools.impact_answer import format_impact_answer
+
+    g = _graph(tmp_path / "repo")
+    with KuzuAdapter(tmp_path / "served.db") as db:
+        db.init_db()
+        db.bulk_load(g)
+        snap = ServingGraph(db)
+        served = {s["id"]: s for syms in _batch_bfs(snap, "shop/cart.py:format_receipt:Function", 3).values()
+                  for s in syms}
+        assert served[OUTER]["via"] == "DEFINES" and served[OUTER]["depth"] == 2
+        for sid in ("shop/cart.py:format_receipt:Function", "shop/cart.py:add_item:Function", TOOL, RETRY, ONCE):
+            assert format_impact_answer(sid, snap, 3) == format_impact_answer(sid, db, 3), sid
+            assert format_impact(sid, snap, 3, "") == format_impact(sid, db, 3, ""), sid
+
+
 def test_defs_under_except_star_and_module_loops_are_module_functions(tmp_path: Path) -> None:
     g = build_python_graph(tmp_path, {"shop/compat.py": (
         "try:\n"
