@@ -6,6 +6,8 @@ grouping, staleness headers, and context-aware next-step hints.
 
 from __future__ import annotations
 
+import re
+
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import query_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType, filter_results_by_scope
@@ -41,7 +43,7 @@ def _format_single_result(result: SearchResult) -> str:
     ref = format_symbol_ref(name, file_path, None)
     kind_label = f" ({kind})" if kind else ""
     snippet = result.text_snippet[:_SNIPPET_MAX].replace("\n", " ").strip()
-    lines = [f"- **{ref}**{kind_label}{_match_tag(result)} (score: {result.score:.3f})"]
+    lines = [f"- **{ref}**{kind_label}{_match_tag(result)} (score: {result.score:.3f}){_matched(result)}"]
     if snippet:
         lines.append(f"  {snippet}")
     return "\n".join(lines)
@@ -52,7 +54,7 @@ def _format_compact_result(result: SearchResult, rank: int, show_rank_detail: bo
     file_path, name, kind = _parse_node_id(result.node_id)
     kind_label = f" ({kind})" if kind else ""
     ref = format_symbol_ref(name, file_path, None)
-    line = f"{rank}. {ref}{kind_label}{_match_tag(result)} -- score: {result.score:.3f}"
+    line = f"{rank}. {ref}{kind_label}{_match_tag(result)} -- score: {result.score:.3f}{_matched(result)}"
     if show_rank_detail:
         line += f" {_format_rank_detail(result)}"
     return line
@@ -61,6 +63,21 @@ def _format_compact_result(result: SearchResult, rank: int, show_rank_detail: bo
 def _match_tag(result: SearchResult) -> str:
     """Mark results pinned because the query is exactly their name."""
     return " [exact name]" if "exact" in result.sources else ""
+
+
+def _matched(result: SearchResult) -> str:
+    """Which query terms the result contains (multi-term queries), so a weak hit reads as one."""
+    return f" -- matched: {', '.join(result.matched_terms)}" if result.matched_terms else ""
+
+
+def _no_results(query: str) -> str:
+    """Next steps when nothing matched: a literal grep, and the query as plain words."""
+    q = query.strip().replace("'", "")
+    words = " ".join(w for w in re.split(r"[\W_]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", q)) if w).lower()
+    lines = [f"No results for `{q}`: no symbol, index record or source line matches it.\n", "## Next Steps\n", f"- `grep -rn '{q}' .` to check the working tree"]
+    if words and words != q.lower():
+        lines.append(f"- query `{words}` to search for its words instead")
+    return "\n".join(lines)
 
 
 def _format_rank_detail(result: SearchResult) -> str:
@@ -89,6 +106,7 @@ def format_query_results(
     fallback: bool = False,
     scope: ScopeType = None,
     prefiltered: bool = False,
+    query: str | None = None,
 ) -> str:
     """Format query results as structured markdown.
 
@@ -108,6 +126,7 @@ def format_query_results(
         scope: Repo filter. When set, only results matching that repo are shown.
             When None, results spanning multiple repos are partitioned into sections.
         prefiltered: True when the search already applied ``scope`` before ranking (then no post-filter here).
+        query: The query, for concrete next steps when nothing matched.
 
     Returns:
         Markdown string ready to return from the MCP tool.
@@ -126,6 +145,9 @@ def format_query_results(
     count = len(results)
     if count == 0:
         parts.append("## Query Results\n")
+        if query:
+            parts.append(_no_results(query))
+            return "\n".join(parts)
         parts.append("No results found.\n")
         if include_hints:
             parts.append(query_hints(0, False, None))

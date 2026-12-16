@@ -16,7 +16,7 @@ import json
 import logging
 import os
 import shutil
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +76,28 @@ class BM25Index:
         if self._index_of is None:
             self._index_of = {d: i for i, d in enumerate(self.doc_ids)}
         return self._index_of.get(doc_id)
+
+    def has_term(self, token: str) -> bool:
+        """True when some document contains ``token`` (an already tokenized term)."""
+        return self._engine is not None and token in self._engine.vocab_dict
+
+    def terms_in(self, doc_ids: Sequence[str], tokens: Sequence[str]) -> dict[str, set[str]]:
+        """For each of ``doc_ids``, the subset of ``tokens`` its document contains."""
+        out: dict[str, set[str]] = {d: set() for d in doc_ids}
+        if self._engine is None:
+            return out
+        rows = {i: d for d in doc_ids if (i := self.index_of(d)) is not None}
+        if not rows:
+            return out
+        wanted = np.fromiter(rows, dtype=np.int64)
+        indices, indptr = self._engine.scores["indices"], self._engine.scores["indptr"]
+        for token in tokens:
+            tid = self._engine.vocab_dict.get(token)
+            if tid is None:
+                continue
+            for i in wanted[np.isin(wanted, indices[indptr[tid] : indptr[tid + 1]])]:
+                out[rows[int(i)]].add(token)
+        return out
 
     def mask(self, allowed: Collection[str]) -> np.ndarray:
         """Boolean mask over this index's documents for a set of allowed doc ids (for ``search(allow=...)``)."""

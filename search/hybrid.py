@@ -29,6 +29,8 @@ class SearchResult:
     text_snippet: str
     #: Which retrievers found this result: "exact" (pinned by exact name), "meta", "semantic", ...
     sources: tuple[str, ...] = ()
+    #: Query terms this result's records contain (set for multi-term queries), so weak hits are visible as such.
+    matched_terms: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------

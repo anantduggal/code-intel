@@ -20,9 +20,9 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +31,8 @@ from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.hybrid import FUSION_DEPTH, SearchResult, rrf_fuse
 from search.literal import LiteralIndex, looks_like_literal
-from search.symbols import SymbolIndex, load_symbol_index
+from search.symbols import SymbolIndex, load_symbol_index, normalize_name_query
+from search.tokenizer import tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,18 @@ _SNIPPET_CHARS = 200
 
 #: RRF weight of the literal list (measured: unweighted, the long BM25 lists still outvote an exact phrase match).
 LITERAL_WEIGHT = 2.0
+
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
+_COMPOUND = re.compile(r"[_.0-9]|[a-z][A-Z]")
+_WORDS = re.compile(r"\W+")
+#: Shortest identifier the zero-result rule applies to (short names are too often a fragment of something real).
+_MIN_UNKNOWN_IDENTIFIER = 6
+
+
+def looks_like_identifier(query: str) -> bool:
+    """One compound identifier -- snake_case, camelCase, dotted or with digits -- of at least 6 characters."""
+    q = normalize_name_query(query)
+    return len(q) >= _MIN_UNKNOWN_IDENTIFIER and bool(_IDENTIFIER.match(q)) and bool(_COMPOUND.search(q))
 
 
 @dataclass
@@ -109,6 +122,8 @@ class SearchEngine:
             raise ValueError(f"Unknown search mode: {mode!r}. Must be 'hybrid', 'bm25', or 'semantic'.")
         if mode in ("hybrid", "semantic") and self.semantic is None:
             raise ValueError(f"mode={mode!r} needs an embedding provider")
+        if mode != "semantic" and self.is_unknown_identifier(query):
+            return []
         depth = max(top_k, FUSION_DEPTH)
         flt = self._allowed(include_tests, kinds, scope)
         allowed, meta_mask, body_mask = flt if flt is not None else (None, None, None)
@@ -162,7 +177,38 @@ class SearchEngine:
                     sources=sources,
                 )
             )
+        if mode != "semantic":
+            results = self._with_matched_terms(query, results)
         return results
+
+    def is_unknown_identifier(self, query: str) -> bool:
+        """True for a compound identifier that nothing in the index or the source contains.
+
+        Such a query (a misremembered or invented name) used to come back with ten confident results that merely
+        share a word with it.  Checked: an exact-name pin, every word of it as a whole token in the metadata or
+        body index, and (when available) a verbatim occurrence in the source.
+        """
+        if not looks_like_identifier(query):
+            return False
+        q = normalize_name_query(query)
+        if self.symbols is not None and self.symbols.exact(q):
+            return False
+        words = [w.lower() for w in _WORDS.split(q) if w]
+        indexes = [i for i in (self.meta, self.body) if i is not None]
+        if all(any(i.has_term(w) for i in indexes) for w in words):
+            return False
+        return not (self.literal is not None and self.literal.search(q, top_k=1))
+
+    def _with_matched_terms(self, query: str, results: list[SearchResult]) -> list[SearchResult]:
+        terms = list(dict.fromkeys(tokenize(query)))
+        if len(terms) < 2 or not results:
+            return results
+        ids = [r.node_id for r in results]
+        found = self.meta.terms_in(ids, terms)
+        if self.body is not None:
+            for doc_id, hit in self.body.terms_in(ids, terms).items():
+                found[doc_id] |= hit
+        return [replace(r, matched_terms=tuple(t for t in terms if t in found[r.node_id])) for r in results]
 
 
 
