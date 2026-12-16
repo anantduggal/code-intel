@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -38,8 +39,13 @@ def commit_time(repo: Path, sha: str) -> float | None:
 
 
 def record_update(state_dir: Path, repo: Path, rev: str, sha: str, build_s: float, incremental: bool,
-                  published_at: float | None = None) -> dict[str, Any]:
-    """Append one update record (and trim the file to the newest ``KEEP_UPDATES``). Never raises on I/O errors."""
+                  published_at: float | None = None, update: bool = True) -> dict[str, Any]:
+    """Append one update record (and trim the file to the newest ``KEEP_UPDATES``). Never raises on I/O errors.
+
+    ``update`` is False for a bootstrap: the first graph of a state directory. Its lag is the age of the checkout
+    (a 6-day-old clone of pallets/click read "commit → queryable p50 559108.7 s"), not how fast changes land, so
+    the SLO percentiles leave it out; the record is kept for the history.
+    """
     published_at = time.time() if published_at is None else published_at
     ct = commit_time(repo, sha)
     record = {
@@ -50,6 +56,7 @@ def record_update(state_dir: Path, repo: Path, rev: str, sha: str, build_s: floa
         "lag_s": round(published_at - ct, 3) if ct is not None else None,
         "build_s": round(build_s, 3),
         "incremental": incremental,
+        "update": update,
     }
     path = Path(state_dir) / UPDATES_FILE
     with contextlib.suppress(OSError):
@@ -77,10 +84,14 @@ def read_updates(state_dir: Path, last: int | None = None) -> list[dict[str, Any
 
 
 def _quantile(values: list[float], q: float) -> float | None:
+    """Nearest-rank quantile: the smallest value with at least ``q`` of the values at or below it.
+
+    (``int(q * n)`` returned the maximum for p95 of 20 values and the larger of 2 values for p50.)
+    """
     if not values:
         return None
     s = sorted(values)
-    return s[min(len(s) - 1, int(q * len(s)))]
+    return s[max(0, math.ceil(q * len(s)) - 1)]
 
 
 def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str, Any]:
@@ -130,7 +141,7 @@ def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str,
     except OSError:
         status["building"] = None
 
-    updates = read_updates(state_dir, last=window)
+    updates = [u for u in read_updates(state_dir, last=window) if u.get("update", True)]  # bootstraps excluded
     lags = [u["lag_s"] for u in updates if isinstance(u.get("lag_s"), (int, float))]
     builds = [u["build_s"] for u in updates if isinstance(u.get("build_s"), (int, float))]
     status["updates"] = {
@@ -167,4 +178,6 @@ def format_status(s: dict[str, Any]) -> str:
     if u["count"]:
         lines.append(f"updates  last {u['count']}: commit → queryable p50 {secs(u['lag_p50_s'])}, p95 {secs(u['lag_p95_s'])}; "
                      f"build p50 {secs(u['build_p50_s'])}, p95 {secs(u['build_p95_s'])}")
+    else:
+        lines.append("updates  none since the first build (its lag is the checkout's age, so it is not counted)")
     return "\n".join(lines)
