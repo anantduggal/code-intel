@@ -158,7 +158,7 @@ def test_small_edit_preserves_incoming_edges_and_nullable_fields(tmp_path):
     new.add_node(Node("callee", "renamed", NodeKind.FUNCTION, "b.py", parameters="()", decorators=["test"]))
     new.add_node(Node("flag", "flag", NodeKind.FEATURE_FLAG, "b.py", metadata={"repo": "cross"}))
     new.add_edge(Edge("callee", "flag", EdgeType.CALLS, metadata={"line": 4}))
-    delta = SimpleNamespace(
+    delta: Any = SimpleNamespace(
         full=False, files_changed=(), nodes_delete=(), edges_delete=(),
         nodes_upsert=new.nodes()[1:], edges_upsert=new.edges()[1:],
     )
@@ -184,7 +184,7 @@ def test_single_file_upsert_never_scans_the_graph(tmp_path, monkeypatch):
         assert node is not None
         edited = replace(node, line_count=17)
         graph.add_node(edited)
-        delta = SimpleNamespace(
+        delta: Any = SimpleNamespace(
             full=False, files_changed=("0.py",), nodes_delete=(), edges_delete=(),
             nodes_upsert=(edited,), edges_upsert=(),
         )

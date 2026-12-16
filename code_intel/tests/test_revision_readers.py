@@ -137,6 +137,7 @@ _PICKLE_READERS = {
     "code_intel/synthesis/module_docs.py",
     "search/symbols.py",
     "eval/dogfood.py",
+    "eval/perf/storage_delta.py",  # resolves CURRENT once through eval.perf.bench.active_dir, then reads both files
 }
 
 
