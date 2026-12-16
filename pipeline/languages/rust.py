@@ -27,6 +27,7 @@ import logging
 import re
 import tomllib
 from collections import defaultdict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -46,6 +47,8 @@ SPEC = LanguageSpec(
 )
 
 _CFG_TEST = re.compile(r"cfg\s*\(\s*test\s*\)")
+_MACRO_USE = re.compile(r"macro_use\b")
+_MACRO_EXPORT = re.compile(r"macro_export\b")
 _TEST_ATTRS = re.compile(r"^(?:[\w:]+::)?(?:test|bench|rstest|test_case|quickcheck)\b")
 _SOURCE_CAP = 4000
 
@@ -145,6 +148,11 @@ class RustFile:
     mod_rs: bool = True
     orphan: bool = False
     is_test: bool = False
+
+
+def _any(test: Callable[[str], object], texts: Iterable[str]) -> bool:
+    """Whether ``test`` (a pattern's match, search or fullmatch) accepts one of ``texts``: an attribute or cfg check."""
+    return any(test(t) for t in texts)
 
 
 def _norm(s: str) -> str:
@@ -992,6 +1000,11 @@ class _Emitter:
         v = next((c for c in node.named_children if c.type == "visibility_modifier"), None)
         return self.t(v) if v is not None else ""
 
+    def _mark_public(self, decl, module: Module | None) -> None:
+        """`pub mod x`: a library's public API goes through the module (a dead-code root, rust_roots.py)."""
+        if module is not None and self._vis(decl) == "pub":
+            module.public = True
+
     def _add(self, *, kind: NodeKind, symbol: str, name: str, qual: str, decl, parent_id: str, is_test: bool,
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
         node_id = f"{self.rf.path}:{symbol}:{kind}"
@@ -1003,7 +1016,7 @@ class _Emitter:
         attrs, doc = self._leading(decl)
         cfgs = self._cfgs(decl)
         # `#[test]`, or `#[cfg(test)]` on the item itself (as on a module or an impl): test code, in the test build only
-        test = is_test or any(_TEST_ATTRS.match(a) for a in attrs) or any(_CFG_TEST.fullmatch(c) for c in cfgs)
+        test = is_test or _any(_TEST_ATTRS.match, attrs) or _any(_CFG_TEST.fullmatch, cfgs)
         if cfgs:
             meta = {**meta, "cfg": cfgs}
         anc = decl.parent
@@ -1102,7 +1115,7 @@ class _Emitter:
                              parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
             self.st.macro_defs.append((node.id, child.start_byte))
             module.items[name + "!"].append(item)
-            if any(re.match(r"macro_export\b", a) for a in (node.decorators or [])):  # lives at the crate root
+            if _any(_MACRO_EXPORT.match, node.decorators or []):  # lives at the crate root
                 root = module
                 while root.parent is not None:
                     root = root.parent
@@ -1110,17 +1123,15 @@ class _Emitter:
                     root.items[name + "!"].append(item)
         elif t == "mod_item" and name_node is not None:
             body = child.child_by_field_name("body")
-            declared = module.children.get(self.t(name_node)) if body is None and not in_fn else None
-            if declared is not None and self._vis(child) == "pub":  # `pub mod x;`: placed with the module tree
-                declared.public = True
             if body is not None and not in_fn:
                 name = self.t(name_node)
                 attrs, _doc = self._leading(child)
                 inner = self.p._inline_module(module, (name,))
-                inner.public = inner.public or self._vis(child) == "pub"
-                inner.macro_use = inner.macro_use or any(re.match(r"macro_use\b", a) for a in attrs)
-                test = is_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in attrs)
+                inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, attrs)
+                test = is_test or _any(_CFG_TEST.search, attrs)
                 self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
+            if not in_fn:  # `mod x;` was placed with the module tree; `mod x { .. }` just above
+                self._mark_public(child, module.children.get(self.t(name_node)))
         elif t == "impl_item":
             body = child.child_by_field_name("body")
             ty = child.child_by_field_name("type")
@@ -1133,7 +1144,7 @@ class _Emitter:
             self.st.impls.append((module, *paths))
             generics = self._generics(child)
             # `#[cfg(test)] impl X { .. }`: its members are test code, compiled only in the test build
-            is_test = is_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in self._leading(child)[0])
+            is_test = is_test or _any(_CFG_TEST.search, self._leading(child)[0])
             self._members(body, module, prefix=prefix, owner=self_type, trait=trait, parent_id=None, is_test=is_test,
                           trait_body=False, paths=paths, generics=generics, self_text=self.t(ty))
             if trait is not None and re.search(r"(?:^|\.)Deref$", trait):

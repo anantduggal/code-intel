@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
@@ -50,36 +52,49 @@ def _attribute_names(st: _RepoState) -> dict[str, dict[tuple[str | None, str], s
     out: dict[str, dict[tuple[str | None, str], str]] = {}
     for path in sorted(st.files):
         rf = st.files[path]
-        if rf.module is None:
-            continue
-        try:
-            src = rf.abs_path.read_bytes()
-        except OSError:
+        src = _read(rf.abs_path) if rf.module is not None else None
+        if rf.module is None or src is None:
             continue
         names = out.setdefault(rf.module.crate.root, {})
-        for m in _ATTR_START.finditer(src):
-            depth, j = 0, m.end() - 1
-            while j < len(src):  # the attribute's own brackets (string contents are not scanned for brackets)
-                c = src[j : j + 1]
-                if c == b'"':
-                    k = src.find(b'"', j + 1)
-                    j = k if k > 0 else len(src)
-                elif c == b"[":
-                    depth += 1
-                elif c == b"]":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                j += 1
-            body = src[m.end() : j]
-            if b"=" not in body:
-                continue
-            line = src.count(b"\n", 0, m.start()) + 1
-            for pm in _ATTR_PATH.finditer(body):
-                segs = [x.strip() for x in pm.group(1).decode(errors="replace").split("::")]
-                if segs[-1] not in ("true", "false"):
-                    names.setdefault((segs[-2] if len(segs) > 1 else None, segs[-1]), f"{rf.rel}:{line}")
+        for key, line in _named_paths(src):
+            names.setdefault(key, f"{rf.rel}:{line}")
     return out
+
+
+def _read(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _named_paths(src: bytes):
+    """((qualifier or None, name), line) for each `name = path` / `name = "path"` argument of each attribute."""
+    for m in _ATTR_START.finditer(src):
+        body = src[m.end() : _attribute_end(src, m.end() - 1)]
+        if b"=" not in body:
+            continue
+        line = src.count(b"\n", 0, m.start()) + 1
+        for pm in _ATTR_PATH.finditer(body):
+            segs = [x.strip() for x in pm.group(1).decode(errors="replace").split("::")]
+            if segs[-1] not in ("true", "false"):
+                yield (segs[-2] if len(segs) > 1 else None, segs[-1]), line
+
+
+def _attribute_end(src: bytes, open_bracket: int) -> int:
+    """The offset of the `]` that closes the attribute's `[` (string contents are not scanned for brackets)."""
+    depth, j = 0, open_bracket
+    while j < len(src):
+        c = src[j : j + 1]
+        if c == b'"':
+            k = src.find(b'"', j + 1)
+            j = k if k > 0 else len(src)
+        else:
+            depth += {b"[": 1, b"]": -1}.get(c, 0)
+            if depth == 0 and c == b"]":
+                return j
+        j += 1
+    return j
 
 
 def _modules(st: _RepoState) -> list[Module]:
@@ -94,6 +109,101 @@ def _modules(st: _RepoState) -> list[Module]:
     return out
 
 
+class _PublicReach:
+    """What a library crate exposes, at rustc's "reachable" level (see `public_reach`)."""
+
+    def __init__(self, st: _RepoState, graph) -> None:
+        self.st, self.graph = st, graph
+        self.modules = _modules(st)
+        self.reach: set[int] = set()  # modules nameable from outside the crate
+        self.items: set[int] = set()  # items re-exported one by one
+
+    def is_pub(self, item: Item) -> bool:
+        """Whether the item's node is declared `pub` (restricted visibilities are not)."""
+        node = self.graph.get_node(item.node_id) if item.node_id else None
+        return node is not None and (node.metadata or {}).get("visibility") == "pub"
+
+    def nameable(self) -> None:
+        """Modules reached through `pub mod` from a crate root, and what their `pub use`s re-export, to a fixed point."""
+        while self._reach_modules() | self._reach_uses():
+            pass
+
+    def _reach_modules(self) -> bool:
+        added = False
+        for m in self.modules:
+            if id(m) not in self.reach and m.crate.kind == "lib" and (m.parent is None or (m.public and id(m.parent) in self.reach)):
+                self.reach.add(id(m))
+                added = True
+        return added
+
+    def _reach_uses(self) -> bool:
+        added = False
+        for m in self.modules:
+            for use in m.uses if id(m) in self.reach else ():
+                added |= self._reach_use(use)
+        return added
+
+    def _reach_use(self, use) -> bool:
+        if not use.public or use.target is None:
+            return False
+        kind, target = use.target
+        if kind == "module" and id(target) not in self.reach:
+            self.reach.add(id(target))
+            return True
+        if kind == "item" and id(target) not in self.items and self.is_pub(target):
+            self.items.add(id(target))
+            return True
+        return False
+
+    def exposed(self) -> set[int]:
+        """The nameable `pub` items, and every `pub` type named in their signatures, fields and members."""
+        types = self._lib_types()
+        exposed = {id(i): i for i in self.st.items.values() if self._nameable(i)}
+        work = list(exposed.values())
+        while work:
+            item = work.pop()
+            for name in self._type_words(item):
+                for found in types[item.module.crate.root].get(name, ()):
+                    if id(found) not in exposed and self.is_pub(found):
+                        exposed[id(found)] = found
+                        work.append(found)
+        return set(exposed)
+
+    def _lib_types(self) -> dict[str, dict[str, list[Item]]]:
+        """Per library crate root: type name -> the types of that name."""
+        types: dict[str, dict[str, list[Item]]] = defaultdict(lambda: defaultdict(list))
+        for item in self.st.items.values():
+            if item.kind in _TYPE_KINDS and item.module.crate.kind == "lib":
+                types[item.module.crate.root][item.name].append(item)
+        return types
+
+    def _nameable(self, item: Item) -> bool:
+        return item.module.crate.kind == "lib" and self.is_pub(item) and (id(item) in self.items or id(item.module) in self.reach)
+
+    def _type_words(self, item: Item) -> set[str]:
+        """The words of the types in an item's signature, fields, variants and supertraits, and in the signatures of
+        the members callers outside see (a trait's, a trait impl's, and `pub` ones)."""
+        texts = _type_texts(item) + [t for m in self._seen_members(item) for t in (m.ret, *(t for _n, t in m.params))]
+        return {w for t in texts if t for w in _WORD.findall(t)}
+
+    def _seen_members(self, item: Item) -> list[Item]:
+        """The members callers outside see: all of a trait's, a trait impl's, and `pub` ones."""
+        members = (m for group in item.members.values() for m in group)
+        return [m for m in members if item.kind == "trait" or m.trait is not None or self.is_pub(m)]
+
+
+def _type_texts(item: Item) -> list[str | None]:
+    """The type texts of an item's own signature, alias, fields, variants and supertraits."""
+    return [
+        item.ret,
+        item.alias_of,
+        *(t for _n, t in item.params),
+        *item.fields.values(),
+        *(t for fields in item.variants.values() for t in fields.values()),
+        *item.supertraits,
+    ]
+
+
 def _public_reach(st: _RepoState, graph) -> set[int]:
     """ids of the items a library crate exposes, as rustc's "reachable" level counts them:
     - nameable from outside: `pub`, in a module reached through `pub mod` from the crate root, or re-exported by a
@@ -101,63 +211,9 @@ def _public_reach(st: _RepoState, graph) -> set[int]:
     - a `pub` type of the crate named in the signature or fields of an exposed item, or of an exposed type's
       members. mini-redis never re-exports `BlockingSubscriber`, but `BlockingClient::subscribe` returns one, so
       its `pub` methods are public API. Names are matched without paths: a clash only adds roots."""
-
-    def is_pub(item: Item) -> bool:
-        node = graph.get_node(item.node_id) if item.node_id else None
-        return node is not None and (node.metadata or {}).get("visibility") == "pub"
-
-    modules = _modules(st)
-    reach: set[int] = set()
-    items: set[int] = set()
-    changed = True
-    while changed:
-        changed = False
-        for m in modules:
-            if id(m) in reach or m.crate.kind != "lib":
-                continue
-            if m.parent is None or (m.public and id(m.parent) in reach):
-                reach.add(id(m))
-                changed = True
-        for m in modules:
-            if id(m) not in reach:
-                continue
-            for use in m.uses:
-                if not use.public or use.target is None:
-                    continue
-                if use.target[0] == "module" and id(use.target[1]) not in reach:
-                    reach.add(id(use.target[1]))
-                    changed = True
-                elif use.target[0] == "item" and id(use.target[1]) not in items and is_pub(use.target[1]):
-                    items.add(id(use.target[1]))
-                    changed = True
-    types: dict[str, dict[str, list[Item]]] = defaultdict(lambda: defaultdict(list))
-    for item in st.items.values():
-        if item.kind in _TYPE_KINDS and item.module.crate.kind == "lib":
-            types[item.module.crate.root][item.name].append(item)
-    exposed = {
-        id(i): i for i in st.items.values() if i.module.crate.kind == "lib" and is_pub(i) and (id(i) in items or id(i.module) in reach)
-    }
-    work = list(exposed.values())
-    while work:
-        item = work.pop()
-        texts = [
-            item.ret,
-            item.alias_of,
-            *(t for _n, t in item.params),
-            *item.fields.values(),
-            *(t for fields in item.variants.values() for t in fields.values()),
-            *item.supertraits,
-        ]
-        for group in item.members.values():  # what callers outside see of an exposed type or trait
-            for member in group:
-                if item.kind == "trait" or member.trait is not None or is_pub(member):
-                    texts.extend([member.ret, *(t for _n, t in member.params)])
-        for name in {w for t in texts if t for w in _WORD.findall(t)}:
-            for found in types[item.module.crate.root].get(name, ()):
-                if id(found) not in exposed and is_pub(found):
-                    exposed[id(found)] = found
-                    work.append(found)
-    return set(exposed)
+    reach = _PublicReach(st, graph)
+    reach.nameable()
+    return reach.exposed()
 
 
 def _named(names: dict[tuple[str | None, str], str], item: Item) -> str | None:
@@ -166,48 +222,98 @@ def _named(names: dict[tuple[str | None, str], str], item: Item) -> str | None:
     return names.get((owner, item.name)) if owner is not None and (owner, item.name) in names else names.get((None, item.name))
 
 
+@dataclass
+class _Roots:
+    """What the root rules need to know about the repository."""
+
+    exposed: set[int]  # ids of the items a library exposes
+    attr_names: dict[str, dict[tuple[str | None, str], str]]  # per crate root: paths attributes name
+    implemented: set[str]  # node ids of trait methods an impl implements
+    trait_impl: dict[str, str]  # node id of an impl method -> the trait it implements
+
+    def reason(self, node_id: str, item: Item, node) -> str | None:
+        """The first root rule the function or method matches, as "alive_<category>: why"; None for none."""
+        return next((r for rule in _ROOT_RULES if (r := rule(self, node_id, item, node)) is not None), None)
+
+
+def _implements_trait(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    return f"alive_protocol: implements `{roots.trait_impl[node_id]}`" if node_id in roots.trait_impl else None
+
+
+def _entry_main(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    crate = item.module.crate
+    if item.kind == "fn" and item.name == "main" and item.module.parent is None and crate.kind in _ENTRY:
+        return f"alive_entry: `main` of the {_ENTRY[crate.kind]} `{crate.name}`"
+    return None
+
+
+def _named_in_attribute(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    where = _named(roots.attr_names.get(item.module.crate.root, {}), item)
+    return f"alive_reference: named in an attribute at {where}" if where is not None else None
+
+
+def _foreign(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    if node.metadata.get("foreign"):
+        return "alive_exported: called from foreign code (`extern` block)"
+    if any(_FOREIGN_ATTR.match(a) for a in node.decorators or ()):
+        return "alive_exported: called from foreign code"
+    return None
+
+
+def _trait_member(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    """A trait's declaration of a method: public API of a public trait, or the declaration an impl implements."""
+    trait = item.owner_item if item.kind == "method" else None
+    if trait is None or trait.kind != "trait":
+        return None
+    if id(trait) in roots.exposed:
+        return f"alive_public_api: member of the public trait `{trait.name}` of crate `{item.module.crate.name}`"
+    return f"alive_protocol: declared by `{trait.name}`, implemented by an impl" if node_id in roots.implemented else None
+
+
+def _public_member(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    """A `pub` method of an exposed type (a trait's methods are `_trait_member`'s)."""
+    owner = item.owner_item if item.kind == "method" else None
+    if owner is None or owner.kind == "trait" or node.metadata.get("visibility") != "pub" or id(owner) not in roots.exposed:
+        return None
+    return f"alive_public_api: public API of crate `{item.module.crate.name}`"
+
+
+def _public_function(roots: _Roots, node_id: str, item: Item, node) -> str | None:
+    """An exposed free function (a method is public API only through its type: `_public_member`)."""
+    if item.kind == "method" or id(item) not in roots.exposed:
+        return None
+    return f"alive_public_api: public API of crate `{item.module.crate.name}`"
+
+
+# in order: the first that matches is the reason
+_ROOT_RULES = (_implements_trait, _entry_main, _named_in_attribute, _foreign, _trait_member, _public_member, _public_function)
+
+
 def mark_roots(graph, st: _RepoState) -> Counter:
     """Write ``dead_code_root`` on the Rust functions and methods that are roots, and let functions and methods into
     dead code. Returns counts by reason category."""
-    exposed = _public_reach(st, graph)
-    attr_names = _attribute_names(st)
-    implemented = {e.target_id for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)}
-    trait_impl = {method_id: "::".join(trait_path) for method_id, _m, _s, _p, trait_path in st.impl_links if trait_path}
+    roots = _Roots(
+        exposed=_public_reach(st, graph),
+        attr_names=_attribute_names(st),
+        implemented={e.target_id for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)},
+        trait_impl={method_id: "::".join(trait_path) for method_id, _m, _s, _p, trait_path in st.impl_links if trait_path},
+    )
     stats: Counter = Counter()
     for node_id, item in st.items.items():
         node = graph.get_node(node_id)
         if node is None or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or item.kind == "macro":
             continue
-        meta = node.metadata
-        if meta.get("orphan"):  # outside every module tree: `include!`d or a build-script path may compile it
-            stats["orphan_skipped"] += 1
-            continue
-        meta.pop("dead_code_roots", None)
-        crate = item.module.crate
-        reason = None
-        if node_id in trait_impl:
-            reason = f"alive_protocol: implements `{trait_impl[node_id]}`"
-        elif item.kind == "fn" and item.name == "main" and item.module.parent is None and crate.kind in _ENTRY:
-            reason = f"alive_entry: `main` of the {_ENTRY[crate.kind]} `{crate.name}`"
-        elif (where := _named(attr_names.get(crate.root, {}), item)) is not None:
-            reason = f"alive_reference: named in an attribute at {where}"
-        elif meta.get("foreign") or any(_FOREIGN_ATTR.match(a) for a in node.decorators or ()):
-            reason = "alive_exported: called from foreign code" + (" (`extern` block)" if meta.get("foreign") else "")
-        elif item.kind == "method" and item.owner_item is not None and item.owner_item.kind == "trait":
-            trait = item.owner_item
-            if id(trait) in exposed:
-                reason = f"alive_public_api: member of the public trait `{trait.name}` of crate `{crate.name}`"
-            elif node_id in implemented:
-                reason = f"alive_protocol: declared by `{trait.name}`, implemented by an impl"
-        elif item.kind == "method":
-            owner = item.owner_item
-            if owner is not None and meta.get("visibility") == "pub" and id(owner) in exposed:
-                reason = f"alive_public_api: public API of crate `{crate.name}`"
-        elif id(item) in exposed:
-            reason = f"alive_public_api: public API of crate `{crate.name}`"
-        if reason is not None:
-            meta["dead_code_root"] = reason
-            stats[reason.split(":", 1)[0]] += 1
-        else:
-            stats["graded"] += 1
+        stats[_mark(node, roots.reason(node_id, item, node) if not node.metadata.get("orphan") else None)] += 1
     return stats
+
+
+def _mark(node, reason: str | None) -> str:
+    """Write one function's verdict input; returns the category it counts in."""
+    meta = node.metadata
+    if meta.get("orphan"):  # outside every module tree: `include!`d or a build-script path may compile it
+        return "orphan_skipped"
+    meta.pop("dead_code_roots", None)
+    if reason is None:
+        return "graded"
+    meta["dead_code_root"] = reason
+    return reason.split(":", 1)[0]
