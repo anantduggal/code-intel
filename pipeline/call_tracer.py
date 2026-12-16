@@ -359,9 +359,10 @@ def _extract_from_children(
                                 hints = _collect_receiver_hints(actual)
                             raw.receiver_hint = hints.get(raw.receiver)
 
-            # Extract calls from decorators (attributed to the decorated function)
+            # Decorators run when the ``def`` executes: the enclosing class body or module calls them
+            dec_owner = (_existing(graph, class_node_id) if class_name else None) or file_node_id
             for dec_node in decorator_nodes:
-                _extract_decorator_calls(dec_node, out, caller_id, file_path, enclosing_class_id)
+                _extract_decorator_calls(dec_node, out, dec_owner, file_path, None)
 
         elif actual.type == "class_definition":
             name_node = actual.child_by_field_name("name")
@@ -371,9 +372,8 @@ def _extract_from_children(
             full_cls_name = f"{class_name}.{cls_name}" if class_name else cls_name
             cls_node_id = f"{file_path}:{full_cls_name}:{NodeKind.CLASS}"
 
-            # Extract calls from decorators on the class (attributed to the class, or
-            # to the enclosing scope when the parser did not extract this class)
-            dec_owner = _existing(graph, cls_node_id, class_node_id) or file_node_id
+            # Class decorators run when the ``class`` statement executes: the enclosing scope calls them
+            dec_owner = (_existing(graph, class_node_id) if class_name else None) or file_node_id
             for dec_node in decorator_nodes:
                 _extract_decorator_calls(dec_node, out, dec_owner, file_path, None)
 
@@ -789,25 +789,19 @@ def _extract_decorator_calls(
     file_path: str,
     enclosing_class_id: str | None,
 ) -> None:
-    """Extract call expressions from a decorator node.
+    """Extract the calls a decorator makes, attributed to *source_node_id* (the owner scope).
 
-    Decorators can be:
-    - @decorator (identifier -- not a call, skip)
-    - @decorator() (call)
-    - @decorator.attr() (call with attribute function)
-    - @module.decorator (attribute -- not a call, skip)
+    - ``@decorator`` / ``@module.decorator``: the decorator itself is called with the function.
+    - ``@decorator(...)`` / ``@obj.attr(...)``: the factory call, plus any calls in its arguments
+      (the returned decorator is then called, but it has no name of its own).
     """
     for child in decorator_node.children:
         if child.type == "call":
-            raw = _parse_call_node(child, source_node_id, file_path, enclosing_class_id)
+            _walk_for_calls(child, out, source_node_id, file_path, enclosing_class_id)
+        elif child.type in ("identifier", "attribute"):
+            raw = _parse_callee(child, child.start_point[0] + 1, 1, source_node_id, file_path, enclosing_class_id)
             if raw is not None:
                 out.append(raw)
-        elif child.type == "identifier":
-            # @decorator without parens -- not a call expression, skip
-            pass
-        elif child.type == "attribute":
-            # @module.decorator without parens -- not a call expression, skip
-            pass
 
 
 def _count_call_args(call_node: Any) -> int:
