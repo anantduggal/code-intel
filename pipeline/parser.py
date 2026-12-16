@@ -18,6 +18,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.symbol_table import SymbolTable
+from pipeline.py_declared_types import class_attr_types, return_annotation
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
 
@@ -196,6 +197,12 @@ def _extract_decorators(decorated_node: Any) -> list[str]:
     return decorators
 
 
+def _function_facts(func_node: Any) -> dict[str, Any] | None:
+    """Declared facts the call tracer types receivers with (``x = f()`` takes f's return type)."""
+    ret = return_annotation(func_node)
+    return {"return_type": ret} if ret else None
+
+
 def _build_function_node(
     func_node: Any,
     source: bytes,
@@ -233,6 +240,7 @@ def _build_function_node(
         is_async=is_async,
         is_test=is_test,
         source=src,
+        metadata=_function_facts(func_node),
     )
 
 
@@ -262,6 +270,9 @@ def _build_class_node(
 
     # Build metadata (always includes base_classes, enriched for Pydantic/dataclass)
     metadata = _extract_class_metadata(cls_node, decorators, bases)
+    attr_types = class_attr_types(cls_node)  # declared receiver types for the call tracer
+    if attr_types:
+        metadata["attr_types"] = attr_types
 
     cls_node_obj = Node(
         id=f"{file_path}:{full_cls_name}:{NodeKind.CLASS}",
@@ -355,6 +366,7 @@ def _build_method_node(
         is_async=is_async,
         is_test=is_test,
         source=src,
+        metadata=_function_facts(func_node),
     )
 
 
