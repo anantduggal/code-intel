@@ -160,8 +160,11 @@ def test_a_def_the_parser_skips_is_never_name_matched_elsewhere(tmp_path: Path) 
         },
         dead_code=False,
     )
-    assert _targets(graph, "shop/fast.py:checkout:Function") == set()
+    # Defs under a module-level ``if`` are extracted (since 2026-12-16): the call binds to this file's own
+    # conditional ``price``, never to the same-named function in another file.
+    assert _targets(graph, "shop/fast.py:checkout:Function") == {"shop/fast.py:price:Function"}
     assert "shop/banner.py:Banner:Class" not in _targets(graph, "shop/fast.py:fast.py:File")
+    assert "shop/fast.py:Banner:Class" in _targets(graph, "shop/fast.py:fast.py:File")
 
 
 def test_a_method_of_the_same_name_or_an_imported_fallback_keeps_the_name_match(tmp_path: Path) -> None:
@@ -190,4 +193,12 @@ def test_a_method_of_the_same_name_or_an_imported_fallback_keeps_the_name_match(
         },
         dead_code=False,
     )
-    assert "shop/orders.py:notify:Function" in _targets(graph, "shop/flow.py:run:Function")
+    # The fallback ``def notify`` under ``except ImportError`` is a module function since 2026-12-16, so the
+    # repo now has two module functions named ``notify``: the name-only tier stays out (ambiguous).
+    assert "shop/orders.py:notify:Function" not in _targets(graph, "shop/flow.py:run:Function")
+    assert graph.get_node("shop/compat.py:notify:Function") is not None
+    # Without the fallback, a same-named method in the calling file still does not block the name match.
+    alone = build_python_graph(tmp_path / "alone", {"shop/orders.py": ORDERS, "shop/flow.py": (
+        "class Mailer:\n    def notify(self, order):\n        return order\n\n\n"
+        "def run(order):\n    return notify(order)\n")}, dead_code=False)
+    assert "shop/orders.py:notify:Function" in _targets(alone, "shop/flow.py:run:Function")

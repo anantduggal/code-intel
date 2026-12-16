@@ -259,6 +259,8 @@ def _forward_bfs(
     calls_forward: dict[str, set[str]] = defaultdict(set)
     for edge in graph.get_edges(edge_type=EdgeType.CALLS):
         calls_forward[edge.source_id].add(edge.target_id)
+    for owner, nested in _nested_uses(graph):
+        calls_forward[owner].add(nested)
 
     # Build DEFINES index: class_id -> list of (method_id, method_name)
     defines_index: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -1603,6 +1605,18 @@ def _entry_point_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[s
     return roots
 
 
+def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str]]:
+    """(owner, nested def) pairs: a def inside a def lives as long as its owner.
+
+    A nested def is reached by being returned, passed or registered (``return wrapper``, ``@app.tool()`` on a
+    closure, ``executor.submit(work)``), none of which is a CALLS edge. Since 2026-12-16 nested defs are their
+    own nodes (``outer.inner``); counting the owner as a user keeps them exactly as alive as before, when their
+    body was part of the owner.
+    """
+    return [(owner, n.id) for n in graph.iter_nodes()
+            if n.kind == NodeKind.FUNCTION and (owner := (n.metadata or {}).get("nested_in"))]
+
+
 def detect_dead_code(
     graph: KnowledgeGraph,
     repo_path: Path,
@@ -1643,6 +1657,9 @@ def detect_dead_code(
     for edge in graph.get_edges(edge_type=EdgeType.CALLS):
         callers_of[edge.target_id].add(edge.source_id)
         caller_confidence[(edge.source_id, edge.target_id)] = edge.confidence
+    for owner, nested in _nested_uses(graph):
+        callers_of[nested].add(owner)
+        caller_confidence.setdefault((owner, nested), 1.0)
     # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
     # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
     # (docs/decisions/0060-plugin-dead-code-roots.md)
