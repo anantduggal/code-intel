@@ -107,6 +107,13 @@ def _commit(root: Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "add the shop"], cwd=root, check=True, env=env)
 
 
+def _git(root: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Dana Shop", "GIT_AUTHOR_EMAIL": "dana@example.com",
+           "GIT_COMMITTER_NAME": "Dana Shop", "GIT_COMMITTER_EMAIL": "dana@example.com",
+           "GIT_AUTHOR_DATE": "2026-01-03T03:04:05+00:00", "GIT_COMMITTER_DATE": "2026-01-03T03:04:05+00:00"}
+    return subprocess.run(["git", *args], cwd=root, check=True, env=env, capture_output=True, text=True).stdout.strip()
+
+
 @pytest.fixture
 def shop(tmp_path: Path) -> tuple[Path, KnowledgeGraph]:
     root = tmp_path / "shop-repo"
@@ -264,6 +271,54 @@ def test_manifest_keeps_its_commit_while_no_page_changes(shop, tmp_path):
     result = generate_docs(graph, root, out)
     assert result.changed == ["modules/shop.md"]
     assert json.loads((out / "docs.json").read_text())["commit"] == head
+
+
+def test_a_commit_that_changes_no_page_changes_no_file(shop, tmp_path):
+    """HEAD moves on every merge. If the index stamped HEAD, every merge would change index.md, and a job that
+    commits the docs would open a pull request after each merge, the merge of its own docs commit included."""
+    root, graph = shop
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    before = {p.relative_to(out): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file()}
+    (root / "NOTES.txt").write_text("not code\n")
+    _git(root, "add", "NOTES.txt")
+    _git(root, "commit", "-q", "-m", "notes")
+    result = generate_docs(graph, root, out)
+    assert not result.stale, (result.changed, result.added, result.removed)
+    assert {p.relative_to(out): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file()} == before
+    dry = generate_docs(graph, root, out, DocsOptions(dry_run=True))  # what --check runs
+    assert not dry.stale and not dry.changed
+
+    # docs.json's facts differ from the pages' (an older generator wrote it) while no page text does: the manifest is
+    # rewritten, and it keeps naming the commit the index names.
+    first = json.loads((out / "docs.json").read_text())["commit"]
+    manifest = json.loads((out / "docs.json").read_text())
+    manifest["pages"][0]["facts"] = []
+    (out / "docs.json").write_text(json.dumps(manifest, indent=1) + "\n")
+    generate_docs(graph, root, out)
+    assert json.loads((out / "docs.json").read_text())["commit"] == first
+    assert f"at commit `{first[:12]}`" in (out / "index.md").read_text()
+
+    (out / "modules" / "shop.md").write_text("stale\n")
+    generate_docs(graph, root, out)  # a page changes: the stamp moves to the commit the pages now come from
+    head = _git(root, "rev-parse", "HEAD")
+    assert f"at commit `{head[:12]}`" in (out / "index.md").read_text()
+    assert json.loads((out / "docs.json").read_text())["commit"] == head
+
+
+def test_removing_a_module_moves_the_stamp_and_the_manifest_together(shop, tmp_path):
+    root, graph = shop
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    first = _git(root, "rev-parse", "HEAD")
+    _git(root, "rm", "-q", "-r", "payments")
+    smaller = build_python_graph(root, {k: v for k, v in SHOP.items() if not k.startswith("payments/")})
+    _git(root, "commit", "-q", "-m", "drop payments")
+    head = _git(root, "rev-parse", "HEAD")
+    result = generate_docs(smaller, root, out)
+    assert result.removed == ["modules/payments.md"] and not (out / "modules" / "payments.md").exists()
+    assert f"at commit `{head[:12]}`" in (out / "index.md").read_text()
+    assert json.loads((out / "docs.json").read_text())["commit"] == head != first
 
 
 def test_cli_check_exits_1_only_when_stale(shop, tmp_path):
