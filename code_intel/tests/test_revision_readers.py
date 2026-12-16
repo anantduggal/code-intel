@@ -69,6 +69,7 @@ READ_COMMANDS = [
     pytest.param(["pr", "--base", "HEAD~1", "--head", "HEAD"], True, id="pr"),
     pytest.param(["trace", "pay", "order_total"], False, id="trace"),
     pytest.param(["span"], True, id="span"),
+    pytest.param(["why", "order_total"], True, id="why"),
     pytest.param(["check"], True, id="check"),
     pytest.param(["status"], True, id="status"),
 ]
