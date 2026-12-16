@@ -195,6 +195,7 @@ exclude = [
     "code_intel/tests/test_module_attribute_calls.py",
     "code_intel/tests/test_module_docs.py",
     "code_intel/tests/test_name_cascade.py",
+    "code_intel/tests/test_noop_fastpath.py",
     "code_intel/tests/test_optional_extras.py",
     "code_intel/tests/test_perf_walk.py",
     "code_intel/tests/test_pr_report.py",
