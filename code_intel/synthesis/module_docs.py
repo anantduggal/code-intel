@@ -870,6 +870,12 @@ def _commit_why(c: Commit, prs: dict[str, int]) -> tuple[str, list[str]]:
     return (found[0] if found else ""), ([f"PR #{pr}"] if pr else []) + refs
 
 
+def _quoted(text: str, limit: int) -> str:
+    """A sentence quoted from a commit message, for a table cell or a blockquote. A message is free text: escape
+    ``<`` so that "a List<str> here" is not read as an HTML tag and dropped by the renderer."""
+    return _md(_one_line(text, limit)).replace("<", "&lt;")
+
+
 def _commit_fact(mod: Module, c: Commit, role: str, reason: str, prs: dict[str, int]) -> dict[str, Any]:
     return {"t": "history", "module": mod.path, "sha": c.sha, "role": role, "reason": reason, "pr": _pr_of(c, prs)}
 
@@ -919,15 +925,15 @@ def _history_section(
         tail = f" ({', '.join(refs)})" if refs else ""
         w.add(f"Introduced in {_code(first.sha[:9])} on {first.date[:10]}: {_md(_one_line(first.subject, 100))}{tail}.")
         if reason:
-            w.add(f"> {_md(_one_line(reason, 220))}")
+            w.add(f"> {_quoted(reason, 220)}")
         w.add("")
         w.facts.append(_commit_fact(mod, first, "introduced", reason, history.prs))
     if rows:
         w.add("| Commit | Date | Subject | Why |", "|---|---|---|---|")
         for c in rows:
             reason, refs = _commit_why(c, history.prs)
-            why = "; ".join(x for x in (", ".join(refs), _one_line(reason, 140)) if x)
-            w.add(f"| {_code(c.sha[:9])} | {c.date[:10]} | {_md(_one_line(c.subject, 90))} | {_md(why)} |")
+            why = "; ".join(x for x in (_md(", ".join(refs)), _quoted(reason, 140) if reason else "") if x)
+            w.add(f"| {_code(c.sha[:9])} | {c.date[:10]} | {_md(_one_line(c.subject, 90))} | {why} |")
             w.facts.append(_commit_fact(mod, c, "changed", reason, history.prs))
         w.add("")
     w.facts.append({"t": "count", "key": "commits_touching", "module": mod.path, "value": len(touching)})
