@@ -29,10 +29,10 @@ the repository path the graph uses by a unique path suffix. The run had 10 rende
 | T1 | Executing tests selected (micro recall) | ≥ 0.80 | 0.865 | 0.822 |
 | T2 | Selected tests that execute it (micro precision) | ≥ 0.40 | 0.276, a miss | 0.154, a miss |
 | T3 | Precision with direct paths only (no INSTANCE hop); recall | ≥ 0.60 | 0.492 / 0.404, a miss | 0.474 / 0.268, a miss |
-| T4 | First 10 listed that execute it, mean over functions | ≥ 0.70 | 0.391, a miss | 0.398, a miss |
+| T4 | First 10 listed that execute it, mean over functions | ≥ 0.70 | 0.392, a miss | 0.398, a miss |
 | T5 | Functions with every executing test selected | ≥ 0.50 | 0.447, a miss | 0.574 |
-| T6 | Latency per call, p50 / p95 (normal priority, 1-min load ~11) | ≤ 500 ms / ≤ 2 s | 106 / 141 ms | 88 / 312 ms |
-| T7 | Answers within 1,500 tokens | 100% | 100% (max 1,133) | 100% (max 1,165) |
+| T6 | Latency per call, p50 / p95 (normal priority, 1-min load ~18) | ≤ 500 ms / ≤ 2 s | 108 / 148 ms | 91 / 317 ms |
+| T7 | Answers within 1,500 tokens | 100% | 100% (max 1,143) | 100% (max 1,165) |
 
 On the same truth:
 
@@ -52,6 +52,17 @@ On the same truth:
   No cut meets both bars.
 - **Where the first 10 work:** 0.58 for the click functions that have a direct test path. For the two thirds
   that have none, it is 0.24.
+- **Two graph stores, one answer.** `select_tests` gives the same selection through the database and through
+  the in-memory graph `review` builds. To check it on a repository, run `view_check.py`, with the function ids of
+  a `DUMP` file:
+
+  ```
+  DUMP=hits.jsonl python eval/tests_for/coverage_truth.py ...   # as above
+  python eval/tests_for/view_check.py click hits.jsonl scratch/ view_check.json
+  ```
+
+  On click: 365 of 365 identical. MemoryView indexes the graph in 1.2 ms, and a call takes 33 ms at p50 against
+  103 ms through Kuzu.
 - **Not measured yet:**
   - Go and Rust against coverage (unit tests only);
   - JS/TS, whose test files the build does not keep yet.
