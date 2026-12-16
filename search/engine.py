@@ -1,0 +1,107 @@
+"""One retrieval path for the ``query`` tool, the HTTP bridge and the augmentation hook.
+
+``SearchEngine.search`` does, in order:
+
+1. **Exact-name pinning.** If the query is a symbol's name (or ``Class.method`` / its id), those definitions come
+   first.  Without this, a symbol competes with every caller that mentions it, and loses more often the bigger the
+   repo is.
+2. **Retrieval.** Each available retriever returns a ranked list ``FUSION_DEPTH`` deep: BM25 over the metadata
+   records and, when an embedding provider is configured, semantic search.
+3. **Fusion.** Standard weighted reciprocal rank fusion (``search.hybrid.rrf_fuse``).
+4. **Filtering and the cut** to ``top_k``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from search.bm25 import BM25Index
+from search.hybrid import FUSION_DEPTH, SearchResult, rrf_fuse
+from search.symbols import SymbolIndex, load_symbol_index
+
+logger = logging.getLogger(__name__)
+
+SemanticSearch = Callable[[str, int], list[tuple[str, float]]]
+
+_SNIPPET_CHARS = 200
+
+
+@dataclass
+class SearchEngine:
+    meta: BM25Index
+    text_reprs: dict[str, str] = field(default_factory=dict)
+    symbols: SymbolIndex | None = None
+    semantic: SemanticSearch | None = None
+
+    def search(self, query: str, top_k: int = 10, mode: str = "bm25", include_tests: bool = True) -> list[SearchResult]:
+        """Search with ``mode`` = ``"bm25"`` (lexical), ``"hybrid"`` (lexical + semantic) or ``"semantic"``."""
+        if mode not in ("bm25", "hybrid", "semantic"):
+            raise ValueError(f"Unknown search mode: {mode!r}. Must be 'hybrid', 'bm25', or 'semantic'.")
+        if mode in ("hybrid", "semantic") and self.semantic is None:
+            raise ValueError(f"mode={mode!r} needs an embedding provider")
+        depth = max(top_k, FUSION_DEPTH)
+
+        names: list[str] = []
+        lists: list[list[str]] = []
+        weights: list[float] = []
+        if mode in ("bm25", "hybrid"):
+            names.append("meta")
+            lists.append([d for d, _ in self.meta.search(query, top_k=depth)])
+            weights.append(1.0)
+        if mode in ("hybrid", "semantic"):
+            assert self.semantic is not None
+            names.append("semantic")
+            lists.append([d for d, _ in self.semantic(query, depth)])
+            weights.append(1.0)
+
+        pinned = self.symbols.exact(query) if (self.symbols is not None and mode != "semantic") else []
+        fused = rrf_fuse(lists, weights=weights)
+        by_id = {doc_id: (score, ranks) for doc_id, score, ranks in fused}
+
+        ordered: list[str] = list(dict.fromkeys(pinned)) + [d for d, _, _ in fused if d not in set(pinned)]
+        if not include_tests and self.symbols is not None:
+            ordered = [d for d in ordered if not self._is_test(d)]
+
+        results: list[SearchResult] = []
+        pinned_set = set(pinned)
+        for doc_id in ordered[:top_k]:
+            score, ranks = by_id.get(doc_id, (0.0, [None] * len(lists)))
+            rank_of = dict(zip(names, ranks))
+            sources = tuple(n for n, r in rank_of.items() if r is not None)
+            if doc_id in pinned_set:
+                sources = ("exact",) + sources
+            results.append(
+                SearchResult(
+                    node_id=doc_id,
+                    score=score,
+                    bm25_rank=rank_of.get("meta"),
+                    semantic_rank=rank_of.get("semantic"),
+                    text_snippet=self.text_reprs.get(doc_id, "")[:_SNIPPET_CHARS],
+                    sources=sources,
+                )
+            )
+        return results
+
+    def _is_test(self, doc_id: str) -> bool:
+        assert self.symbols is not None
+        entry = self.symbols.get(doc_id)
+        return bool(entry and entry.is_test)
+
+
+def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = None, semantic: SemanticSearch | None = None) -> SearchEngine:
+    """Load every search artifact in ``index_dir`` (a ``.code-intel`` directory) into one engine.
+
+    ``bm25_index.json`` is required.  The symbol index and text representations are optional: an index built by an
+    older version still searches, just without the parts it lacks.
+    """
+    index_dir = Path(index_dir)
+    meta = BM25Index.load(index_dir / "bm25_index.json")
+    text_reprs: dict[str, str] = {}
+    repr_path = index_dir / "text_representations.json"
+    if repr_path.exists():
+        text_reprs = json.loads(repr_path.read_text())
+    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=load_symbol_index(index_dir), semantic=semantic)

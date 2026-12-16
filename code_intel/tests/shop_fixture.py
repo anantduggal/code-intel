@@ -2,20 +2,19 @@
 
 ``build_shop_repo(tmp_path)`` writes the source files, derives Function/Method/Class/Constant/File nodes and CALLS
 edges from them with ``ast`` (so line spans always match the files), and writes ``.code-intel/`` with
-``graph.pickle``, ``text_representations.json`` and ``bm25_index.json`` exactly as ``code-intel build`` lays them out.
+``graph.pickle`` and the search artifacts exactly as ``code-intel build`` lays them out.
 """
 
 from __future__ import annotations
 
 import ast
-import json
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
-from search.bm25 import build_bm25_index
+from search.build import write_search_indexes
 from search.text_repr import generate_text_representations
 
 SHOP_FILES: dict[str, str] = {
@@ -191,7 +190,5 @@ def build_shop_repo(root: Path, extra_files: dict[str, str] | None = None) -> tu
     index_dir = root / ".code-intel"
     index_dir.mkdir(exist_ok=True)
     KnowledgeGraph.serialize(graph, SymbolTable(), index_dir / "graph.pickle")
-    reprs = generate_text_representations(graph)
-    (index_dir / "text_representations.json").write_text(json.dumps(reprs))
-    build_bm25_index(reprs).save(index_dir / "bm25_index.json")
+    write_search_indexes(graph, index_dir, generate_text_representations(graph))
     return root, index_dir, graph

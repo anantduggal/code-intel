@@ -45,7 +45,9 @@ from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
-from search.hybrid import HybridSearch, SearchResult
+from search.engine import SearchEngine
+from search.hybrid import SearchResult
+from search.symbols import load_symbol_index
 
 logger = logging.getLogger(__name__)
 
@@ -201,20 +203,24 @@ def register_tools(
             logger.warning("Failed to init Gemini client -- hybrid/semantic search unavailable", exc_info=True)
             embedding_index = None  # Can't use embeddings without client
 
-    # -- Construct HybridSearch instance (Option A: bypass for BM25-only) --
-    hybrid_search: HybridSearch | None = None
+    # -- One search engine: exact-name pinning + BM25 (+ semantic when embeddings are available) --
     embeddings_available = embedding_index is not None and genai_client is not None
-    if bm25_index is not None and embeddings_available:
-        hybrid_search = HybridSearch(
-            bm25_index=bm25_index,
-            embedding_index=embedding_index,
-            text_representations=text_reprs,
-            client=genai_client,
-            embed_fn=cached_embed,
+    search_engine: SearchEngine | None = None
+    if bm25_index is not None:
+        semantic = None
+        if embeddings_available and embedding_index is not None and cached_embed is not None:
+            _emb_index, _embed = embedding_index, cached_embed
+
+            def semantic(q: str, k: int) -> list[tuple[str, float]]:
+                return _emb_index.search(_embed(q), top_k=k)
+
+        search_engine = SearchEngine(
+            meta=bm25_index,
+            text_reprs=text_reprs,
+            symbols=load_symbol_index(db_path.parent) if db_path else None,
+            semantic=semantic,
         )
-        logger.info("Constructed HybridSearch (BM25 + semantic)")
-    elif bm25_index is not None:
-        logger.info("HybridSearch not available -- BM25-only mode")
+        logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
 
     @mcp.tool()
     async def query(
@@ -250,22 +256,8 @@ def register_tools(
         if error is not None:
             return staleness_header + error
 
-        # Dispatch search
-        if hybrid_search is not None and effective_mode in ("hybrid", "semantic"):
-            results = hybrid_search.search(query, top_k=top_k, mode=effective_mode)
-        else:
-            # BM25-only path
-            raw_results = bm25_index.search(query, top_k=top_k)
-            results = [
-                SearchResult(
-                    node_id=doc_id,
-                    score=score,
-                    bm25_rank=rank + 1,
-                    semantic_rank=None,
-                    text_snippet=text_reprs.get(doc_id, "")[:200],
-                )
-                for rank, (doc_id, score) in enumerate(raw_results)
-            ]
+        assert search_engine is not None
+        results = search_engine.search(query, top_k=top_k, mode=effective_mode)
 
         # Optional process grouping via Cypher
         process_groups = _build_process_groups(results, adapter)

@@ -41,7 +41,7 @@ def _format_single_result(result: SearchResult) -> str:
     ref = format_symbol_ref(name, file_path, None)
     kind_label = f" ({kind})" if kind else ""
     snippet = result.text_snippet[:_SNIPPET_MAX].replace("\n", " ").strip()
-    lines = [f"- **{ref}**{kind_label} (score: {result.score:.3f})"]
+    lines = [f"- **{ref}**{kind_label}{_match_tag(result)} (score: {result.score:.3f})"]
     if snippet:
         lines.append(f"  {snippet}")
     return "\n".join(lines)
@@ -52,10 +52,15 @@ def _format_compact_result(result: SearchResult, rank: int, show_rank_detail: bo
     file_path, name, kind = _parse_node_id(result.node_id)
     kind_label = f" ({kind})" if kind else ""
     ref = format_symbol_ref(name, file_path, None)
-    line = f"{rank}. {ref}{kind_label} -- score: {result.score:.3f}"
+    line = f"{rank}. {ref}{kind_label}{_match_tag(result)} -- score: {result.score:.3f}"
     if show_rank_detail:
         line += f" {_format_rank_detail(result)}"
     return line
+
+
+def _match_tag(result: SearchResult) -> str:
+    """Mark results pinned because the query is exactly their name."""
+    return " [exact name]" if "exact" in result.sources else ""
 
 
 def _format_rank_detail(result: SearchResult) -> str:

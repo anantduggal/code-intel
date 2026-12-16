@@ -70,6 +70,7 @@ from pipeline.ts_parser import parse_ts_repo
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
+from search.build import write_search_indexes
 from search.embeddings import build_embedding_index
 from search.text_repr import generate_text_representations
 
@@ -454,14 +455,9 @@ def _try_incremental_build(
         if node and node.file_path in all_changed_paths:
             existing_text_reprs[nid] = text
 
-    # Write updated dict
-    with open(text_repr_path, "w") as f:
-        json.dump(existing_text_reprs, f)
-
-    # Rebuild BM25 fully (D-07)
+    # Write updated dict and rebuild BM25 + symbol index fully (D-07)
     _log("Rebuilding BM25 index...")
-    bm25 = build_bm25_index(existing_text_reprs)
-    bm25.save(output_dir / "bm25_index.json")
+    write_search_indexes(graph, output_dir, existing_text_reprs, build_bm25=build_bm25_index)
 
     # Rebuild embedding index fully (D-08)
     _log("Rebuilding embedding index...")
@@ -663,13 +659,8 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
     _log("Building text representations...")
     text_reprs = generate_text_representations(graph)
 
-    _log("Building BM25 index...")
-    bm25 = build_bm25_index(text_reprs)
-    bm25.save(output_dir / "bm25_index.json")
-
-    # Save text representations sidecar (used by MCP query tool)
-    with open(output_dir / "text_representations.json", "w") as f:
-        json.dump(text_reprs, f)
+    _log("Building BM25 + symbol indexes...")
+    write_search_indexes(graph, output_dir, text_reprs, build_bm25=build_bm25_index)
 
     _log("Building embedding index...")
     try:

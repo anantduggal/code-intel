@@ -1,0 +1,178 @@
+"""Symbol index: every graph node's identity, location and filter fields, plus exact-name lookup.
+
+Built from the graph at index time and saved as ``symbols.json`` beside ``bm25_index.json``.  It serves:
+
+- exact-name pinning in search (a query that *is* a symbol name returns that symbol first),
+- pre-filtering by repo / kind / test-ness before ranking,
+- ``path:line`` spans for result rows without a database round trip.
+
+Unlike the BM25 documents, it covers every node kind, so a kind without a text representation is still findable by
+its exact name.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from code_intel.constants import NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
+
+logger = logging.getLogger(__name__)
+
+SYMBOLS_FILE = "symbols.json"
+_FORMAT = 1
+
+#: Kinds that are definitions an agent can ask for by name.  Communities, processes, folders and external modules
+#: have generated or path-like names and are never pinned.
+_PIN_PRIORITY: dict[str, int] = {
+    NodeKind.CLASS.value: 0,
+    NodeKind.INTERFACE.value: 0,
+    NodeKind.ENUM.value: 0,
+    NodeKind.TYPE_ALIAS.value: 0,
+    NodeKind.COMPONENT.value: 0,
+    NodeKind.HOOK.value: 0,
+    NodeKind.FUNCTION.value: 0,
+    NodeKind.METHOD.value: 1,
+    NodeKind.ENDPOINT.value: 2,
+    NodeKind.WORKFLOW.value: 2,
+    NodeKind.ACTIVITY.value: 2,
+    NodeKind.RAYSERVE_DEPLOYMENT.value: 2,
+    NodeKind.FEATURE_FLAG.value: 2,
+    NodeKind.CONSTANT.value: 3,
+    NodeKind.FILE.value: 4,
+}
+
+_TEST_PATH = re.compile(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
+
+
+def looks_like_test_path(file_path: str) -> bool:
+    return bool(_TEST_PATH.search(file_path))
+
+
+@dataclass(frozen=True)
+class SymbolEntry:
+    id: str
+    name: str
+    key: str  # "Class.method" for methods, the bare name otherwise (the middle part of the composite id)
+    kind: str
+    file_path: str
+    start_line: int | None
+    end_line: int | None
+    repo: str
+    is_test: bool
+
+
+def _symbol_key(node: Node) -> str:
+    parts = node.id.rsplit(":", 2)
+    return parts[1] if len(parts) == 3 else node.name
+
+
+def _repo_of(node: Node) -> str:
+    from code_intel.db import _derive_repo  # the same rule that fills the database's repo column
+
+    meta = json.dumps(node.metadata) if node.metadata else None
+    return _derive_repo(node.id, node.kind.value, meta)
+
+
+def normalize_name_query(query: str) -> str:
+    """Strip what agents wrap names in: whitespace, backticks, quotes, a trailing call ``()``."""
+    q = query.strip().strip("`'\"").strip()
+    if q.endswith("()"):
+        q = q[:-2]
+    return q
+
+
+class SymbolIndex:
+    def __init__(self, entries: Iterable[SymbolEntry]):
+        self.entries: dict[str, SymbolEntry] = {e.id: e for e in entries}
+        self._by_name: dict[str, list[str]] = {}
+        for e in self.entries.values():
+            if e.kind not in _PIN_PRIORITY:
+                continue
+            keys = {e.name.lower(), e.key.lower()}
+            for k in keys:
+                self._by_name.setdefault(k, []).append(e.id)
+
+    # -- construction / persistence --
+    @classmethod
+    def from_graph(cls, graph: KnowledgeGraph) -> SymbolIndex:
+        entries = []
+        for n in graph.iter_nodes():
+            is_test = n.is_test if n.is_test is not None else looks_like_test_path(n.file_path)
+            entries.append(
+                SymbolEntry(
+                    id=n.id, name=n.name, key=_symbol_key(n), kind=n.kind.value, file_path=n.file_path,
+                    start_line=n.start_line, end_line=n.end_line, repo=_repo_of(n), is_test=bool(is_test),
+                )
+            )
+        return cls(entries)
+
+    def save(self, path: str | Path) -> None:
+        data = {"format": _FORMAT, "entries": [list(asdict(e).values()) for e in self.entries.values()]}
+        Path(path).write_text(json.dumps(data))
+        logger.info("Saved symbol index (%d entries) to %s", len(self.entries), path)
+
+    @classmethod
+    def load(cls, path: str | Path) -> SymbolIndex:
+        data = json.loads(Path(path).read_text())
+        if data.get("format") != _FORMAT:
+            raise ValueError(f"unsupported symbol index format {data.get('format')!r} in {path}")
+        return cls(SymbolEntry(*row) for row in data["entries"])
+
+    # -- lookups --
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def get(self, node_id: str) -> SymbolEntry | None:
+        return self.entries.get(node_id)
+
+    def exact(self, query: str) -> list[str]:
+        """Ids of the definitions whose name, ``Class.method`` key or id equals the query, best first.
+
+        Order: case-exact before case-insensitive, non-test before test, definitions (classes, functions, ...)
+        before methods before constants before files, then shorter path, then id.
+        """
+        q = normalize_name_query(query)
+        if not q or any(c.isspace() for c in q):
+            return []
+        if q in self.entries and self.entries[q].kind in _PIN_PRIORITY:
+            return [q]
+        ids = self._by_name.get(q.lower(), [])
+
+        def rank(node_id: str) -> tuple:
+            e = self.entries[node_id]
+            case_exact = q in (e.name, e.key)
+            return (not case_exact, e.is_test, _PIN_PRIORITY[e.kind], len(e.file_path), e.id)
+
+        return sorted(ids, key=rank)
+
+    def name_counts(self) -> dict[str, int]:
+        """Lower-cased definition name -> number of definitions (for cheap "is this a symbol?" gates)."""
+        counts: dict[str, int] = {}
+        for e in self.entries.values():
+            if e.kind in _PIN_PRIORITY and e.kind != NodeKind.FILE.value:
+                counts[e.name.lower()] = counts.get(e.name.lower(), 0) + 1
+        return counts
+
+
+def load_symbol_index(index_dir: str | Path) -> SymbolIndex | None:
+    """Load ``symbols.json``; fall back to deriving it from ``graph.pickle`` for indexes built before it existed."""
+    index_dir = Path(index_dir)
+    path = index_dir / SYMBOLS_FILE
+    try:
+        if path.exists():
+            return SymbolIndex.load(path)
+        pickle_path = index_dir / "graph.pickle"
+        if pickle_path.exists():
+            graph, _ = KnowledgeGraph.deserialize(pickle_path)
+            logger.info("symbols.json missing -- derived the symbol index from graph.pickle (rebuild to persist it)")
+            return SymbolIndex.from_graph(graph)
+    except Exception:
+        logger.warning("Failed to load the symbol index from %s", index_dir, exc_info=True)
+    return None

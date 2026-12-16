@@ -27,6 +27,8 @@ class SearchResult:
     bm25_rank: int | None
     semantic_rank: int | None
     text_snippet: str
+    #: Which retrievers found this result: "exact" (pinned by exact name), "meta", "semantic", ...
+    sources: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
