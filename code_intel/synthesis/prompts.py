@@ -18,7 +18,6 @@ from code_intel.synthesis.assembler import AssembledContext
 # ---------------------------------------------------------------------------
 
 SMALL_THRESHOLD = 5  # symbols: <= this -> small schema
-LARGE_THRESHOLD = 25  # symbols: > this -> large (draft + refine)
 
 # ---------------------------------------------------------------------------
 # System prompt

@@ -333,12 +333,6 @@ def _file_to_module(file_path: str) -> str:
     return p.replace("/", ".")
 
 
-def _module_to_file_candidates(module_path: str) -> list[str]:
-    """Convert dotted module path to candidate file paths."""
-    base = module_path.replace(".", "/")
-    return [f"{base}.py", f"{base}/__init__.py"]
-
-
 def _resolve_module_path(
     module_path: str,
     file_index: dict[str, str],

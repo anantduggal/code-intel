@@ -15,7 +15,6 @@ PINECONE_INDEX = "code-intel"
 PINECONE_NAMESPACE = "intent"
 BATCH_SIZE = 96
 RERANKER_MODEL = "bge-reranker-v2-m3"
-EMBEDDING_MODEL = "llama-text-embed-v2"
 
 # ---------------------------------------------------------------------------
 # Metadata size limits (Pinecone: 40KB flat JSON per record)

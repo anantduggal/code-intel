@@ -321,30 +321,6 @@ def _find_linear_issue_for_pr(
 # ---------------------------------------------------------------------------
 
 
-def _fetch_pr_branch_name(repo_path: Path, pr_number: int) -> str:
-    """Fetch the branch name for a PR via ``gh pr view``."""
-    cmd = [
-        "gh",
-        "pr",
-        "view",
-        str(pr_number),
-        "--json",
-        "headRefName",
-    ]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        data = json.loads(result.stdout)
-        return data.get("headRefName", "")
-    except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError):
-        return ""
-
-
 def _fetch_pr_details_for_enrichment(
     repo_path: Path,
     pr_number: int,
