@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, GitCompareArrows, Loader2, RefreshCw, Skull, X } from "lucide-react";
+import { ArrowRight, GitCompareArrows, Loader2, RefreshCw, Route, Skull, X } from "lucide-react";
 import {
   BLOOM_MEMBER_LIMIT,
   COMMUNITY_FIRST_PAGE,
@@ -17,11 +17,13 @@ import {
   fetchImpact,
   fetchNodeConnections,
   fetchNodeInfo,
+  fetchTrace,
   useGraphData,
 } from "@/hooks/useGraphData";
-import { DEAD_COLORS, IMPACT_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
+import { DEAD_COLORS, IMPACT_COLORS, PATH_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
-import type { ChangesResult, CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, Overlay, View } from "@/lib/types";
+import { firstShown, pathEdgeKeys, pathHops, pathTint, pickPath } from "@/lib/path";
+import type { ChangesResult, CommunityDeadCount, CommunitySummary, DeadSymbol, FocusRequest, GraphData, GraphEdge, GraphNode, ImpactResult, ImpactSymbol, NodeConnection, Overlay, TracePath, TraceResult, View } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { FilterPanel } from "./FilterPanel";
@@ -33,6 +35,7 @@ import { DeadCodePanel } from "./DeadCodePanel";
 import { Legend } from "./Legend";
 import { NodeDetailPanel } from "./NodeDetailPanel";
 import { Sidebar } from "./Sidebar";
+import { PathSection, TracePanel } from "./TracePanel";
 
 const LEFT_W = 280;
 const RIGHT_W = 330;
@@ -62,6 +65,31 @@ interface ChangesState {
   communityOf: Map<string, string> | null;
   loading: boolean;
   error: string | null;
+}
+
+interface TraceEnd {
+  id: string;
+  name: string;
+}
+
+interface TraceState {
+  source: TraceEnd;
+  /** null while the start is picked and the end is not. */
+  target: TraceEnd | null;
+  allEdges: boolean;
+  result: TraceResult | null;
+  /** The path drawn: an index into result.paths, or -1 for the reverse path. */
+  shown: number;
+  communityOf: Map<string, string> | null;
+  loading: boolean;
+  error: string | null;
+}
+
+/** Hop types the trace tool makes up (class -> its constructor, a base method -> an override): not graph edges. */
+const SYNTHETIC_HOPS = new Set(["constructs", "override"]);
+
+function shownPath(t: TraceState | null): TracePath | null {
+  return t ? pickPath(t.result, t.shown) : null;
 }
 
 interface ImpactState {
@@ -118,6 +146,9 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const [changes, setChanges] = useState<ChangesState | null>(null);
   const changesRef = useRef<ChangesState | null>(null);
   changesRef.current = changes;
+  const [trace, setTrace] = useState<TraceState | null>(null);
+  const traceRef = useRef<TraceState | null>(null);
+  traceRef.current = trace;
   // The overlay to open again (see Props.overlay); cleared once it is.
   const carried = useRef<Overlay>(overlay ?? null);
 
@@ -285,7 +316,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     if (!cur || !sel) return;
     const ids = new Set([sel, ...conns.map((c) => c.id)]);
     const present = new Set(cur.nodes.filter((n) => ids.has(n.id)).map((n) => n.id));
-    if (!impactRef.current?.result) setHighlighted(present);
+    if (!impactRef.current?.result && !traceRef.current?.result) setHighlighted(present);
     const node = cur.nodes.find((n) => n.id === sel);
     if (node) setCameraTarget(computeNodeFocusTarget(node, cur.nodes.filter((n) => present.has(n.id) && n.id !== sel)));
   }, []);
@@ -352,6 +383,13 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     [setData],
   );
 
+  /** Close the path overlay, and take out the hops it drew that are not graph edges. */
+  const dropTrace = useCallback(() => {
+    if (!traceRef.current) return;
+    setTrace(null);
+    setData((d) => (d && d.edges.some((e) => SYNTHETIC_HOPS.has(e.type)) ? { ...d, edges: d.edges.filter((e) => !SYNTHETIC_HOPS.has(e.type)) } : d));
+  }, [setData]);
+
   /** Show (or hide) the selected node's blast radius: the impact tool's tiers, pulled into view on depth shells. */
   const toggleImpact = useCallback(async () => {
     const seed = selectedRef.current;
@@ -363,6 +401,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     }
     setDead(null);
     setChanges(null);
+    dropTrace();
     setImpact({ seed, result: null, loading: true, error: null });
     try {
       const result = await fetchImpact(seed);
@@ -395,7 +434,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     } catch (e) {
       setImpact({ seed, result: null, loading: false, error: e instanceof Error ? e.message : String(e) });
     }
-  }, [setData]);
+  }, [setData, dropTrace]);
 
   // The view's community, or "" for the galaxy. Overlays key on this, not on `view`, which also changes on every
   // ?node= selection: reloading an overlay per click would re-run its queries for nothing.
@@ -403,18 +442,19 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
 
   /** Pull the given ids into the open community's view, placed by the layout next to what they touch. */
   const pullIn = useCallback(
-    async (items: { id: string; name: string; kind: string; file_path: string; start_line: number | null }[]) => {
+    async (items: { id: string; name: string; kind: string; file_path: string; start_line: number | null }[], extraEdges: GraphEdge[] = []): Promise<GraphNode[]> => {
       const cur = dataRef.current;
-      if (!cur || !items.length) return;
+      if (!cur || (!items.length && !extraEdges.length)) return [];
       const have = new Set(cur.nodes.map((n) => n.id));
-      const missing = items.filter((m) => !have.has(m.id));
-      if (!missing.length) return;
-      const degrees = await fetchDegrees(missing.map((m) => m.id)).catch(() => new Map<string, number>());
+      const missing = [...new Map(items.filter((m) => !have.has(m.id)).map((m) => [m.id, m])).values()];
+      const degrees = missing.length ? await fetchDegrees(missing.map((m) => m.id)).catch(() => new Map<string, number>()) : new Map<string, number>();
       const fresh = missing.map((m) => connectionNode({ ...m, type: "", direction: "in" }, degrees.get(m.id) ?? 0));
       const shown = new Set([...have, ...fresh.map((n) => n.id)]);
-      const edges = await fetchEdgesTouching(fresh.map((n) => n.id), shown).catch(() => [] as GraphEdge[]);
+      const fetched = fresh.length ? await fetchEdgesTouching(fresh.map((n) => n.id), shown).catch(() => [] as GraphEdge[]) : [];
+      const edges = [...fetched, ...extraEdges.filter((e) => shown.has(e.source) && shown.has(e.target))];
       const placed = extendLayout((dataRef.current ?? cur).nodes, fresh, edges);
       setData((d) => (d ? mergeInto(d, placed, edges) : d));
+      return placed;
     },
     [setData],
   );
@@ -423,6 +463,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const loadDead = useCallback(async () => {
     setImpact(null);
     setChanges(null);
+    dropTrace();
     setHighlighted(null);
     setDead({ counts: null, members: null, loading: true, error: null });
     try {
@@ -438,7 +479,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     } catch (e) {
       setDead((d) => d && { ...d, loading: false, error: e instanceof Error ? e.message : String(e) });
     }
-  }, [viewCommunity, pullIn]);
+  }, [viewCommunity, pullIn, dropTrace]);
 
   const toggleDead = useCallback(() => {
     if (deadRef.current) setDead(null);
@@ -453,6 +494,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     async (ref: string) => {
       setImpact(null);
       setDead(null);
+      dropTrace();
       setHighlighted(null);
       setChanges({ ref, result: null, communityOf: null, loading: true, error: null });
       try {
@@ -468,7 +510,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
         setChanges((c) => (c && c.ref === ref ? { ...c, loading: false, error: e instanceof Error ? e.message : String(e) } : c));
       }
     },
-    [viewCommunity, pullIn],
+    [viewCommunity, pullIn, dropTrace],
   );
 
   const toggleChanges = useCallback(() => {
@@ -476,14 +518,114 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     else void loadChanges("");
   }, [loadChanges]);
 
+  /**
+   * Path overlay ("show path A→B"): the trace tool's ranked paths between two symbols. Its steps are pulled into
+   * the view and joined by their hops; in the galaxy each step sits by its community's star, so the path reads as
+   * the communities it crosses.
+   */
+  const drawPath = useCallback(
+    async (path: TracePath | null, communityOf: Map<string, string> | null) => {
+      const cur = dataRef.current;
+      if (!cur || !path) return;
+      const steps = path.steps;
+      const hops = pathHops(path);
+      let placed: GraphNode[];
+      if (viewCommunity) {
+        placed = await pullIn(steps.map((s) => ({ id: s.id, name: s.name, kind: s.kind, file_path: s.file, start_line: s.line })), hops);
+      } else {
+        const have = new Map(cur.nodes.map((n) => [n.id, n]));
+        const missing = steps.filter((s) => !have.has(s.id));
+        const degrees = missing.length ? await fetchDegrees(missing.map((s) => s.id)).catch(() => new Map<string, number>()) : new Map<string, number>();
+        placed = [];
+        let prev: [number, number, number] = [0, 0, 0];
+        for (const s of steps) {
+          const there = have.get(s.id);
+          if (there) {
+            prev = [there.x, there.y, there.z];
+            continue;
+          }
+          const star = have.get(communityOf?.get(s.id) ?? "");
+          const [jx, jy, jz] = seededPoint(s.id, star ? star.size * 1.8 + 12 : 16);
+          const base: [number, number, number] = star ? [star.x, star.y, star.z] : prev;
+          const n = connectionNode({ id: s.id, name: s.name, kind: s.kind, file_path: s.file, type: "", direction: "in" }, degrees.get(s.id) ?? 0);
+          const node = { ...n, x: base[0] + jx, y: base[1] + jy, z: base[2] + jz, size: n.size * 0.7 };
+          placed.push(node);
+          prev = [node.x, node.y, node.z];
+        }
+        setData((d) => (d ? mergeInto(d, placed, hops) : d));
+      }
+      const ids = new Set(steps.map((s) => s.id));
+      setCameraTarget(computeCameraTarget([...cur.nodes, ...placed], ids));
+    },
+    [viewCommunity, pullIn, setData],
+  );
+
+  const runTrace = useCallback(
+    async (source: TraceEnd, target: TraceEnd, allEdges: boolean, keepSelection = false) => {
+      setImpact(null);
+      setDead(null);
+      setChanges(null);
+      setHighlighted(null);
+      // The panel takes the right column; a step's detail opens again from it. A path reopened after a drill keeps
+      // the view's selection (the node the drill was for).
+      if (!keepSelection) {
+        setSelectedId(null);
+        onSelectedNodeChange(null);
+      }
+      setTrace({ source, target, allEdges, result: null, shown: 0, communityOf: null, loading: true, error: null });
+      const current = (t: TraceState | null) => !!t && t.source.id === source.id && t.target?.id === target.id && t.allEdges === allEdges;
+      try {
+        const result = await fetchTrace(source.id, target.id, allEdges);
+        const shown = firstShown(result);
+        const steps = [...result.paths, ...(result.reverse ? [result.reverse] : [])].flatMap((p) => p.steps.map((s) => s.id));
+        const communityOf = await fetchCommunitiesOf([...new Set(steps)]).catch(() => new Map<string, string>());
+        if (!current(traceRef.current)) return;
+        setTrace((t) => (current(t) ? { ...t!, result, shown, communityOf, loading: false } : t));
+        await drawPath(pickPath(result, shown), communityOf);
+      } catch (e) {
+        setTrace((t) => (current(t) ? { ...t!, loading: false, error: e instanceof Error ? e.message : String(e) } : t));
+      }
+    },
+    [drawPath, onSelectedNodeChange],
+  );
+
+  const nameOf = useCallback((id: string) => dataRef.current?.nodes.find((n) => n.id === id)?.name ?? id.split(":").slice(-2, -1)[0] ?? id, []);
+
+  /** `p` / the detail panel's path button: start a path at the selection, or end the one being picked there. */
+  const pathKey = useCallback(() => {
+    const sel = selectedRef.current;
+    if (!sel || sel.endsWith(":Community")) return;
+    const t = traceRef.current;
+    if (t && !t.target) {
+      if (t.source.id === sel) setTrace(null);
+      else void runTrace(t.source, { id: sel, name: nameOf(sel) }, t.allEdges);
+      return;
+    }
+    dropTrace();
+    setTrace({ source: { id: sel, name: nameOf(sel) }, target: null, allEdges: t?.allEdges ?? false, result: null, shown: 0, communityOf: null, loading: false, error: null });
+  }, [runTrace, dropTrace, nameOf]);
+
+  const showPath = useCallback(
+    (index: number) => {
+      const t = traceRef.current;
+      if (!t?.result) return;
+      setTrace({ ...t, shown: index });
+      void drawPath(pickPath(t.result, index), t.communityOf);
+    },
+    [drawPath],
+  );
+
   // An overlay open when the view changed opens again for this view (galaxy counts mean nothing inside a community,
-  // so it reloads rather than carrying data over), once this view's data is in: pulling members in needs it.
+  // so it reloads rather than carrying data over), once this view's data is in: pulling members in needs it. A
+  // path being picked keeps its start, so the end can be found by a search that jumps to another community.
   useEffect(() => {
     const o = carried.current;
     if (!data || !o) return;
     carried.current = null;
     if (o.kind === "dead") void loadDead();
-    else void loadChanges(o.ref);
+    else if (o.kind === "changes") void loadChanges(o.ref);
+    else if (o.target) void runTrace(o.source, o.target, o.allEdges, true);
+    else setTrace({ source: o.source, target: null, allEdges: o.allEdges, result: null, shown: 0, communityOf: null, loading: false, error: null });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
 
@@ -491,8 +633,29 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   // would report "none" and lose it.
   useEffect(() => {
     if (carried.current) return;
-    onOverlayChange?.(dead ? { kind: "dead" } : changes ? { kind: "changes", ref: changes.ref } : null);
-  }, [dead, changes, onOverlayChange]);
+    onOverlayChange?.(
+      dead
+        ? { kind: "dead" }
+        : changes
+          ? { kind: "changes", ref: changes.ref }
+          : trace
+            ? { kind: "path", source: trace.source, target: trace.target, allEdges: trace.allEdges }
+            : null,
+    );
+  }, [dead, changes, trace, onOverlayChange]);
+
+  // In the galaxy the stars a path crosses light up too; inside a community only its steps do.
+  const traceTint = useMemo(() => {
+    const path = shownPath(trace);
+    return path ? pathTint(path, mode === "galaxy" ? (trace?.communityOf ?? null) : null) : null;
+  }, [trace, mode]);
+
+  const traceLit = useMemo(() => (traceTint ? new Set(traceTint.keys()) : null), [traceTint]);
+
+  const traceEdges = useMemo(() => {
+    const path = shownPath(trace);
+    return path ? pathEdgeKeys(path) : null;
+  }, [trace]);
 
   const changesTint = useMemo(() => {
     const r = changes?.result;
@@ -540,14 +703,15 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     m.set(r.symbol_id, IMPACT_COLORS.seed);
     return m;
   }, [impact]);
-  const tinted = impactTint ?? changesTint ?? deadTint;
+  const tinted = impactTint ?? traceTint ?? changesTint ?? deadTint;
 
   // Brighten the edges inside a blast radius (one symbol's or a diff's): they are the paths the break travels.
   const radius = impactTint ?? changesTint;
   const emphasisedEdges = useMemo(() => {
+    if (traceEdges) return traceEdges;
     if (!radius || !data) return null;
     return new Set(data.edges.filter((e) => radius.has(e.source) && radius.has(e.target)).map((e) => `${e.source}|${e.target}`));
-  }, [radius, data]);
+  }, [radius, data, traceEdges]);
 
   const focusId = useCallback(
     (id: string) => {
@@ -569,14 +733,19 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement) return;
-      if (e.key === "Escape") clearSelection();
+      // Esc clears the selection first; with nothing selected it closes the path.
+      if (e.key === "Escape") {
+        if (!selectedRef.current && traceRef.current) dropTrace();
+        else clearSelection();
+      }
+      if (e.key === "p" && !e.metaKey && !e.ctrlKey) pathKey();
       if (e.key === "d" && !e.metaKey && !e.ctrlKey) toggleDead();
       if (e.key === "c" && !e.metaKey && !e.ctrlKey) toggleChanges();
       if (e.key === "i" && !e.metaKey && !e.ctrlKey && selectedRef.current && !selectedRef.current.endsWith(":Community")) void toggleImpact();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [clearSelection, toggleImpact, toggleDead, toggleChanges]);
+  }, [clearSelection, toggleImpact, toggleDead, toggleChanges, pathKey, dropTrace]);
 
   // ---- filtering
   const labelCounts = useMemo(() => {
@@ -612,9 +781,10 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   const focused = focusedCommunity ? communities.find((c) => c.id === focusedCommunity) : undefined;
   const selectedNode = selectedId ? data?.nodes.find((n) => n.id === selectedId) : undefined;
   const showDetail = selectedId && !selectedNode?.isCommunity;
-  const showChanges = !!changes && !showDetail;
-  const showDead = !!dead && !showDetail;
-  const rightOpen = !!(showDetail || showChanges || showDead || focused);
+  const showTrace = !!trace?.target && !showDetail;
+  const showChanges = !!changes && !showDetail && !showTrace;
+  const showDead = !!dead && !showDetail && !showTrace;
+  const rightOpen = !!(showDetail || showTrace || showChanges || showDead || focused);
   const shownNodes = filteredData?.nodes.length ?? 0;
 
   return (
@@ -624,7 +794,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
           <ErrorBoundary onRetry={reload}>
             <GraphScene
               data={filteredData}
-              highlighted={highlighted}
+              highlighted={highlighted ?? traceLit}
               tinted={tinted}
               emphasisedEdges={emphasisedEdges}
               selectedId={selectedId}
@@ -708,6 +878,14 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
               Load {Math.min(REVEAL_MEMBER_LIMIT, totalCount - loadedMembers)} more
             </button>
           )}
+          {trace && !trace.target && (
+            <span className="flex items-center gap-1 rounded-full bg-white/8 px-2 py-0.5 text-foreground" data-testid="path-picking">
+              <Route className="size-3" style={{ color: PATH_COLORS.source }} /> from <span className="max-w-40 truncate font-mono">{trace.source.name}</span>: select the end, press p
+              <button className="ml-0.5 text-muted-foreground hover:text-foreground" onClick={() => setTrace(null)} title="Cancel">
+                <X className="size-3" />
+              </button>
+            </span>
+          )}
           <button
             className={cn("flex items-center gap-1 rounded-full px-2 py-0.5", changes ? "bg-sky-400/15 text-sky-100" : "hover:text-foreground")}
             onClick={toggleChanges}
@@ -745,19 +923,46 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
             onNavigate={navigateToConnection}
             onConnections={onConnections}
             impact={
-              <ImpactSection
-                result={impact?.seed === selectedId ? impact.result : null}
-                loading={impact?.seed === selectedId && impact.loading}
-                error={impact?.seed === selectedId ? impact.error : null}
-                active={impact?.seed === selectedId && !!impact.result}
-                onToggle={() => void toggleImpact()}
-                onNavigate={focusId}
-              />
+              <>
+                <ImpactSection
+                  result={impact?.seed === selectedId ? impact.result : null}
+                  loading={impact?.seed === selectedId && impact.loading}
+                  error={impact?.seed === selectedId ? impact.error : null}
+                  active={impact?.seed === selectedId && !!impact.result}
+                  onToggle={() => void toggleImpact()}
+                  onNavigate={focusId}
+                />
+                <PathSection
+                  selected={{ id: selectedId, name: nameOf(selectedId) }}
+                  pick={trace}
+                  onStart={pathKey}
+                  onTo={pathKey}
+                  onCancel={() => setTrace(null)}
+                />
+              </>
             }
             onOpenCommunity={(id, name) => {
               if (view.kind === "community" && id === view.communityId) return;
               onDrill(id, name);
             }}
+          />
+        </div>
+      )}
+      {showTrace && trace?.target && (
+        <div className="absolute top-3 right-3 bottom-3" style={{ width: RIGHT_W }}>
+          <TracePanel
+            source={trace.source}
+            target={trace.target}
+            result={trace.result}
+            shown={trace.shown}
+            allEdges={trace.allEdges}
+            loading={trace.loading}
+            error={trace.error}
+            onShow={showPath}
+            onAllEdges={(all) => void runTrace(trace.source, trace.target!, all)}
+            onSwap={() => void runTrace(trace.target!, trace.source, trace.allEdges)}
+            onClose={dropTrace}
+            onSelect={focusId}
           />
         </div>
       )}
@@ -800,7 +1005,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
           />
         </div>
       )}
-      {!showDetail && !showDead && !showChanges && focused && mode === "galaxy" && (
+      {!showDetail && !showTrace && !showDead && !showChanges && focused && mode === "galaxy" && (
         <div className="glass animate-fade-in absolute top-3 right-3 overflow-hidden rounded-xl" style={{ width: RIGHT_W }} data-testid="community-card">
           <div className="border-b px-4 pt-3.5 pb-3">
             <div className="flex items-start gap-2">
@@ -852,7 +1057,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
             ? "Click a star to focus · double-click to drill in · fly close to bloom its members"
             : "Click a node for callers & callees · double-click to pull in neighbours · Esc clears"}
         </div>
-        <Legend mode={mode} overlay={impact?.result ? "impact" : changes?.result ? "changes" : dead ? "dead" : null} />
+        <Legend mode={mode} overlay={impact?.result ? "impact" : traceTint ? "path" : changes?.result ? "changes" : dead ? "dead" : null} />
       </div>
 
       {/* loading / error / empty */}

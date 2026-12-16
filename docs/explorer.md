@@ -30,6 +30,11 @@ nothing to build time or to the MCP tools.
   changes lights up in the `impact` tool's own tiers: will break, likely affected, may need testing, plus what the
   node calls. Dependents that are off screen are pulled in on shells around it, one shell per depth, and the panel
   lists each tier.
+- **Path.** Select a symbol and press `p` (or "Path from here" in its panel), then select another and press `p`
+  again: the explorer draws how the first reaches the second, the `trace` tool's ranked paths, shortest first. The
+  start glows green, the end pink, the symbols between amber, joined by their hops; in the galaxy each step sits by
+  its community's star, so a path reads as the communities it crosses. "Any edge" follows imports, inheritance and
+  type uses as well as calls; with no path, the panel says so and draws the reverse one when it exists.
 - **Changes.** Press `c` (or "Changes" in the top bar) to see what a diff changes and what it may break: uncommitted
   work by default, or any ref `diff_impact` takes (`HEAD~1`, `main...HEAD`). Changed symbols light up white and the
   rest in the `impact` tiers. In the galaxy a star takes its most severe member, and the panel ranks the communities
@@ -55,6 +60,8 @@ nothing to build time or to the MCP tools.
 - The dead-code overlay is two cypher queries using the `dead_code` tool's own filter (Function / Class / Method
   nodes with a `dead_reason` and a dead, suspected or deprecated status): 48 ms for the galaxy counts and 19 ms for a
   community on django, matching the tool's 225 confirmed and 5,457 possibly dead.
+- The path overlay uses the bridge's `trace` branch: the `trace` tool's own search and ranking, returned as JSON
+  whether or not that opt-in MCP tool is enabled (it only reads).
 - The changes overlay uses the bridge's `changes` branch. It runs `diff_impact`'s own pieces (changed files from
   git, the symbols in them, one `impact` traversal per changed symbol, the 25 most-called when there are more) and
   returns the lists, not only the counts.

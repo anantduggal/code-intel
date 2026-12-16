@@ -6,6 +6,7 @@
 // usage (in code_intel/explorer/frontend, after npm ci):
 //   npm run replay -- <graph.db> [--community <id>] [--impact <symbol id>] [--search a,b,c] [--ref <git ref>]
 // --ref also times the changes overlay for that diff ("" = uncommitted work); the repo is the graph's own.
+// --trace <from id>,<to id> times "show path A→B" (calls, then any edge) and the step placing it in communities.
 // The Python side runs as `uv run python`; set CODE_INTEL_PYTHON to use another interpreter.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -26,7 +27,7 @@ const flag = (name) => {
 };
 const db = argv.find((a, i) => !a.startsWith("--") && !argv[i - 1]?.startsWith("--"));
 if (!db) {
-  console.error("usage: npm run replay -- <graph.db> [--community <id>] [--impact <symbol id>] [--search a,b,c] [--ref <git ref>]");
+  console.error("usage: npm run replay -- <graph.db> [--community <id>] [--impact <symbol id>] [--search a,b,c] [--ref <git ref>] [--trace <from>,<to>]");
   process.exit(2);
 }
 
@@ -127,6 +128,23 @@ try {
     const ids = [...new Set([...ch.changed.map((c) => c.id), ...ch.affected.map((a) => a.id)])];
     const where = await time("changes: communities of those symbols", () => m.fetchCommunitiesOf(ids));
     console.log(`    ${where.size} of ${ids.length} symbols placed in a community; ${new Set(where.values()).size} communities touched`);
+  }
+  const ends = flag("trace")?.split(",");
+  if (ends?.length === 2) {
+    for (const all of [false, true]) {
+      const t = await time(`path: ${all ? "any edge" : "calls"}`, () => m.fetchTrace(ends[0], ends[1], all)).catch((e) => {
+        console.log(`    ${e.message}`);
+        return null;
+      });
+      if (!t) continue;
+      const p = t.paths[0] ?? t.reverse;
+      const via = p ? p.steps.map((s) => s.name).join(" -> ") : "none";
+      console.log(`    ${t.paths.length} paths${t.paths.length ? "" : t.reverse ? " (reverse shown)" : ""}, searched ${t.searched_hops} hops, tool ${Math.round(t.elapsed_ms)} ms: ${via}`);
+      if (p) {
+        const where = await time("path: communities of its steps", () => m.fetchCommunitiesOf(p.steps.map((s) => s.id)));
+        console.log(`    crosses ${new Set(where.values()).size} communities`);
+      }
+    }
   }
 } finally {
   stopping = true;

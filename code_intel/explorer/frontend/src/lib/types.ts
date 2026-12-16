@@ -160,8 +160,55 @@ export interface ChangesResult {
   affected: ChangesSymbol[];
 }
 
+/** A symbol the trace tool resolved (a source or target match, or a step of a path). */
+export interface TraceSymbol {
+  id: string;
+  name: string;
+  kind: string;
+  file: string;
+  line: number | null;
+  end_line: number | null;
+  is_test: boolean;
+}
+
+/** One step of a traced path: the symbol, and the edge into it from the step before (none on the first step). */
+export interface TraceStep extends TraceSymbol {
+  /** Edge type into this step: CALLS, IMPORTS, ..., or the tool's "constructs" (class -> constructor) / "override". */
+  via: string | null;
+  /** Line, in the previous step's file, of the call into this step. */
+  call_line: number | null;
+  edge_confidence: number;
+}
+
+export interface TracePath {
+  hops: number;
+  /** Product of the edge confidences along the path. */
+  confidence: number;
+  steps: TraceStep[];
+}
+
+/** The bridge's `trace` answer: the trace tool's ranked paths, shortest first (code_intel/advanced/trace.py). */
+export interface TraceResult {
+  source: { query: string; matches: TraceSymbol[] };
+  target: { query: string; matches: TraceSymbol[] };
+  paths: TracePath[];
+  max_hops: number;
+  searched_hops: number;
+  edge_types: string[];
+  /** A search frontier was cut, so a path may be missing. */
+  truncated: boolean;
+  /** With no path, the shortest path the other way (target -> source), if any. */
+  reverse: TracePath | null;
+  elapsed_ms: number;
+  error: string;
+}
 /**
  * The view-wide overlay open in the workspace. App keeps it, because a drill (or the way back out) mounts a new
  * workspace: the new one opens the same overlay for its own view.
  */
-export type Overlay = { kind: "dead" } | { kind: "changes"; ref: string } | null;
+export type Overlay =
+  | { kind: "dead" }
+  | { kind: "changes"; ref: string }
+  /** A path: picked (no target yet) or traced. Picking survives a search jump into another community. */
+  | { kind: "path"; source: { id: string; name: string }; target: { id: string; name: string } | null; allEdges: boolean }
+  | null;

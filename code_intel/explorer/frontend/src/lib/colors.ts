@@ -95,6 +95,13 @@ export const IMPACT_COLORS = {
   callee: "#6cc4ff",
 } as const;
 
+/** Path overlay: where a traced path starts and ends, and the symbols it passes through. */
+export const PATH_COLORS = {
+  source: "#5ef0c0",
+  target: "#ff7ad9",
+  hop: "#ffe9a8",
+} as const;
+
 /** Dead-code overlay: the dead_code tool's two tiers. */
 export const DEAD_COLORS = {
   dead: "#ff4d4d",
