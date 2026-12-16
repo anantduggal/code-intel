@@ -24,6 +24,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **A resolved graph:** files, symbols, imports, calls, inheritance, type use, entry points (HTTP routes, CLI
   commands, tasks), communities, execution flows and git co-change. Each call edge records how it was resolved,
   and a call the resolver cannot place is left out rather than guessed.
+- **Precise mode:** `build --scip index.scip` lays a SCIP index's calls over the graph, site by site, where only
+  types tell the target. On the PyCG micro-benchmark, CALLS recall goes from 0.406 to 0.463 and precision from 0.887
+  to 0.877 (`eval/precise_mode.py pycg`). Without `--scip` nothing changes ([Precise mode](docs/precise-mode.md)).
 - **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
   definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
   history behind a symbol), `tests_for` (the tests that exercise a symbol or a diff) and more are opt-in (see
@@ -153,6 +156,7 @@ The docs site is built from [`docs/`](docs/) by `mkdocs build` (see [`docs/requi
   and the [graph explorer](docs/explorer.md).
 - [Searching with an issue or a long question](docs/issue-search.md) and
   [semantic search with local embeddings](docs/local-embeddings.md).
+- [Precise mode](docs/precise-mode.md): a SCIP index's calls laid over the graph (`build --scip`).
 - [Frameworks, flags and API calls](docs/frameworks.md), the [intent layer](docs/intent.md), [serving](docs/serving.md)
   and [pointing the server at a graph](docs/serve-config.md).
 - [Architecture](docs/architecture.md) and [Benchmarks](docs/benchmarks.md).
