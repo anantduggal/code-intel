@@ -39,8 +39,8 @@ A commit subject says what changed. The reason is usually in the body, which a l
 page's history gives each of its latest changes a **Why** column, read from the commit message. It uses the rules
 of [`code-intel why`](why.md), imported rather than copied, so a page and that tool agree on every commit:
 
-- the PR: the "(#N)" at the end of a squash-merge subject, else the "Merge pull request #N" merge on the
-  first-parent line that brought the commit in;
+- the PR: the "(#N)" at the end of a squash-merge subject, else the pull-request merge on the first-parent line
+  that brought the commit in (for example "Merge pull request #N"), found by `why`'s merge rule;
 - issue references the message gives (`Fixes #12`, `gh-34`, an issue URL);
 - the first sentence of the message that states a reason, a constraint or a decision ("because", "so that",
   "must not", "otherwise", "regression", ...). A subject alone is not repeated as its own reason;
