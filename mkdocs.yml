@@ -51,6 +51,7 @@ nav:
   - Generated docs: generated-docs.md
   - Terminal commands: terminal.md
   - Pull requests: pull-requests.md
+  - Code review: review.md
   - Call paths (trace): trace.md
   - Span names (span): span.md
   - Why code is the way it is (why): why.md

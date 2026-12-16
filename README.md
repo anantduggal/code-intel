@@ -35,6 +35,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **On pull requests:** one sticky comment per pull request with what the diff can break, callers outside the diff,
   removed-but-referenced definitions and the tests to run. It comes from a GitHub Action, or locally from
   `code-intel prepush` ([Pull requests](docs/pull-requests.md)).
+- **Code review:** `code-intel review main...HEAD` builds the graph of both sides of a diff and reports broken calls,
+  removed-but-used symbols, API breaks, override drift, logic flips and new dead code, each with `path:line`
+  evidence. The same findings appear in the pull-request comment ([Code review](docs/review.md)).
 - **See it:** `code-intel explore` opens a 3D map of the graph in the browser. You can drill into a community, search
   a name, and overlay a symbol's blast radius or the dead code ([Graph explorer](docs/explorer.md)).
 - **Fresh:** `--incremental` rebuilds only what changed; `code-intel check` validates graph invariants.
@@ -128,7 +131,8 @@ parameters. [Serving the graph](docs/serving.md) covers HTTP and sharing with a 
 The docs site is built from [`docs/`](docs/) by `mkdocs build` (see [`docs/requirements.txt`](docs/requirements.txt)):
 - [Quickstart](docs/quickstart.md) and [Concepts](docs/concepts.md): nodes, edges, resolution tiers, freshness.
 - [Generated docs](docs/generated-docs.md) and [Configuration](docs/configuration.md).
-- [Terminal commands](docs/terminal.md), [pull requests](docs/pull-requests.md) and the [graph explorer](docs/explorer.md).
+- [Terminal commands](docs/terminal.md), [pull requests](docs/pull-requests.md), [code review](docs/review.md) and the
+  [graph explorer](docs/explorer.md).
 - [Frameworks, flags and API calls](docs/frameworks.md), the [intent layer](docs/intent.md) and [serving](docs/serving.md).
 - [Architecture](docs/architecture.md) and [Benchmarks](docs/benchmarks.md).
 - The CLI, MCP tool and language references, generated from the code by `tools/docs_gen.py`.
