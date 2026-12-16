@@ -4,16 +4,10 @@ Why: an agent asked "who calls X" or "what must change if X goes" either greps, 
 ``self.fail(`` without reading each line, or asks the graph, and then trusts a list that misses what the graph cannot
 see (a nested function, a dynamic call, a file the graph does not index). In our agent A/B runs, every impact answer
 that used the graph and lost did so by copying the graph's list as complete. ``sites`` gives the union in one call,
-with every text hit put in one class and nothing dropped:
+with every text hit put in one class (`KINDS`) and nothing dropped, plus the graph edges no hit accounts for.
 
-- ``calls-target``: the graph resolves the call on this line (or the only same-name call of this def) to the target;
-- ``calls-other``: the graph resolves it to a different symbol with the same name (it is named);
-- ``unresolved-call``: it looks like a call, and the graph has no edge for it: read the line;
-- ``decorator``, ``import``, ``definition``, ``reference`` (a use that is not a call), ``name-string`` (a string literal
-  that is exactly the name: ``getattr``, a registry, a config key), ``text`` (prose in a string or comment),
-  ``unindexed`` (a file the graph does not cover: docs, config, other languages);
-- ``graph-only``: the graph has an edge into the target from a def with no text hit of any name (an alias or a
-  dynamic call).
+The rule behind every class: a use is closed only when the graph or the text settles it. Anything else stays open for
+the reader, because an open line costs a read and a wrongly closed one can hide a caller.
 
 The enclosing def of a Python hit comes from the source, so a call inside a nested function is credited to the nested
 function, even when the graph credits the outer one.
@@ -21,28 +15,18 @@ function, even when the graph credits the outer one.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.advanced.resolve import edge_line
 from code_intel.cli_graph.queries import node_info
-from code_intel.skills.source import (
-    Match,
-    SourceView,
-    Span,
-    import_aliases,
-    innermost,
-    is_import_line,
-    names_itself,
-    search,
-    use_shape,
-    view_of,
-)
+from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, names_itself, receiver, search, use_shape, view_of
 from pipeline.dead_code import is_test_path
 from pipeline.languages import all_extensions
 
@@ -51,24 +35,36 @@ if TYPE_CHECKING:
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
 DEPENDENT_EDGES = ("CALLS", "EXTENDS", "IMPLEMENTS", "IMPORTS", "USES_TYPE")
-CLASSES = (
-    "calls-target",
-    "calls-other",
-    "unresolved-call",
-    "decorator",
-    "import",
-    "definition",
-    "reference",
-    "name-string",
-    "text",
-    "unindexed",
-)
-#: Classes the agent still has to decide by reading (with the graph-only edges): until they are, the callers are a
-#: lower bound.
-OPEN_CLASSES = ("unresolved-call", "reference", "name-string")
-#: A code use the graph has no edge for, by its shape (`use_shape`).
-_UNRESOLVED_CLASS = {"decorator": "decorator", "call": "unresolved-call", "": "reference"}
 NAME_MODE_PREFIX = "name:"
+MODULE = "<module>"  # the caller name of a use at module level
+
+
+class Kind(NamedTuple):
+    """What a class of hits means for the answer, and how it is reported."""
+
+    heading: str
+    open: bool = False  # its lines must be read and decided before the caller list is complete
+    evidence: bool = False  # a code use that can be the line a graph edge into the target stands for
+    sample: bool = False  # prose: a few lines and the count
+
+
+#: Every class a hit can get, in print order (``calls-other`` is printed grouped by callee).
+KINDS: dict[str, Kind] = {
+    "calls-target": Kind("CALLS THE TARGET (graph-confirmed)", evidence=True),
+    "decorator": Kind("DECORATES WITH IT (graph-confirmed)", evidence=True),
+    "unresolved-call": Kind("UNRESOLVED CALLS: read each line; the receiver's type decides", open=True, evidence=True),
+    "reference": Kind("OTHER CODE REFERENCES (passed, assigned, attribute): read for indirect calls", open=True, evidence=True),
+    "name-string": Kind(
+        "STRING LITERALS THAT ARE EXACTLY THE NAME (getattr, registries, config keys): possible dynamic use", open=True, evidence=True
+    ),
+    "calls-other": Kind("CALLS ANOTHER SYMBOL WITH THIS NAME"),
+    "import": Kind("IMPORTS / RE-EXPORTS", evidence=True),
+    "definition": Kind("DEFINITIONS of this name"),
+    "text": Kind("IN STRINGS OR COMMENTS", sample=True),
+    "unindexed": Kind("FILES THE GRAPH DOES NOT INDEX (docs, config, other languages)", sample=True),
+}
+CLASSES = tuple(KINDS)
+OPEN_CLASSES = tuple(c for c, k in KINDS.items() if k.open)
 
 
 @dataclass(frozen=True)
@@ -112,13 +108,13 @@ class Hit:
     enclosing: str = ""  # innermost def or class around the hit ("Class.method", "outer.inner"); "" at module level
     is_test: bool = False
     resolved_to: str = ""  # node id the graph resolves this use to (calls-target / calls-other / decorator)
-    how: str = ""  # "edge at this line" | "the def's only call of this name" | ""
+    how: str = ""  # how the use was matched to a graph edge: at its line, or by the receiver of the def's edge line
     note: str = ""
 
 
 @dataclass
 class GraphOnly:
-    """A graph edge into the target from a def where no searched name appears."""
+    """A graph edge into the target from a def where no code use of a searched name appears."""
 
     caller: str  # node id
     path: str
@@ -146,16 +142,14 @@ class Sites:
         return out
 
     def callers(self, include_tests: bool = False) -> list[str]:
-        """``path:def`` of each graph-confirmed call or decoration of the target: who uses it directly."""
+        """``path:def`` of each graph-confirmed call or decoration of the target (``path:<module>`` at module
+        level): who uses it directly."""
         confirmed = (
             h
             for h in self.hits
-            if h.cls in ("calls-target", "decorator")
-            and h.resolved_to == self.target.id
-            and h.enclosing
-            and (include_tests or not h.is_test)
+            if h.cls in ("calls-target", "decorator") and h.resolved_to == self.target.id and (include_tests or not h.is_test)
         )
-        return list(dict.fromkeys(f"{h.path}:{h.enclosing}" for h in confirmed))
+        return list(dict.fromkeys(f"{h.path}:{h.enclosing or MODULE}" for h in confirmed))
 
     def open_items(self, include_tests: bool = False) -> int:
         """How many lines the agent still has to decide by reading; 0 means the caller list is complete."""
@@ -187,25 +181,30 @@ def find_sites(adapter: KuzuAdapter, node_id: str, root: Path, aliases: Sequence
     sites = Sites(target=target, names=names, notes=[] if names else ["the target has no plain name to search for; graph edges only"])
     edges = _Edges.load(adapter, target, names)
     indexed = _graph_files(adapter)
-    matches = _search(sites, root, follow_import_aliases=follow_import_aliases and not aliases)
+
+    @functools.cache
+    def file_at(path: str) -> _File:
+        return _File.open(adapter, root, path, path in indexed)
+
+    matches = _search(sites, root, file_at, follow_import_aliases=follow_import_aliases and not aliases)
     covered: set[str] = set()
     for path, in_file in _by_file(matches):
-        hits, cover = _File.open(adapter, root, path, path in indexed).classify(in_file, edges, target.id)
+        hits, cover = file_at(path).classify(in_file, edges)
         sites.hits += hits
         covered |= cover
     sites.graph_only = edges.uncovered(covered)
-    if not indexed:
-        sites.notes.append("the graph indexes no files: every hit is text only")
+    sites.notes += _coverage_notes(indexed, {m.path for m in matches})
     return sites
 
 
-def _search(sites: Sites, root: Path, *, follow_import_aliases: bool) -> list[Match]:
+def _search(sites: Sites, root: Path, file_at: Callable[[str], _File], *, follow_import_aliases: bool) -> list[Match]:
     """The matches of ``sites.names``; with ``follow_import_aliases``, also of the names they are imported under
     (added to ``sites.names``, with a note)."""
     if not sites.names:
         return []
     matches = search(root, sites.names)
-    extra = import_aliases(matches, sites.names) if follow_import_aliases else []
+    found = (file_at(m.path).view.import_alias(m) for m in matches) if follow_import_aliases else ()
+    extra = [a for a in dict.fromkeys(found) if a and a not in sites.names]
     if extra:
         sites.names = sites.names + extra
         sites.notes.append("also searched import aliases: " + ", ".join(extra))
@@ -222,12 +221,32 @@ def _by_file(matches: list[Match]) -> Iterator[tuple[str, list[Match]]]:
         yield path, sorted(per_file[path])
 
 
+def _coverage_notes(indexed: set[str], paths: set[str]) -> list[str]:
+    """What the reader must know about files the graph lacks: their code uses are open, never settled."""
+    if not indexed:
+        return ["the graph indexes no files: every code use is open"]
+    missing = sorted(p for p in paths if _is_code(p) and p not in indexed)
+    if not missing:
+        return []
+    shown = ", ".join(missing[:5]) + (", …" if len(missing) > 5 else "")
+    return [f"{len(missing)} file(s) in a language the graph parses are not in the graph (new since the build, or excluded): {shown}"]
+
+
+class _Resolution(NamedTuple):
+    """What the graph says a code use reaches."""
+
+    reached: frozenset[str] = frozenset()
+    how: str = ""
+    note: str = ""  # for the reader, when the graph has an edge nearby but none for this line
+
+
 @dataclass
 class _Edges:
     """The graph's dependent edges into every symbol named like the target."""
 
+    target: str
     at_line: dict[tuple[str, int], set[str]]  # (file, call line) -> the symbols the graph resolves that line to
-    by_caller: dict[str, set[str]]  # caller id -> the same-name symbols it calls
+    by_caller: dict[str, dict[str, set[int]]]  # caller id -> same-name symbol it calls -> the edge's recorded lines
     into_target: dict[str, GraphOnly]  # caller id -> its first edge into the target itself
 
     @classmethod
@@ -238,37 +257,50 @@ class _Edges:
             "RETURN c.id, c.file_path, r.metadata, r.type, t.id, c.is_test",
             {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
         )
-        edges = cls(defaultdict(set), defaultdict(set), {})
+        edges = cls(target.id, defaultdict(set), defaultdict(lambda: defaultdict(set)), {})
         for caller, caller_file, meta, edge_type, callee, caller_is_test in rows:
             line = edge_line(meta)
             if line is not None and caller_file:
                 edges.at_line[(caller_file, line)].add(callee)
-            edges.by_caller[caller].add(callee)
+                edges.by_caller[caller][callee].add(line)
             if callee and callee == target.id and caller != callee:
                 edges.into_target.setdefault(caller, GraphOnly(caller, caller_file or "", line, edge_type, bool(caller_is_test)))
         return edges
 
-    def resolve(self, m: Match, graph_def: str, shape: str) -> tuple[set[str], str, str]:
-        """What the graph says the use at ``m`` reaches: (symbols, how it was matched, a note for the reader). An edge
-        records only its first call line, so a later call in the same def matches when the def calls exactly one
-        symbol of this name."""
-        at_line = self.at_line.get((m.path, m.line), set())
+    def resolve(self, m: Match, graph_def: str, shape: Shape, receivers: Mapping[int, Collection[str]]) -> _Resolution:
+        """What the graph says the use at ``m`` reaches. An edge records only its first call line, so a later call in
+        the same def is matched to it when the def calls one symbol of this name and on the same receiver
+        (``self.fail(`` twice); a call on another receiver stays open."""
+        at_line = self.at_line.get((m.path, m.line))
         if at_line:
-            return at_line, "edge at this line", ""
-        same = self.by_caller.get(graph_def, set()) if graph_def and shape else set()
-        if len(same) == 1:
-            return same, "the def's only call of this name", ""
-        if len(same) > 1:
-            return set(), "", "this def calls " + ", ".join(sorted(_short(t) for t in same)) + "; read the line"
-        return set(), "", ""
+            return _Resolution(frozenset(at_line), "edge at this line")
+        callees = self.by_caller.get(graph_def, {}) if shape is not Shape.OTHER else {}
+        if len(callees) == 1:
+            ((callee, lines),) = callees.items()
+            if any(receiver(m) in receivers.get(line, ()) for line in lines):
+                return _Resolution(frozenset({callee}), f"same receiver as the def's edge at line {min(lines)}")
+        if callees:
+            return _Resolution(
+                note="this def's calls of this name resolve to " + ", ".join(sorted(map(_short, callees))) + "; read the line"
+            )
+        return _Resolution()
 
     def uncovered(self, covered: set[str]) -> list[GraphOnly]:
-        """Edges into the target from a def (or, for a module-level edge, a file) that holds no text hit."""
+        """Edges into the target from a def (or, for a module-level edge, a file) that holds no code use of the names."""
         return [
             g
             for caller, g in sorted(self.into_target.items())
             if caller not in covered and not (caller.endswith(":File") and f"file:{g.path}" in covered)
         ]
+
+
+class _Use(NamedTuple):
+    """How a code use is classified against the graph."""
+
+    cls: str
+    resolved_to: str = ""
+    how: str = ""
+    note: str = ""
 
 
 @dataclass
@@ -277,6 +309,7 @@ class _File:
 
     path: str
     indexed: bool  # the graph parsed it
+    code: bool  # in a language the graph parses (when not indexed: new since the build, or excluded from it)
     is_test: bool
     view: SourceView
     graph_spans: list[Span]  # the graph's defs in this file
@@ -284,60 +317,65 @@ class _File:
     @classmethod
     def open(cls, adapter: KuzuAdapter, root: Path, path: str, indexed: bool) -> _File:
         """Read the file and, when the graph parsed it, the graph's defs in it."""
-        return cls(path, indexed, is_test_path(path), view_of(root, path), _graph_spans(adapter, path) if indexed else [])
+        spans = _graph_spans(adapter, path) if indexed else []
+        def_starts: dict[int, set[str]] = defaultdict(set)
+        for s in spans:
+            def_starts[s.start].add(_short(s.name).rsplit(".", 1)[-1])
+        return cls(path, indexed, _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans)
 
-    def classify(self, matches: list[Match], edges: _Edges, target_id: str) -> tuple[list[Hit], set[str]]:
-        """One hit per (line, class), and the graph defs (or ``file:<path>`` at module level) that hold a hit."""
+    def classify(self, matches: list[Match], edges: _Edges) -> tuple[list[Hit], set[str]]:
+        """One hit per (line, class), and the graph defs (or ``file:<path>`` at module level) whose code uses can
+        stand for their graph edges."""
+        receivers: dict[int, set[str]] = defaultdict(set)
+        for m in matches:
+            receivers[m.line].add(receiver(m))
         hits: list[Hit] = []
         seen: set[tuple[int, str]] = set()
         covered: set[str] = set()
         for m in matches:
             graph_def = innermost(self.graph_spans, m.line)
-            covered.add(graph_def or f"file:{self.path}")
-            hit = self._classify(m, graph_def, edges, target_id)
+            hit = self._classify(m, graph_def, edges, receivers)
+            if KINDS[hit.cls].evidence:
+                covered.add(graph_def or f"file:{self.path}")
             if (hit.line, hit.cls) not in seen:
                 seen.add((hit.line, hit.cls))
                 hits.append(hit)
         return hits, covered
 
-    def _classify(self, m: Match, graph_def: str, edges: _Edges, target_id: str) -> Hit:
+    def _classify(self, m: Match, graph_def: str, edges: _Edges, receivers: Mapping[int, Collection[str]]) -> Hit:
         scope = self.view.enclosing(m.line)  # None: the source cannot tell, the graph's def stands in
-        enclosing = scope if scope is not None else _short(graph_def) if graph_def else ""
-        hit = Hit(m.path, m.line, m.text.strip()[:160], "reference", m.name, enclosing=enclosing, is_test=self.is_test)
-        hit.cls = self._lexical_class(m)
-        if hit.cls == "definition" and scope is not None:
-            hit.enclosing = _scope_around_definition(enclosing, m.name)
-        if not hit.cls:
-            _classify_code_use(hit, m, graph_def, edges, target_id, scoped=scope is not None)
-        return hit
+        outer = _short(graph_def) if graph_def else ""
+        enclosing = scope if scope is not None else outer
+        lexical = self._lexical_class(m)
+        if lexical == "definition" and scope is not None:
+            enclosing = _scope_around_definition(enclosing, m.name)
+        nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
+        use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, receivers, outer if nested else "")
+        return Hit(m.path, m.line, m.text.strip()[:160], use.cls, m.name, enclosing, self.is_test, use.resolved_to, use.how, use.note)
 
     def _lexical_class(self, m: Match) -> str:
         """The class the text alone decides, or ``""`` for a code use the graph must resolve."""
-        literal = self.view.text_at(m)
-        if self.indexed and literal and names_itself(literal, m.name):
-            return "name-string"
-        if not self.indexed:
+        if not self.code:
             return "unindexed"
+        literal = self.view.text_at(m)
         if literal is not None:
-            return "text"
+            return "name-string" if names_itself(literal, m.name) else "text"
         if self.view.defines(m):
             return "definition"
-        return "import" if is_import_line(m.text) else ""
+        return "import" if self.view.imports(m) else ""
 
 
-def _classify_code_use(hit: Hit, m: Match, graph_def: str, edges: _Edges, target_id: str, *, scoped: bool) -> None:
-    """A call, decoration or other reference: matched to the graph's edges, or left for the reader."""
+def _code_use(m: Match, graph_def: str, edges: _Edges, receivers: Mapping[int, Collection[str]], outer: str) -> _Use:
+    """A call, decoration or other reference, matched to the graph's edges; open for the reader when the graph has no
+    edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it."""
     shape = use_shape(m)
-    reached, how, hit.note = edges.resolve(m, graph_def, shape)
-    if not (reached and (shape or target_id in reached)):  # a bare mention on a line with an edge is not that edge
-        hit.cls = _UNRESOLVED_CLASS[shape]
-        return
-    hit.cls = "decorator" if shape == "decorator" else "calls-target" if target_id in reached else "calls-other"
-    hit.resolved_to = target_id if target_id in reached else sorted(reached)[0]
-    hit.how = how
-    outer = _short(graph_def)
-    if scoped and graph_def and hit.enclosing.startswith(outer + "."):
-        hit.note = f"the graph credits the outer def {outer}"
+    res = edges.resolve(m, graph_def, shape, receivers)
+    to_target = edges.target in res.reached
+    if not res.reached or (shape is Shape.OTHER and not to_target):  # a bare mention on a line with an edge is not that edge
+        return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
+    cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
+    note = f"the graph credits the outer def {outer}" if outer else ""
+    return _Use(cls, edges.target if to_target else sorted(res.reached)[0], res.how, note)
 
 
 def _scope_around_definition(enclosing: str, name: str) -> str:
@@ -347,12 +385,21 @@ def _scope_around_definition(enclosing: str, name: str) -> str:
     return enclosing.removesuffix("." + name)
 
 
+@functools.cache
+def _parsed_extensions() -> frozenset[str]:
+    return frozenset(all_extensions()) | {".py", ".pyi"}
+
+
+def _is_code(path: str) -> bool:
+    """A file in a language the graph parses."""
+    return os.path.splitext(path)[1] in _parsed_extensions()
+
+
 def _graph_files(adapter: KuzuAdapter) -> set[str]:
-    """Source files the graph parsed: a File node with a parsed language's extension (a YAML or Markdown file can have
-    a File node too, but no symbols or edges, so its hits are text)."""
-    exts = frozenset(all_extensions()) | {".py", ".pyi"}
+    """Source files the graph parsed: a File node in a parsed language (a YAML or Markdown file can have a File node
+    too, but no symbols or edges, so its hits are text)."""
     rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' RETURN n.file_path")
-    return {r[0] for r in rows if r[0] and os.path.splitext(r[0])[1] in exts}
+    return {r[0] for r in rows if r[0] and _is_code(r[0])}
 
 
 def _graph_spans(adapter: KuzuAdapter, path: str) -> list[Span]:
@@ -372,20 +419,6 @@ def _short(node_id: str) -> str:
 
 # ------------------------------------------------------------------------------------------------ rendering
 
-#: Section headings in print order; calls-other and graph-only have their own grouped sections after the first five.
-_HEADINGS = {
-    "calls-target": "CALLS THE TARGET (graph-confirmed)",
-    "decorator": "DECORATES WITH IT",
-    "unresolved-call": "UNRESOLVED CALLS: read each line; the receiver's type decides",
-    "reference": "OTHER CODE REFERENCES (passed, assigned, attribute): read for indirect calls",
-    "name-string": "STRING LITERALS THAT ARE EXACTLY THE NAME (getattr, registries, config keys): possible dynamic use",
-    "import": "IMPORTS / RE-EXPORTS",
-    "definition": "DEFINITIONS of this name",
-    "text": "IN STRINGS OR COMMENTS",
-    "unindexed": "FILES THE GRAPH DOES NOT INDEX (docs, config, other languages)",
-}
-_FIRST_SECTIONS = ("calls-target", "decorator", "unresolved-call", "reference", "name-string")
-_LAST_SECTIONS = ("import", "definition", "text", "unindexed")
 _PROSE_LIMIT = 8  # prose and unindexed hits rarely decide anything: a sample, and the count
 _DEFS_SHOWN = 8
 
@@ -394,11 +427,11 @@ def render(s: Sites, include_tests: bool = False, limit: int = 40) -> str:
     """The text report: a header, one section per class with hits, and the verdict line the skills gate on."""
     groups = s.by_class(include_tests)
     out = _header(s, groups, include_tests)
-    for cls in _FIRST_SECTIONS:
-        out += _section(_HEADINGS[cls], groups[cls], limit)
-    out += _calls_other(groups["calls-other"], is_symbol=bool(s.target.id))
-    for cls in _LAST_SECTIONS:
-        out += _section(_HEADINGS[cls], groups[cls], limit if cls in ("import", "definition") else min(limit, _PROSE_LIMIT))
+    for cls, kind in KINDS.items():
+        if cls == "calls-other":
+            out += _calls_other(groups[cls], is_symbol=bool(s.target.id))
+        else:
+            out += _section(kind.heading, groups[cls], min(limit, _PROSE_LIMIT) if kind.sample else limit)
     out += _graph_only([g for g in s.graph_only if include_tests or not g.is_test], limit)
     out += ["", *_verdict(s, include_tests)]
     return "\n".join(out) + "\n"
@@ -435,13 +468,14 @@ def _calls_other(hits: list[Hit], *, is_symbol: bool) -> list[str]:
     per_callee: dict[str, list[Hit]] = defaultdict(list)
     for h in hits:
         per_callee[h.resolved_to].append(h)
-    out = [
-        f"\nCALLS ANOTHER SYMBOL WITH THIS NAME ({len(hits)}): not the target, per the graph"
+    heading = (
+        f"{KINDS['calls-other'].heading} ({len(hits)}): not the target, per the graph"
         if is_symbol
-        else f"\nCALLS THE GRAPH RESOLVES, by callee ({len(hits)})"
-    ]
+        else f"CALLS THE GRAPH RESOLVES, by callee ({len(hits)})"
+    )
+    out = ["\n" + heading]
     for callee, hs in sorted(per_callee.items(), key=lambda kv: -len(kv[1])):
-        defs = sorted({h.enclosing or "<module>" for h in hs})
+        defs = sorted({h.enclosing or MODULE for h in hs})
         more = f", +{len(defs) - _DEFS_SHOWN} more" if len(defs) > _DEFS_SHOWN else ""
         out.append(f"  -> {_short(callee)} ({callee.split(':')[0]}): {len(hs)} lines in {', '.join(defs[:_DEFS_SHOWN])}{more}")
     return out
@@ -450,7 +484,9 @@ def _calls_other(hits: list[Hit], *, is_symbol: bool) -> list[str]:
 def _graph_only(edges: list[GraphOnly], limit: int) -> list[str]:
     if not edges:
         return []
-    out = [f"\nGRAPH-ONLY ({len(edges)}): a {edges[0].via} edge into the target from a def with no text hit (alias, dynamic call): read it"]
+    out = [
+        f"\nGRAPH-ONLY ({len(edges)}): edges into the target from a def with no code use of these names (an alias, a dynamic call): read each"
+    ]
     out += [f"  {g.path}:{g.line or '?'}  in {_short(g.caller)}  ({g.via})" for g in edges[:limit]]
     return out
 

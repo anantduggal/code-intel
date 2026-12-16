@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -11,8 +12,8 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.db import KuzuAdapter
-from code_intel.skills.sites import Sites, find_sites, render
-from code_intel.skills.source import LineView, Match, PythonView, search, use_shape
+from code_intel.skills.sites import Hit, Sites, find_sites, render
+from code_intel.skills.source import LineView, Match, PythonView, Shape, search, use_shape, view_of
 from code_intel.tests.graph_fixture import build_python_graph
 
 FILES = {
@@ -72,17 +73,22 @@ def test_total():
 CART_TOTAL = "shop/cart.py:Cart.total:Method"
 
 
-@pytest.fixture(scope="module")
-def shop(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    root = tmp_path_factory.mktemp("sites") / "repo"
-    graph = build_python_graph(root, FILES)
+def built(root: Path, files: dict[str, str]) -> Path:
+    """Write ``files`` under ``root``, build their graph, and return the graph's path."""
+    graph = build_python_graph(root, files)
     db = root.parent / "graph.db"
     adapter = KuzuAdapter(db)
     adapter.init_db()
     adapter.drop_and_recreate()
     adapter.bulk_load(graph)
     del adapter
-    return root, db
+    return db
+
+
+@pytest.fixture(scope="module")
+def shop(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    root = tmp_path_factory.mktemp("sites") / "repo"
+    return root, built(root, FILES)
 
 
 @pytest.fixture(scope="module")
@@ -185,6 +191,135 @@ def test_cli_name_mode_searches_a_word_with_no_graph_symbol(shop: tuple[Path, Pa
     assert run.exit_code == 0 and "Name mode" in run.output and "shop/cart.py:6" in run.output
 
 
+# ------------------------------------------------------------------------------------------------ closed only when settled
+# A use is closed only when the graph or the text settles it; each spec below is a way a use could be closed wrongly.
+
+EDGE_FILES = {
+    "lib/__init__.py": "",
+    "lib/core.py": """class A:
+    def fail(self):
+        return 1
+
+
+class B:
+    def fail(self):
+        return 2
+
+
+class C:
+    def fail(self): return self.inner.fail()
+
+
+class Registry:
+    def register(self, fn):
+        return fn
+
+
+def helper(x):
+    return x
+
+
+DEFAULT = helper(3)
+
+
+def mixed(a: A, b):
+    a.fail()
+    return b.fail()
+
+
+def twice(a: A):
+    a.fail()
+    return a.fail()
+
+
+def install(registry):
+    @registry.register
+    def plugin():
+        return 0
+    return plugin
+""",
+    "lib/use.py": """from lib.core import (
+    helper as h,
+)
+
+
+def via_alias():
+    return h(1)
+
+
+def commented():
+    # helper, called through its alias
+    return h(2)
+""",
+}
+FRESH = "lib/fresh.py", "from lib.core import helper\n\n\ndef late():\n    return helper(4)\n"
+
+
+@pytest.fixture(scope="module")
+def edge_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, KuzuAdapter]:
+    root = tmp_path_factory.mktemp("edges") / "repo"
+    db = built(root, EDGE_FILES)
+    (root / FRESH[0]).write_text(FRESH[1])  # written after the build: the graph does not have it
+    a = KuzuAdapter(db)
+    a.init_db(read_only=True)
+    return root, a
+
+
+def sites_of(edge_repo: tuple[Path, KuzuAdapter], node_id: str, *, follow_import_aliases: bool = True) -> Sites:
+    root, adapter = edge_repo
+    return find_sites(adapter, node_id, root, follow_import_aliases=follow_import_aliases)
+
+
+def hit_at(sites: Sites, path: str, needle: str) -> Hit:
+    """The hit on the line of ``path`` that holds ``needle`` (the needle names the line, the spec stays readable)."""
+    source = {**EDGE_FILES, FRESH[0]: FRESH[1]}[path]
+    line = next(i for i, text in enumerate(source.split("\n"), 1) if needle in text)
+    return next(h for h in sites.hits if (h.path, h.line) == (path, line))
+
+
+def test_a_decorator_the_graph_cannot_resolve_is_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    sites = sites_of(edge_repo, "lib/core.py:Registry.register:Method")
+    assert hit_at(sites, "lib/core.py", "@registry.register").cls == "unresolved-call"
+    assert sites.open_items() >= 1
+
+
+def test_a_same_name_call_on_another_receiver_stays_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    hit = hit_at(sites_of(edge_repo, "lib/core.py:B.fail:Method"), "lib/core.py", "return b.fail()")
+    assert hit.cls == "unresolved-call" and "A.fail" in hit.note
+
+
+def test_a_second_call_on_the_same_receiver_is_credited_like_the_first(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    assert hit_at(sites_of(edge_repo, "lib/core.py:A.fail:Method"), "lib/core.py", "    return a.fail()").cls == "calls-target"
+
+
+def test_a_code_file_the_graph_lacks_is_open_not_unindexed(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    sites = sites_of(edge_repo, "lib/core.py:helper:Function")
+    assert hit_at(sites, FRESH[0], "return helper(4)").cls == "unresolved-call"
+    assert any(FRESH[0] in note and "not in the graph" in note for note in sites.notes)
+
+
+def test_a_module_level_call_is_listed_as_a_module_caller(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    assert "lib/core.py:<module>" in sites_of(edge_repo, "lib/core.py:helper:Function").callers()
+
+
+def test_on_a_one_line_def_only_the_defined_name_is_the_definition(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    sites = sites_of(edge_repo, "lib/core.py:C.fail:Method")
+    line = hit_at(sites, "lib/core.py", "return self.inner.fail()").line
+    classes = sorted(h.cls for h in sites.hits if (h.path, h.line) == ("lib/core.py", line))
+    assert len(classes) == 2 and classes.count("definition") == 1
+
+
+def test_a_multi_line_import_is_an_import_and_its_alias_is_followed(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    sites = sites_of(edge_repo, "lib/core.py:helper:Function")
+    assert "h" in sites.names
+    assert hit_at(sites, "lib/use.py", "helper as h,").cls == "import"
+
+
+def test_an_edge_from_a_def_whose_only_mention_is_prose_is_graph_only(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    sites = sites_of(edge_repo, "lib/core.py:helper:Function", follow_import_aliases=False)
+    assert "lib/use.py:commented:Function" in [g.caller for g in sites.graph_only]
+
+
 # ------------------------------------------------------------------------------------------------ source.py
 
 
@@ -202,9 +337,15 @@ def match(text: str, name: str = "total") -> Match:
 
 @pytest.mark.parametrize(
     ("text", "shape"),
-    [("x = total(1)", "call"), ("total <int>(1)", "call"), ("total!(x)", "call"), ("@total", "decorator"), ("f(total)", "")],
+    [
+        ("x = total(1)", Shape.CALL),
+        ("total <int>(1)", Shape.CALL),
+        ("total!(x)", Shape.CALL),
+        ("@total", Shape.DECORATOR),
+        ("f(total)", Shape.OTHER),
+    ],
 )
-def test_use_shape_reads_the_characters_around_the_name(text: str, shape: str) -> None:
+def test_use_shape_reads_the_characters_around_the_name(text: str, shape: Shape) -> None:
     assert use_shape(match(text)) == shape
 
 
@@ -213,6 +354,8 @@ def test_use_shape_reads_the_characters_around_the_name(text: str, shape: str) -
     [
         ("x = total()", None),  # code
         ("// the total", ""),  # a comment
+        ("  * the total", ""),  # a block comment's continuation
+        ("-- the total", ""),
         ('k = "total"', "total"),  # inside a one-line literal: its value
         ('msg = "the total is"', "the total is"),
     ],
@@ -231,3 +374,55 @@ def test_python_view_reads_scopes_and_strings_from_the_parser() -> None:
 
 def test_python_view_is_none_for_a_file_that_does_not_parse() -> None:
     assert PythonView.parse("def (:\n") is None
+
+
+def test_files_git_lists_are_searched_even_under_a_build_folder_but_never_the_graphs_own(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "lib" / "build").mkdir(parents=True)
+    (tmp_path / "lib" / "build" / "tool.py").write_text("total()\n")
+    (tmp_path / ".code-intel").mkdir()
+    (tmp_path / ".code-intel" / "names.json").write_text('["total"]\n')
+    assert [m.path for m in search(tmp_path, ["total"])] == ["lib/build/tool.py"]
+
+
+def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("x = 1\f\ny = 2\ntotal()\n")  # a form feed is not a line break to Python
+    assert [m.line for m in search(tmp_path, ["total"])] == [3]
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("lib.rs", "let x: Foo<'a> = total(x);"),  # a Rust lifetime opens no string
+        ("lib.c", "*out = total(x);"),  # a pointer write, not a comment line
+        ("lib.c", "#define T total(x)"),  # the preprocessor, not a comment
+        ("lib.c", "--n; total();"),
+        ("app.js", "const s = `${total(x)}`;"),  # a template substitution is code
+    ],
+)
+def test_line_patterns_never_read_code_as_prose(path: str, text: str) -> None:
+    assert view_of(Path("."), path, {}).text_at(match(text)) is None
+
+
+def test_a_call_inside_an_f_string_is_code() -> None:
+    view = PythonView.parse('x = f"{total(1)}"\n')
+    assert view is not None and view.text_at(match('x = f"{total(1)}"')) is None
+
+
+@pytest.mark.parametrize(
+    "text", ["pub fn total(x: u32) -> u32 {", "func (s *S) total() int {", "export async function total() {", "class total:"]
+)
+def test_a_defining_keyword_right_before_the_name_makes_it_a_definition(text: str) -> None:
+    assert LineView().defines(match(text))
+
+
+def test_a_method_the_graph_starts_on_this_line_is_a_definition_where_no_keyword_says_so() -> None:
+    assert LineView(def_starts={1: {"total"}}).defines(match("  total(x) {"))
+    assert not LineView().defines(match("  total(x) {"))
+
+
+def test_only_the_name_a_def_introduces_is_its_definition() -> None:
+    text = "    def total(self): return self.inner.total()"
+    view = PythonView.parse("class C:\n" + text + "\n")
+    first, second = (Match("x", 2, col, text, "total") for col in (text.index("total"), text.rindex("total")))
+    assert view is not None and view.defines(first) and not view.defines(second)
