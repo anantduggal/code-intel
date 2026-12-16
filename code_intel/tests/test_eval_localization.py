@@ -52,6 +52,26 @@ def test_fold_keeps_first_occurrence_and_folds_constructors():
     assert ranked["func"] == ["a/x.py:C", "a/y.py:f", "a/x.py:C.run"]
 
 
+def test_fold_writes_rust_trait_impls_and_containers_as_the_golds_do():
+    ranked = metrics.fold(
+        [
+            "src/lib.rs:<ArrayVec as Fill>.fill:Method",
+            "src/lib.rs:<Foo<T> as a::Trait<U>>.m:Method",
+            "src/lib.rs:Fill:Interface",
+            "src/kind.rs:Kind:Enum",
+            "src/lib.rs:ArrayVec.push:Method",
+        ]
+    )
+    assert ranked["func"] == [
+        "src/lib.rs:ArrayVec.fill",
+        "src/lib.rs:Foo.m",
+        "src/lib.rs:Fill",
+        "src/kind.rs:Kind",
+        "src/lib.rs:ArrayVec.push",
+    ]
+    assert ranked["module"] == ["src/lib.rs:ArrayVec", "src/lib.rs:Foo", "src/lib.rs:Fill", "src/kind.rs:Kind"]
+
+
 def test_acc_at_k_needs_min_gold_k_hits_and_skips_an_empty_gold():
     assert metrics.acc_at_k([1, 7], 5) == 0.0
     assert metrics.acc_at_k([1, 7], 1) == 1.0  # one slot, one gold item in it
@@ -216,6 +236,41 @@ def test_a_build_slower_than_its_timeout_counts_as_a_miss(tmp_path):
     result = json.loads(out.read_text())
     assert result["tasks"]["slow-1"]["gold_source"] == "build failed"
     assert result["summary"]["func@10"] == {"mean": 0.0, "hits": 0, "n": 1}
+
+
+def test_a_typescript_task_is_built_as_a_frontend_and_scored_on_its_own_paths(tmp_path):
+    run = _load("run")
+    clone = tmp_path / "clones" / "example__web"
+    (clone / "src").mkdir(parents=True)
+    (clone / "src" / "env.ts").write_text(
+        'export class DefaultEnvironment {\n  getLogGroupName(): string { return ""; }\n}\n'
+        "export function assumeRole(seconds: number) { return seconds; }\n"
+    )
+    git = ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "web"]):
+        subprocess.run([*git, *args], check=True)
+    sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    tasks = tmp_path / "tasks.jsonl"
+    row = {
+        "instance_id": "web-1",
+        "repo": "example/web",
+        "base_commit": sha,
+        "language": "tsjs",
+        "problem_statement": "DefaultEnvironment getLogGroupName returns an empty log group name",
+        "edit_functions": ["src/env.ts:DefaultEnvironment.getLogGroupName"],
+    }
+    tasks.write_text(json.dumps(row))
+    out = tmp_path / "result.json"
+    argv = ["--tasks", str(tasks), "--repos", str(tmp_path / "clones"), "--work", str(tmp_path / "work")]
+    assert run.main([*argv, "--out", str(out)]) == 0
+    task = json.loads(out.read_text())["tasks"]["web-1"]
+    assert task["gold_source"] != "build failed"
+    assert task["ranks"]["file"] == [1]  # the gold file, by its path in the repository, not "frontend/src/env.ts"
+    assert task["ranks"]["func"][0] <= 2
+    (clone / "frontend").mkdir()
+    (clone / "frontend" / "app.ts").write_text("export const app = 1;\n")
+    assert run.unmounted("frontend/frontend/app.ts:app:Constant", clone) == "frontend/app.ts:app:Constant"
+    assert run.unmounted("frontend/app.ts:app:Constant", clone) == "frontend/app.ts:app:Constant"  # a real path
 
 
 _SHOP_ISSUE = (

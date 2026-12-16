@@ -22,11 +22,14 @@ import random
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 #: The k values reported for each level (LocAgent's Lite set uses file 1/3/5, module 5/10, function 5/10).
 K: dict[str, tuple[int, ...]] = {"file": (1, 3, 5, 10), "module": (5, 10), "func": (1, 5, 10)}
 LEVELS = ("file", "module", "func")
-_DEF_KINDS = frozenset({"Function", "Method", "Class"})
+#: Definitions a gold can name: functions and methods, and class-like containers (Java / TS interfaces, Rust traits,
+#: enums), as the multi-language golds count them. Django's indexes hold none of the last two kinds.
+_DEF_KINDS = frozenset({"Function", "Method", "Class", "Interface", "Enum"})
 
 
 @dataclass
@@ -41,6 +44,21 @@ class Gold:
 
 def _strip_init(qualified: str) -> str:
     return qualified[: -len(".__init__")] if qualified.endswith(".__init__") else qualified
+
+
+def _impl_type(qualified: str) -> str:
+    """A Rust trait impl's method under its implementing type, as the golds write it:
+    ``<Foo<T> as a::Trait<U>>.m`` -> ``Foo.m`` (code-intel's name says which trait; the gold's does not)."""
+    if not qualified.startswith("<"):
+        return qualified
+    depths = accumulate((char == "<") - (char == ">") for char in qualified)
+    end = next((i for i, depth in enumerate(depths) if depth == 0), len(qualified) - 1)  # the "<" that opens it closes
+    implementor = qualified[1:end].split(" as ", 1)[0]
+    return implementor.split("<", 1)[0].rsplit("::", 1)[-1] + qualified[end + 1 :]
+
+
+def _canonical(qualified: str) -> str:
+    return _strip_init(_impl_type(qualified))
 
 
 def gold_from_edit_functions(edit_functions: Iterable[str]) -> Gold:
@@ -59,9 +77,13 @@ def gold_from_edit_functions(edit_functions: Iterable[str]) -> Gold:
 
 
 def split_id(node_id: str) -> tuple[str, str, str]:
-    """``path:Qualified.name:Kind`` -> (path, qualified name, kind); a bare path gives ("path", "", "")."""
-    parts = node_id.rsplit(":", 2)
-    return (parts[0], parts[1], parts[2]) if len(parts) == 3 else (node_id, "", "")
+    """``path:Qualified.name:Kind`` -> (path, qualified name, kind); a bare path gives ("path", "", "").
+
+    The path ends at the first colon and the kind starts after the last: a qualified name may hold colons of its own
+    (Rust's ``<Foo as fmt::Display>.fmt``), a repository path does not."""
+    path, _, rest = node_id.partition(":")
+    qualified, _, kind = rest.rpartition(":")
+    return (path, qualified, kind) if qualified and kind else (node_id, "", "")
 
 
 def fold(node_ids: Iterable[str]) -> dict[str, list[str]]:
@@ -80,8 +102,9 @@ def fold(node_ids: Iterable[str]) -> dict[str, list[str]]:
             continue
         add("file", path)
         if qualified and kind in _DEF_KINDS:
-            add("module", f"{path}:{qualified.split('.')[0]}")
-            add("func", f"{path}:{_strip_init(qualified)}")
+            name = _canonical(qualified)
+            add("module", f"{path}:{name.split('.')[0]}")
+            add("func", f"{path}:{name}")
     return out
 
 
