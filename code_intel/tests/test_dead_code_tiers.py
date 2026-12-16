@@ -35,8 +35,14 @@ LEGACY = (
 APP = "def report(stats):\n    return stats.summary()\n\n\nreport(None)\n"
 
 
+def _meta(graph: KnowledgeGraph, node_id: str) -> dict:
+    node = graph.get_node(node_id)
+    assert node is not None, node_id
+    return node.metadata or {}
+
+
 def _detail(graph: KnowledgeGraph, node_id: str) -> tuple[str, str]:
-    meta = graph.get_node(node_id).metadata or {}
+    meta = _meta(graph, node_id)
     return meta.get("dead_status", ""), meta.get("dead_detail", "")
 
 
@@ -57,7 +63,7 @@ def test_a_symbol_only_dead_code_calls_or_reads_is_unreachable(tmp_path: Path) -
 def test_a_method_of_a_dead_class_whose_name_is_read_elsewhere_is_unreachable(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path, {"shop/legacy.py": LEGACY, "shop/app.py": APP})
     assert _detail(graph, "shop/legacy.py:LegacyReport.summary:Method") == ("dead", "orphaned_chain")
-    evidence = (graph.get_node("shop/legacy.py:LegacyReport.summary:Method").metadata or {})["dead_evidence"]
+    evidence = _meta(graph, "shop/legacy.py:LegacyReport.summary:Method")["dead_evidence"]
     assert "its class LegacyReport is dead, so it cannot run (its name is read at report at shop/app.py:2)" in evidence
 
 

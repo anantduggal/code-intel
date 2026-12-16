@@ -161,7 +161,11 @@ def render_where(out: Out, d: dict[str, Any]) -> None:
 
 #: The tiers ``code-intel dead`` lists: (title, key in the data, row style). Unreachable: only dead code refers to
 #: these, so they are deleted together with it (docs/decisions/0072-dead-code-tiers.md).
-DEAD_TIERS = (("Confirmed dead", "confirmed", "red"), ("Unreachable (only dead code refers to these)", "unreachable", "yellow"))
+#: (title, data key, row style) of each listed dead-code tier, in order
+DEAD_TIERS: tuple[tuple[str, str, str | None], ...] = (
+    ("Confirmed dead", "confirmed", "red"),
+    ("Unreachable (only dead code refers to these)", "unreachable", "yellow"),
+)
 
 
 def render_dead(out: Out, d: dict[str, Any], limit: int, show_possibly: bool) -> None:
