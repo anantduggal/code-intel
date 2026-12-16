@@ -45,8 +45,8 @@ _SNIPPET_CHARS = 200
 LITERAL_WEIGHT = 2.0
 #: RRF weight of the semantic list (tuned on the concept sets with the default local embedder).
 SEMANTIC_WEIGHT = 1.0
-#: Issue-length queries rank on the body records first. Measured by the QUALITY-LOC harness (SWE-bench Lite
-#: Django, n=20, tests excluded): the body list alone reaches file@5 0.75 and func@10 0.45, while the metadata list
+#: Issue-length queries rank on the body records first. Measured on SWE-bench Lite
+#: Django localization (LocAgent Acc@k, n=20, tests excluded): the body list alone reaches file@5 0.75 and func@10 0.45, while the metadata list
 #: alone gets 0.50 / 0.20. Metadata records are short, so BM25 length normalisation favours any short record that
 #: shares a few of a long query's hundreds of words; fused at weight 1 it pulled the ranking down to 0.55 / 0.30.
 LONG_QUERY_WORDS = 20

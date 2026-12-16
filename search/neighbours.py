@@ -1,9 +1,11 @@
 """Call neighbours of every symbol, stored with the search indexes so that search can expand without the database.
 
 When an issue names a function, the fix is often in its caller or in what it calls. Search fuses, as one more
-list, the one-hop CALLS neighbours (both directions) of the definitions a query names. Measured by the QUALITY-LOC
-harness (SWE-bench Lite Django, n=20): file@1 0.35 -> 0.50 and func@5 0.35 -> 0.45. EXTENDS / IMPLEMENTS
-neighbours changed nothing, so only CALLS is stored.
+list, the one-hop CALLS neighbours (both directions) of the definitions a query names. Measured on SWE-bench
+Lite Django localization (LocAgent Acc@k): at n=20, file@1 0.35 -> 0.50 and func@5 0.35 -> 0.45. At n=102 the
+effect is within noise (file@1 +0.04, func@5 +0.05, func@10 -0.03, every paired CI crossing zero). It is kept for the
+first ranks, which agents read, at 74 ms of build and ~0.1 ms per query on Django. EXTENDS / IMPLEMENTS neighbours
+changed nothing, so only CALLS is stored.
 
 The file is a CSR over the positions of ``symbols.json``: ``indptr[i]:indptr[i+1]`` are the neighbour positions of
 symbol ``i``. It is loaded into memory as two int32 arrays (Django: 45k symbols).
