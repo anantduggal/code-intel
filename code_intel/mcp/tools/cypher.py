@@ -1,8 +1,17 @@
 """Cypher tool implementation for the code-intelligence MCP server.
 
-Executes read-only Cypher queries against the knowledge graph with two-layer
-safety: keyword rejection (fast fail) and KuzuDB read-only transactions
-(database-level backup).  Auto-injects LIMIT when missing and caps at 1000.
+The tool runs agent-written Cypher, so it is an attack surface. Kuzu's read-only database and read-only
+transactions stop graph writes, but not ``LOAD FROM '<file>'`` (reads any file) or ``COPY (...) TO '<file>'`` (writes
+one). So every query first passes ``validate_read_query``:
+
+- it must start with a reading clause (MATCH, OPTIONAL MATCH, WITH, UNWIND, RETURN);
+- it must hold one statement;
+- no clause outside the reading set may appear anywhere: LOAD, COPY, CALL, ATTACH, INSTALL, EXPORT, IMPORT,
+  CREATE, MERGE, SET, DELETE, DROP, ALTER, and so on.
+
+String literals and comments are skipped the way the openCypher lexer reads them. A keyword hidden by any reading
+of an escape is still found. The query then runs in a read-only transaction on a database opened read-only.
+LIMIT is injected when missing and capped at 1000.
 """
 
 from __future__ import annotations
@@ -13,27 +22,95 @@ from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_table
 from code_intel.mcp.hints import cypher_hints
 
-_WRITE_KEYWORDS = frozenset({"CREATE", "DELETE", "SET", "MERGE", "REMOVE", "DROP", "ALTER"})
 _DEFAULT_LIMIT = 100
 _MAX_LIMIT = 1000
 
+#: A query must start with one of these.
+_READ_START = frozenset({"MATCH", "OPTIONAL", "WITH", "UNWIND", "RETURN"})
+
+#: Clauses (and clause words) that may not appear anywhere: writes, file access, procedures, extensions, admin.
+_FORBIDDEN = frozenset({
+    "LOAD", "COPY", "CALL", "ATTACH", "DETACH", "INSTALL", "UNINSTALL", "EXTENSION", "EXPORT", "IMPORT", "USE",
+    "CREATE", "MERGE", "SET", "DELETE", "REMOVE", "DROP", "ALTER", "TRUNCATE", "FOREACH",
+    "BEGIN", "COMMIT", "ROLLBACK", "CHECKPOINT", "TRANSACTION", "PROJECT", "YIELD", "FROM", "EXPLAIN", "PROFILE",
+})
+
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+_EXAMPLE = "Example: `MATCH (n:CodeNode) WHERE n.name = 'foo' RETURN n.id, n.name`"
+
+
+def _code_parts(query: str, backslash_escapes: bool) -> list[str] | None:
+    """The query with string literals, backtick names and comments removed; None if a literal is unterminated."""
+    out: list[str] = []
+    i, n = 0, len(query)
+    while i < n:
+        c = query[i]
+        if c in "'\"`":
+            j = i + 1
+            while j < n:
+                if backslash_escapes and c != "`" and query[j] == "\\":
+                    j += 2
+                    continue
+                if query[j] == c:
+                    if j + 1 < n and query[j + 1] == c:  # doubled quote
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if j >= n:
+                return None
+            out.append(" ")
+            i = j + 1
+        elif query.startswith("//", i):
+            j = query.find("\n", i)
+            i = n if j == -1 else j
+            out.append(" ")
+        elif query.startswith("/*", i):
+            j = query.find("*/", i + 2)
+            if j == -1:
+                return None
+            out.append(" ")
+            i = j + 2
+        else:
+            out.append(c)
+            i += 1
+    return ["".join(out)]
+
+
+def validate_read_query(query: str) -> str | None:
+    """None if ``query`` is a single read-only query; otherwise the reason it is rejected."""
+    readings = [_code_parts(query, True), _code_parts(query, False)]
+    if any(r is None for r in readings):
+        return "unterminated string, name or comment"
+    for (code,) in readings:  # type: ignore[misc]
+        body = code.strip().rstrip(";").strip()
+        if ";" in body:
+            return "more than one statement"
+        words = [
+            (m.group(0).upper(), code[m.start() - 1] if m.start() else " ")
+            for m in _WORD.finditer(code)
+        ]
+        if not words or words[0][0] not in _READ_START:
+            first = words[0][0] if words else "(nothing)"
+            return f"starts with `{first}`: a query must start with MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN"
+        for word, before in words:
+            # n.set / :Label / $param are names, not clauses
+            if word in _FORBIDDEN and before not in ".:$":
+                return f"contains `{word}`: only reading clauses are allowed"
+    return None
+
 
 def _reject_write_keywords(query: str) -> str | None:
-    """Fast-fail: return error message if query contains write keywords.
-
-    Returns None if the query is safe, or an error string explaining the
-    rejection with a read-only alternative suggestion.
-    """
-    upper = query.upper()
-    for kw in _WRITE_KEYWORDS:
-        if re.search(rf"\b{kw}\b", upper):
-            return (
-                f"**Query rejected:** contains `{kw}`. "
-                "This tool only supports read-only queries.\n\n"
-                "**Suggestion:** Use MATCH ... RETURN to read data. "
-                f"Example: `MATCH (n:CodeNode) WHERE n.name = 'foo' RETURN n.id, n.name`"
-            )
-    return None
+    """Markdown rejection message for a query that is not a single read-only query; None when it is allowed."""
+    reason = validate_read_query(query)
+    if reason is None:
+        return None
+    return (
+        f"**Query rejected:** {reason}. This tool runs read-only queries "
+        "(MATCH / OPTIONAL MATCH / WITH / UNWIND / WHERE / RETURN / ORDER BY / SKIP / LIMIT).\n\n"
+        f"**Suggestion:** Use MATCH ... RETURN to read data. {_EXAMPLE}"
+    )
 
 
 def _inject_limit(query: str) -> str:

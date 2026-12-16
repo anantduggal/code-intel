@@ -807,28 +807,45 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
 
 
+_LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 @cli.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
+@click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
+@click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
+@click.option("--cors-origin", "cors_origins", multiple=True, help="Browser origin allowed by CORS (repeatable; default none)")
 @click.option("--verbose", is_flag=True, default=False, help="Show full request/response logging")
-def serve(port: int, db: str, verbose: bool) -> None:
-    """Start the MCP server over HTTP (JSON-RPC transport).
-
-    Run ngrok in a second pane: ngrok http {port}
-    """
+def serve(
+    port: int, host: str, db: str, token: str | None, allowed_hosts: tuple[str, ...], cors_origins: tuple[str, ...],
+    verbose: bool,
+) -> None:
+    """Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise."""
     db_path = _validate_db(db)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
 
+    shown = "localhost" if host in _LOOPBACK_BINDS else host
     click.echo(
-        f"Starting code-intel MCP server on port {port}...\n"
+        f"Starting code-intel MCP server on {host}:{port}...\n"
         f"  DB:           {db_path}\n"
-        f"  MCP endpoint: http://localhost:{port}/mcp\n"
-        f"  Health:       http://localhost:{port}/health\n"
+        f"  MCP endpoint: http://{shown}:{port}/mcp\n"
+        f"  Health:       http://{shown}:{port}/health\n"
         "Press Ctrl+C to stop. Restart after `code-intel build` to pick up a new graph."
     )
+    if host not in _LOOPBACK_BINDS:
+        click.echo(
+            f"WARNING: listening on {host}, not only this machine."
+            + ("" if token else " No --token is set: anyone who can reach this port can read the code graph.")
+            + " Clients must send a Host header named by --host or --allowed-host.",
+            err=True,
+        )
 
-    app = create_serve_app(db_path, verbose=verbose)
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="debug" if verbose else "warning")
+    app = create_serve_app(
+        db_path, verbose=verbose, host=host, allowed_hosts=allowed_hosts, cors_origins=cors_origins, token=token
+    )
+    uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")
 
 
 @cli.command()

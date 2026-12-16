@@ -11,6 +11,8 @@ Tools are wired in via ``register_tools(mcp, adapter, ...)``.
 from __future__ import annotations
 
 import contextlib
+import hmac
+import inspect
 import json
 import logging
 import os
@@ -20,6 +22,8 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -30,7 +34,7 @@ from code_intel.mcp.resources import register_resources
 from code_intel.mcp.staleness import check_staleness, format_staleness_header
 from code_intel.mcp.tools.context import format_context
 from code_intel.mcp.tools.coupling import format_coupling
-from code_intel.mcp.tools.cypher import format_cypher
+from code_intel.mcp.tools.cypher import _inject_limit, format_cypher, validate_read_query
 from code_intel.mcp.tools.dead_code import format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
@@ -54,6 +58,13 @@ from search.symbols import load_symbol_index
 logger = logging.getLogger(__name__)
 
 _MCP_NAME = "code-intel"
+
+#: Names the HTTP server answers to by default: loopback only (DNS-rebinding protection).
+LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "[::1]")
+LOOPBACK_HOST_HEADERS: tuple[str, ...] = tuple(h for n in LOOPBACK_HOSTS for h in (n, f"{n}:*"))
+LOOPBACK_ORIGINS: tuple[str, ...] = tuple(o for n in LOOPBACK_HOSTS for o in (f"http://{n}", f"http://{n}:*"))
+#: Bind addresses that are not a name a client would send in its Host header.
+WILDCARD_HOSTS: frozenset[str] = frozenset({"0.0.0.0", "::", ""})
 # Tools backed by the optional 'intent' extra (vector store); listed only when they are registered.
 _INTENT_TOOLS_TEXT = (
     "query_intent (search developer intent: commit messages, PRs, comments), "
@@ -444,22 +455,22 @@ def register_tools(
         f"Edge types: {', '.join(e.value for e in EdgeType)}"
     )
 
-    @mcp.tool()
     async def cypher(query: str, include_hints: bool = True) -> str:
-        f"""Execute a read-only Cypher query against the knowledge graph.
+        """Execute a read-only Cypher query against the knowledge graph.
 
         Args:
             query: Cypher MATCH/RETURN statement (e.g. "MATCH (n:CodeNode) WHERE n.name = 'login' RETURN n.id, n.kind").
                 Write-keywords (CREATE, DELETE, SET, etc.) are rejected. LIMIT auto-injected if missing (default 100, max 1000).
             include_hints: Set false to suppress Next Steps section.
 
-        {_cypher_schema}
-
         Output: Markdown table of query results.
 
         Related: context (structured symbol view) | query (text search) | schema resource (repo://schema)
         """
         return format_cypher(adapter, query, staleness_header, include_hints=include_hints)
+
+    # A docstring cannot be an f-string (it would be None), so the schema is appended here.
+    mcp.add_tool(cypher, name="cypher", description=inspect.cleandoc(cypher.__doc__ or "") + "\n\n" + _cypher_schema)
 
     # -- Register intent tools (graceful degradation if the key or the 'intent' extra is missing) --
     intent_tools, intent_reason = _intent_tools_status()
@@ -550,12 +561,21 @@ def _build_process_groups(
     return groups if groups else None
 
 
-def create_mcp_server(db_path: Path, verbose: bool = False) -> FastMCP:
+def create_mcp_server(
+    db_path: Path,
+    verbose: bool = False,
+    adapter: KuzuAdapter | None = None,
+    allowed_hosts: list[str] | None = None,
+    allowed_origins: list[str] | None = None,
+) -> FastMCP:
     """Create and configure the FastMCP server with registered tools.
 
     Args:
         db_path: Path to the KuzuDB database directory.
         verbose: Enable verbose logging when True.
+        adapter: An open adapter to share; by default the database is opened read-only here.
+        allowed_hosts: Host headers the HTTP transport accepts (DNS-rebinding protection); default loopback only.
+        allowed_origins: Origin headers it accepts; default loopback only.
 
     Returns:
         A configured FastMCP instance with tools registered.
@@ -563,31 +583,58 @@ def create_mcp_server(db_path: Path, verbose: bool = False) -> FastMCP:
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
 
-    adapter = KuzuAdapter(db_path)
-    adapter.init_db()
+    if adapter is None:
+        adapter = KuzuAdapter(db_path)
+        adapter.init_db(read_only=True)
 
     # Derive repo_path from db_path: .code-intel/graph.db -> parent of .code-intel
     repo_path = str(db_path.parent.parent)
 
     transport_security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=False,
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts if allowed_hosts is not None else list(LOOPBACK_HOST_HEADERS),
+        allowed_origins=allowed_origins if allowed_origins is not None else list(LOOPBACK_ORIGINS),
     )
     mcp = FastMCP(name=_MCP_NAME, instructions=_mcp_instructions(intent_tools=_intent_tools_status()[0]), stateless_http=True, transport_security=transport_security)
     register_tools(mcp, adapter, repo_path=repo_path, db_path=db_path)
     return mcp
 
 
-def create_serve_app(db_path: Path, verbose: bool = False) -> FastAPI:
+def create_serve_app(
+    db_path: Path,
+    verbose: bool = False,
+    host: str = "127.0.0.1",
+    allowed_hosts: tuple[str, ...] = (),
+    cors_origins: tuple[str, ...] = (),
+    token: str | None = None,
+) -> FastAPI:
     """Create the full FastAPI application wrapping the MCP server.
+
+    Secure by default: the database is opened read-only; requests must carry a loopback Host header (plus ``host``
+    and ``allowed_hosts`` when given), which blocks DNS rebinding; CORS is off unless ``cors_origins`` are given;
+    and with ``token`` every request needs ``Authorization: Bearer <token>``.
 
     Args:
         db_path: Path to the KuzuDB database directory.
         verbose: Enable verbose logging when True.
+        host: The address the server binds (added to the accepted Host headers unless it is a wildcard).
+        allowed_hosts: Further Host header names to accept (e.g. a public hostname in front of the server).
+        cors_origins: Browser origins allowed to call the server (none by default).
+        token: Shared secret required as a bearer token on every request.
 
     Returns:
-        A FastAPI app with CORS, /health, and MCP transport mounted at /.
+        A FastAPI app with /health, the /api/mcp bridge, and the MCP transport mounted at /.
     """
-    mcp = create_mcp_server(db_path, verbose)
+    names = sorted(set(LOOPBACK_HOSTS) | set(allowed_hosts) | ({host} if host not in WILDCARD_HOSTS else set()))
+    adapter = KuzuAdapter(db_path)
+    adapter.init_db(read_only=True)
+    mcp = create_mcp_server(
+        db_path,
+        verbose,
+        adapter=adapter,
+        allowed_hosts=[h for n in names for h in (n, f"{n}:*")],
+        allowed_origins=list(LOOPBACK_ORIGINS) + list(cors_origins),
+    )
 
     # CRITICAL: streamable_http_app() must be called BEFORE the lifespan
     # because session_manager is lazy-initialized here.
@@ -599,12 +646,25 @@ def create_serve_app(db_path: Path, verbose: bool = False) -> FastAPI:
             yield
 
     app = FastAPI(title="code-intel MCP", lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(cors_origins),
+            allow_methods=["GET", "POST", "DELETE"],
+            allow_headers=["*"],
+        )
+    if token:
+        expected = f"Bearer {token}".encode()
+
+        @app.middleware("http")
+        async def require_token(request: Any, call_next: Any) -> Any:
+            given = request.headers.get("authorization", "").encode()
+            if not hmac.compare_digest(given, expected):
+                return JSONResponse({"error": "missing or wrong bearer token"}, status_code=401)
+            return await call_next(request)
+
+    # Added last, so it runs first: a request whose Host header is not ours never reaches a route.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[n.strip("[]") for n in names] + names)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -612,10 +672,7 @@ def create_serve_app(db_path: Path, verbose: bool = False) -> FastAPI:
 
     # REST bridge for the frontend explorer — translates JSON-RPC tool calls
     # into direct adapter calls so the frontend doesn't need MCP session setup.
-    from code_intel.db import KuzuAdapter as _KA
-
-    _adapter = _KA(db_path)
-    _adapter.init_db()
+    _adapter = adapter  # the same read-only connection as the MCP tools
 
     _engine = load_search_engine(db_path.parent, db_path.parent.parent) if (db_path.parent / "bm25_index.json").exists() else None
 
@@ -635,15 +692,18 @@ def create_serve_app(db_path: Path, verbose: bool = False) -> FastAPI:
         def _query_as_dicts(cypher: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             conn = _adapter._get_conn()
             result = conn.execute(cypher, params or {})
+            if isinstance(result, list):
+                raise ValueError("one statement per query")
             columns = result.get_column_names()
             return [dict(zip(columns, row)) for row in result.get_all()]
 
         try:
             if tool_name == "cypher":
                 query_str = tool_args.get("query", "")
-                if "LIMIT" not in query_str.upper():
-                    query_str += " LIMIT 500"
-                rows = _query_as_dicts(query_str)
+                reason = validate_read_query(query_str)
+                if reason is not None:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Query rejected: {reason}"}}
+                rows = _query_as_dicts(_inject_limit(query_str))
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
             elif tool_name == "query":
                 if _engine is None:

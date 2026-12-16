@@ -49,11 +49,12 @@ class KuzuAdapter:
         self._db: kuzu.Database | None = None
         self._conn: kuzu.Connection | None = None
 
-    def init_db(self) -> None:
-        """Initialize the database and create schema tables."""
-        self._db = kuzu.Database(self._db_path)
+    def init_db(self, read_only: bool = False) -> None:
+        """Open the database. Read-write (the default) also creates the schema; servers open it ``read_only``."""
+        self._db = kuzu.Database(self._db_path, read_only=read_only)
         self._conn = kuzu.Connection(self._db)
-        self._create_schema()
+        if not read_only:
+            self._create_schema()
 
     def _create_schema(self) -> None:
         """Create CodeNode and CodeRelation tables if they don't exist."""

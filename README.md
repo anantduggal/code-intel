@@ -202,13 +202,23 @@ Affected frontend callers (via CALLS_ENDPOINT): 4
 Share the knowledge graph with your team without everyone building locally:
 
 ```bash
-# Terminal 1
-code-intel serve --port 8765
+# Terminal 1: a shared secret, and the ngrok hostname as an accepted Host header
+export CODE_INTEL_TOKEN=$(openssl rand -hex 24)
+code-intel serve --port 8765 --allowed-host <your-subdomain>.ngrok-free.app
 # Terminal 2
 ngrok http 8765
 ```
 
-Then point any Claude Code MCP config at the ngrok URL and everyone queries the same graph.
+Then point any Claude Code MCP config at the ngrok URL, with the header `Authorization: Bearer $CODE_INTEL_TOKEN`, and
+everyone queries the same graph.
+
+**Security defaults of `serve`:**
+- It binds `127.0.0.1`. Pass `--host` to widen it; it warns when you do.
+- It accepts only loopback `Host` headers plus `--host` / `--allowed-host`, which blocks DNS rebinding.
+- CORS is off unless you pass `--cors-origin`.
+- `--token` (or `CODE_INTEL_TOKEN`) requires a bearer token on every request.
+- The graph is opened read-only.
+- The `cypher` tool accepts only reading clauses: no `LOAD FROM`, `COPY`, `CALL`, writes or extensions.
 
 ## Quick start
 
@@ -276,7 +286,7 @@ docker run --rm \
 ### Start the MCP server
 
 ```bash
-# HTTP transport (for Claude Code over ngrok)
+# HTTP transport on localhost (see "Shared MCP server via ngrok" for sharing it safely)
 code-intel serve --port 8765
 ```
 
