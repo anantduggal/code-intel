@@ -932,7 +932,11 @@ STDLIB_PROTOCOL_METHODS.update({
     "TestCase": (frozenset({"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}),
                  ("test",)),
     "Action": (frozenset({"format_usage"}), ()),
+    "TextWrapper": (frozenset({"_handle_long_word", "_wrap_chunks", "_split", "_split_chunks", "_munge_whitespace",
+                               "_fix_sentence_endings", "wrap", "fill"}), ()),
 })
+# Duck-typed protocols looked up by name on any object (IPython's display protocol).
+_DUCK_PROTOCOL_PREFIXES = ("_repr_", "_ipython_")
 
 _ASV_PREFIXES = ("time_", "timeraw_", "mem_", "peakmem_", "track_")
 _ASV_HOOKS = frozenset({"setup", "teardown", "setup_cache"})
@@ -998,9 +1002,10 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
                     break
 
     # Stdlib protocol methods: a class whose (transitive, in-repo) base is a known stdlib base
-    parents: dict[str, set[str]] = defaultdict(set)
+    parents: dict[str, set[str]] = defaultdict(set)  # in-repo class -> in-repo base classes
     for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
-        parents[edge.source_id].add(edge.target_id)
+        if edge.target_id in symbol_by_id:  # external bases are placeholder nodes, not classes
+            parents[edge.source_id].add(edge.target_id)
     internal_parent_names = {cid: {pid.rsplit(":", 2)[1].rsplit(".", 1)[-1] for pid in pids} for cid, pids in parents.items()}
     own_families: dict[str, set[str]] = {}
     for nid, node in symbol_by_id.items():
@@ -1020,6 +1025,15 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
                 out |= families(pid, seen | {cid})
         return out
 
+    for nid, node in symbol_by_id.items():
+        if node.kind != NodeKind.METHOD:
+            continue
+        bare = node.name.rsplit(".", 1)[-1]
+        if len(bare) > 4 and bare.startswith("__") and bare.endswith("__"):
+            roots.setdefault(nid, f"alive_dunder: {bare}")
+        elif bare.startswith(_DUCK_PROTOCOL_PREFIXES) and bare.endswith("_"):
+            roots.setdefault(nid, f"alive_protocol: {bare} (IPython display protocol)")
+
     for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
         method = symbol_by_id.get(edge.target_id)
         if method is None or method.kind != NodeKind.METHOD or edge.source_id not in own_families:
@@ -1035,16 +1049,26 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
     bench_dir = _asv_benchmark_dir(repo_path)
     if bench_dir is not None:
         prefix = bench_dir.rstrip("/") + "/"
+        suites: dict[str, list[str]] = defaultdict(list)  # class id -> its hook methods
+        suite_ids: set[str] = set()
         for nid, node in symbol_by_id.items():
             if not node.file_path.startswith(prefix) or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
                 continue
             bare = node.name.rsplit(".", 1)[-1]
-            if bare.startswith(_ASV_PREFIXES) or (node.kind == NodeKind.METHOD and bare in _ASV_HOOKS):
+            cls_id = None
+            if node.kind == NodeKind.METHOD:
+                cls_id = f"{node.file_path}:{nid.rsplit(':', 2)[1].rsplit('.', 1)[0]}:{NodeKind.CLASS}"
+            if bare.startswith(_ASV_PREFIXES):
                 roots.setdefault(nid, "alive_framework: asv benchmark")
-                if node.kind == NodeKind.METHOD:
-                    cls_id = f"{node.file_path}:{nid.rsplit(':', 2)[1].rsplit('.', 1)[0]}:{NodeKind.CLASS}"
-                    if cls_id in symbol_by_id:
-                        roots.setdefault(cls_id, "alive_framework: asv benchmark suite")
+                if cls_id is not None:
+                    suite_ids.add(cls_id)
+            elif cls_id is not None and bare in _ASV_HOOKS:
+                suites[cls_id].append(nid)
+        for cls_id in suite_ids:  # a class is a suite only if asv finds a benchmark in it
+            if cls_id in symbol_by_id:
+                roots.setdefault(cls_id, "alive_framework: asv benchmark suite")
+            for hook in suites.get(cls_id, ()):
+                roots.setdefault(hook, "alive_framework: asv benchmark setup/teardown")
     return roots
 
 
@@ -1118,6 +1142,7 @@ def _public_api_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> d
         if n.kind == NodeKind.FILE and n.file_path.endswith("__init__.py")
     }
     roots: dict[str, str] = {}
+    public_inits: set[str] = set()
     for nid, node in symbol_by_id.items():
         path = Path(node.file_path)
         if node.is_test or str(path.parent) not in package_dirs or path.suffix != ".py":
@@ -1134,6 +1159,20 @@ def _public_api_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> d
         if any(p.startswith("_") for p in qual.split(".")):
             continue
         roots[nid] = f"alive_public_api: public API of a library, in {'.'.join(parts[:-1] + ([] if stem == '__init__' else [stem]))}"
+    # A public name a public package's __init__ imports is reachable as ``pkg.name``
+    for path in sorted(package_dirs):
+        parts = list(Path(path).parts)
+        if parts and parts[0] in ("src", "lib") and parts[0] not in package_dirs:
+            parts = parts[1:]
+        if parts and parts[0] not in _NON_PACKAGE_DIRS and not any(p.startswith("_") for p in parts):
+            public_inits.add(f"{path}/__init__.py" if path != "." else "__init__.py")
+    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
+        target = symbol_by_id.get(edge.target_id)
+        if target is None or edge.metadata.get("deferred") or edge.source_id.rsplit(":", 2)[0] not in public_inits:
+            continue
+        bound = edge.metadata.get("alias") or target.name
+        if not bound.startswith("_"):
+            roots.setdefault(edge.target_id, f"alive_public_api: re-exported by {edge.source_id.rsplit(':', 2)[0]}")
     return roots
 
 

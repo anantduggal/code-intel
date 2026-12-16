@@ -109,3 +109,46 @@ def test_asv_benchmark_methods_are_alive_only_with_an_asv_config(tmp_path: Path)
 
     without = build_python_graph(tmp_path / "b", {"bench/bench_cart.py": bench})
     assert dead_status(without, "bench/bench_cart.py:CheckoutSuite.time_checkout:Method") == "dead"
+
+
+def test_stdlib_base_reached_through_an_imported_name_and_extra_protocols(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/streams.py": (
+                "import textwrap\n"
+                "from io import RawIOBase\n"
+                "from typing import BinaryIO\n"
+                "\n\n"
+                "class _Reader(RawIOBase, BinaryIO):\n"
+                "    def readinto(self, buffer):\n"
+                "        return 0\n"
+                "\n\n"
+                "class Wrapper(textwrap.TextWrapper):\n"
+                "    def _handle_long_word(self, chunks, line, width, max_width):\n"
+                "        return None\n"
+                "\n\n"
+                "class Widget:\n"
+                "    def _repr_mimebundle_(self, include=None, exclude=None):\n"
+                "        return {}\n"
+                "\n"
+                "    def __subclasshook__(cls, other):\n"
+                "        return NotImplemented\n"
+            ),
+        },
+    )
+    for nid in ("shop/streams.py:_Reader.readinto:Method", "shop/streams.py:Wrapper._handle_long_word:Method",
+                "shop/streams.py:Widget._repr_mimebundle_:Method", "shop/streams.py:Widget.__subclasshook__:Method"):
+        assert dead_status(graph, nid) == "alive", nid
+
+
+def test_asv_class_without_a_benchmark_method_is_not_a_suite(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "asv.conf.json": '{"version": 1}',
+            "benchmarks/bench_cart.py": "class CartSuite:\n    def setup(self):\n        pass\n\n    def test_cart(self):\n        pass\n",
+        },
+    )
+    assert dead_status(graph, "benchmarks/bench_cart.py:CartSuite:Class") == "dead"
+    assert dead_status(graph, "benchmarks/bench_cart.py:CartSuite.setup:Method") == "dead"

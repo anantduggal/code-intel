@@ -97,3 +97,16 @@ def test_public_api_mode_can_be_switched_off(tmp_path: Path) -> None:
         },
     )
     assert dead_status(graph, "shop/core.py:make_order:Function") == "dead"
+
+
+def test_library_reexport_from_a_private_module_is_public_api(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "pyproject.toml": LIB,
+            "shop/__init__.py": "from ._extension import load_extension\n",
+            "shop/_extension.py": "def load_extension(app):\n    return app\n\n\ndef _private_hook():\n    return 1\n",
+        },
+    )
+    assert dead_status(graph, "shop/_extension.py:load_extension:Function") == "alive"
+    assert dead_status(graph, "shop/_extension.py:_private_hook:Function") == "dead"

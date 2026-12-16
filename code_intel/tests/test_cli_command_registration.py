@@ -62,3 +62,11 @@ def test_typer_app_commands_are_alive(tmp_path: Path) -> None:
 def test_a_plain_decorator_does_not_make_a_function_alive(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path, {"shop/util.py": PLAIN_DECORATOR})
     assert dead_status(graph, "shop/util.py:helper:Function") == "dead"
+
+
+def test_result_callback_is_registration(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {"shop/cli.py": CLICK_CLI + "\n\n@cli.result_callback()\ndef process_results(results):\n    pass\n"},
+    )
+    assert dead_status(graph, "shop/cli.py:process_results:Function") == "alive"

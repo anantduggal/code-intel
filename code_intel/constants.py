@@ -311,8 +311,9 @@ FRAMEWORK_ALIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("alive_framework", re.compile(r"@workflow\.defn")),
     ("alive_framework", re.compile(r"@activity\.defn")),
     # CLI entry points: @click.command/@click.group and commands registered on a
-    # group or app object (@cli.command(), @orders.group(), typer's @app.command())
-    ("alive_framework", re.compile(r"@[\w.]+\.(command|group)\b")),
+    # group or app object (@cli.command(), @orders.group(), typer's @app.command()),
+    # plus a group's @cli.result_callback()
+    ("alive_framework", re.compile(r"@[\w.]+\.(command|group|result_callback)\b")),
     # Ray Serve deployment decorators
     ("alive_framework", re.compile(r"@serve\.(deployment|ingress)")),
     # Orchestrator agent function registration
