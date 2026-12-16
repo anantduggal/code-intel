@@ -7,32 +7,18 @@ a tool. Details an agent needs only after picking a tool go in the tool's output
 
 from __future__ import annotations
 
-SEARCH_DESCRIPTION = (
-    "Where is X defined or handled? Find code by symbol name (`OrderService.place`), by a pasted error message or "
-    "log line, or by describing it (\"where are discounts applied\"). Returns ranked symbols with file:line; an "
-    "exact name ranks first. kinds filters node kinds, e.g. [\"Class\"]."
+SEARCH_DESCRIPTION = 'Where is X defined or handled? Find code by name, error text or description. kinds e.g. ["Class"].'
+
+CALLERS_DESCRIPTION = "Who calls X? Direct callers with file:line. X: a name (Cart.add_item) or an id."
+
+IMPACT_DESCRIPTION = "What breaks if I change X? Dependent production code by file, then the tests to run."
+
+CONTEXT_DESCRIPTION = "Tell me about X: signature, docstring, callers, callees. include: heritage, types, processes, all."
+
+#: What a model needs to write most queries. The full schema (every kind and edge type) is in the reply to a query
+#: that fails, and in repo://schema.
+CYPHER_DESCRIPTION = (
+    "Any other question about the code graph, as read-only Cypher over CodeNode(id, name, kind, file_path, "
+    "start_line) and CodeRelation(type: CALLS, IMPORTS, DEFINES, EXTENDS). E.g. MATCH (a:CodeNode)-[:CodeRelation "
+    "{type:'CALLS'}]->(b:CodeNode {name:'f'}) RETURN a.name, a.file_path"
 )
-
-CALLERS_DESCRIPTION = (
-    "Who calls X? Lists every direct caller of a function, method or class with file:line. X is a name "
-    "(`apply_discount`, `Cart.add_item`) or an id from search. For callers of callers, use impact."
-)
-
-IMPACT_DESCRIPTION = (
-    "What breaks if I change X? The production code that depends on X, directly or through other code, most "
-    "certain first and grouped by file, then the test files to run. X is a name or an id from search; max_depth "
-    "limits the hops."
-)
-
-CONTEXT_DESCRIPTION = (
-    "Tell me about X: one symbol's signature, docstring, callers, callees, class hierarchy and module. X is a name "
-    "or an id from search. include adds sections: processes, community, heritage, types, or all."
-)
-
-
-def cypher_description(schema: str) -> str:
-    return (
-        "Any other question about the code graph, as a read-only Cypher query (MATCH ... RETURN; no writes, no file "
-        "access). Example: MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' AND "
-        "b.name = 'checkout' RETURN a.name, a.file_path LIMIT 20\n" + schema
-    )

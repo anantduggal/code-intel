@@ -13,8 +13,9 @@ from mcp.types import CallToolResult
 from code_intel.mcp.surface import CORE_TOOLS, enabled_tools
 from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
 
-#: Bytes of tools/list + instructions the default surface may use (measured ~5.1 KB; the full surface ~17 KB).
-SURFACE_BUDGET_BYTES = 6000
+#: Bytes of tools/list + instructions the default surface may use: about 360 tokens at the ~4.7 bytes/token
+#: measured by eval/agent_ab (the 12-tool base surface was 16.8 KB, 3,581 tokens).
+SURFACE_BUDGET_BYTES = 1700
 
 pytestmark = pytest.mark.usefixtures("release_databases")
 
@@ -57,7 +58,8 @@ def _surface_bytes(mcp) -> int:
 def test_default_surface_is_the_five_core_tools(db, monkeypatch):
     mcp = _server(db, monkeypatch)
     assert {t.name for t in asyncio.run(mcp.list_tools())} == set(CORE_TOOLS)
-    assert mcp.instructions and "who calls X" in mcp.instructions
+    # the instructions say when to reach for the tools; the descriptions say what each one does
+    assert mcp.instructions and "grep" in mcp.instructions and len(mcp.instructions) < 120
 
 
 def test_extras_are_opt_in(db, monkeypatch):
@@ -101,7 +103,7 @@ def test_descriptions_open_with_the_question_they_answer(db, monkeypatch, tool, 
 # -- names resolve -------------------------------------------------------------------------------------------
 
 def test_callers_by_name_lists_direct_callers_with_lines(db, monkeypatch):
-    out = _call(_server(db, monkeypatch), "callers", symbol_id="checkout")
+    out = _call(_server(db, monkeypatch), "callers", symbol="checkout")
     assert "Callers of checkout [shop/checkout.py:3]: 2" in out
     assert "quick_checkout [shop/checkout.py:20]" in out
     assert "test_checkout [tests/test_checkout.py:5]" in out
@@ -109,27 +111,27 @@ def test_callers_by_name_lists_direct_callers_with_lines(db, monkeypatch):
 
 def test_callers_accepts_full_ids_and_backticked_calls(db, monkeypatch):
     mcp = _server(db, monkeypatch)
-    by_id = _call(mcp, "callers", symbol_id="shop/cart.py:apply_discount:Function")
+    by_id = _call(mcp, "callers", symbol="shop/cart.py:apply_discount:Function")
     assert "checkout [shop/checkout.py:3]" in by_id
-    assert _call(mcp, "callers", symbol_id="`apply_discount()`") == by_id
+    assert _call(mcp, "callers", symbol="`apply_discount()`") == by_id
 
 
 def test_an_ambiguous_name_lists_its_candidates(db, monkeypatch):
-    out = _call(_server(db, monkeypatch), "callers", symbol_id="save")
+    out = _call(_server(db, monkeypatch), "callers", symbol="save")
     assert "names 2 symbols" in out
     assert "shop/cart.py:Cart.save:Method" in out and "shop/orders.py:Order.save:Method" in out
     assert "Callers of" not in out
 
 
 def test_an_unknown_name_points_to_search(db, monkeypatch):
-    assert "No symbol named `no_such_fn`" in _call(_server(db, monkeypatch), "callers", symbol_id="no_such_fn")
+    assert "No symbol named `no_such_fn`" in _call(_server(db, monkeypatch), "callers", symbol="no_such_fn")
 
 
 def test_context_and_impact_take_names_and_answer_first(db, monkeypatch):
     mcp = _server(db, monkeypatch)
-    ctx = _call(mcp, "context", symbol_id="checkout")
+    ctx = _call(mcp, "context", symbol="checkout")
     assert "quick_checkout" in ctx and "apply_discount" in ctx  # callers and callees listed, not just counted
-    imp = _call(mcp, "impact", symbol_id="apply_discount")
+    imp = _call(mcp, "impact", symbol="apply_discount")
     assert "checkout" in imp and "quick_checkout" in imp
 
 
@@ -137,3 +139,39 @@ def test_search_rows_carry_file_and_line(db, monkeypatch):
     out = _call(_server(db, monkeypatch), "search", query="apply_discount")
     assert "apply_discount [shop/cart.py:10]" in out
     assert "Hybrid unavailable" not in out
+
+
+def test_compact_schema_keeps_meaning():
+    from code_intel.mcp.surface import compact_schema
+
+    schema = {
+        "title": "searchArguments", "type": "object", "required": ["query"],
+        "properties": {
+            "query": {"title": "Query", "type": "string"},
+            "title": {"title": "Title", "type": "string"},  # a parameter named "title" stays
+            "kinds": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": None,
+                      "title": "Kinds"},
+            "top_k": {"default": 10, "title": "Top K", "type": "integer"},
+        },
+    }
+    assert compact_schema(schema) == {
+        "type": "object", "required": ["query"],
+        "properties": {
+            "query": {"type": "string"}, "title": {"type": "string"},
+            "kinds": {"items": {"type": "string"}, "type": "array"}, "top_k": {"default": 10, "type": "integer"},
+        },
+    }
+
+
+def test_compacted_tools_still_take_null_and_omitted_optionals(db, monkeypatch):
+    monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)
+    mcp = _server(db, monkeypatch)
+    for args in ({"query": "checkout", "kinds": None}, {"query": "checkout"}, {"query": "checkout", "kinds": ["Function"]}):
+        assert "checkout" in _call(mcp, "search", **args)
+
+
+def test_a_failed_cypher_query_gets_the_full_schema(db, monkeypatch):
+    monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)
+    out = asyncio.run(_server(db, monkeypatch).call_tool("cypher", {"query": "MATCH (n:Nope) RETURN n"}))
+    text = "".join(c.text for c in out.content)
+    assert out.isError and "Node kinds:" in text and "Edge types:" in text and "USES_TYPE" in text

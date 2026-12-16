@@ -34,9 +34,9 @@ def _call(mcp, name: str, **args) -> tuple[bool, dict, str]:
 VALID = [
     ("search", {"query": "apply_discount"}),
     ("search", {"query": "zzqx_marker_no_such_string"}),  # zero results is an answer, not an error
-    ("callers", {"symbol_id": "checkout"}),
-    ("context", {"symbol_id": "shop/cart.py:apply_discount:Function"}),
-    ("impact", {"symbol_id": "apply_discount"}),
+    ("callers", {"symbol": "checkout"}),
+    ("context", {"symbol": "shop/cart.py:apply_discount:Function"}),
+    ("impact", {"symbol": "apply_discount"}),
     ("cypher", {"query": "MATCH (n:CodeNode) RETURN n.name ORDER BY n.name LIMIT 3"}),
 ]
 
@@ -49,13 +49,13 @@ def test_valid_calls_answer(mcp, tool, args):
 
 @pytest.mark.parametrize("tool", ["callers", "context", "impact"])
 def test_an_unknown_symbol_is_not_found(mcp, tool):
-    is_error, data, text = _call(mcp, tool, symbol_id="no_such_symbol_anywhere")
+    is_error, data, text = _call(mcp, tool, symbol="no_such_symbol_anywhere")
     assert is_error and data["status"] == "not_found" and "search" in text
 
 
 @pytest.mark.parametrize("tool", ["callers", "context", "impact"])
 def test_an_ambiguous_name_returns_its_candidates(mcp, tool):
-    is_error, data, _ = _call(mcp, tool, symbol_id="save")
+    is_error, data, _ = _call(mcp, tool, symbol="save")
     assert is_error and data["status"] == "ambiguous_id"
     assert data["total_candidates"] == 2
     assert set(data["candidates"]) == {"shop/cart.py:Cart.save:Method", "shop/orders.py:Order.save:Method"}
@@ -73,9 +73,9 @@ def test_a_broken_query_is_bad_input(mcp):
 
 
 def test_filters_and_huge_queries_are_answered(mcp):
-    assert not _call(mcp, "search", query="cart", kinds=["Class"], include_tests=False)[0]
+    assert not _call(mcp, "search", query="cart", kinds=["Class"])[0]
     assert not _call(mcp, "search", query="x" * 20000)[0]
-    assert _call(mcp, "callers", symbol_id="x" * 20000)[1]["status"] == "not_found"
+    assert _call(mcp, "callers", symbol="x" * 20000)[1]["status"] == "not_found"
 
 
 def test_search_without_an_index_says_index_missing(tmp_path, monkeypatch):

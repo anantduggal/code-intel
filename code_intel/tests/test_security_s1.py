@@ -218,8 +218,11 @@ def test_serve_binds_localhost_by_default_and_warns_when_widened(db, monkeypatch
 # -- 3: the cypher tool reached clients with an empty description -----------------------------------------------
 
 def test_cypher_tool_has_a_description_with_the_schema(db):
+    """The S1 bug was an empty description. The description now carries the tables and the common edge types;
+    the full schema (every kind and edge type) comes back with a failed query (test_tool_surface)."""
     from code_intel.explorer.app import create_mcp_server
 
     tools = {t.name: t for t in asyncio.run(create_mcp_server(db).list_tools())}
     desc = tools["cypher"].description or ""
-    assert "read-only" in desc and "Schema: CodeNode" in desc and "CALLS" in desc
+    assert "read-only" in desc and "CodeNode(id, name, kind, file_path" in desc and "CodeRelation(type" in desc
+    assert "CALLS" in desc

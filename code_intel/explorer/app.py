@@ -36,13 +36,13 @@ from code_intel.mcp.envelope import Status, ref_error, tool_error
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
+    CYPHER_DESCRIPTION,
     IMPACT_DESCRIPTION,
     SEARCH_DESCRIPTION,
-    cypher_description,
 )
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.staleness import check_staleness, format_staleness_header
-from code_intel.mcp.surface import enabled_tools, prune_tools
+from code_intel.mcp.surface import compact_tools, enabled_tools, prune_tools
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.callers import format_callers
 from code_intel.mcp.tools.context import format_context
@@ -291,14 +291,12 @@ def register_tools(
     # structured_output=False: no output schema (smaller tools/list, and error results pass through unchanged).
 
     @mcp.tool(description=SEARCH_DESCRIPTION, structured_output=False)
-    async def search(
-        query: str, top_k: int = 10, kinds: list[str] | None = None, include_tests: bool = True
-    ) -> str | CallToolResult:
+    async def search(query: str, kinds: list[str] | None = None) -> str | CallToolResult:
         if search_engine is None:
             return tool_error(Status.NO_INDEX, "Search index not available. Run `code-intel build` first.")
         mode = "hybrid" if embeddings_available else "bm25"
         try:
-            results = search_engine.search(query, top_k=top_k, mode=mode, include_tests=include_tests, kinds=kinds)
+            results = search_engine.search(query, top_k=10, mode=mode, kinds=kinds)
         except ValueError as exc:
             return tool_error(Status.BAD_INPUT, str(exc))
         return format_query_results(
@@ -315,15 +313,15 @@ def register_tools(
         return tool_error(Status.NOT_FOUND, r.message)
 
     @mcp.tool(description=CALLERS_DESCRIPTION, structured_output=False)
-    async def callers(symbol_id: str) -> str | CallToolResult:
-        r = _resolve(symbol_id)
+    async def callers(symbol: str) -> str | CallToolResult:
+        r = _resolve(symbol)
         if r.node_id is None:
             return _unresolved(r)
         return r.message + format_callers(r.node_id, adapter, staleness_header)
 
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
-    async def context(symbol_id: str, include: list[str] | None = None) -> str | CallToolResult:
-        r = _resolve(symbol_id)
+    async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
+        r = _resolve(symbol)
         if r.node_id is None:
             return _unresolved(r)
         return r.message + format_context(
@@ -331,8 +329,8 @@ def register_tools(
         )
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
-    async def impact(symbol_id: str, max_depth: int = 3, include: list[str] | None = None) -> str | CallToolResult:
-        r = _resolve(symbol_id)
+    async def impact(symbol: str, max_depth: int = 3, include: list[str] | None = None) -> str | CallToolResult:
+        r = _resolve(symbol)
         if r.node_id is None:
             return _unresolved(r)
         return r.message + format_impact_answer(
@@ -437,14 +435,14 @@ def register_tools(
         f"Edge types: {', '.join(e.value for e in EdgeType)}"
     )
 
-    @mcp.tool(description=cypher_description(_cypher_schema), structured_output=False)
+    @mcp.tool(description=CYPHER_DESCRIPTION, structured_output=False)
     async def cypher(query: str) -> str | CallToolResult:
         reason = validate_read_query(query)
         if reason is not None:
             return tool_error(Status.REJECTED, f"Query rejected: {reason}. Only read-only queries run here.", reason=reason)
         out = format_cypher(adapter, query, staleness_header, include_hints=False)
-        if "**Query error:**" in out:
-            return tool_error(Status.BAD_INPUT, out)
+        if "**Query error:**" in out:  # the full schema, so the next query can be right
+            return tool_error(Status.BAD_INPUT, out.rstrip() + "\n\n" + _cypher_schema)
         return out
 
     # -- Register intent tools (graceful degradation if the key or the 'intent' extra is missing) --
@@ -485,6 +483,7 @@ def register_tools(
 
     # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
     prune_tools(mcp, enabled_tools())
+    compact_tools(mcp)
 
 
 def _build_process_groups(

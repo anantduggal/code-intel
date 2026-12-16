@@ -194,8 +194,8 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
             calls = {{
                 "query": {{"query": "place order", "mode": "bm25"}},
                 "query_hybrid_fallback": {{"query": "cart total", "mode": "hybrid"}},
-                "context": {{"symbol_id": fn}},
-                "impact": {{"symbol_id": f"shop/cart.py:price_of:{{NodeKind.FUNCTION}}", "include": ["all"]}},
+                "context": {{"symbol": fn}},
+                "impact": {{"symbol": f"shop/cart.py:price_of:{{NodeKind.FUNCTION}}", "include": ["all"]}},
                 "cypher": {{"query": "MATCH (n:CodeNode) RETURN count(n)"}},
                 "dead_code": {{"include": ["all"]}},
                 "detect_changes": {{}},
@@ -259,5 +259,6 @@ def test_instructions_list_intent_tools_only_when_registered() -> None:
     assert "query_intent" not in instructions(without_intent)
     assert "query_intent" in instructions(everything)
     assert "GCP_CREDENTIALS_JSON" not in instructions(everything)
-    for always in ("list_features", "feature_context", "feature_flag", "api_surface", "cypher"):
+    # core tools (cypher among them) are named by their own descriptions, not the instructions
+    for always in ("list_features", "feature_context", "feature_flag", "api_surface"):
         assert always in instructions(without_intent)

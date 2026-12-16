@@ -11,9 +11,11 @@ tools that answer the questions agents actually ask, and the rest is opt-in:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from collections.abc import Iterable, Mapping
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,45 @@ def enabled_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
     return frozenset(out)
 
 
+#: Keys whose value maps names to schemas (a parameter may be called "title"; that one stays).
+_NAME_MAPS = ("properties", "$defs", "definitions")
+
+
+def compact_schema(schema: Any) -> Any:
+    """``schema`` without what pydantic adds for humans: titles, null defaults, and ``anyOf [X, null]`` for an
+    optional X (it is already optional by not being required). Arguments are still validated by the tool's
+    pydantic model, so a client may send null or omit a value as before."""
+    if isinstance(schema, list):
+        return [compact_schema(s) for s in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "title":
+            continue
+        if key in _NAME_MAPS and isinstance(value, dict):
+            out[key] = {name: compact_schema(sub) for name, sub in value.items()}
+        else:
+            out[key] = compact_schema(value)
+    any_of = out.get("anyOf")
+    if isinstance(any_of, list) and len(any_of) == 2 and {"type": "null"} in any_of:
+        out.pop("anyOf")
+        out.update(next(s for s in any_of if s != {"type": "null"}))
+        if "default" in out and out["default"] is None:
+            out.pop("default")
+    return out
+
+
+def compact_tools(mcp: object) -> int:
+    """Compact every registered tool's input schema in place; returns the bytes saved."""
+    saved = 0
+    for tool in mcp._tool_manager.list_tools():  # type: ignore[attr-defined]
+        before = len(json.dumps(tool.parameters, separators=(",", ":")))
+        tool.parameters = compact_schema(tool.parameters)
+        saved += before - len(json.dumps(tool.parameters, separators=(",", ":")))
+    return saved
+
+
 def prune_tools(mcp: object, enabled: Iterable[str]) -> list[str]:
     """Remove every registered tool not in ``enabled``; returns the removed names."""
     keep = set(enabled)
@@ -69,18 +110,10 @@ def prune_tools(mcp: object, enabled: Iterable[str]) -> list[str]:
 
 
 def instructions(enabled: Iterable[str]) -> str:
-    """Short server instructions naming only the tools that are served."""
+    """Short server instructions: when to reach for these tools. The tool descriptions say what each one does."""
     on = set(enabled)
-    lines = {
-        "search": "search: where is X defined or handled (a name, an error message, or a description)",
-        "callers": "callers: who calls X",
-        "impact": "impact: what breaks if I change X",
-        "context": "context: everything about one symbol",
-        "cypher": "cypher: any other question about the code graph",
-    }
-    parts = [lines[n] for n in CORE_TOOLS if n in on]
     extra = sorted(on - set(CORE_TOOLS))
-    text = "Code graph of this repository. " + "; ".join(parts) + "."
+    text = "Code graph of this repo: definitions, callers, change impact. Faster than grep."
     if extra:
         text += " Also: " + ", ".join(extra) + "."
         text += " Their scope argument takes 'fe' (frontend), 'be' (backend), 'cross' (shared flags) or null (all)."
