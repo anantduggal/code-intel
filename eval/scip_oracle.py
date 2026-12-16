@@ -30,6 +30,7 @@ import json
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -299,8 +300,11 @@ def _line_starts(text: str) -> list[int]:
 
 
 def _import_spans(text: str, language: str) -> list[tuple[int, int]]:
-    """Byte-free (offset) spans of import statements, found by text scanning (not by code-intel's parser)."""
+    """Offset spans of import statements, found by text scanning (not by code-intel's parser)."""
     spans = []
+    profile = PROFILES.get(language)
+    if profile is not None and profile.import_line is not None:
+        return [(m.start(), m.end()) for m in profile.import_line.finditer(text)]
     if language in ("rust", ""):
         for m in re.finditer(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?use\s", text):
             depth, i = 0, m.end()
@@ -331,6 +335,11 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
                 defs[occ.symbol] = Definition(occ.symbol, doc.path, occ.line, descriptor_class(occ.symbol),
                                               si.kind if si else 0, (si.display_name if si and si.display_name else
                                                                      descriptor_name(occ.symbol)), occ.enclosing)
+    profile = PROFILES.get(language)
+    sep = profile.path_separator if profile is not None else "::"
+    if profile is not None and profile.rename is not None:
+        for d in defs.values():
+            d.name = profile.rename(d, defs)
     callables = {"method", "macro"}
     calls: set[tuple[str, str]] = set()
     sites: list[tuple[str, int, str, str]] = []
@@ -367,7 +376,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
             start, end = offset(occ.line, occ.col), offset(occ.end_line, occ.end_col)
             if any(a <= start < b for a, b in spans):
                 tail = text[end : end + 3].lstrip()
-                if not tail.startswith("::"):
+                if not tail.startswith(sep):
                     target = defs[occ.symbol].path
                     if target != doc.path:
                         imports.add((doc.path, target))
@@ -389,6 +398,28 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
     if not any(d.enclosing for d in defs.values()):
         notes["indexer_emits_no_enclosing_range"] += 1
     return Truth(defs, calls, sites, imports, notes)
+
+
+# -- language profiles --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class LanguageProfile:
+    """How one language's SCIP index is read and scored. Adapters (``eval/oracle/<lang>_scip.py``) register their own
+    with :func:`register_profile` and then call :func:`main`."""
+
+    extensions: tuple[str, ...]
+    def_filter: Callable[[Definition], bool] | None = None  # which SCIP definitions count as symbols
+    rename: Callable[[Definition, dict[str, Definition]], str] | None = None  # name a graph node carries (`<init>`)
+    import_line: re.Pattern | None = None  # one match per import statement; None: the built-in Rust `use` scanner
+    path_separator: str = "::"  # a name followed by this inside an import is a path segment, not a leaf
+
+
+PROFILES: dict[str, LanguageProfile] = {}
+
+
+def register_profile(language: str, profile: LanguageProfile) -> None:
+    PROFILES[language] = profile
 
 
 # -- scoring against a code-intel graph ----------------------------------------------------------------------------
@@ -471,7 +502,8 @@ def score(truth: Truth, graph, *, symbol_kinds, def_filter, language: str) -> di
             src, dst = graph.get_node(e.source_id), graph.get_node(e.target_id)
             if src is not None and dst is not None and dst.kind == NodeKind.FILE and src.file_path != dst.file_path \
                     and (src.metadata is None or True):
-                if src.file_path.endswith(_LANG_EXT.get(language, ("",))):
+                exts = PROFILES[language].extensions if language in PROFILES else _LANG_EXT.get(language, ("",))
+                if src.file_path.endswith(exts):
                     got_imports.add((src.file_path, dst.file_path))
     want_imports = {(a, b) for a, b in truth.imports if a in files and b in files}
     imports = Score(len(got_imports & want_imports), len(want_imports), len(got_imports))
@@ -510,6 +542,14 @@ def _rust_def_filter(d: Definition) -> bool:
     return True
 
 
+register_profile("rust", LanguageProfile(extensions=(".rs",), def_filter=_rust_def_filter))
+# import statements are single-line in Java/Kotlin (Kotlin has no semicolons)
+register_profile("java", LanguageProfile(extensions=(".java",),
+                                         import_line=re.compile(r"(?m)^[ \t]*import\s[^;\n]*;?"), path_separator="."))
+register_profile("kotlin", LanguageProfile(extensions=(".kt", ".kts"),
+                                           import_line=re.compile(r"(?m)^[ \t]*import\s[^;\n]*;?"), path_separator="."))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--index", required=True, help="SCIP index file")
@@ -539,7 +579,8 @@ def main(argv: list[str] | None = None) -> int:
     graph = load_graph(Path(args.graph))
     kinds = {NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.ENUM, NodeKind.INTERFACE,
              NodeKind.TYPE_ALIAS, NodeKind.CONSTANT}
-    result = score(truth, graph, symbol_kinds=kinds, def_filter=_rust_def_filter if args.language == "rust" else None,
+    profile = PROFILES.get(args.language)
+    result = score(truth, graph, symbol_kinds=kinds, def_filter=profile.def_filter if profile else None,
                    language=args.language)
     detail = result.pop("_detail")
     if args.detail:
