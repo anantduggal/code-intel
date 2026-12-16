@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Score a built graph against the hand-labelled rows in eval/labels/.
+
+Usage (from the repo root, after building the subject repo at the sha named in the label file):
+    uv run --python 3.12 python eval/score_labels.py --db <graph.db> --repo click
+
+Reports, for `<repo>-dead.tsv` (rows the baseline tool called dead):
+  * precision on labelled rows the graph still calls dead (labelled dead / still dead),
+  * labelled-dead rows the graph no longer calls dead (lost true positives; should be 0),
+  * the current dead-symbol count, for context.
+and for `<repo>-calls-fuzzy.tsv` (baseline name-only CALLS edges):
+  * how many labelled edges are now resolved at a confident tier, still fuzzy, or gone,
+  * how many labelled-wrong edges are gone, and precision of the labelled edges that remain.
+Labels are per row and fixed to the subject repo's sha; the tool under test may change.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from collections import Counter
+from pathlib import Path
+
+import kuzu
+
+SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
+LABELS = Path(__file__).resolve().parent / "labels"
+
+
+def _rows(path: Path) -> list[dict[str, str]]:
+    with open(path, encoding="utf-8") as f:
+        return list(csv.DictReader(f, delimiter="\t"))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--db", required=True, help="graph.db built from the subject repo at the labelled sha")
+    ap.add_argument("--repo", required=True, help="label set name, e.g. click, rich, code-intel")
+    ap.add_argument("--json", action="store_true", help="print one JSON object instead of text")
+    args = ap.parse_args()
+
+    conn = kuzu.Connection(kuzu.Database(args.db, read_only=True))
+
+    status: dict[str, str] = {}
+    res = conn.execute("MATCH (n:CodeNode) RETURN n.qualified_name, n.kind, n.metadata")
+    dead_now = 0
+    while res.has_next():
+        qn, kind, meta = res.get_next()
+        st = (json.loads(meta) if meta else {}).get("dead_status", "")
+        status[qn] = st
+        if st == "dead" and kind in SYMBOL_KINDS:
+            dead_now += 1
+
+    edges: dict[tuple[str, str], str] = {}
+    res = conn.execute(
+        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' "
+        "RETURN a.qualified_name, b.qualified_name, r.metadata"
+    )
+    while res.has_next():
+        src, dst, meta = res.get_next()
+        tier = (json.loads(meta) if meta else {}).get("resolution_tier", "")
+        edges[(src, dst)] = tier
+
+    out: dict[str, object] = {"repo": args.repo, "dead_symbols_now": dead_now}
+
+    dead_rows = _rows(LABELS / f"{args.repo}-dead.tsv")
+    still = [r for r in dead_rows if status.get(r["symbol_id"]) == "dead"]
+    tp_still = sum(r["label"] == "dead" for r in still)
+    true_dead = [r for r in dead_rows if r["label"] == "dead"]
+    lost = [r["symbol_id"] for r in true_dead if status.get(r["symbol_id"]) != "dead"]
+    out["dead"] = {
+        "labelled": len(dead_rows),
+        "labelled_true_dead": len(true_dead),
+        "baseline_precision": round(len(true_dead) / len(dead_rows), 3) if dead_rows else None,
+        "still_dead": len(still),
+        "precision_on_still_dead": round(tp_still / len(still), 3) if still else None,
+        "lost_true_dead": lost,
+        "fp_removed": sum(r["label"] == "alive" for r in dead_rows) - sum(r["label"] == "alive" for r in still),
+        "remaining_fp_reasons": dict(Counter(r["reason"] for r in still if r["label"] == "alive")),
+    }
+
+    call_rows = _rows(LABELS / f"{args.repo}-calls-fuzzy.tsv")
+    fate = Counter()
+    remaining = []
+    wrong_gone = 0
+    for r in call_rows:
+        tier = edges.get((r["caller"], r["callee"]))
+        fate[tier or "gone"] += 1
+        if tier:
+            remaining.append(r)
+        elif r["label"] == "wrong":
+            wrong_gone += 1
+    correct_remaining = sum(r["label"] == "correct" for r in remaining)
+    out["calls_fuzzy"] = {
+        "labelled": len(call_rows),
+        "labelled_correct": sum(r["label"] == "correct" for r in call_rows),
+        "now_by_tier": dict(fate),
+        "labelled_wrong_gone": wrong_gone,
+        "precision_of_remaining": round(correct_remaining / len(remaining), 3) if remaining else None,
+    }
+
+    if args.json:
+        print(json.dumps(out, sort_keys=True))
+        return
+    d, c = out["dead"], out["calls_fuzzy"]
+    print(f"[{args.repo}] dead symbols now: {dead_now}")
+    print(f"  dead labels: {d['labelled']} rows, {d['labelled_true_dead']} truly dead (baseline precision {d['baseline_precision']})")
+    print(f"  still dead: {d['still_dead']}; precision on those: {d['precision_on_still_dead']}; "
+          f"false positives removed: {d['fp_removed']}; lost true dead: {len(d['lost_true_dead'])} {d['lost_true_dead']}")
+    print(f"  remaining false-positive reasons: {d['remaining_fp_reasons']}")
+    print(f"  fuzzy-call labels: {c['labelled']} rows ({c['labelled_correct']} correct); now by tier: {c['now_by_tier']}; "
+          f"labelled-wrong gone: {c['labelled_wrong_gone']}; precision of remaining: {c['precision_of_remaining']}")
+
+
+if __name__ == "__main__":
+    main()
