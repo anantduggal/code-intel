@@ -2,20 +2,20 @@
 name = "code-intel"
 version = "0.1.0"
 description = "Code intelligence engine — builds a knowledge graph from source code and exposes it via MCP tools"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     # CLI
     "click>=8.0",
-    # Graph database
-    "kuzu>=0.4",
+    # Graph database (KuzuDB is archived upstream: pin the last release; wheels exist for cp311-cp313 only)
+    "kuzu==0.11.3",
     "pandas>=2.0,<3.0",
     "numpy>=1.24,<2.1",
     # AST parsing
     "tree-sitter>=0.23",
     "tree-sitter-python>=0.23",
     "tree-sitter-typescript>=0.23",
-    # MCP server
-    "mcp[cli]>=1.0",
+    # MCP server (mcp 2.x removed mcp.server.fastmcp; older 1.x releases fail to import with current pydantic)
+    "mcp[cli]>=1.27,<2",
     "fastapi>=0.100",
     "uvicorn>=0.20",
     "starlette>=0.27",
