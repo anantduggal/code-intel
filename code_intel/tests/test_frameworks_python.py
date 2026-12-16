@@ -297,6 +297,73 @@ def test_django_urlconfs_includes_views_and_drf_router(tmp_path: Path) -> None:
     assert graph.get_node("endpoint:ANY:/legacy/{slug}/").metadata["raw_path"] == "/legacy/(?P<slug>[\\w-]+)/$"
 
 
+def test_django_regex_routes_compose_piece_by_piece(tmp_path: Path) -> None:
+    # Django concatenates an include prefix and a route as strings, each in its own syntax. One regex style for the
+    # joined string read "(?:edit|update)" as "/(:edit|update)" and an alternation as spanning the prefix.
+    files = {
+        "shop/__init__.py": "",
+        "shop/views.py": (
+            "def edit(request, shop, pk):\n    return pk\n\n\n"
+            "def page(request, page=None):\n    return page\n\n\n"
+            "def code(request, pk):\n    return pk\n\n\n"
+            "def broken(request):\n    return request\n"
+        ),
+        "shop/urls.py": (
+            "from django.urls import include, path, re_path\n\n"
+            "urlpatterns = [\n"
+            '    path("shops/<int:shop>/", include("shop.order_urls")),\n'
+            '    re_path(r"^inc", include("shop.code_urls")),\n'
+            "]\n"
+        ),
+        "shop/order_urls.py": (
+            "from django.urls import re_path\nfrom shop import views\n\n"
+            "urlpatterns = [\n"
+            '    re_path(r"^(?P<pk>[0-9]+)/(?:edit|update)/$", views.edit),\n'
+            '    re_path(r"^list/(?:(?P<page>\\d+)/)?$", views.page),\n'
+            '    re_path(r"^(broken/$", views.broken),\n'
+            "]\n"
+        ),
+        "shop/code_urls.py": (
+            "from django.urls import re_path\nfrom shop import views\n\n"
+            'urlpatterns = [re_path(r"(?P<pk>[A-Z]{3})/$", views.code)]\n'
+        ),
+        "shop/settings.py": 'ROOT_URLCONF = "shop.urls"\n',
+    }
+    graph = build_python_graph(tmp_path, files)
+    got = _routes(graph)
+    v = "shop/views.py"
+    edit = {f"{v}:edit:Function"}
+    assert got[("ANY", "/shops/{shop}/{pk}/edit/")] == got[("ANY", "/shops/{shop}/{pk}/update/")] == edit
+    assert got[("ANY", "/shops/{shop}/list/{page}/")] == got[("ANY", "/shops/{shop}/list/")] == {f"{v}:page:Function"}
+    assert got[("ANY", "/inc{pk}/")] == {f"{v}:code:Function"}  # no "/" between "^inc" and its route
+    node = graph.get_node("endpoint:ANY:/shops/{shop}/{pk}/edit/")
+    assert node.metadata["raw_path"] == "/shops/<int:shop>/(?P<pk>[0-9]+)/(?:edit|update)/$"
+    assert "regex" not in node.metadata
+    unread = [n for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT and "broken" in n.name]
+    assert [n.metadata.get("regex") for n in unread] == ["unparsed"]  # an invalid regex: kept, and marked
+
+
+@pytest.mark.parametrize(
+    ("pattern", "want"),
+    [
+        (r"^orders/(?P<pk>[0-9]+)/$", ["orders/{pk}/"]),
+        (r"^items/(?:(?P<page>\d+)/)?$", ["items/{page}/", "items/"]),
+        (r"^(?:new|edit)/(\w+)/$", ["new/{param}/", "edit/{param}/"]),
+        (r"^(?P<fmt>json|xml)/?$", ["{fmt}/", "{fmt}"]),
+        (r"^price/[$](?P<amount>\d+)/$", ["price/${amount}/"]),  # [$]: an escaped literal, not a class
+        (r"^[eé]dit/$", ["{param}dit/"]),  # a real class is one varying character
+        (r"^city/(?!new)(?P<name>[^/]+)/$", ["city/{name}/"]),  # lookarounds match no characters
+        (r"^people/(?P<name>\w+)-(?P=name)/$", ["people/{name}-{name}/"]),
+        (r"^files/(?P<rest>.*)$", ["files/{rest}"]),
+        (r"^robots.txt$", ["robots.txt"]),  # a lone "." is a sloppy literal dot
+        (r"^\+\\\$\*/$", ["+\\$*/"]),  # escaped characters are the URL's own
+        (r"^(unbalanced/$", None),
+    ],
+)
+def test_regex_forms(pattern: str, want: list[str] | None) -> None:
+    assert routes.regex_forms(pattern) == want
+
+
 def test_django_include_cycle_is_bounded(tmp_path: Path) -> None:
     # Django's own tests/urlpatterns_reverse URLconfs include each other; unbounded expansion gave 43,526 routes
     files = {

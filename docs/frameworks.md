@@ -13,6 +13,10 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
     defaults.
   - Every parameter style is written as `{name}` (`<int:id>`, `:id`, `[id]`, `(?P<id>…)`), so frontend calls and
     backend routes can be matched; the declared form stays in `raw_path`.
+  - A Django `re_path` regex is read with Python's own regex parser. An optional group or an alternation serves
+    more than one URL shape, so `^items/(?:(?P<page>\d+)/)?$` gives two Endpoints, `/items/{page}/` and
+    `/items/` (at most four shapes per route). Varying parts that are not named groups become `{param}`. A
+    regex Python cannot parse keeps a textual rewrite and is marked `regex: "unparsed"`.
   - A prefix that cannot be resolved statically is marked `prefix_dynamic`.
 - **Alive roots.** These are the functions, methods and classes the framework calls. Each one is alive with an
   `alive_reason` that names the rule, for example `alive_framework: route GET /orders/{order_id}`.
