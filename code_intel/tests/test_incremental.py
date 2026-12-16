@@ -629,6 +629,7 @@ class TestManifestWrite:
             "init_db": lambda self: None,
             "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
 
@@ -734,6 +735,7 @@ class TestCouplingStage:
             "init_db": lambda self: None,
             "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
 
@@ -875,6 +877,7 @@ def _setup_incremental_env(
         "init_db": lambda self: None,
         "drop_and_recreate": lambda self: None,
         "bulk_load": lambda self, graph: None,
+        "apply_delta": lambda self, graph, delta=None: None,
     })()
     monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
     monkeypatch.setattr(
@@ -1148,6 +1151,7 @@ class TestIncrementalCorrectness:
             "init_db": lambda self: None,
             "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
@@ -1276,6 +1280,7 @@ class TestIncrementalTextRepresentations:
             "init_db": lambda self: None,
             "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
@@ -1392,6 +1397,7 @@ class TestIncrementalTextRepresentations:
             "init_db": lambda self: None,
             "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
@@ -1507,6 +1513,7 @@ class TestIncrementalTextRepresentations:
             "init_db": lambda self: None,
             "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
         })()
         monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
         monkeypatch.setattr(
