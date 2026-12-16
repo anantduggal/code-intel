@@ -208,3 +208,19 @@ def test_adjacent_js_suite_is_only_suggested_if_present(tmp_path: Path):
     assert suggestion.reason == "sibling filename only"
     _, commands = _checks([suggestion], roots)
     assert commands[0].startswith("npx vitest run prices.test.ts")
+
+
+def test_outline_cites_the_named_setting_over_a_shared_boolean():
+    from code_intel.contextpack.plan import Target, _decision
+
+    target = Target("options", "options.ts", "apply", 14, 21, ("body",), ("true", "skipblank"), 0, [])
+    step = _decision(target, iter(["if (options.verbose === true) { log(); }", "if (options.skipBlank) {", "    dropEmpty();"]))
+    assert "options.ts:15" in step and "dropEmpty()" in step
+    assert "verbose" not in step
+
+
+def test_outline_does_not_guess_at_a_branch_in_a_long_function():
+    from code_intel.contextpack.plan import Target, _decision
+
+    target = Target("options", "options.ts", "apply", 14, 44, ("body",), ("true",), 0, [])
+    assert not _decision(target, iter(["if (options.verbose === true) { log(); }"] * 31))
