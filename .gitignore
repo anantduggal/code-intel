@@ -21,3 +21,8 @@ node_modules/
 .vscode/
 .idea/
 .DS_Store
+
+# Docs site build output (tools/docs_gen.py, mkdocs build)
+docs/reference/
+docs/code-map/
+site/

@@ -144,6 +144,22 @@ All non-`cypher` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`,
 - Prefer docstrings on public functions; keep them terse.
 - Keep imports sorted (ruff handles this).
 
+## Documentation
+
+The docs site lives in `docs/` and builds with MkDocs Material:
+
+```bash
+python tools/docs_gen.py --code-map          # CLI / MCP / language references + the code map, from the code
+pip install -r docs/requirements.txt && mkdocs serve
+```
+
+- Reference pages (`docs/reference/`) and the code map (`docs/code-map/`) are generated at build time and not
+  committed. Change the help text or the docstring and they follow.
+- Numbers are never typed by hand. `docs/benchmarks.md` and the README's numbers block are written by
+  `python eval/doc_numbers.py --write`.
+- `code_intel/tests/test_docs_site.py` fails when a page shows a command or flag the CLI lacks, has a broken link,
+  or names a nav page that does not exist.
+
 ## Pull requests
 
 1. Fork the repo, create a feature branch from `main`.

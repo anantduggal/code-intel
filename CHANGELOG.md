@@ -11,6 +11,19 @@
   pages are removed. `--module`, `--include-tests`, `--no-git`, `--json`.
 - **`eval/docs_facts.py`** grades the generated pages against independent oracles: the source (cited lines),
   `ast` (docstrings), `git ls-files` (file counts), Jedi (call-map edges) and coverage.py (test reach).
+- **A docs site** (`mkdocs.yml`, `docs/`), built strict in CI (`.github/workflows/docs.yml`) and published to GitHub
+  Pages from main. It covers quickstart, concepts, generated docs, configuration, frameworks, the intent layer,
+  architecture and benchmarks. The CLI, MCP tool and language references, plus a code map of code-intel itself,
+  are generated from the code by `tools/docs_gen.py`.
+- **`eval/doc_numbers.py`** runs every scorer on pinned public repos and writes `docs/benchmarks.md` and the README's
+  numbers block, with each number's command beside it.
+- **Doc checks in the test suite** (`test_docs_site.py`): commands and flags shown in the docs must exist, links
+  must resolve, the references must cover every command and tool, and the quickstart sequence must run.
+
+### Changed
+
+- **README** rewritten as a landing page: what it is, a 30-second demo, measured numbers, install. The long
+  sections moved to the docs site. Their example outputs, which no run had produced, were dropped.
 
 ## v2 — Cross-stack intelligence
 

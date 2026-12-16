@@ -1,0 +1,78 @@
+# Concepts
+
+## The graph
+
+`code-intel build` turns a repository into a directed graph: **nodes** for code entities and **edges** for the
+relationships between them. The graph is stored in an embedded graph database (KuzuDB) next to a pickle of the
+in-memory graph, a BM25 index and a symbol index, all under `.code-intel/`.
+
+Every node has an id of the form `path:qualified.name:Kind`, for example `src/click/core.py:Context.invoke:Method`.
+
+| Node kind | What it is |
+|---|---|
+| `File`, `Folder` | the repository tree (tracked files only) |
+| `Function`, `Method`, `Class`, `Constant` | Python, TypeScript and Go definitions |
+| `Interface`, `TypeAlias`, `Enum` | type definitions |
+| `Component`, `Hook` | React components and hooks (TS/TSX) |
+| `ExternalModule` | a package imported from outside the repository |
+| `Endpoint`, `Workflow`, `Activity` | entry points found by framework rules (HTTP routes, workflow engines) |
+| `FeatureFlag`, `APICall` | flag checks and frontend calls to backend endpoints |
+| `Community` | a cluster of symbols that call each other (Leiden) |
+| `Process` | an execution flow from an entry point |
+
+| Edge type | Meaning |
+|---|---|
+| `CONTAINS`, `DEFINES` | folder → file → symbol; class → method |
+| `IMPORTS` | file → file or external module |
+| `CALLS` | caller → callee, with a resolution tier and the call line |
+| `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
+| `USES_TYPE` | symbol → type used in its annotations |
+| `ROUTES_TO` | endpoint → handler |
+| `MEMBER_OF`, `STEP_IN_PROCESS` | symbol → community; symbol → process |
+| `COUPLED_WITH` | files that change together in git history |
+| `GATES`, `SAME_FLAG`, `CALLS_ENDPOINT`, `RENDERS`, `USES_HOOK` | flags, API calls and React structure |
+
+## How far to trust a call edge: resolution tiers
+
+Each `CALLS` edge records how it was resolved (`resolution_tier`) and a confidence:
+
+| Tier | Confidence | How |
+|---|---:|---|
+| `same_file` | 1.0 | a plain call to a definition in the same file |
+| `import_resolved` | 1.0 | a call through an import the resolver followed to its definition |
+| `receiver_method` | 0.8 | a method call on `self`/`cls`, or on a variable whose type is known (`x: T`, `x = T(...)`) |
+| `global_fuzzy` | 0.5 | a last-resort match on the name alone |
+
+A call the resolver cannot place is left out rather than guessed. `eval/jedi_calls.py` grades every edge
+against Jedi, a static resolver; [Benchmarks](benchmarks.md) has the current precision.
+
+## Layers
+
+The build runs in stages (`code-intel build --verbose` prints them):
+
+1. **Structure**: walk tracked files, parse each one with tree-sitter, resolve imports and calls.
+2. **Semantics**: entry points, heritage (`EXTENDS`/`IMPLEMENTS`), type use, feature flags, API calls.
+3. **Graph-global analysis**: communities, processes, dead code and coupling. These read the whole graph, so an
+   incremental build reruns them only when a change is large enough to move them.
+4. **Indexes**: the database load, the BM25 and symbol indexes, and optional embeddings.
+
+## Dead code
+
+Every symbol gets a `dead_status`:
+- `alive`, with the reason: a live caller, a framework decorator, the public API, a protocol method, a test;
+- `dead`: nothing live reaches it;
+- `suspected`: only a weak signal keeps it, such as its name read somewhere unresolved;
+- `deprecated`.
+
+`dead_reason` says why. The `dead_code` tool and the generated docs show both.
+
+## Freshness
+
+The build writes a manifest of file hashes and the commit it saw. `--incremental` compares the tree with it, then
+re-parses changed files and the files that depend on them. It falls back to a full build when too much changed
+or the manifest no longer matches. MCP tools report when the graph is behind `HEAD`.
+
+## Scope
+
+Tools accept `scope`: `be` (the main repository), `fe` (a frontend repository given with `--frontend`, mounted
+under `frontend/`), or `cross` (things shared by both, such as feature flags).

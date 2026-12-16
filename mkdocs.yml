@@ -1,0 +1,63 @@
+site_name: code-intel
+site_description: A code knowledge graph for coding agents and the people who work with them
+repo_url: https://github.com/anantduggal/code-intel
+repo_name: anantduggal/code-intel
+edit_uri: edit/main/docs/
+strict: true
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home: index.md
+  - Quickstart: quickstart.md
+  - Concepts: concepts.md
+  - Generated docs: generated-docs.md
+  - Configuration: configuration.md
+  - Frameworks, flags and API calls: frameworks.md
+  - Intent layer (optional): intent.md
+  - Serving the graph: serving.md
+  - Reference:
+      - CLI: reference/cli.md
+      - MCP tools: reference/mcp-tools.md
+      - Languages: reference/languages.md
+  - Benchmarks: benchmarks.md
+  - Architecture: architecture.md
+  - "Code map of code-intel": code-map/index.md
+  - Contributing: contributing.md
+  - Changelog: changelog.md
+
+not_in_nav: |
+  /code-map/modules/**

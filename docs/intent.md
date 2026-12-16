@@ -1,0 +1,26 @@
+# The intent layer (optional)
+
+The structural graph says **what** the code does. The intent layer records **why**: commits, pull requests, code
+comments, issue-tracker tickets and design documents, linked to the symbols they changed. It needs the `intent`
+extra and a Pinecone index; without them every structural feature still works.
+
+```bash
+pip install 'code-intel[intent]'
+export PINECONE_API_KEY=...                  # vector store
+export LINEAR_API_KEY=... NOTION_TOKEN=...   # optional sources
+code-intel build --repo . --enrich
+```
+
+| Source | What is captured |
+|---|---|
+| git commits | messages, mapped to the symbols each commit changed |
+| pull requests (via the `gh` CLI) | descriptions and substantive review comments |
+| code comments | `TODO` / `FIXME` / `HACK` / `NOTE` |
+| Linear issues | titles, descriptions, comments; linked from PR attachments, PR bodies or branch names, then by search |
+| Notion pages | design documents found from the linked issues |
+
+Enrichment is incremental (`.code-intel/.enrichment_state.json`); `--full-enrichment` redoes it. The
+`query_intent` and `link_doc` tools search and extend it.
+
+LLM-written feature documents (`code-intel synthesize`, `synthesis` extra) build on the same context. For
+documentation without an LLM, see [Generated docs](generated-docs.md).

@@ -1,0 +1,73 @@
+name: Docs
+
+# Builds the docs site on every PR (strict: a broken link or a missing page fails the job) and publishes it to
+# GitHub Pages from main. The reference pages and the code map are generated from the code at build time.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the code map's owners and recent changes read git history
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install (locked)
+        run: uv sync --locked --python 3.12
+
+      - name: Generate reference pages and the code map
+        run: uv run --python 3.12 python tools/docs_gen.py --code-map
+
+      - name: Check the code map's facts against the source
+        run: |
+          uv run --python 3.12 code-intel build --repo . --db "$RUNNER_TEMP/ci/graph.db"
+          uv run --python 3.12 python eval/docs_facts.py --docs docs/code-map --src . --db "$RUNNER_TEMP/ci/graph.db" --json > "$RUNNER_TEMP/facts.json"
+          python3 - "$RUNNER_TEMP/facts.json" <<'EOF'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          bad = {k: v for k, v in r.items() if isinstance(v, dict) and "verified" in v and v["verified"] != v["checked"]}
+          print({k: f"{v['verified']}/{v['checked']}" for k, v in r.items() if isinstance(v, dict) and "verified" in v})
+          sys.exit(f"facts that do not hold: {bad}" if bad else 0)
+          EOF
+
+      - name: Build the site (strict)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/docs-venv"
+          "$RUNNER_TEMP/docs-venv/bin/pip" install -q -r docs/requirements.txt
+          "$RUNNER_TEMP/docs-venv/bin/mkdocs" build --strict -d site
+
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: site
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
