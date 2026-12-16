@@ -66,8 +66,8 @@ def test_server_picks_up_a_new_revision_without_restart(tmp_path: Path) -> None:
     _build(repo, db, "--incremental")  # succeeds although the server holds the old revision open
 
     assert "apply_discount" in _names(mcp)
-    found = _call(mcp, "query", {"query": "apply_discount", "mode": "bm25"})
-    assert "1. apply_discount [shop/cart/discount.py]" in found  # the search indexes were reloaded too
+    found = _call(mcp, "search", {"query": "apply_discount"})  # the 5-tool surface's search
+    assert "apply_discount" in found and "shop/cart/discount.py" in found, found  # search indexes reloaded too
     state = mcp.graph_follower.get()
     assert state.rev == RevisionStore(db.parent).current().rev != first.rev
     assert state.db_path == resolve_graph(db) and mcp.graph_follower.reloads == 1
