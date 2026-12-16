@@ -56,6 +56,7 @@ class RawCall:
     via_alias: str | None = None  # Local alias the call went through (``f = obj.m; f()``)
     local_names: frozenset[str] = frozenset()  # Names bound in the caller's own scope (not by import)
     local_imports: frozenset[str] = frozenset()  # Names bound by imports inside the caller
+    receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +86,7 @@ def trace_calls(
     class_method_index = _build_class_method_index(graph)
     name_to_nodes = _build_name_to_nodes_index(graph)
     module_import_names = _build_module_import_names(graph)
+    classes = _ClassResolver(graph, import_name_index, same_file_index, class_method_index)
 
     # Pass 1b: Extract raw calls from all files
     parser = Parser(PY_LANGUAGE)
@@ -110,6 +112,7 @@ def trace_calls(
             graph,
             stats,
             module_import_names,
+            classes,
         )
         if edge is not None:
             graph.add_edge(edge)
@@ -289,6 +292,13 @@ def _extract_calls_from_file(
     # Build a map of function/class nodes in this file for caller ID construction
     _extract_from_children(tree.root_node.children, calls, file_path, file_node_id, graph)
 
+    # Receiver types for calls made at module scope (e.g. ``__main__`` blocks)
+    module_calls = [c for c in calls if c.caller_node_id == file_node_id and c.call_type == "attribute"]
+    if module_calls:
+        hints = _collect_receiver_hints(tree.root_node)
+        for raw in module_calls:
+            raw.receiver_hint = raw.receiver_hint or hints.get(raw.receiver or "")
+
     return calls
 
 
@@ -341,8 +351,13 @@ def _extract_from_children(
                 _walk_for_calls(body, out, caller_id, file_path, enclosing_class_id, aliases)
                 if len(out) > start:
                     local_names, local_imports = _collect_local_bindings(actual)
+                    hints = None
                     for raw in out[start:]:
                         raw.local_names, raw.local_imports = local_names, local_imports
+                        if raw.call_type == "attribute" and raw.receiver not in (None, "self", "cls"):
+                            if hints is None:
+                                hints = _collect_receiver_hints(actual)
+                            raw.receiver_hint = hints.get(raw.receiver)
 
             # Extract calls from decorators (attributed to the decorated function)
             for dec_node in decorator_nodes:
@@ -455,6 +470,203 @@ _TARGET_GROUPS = frozenset({
     "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
     "parenthesized_expression", "as_pattern_target", "expression_list",
 })
+
+
+def _collect_receiver_hints(scope_node: Any) -> dict[str, tuple[str, str]]:
+    """Known types of local names in a function (or module) scope, as unresolved text.
+
+    Returns name -> (how, text), how being ``annotation`` (``x: T`` parameter or
+    assignment), ``constructor`` (``x = T(...)``, ``with T(...) as x``) or
+    ``call_attr`` (``x = A.b(...)``: a module-qualified constructor or a
+    classmethod factory, decided at resolution). An unannotated name keeps a
+    type only if every assignment to it agrees (``None`` assignments ignored).
+    """
+    declared: dict[str, tuple[str, str]] = {}
+    seen: dict[str, set[tuple[str, str] | None]] = {}
+
+    def text(n: Any) -> str:
+        return n.text.decode("utf-8", errors="replace")
+
+    def call_hint(value: Any | None) -> tuple[str, str] | None:
+        if value is None or value.type != "call":
+            return None
+        fn = value.child_by_field_name("function")
+        if fn is None:
+            return None
+        if fn.type == "identifier":
+            return ("constructor", text(fn))
+        if fn.type == "attribute":
+            obj = fn.child_by_field_name("object")
+            if obj is not None and obj.type == "identifier":
+                return ("call_attr", text(fn))
+        return None
+
+    def note(name_node: Any | None, hint: tuple[str, str] | None) -> None:
+        if name_node is not None and name_node.type == "identifier":
+            seen.setdefault(text(name_node), set()).add(hint)
+
+    def unknown_targets(n: Any | None) -> None:
+        if n is None:
+            return
+        if n.type == "identifier":
+            note(n, None)
+        elif n.type in _TARGET_GROUPS:
+            for c in n.named_children:
+                unknown_targets(c)
+
+    params = scope_node.child_by_field_name("parameters") if scope_node.type == "function_definition" else None
+    if params is not None:
+        for p in params.named_children:
+            if p.type in ("typed_parameter", "typed_default_parameter"):
+                name = p.child_by_field_name("name")
+                if name is None:
+                    name = next((c for c in p.named_children if c.type == "identifier"), None)
+                ann = p.child_by_field_name("type")
+                if name is not None and name.type == "identifier" and ann is not None:
+                    declared[text(name)] = ("annotation", text(ann))
+
+    def visit(node: Any) -> None:
+        for child in node.children:
+            t = child.type
+            if t in _SCOPE_NODES or t in _COMPREHENSIONS:
+                continue
+            if t == "assignment":
+                left = child.child_by_field_name("left")
+                ann = child.child_by_field_name("type")
+                right = child.child_by_field_name("right")
+                if left is not None and left.type == "identifier":
+                    if ann is not None:
+                        declared[text(left)] = ("annotation", text(ann))
+                    elif right is not None and right.type == "none":
+                        pass
+                    else:
+                        note(left, call_hint(right))
+                else:
+                    unknown_targets(left)
+            elif t in ("augmented_assignment", "for_statement"):
+                unknown_targets(child.child_by_field_name("left"))
+            elif t == "named_expression":
+                note(child.child_by_field_name("name"), None)
+            elif t == "as_pattern":
+                alias = child.child_by_field_name("alias")
+                target = alias.named_children[0] if alias is not None and alias.named_children else None
+                value = child.named_children[0] if child.named_children else None
+                if child.parent is not None and child.parent.type == "with_item":
+                    note(target, call_hint(value))
+                else:
+                    unknown_targets(alias)
+            visit(child)
+
+    body = scope_node.child_by_field_name("body") if scope_node.type == "function_definition" else scope_node
+    if body is not None:
+        visit(body)
+    hints = dict(declared)
+    for name, found in seen.items():
+        if name in hints or len(found) != 1:
+            continue
+        only = next(iter(found))
+        if only is not None:
+            hints[name] = only
+    return hints
+
+
+def _normalize_annotation(ann: str) -> str | None:
+    """``Optional[T]``, ``T | None``, ``"T"``, ``Union[T, None]`` -> ``T``; ``T[X]`` -> ``T``; else None."""
+    ann = ann.strip().strip("'\"").strip()
+    for wrapper in ("Optional[", "typing.Optional[", "Union[", "typing.Union["):
+        if ann.startswith(wrapper) and ann.endswith("]"):
+            parts = [x.strip() for x in ann[len(wrapper):-1].split(",")]
+            parts = [x for x in parts if x != "None"]
+            if len(parts) != 1:
+                return None
+            ann = parts[0]
+    if "|" in ann:
+        parts = [x.strip() for x in ann.split("|") if x.strip() != "None"]
+        if len(parts) != 1:
+            return None
+        ann = parts[0]
+    ann = ann.strip("'\"").split("[", 1)[0].strip()
+    if not ann or not all(part.isidentifier() for part in ann.split(".")):
+        return None
+    return ann
+
+
+class _ClassResolver:
+    """Resolve type text to class node ids and look methods up through base classes."""
+
+    def __init__(
+        self,
+        graph: KnowledgeGraph,
+        import_name_index: dict[tuple[str, str], str],
+        same_file_index: dict[tuple[str, str], str],
+        class_method_index: dict[tuple[str, str], str],
+    ) -> None:
+        self.graph = graph
+        self.imports = import_name_index
+        self.same_file = same_file_index
+        self.methods = class_method_index
+        self._method_cache: dict[tuple[str, str], str | None] = {}
+
+    def class_ref(self, ann: str, file_path: str) -> str | None:
+        name = _normalize_annotation(ann)
+        if name is None:
+            return None
+        if "." in name:
+            head, _, tail = name.rpartition(".")
+            if "." in head:
+                return None
+            module_id = self.imports.get((file_path, head))
+            if module_id is None or not module_id.endswith(f":{NodeKind.FILE}"):
+                return None
+            cid = f"{module_id.rsplit(':', 2)[0]}:{tail}:{NodeKind.CLASS}"
+            return cid if self.graph.get_node(cid) is not None else None
+        target = self.imports.get((file_path, name)) or self.same_file.get((file_path, name))
+        if target is not None and target.endswith(f":{NodeKind.CLASS}"):
+            return target
+        return None
+
+    def from_hint(self, hint: tuple[str, str], file_path: str) -> str | None:
+        how, ann = hint
+        if how in ("annotation", "constructor"):
+            return self.class_ref(ann, file_path)
+        # call_attr ``A.b(...)``: module-qualified constructor, or a classmethod factory on class A
+        cid = self.class_ref(ann, file_path)
+        if cid is not None:
+            return cid
+        head, _, attr = ann.rpartition(".")
+        owner = self.class_ref(head, file_path)
+        if owner is None:
+            return None
+        method = self.graph.get_node(self.lookup(owner, attr) or "")
+        if method is not None and "@classmethod" in (method.decorators or []):
+            return owner
+        return None
+
+    def lookup(self, class_id: str, method_name: str) -> str | None:
+        """Method ``method_name`` on ``class_id`` or its bases (breadth-first, depth-bounded)."""
+        key = (class_id, method_name)
+        if key in self._method_cache:
+            return self._method_cache[key]
+        found = None
+        order, seen = [class_id], {class_id}
+        i = 0
+        while i < len(order) and i < 32:
+            cid = order[i]
+            i += 1
+            found = self.methods.get((cid, method_name))
+            if found is not None:
+                break
+            node = self.graph.get_node(cid)
+            bases = (node.metadata or {}).get("base_classes") if node is not None else None
+            for base in bases or ():
+                if "=" in base:  # metaclass=..., keyword arguments
+                    continue
+                bid = self.class_ref(base, cid.rsplit(":", 2)[0])
+                if bid is not None and bid not in seen:
+                    seen.add(bid)
+                    order.append(bid)
+        self._method_cache[key] = found
+        return found
 
 
 def _collect_local_bindings(func_node: Any) -> tuple[frozenset[str], frozenset[str]]:
@@ -746,6 +958,7 @@ def _resolve_call(
     graph: KnowledgeGraph,
     stats: _ResolutionStats,
     module_import_names: dict[str, frozenset[str]] | None = None,
+    classes: _ClassResolver | None = None,
 ) -> Edge | None:
     """Resolve a single call through the 4-tier cascade. First match wins."""
     stats.total += 1
@@ -783,7 +996,7 @@ def _resolve_call(
         return edge
 
     # Tier 3: Receiver method (confidence 0.8)
-    edge = _resolve_tier3(call, class_method_index, import_name_index, same_file_index, graph)
+    edge = _resolve_tier3(call, class_method_index, import_name_index, same_file_index, graph, classes)
     if edge is not None:
         stats.resolved += 1
         stats.receiver_method += 1
@@ -876,11 +1089,16 @@ def _resolve_tier3(
     import_name_index: dict[tuple[str, str], str],
     same_file_index: dict[tuple[str, str], str],
     graph: KnowledgeGraph,
+    classes: _ClassResolver | None = None,
 ) -> Edge | None:
     """Tier 3: Receiver method resolution (confidence 0.8)."""
-    # self.method() -- look up method in the same class
-    if call.call_type == "self_method" and call.enclosing_class_id:
-        method_id = class_method_index.get((call.enclosing_class_id, call.call_name))
+    if classes is None:
+        classes = _ClassResolver(graph, import_name_index, same_file_index, class_method_index)
+
+    # self.method() / cls.method() -- the enclosing class or its bases
+    is_cls = call.call_type == "attribute" and call.receiver == "cls" and call.receiver_hint is None
+    if (call.call_type == "self_method" or is_cls) and call.enclosing_class_id:
+        method_id = classes.lookup(call.enclosing_class_id, call.call_name)
         if method_id is not None:
             return Edge(
                 source_id=call.caller_node_id,
@@ -904,7 +1122,7 @@ def _resolve_tier3(
             graph,
         )
         if resolved_class_id is not None:
-            method_id = class_method_index.get((resolved_class_id, method_name))
+            method_id = classes.lookup(resolved_class_id, method_name)
             if method_id is not None:
                 return Edge(
                     source_id=call.caller_node_id,
@@ -914,8 +1132,19 @@ def _resolve_tier3(
                     metadata=_build_edge_metadata(call, "receiver_method"),
                 )
 
-    # attribute calls where receiver was imported: obj.method() where obj is an
-    # import -- already handled in tier 2. Nothing more to do here for attribute.
+    # x.method() where the local x has a known type (annotation, constructor, factory)
+    if call.call_type == "attribute" and call.receiver_hint is not None:
+        class_id = classes.from_hint(call.receiver_hint, call.caller_file)
+        if class_id is not None:
+            method_id = classes.lookup(class_id, call.call_name)
+            if method_id is not None:
+                return Edge(
+                    source_id=call.caller_node_id,
+                    target_id=method_id,
+                    type=EdgeType.CALLS,
+                    confidence=0.8,
+                    metadata=_build_edge_metadata(call, "receiver_method"),
+                )
 
     return None
 
