@@ -81,7 +81,7 @@ def fmt(v: float, f: str) -> str:
 def build(rows: list[dict]) -> tuple[str, dict]:
     ok = [r for r in rows if not r.get("harness_error")]
     errs = [r for r in rows if r.get("harness_error")]
-    arms = sorted({r["arm"] for r in ok}, key=lambda a: "ABCP".find(a) if a in "ABCP" else 9)
+    arms = sorted({r["arm"] for r in ok}, key=lambda a: "ABCPS".find(a) if a in "ABCPS" else 9)
     models = sorted({r.get("model") for r in ok})
     civ = sorted({r.get("ci_version") for r in ok})
     tasks = sorted({r["task_id"] for r in ok})
@@ -147,6 +147,52 @@ def build(rows: list[dict]) -> tuple[str, dict]:
             wl.append(f"{a} vs A on F1: {w} better / {len(common) - w - lo_} tied / {lo_} worse")
             out["deltas"][f"{a}-A"]["f1_wtl"] = [w, len(common) - w - lo_, lo_]
         lines += ["- " + x for x in wl] + [""]
+
+    # ---- setup effect: arm S (`code-intel setup` applied: rules block in CLAUDE.md) against plain MCP (B) and the
+    # system-prompt steering note (C). The turn-1 delta S-B is the rules block itself: ~0 means CLAUDE.md was not
+    # loaded, so the S runs did not test the setup.
+    if "S" in arms and any(r in arms for r in ("B", "C")):
+        lines += ["## Setup effect: arm S vs B and C (paired by task, bootstrap 95% CI)", "",
+                  "| delta | tasks | adoption pts | " + " | ".join(next(m[1] for m in METRICS if m[0] == k)
+                                                       for k in DELTA_KEYS) + " |",
+                  "|" + "---|" * (len(DELTA_KEYS) + 3)]
+        out["setup"] = {}
+        adopt = {a: {} for a in arms}
+        for r in ok:
+            adopt[r["arm"]].setdefault(r["task_id"], []).append(1.0 if r.get("used_ci") else 0.0)
+        adopt = {a: {t: mean(v) * 100 for t, v in d.items()} for a, d in adopt.items()}
+        for ref in ("B", "C"):
+            if ref not in arms:
+                continue
+            key = f"S-{ref}"
+            out["setup"][key] = {}
+            common_a = sorted(set(adopt["S"]) & set(adopt[ref]))
+            ad = [adopt["S"][t] - adopt[ref][t] for t in common_a]
+            lo, hi = boot_ci(ad)
+            cells = [key, str(len(common_a)), f"{fmt(mean(ad) if ad else float('nan'), '{:+.0f}')} "
+                                              f"[{fmt(lo, '{:+.0f}')}, {fmt(hi, '{:+.0f}')}]"]
+            out["setup"][key]["adoption_pts"] = {"mean": mean(ad) if ad else float("nan"), "ci95": [lo, hi]}
+            for k in DELTA_KEYS:
+                pt = per_task(ok, k)
+                common = sorted(set(pt.get("S", {})) & set(pt.get(ref, {})))
+                diffs = [pt["S"][t] - pt[ref][t] for t in common]
+                d = mean(diffs) if diffs else float("nan")
+                lo, hi = boot_ci(diffs)
+                out["setup"][key][k] = {"mean": d, "ci95": [lo, hi], "n": len(common)}
+                f = next(m[3] for m in METRICS if m[0] == k)
+                cells.append(f"{fmt(d, f)} [{fmt(lo, f)}, {fmt(hi, f)}]")
+            lines.append("| " + " | ".join(cells) + " |")
+        if "B" in arms:
+            f_in = per_task(ok, "first_in")
+            common = sorted(set(f_in.get("S", {})) & set(f_in.get("B", {})))
+            if common:
+                block_tok = mean(f_in["S"][t] - f_in["B"][t] for t in common)
+                out["setup"]["rules_block_turn1_tokens"] = block_tok
+                lines += ["", f"- Rules block in context: turn-1 prompt S − B = {block_tok:+,.0f} tokens over "
+                              f"{len(common)} tasks"
+                              + (" (≈ 0: CLAUDE.md was NOT loaded, so these S runs do not test the setup)"
+                                 if abs(block_tok) < 100 else ".")]
+        lines.append("")
 
     # ---- tool-definition overhead: the turn-1 prompt grows by the MCP tool definitions + server instructions;
     # every later request re-sends them, so the overhead of a run is about (turn-1 delta) x (model requests)

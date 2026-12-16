@@ -5,7 +5,7 @@ repo: click
 class: who-calls
 smoke: true
 tier: sanity
-question: 'Before anything else, call the code-intel MCP tool `mcp__codeintel__query` with the query `split_opt`, and use
+question: 'Before anything else, call the code-intel MCP tool `mcp__codeintel__context` for the symbol `split_opt`, and use
   what it returns. Then answer this question: Which functions or methods directly call `split_opt` (defined in `src/click/parser.py`)?
   Consider the whole repository: library code, tests, examples and docs.'
 answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines themselves.
@@ -28,4 +28,4 @@ truth:
   - src/click/parser.py:123 prefix, opt = split_opt(opt) (normalize_opt)
   - src/click/parser.py:176 prefix, value = split_opt(opt) (parser Option.__init__)
   - src/click/formatting.py:293 prefix = split_opt(opt)[0] (join_options)
-sanity_tool: query
+sanity_tool: context

@@ -1,0 +1,282 @@
+"""``code-intel setup``: connect a repository's graph to coding agents in one step.
+
+For each agent it registers the code-intel MCP server (stdio) in the project's config, and writes a short managed
+block of trigger rules into the file that agent always loads.
+
+| agent | MCP server registration | rules block |
+|---|---|---|
+| Claude Code | ``.mcp.json`` | ``CLAUDE.md`` |
+| Codex | ``.codex/config.toml`` (Codex reads it for trusted projects) | ``AGENTS.md`` |
+| Cursor | ``.cursor/mcp.json`` | ``.cursor/rules/code-intel.mdc`` |
+
+Why the rules block: agents default to grep. A tool the agent never calls adds nothing and still costs its definition
+tokens on every request. In our agent A/B runs, a connected server was never called, even with a steering note in
+the system prompt. Short trigger rules in always-loaded context aim the agent at the graph exactly for the structural
+questions where grep is expensive or wrong (callers through ``self`` / ``super()`` / overrides, transitive impact),
+and they leave literal-text search to grep.
+
+Every write is idempotent:
+- The rules sit between ``<!-- code-intel:start -->`` and ``<!-- code-intel:end -->``, and only that block is ever
+  rewritten.
+- In JSON configs only the ``codeintel`` server entry is set, and the other servers are kept.
+- An unparsable existing config is refused, never overwritten.
+
+``--dry-run`` shows what would change, and ``--remove`` takes everything out again.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import tomllib
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+SERVER_NAME = "codeintel"  # Claude Code shows the tools as mcp__codeintel__<tool>
+BLOCK_START = "<!-- code-intel:start -->"
+BLOCK_END = "<!-- code-intel:end -->"
+TOML_START = "# code-intel:start (managed by `code-intel setup`; rewritten on every run)"
+TOML_END = "# code-intel:end"
+MAX_BLOCK_LINES = 120
+AGENTS = ("claude", "codex", "cursor")
+
+# The tools served before the surface became selectable (code_intel.mcp.surface), for installs without it.
+LEGACY_TOOLS = ("query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher",
+                "list_features", "feature_context", "feature_flag", "api_surface")
+
+# One rule per question type: (candidate tool names, best first; the rule, with {tool} for the chosen name).
+# A rule is written only when one of its tools is served, so the block never names a tool the agent cannot call.
+RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("callers", "context"),
+     "**Who calls X, where is X used, what overrides X**: MUST call `{tool}` on X before grepping. Grep misses calls "
+     "through `self`, `super()` and inherited or overridden methods, and it matches same-name methods of other "
+     "classes."),
+    (("impact",),
+     "**What breaks if X changes (blast radius, transitive callers)**: MUST call `{tool}` on X, depth 2-3, instead of "
+     "following callers one grep at a time. Before editing a function, run it on that function."),
+    (("context",),
+     "**What a symbol does and what it touches**: call `{tool}` on it for its callers, callees and types before "
+     "reading the files around it."),
+    (("search", "query"),
+     "**Where is behaviour Y implemented, when you do not know the name**: call `{tool}` with a short description "
+     "and read the top hits."),
+    (("dead_code",),
+     "**Is X dead or unused**: call `{tool}`, then confirm each candidate with Grep for dynamic use (getattr, strings, "
+     "entry points, plugin registration)."),
+    (("detect_changes", "diff_impact"),
+     "**Before committing**: call `{tool}` to see which symbols the diff touches and what depends on them."),
+    (("cypher",),
+     "**Any other structural question** (all subclasses of X, who imports module M): use `{tool}` with a read-only "
+     "Cypher query over the graph."),
+)
+
+
+def served_tools(env: dict[str, str] | None = None) -> list[str]:
+    """The tool names the server will serve with this environment."""
+    try:
+        from code_intel.mcp.surface import enabled_tools  # selectable surface (CODE_INTEL_TOOLS)
+    except ImportError:
+        return list(LEGACY_TOOLS)
+    return sorted(enabled_tools(env))
+
+
+def rules_block(tools: Iterable[str], db: str) -> str:
+    """The managed rules block (markers included) for the tools that are served."""
+    on = set(tools)
+    lines = [
+        BLOCK_START,
+        "## Code navigation: use the code-intel graph",
+        "",
+        f"This repository has a code graph, served by the `{SERVER_NAME}` MCP server (in Claude Code the tools are "
+        f"`mcp__{SERVER_NAME}__<tool>`). One call answers a structural question that takes many greps, and its "
+        "results carry file paths and line numbers: read only those lines to confirm.",
+        "",
+    ]
+    for cands, text in RULES:
+        tool = next((c for c in cands if c in on), None)
+        if tool:
+            lines.append("- " + text.format(tool=tool))
+    lines += [
+        "- If a result says it is partial, unresolved or a lower bound, treat it as incomplete and confirm with "
+        "Grep or Read.",
+        "- For literal text (an error message, a string constant, a config key, a file name), plain Grep is right: "
+        "the graph adds nothing there.",
+        f"- If the server reports that the graph is stale, rebuild it: `code-intel build --repo . --db {db}`.",
+        BLOCK_END,
+    ]
+    block = "\n".join(lines) + "\n"
+    if block.count("\n") > MAX_BLOCK_LINES:
+        raise ValueError(f"rules block is {block.count(chr(10))} lines (max {MAX_BLOCK_LINES})")
+    return block
+
+
+def server_entry(python: str, db: str) -> dict:
+    """The stdio server definition. ``-P`` keeps the project directory off ``sys.path``, so a repository that has
+    its own ``code_intel/`` package (or any package the server imports) cannot shadow the installed one."""
+    return {"command": python, "args": ["-P", "-m", "code_intel.mcp.server", "--db", db], "env": {}}
+
+
+@dataclass
+class Change:
+    path: Path
+    action: str  # created | updated | unchanged | removed | absent | refused
+    detail: str = ""
+
+    def line(self, root: Path) -> str:
+        try:
+            shown = self.path.relative_to(root)
+        except ValueError:
+            shown = self.path
+        return f"{self.action:9s} {shown}" + (f"  ({self.detail})" if self.detail else "")
+
+
+def _write(path: Path, text: str, dry_run: bool) -> None:
+    if dry_run:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        mode = path.stat().st_mode & 0o777
+    else:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    os.chmod(tmp, mode)  # mkstemp makes 0600; keep the file's mode (or the umask default for a new file)
+    os.replace(tmp, path)
+
+
+def _splice(old: str, start: str, end: str, block: str | None) -> str:
+    """Replace the managed block (or append it, or with ``block=None`` remove it); text outside is untouched."""
+    i, j = old.find(start), old.find(end)
+    if i != -1 and j != -1 and j > i:
+        j += len(end)
+        if j < len(old) and old[j] == "\n":
+            j += 1
+        before, after = old[:i], old[j:]
+        if block is None:
+            return (before.rstrip("\n") + "\n" + after.lstrip("\n")) if before.strip() else after.lstrip("\n")
+        return before + block + after
+    if block is None:
+        return old
+    if not old.strip():
+        return block
+    return old.rstrip("\n") + "\n\n" + block
+
+
+def apply_text_block(path: Path, block: str | None, dry_run: bool, start: str = BLOCK_START,
+                     end: str = BLOCK_END, header: str = "") -> Change:
+    exists = path.exists()
+    old = path.read_text() if exists else ""
+    if block is None and not exists:
+        return Change(path, "absent")
+    new = _splice(old, start, end, block)
+    if exists and new == old:
+        return Change(path, "unchanged" if block is not None else "absent")
+    if block is None and new.strip() in ("", header.strip()):
+        if not dry_run:
+            path.unlink()
+        return Change(path, "removed", "the file held only the managed block")
+    if not exists and header:
+        new = header + new
+    _write(path, new, dry_run)
+    return Change(path, ("updated" if exists else "created") if block is not None else "removed")
+
+
+def apply_json_server(path: Path, entry: dict | None, dry_run: bool, with_type: bool) -> Change:
+    data: dict = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text() or "{}")
+        except json.JSONDecodeError as e:
+            return Change(path, "refused", f"not valid JSON ({e.msg}, line {e.lineno}); fix or remove it first")
+        if not isinstance(data, dict):
+            return Change(path, "refused", "top level is not a JSON object")
+    servers = data.setdefault("mcpServers", {})
+    if entry is None:
+        if SERVER_NAME not in servers:
+            return Change(path, "absent")
+        del servers[SERVER_NAME]
+        if not servers and set(data) == {"mcpServers"}:
+            if not dry_run:
+                path.unlink()
+            return Change(path, "removed", "no other servers were configured")
+        _write(path, json.dumps(data, indent=2) + "\n", dry_run)
+        return Change(path, "removed", f"server {SERVER_NAME!r}")
+    want = ({"type": "stdio"} if with_type else {}) | entry
+    if servers.get(SERVER_NAME) == want:
+        return Change(path, "unchanged")
+    existed = path.exists()
+    servers[SERVER_NAME] = want
+    _write(path, json.dumps(data, indent=2) + "\n", dry_run)
+    others = sorted(k for k in servers if k != SERVER_NAME)
+    return Change(path, "updated" if existed else "created", f"other servers kept: {', '.join(others)}" if others else "")
+
+
+def _toml_str(s: str) -> str:
+    return json.dumps(s)  # a JSON string is a valid TOML basic string
+
+
+def codex_block(entry: dict) -> str:
+    args = ", ".join(_toml_str(a) for a in entry["args"])
+    return (f"{TOML_START}\n[mcp_servers.{SERVER_NAME}]\ncommand = {_toml_str(entry['command'])}\n"
+            f"args = [{args}]\n{TOML_END}\n")
+
+
+def apply_codex(path: Path, entry: dict | None, dry_run: bool) -> Change:
+    old = path.read_text() if path.exists() else ""
+    if old:
+        try:
+            tomllib.loads(old)
+        except tomllib.TOMLDecodeError as e:
+            return Change(path, "refused", f"not valid TOML ({e}); fix or remove it first")
+        outside = _splice(old, TOML_START, TOML_END, None)
+        if f"[mcp_servers.{SERVER_NAME}]" in outside:
+            return Change(path, "refused", f"[mcp_servers.{SERVER_NAME}] is already defined outside the managed block")
+    block = codex_block(entry) if entry is not None else None
+    if block is not None:
+        new = _splice(old, TOML_START, TOML_END, block)
+        tomllib.loads(new)  # never write a config Codex cannot read
+    return apply_text_block(path, block, dry_run, TOML_START, TOML_END)
+
+
+CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools instead of grep\nalwaysApply: true\n"
+                 "---\n\n")
+
+
+def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = None, dry_run: bool = False,
+              remove: bool = False, env: dict[str, str] | None = None) -> tuple[list[Change], str]:
+    """Apply (or with ``remove`` undo) the setup in ``repo``. Returns the changes and the rules block."""
+    repo = repo.resolve()
+    agents = [a.strip().lower() for a in agents if a.strip()]
+    bad = [a for a in agents if a not in AGENTS]
+    if bad:
+        raise ValueError(f"unknown agents {bad} (known: {', '.join(AGENTS)})")
+    # The agents start the server in the repository root. A graph inside the repo is written relative to it, so the
+    # config works from any checkout; one outside is written absolute.
+    dbp = Path(db)
+    db_ref = db
+    if dbp.is_absolute() and dbp.resolve().is_relative_to(repo):
+        db_ref = str(dbp.resolve().relative_to(repo))
+    entry = None if remove else server_entry(python or sys.executable, db_ref)
+    block = None if remove else rules_block(served_tools(env), db_ref)
+    changes: list[Change] = []
+    if "claude" in agents:
+        changes.append(apply_json_server(repo / ".mcp.json", entry, dry_run, with_type=True))
+        changes.append(apply_text_block(repo / "CLAUDE.md", block, dry_run))
+    if "codex" in agents:
+        changes.append(apply_codex(repo / ".codex" / "config.toml", entry, dry_run))
+        changes.append(apply_text_block(repo / "AGENTS.md", block, dry_run))
+    if "cursor" in agents:
+        changes.append(apply_json_server(repo / ".cursor" / "mcp.json", entry, dry_run, with_type=False))
+        changes.append(apply_text_block(repo / ".cursor" / "rules" / "code-intel.mdc", block, dry_run,
+                                        header=CURSOR_HEADER))
+    if remove and not dry_run:  # folders setup created and that are now empty
+        for d in (repo / ".codex", repo / ".cursor" / "rules", repo / ".cursor"):
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+    return changes, block or ""

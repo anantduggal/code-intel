@@ -242,3 +242,58 @@ def test_sanity_tasks_force_one_code_intel_call():
     assert len(tasks) >= 2
     for t in tasks:
         assert t["tier"] == "sanity" and f"mcp__codeintel__{t['sanity_tool']}" in t["question"]
+
+
+def test_arm_s_runs_code_intel_setup_in_the_work_dir(tmp_path):
+    """Arm S end to end on a tiny repo: graph build, preflight, `code-intel setup`, the fake agent sees its .mcp.json."""
+    repo = tmp_path / "shop"
+    (repo / "src" / "shop").mkdir(parents=True)
+    (repo / "src" / "shop" / "cart.py").write_text(
+        "class Cart:\n    def total(self):\n        return self.subtotal()\n\n    def subtotal(self):\n        return 0\n")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com", "FAKE_ANSWER": '["src/shop/cart.py:Cart.total"]'}
+    for cmd in (["git", "init", "-q", str(repo)], ["git", "add", "-A"], ["git", "commit", "-q", "-m", "init"]):
+        subprocess.run(cmd, cwd=repo if cmd[1] != "init" else None, check=True, env=env)
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, env=env, capture_output=True,
+                         text=True).stdout.strip()
+    fx = tmp_path / "fixtures.yaml"
+    fx.write_text(yaml.safe_dump({"shop": {"url": str(repo), "sha": sha, "describe": "a tiny shop library"}}))
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks" / "t.yaml").write_text(yaml.safe_dump({
+        "id": "shop-who-calls", "repo": "shop", "class": "who-calls", "question": "Who calls Cart.subtotal?",
+        "truth": {"items": ["src/shop/cart.py:Cart.total"], "source": "hand", "evidence": ["x"]}}))
+    out = tmp_path / "out"
+    cmd = [sys.executable, str(AB / "run.py"), "--tasks", str(tmp_path / "tasks" / "*.yaml"), "--fixtures", str(fx),
+           "--arms", "A,S", "--seeds", "1", "--out", str(out), "--cache", str(tmp_path / "cache"),
+           "--claude-bin", str(AB / "testdata" / "fake_claude.py")]
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:] + r.stdout[-2000:]
+    assert "[preflight] shop: MCP server answers initialize" in r.stdout
+    rows = {x["arm"]: x for x in map(json.loads, (out / "results.jsonl").read_text().splitlines())}
+    s = rows["S"]
+    assert not s.get("harness_error"), s.get("harness_error")
+    assert s["used_ci"] and s["mcp_status"] == {"codeintel": "connected"} and s["f1"] == 1.0
+    assert 10 <= s["setup_rules_lines"] <= 120 and "created   CLAUDE.md" in s["setup_output"]
+    assert not rows["A"]["used_ci"]
+
+
+def test_report_setup_section_pairs_s_against_b():
+    rows = []
+    for i in range(4):
+        for arm, used, first, f1 in (("A", False, 100, 0.5), ("B", False, 200, 0.5), ("S", True, 900, 0.8)):
+            rows.append({"task_id": f"t{i}", "class": "impact", "arm": arm, "seed": 1, "model": "m", "ci_version": "v",
+                         "f1": f1, "answer_ok": True, "tokens": {"total_in": 1000, "output": 10}, "num_turns": 3,
+                         "first_turn_in": first, "n_requests": 2, "used_ci": used, "n_ci_calls": int(used),
+                         "ci_sequence": ["impact"] if used else []})
+    md, data = report.build(rows)
+    assert "## Setup effect: arm S vs B and C" in md
+    assert data["setup"]["S-B"]["adoption_pts"]["mean"] == pytest.approx(100.0)
+    assert data["setup"]["S-B"]["f1"]["mean"] == pytest.approx(0.3)
+    assert data["setup"]["rules_block_turn1_tokens"] == pytest.approx(700.0)
+
+
+def test_ci_ref_needs_src_and_sha(tmp_path):
+    for bad in ("d5d1d2c", "https://example.com/repo.git@d5d1d2c", "@abcdef1"):
+        with pytest.raises(SystemExit):
+            run.ensure_ci_ref(tmp_path, bad)

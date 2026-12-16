@@ -62,6 +62,9 @@ READ_ONLY_BASH = [
     "tree", "file", "stat", "du", "pwd", "echo", "basename", "dirname", "realpath", "diff", "xargs grep",
 ]
 BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash"]
+ALL_ARMS = ("A", "B", "C", "P", "S")
+MCP_ARMS = ("B", "C", "P", "S")  # arms that have an MCP server
+REAL_SERVER_ARMS = ("B", "C", "S")  # arms that serve the real graph
 
 STEERING_NOTE = (
     "This repository has been indexed by code-intel, a code knowledge graph, available as MCP tools named "
@@ -190,6 +193,23 @@ def code_intel_version(ci_root: Path) -> str:
         return "unknown"
 
 
+def ensure_ci_ref(cache: Path, ref: str) -> tuple[Path, str]:
+    """``--ci-ref SRC@SHA``: a checkout of code-intel at SHA (SRC a local repo or a URL) under ``cache/src``, with
+    its own venv from its own lockfile. The batch serves and builds graphs with it."""
+    src, _, sha = ref.rpartition("@")
+    if not src or len(sha) < 7:
+        raise SystemExit(f"--ci-ref must be SRC@SHA, got {ref!r}")
+    if Path(src).exists():
+        sha = _git("rev-parse", f"{sha}^{{commit}}", cwd=Path(src))
+    elif len(sha) != 40:
+        raise SystemExit("--ci-ref with a remote SRC needs the full 40-character sha")
+    root = ensure_source(cache, "ci-under-test", {"sha": sha, "url": src}, {})
+    if not (root / ".venv" / "bin" / "python").exists():
+        print(f"[prep] uv sync code-intel {sha[:12]} (its own lockfile)", flush=True)
+        subprocess.run(["uv", "sync", "--python", "3.12", "--frozen"], cwd=root, check=True)
+    return root, sha[:12]
+
+
 def ci_python(ci_root: Path, explicit: str | None) -> str:
     if explicit:
         return explicit
@@ -305,7 +325,7 @@ def mcp_config(arm: str, py: str, db_copy: Path | None, specs: Path | None = Non
 def claude_argv(args: argparse.Namespace, arm: str, prompt: str, mcp_cfg_path: Path) -> list[str]:
     tools = list(BUILTIN_TOOLS)
     allowed = list(BUILTIN_TOOLS[:3]) + [f"Bash({c}:*)" for c in READ_ONLY_BASH]
-    if arm in ("B", "C", "P"):
+    if arm in MCP_ARMS:
         allowed.append(f"mcp__{MCP_SERVER_NAME}")
     if getattr(args, "tool_search", False):
         # Claude Code's default: MCP tool schemas are deferred behind ToolSearch and loaded on demand. Without
@@ -426,10 +446,31 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
     }
 
 
+def apply_setup(py: str, work: Path, db_copy: Path, side: Path) -> tuple[Path, dict]:
+    """Arm S: run `code-intel setup --agents claude` in the work dir; return the .mcp.json it wrote and a summary."""
+    p = subprocess.run([py, "-P", "-m", "code_intel.cli", "setup", "--repo", str(work), "--db", str(db_copy),
+                        "--agents", "claude", "--python", py], cwd=str(side), capture_output=True, text=True,
+                       timeout=300)
+    if p.returncode != 0:
+        raise RuntimeError(f"code-intel setup failed (exit {p.returncode}): {(p.stderr or p.stdout)[-400:]}")
+    cfg = work / ".mcp.json"
+    servers = json.loads(cfg.read_text()).get("mcpServers", {})
+    if MCP_SERVER_NAME not in servers:
+        raise RuntimeError(f"code-intel setup wrote no {MCP_SERVER_NAME!r} server: {sorted(servers)}")
+    md = (work / "CLAUDE.md").read_text()
+    i, j = md.find("<!-- code-intel:start -->"), md.find("<!-- code-intel:end -->")
+    block = md[i:j] if i != -1 and j > i else ""
+    if not block:
+        raise RuntimeError("code-intel setup wrote no rules block into CLAUDE.md")
+    return cfg, {"setup_rules_lines": block.count("\n") + 1,
+                 "setup_rules_sha": hashlib.sha256(block.encode()).hexdigest()[:12],
+                 "setup_output": p.stdout[-600:]}
+
+
 def mcp_problem(arm: str, parsed: dict) -> str:
     """A B/C/P run whose MCP server did not connect is an arm-A run with a bigger prompt: it must never be scored
     as B/C/P. Returns the reason, or '' when the run is valid."""
-    if arm not in ("B", "C", "P") or not parsed.get("has_init"):
+    if arm not in MCP_ARMS or not parsed.get("has_init"):
         return ""
     status = (parsed.get("mcp_status") or {}).get(MCP_SERVER_NAME)
     if status != "connected":
@@ -448,12 +489,18 @@ def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict
     try:
         shutil.copytree(export, work, ignore=shutil.ignore_patterns(".complete"))
         db_copy = None
-        if arm in ("B", "C"):
+        if arm in REAL_SERVER_ARMS:
             gsrc = ctx["graphs"][task["repo"]]
             db_copy = side / "graph" / gsrc.name
             shutil.copytree(gsrc.parent, side / "graph", ignore=shutil.ignore_patterns("build.log", ".complete"))
-        cfg = side / "mcp.json"
-        cfg.write_text(json.dumps(mcp_config(arm, ctx["py"], db_copy, ctx.get("specs"))))
+        setup_info: dict[str, Any] = {}
+        if arm == "S":
+            # `code-intel setup` exactly as a user runs it in their checkout: it writes .mcp.json and the managed rules
+            # block in CLAUDE.md. The run then uses the server entry setup wrote (no harness-made MCP config).
+            cfg, setup_info = apply_setup(ctx["py"], work, db_copy, side)
+        else:
+            cfg = side / "mcp.json"
+            cfg.write_text(json.dumps(mcp_config(arm, ctx["py"], db_copy, ctx.get("specs"))))
         prompt = build_prompt(task, fx)
         argv = claude_argv(args, arm, prompt, cfg)
         if args.dry_run:
@@ -494,6 +541,7 @@ def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict
             "score": score, **parsed,
             "final_text_tail": final_text[-1500:] if final_text else "",
             "workdir_name": work.name, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            **setup_info,
         }
         problem = mcp_problem(arm, parsed)
         if problem:
@@ -520,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task-ids", default="", help="comma list of task ids to keep")
     ap.add_argument("--smoke", action="store_true", help="only tasks marked smoke: true")
     ap.add_argument("--classes", default="", help="comma list of task classes to keep")
-    ap.add_argument("--arms", default="A,B", help="comma list from A,B,C,P")
+    ap.add_argument("--arms", default="A,B", help="comma list from A,B,C,P,S (S: `code-intel setup` applied)")
     ap.add_argument("--seeds", type=int, default=1, help="repeats per (task, arm)")
     ap.add_argument("--model", default="claude-sonnet-5-5")
     ap.add_argument("--effort", default="", help="optional --effort level passed to claude")
@@ -535,6 +583,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache", default=str(Path.home() / ".cache" / "code-intel-agent-ab"))
     ap.add_argument("--local-src", action="append", default=[], help="NAME=PATH: clone fixture NAME from a local repo")
     ap.add_argument("--ci-python", default=None, help="python of the code-intel install under test")
+    ap.add_argument("--ci-ref", default=None,
+                    help="SRC@SHA: serve and build with code-intel at that commit instead of this checkout "
+                         "(SRC = a local git repo or a URL; e.g. the base d5d1d2c, or another lane's sha)")
     ap.add_argument("--rebuild-graphs", action="store_true")
     ap.add_argument("--isolation", choices=["settings", "bare", "none"], default="settings",
                     help="settings: skip user settings/hooks/plugins/skills (default); bare: claude --bare "
@@ -552,7 +603,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.sep in args.claude_bin:  # runs start in the work dir, so a relative path must be made absolute
         args.claude_bin = str(Path(args.claude_bin).resolve())
     arms = [a.strip().upper() for a in args.arms.split(",") if a.strip()]
-    bad = [a for a in arms if a not in ("A", "B", "C", "P")]
+    bad = [a for a in arms if a not in ALL_ARMS]
     if bad:
         raise SystemExit(f"unknown arms {bad}")
     tasks = load_tasks(args.tasks)
@@ -570,10 +621,16 @@ def main(argv: list[str] | None = None) -> int:
     fixtures = load_fixtures(args.fixtures)
     cache = Path(args.cache).expanduser()
     local = dict(x.split("=", 1) for x in args.local_src)
-    need_graph = any(a in ("B", "C", "P") for a in arms)  # P copies the real server's tool surface
+    need_graph = any(a in MCP_ARMS for a in arms)  # P copies the real server's tool surface
     need_py = need_graph
-    py = ci_python(REPO_ROOT, args.ci_python) if need_py else sys.executable
-    ci_ver = code_intel_version(REPO_ROOT)
+    if args.ci_ref:  # serve (and build with) another code-intel commit, e.g. the base d5d1d2c or another lane's sha
+        ci_root, ci_ver = ensure_ci_ref(cache, args.ci_ref)
+        py = ci_python(ci_root, None)
+    else:
+        ci_root, ci_ver = REPO_ROOT, code_intel_version(REPO_ROOT)
+        py = ci_python(REPO_ROOT, args.ci_python) if need_py else sys.executable
+    if "S" in arms and not (ci_root / "code_intel" / "agent" / "setup.py").exists():
+        raise SystemExit(f"arm S needs `code-intel setup`, which code-intel {ci_ver} does not have")
 
     exports, graphs, files = {}, {}, {}
     for name in sorted({t["repo"] for t in tasks}):
@@ -583,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
         files[name] = repo_files(exports[name])
         if need_graph:
             graphs[name] = ensure_graph(cache, name, fx, src, py, ci_ver, args.rebuild_graphs)
-            if any(a in ("B", "C") for a in arms) and not args.dry_run and not args.skip_preflight:
+            if any(a in REAL_SERVER_ARMS for a in arms) and not args.dry_run and not args.skip_preflight:
                 why = preflight_server(py, exports[name], graphs[name])
                 if why:
                     raise SystemExit(f"[preflight] code-intel MCP server does not start for {name}: {why}")
@@ -599,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
             tmpg = Path(tempfile.mkdtemp(prefix="ab-spec-"))
             shutil.copytree(gdb.parent, tmpg / "g", ignore=shutil.ignore_patterns("build.log", ".complete"))
             subprocess.run([py, str(HERE / "placebo_server.py"), "--dump", "--db", str(tmpg / "g" / gdb.name),
-                            "--specs", str(specs), "--python", py], check=True, capture_output=True)
+                            "--specs", str(specs), "--python", py], check=True, capture_output=True, cwd=str(tmpg))
             shutil.rmtree(tmpg, ignore_errors=True)
     res_path = out / "results.jsonl"
     done = set()

@@ -1,0 +1,80 @@
+"""code-intel setup: MCP registration + managed rules blocks for Claude Code, Codex and Cursor."""
+
+from __future__ import annotations
+
+import json
+import stat
+import tomllib
+
+from click.testing import CliRunner
+
+from code_intel.agent import setup as st
+from code_intel.cli import cli
+
+
+def _run(repo, *extra):
+    return CliRunner().invoke(cli, ["setup", "--repo", str(repo), "--python", "/opt/py", *extra])
+
+
+def test_setup_writes_all_agents_and_is_idempotent(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text("# Shop\n\nKeep this.\n")
+    (tmp_path / "CLAUDE.md").chmod(0o644)
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    r = _run(tmp_path)
+    assert r.exit_code == 0, r.output
+    mcp = json.loads((tmp_path / ".mcp.json").read_text())
+    assert mcp["mcpServers"]["other"] == {"command": "x"}
+    srv = mcp["mcpServers"][st.SERVER_NAME]
+    assert srv["type"] == "stdio" and srv["command"] == "/opt/py"
+    assert srv["args"] == ["-P", "-m", "code_intel.mcp.server", "--db", ".code-intel/graph.db"]
+    claude = (tmp_path / "CLAUDE.md").read_text()
+    assert claude.startswith("# Shop\n\nKeep this.\n\n" + st.BLOCK_START) and claude.count(st.BLOCK_START) == 1
+    assert stat.S_IMODE((tmp_path / "CLAUDE.md").stat().st_mode) == 0o644
+    codex = tomllib.loads((tmp_path / ".codex" / "config.toml").read_text())
+    assert codex["mcp_servers"][st.SERVER_NAME]["args"][:3] == ["-P", "-m", "code_intel.mcp.server"]
+    assert (tmp_path / "AGENTS.md").read_text().startswith(st.BLOCK_START)
+    mdc = (tmp_path / ".cursor" / "rules" / "code-intel.mdc").read_text()
+    assert mdc.startswith("---\n") and "alwaysApply: true" in mdc and st.BLOCK_START in mdc
+    assert "type" not in json.loads((tmp_path / ".cursor" / "mcp.json").read_text())["mcpServers"][st.SERVER_NAME]
+    before = {p: p.read_text() for p in tmp_path.rglob("*") if p.is_file()}
+    r2 = _run(tmp_path)
+    assert r2.exit_code == 0 and r2.output.count("unchanged") == 6, r2.output
+    assert before == {p: p.read_text() for p in tmp_path.rglob("*") if p.is_file()}
+
+
+def test_setup_remove_restores_the_users_files(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text("# Shop\n\nKeep this.\n")
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    assert _run(tmp_path).exit_code == 0
+    r = _run(tmp_path, "--remove")
+    assert r.exit_code == 0, r.output
+    assert (tmp_path / "CLAUDE.md").read_text() == "# Shop\n\nKeep this.\n"
+    assert json.loads((tmp_path / ".mcp.json").read_text()) == {"mcpServers": {"other": {"command": "x"}}}
+    assert not (tmp_path / "AGENTS.md").exists() and not (tmp_path / ".codex").exists()
+    assert not (tmp_path / ".cursor").exists()
+
+
+def test_setup_dry_run_writes_nothing_and_bad_config_is_refused(tmp_path):
+    r = _run(tmp_path, "--dry-run")
+    assert r.exit_code == 0 and "[dry-run] created   CLAUDE.md" in r.output
+    assert list(tmp_path.iterdir()) == []
+    (tmp_path / ".mcp.json").write_text("{not json")
+    r = _run(tmp_path, "--agents", "claude")
+    assert r.exit_code == 1 and "refused" in r.output
+    assert (tmp_path / ".mcp.json").read_text() == "{not json"
+
+
+def test_rules_name_only_served_tools_and_stay_short():
+    core = st.rules_block(["search", "callers", "impact", "context", "cypher"], ".code-intel/graph.db")
+    assert "`callers` on X" in core and "`search` with" in core and "dead_code" not in core
+    legacy = st.rules_block(st.LEGACY_TOOLS, "g.db")
+    assert "`context` on X" in legacy and "`query` with" in legacy and "`dead_code`" in legacy
+    for block in (core, legacy):
+        assert block.startswith(st.BLOCK_START) and block.rstrip().endswith(st.BLOCK_END)
+        assert block.count("\n") <= st.MAX_BLOCK_LINES and "MUST" in block
+
+
+def test_db_inside_the_repo_is_written_relative(tmp_path):
+    changes, _ = st.run_setup(tmp_path, str(tmp_path / ".code-intel" / "graph.db"), ["claude"], python="/p")
+    args = json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["args"]
+    assert args[-1] == ".code-intel/graph.db"

@@ -283,6 +283,18 @@ docker run --rm \
   build --repo /repo --frontend /frontend --db /data/graph.db --verbose
 ```
 
+### Connect your coding agent
+
+```bash
+code-intel build --repo . --db .code-intel/graph.db
+code-intel setup            # Claude Code, Codex and Cursor; --agents claude to pick, --dry-run to preview
+```
+
+`setup` registers the stdio MCP server in `.mcp.json`, `.codex/config.toml` (Codex reads it for trusted projects)
+and `.cursor/mcp.json`. It also writes a short managed block of trigger rules into `CLAUDE.md`, `AGENTS.md` and
+`.cursor/rules/code-intel.mdc`, saying when to call which tool instead of grepping. Only the managed parts are ever
+rewritten, so re-running is safe, and `code-intel setup --remove` takes it all out.
+
 ### Start the MCP server
 
 ```bash

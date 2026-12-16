@@ -11,6 +11,16 @@ and without the MCP server.
 | `B` | A + the code-intel MCP server (stdio), serving a graph prebuilt from the same commit. |
 | `C` | B + a one-paragraph steering note in the system prompt (`run.py: STEERING_NOTE`): does adoption change? |
 | `P` | A + a placebo server (`placebo_server.py`): the same name, instructions, tool names and schemas, empty replies. |
+| `S` | `code-intel setup --agents claude` run in the work dir: the `.mcp.json` it writes, and its rules block in `CLAUDE.md`. |
+
+The setup effect is S−B (rules vs none) and S−C (rules in CLAUDE.md vs a steering note in the system prompt). The
+report has its own section for both. The turn-1 delta S−B is the size of the rules block; about 0 means CLAUDE.md
+was not loaded. Claude Code does not load a CLAUDE.md that sits under a folder shaped like a session scratchpad
+(`claude/s/<digits>/scratchpad`), so keep `$TMPDIR` out of one.
+
+`--ci-ref SRC@SHA` serves and builds with code-intel at another commit, in its own checkout and venv under the
+cache. With the base `d5d1d2c` it gives the scoreboard's base column on the same harness; with another lane's sha it
+measures that lane's change.
 
 Each run is `claude -p --output-format stream-json --verbose --strict-mcp-config --mcp-config <json> --model <m>
 --max-turns N`, started in a fresh temp directory that holds only a `git archive` export of the subject repo at the

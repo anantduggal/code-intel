@@ -40,7 +40,8 @@ async def _dump(db: str, specs: Path, python: str) -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    params = StdioServerParameters(command=python, args=["-m", "code_intel.mcp.server", "--db", db])
+    # -P: whatever the cwd holds (a code-intel checkout, a subject repo) must not shadow the install under test
+    params = StdioServerParameters(command=python, args=["-P", "-m", "code_intel.mcp.server", "--db", db])
     async with stdio_client(params) as (r, w):
         async with ClientSession(r, w) as s:
             init = await s.initialize()
