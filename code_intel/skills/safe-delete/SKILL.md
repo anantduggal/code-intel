@@ -1,9 +1,11 @@
 ---
 name: code-intel-safe-delete
-description: Decide whether a function, method, class or module is dead (unused) and safe to delete, or which of a set of candidates are. Combines the graph's dead-code verdict with a reconciled search for every use, including dynamic ones (getattr, registries, entry points, templates, config), and the tests that reach it.
+description: Decides whether a function, method, class or module is dead (unused) and safe to delete, or which of a set of candidates are. Use it before deleting code and whenever asked if something is unused. Combines the graph's dead-code verdict with a reconciled search for every use, including dynamic ones (getattr, registries, entry points, templates, config), and the tests that reach it.
 ---
 
 # Is X dead? Three checks must agree before "safe to delete"
+
+**Rule:** say `dead` only when the graph verdict, `code-intel sites` and the dynamic-use checks all agree.
 
 "No callers in the graph" is not "unused": a decorator registration, an entry point, a `getattr`, a template or a
 config file can call it. A symbol is dead only when the graph, the word search and the dynamic-use checks agree.
@@ -24,9 +26,9 @@ config file can call it. A symbol is dead only when the graph, the word search a
    `unsure` (with what would decide it). If you may edit and run code, confirm a `dead` verdict by deleting it and
    running the tests that import its module.
 
-## Not allowed
-- "The graph says dead, so it is dead." Step 2 and step 3 decide.
-- "No grep hits for `X(`, so it is dead." Registration and string uses do not look like calls.
+## Do this
+- Treat the graph's `dead` as a candidate: steps 2 and 3 decide.
+- Check registrations and string uses before calling a name unused: they do not look like calls.
 
 ## Before you answer (gate)
 - [ ] All three checks ran for each candidate.

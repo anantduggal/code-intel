@@ -1,9 +1,11 @@
 ---
 name: code-intel-localize
-description: Find where a fix belongs - given an issue, bug report, stack trace, failing test or feature request, rank the existing functions and methods whose code must change. Anchors from the issue text (names, messages, paths, frames) are searched first, then followed through the code graph one or two hops to where the behaviour is produced, and confirmed by reading.
+description: Finds where a fix belongs - given an issue, bug report, stack trace, failing test or feature request, ranks the existing functions and methods whose code must change. Use it whenever asked which code to change for an issue. Searches the issue's anchors first (names, messages, paths, frames), follows the code graph one or two hops to where the behaviour is produced, and confirms by reading.
 ---
 
 # Localize an issue: anchors, then the graph, then read
+
+**Rule:** rank a function only after reading its body and seeing that changing it changes the reported behaviour.
 
 The issue names things (a class, an error message, a setting, a file, a stack frame). Those are anchors, and
 grep or `where` finds them exactly. The fix is often not at the anchor but one or two calls away: where the

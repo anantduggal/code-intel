@@ -1,9 +1,11 @@
 ---
 name: code-intel-call-sites
-description: Find every caller or use of a function, method or class - "who calls X", "where is X used", all call sites, usages or references, and before renaming X, changing its signature or removing a parameter. Joins the code graph with a word search, so same-name methods are told apart and nothing is silently missed. Not for literal text (an error message, a config key): plain Grep does that.
+description: Finds every caller or use of a function, method or class - who calls X, where X is used, all call sites, usages or references. Use it before renaming X, changing its signature or removing a parameter, and whenever an answer must list callers. Joins the code graph with a word search, so same-name methods are told apart and nothing is silently missed. Literal text (an error message, a config key) needs plain Grep instead.
 ---
 
 # Every call site of a symbol: graph ∪ grep, reconciled
+
+**Rule:** run `code-intel sites <X>`, and call the caller list complete only when it prints `Open: 0` or you have read and decided every open line.
 
 Grep finds every line with the name but cannot tell `ctx.fail(` from `self.fail(`. The graph resolves calls through
 `self`, `super()` and typed receivers, but it misses calls it cannot resolve (nested functions, dynamic dispatch,
@@ -36,10 +38,10 @@ hit in one class; your job is to decide only the lines it could not.
   but their classes may be wrong, so read them.
 - Real absence = no graph caller AND no unresolved, reference, string or graph-only line left.
 
-## Not allowed (these caused the measured losses)
-- "The graph listed N callers, so that is all of them." Only `Open: 0` says that.
-- "Grep found the name in file F, so F's function calls X." `CALLS ANOTHER SYMBOL` says otherwise.
-- Answering with the outer def when the call sits in a nested function.
+## Do this (each fixes a measured loss)
+- Call the list complete only on `Open: 0` or after deciding every open line; otherwise say it is a lower bound.
+- Use `CALLS ANOTHER SYMBOL` to exclude a grep hit, unless its receiver plainly has the target's type.
+- Credit a call inside a nested function to the nested def (`outer.inner`).
 
 ## Before you answer (gate)
 - [ ] `sites` ran on the exact target (not a same-name symbol).
