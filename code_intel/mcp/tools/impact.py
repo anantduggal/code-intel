@@ -154,7 +154,7 @@ def format_impact(
     if callees:
         summary_parts.append(f"{len(callees)} {callee_tier.lower()}")
     parts.append(" -- ".join(summary_parts))
-    if total == 0:
+    if total == 0 and not seed_is_test:
         parts.append(_NOT_TRACKED + _public_api_note(seed_meta))
 
     test_files = _test_files(tiers)
@@ -339,6 +339,8 @@ def rank_impact_files(
 
     Callers are ordered by tier, then path confidence (high first), then depth; callees follow in
     their own rank. Each file appears once, at its best position; cut at ``k`` (grade at a fixed k).
+    Measured against the files that reference a symbol (eval/impact_refs.py), this order beats
+    scoring a file by its summed path confidence on click, rich and code-intel.
     """
     order = {t: i for i, t in enumerate(_TIER_ORDER)}
     callers = sorted(
