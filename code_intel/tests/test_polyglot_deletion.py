@@ -83,3 +83,23 @@ def test_external_symlink_cannot_be_edited(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="External symlink"):
         list(grade(root, [Claim("src.ts", 1, "spare")], _checks()))
     assert target.read_text() == "function spare() {}"
+
+
+def test_cli_uses_relative_positions_and_runs_all_checks(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+    import shlex
+
+    from eval.dead.polyglot.__main__ import main
+
+    (tmp_path / "src.ts").write_text("const required=1; const covered=1;\nfunction spare() {}")
+    checks = _checks()
+    main(["--repo", str(tmp_path), "--compile", shlex.join(checks.compile[0]), "--tests", shlex.join(checks.tests), "src.ts:2:spare"])
+    assert json.loads(capsys.readouterr().out)["label"] == "dead"
+
+
+def test_cli_rejects_out_of_tree_claims() -> None:
+    from eval.dead.polyglot.__main__ import main
+
+    with pytest.raises(SystemExit) as error:
+        main(["--repo", ".", "--compile", "compile", "--tests", "test", "../outer.ts:1:spare"])
+    assert error.value.code == 2

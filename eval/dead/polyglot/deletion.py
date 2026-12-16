@@ -79,10 +79,14 @@ def _grade(root: Path, claim: Claim, checks: Checks) -> Verdict:
         return Verdict(symbol.key, "alive", failure)
     if checks.library and symbol.public:
         return Verdict(symbol.key, "unused_export", "public library declaration")
+    return _check_strings(root, symbol.key)
+
+
+def _check_strings(root: Path, claim: Claim) -> Verdict:
     for candidate in root.rglob("*"):
         if candidate.is_file() and not candidate.is_symlink() and mentions(candidate, claim.name):
-            return Verdict(symbol.key, "unsure", f"string reference in {candidate.relative_to(root)}")
-    return Verdict(symbol.key, "dead", "compile and tests passed, no string references")
+            return Verdict(claim, "unsure", f"string reference in {candidate.relative_to(root)}")
+    return Verdict(claim, "dead", "compile and tests passed, no string references")
 
 
 def grade(repo: Path, claims: list[Claim], checks: Checks) -> Iterator[Verdict]:
