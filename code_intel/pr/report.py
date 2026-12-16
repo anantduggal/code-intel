@@ -9,8 +9,8 @@ Sections:
 - ``outside_callers``: direct dependents the diff did not touch -- the code a reviewer has not seen
 - ``importers``: files that import changed code (module-level dependents; not counted in the tiers)
 - ``dead_code``: changed symbols the graph finds unreachable (``new`` when the diff added them)
-- ``hubs``: changed symbols with many callers, and whether any test reaches them
-- ``tests``: test files to run: tests that reach the change, plus test files the diff edits
+- ``hubs``: changed symbols with many callers, and the tests that reach them (``tests_for``, any signal)
+- ``tests``: test files to run: tests with a direct path to the change (``tests_for``), then test files the diff edits
 - ``removed``: definitions the diff deletes that the graph no longer has, with the files that still name them
 """
 
@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from typing import Any
 
+from code_intel.advanced.resolve import NodeInfo, node_infos
+from code_intel.advanced.tests_for import SelectedTest, select_tests
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
@@ -55,6 +58,35 @@ def _meta(adapter: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
         except (TypeError, ValueError):
             out[nid] = {}
     return out
+
+
+def _test_files(hits: list[SelectedTest]) -> list[str]:
+    """The distinct files of ``hits``, in tests_for's rank order (closest first)."""
+    return list(dict.fromkeys(h.node.file_path for h in hits))
+
+
+def tests_to_run(adapter: Any, targets: list[NodeInfo], diffs: list[FileDiff], roots: dict[str, Path]) -> list[str]:
+    """Test files to run for ``targets``: those with a direct path to them, closest first, then test files the diff
+    edits.
+
+    The selection is ``tests_for``'s, the same as ``code-intel tests-for``. Only direct paths are kept (no hop
+    through an object of a class, no name match): on click 8.3.2 → 8.3.3 they list 16 of the 17 test files that run
+    the change, at precision 0.89. Every signal would list about half of click's suite. ``roots`` (graph path
+    prefix → directory) lets it read fixtures' source, as ``code-intel tests-for`` does.
+    """
+    hits = select_tests(adapter, targets, roots=roots) if targets else []
+    listed = _test_files([h for h in hits if h.depth is not None and not h.may])
+    return listed + [f for f in _edited_tests(diffs) if f not in listed]
+
+
+def tests_reaching(adapter: Any, target: NodeInfo, roots: dict[str, Path]) -> list[str]:
+    """Test files that reach ``target`` by any of tests_for's signals, closest first; empty: no test reaches it."""
+    return _test_files(select_tests(adapter, [target], roots=roots))
+
+
+def _edited_tests(diffs: list[FileDiff]) -> list[str]:
+    """Test files the diff adds or edits, sorted."""
+    return sorted({d.path for d in diffs if d.path and d.status != "deleted" and _is_test_path(d.path)})
 
 
 def build_report(
@@ -103,21 +135,9 @@ def build_report(
         tiers[key] = sort_affected(rows)
     outside.sort(key=lambda r: (r["is_test"], order[r["tier"]], -r["confidence"], r["file_path"] or "", r["start_line"] or 0))
 
-    # Tests: test files that reach a changed symbol, closest first, then test files the diff edits.
-    test_hits: dict[str, tuple[int, float]] = {}
-    tests_for: dict[str, set[str]] = {}
-    for _sid, entry in merged.items():
-        sym = entry["sym"]
-        fp = sym.get("file_path") or ""
-        if sym.get("is_test") or _is_test_path(fp):
-            key = (sym["depth"], -sym["path_confidence"])
-            if fp not in test_hits or key < test_hits[fp]:
-                test_hits[fp] = key
-            for r in entry["roots"]:
-                tests_for.setdefault(r, set()).add(fp)
-    edited_tests = sorted({d.path for d in diffs if d.path and d.status != "deleted" and _is_test_path(d.path)})
-    tests = sorted(test_hits, key=lambda f: (test_hits[f], f))
-    tests += [f for f in edited_tests if f not in test_hits]
+    infos = node_infos(adapter, changed_ids)
+    roots = {"": Path(repo)}  # the graph's paths are relative to the repository
+    tests = tests_to_run(adapter, [infos[s["id"]] for s in seeds], diffs, roots)
 
     # Dead code and hubs among the changed symbols.
     meta = _meta(adapter, changed_ids)
@@ -131,7 +151,7 @@ def build_report(
             dead.append({**{k: c[k] for k in ("id", "name", "kind", "file_path", "start_line")},
                          "new": c["change"] == "added", "reason": m.get("dead_reason", "")})
         if c["callers"] >= HUB_MIN_CALLERS and not c.get("is_test"):
-            reached = sorted(tests_for.get(c["id"], ()))
+            reached = tests_reaching(adapter, infos[c["id"]], roots)
             hubs.append({**{k: c[k] for k in ("id", "name", "kind", "file_path", "start_line")},
                          "callers": c["callers"], "tests": reached[:5], "untested": not reached})
     hubs.sort(key=lambda h: (-h["callers"], h["file_path"]))

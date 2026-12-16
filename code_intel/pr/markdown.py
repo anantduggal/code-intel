@@ -147,7 +147,7 @@ def _render(r: dict[str, Any], links: _Links, title: str, footer: str, limit: in
         shown = r["tests"][:25]
         lines += ["```bash", "python -m pytest " + " ".join(shown), "```", *_more(len(r["tests"]) - len(shown), "more test files")]
     else:
-        lines.append("No test in the graph reaches the changed symbols.")
+        lines.append("No test has a direct path to the changed symbols.")
     lines.append("")
 
     if details and c["affected"]:
