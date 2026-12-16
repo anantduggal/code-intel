@@ -17,7 +17,7 @@ import re
 import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -70,18 +70,20 @@ def compile_pattern(pattern: str) -> re.Pattern[str]:
 class PathFilter:
     """Keeps a path when it matches an include pattern (if any are given) and no exclude pattern."""
 
-    def __init__(self, exclude: Iterable[str] = (), include: Iterable[str] = ()) -> None:
+    def __init__(self, exclude: Iterable[str] = (), include: Iterable[str] = (), *, counting: bool = True) -> None:
         self.exclude = tuple(dict.fromkeys(p.strip() for p in exclude if p.strip()))
         self.include = tuple(dict.fromkeys(p.strip() for p in include if p.strip()))
         self._ex = [(p, compile_pattern(p)) for p in self.exclude]
         self._in = [compile_pattern(p) for p in self.include]
         self.counts: Counter[str] = Counter()  # pattern (or "<not included>") -> paths dropped
+        self._counting = counting
 
     def __call__(self, rel_path: str) -> bool:
         return self.keep(rel_path)
 
     def keep(self, rel_path: str, count: bool = True) -> bool:
         """True if *rel_path* is kept; dropped paths are counted per pattern unless *count* is False."""
+        count = count and self._counting
         rel = rel_path.replace("\\", "/").lstrip("/")
         if self._in and not any(r.match(rel) for r in self._in):
             if count:
@@ -103,6 +105,10 @@ class PathFilter:
             return None
         blob = "\n".join(["exclude", *sorted(self.exclude), "include", *sorted(self.include)])
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+    def uncounted(self) -> PathFilter:
+        """These patterns, dropping paths without counting them (another walk over the same files counts them)."""
+        return PathFilter(self.exclude, self.include, counting=False)
 
     def summary(self) -> dict[str, int]:
         """Paths dropped so far, per pattern (``"<not included>"`` for include misses), sorted by pattern."""
@@ -147,6 +153,7 @@ class ScanContext:
     fe: PathFilter = field(default_factory=PathFilter)
     scanner: Scanner = field(default_factory=Scanner)
     config: Any = None  # the RepoConfig the filters came from (None when built without one)
+    fe_is_root: bool = False  # the TS/JS walk ("fe") reads the root repository itself: build --repo's own TS/JS
 
     def fingerprint(self) -> str | None:
         """Stored in the manifest: a different pattern set forces a full build."""
@@ -155,9 +162,15 @@ class ScanContext:
             return None
         return hashlib.sha256("|".join(p or "" for p in parts).encode()).hexdigest()[:16]
 
+    def _filter(self, side: str) -> PathFilter:
+        """The root's patterns also cover its own TS/JS; uncounted there, since the root's walk counts every drop."""
+        if side == "be":
+            return self.be
+        return self.be.uncounted() if self.fe_is_root else self.fe
+
     def walk_kwargs(self, side: str, root: Path) -> dict[str, Any]:
         """``files=`` / ``path_filter=`` for ``walk_repo`` (side "be") or ``walk_ts_repo`` (side "fe")."""
-        flt = self.be if side == "be" else self.fe
+        flt = self._filter(side)
         try:
             files: list[str] | None = self.scanner.files(root)
         except (subprocess.CalledProcessError, OSError):
@@ -166,10 +179,15 @@ class ScanContext:
 
     def source_predicate(self, side: str, base: Callable[[str], bool]) -> Callable[[str], bool]:
         """*base* (a source-type check for change detection) narrowed by the side's filter, without counting."""
-        flt = self.be if side == "be" else self.fe
+        flt = self._filter(side)
         if not flt:
             return base
         return lambda p: base(p) and flt.keep(p, count=False)
+
+    def ts_of_root(self) -> ScanContext:
+        """This context for a build of the root repository's own TS/JS: the root's patterns for it too. The pattern
+        fingerprint stays the root's: the manifest records the TS/JS layout on its own (``ts_at_real_paths``)."""
+        return replace(self, fe_is_root=True)
 
     def excluded(self) -> dict[str, dict[str, int]]:
         """Dropped-path counts per side (``be``/``fe``), only the sides that dropped something (for the build report)."""

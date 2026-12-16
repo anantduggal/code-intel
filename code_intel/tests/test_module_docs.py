@@ -621,19 +621,28 @@ def test_a_change_merged_through_a_pull_request_shows_that_pr(shop, tmp_path):
 
 
 def test_the_file_count_grader_counts_the_files_a_build_of_the_checkout_indexes(shop, tmp_path):
-    """A plain build parses JavaScript only in a ``--frontend`` repository and walks no ``.pyi`` stubs, so a script
-    and a stub beside the shop's Python are not files of its page, and the grader counts them out too."""
+    """A build of the checkout (as the docs CI runs it) parses its JavaScript too, at its real paths, and walks no
+    ``.pyi`` stubs, ``.d.ts`` declarations or minified bundles: a script beside the shop's Python is a file of its page,
+    a stub, a declaration and a bundle are not, and the grader counts the same files."""
+    from code_intel.freshness.revisions import resolve_graph
+    from code_intel.synthesis.module_docs import load_graph
+
     root, _ = shop
     (root / "shop/replay.mjs").write_text("export const replay = () => 1;\n")
     (root / "shop/cart.pyi").write_text("class Cart: ...\n")
+    (root / "shop/replay.d.ts").write_text("export declare const replay: () => number;\n")
+    (root / "shop/index-Z2AbOzqN.js").write_text("!function(){" + ";".join(f"var a{i}=function(b){{return b+{i}}}" for i in range(80)) + "}();\n")
     _git(root, "add", "-A")
-    _git(root, "commit", "-q", "-m", "a replay script and a stub")
-    graph = build_python_graph(root, SHOP)
-    page = next(p for p in generate_docs(graph, root, tmp_path / "docs").pages if p.module == "shop")
+    _git(root, "commit", "-q", "-m", "a replay script, its declaration, a stub and a bundle")
+    db = tmp_path / "built" / "graph.db"
+    built = CliRunner().invoke(cli, ["build", "--repo", str(root), "--db", str(db)])
+    assert built.exit_code == 0, built.output
+    page = next(p for p in generate_docs(load_graph(resolve_graph(db)), root, tmp_path / "docs").pages if p.module == "shop")
     claimed = next(f["value"] for f in page.facts if f["t"] == "count" and f["key"] == "files")
     folders = _facts_module().tracked_source_files(root)
     assert len(folders["shop"]) == claimed
-    assert not any(f.endswith((".mjs", ".pyi")) for f in folders["shop"])
+    assert "shop/replay.mjs" in folders["shop"]
+    assert not any(f.endswith((".pyi", ".d.ts", "Z2AbOzqN.js")) for f in folders["shop"])
 
 
 @pytest.fixture

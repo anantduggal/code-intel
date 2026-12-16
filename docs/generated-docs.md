@@ -78,7 +78,7 @@ For one symbol rather than a whole module, `code-intel why <symbol>` follows its
 | `--module PATH` | only that folder and its subfolders (repeatable) |
 | `--include-tests` | also write pages for test folders |
 | `--no-git` | leave out owners and recent changes |
-| `--frontend PATH` | the frontend repository mounted at `frontend/`, for its docstrings and history |
+| `--frontend PATH` | for a graph built with the deprecated `--frontend`: that repository, for its docstrings and history |
 | `--dry-run` | list the pages that would be added, changed or removed; write nothing |
 | `--check` | the same, and exit 1 when the pages on disk are out of date (for CI) |
 | `--json` | print the result as JSON: every page, plus `added`, `changed`, `removed` and `unchanged` |

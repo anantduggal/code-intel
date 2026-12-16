@@ -54,8 +54,9 @@ class LanguageBuild:
 #: (communities, dead code, processes), so those see the refined edges: ``(graph, symtab, plans) -> graph``. Empty by
 #: default, so a build is unchanged unless a command sets one for its run. Precise mode (``code-intel build --scip``,
 #: code_intel/scip) is the first.
-POST_CALLS: ContextVar[tuple[Callable[[KnowledgeGraph, SymbolTable, list[RepoPlan]], KnowledgeGraph], ...]] = \
-    ContextVar("post_calls", default=())
+POST_CALLS: ContextVar[tuple[Callable[[KnowledgeGraph, SymbolTable, list[RepoPlan]], KnowledgeGraph], ...]] = ContextVar(
+    "post_calls", default=()
+)
 
 
 def select_plugins(
@@ -88,7 +89,24 @@ def _merge(graph: KnowledgeGraph, part: KnowledgeGraph) -> None:
 
 
 def build_languages(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], KnowledgeGraph] | None = None) -> LanguageBuild:
-    """Run the skeleton and the language phases for every repository plan, in order."""
+    """Run the skeleton and the language phases for every repository plan, in order, then the ``POST_CALLS``
+    overlays."""
+    result = language_phases(plans, walk_root=walk_root)
+    result.graph = apply_post_calls(result.graph, result.symtab, plans)
+    return result
+
+
+def apply_post_calls(graph: KnowledgeGraph, symtab: SymbolTable, plans: list[RepoPlan]) -> KnowledgeGraph:
+    """The ``POST_CALLS`` overlays, once, over the language phases' whole graph."""
+    for overlay in POST_CALLS.get():
+        stage("overlay")
+        graph = overlay(graph, symtab, plans)
+    return graph
+
+
+def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], KnowledgeGraph] | None = None) -> LanguageBuild:
+    """The skeleton and the language phases for every repository plan, in order, without the overlays (a build that
+    joins graphs applies them once, to the join)."""
     from pipeline.file_walker import walk_repo
 
     def _walk_root(plan: RepoPlan) -> KnowledgeGraph:
@@ -117,9 +135,6 @@ def build_languages(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
             for plugin in plan.plugins:
                 graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
                 result.ran.append((plan.ctx.name, plugin.id, phase))
-    for overlay in POST_CALLS.get():
-        stage("overlay")
-        graph = overlay(graph, symtab, plans)
     result.graph = graph
     return result
 
@@ -134,10 +149,11 @@ def legacy_plans(
     log: Callable[[str], None] = lambda _m: None,
     root_languages: list[str] | tuple[str, ...] | None = None,
 ) -> list[RepoPlan]:
-    """Today's layout: the root repository, plus an optional ``--frontend`` repository with TS/JS.
+    """One repository's plans: the root repository, plus a TS/JS plan over ``frontend_root`` under ``frontend/``,
+    the layout the TS stages read. ``frontend_root`` is the deprecated ``--frontend`` repository, or the root itself
+    when it builds its own TS/JS (``pipeline.ts_real_paths`` then moves that TS/JS to its real paths).
 
-    The root repository gets ``root_languages``; None or ["auto"] means every plug-in except typescript, which
-    (as before plug-ins) indexes only the ``--frontend`` repository.
+    The root plan gets ``root_languages``; None or ["auto"] means every plug-in except typescript.
     """
     root_ctx = RepoCtx(name="root", root=repo_path, mount="", side="be", scan=scan, workspace_root=repo_path, log=log)
     if not root_languages or list(root_languages) == ["auto"]:
@@ -146,8 +162,9 @@ def legacy_plans(
     if frontend_root is not None and frontend_root.exists():
         fe_plugins = select_plugins(plugins, ["typescript"], disabled, log)
         if fe_plugins:
-            fe_ctx = RepoCtx(name="frontend", root=frontend_root, mount="frontend/", side="fe", scan=scan,
-                             workspace_root=repo_path, log=log)
+            fe_ctx = RepoCtx(
+                name="frontend", root=frontend_root, mount="frontend/", side="fe", scan=scan, workspace_root=repo_path, log=log
+            )
             plans.append(RepoPlan(fe_ctx, fe_plugins, full_walk=False))
     return plans
 

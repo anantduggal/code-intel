@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any, NoReturn
 if TYPE_CHECKING:
     from code_intel.intent.models import EnrichmentState
     from code_intel.intent.store import IntentStore
+    from pipeline.languages import LanguagePlugin
+    from pipeline.ts_real_paths import TsSource
 
 import click
 import uvicorn
@@ -45,7 +47,6 @@ from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, _parse_frontmatter, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
-from pipeline.api_client_mapper import map_api_clients
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -200,6 +201,19 @@ def _disabled_languages(plugins, no_language: tuple[str, ...], scan: ScanContext
     return disabled
 
 
+def _ts_source(
+    repo_path: Path, frontend: str, plugins: list[LanguagePlugin], disabled: set[str], scan: ScanContext,
+) -> tuple[TsSource, ScanContext]:
+    """Where this build reads TS/JS (``pipeline.ts_real_paths``), and the scan to read it with: a repository's own
+    TS/JS follows the repository's patterns."""
+    from pipeline.ts_real_paths import ts_source
+
+    if frontend:
+        click.echo("Warning: --frontend is deprecated: build --repo builds a repository's TS/JS at its own paths; for "
+                   "a frontend in another repository, list both under [[repos]] (docs/configuration.md)", err=True)
+    return ts_source(repo_path, Path(frontend) if frontend else None, plugins, disabled, scan)
+
+
 @click.group()
 def cli() -> None:
     """Code Intelligence CLI."""
@@ -227,7 +241,7 @@ _register_advanced_commands()
     default="",
     show_default=False,
     required=False,
-    help="Path to a sibling frontend (TypeScript/TSX) repository. Leave empty to skip TS parsing.",
+    help="Deprecated: a sibling repository whose TypeScript/JavaScript is built under frontend/. --repo builds its own TS/JS at its real paths.",
 )
 @click.option("--exclude", "exclude", multiple=True, help="Path pattern to leave out (repeatable): 'vendor/', '**/migrations/**', '*_pb2.py'")
 @click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
@@ -378,12 +392,11 @@ def _build_into(
         scan = build_scan_context(repo_path, exclude, exclude_file, config)
     except ConfigError as exc:
         _fail(str(exc))
+    plugins = load_plugins()
+    disabled = _disabled_languages(plugins, no_language, scan)
     if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
         from code_intel.workspace_build import build_workspace
-        from pipeline.languages import load_plugins
 
-        plugins = load_plugins()
-        disabled = _disabled_languages(plugins, no_language, scan)
         build_workspace(scan, repo_path, Path(db), plugins=plugins, disabled=disabled, frontend=frontend,
                         incremental=incremental, enrich=enrich, verbose=verbose)
         return False  # several repositories always build in full
@@ -393,10 +406,12 @@ def _build_into(
     output_dir = db_path.parent
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    ts, scan = _ts_source(repo_path, frontend, plugins, disabled, scan)
+    frontend_root = ts.frontend  # the deprecated --frontend tree: its TS/JS stays under frontend/
+
     # ── Incremental build (Phase 46) ──
-    frontend_root_inc = Path(frontend) if frontend else None
-    digest: str | None = inputs_digest(scan, frontend_root_inc, no_language)
-    if not worktrees_clean(repo_path, frontend_root_inc):
+    digest: str | None = inputs_digest(scan, frontend_root, no_language)
+    if not worktrees_clean(repo_path, frontend_root):
         digest = None  # a graph read from uncommitted edits is never the base of a no-op
 
     incremental_succeeded = False
@@ -411,10 +426,8 @@ def _build_into(
                 elapsed = time.time() - start_inc
                 click.echo(f"  [{elapsed:5.1f}s] {msg}")
 
-        # The languages the root walk keeps; an unknown --no-language name stops here (SystemExit passes the except).
-        disabled = _disabled_languages(load_plugins(), no_language, scan)
         try:
-            fallback = refresh(repo_path, db_path, frontend_root_inc, _log_inc, scan, digest, disabled)
+            fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts)
             if fallback is not None:
                 _log_inc(f"{fallback.reason} -- falling back to full build")
             incremental_succeeded = fallback is None
@@ -445,18 +458,15 @@ def _build_into(
     adapter.drop_and_recreate()
 
     # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──
-    from pipeline.build import build_languages, legacy_plans
+    from pipeline.build import legacy_plans
 
-    frontend_root = Path(frontend) if frontend else None
-    plugins = load_plugins()
-    disabled = _disabled_languages(plugins, no_language, scan)
     try:
-        plans = legacy_plans(repo_path, frontend_root, plugins, disabled=disabled, scan=scan, log=_log)
+        plans = legacy_plans(repo_path, ts.root, plugins, disabled=disabled, scan=scan, log=_log)
     except ValueError as exc:
         _fail(str(exc))
     if len(plans) == 1:
-        _log("Frontend repository not found, skipping TypeScript parsing")
-    lang_build = build_languages(plans)
+        _log("No TypeScript/JavaScript to parse")
+    lang_build = ts.build_languages(plans)
     graph, symbol_table = lang_build.graph, lang_build.symtab
     for side, counts in scan.excluded().items():
         click.echo(f"  Excluded {sum(counts.values())} {side} file(s) by pattern: " + ", ".join(f"{p} ({n})" for p, n in counts.items()))
@@ -474,10 +484,10 @@ def _build_into(
     graph = detect_entry_points(graph, repo_path, frontend_root=frontend_root)
 
     # -- API client mapping (v1.2 Phase 40) --
-    if frontend_root and frontend_root.exists():
+    if ts.root and ts.root.exists():
         _log("Mapping API clients...")
         stage("api_clients")
-        graph = map_api_clients(graph, frontend_root)
+        graph = ts.map_api_clients(graph)
         _log(f"API clients mapped, {graph.node_count} nodes, {graph.edge_count} edges")
 
     # ── Analysis stages (Phases 6-10) ──
@@ -680,6 +690,7 @@ def _build_into(
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.inputs_digest = digest
+    manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")

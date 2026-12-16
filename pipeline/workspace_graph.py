@@ -1,10 +1,12 @@
 """Several repositories in one graph: each repository's own graph moves under its mount and joins the others.
 
-A repository is built alone, in the single-repository layout, where TS/JS sits under ``frontend/``. Merging moves
-every graph path to ``<mount><path inside the repository>``, so TS/JS loses its ``frontend/`` segment like any other
-file. Ids that carry a path (``path:name:Kind``, ``apicall:...:path:line``) move with it. Scheme ids (``flag:``,
-``endpoint:``, ``<external>:``, ``__unresolved__:``) stay as they are, so the same one in two repositories is one
-node, stamped ``shared``: that node is the link between repositories.
+A repository is built alone, with its paths inside it (TS/JS at its real paths: ``pipeline.ts_real_paths``). Merging
+moves every graph path to ``<mount><path inside the repository>``. Ids that carry a path (``path:name:Kind``,
+``apicall:...:path:line``) move with it. Scheme ids (``flag:``, ``endpoint:``, ``<external>:``, ``__unresolved__:``)
+stay as they are, so the same one in two repositories is one node, stamped ``shared``: that node is the link between
+repositories.
+
+The same move takes TS/JS that the TS stages built under ``frontend/`` to its real paths (``ts_under_frontend``).
 """
 
 from __future__ import annotations
@@ -19,27 +21,28 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 
-FRONTEND = "frontend"  # where a single-repository build puts a repository's TS/JS
+FRONTEND = "frontend"  # where the TS stages build TS/JS
 SHARED = "shared"  # metadata.repo of a node that several repositories have
 ID_LISTS = ("dead_code_refs",)  # metadata keys that name other nodes by id (decision 0060): they move with those nodes
 
 
 @dataclass
 class RepoGraph:
-    """One repository, built on its own in the single-repository layout."""
+    """One repository's graph, built on its own, with the paths inside the repository."""
 
     name: str
     mount: str  # "" (the workspace root) or a folder path ending in "/"
     graph: KnowledgeGraph
     symtab: SymbolTable
-    has_ts: bool  # its TS/JS was built, so its graph has a frontend/ folder to fold into the mount
+    ts_under_frontend: bool = False  # its graph is TS/JS the TS stages built under frontend/, which the mount replaces
 
 
 class WorkspaceGraph:
     """The merged graph of several repositories, and which repository each of its nodes came from."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, stamp_repo: bool = True) -> None:
         self.graph = KnowledgeGraph()
+        self._stamp_repo = stamp_repo  # False joins the parts of one repository: no node gets a repository name
         self.symtab = SymbolTable()
         self._owner: dict[str, str] = {}
         self._contains: set[tuple[str, str]] = set()  # CONTAINS edges added so far, as (folder id, child id)
@@ -49,8 +52,8 @@ class WorkspaceGraph:
 
         Mounts never overlap (``Workspace.validate``), so an id another repository already added is a scheme id both
         have; it stays one node, stamped ``shared``. An id the same repository added twice is one file that two
-        plug-in walks both emitted; the first copy stays."""
-        move = _Move(repo.mount, fold_frontend=repo.has_ts)
+        plug-in walks both emitted (a folder); the first copy stays."""
+        move = _Move(repo.mount, fold_frontend=repo.ts_under_frontend)
         moved = [node for node in map(move.node, list(repo.graph.iter_nodes())) if node is not None]
         # every id has moved now, so a use may name a node declared after it
         added = [node.id for node in moved if self._claim(move.uses(node), repo.name)]
@@ -68,7 +71,7 @@ class WorkspaceGraph:
         prior = self._owner.get(node.id)
         if prior is None:
             self._owner[node.id] = repo
-            self.graph.add_node(replace(node, metadata={**(node.metadata or {}), "repo": repo}))
+            self.graph.add_node(replace(node, metadata={**(node.metadata or {}), "repo": repo}) if self._stamp_repo else node)
             return True
         if prior not in (repo, SHARED):
             self._owner[node.id] = SHARED
@@ -145,7 +148,31 @@ class _Move:
         else:
             node_id, name = _moved_id(node, old, new), node.name
         self.ids[node.id] = node_id
-        return replace(node, id=node_id, name=name, file_path=new, qualified_name=_reprefix(node.qualified_name, old, new))
+        return replace(
+            node,
+            id=node_id,
+            name=name,
+            file_path=new,
+            qualified_name=_reprefix(node.qualified_name, old, new),
+            metadata=self._metadata(node),
+        )
+
+    def uses(self, node: Node) -> Node:
+        """``node`` with the ids its metadata names (``ID_LISTS``) moved too; a use of a node with no place at the mount
+        (the TS root folder) goes."""
+        lists = {key: refs for key in ID_LISTS if (refs := (node.metadata or {}).get(key))}
+        if not lists:
+            return node
+        moved = {key: [end for ref in refs if (end := self._end(ref)) is not None] for key, refs in lists.items()}
+        return replace(node, metadata={**(node.metadata or {}), **moved})
+
+    def _metadata(self, node: Node) -> dict | None:
+        """TS/JS leaving ``frontend/`` leaves behind the side that layout marked it with (``repo: fe``): at its real
+        paths it is the repository's own, like every other language."""
+        metadata = node.metadata
+        if not self.fold_frontend or not metadata or "repo" not in metadata:
+            return metadata
+        return {key: value for key, value in metadata.items() if key != "repo"}
 
     def edge(self, edge: Edge) -> tuple[str, str] | None:
         """The moved (source, target), or None when an end has no node or the move folded two nodes into one.
@@ -158,15 +185,6 @@ class _Move:
 
     def _end(self, node_id: str) -> str | None:
         return None if node_id in self.dropped else self.ids.get(node_id, node_id)
-
-    def uses(self, node: Node) -> Node:
-        """``node`` with the ids its metadata names (``ID_LISTS``) moved too; a use of a node with no place at the mount
-        (the TS root folder) goes."""
-        lists = {key: refs for key in ID_LISTS if (refs := (node.metadata or {}).get(key))}
-        if not lists:
-            return node
-        moved = {key: [end for ref in refs if (end := self._end(ref)) is not None] for key, refs in lists.items()}
-        return replace(node, metadata={**(node.metadata or {}), **moved})
 
     def _fold_ts_root(self, node_id: str, new: str) -> None:
         if new:

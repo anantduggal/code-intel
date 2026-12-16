@@ -528,16 +528,6 @@
                 }
             }
         ],
-        "./code_intel/review/snapshot.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 55,
-                    "endColumn": 63,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./code_intel/synthesis/module_docs.py": [
             {
                 "code": "reportOptionalMemberAccess",
@@ -3692,16 +3682,6 @@
                 "range": {
                     "startColumn": 65,
                     "endColumn": 68,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./pipeline/scan.py": [
-            {
-                "code": "reportGeneralTypeIssues",
-                "range": {
-                    "startColumn": 12,
-                    "endColumn": 24,
                     "lineCount": 1
                 }
             }
