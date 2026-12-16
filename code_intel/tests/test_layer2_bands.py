@@ -9,7 +9,7 @@ import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.layer2_bands import Report, check, id_stability, modularity, nmi, schedule_ok
+from code_intel.layer2_bands import Report, check, id_stability, mask_layer2, mcp_differences, modularity, nmi, schedule_ok
 from code_intel.models import Edge, Node
 
 
@@ -128,3 +128,45 @@ def test_drift_past_two_points_must_be_repaired_at_the_next_step() -> None:
 def test_at_most_fifty_steps_between_full_partitions() -> None:
     assert schedule_ok([_step(True)] + [_step(False, 0.99)] * 50)
     assert not schedule_ok([_step(True)] + [_step(False, 0.99)] * 51)
+
+
+CONTEXT_FULL = """## cart.total (Function)
+## Callers (1)
+- checkout
+## Processes (2)
+- Checkout flow
+- Refund flow
+## Community
+Community: Cart pricing (4 peers)
+## Heritage (0)"""
+
+
+def test_context_replies_are_compared_without_their_community_and_process_sections() -> None:
+    other_layer2 = CONTEXT_FULL.replace("- Refund flow\n", "").replace("Cart pricing", "Cart totals")
+    other_caller = CONTEXT_FULL.replace("- checkout", "- refund")
+    assert mask_layer2("context", other_layer2) == mask_layer2("context", CONTEXT_FULL)
+    assert mask_layer2("context", other_caller) != mask_layer2("context", CONTEXT_FULL)
+
+
+def test_impact_replies_are_compared_without_their_process_lines() -> None:
+    full = "3 symbols, 2 processes impacted\n## will_break\n- a\n**Affected processes (will_break):** Checkout flow"
+    ours = "3 symbols, 1 processes impacted\n## will_break\n- a"
+    assert mask_layer2("impact", ours) == mask_layer2("impact", full)
+    assert mask_layer2("impact", ours.replace("- a", "- b")) != mask_layer2("impact", full)
+
+
+def test_query_results_grouped_by_process_on_one_side_only_still_compare() -> None:
+    grouped = "## Query Results (2)\n### Checkout flow\n1. total\n\n### Other Results\n2. tax\n"
+    flat = "## Query Results (2)\n1. total\n2. tax\n"
+    assert mask_layer2("query", grouped) == mask_layer2("query", flat)
+    assert mask_layer2("query", "## Query Results (2)\n1. tax\n2. total\n") != mask_layer2("query", flat)
+
+
+def test_mcp_differences_counts_replies_that_differ_once_layer2_is_masked() -> None:
+    full = [
+        {"tool": "search", "arguments": {"query": "x"}, "reply": "1. total"},
+        {"tool": "context", "arguments": {"symbol": "x"}, "reply": CONTEXT_FULL},
+    ]
+    ours = [dict(full[0], reply="1. tax"), dict(full[1], reply=CONTEXT_FULL.replace("Cart pricing", "Other"))]
+    assert mcp_differences(ours, full) == 1  # search differs; context differs only in its community
+    assert mcp_differences(ours[:1], full) == 2  # not the same questions
