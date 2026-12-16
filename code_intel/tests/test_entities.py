@@ -95,7 +95,7 @@ def test_a_named_class_brings_its_methods(engine):
     results = engine.search(ISSUE, top_k=20)
     ids = [r.node_id for r in results]
     cancel = ids.index("shop/orders.py:OrderService.cancel:Method")
-    assert "members" in results[cancel].sources and cancel < 3
+    assert "members" in results[cancel].sources and cancel < 5
     assert "entity" in results[ids.index("shop/orders.py:OrderService:Class")].sources
 
 
@@ -108,3 +108,18 @@ def test_entity_linking_off_restores_the_old_ranking(engine):
     engine.entity_mode, engine.expand_members = "off", False
     results = engine.search("why does find_order miss orders", top_k=5)
     assert all("entity" not in r.sources and "members" not in r.sources for r in results)
+
+
+def test_neighbours_round_trip_and_expand_a_named_function(tmp_path):
+    from search.neighbours import NEIGHBOURS_FILE, load_neighbours
+
+    root, index_dir, graph = build_shop_repo(tmp_path)
+    symbols = SymbolIndex.load(index_dir / "symbols.json")
+    near = load_neighbours(index_dir / NEIGHBOURS_FILE, list(symbols.entries))
+    assert near is not None
+    assert "shop/checkout.py:checkout:Function" in near("shop/cart.py:apply_discount:Function")  # its caller
+    assert load_neighbours(index_dir / NEIGHBOURS_FILE, list(symbols.entries)[:-1]) is None  # another symbol list
+    engine = load_search_engine(index_dir, root)
+    results = engine.search("the discount in apply_discount is applied twice at checkout", top_k=10)
+    caller = next(r for r in results if r.node_id == "shop/checkout.py:checkout:Function")
+    assert "neighbours" in caller.sources

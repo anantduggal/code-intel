@@ -97,6 +97,9 @@ class SearchEngine:
     #: Also fuse the members of linked classes and files (in body-list order): the issue names the class, and the
     #: fix is in one of its methods.
     expand_members: bool = EXPAND_MEMBERS
+    #: Optional graph hook: id -> ids one CALLS / EXTENDS / IMPLEMENTS hop away. When set, neighbours of linked
+    #: definitions are fused as one more list, in body-list order.
+    neighbours: Callable[[str], Iterable[str]] | None = None
     _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
     _linker: EntityLinker | None = field(default=None, repr=False)
 
@@ -221,6 +224,13 @@ class SearchEngine:
                     names.append("members")
                     lists.append(members)
                     weights.append(1.0)
+            if self.neighbours is not None and linked and "body" in names:
+                near = {n for i in linked for n in self.neighbours(i)} - set(linked)
+                hood = [d for d in lists[names.index("body")] if d in near]
+                if hood:
+                    names.append("neighbours")
+                    lists.append(hood)
+                    weights.append(1.0)
         fused = rrf_fuse(lists, weights=weights)
         if long_query and include_tests and self.long_test_penalty != 1.0 and self.symbols is not None:
             fused = self._demote_tests(fused, self.long_test_penalty)
@@ -337,4 +347,14 @@ def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = Non
     repr_path = index_dir / "text_representations.json"
     if repr_path.exists():
         text_reprs = json.loads(repr_path.read_text())
-    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=symbols, semantic=semantic, body=body, literal=literal)
+    return SearchEngine(meta=meta, text_reprs=text_reprs, symbols=symbols, semantic=semantic, body=body, literal=literal,
+                        neighbours=load_engine_neighbours(index_dir, symbols))
+
+
+def load_engine_neighbours(index_dir: str | Path, symbols: SymbolIndex | None) -> Callable[[str], list[str]] | None:
+    """The call-neighbour hook for an index, or None (older index, or no symbol index)."""
+    from search.neighbours import NEIGHBOURS_FILE, load_neighbours
+
+    if symbols is None:
+        return None
+    return load_neighbours(Path(index_dir) / NEIGHBOURS_FILE, list(symbols.entries))

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 from code_intel.graph import KnowledgeGraph
 from search.bm25 import build_bm25_index
+from search.neighbours import NEIGHBOURS_FILE, write_neighbours
 from search.segments import write_segments
 from search.symbols import SYMBOLS_FILE, SymbolIndex
 from search.text_repr import generate_body_representations
@@ -55,6 +56,7 @@ def write_search_indexes(
       Dirty IDs include neighboring callers and callees whose headers changed.
     - ``search_manifest.json``: where the source lives (for the literal retriever at query time).
     - ``names.json``: definition name -> count, the agent hook's cheap "is this a symbol?" gate.
+    - ``neighbours.npz``: one-hop CALLS neighbours per symbol, for expanding the names a query mentions.
 
     - ``embedding_local.*`` + ``embedding_manifest.json`` (when ``embedder`` is given and ``source_roots`` too): the
       body records of non-test symbols embedded by a local model (``search.local_embed``). ``"auto"`` uses the
@@ -85,6 +87,7 @@ def write_search_indexes(
         json.dump(text_reprs, f)
     symbols = SymbolIndex.from_graph(graph)
     symbols.save(output_dir / SYMBOLS_FILE)
+    write_neighbours(graph, list(symbols.entries), output_dir / NEIGHBOURS_FILE)
     (output_dir / NAMES_FILE).write_text(json.dumps({"format": 1, "names": symbols.name_counts()}))
     if source_roots:
         rendered: dict[str, str] = {}
