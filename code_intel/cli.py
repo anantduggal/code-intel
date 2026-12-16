@@ -503,11 +503,15 @@ def _try_incremental_build(
         graph = analyze_heritage(graph, symbol_table, repo_path, changed_files=reanalyze)
         stage("types")
         graph = analyze_types(graph, symbol_table, repo_path, changed_files=reanalyze)
-        # Cascade files lost their outgoing COUPLED_WITH edges with the rest. Drop every coupling
-        # edge touching changed or cascade files and recompute exactly that set, once per pair.
-        graph.remove_edges_touching_files(EdgeType.COUPLED_WITH, reanalyze)
+
+    # Co-change coupling reads a sliding window of git history: any new commit, even one that
+    # touches no source file, can change any pair (and cascade files lost their coupling edges
+    # above). Recompute it over the whole window, exactly as a full build does (one `git log`),
+    # whenever HEAD moved; with HEAD unchanged the window and the result are the same.
+    if total_changed > 0 or be_head != manifest.be_commit_sha:
         stage("coupling")
-        graph = detect_coupling(graph, repo_path, changed_files=reanalyze)
+        graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
+        graph = detect_coupling(graph, repo_path)
 
     # Step 18: Preliminary edge delta for smart-skip decision
     stage("delta")

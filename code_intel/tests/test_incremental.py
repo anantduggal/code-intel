@@ -670,8 +670,15 @@ class TestManifestWrite:
 class TestCouplingStage:
     """Test: detect_coupling only runs when files changed (gated on total_changed > 0)."""
 
-    def test_detect_coupling_skipped_on_zero_changes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """detect_coupling is NOT called when zero files changed (Bug 1 fix)."""
+    @pytest.mark.parametrize(("head", "expect_coupling"), [("aaa111", False), ("bbb222", True)])
+    def test_detect_coupling_runs_only_when_head_moved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head: str, expect_coupling: bool
+    ) -> None:
+        """With zero source files changed, coupling is skipped only if HEAD is unchanged.
+
+        A new commit that touches no source file still slides the co-change window, so
+        coupling is recomputed whenever HEAD moved (Bug 1 skip kept for true no-ops).
+        """
         import json
 
         from code_intel.cli import _try_incremental_build
@@ -696,8 +703,8 @@ class TestCouplingStage:
         (tmp_path / "text_representations.json").write_text(json.dumps({}))
 
         monkeypatch.setattr("code_intel.cli._git_sha_exists", lambda *args, **kwargs: True)
-        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: "bbb222")
-        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 1)
+        monkeypatch.setattr("code_intel.cli._git_rev_parse", lambda *args: head)
+        monkeypatch.setattr("code_intel.cli._git_commit_count_between", lambda *args: 0 if head == "aaa111" else 1)
 
         from pipeline.fingerprint import ChangedFileSet
 
@@ -761,7 +768,7 @@ class TestCouplingStage:
             _log=lambda msg: None,
         )
         assert result is True
-        assert coupling_called["called"] is False, "coupling should NOT run with 0 files changed"
+        assert coupling_called["called"] is expect_coupling
 
 
 # ---------------------------------------------------------------------------
