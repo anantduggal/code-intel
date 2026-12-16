@@ -493,6 +493,8 @@ def parse_ts_repo(
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path)
 
         for sym_node in symbol_nodes:
+            if node.is_test:  # a test file's definitions are tests: dead code keeps them, impact lists them apart
+                sym_node.is_test = True
             graph.add_node(sym_node)
             symbol_table.add(sym_node)
         for edge in defines_edges:

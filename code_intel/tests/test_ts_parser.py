@@ -1131,8 +1131,10 @@ class TestIntegration:
 
         # Verify exclude patterns
         all_file_ids = [n.id for n in graph.nodes() if n.kind == NodeKind.FILE]
+        for n in graph.nodes():
+            if n.kind == NodeKind.FILE and "__tests__/" in n.file_path:
+                assert n.is_test is True, f"Test file walked without is_test: {n.id}"
         for fid in all_file_ids:
-            assert "__tests__" not in fid, f"Test file leaked: {fid}"
             assert "__mocks__" not in fid, f"Mock file leaked: {fid}"
             assert "node_modules" not in fid, f"node_modules leaked: {fid}"
             assert not fid.endswith(".d.ts:File"), f"Declaration file leaked: {fid}"

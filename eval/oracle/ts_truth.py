@@ -20,7 +20,13 @@ Metrics:
                 truth confirms
   zero_caller   truth callees with an in-repo caller that have no graph call-like in-edge (impact misses)
 
-    python -m eval.oracle.ts_truth --graph <dir> --truth truth.tsv [--prefix frontend/] [--kinds call,new,jsx]
+With --tests, per test file instead (most test calls sit in anonymous describe/it callbacks, so per function says
+little; impact lists test FILES):
+  test_recall       truth (test file, src callee) pairs reached by a graph call-like edge from any node in the file
+  test_precision    graph (test file, src symbol) pairs, for test files the truth covers, that the truth confirms
+  test_zero_caller  src callees a test calls that have no graph call-like in-edge at all
+
+    python -m eval.oracle.ts_truth --graph <dir> --truth truth.tsv [--prefix frontend/] [--kinds call,new,jsx] [--tests]
 """
 
 from __future__ import annotations
@@ -159,6 +165,41 @@ def score(graph, rows: list[dict], prefix: str, caller_scope=lambda path: True) 
     }
 
 
+def score_tests(graph, rows: list[dict], prefix: str) -> dict:
+    """Test -> src coverage per test file (see the module docstring)."""
+    idx = SymbolIndex(graph, prefix)
+    pairs: set[tuple[str, str]] = set()
+    test_files: set[str] = set()
+    for r in rows:
+        if not is_test_path(r["caller_file"]) or is_test_path(r["callee_file"]):
+            continue
+        test_files.add(r["caller_file"])
+        callee = idx.at(r["callee_file"], int(r["callee_line"]))
+        if callee is not None:
+            pairs.add((r["caller_file"], callee))
+    reached: set[tuple[str, str]] = set()
+    in_edges: dict[str, int] = defaultdict(int)
+    for e in graph.iter_edges():
+        if e.type not in CALL_LIKE:
+            continue
+        in_edges[e.target_id] += 1
+        src, dst = graph.get_node(e.source_id), graph.get_node(e.target_id)
+        if src is None or dst is None or not src.file_path.startswith(prefix):
+            continue
+        rel_src, rel_dst = src.file_path[len(prefix):], dst.file_path[len(prefix):]
+        if rel_src in test_files and not is_test_path(rel_dst) and dst.kind in FN_KINDS:
+            reached.add((rel_src, e.target_id))
+    callees = {c for _f, c in pairs}
+    return {
+        "test_rows": len(rows),
+        "test_recall": _ratio(len(pairs & reached), len(pairs)),
+        "test_precision": _ratio(len(pairs & reached), len(reached)),
+        "test_zero_caller": _ratio(sum(1 for c in callees if not in_edges.get(c)), len(callees)),
+        "test_missed": sorted(pairs - reached),
+        "test_extra": sorted(reached - pairs),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--graph", required=True, help="graph directory (holding graph.pickle) or the pickle itself")
@@ -168,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scope", choices=("src", "all"), default="src", help="src: callers outside test files")
     ap.add_argument("--under", action="append", default=[], help="only callers under this path (repeatable)")
     ap.add_argument("--samples", type=int, default=0)
+    ap.add_argument("--tests", action="store_true", help="score test-file callers per file (test_recall, ...)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
@@ -176,6 +218,17 @@ def main(argv: list[str] | None = None) -> int:
             return False
         return not a.under or any(path.startswith(u.rstrip("/") + "/") for u in a.under)
 
+    if a.tests:
+        under = lambda p: not a.under or any(p.startswith(u.rstrip("/") + "/") for u in a.under)  # noqa: E731
+        trep = score_tests(load_graph(a.graph), load_truth(a.truth, set(a.kinds.split(",")), under), a.prefix)
+        print(f"truth rows {trep['test_rows']} ({a.kinds}, test callers per file)")
+        for k in ("test_recall", "test_precision", "test_zero_caller"):
+            m = trep[k]
+            print(f"  {k:16} {m['rate']}  ({m['hit']}/{m['n']})  ci95 {m['ci95']}")
+        for label in ("test_missed", "test_extra"):
+            for p in trep[label][: a.samples]:
+                print(f"  {label}: {p[0]} -> {p[1]}")
+        return 0
     rows = load_truth(a.truth, set(a.kinds.split(",")), scope)
     rep = score(load_graph(a.graph), rows, a.prefix, caller_scope=scope)
     if a.json:

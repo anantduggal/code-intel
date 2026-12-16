@@ -223,6 +223,13 @@ def _call_edges(g) -> dict[tuple[str, str], tuple[str, str]]:
     return out
 
 
+def _node(g, node_id: str):
+    """The node, which must exist: a missing one fails here naming its id, not later as an attribute error on None."""
+    node = g.get_node(node_id)
+    assert node is not None, node_id
+    return node
+
+
 @pytest.fixture(scope="module")
 def built(tmp_path_factory: pytest.TempPathFactory):
     root = tmp_path_factory.mktemp("tscalls")
@@ -420,3 +427,82 @@ def test_jsx_and_hooks_bind_in_file_scope_not_to_the_first_name_match(tmp_path: 
     assert ("examples/orders/src/page.tsx", "Page", "examples/orders/src/posts.tsx", "useOrders") in picks
     wrong = {p for p in picks if p[3] in ("Post", "useOrders") and p[0].split("/")[1] != p[2].split("/")[1]}
     assert not wrong, wrong  # nothing crosses into an app the file does not import
+
+
+# -- TS test files are walked, marked is_test, and their calls count -------------------------------------------------
+
+_TESTED = {
+    "package.json": '{"name": "cart-lib", "private": true}\n',
+    "src/cart.ts": """
+        export function total(items: number[]) {
+          return items.reduce((a, b) => a + b, 0);
+        }
+        export function onlyTested() {
+          return 1;
+        }
+        export function unused() {
+          return 2;
+        }
+    """,
+    "src/app.ts": """
+        import { total } from "./cart";
+        export function checkout() {
+          return total([1]);
+        }
+    """,
+    "src/__tests__/cart.test.ts": """
+        import { total, onlyTested } from "../cart";
+        function sumOf(xs: number[]) {
+          return total(xs);
+        }
+        describe("cart", () => {
+          it("sums", () => {
+            expect(sumOf([1, 2])).toBe(3);
+            onlyTested();
+          });
+        });
+    """,
+    "src/__mocks__/cart.ts": "export function total() { return 0; }\n",
+}
+
+
+def test_test_files_are_walked_marked_and_their_calls_count(tmp_path: Path) -> None:
+    """The walker used to drop .test/.spec files and __tests__ folders, so "which tests exercise X" had no answer and
+    code only tests call looked dead. On TanStack query-core + react-query, 38 % of src functions are called from
+    tests and 12.9 % only from tests. Tests are walked now and marked is_test (File and symbols). Their calls are
+    traced like any other, from a named function or, inside describe/it callbacks, from the File. Mocks stay out."""
+    be = tmp_path / "be"
+    be.mkdir()
+    (be / "keep.py").write_text("x = 1\n")
+    _git_repo(be)
+    fe = tmp_path / "cart-lib"
+    _write(fe, _TESTED)
+    _git_repo(fe)
+    db = tmp_path / "out" / "graph.db"
+    _build(be, fe, db)
+    g = load_graph(db.parent)
+    test_file = g.get_node("frontend/src/__tests__/cart.test.ts:cart.test.ts:File")
+    assert test_file is not None and test_file.is_test is True
+    assert _node(g, "frontend/src/__tests__/cart.test.ts:sumOf:Function").is_test is True
+    assert not _node(g, "frontend/src/cart.ts:cart.ts:File").is_test
+    assert not _node(g, "frontend/src/cart.ts:total:Function").is_test
+    assert not [n for n in g.iter_nodes() if "__mocks__" in n.file_path]
+
+    calls = {(e.source_id, e.target_id) for e in g.iter_edges() if e.type == EdgeType.CALLS}
+    assert ("frontend/src/__tests__/cart.test.ts:sumOf:Function", "frontend/src/cart.ts:total:Function") in calls
+    assert (test_file.id, "frontend/src/cart.ts:onlyTested:Function") in calls  # from inside it(() => ...)
+    assert ("frontend/src/app.ts:checkout:Function", "frontend/src/cart.ts:total:Function") in calls
+
+    status = {n.name: (n.metadata or {}).get("dead_status") for n in g.iter_nodes() if n.file_path == "frontend/src/cart.ts"}
+    assert status["onlyTested"] != "dead"  # only a test calls it: alive, and impact lists the test
+    assert status["unused"] == "dead"
+
+    from eval.oracle.ts_truth import score_tests
+
+    row = {"caller_file": "src/__tests__/cart.test.ts", "caller_name": "<module>", "caller_line": "0",
+           "callee_file": "src/cart.ts", "kind": "call"}
+    rows = [{**row, "callee_name": "onlyTested", "callee_line": "4"}, {**row, "callee_name": "total", "callee_line": "1"}]
+    rep = score_tests(g, rows, "frontend/")
+    assert (rep["test_recall"]["hit"], rep["test_recall"]["n"]) == (2, 2)
+    assert (rep["test_precision"]["hit"], rep["test_precision"]["n"]) == (2, 2)
+    assert rep["test_zero_caller"]["hit"] == 0

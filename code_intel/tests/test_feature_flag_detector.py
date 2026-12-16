@@ -598,6 +598,18 @@ class TestFEGatesDetection:
         assert edge.metadata["gate_type"] == "enabled"
         assert edge.metadata.get("variant") is None
 
+    def test_a_test_that_reads_a_flag_is_not_gated_by_it(self, tmp_path: Path) -> None:
+        """TS test files are walked now (marked is_test). A test that reads or sets a flag exercises it; the flag
+        does not gate that code, so no GATES edge points at it. The other components keep theirs."""
+        graph, frontend = _build_fe_gates_graph(tmp_path)
+        for n in graph.iter_nodes():
+            if n.name == "FeaturePanel":
+                n.is_test = True
+        _detect_fe_gates(graph, frontend, {"show_tooltip": {}, "checkout-v2": {}, "dark-mode": {}})
+        targets = {e.target_id.rsplit(":", 2)[-2] for e in graph.get_edges(edge_type=EdgeType.GATES)}
+        assert "FeaturePanel" not in targets
+        assert targets  # the non-test components are still gated
+
     def test_inline_is_variant_creates_gates_edge(self, tmp_path: Path) -> None:
         graph, frontend = _build_fe_gates_graph(tmp_path)
         fe_flags = {"show_tooltip": {}, "checkout-v2": {}, "dark-mode": {}}
