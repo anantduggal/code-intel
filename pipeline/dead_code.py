@@ -1582,6 +1582,12 @@ def detect_dead_code(
     for edge in graph.get_edges(edge_type=EdgeType.CALLS):
         callers_of[edge.target_id].add(edge.source_id)
         caller_confidence[(edge.source_id, edge.target_id)] = edge.confidence
+    # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
+    # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
+    # (docs/decisions/0060-plugin-dead-code-roots.md)
+    for node in graph.iter_nodes():
+        for target in (node.metadata or {}).get("dead_code_refs") or ():
+            callers_of[target].add(node.id)
 
     # 2b. Pre-compute indices for expensive classifiers (Phase 19 perf fix)
     # Protocol: source_id -> first IMPLEMENTS target_id
@@ -1679,6 +1685,13 @@ def detect_dead_code(
         alive_reasons.setdefault(nid, reason)
     if _public_api_mode(repo_path):
         for nid, reason in _public_api_roots(graph, symbol_by_id).items():
+            alive_reasons.setdefault(nid, reason)
+
+    # 3a''''. Roots a language plug-in knows and no Python rule can see (a Rust `fn main`, trait impl items, a crate's
+    # public API): "alive_<category>: why" in metadata["dead_code_root"] (docs/decisions/0060-plugin-dead-code-roots.md)
+    for nid, node in symbol_by_id.items():
+        reason = (node.metadata or {}).get("dead_code_root")
+        if isinstance(reason, str) and reason.startswith("alive_"):
             alive_reasons.setdefault(nid, reason)
 
     logger.info("Alive classifications: %d", len(alive_reasons))
