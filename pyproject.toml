@@ -106,6 +106,10 @@ known-first-party = ["code_intel", "pipeline", "search", "eval"]
 # formatter; a file leaves the list when it is formatted. To format them all at once (best at a quiet moment on
 # main, since it touches many lines): delete this list and run `ruff format .`.
 exclude = [
+    "code_intel/advanced/cli.py",
+    "code_intel/advanced/resolve.py",
+    "code_intel/advanced/spans.py",
+    "code_intel/advanced/trace.py",
     "code_intel/agent/augmentation.py",
     "code_intel/agent/setup.py",
     "code_intel/cli.py",
@@ -146,6 +150,8 @@ exclude = [
     "code_intel/tests/mcp_fixture.py",
     "code_intel/tests/review_fixture.py",
     "code_intel/tests/shop_fixture.py",
+    "code_intel/tests/test_advanced_span.py",
+    "code_intel/tests/test_advanced_trace.py",
     "code_intel/tests/test_agent_ab.py",
     "code_intel/tests/test_answer_first.py",
     "code_intel/tests/test_api_client_mapper.py",

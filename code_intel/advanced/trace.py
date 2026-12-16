@@ -213,8 +213,8 @@ def find_paths(
         return [], 0, False
     kinds: dict[str, str] = {}
     edges: dict[tuple[str, str], EdgeInfo] = {}
-    dist_f = {s: 0 for s in sources}
-    dist_b = {t: 0 for t in targets}
+    dist_f = dict.fromkeys(sources, 0)
+    dist_b = dict.fromkeys(targets, 0)
     front_f, front_b = set(sources), set(targets)
     rf = rb = 0
     bound = max_hops
@@ -269,7 +269,7 @@ def _list_paths(
         out_adj.setdefault(src, []).append((dst, info))
         in_adj.setdefault(dst, []).append(src)
     # Exact hops-to-target over the edges seen (a lower bound that guides the walk).
-    h = {t: 0 for t in targets}
+    h = dict.fromkeys(targets, 0)
     level = list(targets)
     while level:
         nxt = []
