@@ -12,6 +12,9 @@ import pytest
 from code_intel.gitref import BadRef, check_ref
 from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.synthesis.assembler import _git_log_commits
+from code_intel.tests.mcp_fixture import release_databases  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("release_databases")
 
 ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -21,10 +24,15 @@ def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=repo, env=ENV, check=True, capture_output=True)
 
 
-@pytest.fixture()
-def repo(tmp_path: Path, monkeypatch) -> Path:
+@pytest.fixture(autouse=True)
+def _no_user_git_config(monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    repo = tmp_path / "shop"
+
+
+@pytest.fixture(scope="module")
+def repo(tmp_path_factory) -> Path:
+    """One repo for the module (no test changes it): two commits and an unstaged edit."""
+    repo = tmp_path_factory.mktemp("s2") / "shop"
     (repo / "shop").mkdir(parents=True)
     _git(repo, "init", "-q")
     (repo / "shop" / "cart.py").write_text("def add_item(cart, item):\n    cart.append(item)\n")
@@ -78,8 +86,9 @@ def test_mcp_tools_reject_option_refs_and_say_bad_ref(repo, tool, monkeypatch):
 
     monkeypatch.setenv("CODE_INTEL_TOOLS", "all")
     db = repo / ".code-intel" / "graph.db"
-    db.parent.mkdir()
-    KuzuAdapter(db).init_db()
+    if not db.exists():
+        db.parent.mkdir(exist_ok=True)
+        KuzuAdapter(db).init_db()
     mcp = create_mcp_server(db)
     target = repo.parent / "written.txt"
     for ref in (f"--output={target}", "no-such-branch"):
