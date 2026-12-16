@@ -59,6 +59,34 @@ def test_stage_seeds_everything_but_the_database(tmp_path: Path) -> None:
     assert store.revisions() == []  # staging is never a revision
 
 
+def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every seeded file goes through clone_or_copy, so a copy-on-write file system shares the blocks.
+
+    A plain copy of Django's sidecars (pickle, search indexes) cost about 0.1 s per incremental build.
+    """
+    from code_intel.freshness import revisions
+
+    state = tmp_path / ".code-intel"
+    (state / "bm25_index.parts").mkdir(parents=True)
+    (state / "bm25_index.parts" / "seg-0001.json").write_text("{}")
+    (state / "graph.pickle").write_text("pickle")
+    (state / "graph.db").write_text("db")
+    (state / "linked.json").symlink_to(state / "graph.pickle")
+    clone, cloned = revisions.clone_or_copy, []
+
+    def spy(src: Path, dst: Path) -> str:
+        cloned.append(Path(*dst.relative_to(state / "graphs").parts[1:]).as_posix())  # its path inside staging
+        return clone(src, dst)
+
+    monkeypatch.setattr(revisions, "clone_or_copy", spy)
+    staging = RevisionStore(state).stage(seed_from=state, seed_db=True)
+
+    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.db", "graph.pickle", "linked.json"]
+    assert (staging / "bm25_index.parts" / "seg-0001.json").read_text() == "{}"
+    assert not (staging / "linked.json").is_symlink()  # followed, as shutil.copy2 does
+    assert (staging / "linked.json").read_text() == "pickle"
+
+
 def test_crash_before_publish_keeps_current_and_gc_cleans_up(tmp_path: Path) -> None:
     store = RevisionStore(tmp_path / ".code-intel")
     first = _publish(store, "1" * 40, "one")

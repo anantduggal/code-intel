@@ -39,7 +39,7 @@ one build belong together.
   graph.
 - **Swap a symlink to the revision:** a symlink swap is not atomic on every platform, symlinks are restricted on
   Windows, and readers that cache the resolved path behave inconsistently.
-- **Copy the new graph over the old one on publish:** doubles the write I/O (the Django database is about 750 MB),
+- **Copy the new graph over the old one on publish:** doubles the write I/O (the Django database is 83 MB),
   and readers can still see a half-copied file.
 - **Watch CURRENT with file-system events:** they are platform-specific and missed on network file systems. A `stat`
   per request costs about 5 µs.

@@ -38,18 +38,20 @@ STAGING_PREFIX = ".staging-"
 DEFAULT_KEEP = 3
 
 # The database itself is rebuilt by every build; everything else (pickle, manifest,
-# search sidecars, embedding and enrichment caches) seeds the next build.
-_NOT_SEEDED = ("graph.db", "graph.db.wal", "graph.db.lock", ".lock")
+# search sidecars, embedding and enrichment caches) seeds the next build. The state
+# directory's own entries are never seeded: a legacy layout uses it as the input.
+_NOT_SEEDED = ("graph.db", "graph.db.wal", "graph.db.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
 _DB_FILES = ("graph.db", "graph.db.wal")  # seeded together, or the copy is not the database the pickle describes
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
     """Copy ``src`` to the new path ``dst``; a copy-on-write clone where the file system has one.
 
-    An incremental build patches a private copy of the published database (KuzuAdapter.apply_delta), so every
-    incremental build starts with this copy: about 750 MB on Django. APFS ``clonefile`` and Linux ``FICLONE`` (btrfs,
-    XFS, bcachefs) share the blocks until they change, so the copy costs milliseconds. Elsewhere it is a plain copy.
-    Returns "clone" or "copy".
+    Every build starts by copying the published revision into staging: the database for an incremental build (which
+    patches it, KuzuAdapter.apply_delta; 83 MB on Django) and the sidecars it reads or extends (pickle, search indexes,
+    embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
+    until they change: on APFS a clone took 0.1-0.3 ms for 1-80 MB, where ``shutil.copy2`` took 150 ms for 80 MB.
+    Elsewhere it is a plain copy. A symlink is followed, as by ``shutil.copy2``. Returns "clone" or "copy".
     """
     if sys.platform == "darwin":
         try:
@@ -73,6 +75,26 @@ def clone_or_copy(src: Path, dst: Path) -> str:
                 os.unlink(dst)
     shutil.copy2(src, dst)
     return "copy"
+
+
+def _seed(source: Path, staging: Path, with_db: bool) -> None:
+    """Copy the previous state's files into staging, as clones where the file system has them."""
+    for item in source.iterdir():
+        if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX):
+            continue
+        if item.is_dir():  # search segments (*.parts)
+            shutil.copytree(item, staging / item.name, copy_function=_clone_or_copy_names)
+        else:
+            clone_or_copy(item, staging / item.name)
+    if with_db:
+        for name in _DB_FILES:
+            if (source / name).is_file():
+                clone_or_copy(source / name, staging / name)
+
+
+def _clone_or_copy_names(src: str, dst: str) -> None:
+    """clone_or_copy for ``shutil.copytree``, which passes paths as strings."""
+    clone_or_copy(Path(src), Path(dst))
 
 
 class BuildLocked(RuntimeError):
@@ -147,19 +169,7 @@ class RevisionStore:
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():
-            for item in seed_from.iterdir():
-                if item.name in _NOT_SEEDED or item.name in (CURRENT_FILE, LOCK_FILE, GRAPHS_DIR):
-                    continue
-                if item.name.startswith(STAGING_PREFIX):
-                    continue
-                if item.is_dir():
-                    shutil.copytree(item, staging / item.name)
-                else:
-                    shutil.copy2(item, staging / item.name)
-            if seed_db:
-                for name in _DB_FILES:
-                    if (seed_from / name).is_file():
-                        clone_or_copy(seed_from / name, staging / name)
+            _seed(seed_from, staging, seed_db)
         return staging
 
     def publish(self, staging: Path, sha: str = "") -> Revision:
