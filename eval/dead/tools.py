@@ -23,6 +23,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -52,6 +53,8 @@ _ENV_CAPS = {
 
 
 def tool_env() -> dict[str, str]:
+    """The environment every tool under test runs in: threads capped at 2, and no inherited VIRTUAL_ENV, so uv uses
+    each checkout's own environment."""
     env = dict(os.environ)
     env.update(_ENV_CAPS)
     env.pop("VIRTUAL_ENV", None)
@@ -77,8 +80,9 @@ class Flag:
 # ---------------------------------------------------------------- code-intel
 
 
-def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None) -> float:
-    """Build a graph of *repo* with code-intel version *tool*; returns seconds. Raises on a failed build."""
+def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None, timeout: float | None = None) -> float:
+    """Build a graph of *repo* with code-intel version *tool*; returns seconds. Raises on a failed build, and
+    subprocess.TimeoutExpired after *timeout* seconds (None: no limit)."""
     checkout = CODE_INTEL_TOOLS[tool]
     db.parent.mkdir(parents=True, exist_ok=True)
     if db.exists():
@@ -104,7 +108,7 @@ def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None) -
         "--db",
         str(db),
     ]
-    proc = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, env=tool_env())
+    proc = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, env=tool_env(), timeout=timeout)
     if log is not None:
         log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr)
     if proc.returncode != 0:
@@ -113,6 +117,7 @@ def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None) -
 
 
 def extract_code_intel(tool: str, db: Path) -> list[dict]:
+    """The extractor's rows for graph *db*, run in *tool*'s own checkout, so each arm reads its graph with its own code."""
     checkout = CODE_INTEL_TOOLS[tool]
     proc = subprocess.run(
         ["uv", "run", "-q", "--project", str(checkout), "--python", "3.12", "python", str(EXTRACT), str(db)],
@@ -126,6 +131,7 @@ def extract_code_intel(tool: str, db: Path) -> list[dict]:
 
 
 def code_intel_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
+    """The extractor's rows as flags in the oracles' key space."""
     out: list[Flag] = []
     for r in rows:
         tier = {"dead": "confirmed", "suspected": "possibly"}.get(r["status"])
@@ -172,6 +178,7 @@ VULTURE_EXCLUDE = ("*/.venv/*", ".venv/*", "build/*", "dist/*", "*/node_modules/
 
 
 def run_vulture(repo: Path, min_conf: int, paths: tuple[str, ...] = (".",), exclude: tuple[str, ...] = VULTURE_EXCLUDE) -> list[dict]:
+    """vulture's findings on *repo* at *min_conf*, parsed from its text output."""
     cmd = [str(ORACLE_PYTHON), "-m", "vulture", *paths, "--min-confidence", str(min_conf), "--exclude", ",".join(exclude)]
     proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env=tool_env())
     if proc.returncode not in (0, 1, 3):  # 3 = dead code found
@@ -196,6 +203,7 @@ def run_vulture(repo: Path, min_conf: int, paths: tuple[str, ...] = (".",), excl
 
 
 def vulture_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
+    """vulture's findings as flags in the oracles' key space."""
     out: list[Flag] = []
     for r in rows:
         what: str = _VULTURE_KIND.get(r["what"]) or r["what"]
@@ -228,15 +236,23 @@ def vulture_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
 
 
 def lane_digest() -> str:
-    """Short digest of this working tree's code as it stands (HEAD plus uncommitted changes to tracked files).
+    """Short digest of this working tree's code as it stands, tracked or not: git's tree hash of pipeline/,
+    code_intel/ and search/, built in a scratch index. It is content-addressed, so committing the same code keeps it.
 
     ci-lane builds from the working tree, so its cached flags are only valid for the code that produced them; the
     other arms are frozen checkouts and need no digest.
     """
-    env = git_env()
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=LANE_CLONE, capture_output=True, text=True, env=env)
-    diff = subprocess.run(["git", "diff", "HEAD", "--", "pipeline", "code_intel", "search"], cwd=LANE_CLONE, capture_output=True, env=env)
-    return hashlib.sha1(head.stdout.encode() + diff.stdout).hexdigest()[:10]
+    code = ["pipeline", "code_intel", "search"]
+    with tempfile.TemporaryDirectory() as scratch:
+        env = git_env() | {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=LANE_CLONE, capture_output=True, text=True, env=env, check=True).stdout.strip()
+
+        git("read-tree", "HEAD")
+        git("add", "-A", "--", *code)
+        tree = git("write-tree")
+        return hashlib.sha1(" ".join(git("rev-parse", f"{tree}:{d}") for d in code).encode()).hexdigest()[:10]
 
 
 def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache: bool = True) -> list[Flag]:

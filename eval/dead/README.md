@@ -36,7 +36,9 @@ dead / (graded − unsure), printed beside it. When a tool flags more than 50 sy
 (seed 20261216). Verdicts are cached per repo in `work/deletion/<repo>.jsonl` and shared by every tool's sample.
 
 **Recall** (planted / history) = cases whose key the tool flags in its *confirmed* tier. "Any tier" (confirmed or
-possibly dead) is reported beside it. Test-only plants count as found only in a test-only category. Unused-export
+possibly dead) is reported beside it. For code-intel the confirmed tier here is `dead_status: "dead"`, so it covers
+both of the tool's listed tiers: Confirmed dead, where nothing refers to the symbol, and Unreachable, where only dead
+code does ([ADR 0072](../../docs/decisions/0072-dead-code-tiers.md)). Test-only plants count as found only in a test-only category. Unused-export
 and unused-import plants are reported as their own strata.
 
 **F1** = 2PR / (P + R), with P strict, per recall oracle.
@@ -72,6 +74,26 @@ PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.history mine --repo click &
 PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.baseline table
 ```
 Long runs go under `taskpolicy -c background`, with thread caps of 2.
+
+## A public labelled benchmark: skylos-groundtruth
+`groundtruth.py` scores code-intel against Skylos, vulture and ruff on the labelled Python rounds of
+github.com/duriantaco/skylos-groundtruth, pinned at eb3f447. Only its labels and its matching rule are used, for
+evaluation; nothing from it enters code-intel. Its module docstring covers:
+- the matching rule;
+- the arms;
+- the split, which was fixed before any run: DEV = py-2026-12 and -r2, HELD-OUT = -r3 and -r4;
+- the paired bootstrap.
+
+`validate` comes first. It rescores the benchmark's published raw outputs and must reproduce its published scores.
+
+Two code-intel arms are scored. `ci-lane` is the confirmed tier. `ci-lane+unreachable` reads the same graph with the
+unreachable tier added.
+
+```bash
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth validate
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth run --round dev --tools skylos,vulture-60,ruff,ci-lane,ci-lane+unreachable
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth compare --split dev --a ci-lane --b skylos
+```
 
 ## Results (2026-12-16; click 8.1.8, rich 13.9.4)
 `ci-lane` is the change that adds this directory. Precision: the deletion oracle on every confirmed flag, or a seeded
