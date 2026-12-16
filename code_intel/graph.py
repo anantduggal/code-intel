@@ -125,6 +125,37 @@ class KnowledgeGraph:
                 community_members.setdefault(edge.target_id, set()).add(edge.source_id)
         return {cid: frozenset(members) for cid, members in community_members.items()}
 
+    def normalize_for_storage(self) -> tuple[int, int]:
+        """Make the graph exactly what the database stores.
+
+        Drops edges whose source or target is not a node (unresolved or external
+        targets), and keeps one edge per (source, target, type): the highest
+        confidence, the first on ties (the rule KuzuAdapter.bulk_load applies).
+        Afterwards counts, `check` and the pickle describe the served graph.
+
+        Returns:
+            (dangling edges removed, duplicate edges removed)
+        """
+        node_ids = self._nodes.keys()
+        slot: dict[tuple[str, str, EdgeType], int] = {}
+        kept: list[Edge] = []
+        dangling = duplicates = 0
+        for edge in self._edges:
+            if edge.source_id not in node_ids or edge.target_id not in node_ids:
+                dangling += 1
+                continue
+            key = (edge.source_id, edge.target_id, edge.type)
+            i = slot.get(key)
+            if i is None:
+                slot[key] = len(kept)
+                kept.append(edge)
+            else:
+                duplicates += 1
+                if edge.confidence > kept[i].confidence:
+                    kept[i] = edge
+        self._edges = kept
+        return dangling, duplicates
+
     def remove_edges_of_type(self, edge_type: EdgeType) -> int:
         """Remove every edge of ``edge_type``. Returns the count removed."""
         before = len(self._edges)

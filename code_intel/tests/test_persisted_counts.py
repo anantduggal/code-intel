@@ -1,0 +1,62 @@
+"""The build summary, the pickle and the database describe the same stored graph."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.db import KuzuAdapter
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
+from code_intel.tests.differential import INITIAL_FILES, Repo, build, load
+
+
+def test_normalize_for_storage_matches_bulk_load_rule() -> None:
+    g = KnowledgeGraph()
+    for name in ("cart", "order"):
+        g.add_node(Node(id=f"shop/{name}.py:{name}:Function", name=name, kind=NodeKind.FUNCTION,
+                        file_path=f"shop/{name}.py"))
+    a, b = "shop/cart.py:cart:Function", "shop/order.py:order:Function"
+    g.add_edge(Edge(a, b, EdgeType.CALLS, 0.5, {"resolution_tier": "global_fuzzy"}))
+    g.add_edge(Edge(a, b, EdgeType.CALLS, 0.9, {"resolution_tier": "import_resolved"}))  # duplicate, higher
+    g.add_edge(Edge(a, b, EdgeType.CALLS, 0.9, {"resolution_tier": "same_file"}))  # tie: first kept
+    g.add_edge(Edge(a, b, EdgeType.USES_TYPE, 0.8))  # other type: kept
+    g.add_edge(Edge(a, "external:requests:Module", EdgeType.CALLS, 0.3))  # dangling
+    assert g.normalize_for_storage() == (1, 2)
+    calls = g.get_edges(edge_type=EdgeType.CALLS)
+    assert len(calls) == 1 and calls[0].metadata["resolution_tier"] == "import_resolved"
+    assert g.edge_count == 2
+    assert g.normalize_for_storage() == (0, 0)  # idempotent
+
+
+def _summary_edges(output: str) -> dict[str, int]:
+    block = output.split("Edges by type:\n", 1)[1]
+    out = {}
+    for line in block.splitlines():
+        m = re.match(r"^    (\w+): (\d+)$", line)
+        if not m:
+            break
+        out[m.group(1)] = int(m.group(2))
+    return out
+
+
+def test_summary_pickle_and_db_agree(tmp_path: Path, monkeypatch) -> None:
+    for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
+        monkeypatch.delenv(key, raising=False)
+    repo = Repo(tmp_path / "repo")
+    for rel, text in INITIAL_FILES.items():
+        repo.write(rel, text)
+    repo.commit("initial shop")
+    db = tmp_path / "state" / "graph.db"
+    output = build(repo.path, db, incremental=False)
+
+    summary = _summary_edges(output)
+    pickled: dict[str, int] = {}
+    for e in load(db).iter_edges():
+        pickled[e.type.value] = pickled.get(e.type.value, 0) + 1
+    adapter = KuzuAdapter(db)
+    adapter.init_db()
+    rows = adapter.query("MATCH ()-[r:CodeRelation]->() RETURN r.type, count(*)")
+    stored = {t: int(n) for t, n in rows}
+    assert summary == pickled == stored
