@@ -130,3 +130,64 @@ def test_an_unbound_bare_name_still_falls_back_to_a_name_match(tmp_path: Path) -
     edge = call_edge(graph, "shop/flow.py:run:Function", "shop/orders.py:notify:Function")
     assert edge is not None
     assert edge.metadata["resolution_tier"] == "global_fuzzy"
+
+
+def test_a_def_the_parser_skips_is_never_name_matched_elsewhere(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/pricing.py": "def price(order):\n    return 1\n",
+            "shop/fast.py": (
+                "import sys\n"
+                "\n"
+                "if sys.platform == 'win32':\n"
+                "    def price(order):\n"
+                "        return 2\n"
+                "else:\n"
+                "    def price(order):\n"
+                "        return 3\n"
+                "\n\n"
+                "def checkout(order):\n"
+                "    return price(order)\n"
+                "\n\n"
+                "if __name__ == '__main__':\n"
+                "    class Banner:\n"
+                "        pass\n"
+                "\n"
+                "    Banner()\n"
+            ),
+            "shop/banner.py": "class Banner:\n    pass\n",
+        },
+        dead_code=False,
+    )
+    assert _targets(graph, "shop/fast.py:checkout:Function") == set()
+    assert "shop/banner.py:Banner:Class" not in _targets(graph, "shop/fast.py:fast.py:File")
+
+
+def test_a_method_of_the_same_name_or_an_imported_fallback_keeps_the_name_match(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/orders.py": ORDERS,
+            "shop/flow.py": (
+                "class Mailer:\n"
+                "    def notify(self, order):\n"
+                "        return order\n"
+                "\n\n"
+                "def run(order):\n"
+                "    return notify(order)\n"
+            ),
+            "shop/compat.py": (
+                "try:\n"
+                "    from shop.vendor import notify\n"
+                "except ImportError:\n"
+                "    def notify(order):\n"
+                "        return order\n"
+                "\n\n"
+                "def send(order):\n"
+                "    return notify(order)\n"
+            ),
+        },
+        dead_code=False,
+    )
+    assert "shop/orders.py:notify:Function" in _targets(graph, "shop/flow.py:run:Function")

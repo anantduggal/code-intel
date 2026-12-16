@@ -57,6 +57,7 @@ class RawCall:
     local_names: frozenset[str] = frozenset()  # Names bound in the caller's own scope (not by import)
     local_imports: frozenset[str] = frozenset()  # Names bound by imports inside the caller
     receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
+    file_defs: frozenset[str] = frozenset()  # Non-method def/class names anywhere in the file, never imported there
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +305,11 @@ def _extract_calls_from_file(
     # Build a map of function/class nodes in this file for caller ID construction
     _extract_from_children(tree.root_node.children, calls, file_path, file_node_id, graph)
 
+    file_defs = _unimported_file_defs(tree.root_node)
+    if file_defs:
+        for raw in calls:
+            raw.file_defs = file_defs
+
     # Receiver types for calls made at module scope (e.g. ``__main__`` blocks)
     module_calls = [c for c in calls if c.caller_node_id == file_node_id and c.call_type == "attribute"]
     if module_calls:
@@ -312,6 +318,49 @@ def _extract_calls_from_file(
             raw.receiver_hint = raw.receiver_hint or hints.get(raw.receiver or "")
 
     return calls
+
+
+def _unimported_file_defs(root: Any) -> frozenset[str]:
+    """Names of non-method ``def``/``class`` statements at any depth that the file never imports.
+
+    The parser extracts only top-level and class-level definitions, so a def under a module-level
+    ``if``/``try``, under ``__main__`` or nested in a function has no node. A bare call to such a
+    name is that local def: it must not be name-matched to a same-named symbol elsewhere. A name
+    the file also imports (e.g. ``try: from x import f`` / ``except ImportError: def f``) stays
+    ambiguous, and methods never count, since a bare name cannot reach a method.
+    """
+    defs: set[str] = set()
+    imported: set[str] = set()
+    stack = [(root, False)]
+    while stack:
+        node, in_class_body = stack.pop()
+        kind = node.type
+        if kind in ("function_definition", "class_definition"):
+            name = node.child_by_field_name("name")
+            if name is not None and not in_class_body:
+                defs.add(name.text.decode("utf-8", errors="replace"))
+            body = node.child_by_field_name("body")
+            for child in node.children:
+                if kind == "class_definition" and body is not None and child.id == body.id:
+                    stack.extend((stmt, True) for stmt in child.children)  # direct class-body statements
+                else:
+                    stack.append((child, False))
+            continue
+        if kind in ("import_statement", "import_from_statement"):
+            for child in node.named_children:
+                if child.type == "aliased_import":
+                    alias = child.child_by_field_name("alias")
+                    if alias is not None:
+                        imported.add(alias.text.decode("utf-8", errors="replace"))
+                elif child.type == "dotted_name" and child != node.child_by_field_name("module_name"):
+                    imported.add(child.text.decode("utf-8", errors="replace").split(".")[0])
+                elif child.type == "dotted_name" and kind == "import_statement":
+                    imported.add(child.text.decode("utf-8", errors="replace").split(".")[0])
+            continue
+        # a def under a decorator, ``if`` or ``try`` in a class body is still a method
+        for child in node.children:
+            stack.append((child, in_class_body))
+    return frozenset(defs - imported)
 
 
 def _extract_from_children(
@@ -1014,6 +1063,11 @@ def _resolve_call(
     # file or function imports, that tiers 1-2 did not resolve, comes from outside
     # the repo: never match it by name.
     if simple and (local_import or call.call_name in (module_import_names or {}).get(call.caller_file, ())):
+        stats.scope_bound += 1
+        stats.skipped += 1
+        return None
+    # ... nor a name the calling file defines itself in a scope the parser does not extract
+    if simple and call.call_name in call.file_defs:
         stats.scope_bound += 1
         stats.skipped += 1
         return None
