@@ -17,7 +17,8 @@ import hashlib
 import subprocess
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
@@ -87,30 +88,35 @@ class _Work:
     base_rows: StorageFingerprint | None  # the database copy's rows, to diff against; None: no copy to patch
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Changes:
-    """What changed since the stored graph was built, in graph paths (frontend files under ``frontend/``)."""
+    """What changed since the stored graph was built, in graph paths (frontend files under ``frontend/``).
+
+    Made once discovery is final. Each path set is computed on first use and kept: the stages test membership once
+    per walked node, so a set rebuilt per test would cost O(nodes x changes). Like the sets they replace, they are
+    shared by the stages, which read them and never change them.
+    """
 
     be: ChangedFileSet
-    fe: ChangedFileSet = field(default_factory=ChangedFileSet)
-    be_head: str = ""
-    be_dirty: set[str] = field(default_factory=set)
+    fe: ChangedFileSet
+    be_head: str
+    be_dirty: frozenset[str]
 
-    @property
+    @cached_property
     def be_gone(self) -> set[str]:
         """Backend paths whose nodes must go: removed files and the old side of renames."""
         return set(self.be.removed) | {old for old, _ in self.be.renamed}
 
-    @property
+    @cached_property
     def be_paths(self) -> set[str]:
         return set(self.be.added + self.be.modified) | self.be_gone | {new for _, new in self.be.renamed}
 
-    @property
+    @cached_property
     def fe_paths(self) -> set[str]:
         changed = self.fe.added + self.fe.modified + self.fe.removed + [p for pair in self.fe.renamed for p in pair]
         return {_frontend(p) for p in changed}
 
-    @property
+    @cached_property
     def paths(self) -> set[str]:
         return self.be_paths | self.fe_paths
 
@@ -156,7 +162,13 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
     return h.hexdigest()[:32]
 
 
-def worktree_clean(root: Path) -> bool:
+def worktrees_clean(repo_path: Path, frontend_root: Path | None) -> bool:
+    """The repo, and the frontend tree if there is one, have no uncommitted change to a tracked file."""
+    roots = [repo_path] + ([frontend_root] if frontend_root and frontend_root.exists() else [])
+    return all(_worktree_clean(root) for root in roots)
+
+
+def _worktree_clean(root: Path) -> bool:
     """No tracked file differs from HEAD (staged or not). Untracked files are not scanned, so they don't count."""
     try:
         out = subprocess.run(
@@ -224,8 +236,7 @@ def published_is_current(
     if manifest.path_filter != scan.fingerprint():
         return False
     frontend_root = Path(frontend) if frontend else None
-    roots = [repo_path] + ([frontend_root] if frontend_root and frontend_root.exists() else [])
-    if not all(worktree_clean(root) for root in roots):
+    if not worktrees_clean(repo_path, frontend_root):
         return False
     digest = inputs_digest(scan, frontend_root, no_language)
     if not graph_is_current(repo_path, published / "graph.db", frontend_root, manifest, digest):
@@ -253,8 +264,8 @@ def refresh(
     caller treats any of them as a fallback too.
     """
     output_dir = db_path.parent
-    scan = scan or ScanContext()
     stage("read_cache")
+    scan = scan or ScanContext()
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan)
     if isinstance(manifest, Fallback):
         return manifest
@@ -333,53 +344,69 @@ def _find_changes(
     """Files changed since the stored build: committed, uncommitted now, or uncommitted when it was built."""
     stage("git_diff")
     manifest = work.manifest
-    head = _git_rev_parse(repo_path)
-    changes = _Changes(
-        be=compute_changed_files(repo_path, manifest.be_commit_sha, head, scan.source_predicate("be", _is_python_source)), be_head=head
-    )
-    # A full build reads the working tree, so re-read every file that is dirty now or was dirty when the stored
-    # graph was built (the graph holds those edits).
-    changes.be_dirty = set(worktree_changed_paths(repo_path)) | {p for p in manifest.dirty_files if not p.startswith("frontend/")}
     graph_files = {n.file_path for n in work.graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path}
-    if changes.be_dirty:
-        n_dirty = merge_worktree_changes(
-            changes.be, changes.be_dirty, scan.source_predicate("be", _is_python_source), repo_path, graph_files
-        )
-        log(f"{n_dirty} uncommitted (or previously uncommitted) source file(s) to re-read")
-    other = changed_by_full_build_languages(repo_path, manifest.be_commit_sha, head, scan, changes.be_dirty)
+    be, be_head, be_dirty = _backend_changes(repo_path, manifest, graph_files, scan, log)
+    other = changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan, be_dirty)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
-    fe_head = _frontend_changes(frontend_root, manifest, changes, graph_files, scan)
-    too_far = _too_far_behind(repo_path, frontend_root, manifest, head, fe_head)
+    fe, fe_head = _frontend_changes(frontend_root, manifest, graph_files, scan)
+    too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head)
     if too_far is not None:
         return too_far
-    file_count = sum(1 for n in work.graph.iter_nodes() if n.kind == NodeKind.FILE)
-    if file_count > 0 and changes.count / file_count > MAX_CHANGED_FILE_SHARE:
-        share = changes.count / file_count
-        return Fallback(f"{changes.count}/{file_count} files changed ({share:.0%} > {MAX_CHANGED_FILE_SHARE:.0%})")
+    changes = _Changes(be, fe, be_head, be_dirty)
+    too_broad = _too_broad(changes, work.graph)
+    if too_broad is not None:
+        return too_broad
     log(f"Incremental: {changes.count} files changed (BE={changes.be.total_count}, FE={changes.fe.total_count})")
     return changes
+
+
+def _backend_changes(
+    repo_path: Path,
+    manifest: BuildManifest,
+    graph_files: set[str],
+    scan: ScanContext,
+    log: Log,
+) -> tuple[ChangedFileSet, str, frozenset[str]]:
+    """The main repo's changed source files with its HEAD, and the paths dirty now or at the stored build."""
+    head = _git_rev_parse(repo_path)
+    changed = compute_changed_files(repo_path, manifest.be_commit_sha, head, scan.source_predicate("be", _is_python_source))
+    # A full build reads the working tree, so re-read every file that is dirty now or was dirty when the stored
+    # graph was built (the graph holds those edits).
+    dirty = frozenset(worktree_changed_paths(repo_path)) | {p for p in manifest.dirty_files if not p.startswith("frontend/")}
+    if dirty:
+        n_dirty = merge_worktree_changes(changed, set(dirty), scan.source_predicate("be", _is_python_source), repo_path, graph_files)
+        log(f"{n_dirty} uncommitted (or previously uncommitted) source file(s) to re-read")
+    return changed, head, dirty
 
 
 def _frontend_changes(
     frontend_root: Path | None,
     manifest: BuildManifest,
-    changes: _Changes,
     graph_files: set[str],
     scan: ScanContext,
-) -> str:
-    """Fill ``changes.fe`` from the sibling frontend repo, if there is one; return its HEAD ("" without one)."""
+) -> tuple[ChangedFileSet, str]:
+    """The sibling frontend repo's changed source files and its HEAD; none and "" without a frontend."""
     if not (frontend_root and frontend_root.exists() and manifest.fe_commit_sha):
-        return ""
+        return ChangedFileSet(), ""
     fe_head = _git_rev_parse(frontend_root)
-    changes.fe = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, scan.source_predicate("fe", _is_ts_source))
+    changed = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, scan.source_predicate("fe", _is_ts_source))
     fe_dirty = set(worktree_changed_paths(frontend_root)) | {
         p.removeprefix("frontend/") for p in manifest.dirty_files if p.startswith("frontend/")
     }
     if fe_dirty:
         fe_files = {p.removeprefix("frontend/") for p in graph_files if p.startswith("frontend/")}
-        merge_worktree_changes(changes.fe, fe_dirty, scan.source_predicate("fe", _is_ts_source), frontend_root, fe_files)
-    return fe_head
+        merge_worktree_changes(changed, fe_dirty, scan.source_predicate("fe", _is_ts_source), frontend_root, fe_files)
+    return changed, fe_head
+
+
+def _too_broad(changes: _Changes, graph: KnowledgeGraph) -> Fallback | None:
+    """More than MAX_CHANGED_FILE_SHARE of the graph's files changed: a full build costs about the same."""
+    file_count = sum(1 for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
+    if file_count > 0 and changes.count / file_count > MAX_CHANGED_FILE_SHARE:
+        share = changes.count / file_count
+        return Fallback(f"{changes.count}/{file_count} files changed ({share:.0%} > {MAX_CHANGED_FILE_SHARE:.0%})")
+    return None
 
 
 def _too_far_behind(

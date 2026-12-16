@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -129,11 +128,12 @@ def write_embedding_index(text_reprs: dict[str, str], output_dir: Path, log: Cal
     log("Building embedding index...")
     try:
         build_embedding_index(text_reprs, cache_dir=output_dir).save(output_dir / "embedding_index")
-    except Exception as exc:  # noqa: BLE001 - any failure of the optional cloud step leaves a working graph
-        # As click.echo(err=True): this module does not depend on click.
-        print(f"  Warning: Embedding index skipped ({exc})", file=sys.stderr, flush=True)
-        print("  Next: fix what the warning names, or unset GCP_CREDENTIALS_JSON: BM25 and exact-name search "
-              "work without it", file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 - optional output: any backend failure is reported and the build goes on
+        import click  # the CLI's own writer: it strips colour codes off a non-terminal and handles a missing stderr
+
+        click.echo(f"  Warning: Embedding index skipped ({exc})", err=True)
+        click.echo("  Next: fix what the warning names, or unset GCP_CREDENTIALS_JSON: BM25 and exact-name search "
+                   "work without it", err=True)
         return False
     log("Embedding index saved")
     return True
