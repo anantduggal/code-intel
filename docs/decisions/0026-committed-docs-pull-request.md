@@ -1,7 +1,6 @@
 # 0026. Committed docs: an opt-in mode of the pull-request action, one branch and one pull request
 
-**Status:** Proposed (commits "fix(docs): the index keeps the commit the pages last changed at, not HEAD" and
-"feat(action): opt-in `docs: commit-pr`, regenerated docs on their own branch and one pull request"). Refines
+**Status:** Accepted: the index stamp in `c657337`, the action's `docs: commit-pr` input in `ec229bf`. Refines
 [0013](0013-generated-docs-regenerate-fully.md): it keeps "unchanged means byte-identical" true when only HEAD moves.
 
 ## Context
