@@ -1,0 +1,71 @@
+export interface GraphNode {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  /** Node kind (Function, Class, Community, ...). */
+  label: string;
+  name: string;
+  file_path?: string;
+  start_line?: number;
+  size: number;
+  color: string;
+  degree?: number;
+  isCommunity?: boolean;
+  memberCount?: number;
+  /** Region a community star belongs to (repo, or top directory in a one-repo graph). */
+  region?: string;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  type: string;
+  weight?: number;
+}
+
+export interface GraphData {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  total_nodes: number;
+}
+
+export interface CommunitySummary {
+  id: string;
+  name: string;
+  memberCount: number;
+  region: string;
+  topSymbols: string[];
+  directories: string[];
+}
+
+export type View = { kind: "galaxy" } | { kind: "community"; communityId: string; communityName?: string };
+
+export interface NodeConnection {
+  direction: "in" | "out";
+  type: string;
+  id: string;
+  name: string;
+  kind: string;
+  file_path: string;
+}
+
+export interface NodeInfo {
+  id: string;
+  name: string;
+  kind: string;
+  file_path: string;
+  start_line: number | null;
+  end_line: number | null;
+  docstring: string | null;
+  repo: string | null;
+  metadata: Record<string, unknown>;
+  communityId: string | null;
+  communityName: string | null;
+}
+
+export interface GraphTotals {
+  nodes: number;
+  edges: number;
+  communities: number;
+}

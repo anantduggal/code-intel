@@ -1,0 +1,49 @@
+# Graph explorer
+
+A 3D "galaxy" of the code graph in the browser.
+
+```bash
+code-intel build --repo .
+code-intel explore        # serves the graph on localhost and opens http://localhost:8765/explorer/
+```
+
+`code-intel serve` serves the same page at `/explorer/`, next to the MCP endpoint.
+
+The explorer reads the graph through the read-only `/api/mcp` bridge, so it sees exactly what an agent sees. It adds
+nothing to build time or to the MCP tools.
+
+## What you can do
+
+- **Galaxy.** Every community with 3+ members is a star. Its size shows the member count, its hue the region (the
+  repo, or the top directory in a one-repo graph). Lines are the calls, imports and type uses between communities.
+  The browser lays the graph out with d3-force-3d, seeded from each id, so a view looks the same every time.
+- **Fly in, members bloom.** Click a star, or its row in the left panel, to fly to it. Its card opens and its top
+  members bloom around it. Flying close to any star does the same; stars you leave are windowed out.
+- **Drill into a community.** Double-click a star, or press "Drill into community". Members stream in pages, hubs
+  first, coloured by degree: hubs burn blue-white, leaves glow ember-red. The left panel has a file tree, symbol
+  search, and kind and edge-type filters.
+- **Node detail.** Click a node. The right panel lists its callers, callees, imports, type uses and subclasses
+  (click one to jump to it, even when it is outside the view). It also shows the file and line, the docstring, the
+  community and the dead-code status. Double-click a node to pull in its 1-hop neighbours.
+- **Links.** The URL holds the view: `#/community/<id>?node=<symbol id>`. Back and forward work.
+
+## How it reads the graph
+
+- The page sends `tools/call` requests to `POST /api/mcp`. Most are `cypher` queries, which pass the same read-only
+  validator as the agent's `cypher` tool. The bridge caps each query at 1000 rows, so the page pages with `SKIP`.
+- No graph data leaves the machine, and the fonts are bundled: the page fetches nothing from third parties.
+- On django 5.1 (50k nodes, 135k edges) the galaxy loads in about 0.8 s. A community's first page takes about
+  1.2 s, each further page about 0.3 s, and a node's detail panel about 50 ms.
+
+## Building the frontend
+
+The built page is committed in `code_intel/explorer/static/`, so a pip or uv install needs no Node. To change the
+page (source in `code_intel/explorer/frontend/`: Vite, React, react-three-fiber, Tailwind):
+
+```bash
+cd code_intel/explorer/frontend
+npm ci
+npm run dev      # hot reload; proxies /api/mcp to a `code-intel serve` on localhost:8765
+npm test         # pure-logic unit tests (node --test)
+npm run build    # type-checks, then rewrites ../static
+```

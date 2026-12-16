@@ -32,6 +32,7 @@ import click
 import uvicorn
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.explorer.command import register as register_explorer
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import full_fallback, profile_build, stage
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
@@ -1306,6 +1307,8 @@ def _register_graph_commands() -> None:
 
 
 _register_graph_commands()
+# `explore` (code_intel/explorer/command.py) replaces the static-only placeholder above.
+register_explorer(cli)
 
 if __name__ == "__main__":
     cli()

@@ -1,0 +1,153 @@
+"""The 3D explorer: its built assets are committed and served at /explorer, `explore` serves them with the bridge,
+and every query shape the frontend sends (code_intel/explorer/frontend/src/hooks/useGraphData.ts) runs through the
+read-only /api/mcp cypher bridge."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from fastapi.testclient import TestClient
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.db import KuzuAdapter
+from code_intel.explorer.app import create_serve_app
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
+
+LOCAL = "http://127.0.0.1:8000"
+STATIC = Path(__file__).resolve().parents[1] / "explorer" / "static"
+
+# Mirrors of the frontend's query building blocks (keep in step with useGraphData.ts).
+STRUCTURAL = "['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES_TYPE', 'RENDERS', 'USES_HOOK', 'ROUTES_TO', 'CALLS_ENDPOINT']"
+MEMBER_OF = "[:CodeRelation {type: 'MEMBER_OF'}]"
+
+
+def _lit(value: str) -> str:
+    """Python twin of the frontend's cypherString(): a quote-safe literal the bridge's validator accepts."""
+    return " + \"'\" + ".join("'" + part.replace("\\", "\\\\") + "'" for part in value.split("'"))
+
+
+def _fn(path: str, name: str, **meta: object) -> Node:
+    return Node(id=f"{path}:{name}:Function", name=name, kind=NodeKind.FUNCTION, file_path=path, start_line=1,
+                end_line=5, metadata=dict(meta))
+
+
+@pytest.fixture()
+def db(tmp_path: Path) -> Path:
+    """Two communities (cart, orders) with calls inside and across, one dead function, one id with a quote."""
+    g = KnowledgeGraph()
+    cart = [_fn("shop/cart.py", n) for n in ("add_item", "remove_item", "cart_total", "apply_discount")]
+    orders = [_fn("shop/orders.py", n) for n in ("place_order", "cancel_order", "order_total")]
+    odd = _fn("shop/odd.py", "it's_odd", dead_status="dead", dead_reason="zero callers, no alive classification")
+    for n in [*cart, *orders, odd]:
+        g.add_node(n)
+    for idx, (label, members) in enumerate([("shop/cart", cart), ("shop/orders", [*orders, odd])]):
+        cid = f"community:{idx}:Community"
+        g.add_node(Node(id=cid, name=label, kind=NodeKind.COMMUNITY, file_path="",
+                        metadata={"top_symbols": [m.name for m in members[:2]], "directories": str(["shop"]),
+                                  "member_count": len(members)}))
+        for m in members:
+            g.add_edge(Edge(source_id=m.id, target_id=cid, type=EdgeType.MEMBER_OF, confidence=1.0, metadata={}))
+    calls = [(cart[0], cart[2]), (cart[1], cart[2]), (cart[3], cart[2]), (orders[0], cart[2]), (orders[0], orders[2]),
+             (orders[1], orders[2]), (odd, orders[2])]
+    for a, b in calls:
+        g.add_edge(Edge(source_id=a.id, target_id=b.id, type=EdgeType.CALLS, confidence=0.9, metadata={}))
+    path = tmp_path / "repo" / ".code-intel" / "graph.db"
+    path.parent.mkdir(parents=True)
+    writer = KuzuAdapter(path)
+    writer.init_db()
+    writer.bulk_load(g)
+    writer._conn.close()
+    writer._db.close()
+    return path
+
+
+def _rows(client: TestClient, query: str) -> list[dict]:
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cypher", "arguments": {"query": query}}}
+    out = client.post("/api/mcp", json=body).json()
+    assert "error" not in out, out
+    return json.loads(out["result"]["content"][0]["text"])
+
+
+def test_built_explorer_is_committed_and_complete():
+    index = STATIC / "index.html"
+    assert index.exists(), "build it: cd code_intel/explorer/frontend && npm ci && npm run build"
+    html = index.read_text()
+    assets = re.findall(r'(?:src|href)="/explorer/(assets/[^"]+)"', html)
+    assert any(a.endswith(".js") for a in assets) and any(a.endswith(".css") for a in assets)
+    for a in assets:
+        assert (STATIC / a).exists(), a
+
+
+def test_serve_mounts_the_explorer(db):
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        page = client.get("/explorer/")
+        assert page.status_code == 200 and '<div id="root">' in page.text
+        asset = re.search(r'src="(/explorer/assets/[^"]+\.js)"', page.text).group(1)
+        assert client.get(asset).status_code == 200
+
+
+def test_explorer_queries_run_through_the_read_only_bridge(db):
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        # galaxy: communities with >= 3 members, then aggregated inter-community structural edges (paged by SKIP)
+        comms = _rows(client, f"MATCH (m:CodeNode)-{MEMBER_OF}->(c:CodeNode) WITH c, count(m) AS members "
+                              "WHERE members >= 3 RETURN c.id AS id, c.name AS name, c.metadata AS metadata, members "
+                              "ORDER BY members DESC, id SKIP 0 LIMIT 1000")
+        assert [(c["name"], c["members"]) for c in comms] == [("shop/cart", 4), ("shop/orders", 4)]
+        links = _rows(client, f"MATCH (ca:CodeNode)<-{MEMBER_OF}-(a:CodeNode)-[r:CodeRelation]->(b:CodeNode)-{MEMBER_OF}->(cb:CodeNode) "
+                              f"WHERE r.type IN {STRUCTURAL} AND ca.id <> cb.id "
+                              "RETURN ca.id AS source, cb.id AS target, count(*) AS weight ORDER BY weight DESC, source, target SKIP 0 LIMIT 1000")
+        assert links == [{"source": "community:1:Community", "target": "community:0:Community", "weight": 1}]
+
+        # drill: members by structural degree, the total, and the edges touching a page
+        cid = _lit("community:0:Community")
+        members = _rows(client, f"MATCH (m:CodeNode)-{MEMBER_OF}->(c:CodeNode {{id: {cid}}}) "
+                                f"OPTIONAL MATCH (m)-[r:CodeRelation]-(:CodeNode) WHERE r.type IN {STRUCTURAL} "
+                                "WITH m, count(r) AS degree RETURN m.id AS id, m.name AS name, m.kind AS kind, "
+                                "m.file_path AS file_path, m.start_line AS start_line, degree ORDER BY degree DESC, id SKIP 0 LIMIT 300")
+        assert members[0]["name"] == "cart_total" and members[0]["degree"] == 4
+        total = _rows(client, f"MATCH (m:CodeNode)-{MEMBER_OF}->(c:CodeNode {{id: {cid}}}) RETURN count(m) AS c")
+        assert total == [{"c": 4}]
+        ids = "[" + ", ".join(_lit(m["id"]) for m in members) + "]"
+        out = _rows(client, f"MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.id IN {ids} AND r.type IN {STRUCTURAL} "
+                            "RETURN a.id AS source, b.id AS target, r.type AS type, count(*) AS weight ORDER BY source, target, type SKIP 0 LIMIT 1000")
+        assert len(out) == 3
+
+        # detail panel: callers / callees and the node's own row, for an id holding a quote
+        odd = _lit("shop/odd.py:it's_odd:Function")
+        callees = _rows(client, f"MATCH (n:CodeNode {{id: {odd}}})-[r:CodeRelation]->(m:CodeNode) WHERE r.type <> 'MEMBER_OF' "
+                                "RETURN r.type AS type, m.id AS id, m.name AS name, m.kind AS kind, m.file_path AS file_path ORDER BY type, name LIMIT 500")
+        assert [c["name"] for c in callees] == ["order_total"]
+        info = _rows(client, f"MATCH (n:CodeNode {{id: {odd}}}) OPTIONAL MATCH (n)-{MEMBER_OF}->(c:CodeNode) "
+                             "RETURN n.id AS id, n.metadata AS metadata, c.id AS cid, c.name AS cname LIMIT 1")
+        assert info[0]["cname"] == "shop/orders" and json.loads(info[0]["metadata"])["dead_status"] == "dead"
+
+        # totals (the HUD's denominators)
+        assert _rows(client, "MATCH ()-[r:CodeRelation]->() RETURN count(r) AS c") == [{"c": 15}]
+
+
+def test_quote_safe_literals_pass_the_validator_and_round_trip(db):
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        for value in ["plain", "it's", "a\\b", "''", "tail'"]:
+            assert _rows(client, f"RETURN {_lit(value)} AS s") == [{"s": value}]
+
+
+def test_explore_serves_the_explorer_with_the_bridge(db, monkeypatch):
+    from code_intel import cli
+    from code_intel.explorer import command
+
+    seen: dict = {}
+    monkeypatch.setattr(command.uvicorn, "run", lambda app, host, port, log_level: seen.update(app=app, host=host, port=port))
+    monkeypatch.setattr(command.webbrowser, "open", lambda url: seen.update(opened=url))
+    assert cli.cli.commands["explore"] is command.explore  # the placeholder in cli.py is replaced
+    result = CliRunner().invoke(cli.cli, ["explore", "--db", str(db), "--port", "8765", "--no-browser"])
+    assert result.exit_code == 0, result.output
+    assert seen["host"] == "127.0.0.1" and seen["port"] in range(8765, 8768)
+    assert f"http://localhost:{seen['port']}/explorer/" in result.output
+    assert "opened" not in seen
+    routes = {getattr(r, "path", "") for r in seen["app"].routes}
+    assert {"/api/mcp", "/explorer"} <= routes
