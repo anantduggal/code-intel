@@ -208,6 +208,10 @@ def test_message_parsing() -> None:
     assert parse_refs("Bump item #1 to the top") == []  # a bare number with no verb is not a reference
     assert is_mechanical("apply black") and is_mechanical("Fix typos in docs") and is_mechanical("add typing annotations")
     assert not is_mechanical("Format the total as currency") and not is_mechanical("Fixed #1 -- Formatted output")
+    # A Conventional Commits "style" type is mechanical, scoped or not; other types and the word alone are not.
+    assert is_mechanical("style: format ratchet over the no-op fast path") and is_mechanical("style(mcp): sort imports")
+    assert is_mechanical("style!: type ratchet") and is_mechanical("Style(tree): format with black")
+    assert not is_mechanical("fix(style): keep the theme's colours") and not is_mechanical("styles: add dark mode")
     got = reasons("Skip free items", "Coupons must not count as paid items.\n\nSigned-off-by: Dana <d@example.com>")
     assert got == ["Coupons must not count as paid items."]
 

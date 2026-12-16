@@ -212,8 +212,14 @@ def reasons(subject: str, body: str, limit: int = _MAX_REASONS) -> list[str]:
     return out
 
 
+# A Conventional Commits "style" type, with or without a scope or "!": the spec defines it as a change that does not
+# affect the meaning of the code. Subjects such as "style(mcp): sort imports ..." or "style: format ratchet over ..."
+# name no tool the keyword rule knows, so the type alone decides.
+_STYLE_TYPE = re.compile(r"^\s*style(?:\([^)]*\))?!?\s*:", re.IGNORECASE)
+
+
 def is_mechanical(subject: str) -> bool:
-    return bool(_MECHANICAL.match(subject))
+    return bool(_STYLE_TYPE.match(subject) or _MECHANICAL.match(subject))
 
 
 def _date(epoch: str) -> str:
