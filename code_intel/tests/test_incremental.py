@@ -1273,8 +1273,14 @@ class TestIncrementalTextRepresentations:
             lambda *args, **kwargs: ChangedFileSet(removed=["b.py"]),
         )
 
-        # Mock stages to pass through
-        monkeypatch.setattr("code_intel.cli.walk_repo", lambda *args, **kwargs: KnowledgeGraph())
+        # Mock stages to pass through; the walk sees the tree after b.py was removed
+        def mock_walk(*args, **kwargs):
+            walked = KnowledgeGraph()
+            for path in [f"f{i}.py" for i in range(10)] + ["a.py"]:
+                walked.add_node(_make_node(f"{path}:{path}:File", name=path, kind=NodeKind.FILE, file_path=path))
+            return walked
+
+        monkeypatch.setattr("code_intel.cli.walk_repo", mock_walk)
         monkeypatch.setattr("code_intel.cli.parse_repo", lambda g, rp, **kw: (g, SymbolTable()))
         for stage in [
             "resolve_imports", "trace_calls", "detect_entry_points",
@@ -1283,7 +1289,10 @@ class TestIncrementalTextRepresentations:
         ]:
             monkeypatch.setattr(f"code_intel.cli.{stage}", lambda *args, **kwargs: args[0])
 
-        monkeypatch.setattr("code_intel.cli.generate_text_representations", lambda *args: {})
+        monkeypatch.setattr(
+            "code_intel.cli.generate_text_representations",
+            lambda graph: {n.id: f"file {n.name}" for n in graph.iter_nodes() if n.kind == NodeKind.FILE},
+        )
         _depth_stats = {"max_depth": 0, "avg_depth": 0, "entry_point_count": 0, "has_deep_paths": False}
         monkeypatch.setattr("code_intel.cli.validate_call_depth", lambda *args: _depth_stats)
         monkeypatch.setattr(
@@ -1439,8 +1448,12 @@ class TestIncrementalTextRepresentations:
         assert "d.py:d.py:File" in updated
         assert "d.py:new_func:Function" in updated
 
-    def test_unchanged_nodes_preserved(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Unchanged nodes keep their original text_repr entries (not regenerated)."""
+    def test_text_repr_is_regenerated_from_final_graph(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The sidecar is exactly the text generated from the final graph, as in a full build.
+
+        Old text for unchanged nodes is not kept: an unchanged file's node can still change
+        (cascade files, re-detected communities), and keeping old entries served ghosts.
+        """
         import json
 
         from code_intel.cli import _try_incremental_build
@@ -1469,9 +1482,9 @@ class TestIncrementalTextRepresentations:
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
-        # Custom text for a.py that should be PRESERVED (not overwritten)
+        # Old text for a.py from a previous build: must be replaced, not kept
         existing_text_reprs = {
-            "a.py:a.py:File": "CUSTOM a.py text that should be preserved",
+            "a.py:a.py:File": "OLD a.py text from a previous build",
             "b.py:b.py:File": "file b.py",
         }
         (tmp_path / "text_representations.json").write_text(json.dumps(existing_text_reprs))
@@ -1544,7 +1557,6 @@ class TestIncrementalTextRepresentations:
         )
         assert result is True
 
-        # Verify: a.py entry preserved (not overwritten with regenerated text), b.py updated
+        # Verify: the sidecar is exactly the regenerated text (a.py's old text is gone)
         updated = json.loads((tmp_path / "text_representations.json").read_text())
-        assert updated["a.py:a.py:File"] == "CUSTOM a.py text that should be preserved"
-        assert updated["b.py:b.py:File"] == "REGENERATED b.py text"
+        assert updated == {"a.py:a.py:File": "REGENERATED a.py text", "b.py:b.py:File": "REGENERATED b.py text"}
