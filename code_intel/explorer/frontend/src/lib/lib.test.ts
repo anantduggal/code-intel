@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test; Node strips the TypeScript types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decodeHash, encodeHash } from "./hash.ts";
+import { decodeHash, encodeHash, nameFromId, overlayKey } from "./hash.ts";
 import { computeLayout, extendLayout, fibonacciShell } from "./layout.ts";
 import { lightenTowardWhite, regionsFor, stellarColor } from "./colors.ts";
 import { cypherForIds, cypherString, ID_CHUNK } from "../api/rpc.ts";
@@ -10,13 +10,46 @@ import { PATH_COLORS } from "./colors.ts";
 import type { GraphData, GraphNode, TracePath, TraceResult, TraceStep } from "./types";
 
 test("hash routing round-trips galaxy, community and selected node", () => {
-  assert.deepEqual(decodeHash(""), { view: { kind: "galaxy" }, nodeId: null });
-  assert.deepEqual(decodeHash("#/"), { view: { kind: "galaxy" }, nodeId: null });
+  assert.deepEqual(decodeHash(""), { view: { kind: "galaxy" }, nodeId: null, overlay: null });
+  assert.deepEqual(decodeHash("#/"), { view: { kind: "galaxy" }, nodeId: null, overlay: null });
   const view = { kind: "community" as const, communityId: "community:7:Community" };
   const node = "pkg/a.py:run:Function";
   const h = encodeHash(view, node);
-  assert.deepEqual(decodeHash(h), { view, nodeId: node });
+  assert.deepEqual(decodeHash(h), { view, nodeId: node, overlay: null });
   assert.equal(encodeHash({ kind: "galaxy" }), "#/");
+});
+
+test("an overlay rides in the URL: each kind round-trips, and a link reads as typed", () => {
+  const galaxy = { kind: "galaxy" as const };
+  const run = { id: "pkg/a.py:run:Function", name: "run" };
+  const save = { id: "pkg/b.py:Store.save:Method", name: "Store.save" };
+  const overlays = [
+    { kind: "dead" as const },
+    { kind: "changes" as const, ref: "origin/main...HEAD" },
+    { kind: "changes" as const, ref: "" },
+    { kind: "changes" as const, ref: "a&b=c+d #e" },
+    { kind: "path" as const, source: run, target: null, allEdges: false },
+    { kind: "path" as const, source: run, target: save, allEdges: true },
+  ];
+  for (const overlay of overlays) {
+    const h = encodeHash(galaxy, "pkg/c.py:x:Function", overlay);
+    assert.deepEqual(decodeHash(h).overlay, overlay, h);
+    assert.equal(decodeHash(h).nodeId, "pkg/c.py:x:Function");
+  }
+  // What a person (or `pr` / `review`) would write by hand.
+  assert.equal(encodeHash(galaxy, null, { kind: "changes", ref: "origin/main...HEAD" }), "#/?changes=origin/main...HEAD");
+  assert.equal(encodeHash(galaxy, null, { kind: "dead" }), "#/?dead");
+  assert.deepEqual(decodeHash("#/?changes=HEAD~3").overlay, { kind: "changes", ref: "HEAD~3" });
+  assert.deepEqual(decodeHash("#/?path=main&to=style").overlay, {
+    kind: "path",
+    source: { id: "main", name: "main" },
+    target: { id: "style", name: "style" },
+    allEdges: false,
+  });
+  // The key is what tells the page's own report from a new URL.
+  assert.equal(overlayKey(null), "");
+  assert.notEqual(overlayKey({ kind: "changes", ref: "" }), overlayKey(null));
+  assert.equal(nameFromId("pkg/b.py:Store.save:Method"), "Store.save");
 });
 
 test("an id list comes back whole: the bridge's default LIMIT (100 rows) does not cut it", async () => {
