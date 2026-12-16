@@ -69,6 +69,7 @@ nav:
   - Dead code (dead_code, code-intel dead): dead-code.md
   - The shape of an area (overview): overview.md
   - What changed lately (changes): changes.md
+  - Agent skills (setup --skills, sites): skills.md
   - Configuration: configuration.md
   - Searching with an issue or a long question: issue-search.md
   - Semantic search (local embeddings): local-embeddings.md
