@@ -66,9 +66,11 @@ class Snapshot:
         return ls[lineno - 1]
 
 
-def git(repo: Path, *args: str, check: bool = True, binary: bool = False) -> str | bytes:
+def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
+        timeout: float = 120) -> str | bytes:
     """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first."""
-    res = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False, text=not binary, timeout=120)
+    res = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False, text=not binary, input=stdin,
+                         timeout=timeout)
     if check and res.returncode != 0:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")

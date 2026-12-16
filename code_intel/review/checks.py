@@ -71,11 +71,6 @@ def class_id_of(method: Node) -> str | None:
     return f"{method.file_path}:{q.rsplit('.', 1)[0]}:{NodeKind.CLASS}"
 
 
-def test_id(node: Node) -> str:
-    """A pytest-style node id: ``tests/test_x.py::TestCls::test_m``."""
-    return f"{node.file_path}::{qual_of(node.id).replace('.', '::')}"
-
-
 @dataclass
 class Index:
     """Lookups over one snapshot's graph."""
@@ -254,13 +249,14 @@ def _external_may_define(base: str, name: str) -> bool:
     return True
 
 
-def _span(n: Node) -> tuple[int, int]:
+def span(n: Node) -> tuple[int, int]:
+    """(first line, last line) of a symbol; a symbol with no end line spans its first line."""
     a = n.start_line or 0
     return a, max(a, n.end_line or a)
 
 
 def _touches(n: Node, lines: set[int]) -> bool:
-    a, b = _span(n)
+    a, b = span(n)
     return any(a <= ln <= b for ln in lines)
 
 
@@ -343,7 +339,7 @@ class Context:
         lines = self.added_by_file.get(n.file_path, set())
         if n.start_line in lines:
             return n.start_line
-        a, b = _span(n)
+        a, b = span(n)
         inside = sorted(ln for ln in lines if a <= ln <= b)
         return inside[0] if inside else n.start_line
 
@@ -489,7 +485,7 @@ def _base_ref_line(ctx: Context, e: Edge, name: str) -> int | None:
     if src is None:
         return None
     lines = ctx.base.lines(src.file_path)
-    a, b = (1, len(lines)) if src.kind == NodeKind.FILE else _span(src)
+    a, b = (1, len(lines)) if src.kind == NodeKind.FILE else span(src)
     rx = _word(name)
     for i in range(max(a, 1), min(b, len(lines)) + 1):
         if rx.search(lines[i - 1]):
@@ -1014,60 +1010,75 @@ def _flips(fd: FileDiff, lo: int, hi: int) -> list[tuple[int, str, str]]:
 
 
 def check_hub_changes(ctx: Context) -> list[Finding]:
-    ix = ctx.hix
-    out: list[Finding] = []
-    tests_in_diff = {p for p in ctx.added_by_file if is_test_path(p)} | {p for p in ctx.removed_by_file if is_test_path(p)}
+    """A condition inverted in a function its callers rely on (``logic-flip``), else a changed hub that no test
+    reaches (``untested-hub-change``)."""
+    tests_in_diff = {p for p in (*ctx.added_by_file, *ctx.removed_by_file) if is_test_path(p)}
     by_new = ctx.diff.by_new()
+    out: list[Finding] = []
     for sid in sorted(ctx.modified_ids):
-        n = ix.symbols[sid]
-        if n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or ix.is_test(n):
+        n = ctx.hix.symbols[sid]
+        if n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or ctx.hix.is_test(n):
             continue
-        fan = ix.fan_in(sid)
-        tests = ix.tests_reaching(sid, limit=12)
-        touched_tests = [t for t in tests if t.split("::", 1)[0] in tests_in_diff]
         fd = by_new.get(n.file_path)
-        a, b = _span(n)
-        flips = _flips(fd, a, b) if fd else []
-        files = ix.caller_files(sid)
-        if flips and fan >= 2:
-            ln, old, new = flips[0]
-            conf = 0.6 if not touched_tests else 0.35
-            out.append(Finding(
-                rule="logic-flip", severity="warning" if not touched_tests else "info", confidence=conf,
-                title=f"condition inverted in `{qual_of(sid)}` ({fan} callers in {len(files)} files)",
-                message=(f"`{old}` → `{new}`. {fan} caller(s) depend on the old behaviour"
-                         + ("; no test that reaches it changed in this diff." if not touched_tests
-                            else f"; {len(touched_tests)} test(s) that reach it changed too.")),
-                path=n.file_path, line=ln, side="RIGHT", symbol=sid,
-                evidence=[Evidence(ix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "caller",
-                                   ctx.head.line(ix.file_of(e.source_id), (e.metadata or {}).get("call_line")).strip()[:160],
-                                   "RIGHT", f"{_ev_fact(e)} from {qual_of(e.source_id)}")
-                          for e in ix.callers(sid)[:6]],
-                facts={"callers": fan, "caller_files": len(files), "tests": len(tests), "tests_changed": len(touched_tests)},
-                suggestion=("Confirm the inversion is intended and add a test for the branch that changed."
-                            if not tests else "Run the tests listed; add a case for the branch that changed."),
-                tests=tests,
-            ))
-            continue
-        if fan >= ctx.hub_min and not tests:
-            # `tests` is the whole test selection (calls, fixtures, heritage, imports, names), so this fires only when
-            # none of it finds a test. Still a note, not a warning. Against per-test coverage on click 8.1.7 (199
-            # functions with a caller, 17 that no test runs), "the selection finds no test" was right for 9 of 27;
-            # reverse CALLS within 4 hops, the search used before, was right for 15 of 152. Every hub of click (14) and
-            # rich (34) is run by a test: the selection flagged none of them, reverse CALLS flagged 3 click hubs.
-            # (eval/review/untested_truth.py)
-            out.append(Finding(
-                rule="untested-hub-change", severity="info", confidence=0.4,
-                title=f"`{qual_of(sid)}` has {fan} callers in {len(files)} files and no test that code-intel can find",
-                message=(f"A change here reaches {fan} call sites, and code-intel's test selection (call paths, "
-                         "fixtures, class heritage, imports, test names) finds no test for it. A test can still run "
-                         "it in a way no static link shows: a CLI runner, dynamic dispatch, a plug-in."),
-                path=n.file_path, line=ctx.anchor_head(n), side="RIGHT", symbol=sid,
-                evidence=[Evidence(ix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "caller", "", "RIGHT",
-                                   f"{_ev_fact(e)} from {qual_of(e.source_id)}") for e in ix.callers(sid)[:6]],
-                facts={"callers": fan, "caller_files": len(files), "hub_threshold": ctx.hub_min},
-                suggestion=f"Check that a test exercises `{n.name}`; if none does, add one that calls it directly.",
-            ))
+        flips = _flips(fd, *span(n)) if fd else []
+        found = _logic_flip(ctx, n, flips[0], tests_in_diff) if flips and ctx.hix.fan_in(sid) >= 2 else _untested_hub(ctx, n)
+        if found:
+            out.append(found)
+    return out
+
+
+def _logic_flip(ctx: Context, n: Node, flip: tuple[int, str, str], tests_in_diff: set[str]) -> Finding:
+    ix, sid = ctx.hix, n.id
+    ln, old, new = flip
+    fan, files = ix.fan_in(sid), ix.caller_files(sid)
+    tests = ix.tests_reaching(sid, limit=12)
+    touched = [t for t in tests if t.split("::", 1)[0] in tests_in_diff]  # a test that reaches it changed too
+    return Finding(
+        rule="logic-flip", severity="info" if touched else "warning", confidence=0.35 if touched else 0.6,
+        title=f"condition inverted in `{qual_of(sid)}` ({fan} callers in {len(files)} files)",
+        message=(f"`{old}` → `{new}`. {fan} caller(s) depend on the old behaviour"
+                 + (f"; {len(touched)} test(s) that reach it changed too." if touched
+                    else "; no test that reaches it changed in this diff.")),
+        path=n.file_path, line=ln, side="RIGHT", symbol=sid,
+        evidence=_caller_evidence(ctx, sid, quote=True),
+        facts={"callers": fan, "caller_files": len(files), "tests": len(tests), "tests_changed": len(touched)},
+        suggestion=("Run the tests listed; add a case for the branch that changed." if tests
+                    else "Confirm the inversion is intended and add a test for the branch that changed."),
+        tests=tests,
+    )
+
+
+def _untested_hub(ctx: Context, n: Node) -> Finding | None:
+    ix, sid = ctx.hix, n.id
+    fan = ix.fan_in(sid)
+    if fan < ctx.hub_min or ix.tests_reaching(sid, limit=12):
+        return None
+    # The test selection (calls, fixtures, heritage, imports, names) found nothing. Still a note, not a warning:
+    # against per-test coverage on click 8.1.7 (199 functions with a caller, 17 that no test runs), "the selection
+    # finds no test" was right for 9 of 27; reverse CALLS within 4 hops, the search used before, for 15 of 152. Every
+    # hub of click (14) and rich (34) is run by a test: the selection flagged none of them, reverse CALLS flagged 3
+    # click hubs. (eval/review/untested_truth.py)
+    files = ix.caller_files(sid)
+    return Finding(
+        rule="untested-hub-change", severity="info", confidence=0.4,
+        title=f"`{qual_of(sid)}` has {fan} callers in {len(files)} files and no test that code-intel can find",
+        message=(f"A change here reaches {fan} call sites, and code-intel's test selection (call paths, fixtures, "
+                 "class heritage, imports, test names) finds no test for it. A test can still run it in a way no "
+                 "static link shows: a CLI runner, dynamic dispatch, a plug-in."),
+        path=n.file_path, line=ctx.anchor_head(n), side="RIGHT", symbol=sid,
+        evidence=_caller_evidence(ctx, sid, quote=False),
+        facts={"callers": fan, "caller_files": len(files), "hub_threshold": ctx.hub_min},
+        suggestion=f"Check that a test exercises `{n.name}`; if none does, add one that calls it directly.",
+    )
+
+
+def _caller_evidence(ctx: Context, sid: str, quote: bool) -> list[Evidence]:
+    """The first 6 call sites of *sid* on the head side, with the calling line when *quote*."""
+    out = []
+    for e in ctx.hix.callers(sid)[:6]:
+        path, line = ctx.hix.file_of(e.source_id), (e.metadata or {}).get("call_line")
+        snippet = ctx.head.line(path, line).strip()[:160] if quote else ""
+        out.append(Evidence(path, line, "caller", snippet, "RIGHT", f"{_ev_fact(e)} from {qual_of(e.source_id)}"))
     return out
 
 
