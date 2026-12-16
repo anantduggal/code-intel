@@ -33,6 +33,7 @@ import uvicorn
 
 from code_intel.companions.cli import companions
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.contextpack import pack
 from code_intel.explorer.command import register as register_explorer
 from code_intel.extras import has_extra
 from code_intel.freshness.delta import compute_storage_delta, storage_fingerprint
@@ -1588,6 +1589,7 @@ def _register_review_command() -> None:
 
 _register_review_command()
 register_scip(cli)  # `build --scip`: precise mode (code_intel/scip/cli.py)
+cli.add_command(pack)
 
 
 def _register_embed_commands() -> None:
