@@ -77,6 +77,7 @@ class CaseResult:
     mutation: dict[str, Any] | None = None
     diff: str = ""  # unified diff, 3 lines of context (what an LLM reviewer reads)
     context: str = ""  # pack_context(): the graph facts per changed symbol
+    extra: dict[str, Any] = field(default_factory=dict)  # what a hook adds (eval/review/describe_bench.py)
 
 
 # ── target sampling ──────────────────────────────────────────────────────────
@@ -276,7 +277,9 @@ def _unified(path: str, old: str, new: str) -> str:
     return f"diff --git a/{path} b/{path}\n" + "\n".join(body) + "\n"
 
 
-def run_seeded(repo: Path, commit: str, per_kind: int, seed: int, log=print) -> list[CaseResult]:
+def run_seeded(repo: Path, commit: str, per_kind: int, seed: int, log=print, hook=None) -> list[CaseResult]:
+    """One case per mutation. ``hook(report, mutation, base_node, new_name)`` may return a dict kept as ``extra``:
+    a second measurement on the same report (the description bench) without building the graphs again."""
     rng = random.Random(seed)
     sha = resolve_ref(repo, commit)
     results: list[CaseResult] = []
@@ -323,6 +326,8 @@ def run_seeded(repo: Path, commit: str, per_kind: int, seed: int, log=print) -> 
                                           [_slim(f) for f in fps], [_slim(f) for f in data], round(secs, 2), asdict(m),
                                           diff=_unified(n.file_path, "\n".join(base.lines(n.file_path)) + "\n", new_src),
                                           context=pack_context(rep, rep.context)))
+                if hook is not None:
+                    results[-1].extra = hook(rep, m, n, new_name)
                 log(f"  {kind:11} {'HIT ' if detected else 'MISS'} {qual_of(sid):45} {detail}  "
                     f"[{', '.join(rules) or '-'}] fp={len(fps)} {secs:.1f}s")
                 shutil.rmtree(head_root, ignore_errors=True)
@@ -330,7 +335,7 @@ def run_seeded(repo: Path, commit: str, per_kind: int, seed: int, log=print) -> 
     return results
 
 
-def run_clean(repo: Path, commit: str, count: int, log=print) -> list[CaseResult]:
+def run_clean(repo: Path, commit: str, count: int, log=print, hook=None) -> list[CaseResult]:
     revs = str(git(repo, "rev-list", "--first-parent", f"--max-count={count}", resolve_ref(repo, commit))).split()
     results = []
     cache = repo / ".code-intel" / "review-cache"
@@ -351,6 +356,8 @@ def run_clean(repo: Path, commit: str, count: int, log=print) -> list[CaseResult
         results.append(CaseResult(sha[:10], "clean", None, [], [_slim(f) for f in loud], [_slim(f) for f in data],
                                   round(secs, 2), diff=text[:200_000],
                                   context=pack_context(rep, rep.context) if rep.context is not None else ""))
+        if hook is not None:
+            results[-1].extra = hook(rep, sha)
         log(f"  clean {sha[:10]} errors={sum(f['severity'] == 'error' for f in loud)} "
             f"warnings={sum(f['severity'] == 'warning' for f in loud)} {secs:.1f}s")
     return results

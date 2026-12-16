@@ -32,6 +32,8 @@ def attach(
     spec: str | None,
     *,
     cache: bool = True,
+    description: str | None = None,
+    description_source: str = "",
     log: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Run the graph checks on *spec* (a range, as :func:`code_intel.review.engine.parse_range` reads it) and add
@@ -47,6 +49,14 @@ def attach(
         report["findings"] = []
         report["checks"] = {"schema": SCHEMA, "error": f"{type(exc).__name__}: {exc}"}
         return report
+    if description and description.strip():
+        # the description is checked against the same two snapshots, so its findings cite the same graph facts
+        from code_intel.review.describe import check_description, parse
+        from code_intel.review.engine import _merge
+
+        desc = parse(description, description_source or "description")
+        rep.findings = _merge(rep.findings + check_description(rep, desc, repo=root))
+        report["description"] = desc.to_dict()
     data = rep.to_dict()
     report["findings"] = data["findings"]
     report["checks"] = {

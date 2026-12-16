@@ -38,3 +38,18 @@ context per changed symbol, so the same cases can be given to a model reviewer, 
 
 Results files keep every case: the mutation, the diff, the graph context, every finding, and the false positives,
 so a number can always be traced back to the lines behind it.
+
+## Descriptions that lie or omit (`describe_bench.py`)
+
+The same seeded edits, each reviewed once and then checked against three descriptions: **honest** (names the
+symbol and what changes for its callers; the check should stay quiet), **lie** ("Refactor: no behaviour change.",
+or "Docs only." for the unreachable helper; the check should report a contradiction) and **omit** (describes another
+symbol of the same file; the check should report the edited symbol as unmentioned). Then the last N merged commits
+are checked against their own commit messages, and every finding is listed for audit, since a real description can
+really be wrong.
+
+```bash
+taskpolicy -c background python -m eval.review.describe_bench --repo ../click --per-kind 8 --clean 30 \
+    --out eval/review/results/click-describe.json
+```
+

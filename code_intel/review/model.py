@@ -23,6 +23,13 @@ RULES: dict[str, str] = {
     "untested-hub-change": "a widely used symbol changed and no test reaches it",
     "logic-flip": "a condition was inverted in a symbol with callers",
     "new-dead-code": "new or changed code that nothing reaches",
+    "description-contradiction": "a claim of the description (no behaviour change, non-breaking, docs/tests only, "
+                                 "does not change X) that the diff and the graph contradict",
+    "description-unclaimed-change": "a change with callers outside the diff, public reach or hub fan-in that the "
+                                    "description never names",
+    "description-claim-unmet": "a rename or removal the description announces but the diff does not carry out",
+    "description-tests": "tests the description claims that the diff does not add, or that do not reach the change",
+    "description-why": "lines this change removes were added for a stated reason the description does not address",
 }
 
 

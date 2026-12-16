@@ -64,6 +64,34 @@ language.
 If the checks cannot run (a tree git cannot read, say), the report says so in `checks.error` and is otherwise
 unchanged.
 
+## Description vs diff
+
+A reviewer reads the description first and the diff through it, so a wrong description does harm. "Refactor, no
+behaviour change" makes a reviewer skim a diff that may break nine callers. The checks read the claims in the
+description and check each one against the diff and both graphs:
+
+| Rule | Fires when |
+|------|------------|
+| `description-contradiction` | the description says "no behaviour change", "refactor", "non-breaking", "docs only", "tests only" or "does not change X", and the graph checks or the syntax trees say otherwise (error when a call now fails) |
+| `description-unclaimed-change` | a change with callers outside the diff, public reach or hub fan-in is never named, by symbol, class, file or module (a warning when that change also has a graph finding) |
+| `description-claim-unmet` | "rename A to B" or "remove X", and the diff does not do it |
+| `description-tests` | "adds tests" with no test file in the diff; a named test that does not exist, or that reaches none of the changed code |
+| `description-why` | lines this change removes were added by a commit that gave a reason (a fix, a workaround, `#123`), and the description does not address it (from `git blame` on the base) |
+
+Each finding quotes the sentence it comes from. Claims are read with patterns, not a model, so a reader can see why
+a finding fired. Fenced code, HTML comments (an unfilled template) and quoted replies are ignored. A conventional-commit
+title (`refactor:`, `docs:`, `test:`) counts as a weaker claim. The coverage side is lenient on purpose: any word
+of the text that equals a symbol's name, its class or its file stem counts as naming it.
+
+Where the description comes from:
+- `code-intel pr`: the pull request's title and body, from the GitHub event; without an event, the commit messages
+  of the range.
+- `code-intel review --description FILE` (or `-` for stdin), or, with `--committed`, the commit messages of the
+  branch.
+- Uncommitted work has no description, so plain `code-intel review` skips these checks.
+
+The JSON report lists the claims it read under `description`.
+
 ## How well it works
 
 `eval/review/` measures the checks on public repositories in two ways:
@@ -71,4 +99,13 @@ unchanged.
   an inverted condition, an unreachable helper) and counts how many the checks catch;
 - it counts the false alarms on the last 30 merged commits.
 
+`eval/review/describe_bench.py` checks the same seeded edits against an honest description, a lying one ("no
+behaviour change") and one that omits the edit, and checks the last merged commits against their own messages.
 The method and commands are in `eval/review/README.md`.
+
+## Why it works this way
+
+- [0030](decisions/0030-review-on-two-snapshots.md): the review compares two in-memory snapshots through an exact
+  line map, and binds calls with the language's rules instead of counting arguments.
+- [0031](decisions/0031-description-claims-by-pattern.md): the description is read with patterns, strict on
+  contradictions and lenient on omissions.

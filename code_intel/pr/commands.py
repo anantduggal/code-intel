@@ -128,9 +128,13 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
         click.echo(f"Error: {exc}\n(fetch both commits: actions/checkout with fetch-depth: 0)", err=True)
         sys.exit(1)
     if checks:
+        from code_intel.review.describe import from_commits, from_event
         from code_intel.review.findings import attach
 
-        attach(report, repo, f"{base}...{head}")
+        text = from_event(event_path) if event_path and Path(event_path).exists() else ""
+        source = "pull request" if text else "commit messages"
+        text = text or from_commits(repo, _git(repo, "merge-base", base, head) or base, head)
+        attach(report, repo, f"{base}...{head}", description=text, description_source=source)
     built = _graph_sha(db)
     if built and head_sha and built != head_sha and not as_json:
         click.echo(f"Warning: the graph was built at {built[:8]}, not the head {head_sha[:8]}.", err=True)
@@ -220,11 +224,14 @@ def _print_review_plan(report: dict[str, Any], diffs: Any) -> None:
 @click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
 @click.option("--fail-on", "fail_on", multiple=True, type=click.Choice(FAIL_ON), help="Exit 1 when the report has these")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@click.option("--description", default=None, metavar="FILE",
+              help="Pull-request description to check against the diff ('-' reads stdin; default with --committed: "
+                   "the commit messages)")
 @click.option("--checks/--no-checks", default=True, show_default=True,
               help="Also run the graph checks on both sides of the diff: broken calls, removed-but-used symbols, "
                    "API breaks, override drift, flipped conditions, new dead code (docs/review.md)")
 def prepush(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown: bool, limit: int, depth: int,
-            fail_on: tuple[str, ...], as_json: bool, checks: bool) -> None:
+            fail_on: tuple[str, ...], as_json: bool, checks: bool, description: str | None) -> None:
     """Before you push: this branch against main, as the pull-request comment will show it.
 
     Diffs the merge base of BASE and this branch against the working tree (or HEAD with --committed). Use it as a
@@ -249,9 +256,17 @@ def prepush(base: str | None, db: str, repo: str, uncommitted: bool, as_markdown
         sys.exit(1)
     report["spec"] = f"{base}...HEAD" + (" + working tree" if uncommitted else "")
     if checks:
+        from code_intel.review.describe import from_commits
         from code_intel.review.findings import attach
 
-        attach(report, repo, spec)  # same range: merge base vs the working tree, or merge base..HEAD
+        # The description to check: --description, else (committed range only) the commit messages. Uncommitted
+        # work has no description yet, and checking it against old commit messages would flag every new edit.
+        text, source = "", ""
+        if description:
+            text, source = click.open_file(description).read(), description
+        elif not uncommitted:
+            text, source = from_commits(repo, merge_base, "HEAD"), "commit messages"
+        attach(report, repo, spec, description=text, description_source=source)  # same range as the report
     if as_json:
         click.echo(json.dumps(report, indent=2, default=str))
     elif as_markdown:

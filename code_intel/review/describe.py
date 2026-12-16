@@ -1,0 +1,514 @@
+"""Description vs diff: does the pull request say what it does, and does the code agree with what it says?
+
+A reviewer reads the description first and the diff through it. A description that says "refactor, no behaviour
+change" makes a reviewer skim; if the diff also breaks nine callers, the description has done harm. This module
+reads the claims in a pull request's title and body (or the range's commit messages) and checks each one against the
+diff and both graphs:
+
+- ``description-contradiction``: a claim the change contradicts. "No behaviour change" / "non-breaking" vs broken
+  calls, public API breaks, removed-but-used symbols, flipped conditions; "docs only" / "tests only" vs code whose
+  syntax tree changed; "does not change X" vs a change to X.
+- ``description-unclaimed-change``: a change with consequences (callers outside the diff, a public symbol, a hub)
+  that the description never names. A warning when that change also has a graph finding of its own: that is the
+  omission a reviewer most needs to hear about.
+- ``description-claim-unmet``: "rename A to B" / "remove X" where the diff does not do it.
+- ``description-tests``: "adds tests" with no test file in the diff; a named test that does not exist, or that
+  reaches none of the changed code.
+- ``description-why``: lines this change removes or rewrites were added by a commit that gave a reason (a fix, a
+  workaround, an issue number) that the description does not address (Chesterton's fence). The reason comes from
+  ``git blame`` on the base; :func:`why_of_lines` is the one place a richer why layer plugs in.
+
+Claims are extracted with patterns, not a model, so every finding quotes the sentence it comes from and a reader can
+see why it fired. Coverage ("does the description name this change?") is deliberately lenient (any word of the text
+that equals a symbol's name, its class or its file stem counts), because a false "you did not mention X" costs
+trust, while the strict side (a claim the diff contradicts) is where the errors are.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import subprocess
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from code_intel.review.checks import is_test_path, qual_of
+from code_intel.review.model import Evidence, Finding, Report
+
+# Rules whose findings mean "behaviour changes for callers". A "no behaviour change" claim next to one is false.
+BEHAVIOUR_RULES = {"broken-call", "removed-still-referenced", "public-api-break", "override-drift", "logic-flip"}
+# Rules whose findings mean "existing callers can break". A "non-breaking" claim next to one is false.
+BREAKING_RULES = {"broken-call", "removed-still-referenced", "public-api-break", "override-drift"}
+
+MAX_UNCLAIMED = 8  # beyond this the description is not a summary of the change at all; one note says so
+MAX_WHY = 5  # blame lookups are one git call each; five reasons are enough to make the point
+
+_NO_BEHAVIOUR = re.compile(
+    r"\b(no|without|zero)\s+(functional|behaviou?ral|behaviou?r|user[- ](facing|visible)|semantic|logic)\s+changes?\b"
+    r"|\bpure(ly)?\s+(a\s+)?refactor|\brefactor(ing)?[- ]only\b"
+    r"|\bbehaviou?r\s+(is\s+|stays\s+|remains\s+)?(unchanged|the\s+same|identical|preserved)\b"
+    r"|\b(should|does|do|will)\s*(not|n't)\s+change\s+(any\s+|the\s+)?behaviou?r\b",
+    re.IGNORECASE)
+_COMPAT = re.compile(
+    r"\bnon[- ]?breaking\b|\bbackwards?[- ]compatible\b|\bno\s+(public\s+)?api\s+changes?\b"
+    r"|\bno\s+breaking\s+changes?\b|\bfully\s+compatible\b|\bdoes\s*(not|n't)\s+break\b",
+    re.IGNORECASE)
+_DOCS_ONLY = re.compile(
+    r"\b(docs?|documentation|docstrings?|comments?)[- ]only\b"
+    r"|\bonly\s+(changes\s+|touches\s+|updates\s+|edits\s+)?(the\s+)?(docs|documentation|docstrings?|comments)\b",
+    re.IGNORECASE)
+_TESTS_ONLY = re.compile(r"\btests?[- ]only\b|\bonly\s+(adds\s+|changes\s+|touches\s+|updates\s+)?(the\s+)?tests\b",
+                         re.IGNORECASE)
+# Conventional-commit titles imply a scope; weaker than a sentence that says it, so lower confidence.
+_TITLE_TYPE = re.compile(r"^\s*(?P<type>refactor|style|docs|test|tests|chore)(\([^)]*\))?!?:\s", re.IGNORECASE)
+_NEGATIVE = re.compile(
+    r"\b(does|do|will|should)\s*(not|n't)\s+(change|touch|modify|affect)\s+(?P<what>[^.;]+)"
+    r"|\bno\s+changes?\s+to\s+(?P<what2>[^.;]+)"
+    r"|(?P<what3>`[^`]+`)\s+(is|are|stays?|remains?)\s+(unchanged|untouched|as\s+is)",
+    re.IGNORECASE)
+_RENAME = re.compile(r"\brenam(?:e|es|ed|ing)\s+`?(?P<a>[A-Za-z_][\w.]*)`?\s+(?:to|->|→|as|into)\s+`?(?P<b>[A-Za-z_][\w.]*)`?",
+                     re.IGNORECASE)
+_REMOVE = re.compile(r"\b(remove[sd]?|removing|delete[sd]?|deleting|drop(s|ped|ping)?)\b", re.IGNORECASE)
+_TESTS = re.compile(
+    r"\b(adds?|added|adding|new|with|includes?|included|write|wrote|written)\s+(a\s+|an\s+|unit\s+|regression\s+|more\s+|"
+    r"some\s+)?tests?\b|\btested\s+(by|in|with)\b|\bcovered\s+by\s+(a\s+)?tests?\b|\btests?\s+(added|included)\b",
+    re.IGNORECASE)
+_TEST_NAME = re.compile(r"\b(test_\w+|tests?/[\w/.-]+\.py(::\w+)?|[\w/.-]+_test\.py)\b")
+_REF = re.compile(r"(?<![\w&])#(\d{1,6})\b")
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_REASON = re.compile(r"\b(fix(es|ed)?|bug|regression|workaround|work around|race|security|cve-\d|crash|leak|deadlock|"
+                     r"edge case|compat(ibility)?|hotfix|revert|issue)\b", re.IGNORECASE)
+
+
+@dataclass
+class Claim:
+    kind: str  # no-behaviour-change | non-breaking | docs-only | tests-only | does-not-change | rename | remove | tests
+    sentence: str
+    targets: list[str] = field(default_factory=list)  # code names the claim is about
+    new_name: str = ""  # rename: the new name
+    confidence: float = 0.9
+
+
+@dataclass
+class Description:
+    text: str
+    source: str  # "pull request" | "commit messages" | a file name
+    claims: list[Claim] = field(default_factory=list)
+    words: set[str] = field(default_factory=set)  # every identifier-like word, for coverage
+    refs: set[str] = field(default_factory=set)  # issue / PR numbers it cites
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"source": self.source, "claims": [asdict(c) for c in self.claims], "refs": sorted(self.refs)}
+
+
+# ── reading a description ────────────────────────────────────────────────────
+
+
+def _clean(text: str) -> str:
+    """Drop what a description carries but does not claim: fenced code, HTML comments (unfilled PR templates), quoted
+    replies, and checkbox lists left unticked."""
+    text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(">") and not re.match(r"\s*[-*]\s+\[ \]", ln)]
+    return "\n".join(lines)
+
+
+def sentences(text: str) -> list[str]:
+    out: list[str] = []
+    for line in _clean(text).splitlines():
+        line = re.sub(r"^\s*([-*+]|\d+[.)])\s+", "", line).strip()
+        if line:
+            out += [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z`])", line) if s.strip()]
+    return out
+
+
+def mentions(sentence: str) -> list[str]:
+    """Code names in a sentence: backticked spans first, then words shaped like code (``a_b``, ``a.b``, ``aB``,
+    ``f()``). Plain English words are not claims about code."""
+    out = [m.strip("()") for m in re.findall(r"`([^`]+)`", sentence)]
+    bare = re.sub(r"`[^`]*`", " ", sentence)
+    for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(\(\))?", bare):
+        w, call = m.group(1), m.group(2)
+        if call or "_" in w.strip("_") or "." in w or re.search(r"[a-z][A-Z]", w):
+            out.append(w)
+    return [o for o in dict.fromkeys(out) if re.fullmatch(r"[\w./:-]+", o)]
+
+
+def parse(text: str, source: str) -> Description:
+    d = Description(text=text, source=source, words=set(_WORD.findall(_clean(text))), refs=set(_REF.findall(text)))
+    for w in list(d.words):
+        d.words.update(w.split("."))
+    first = text.strip().splitlines()[0] if text.strip() else ""
+    t = _TITLE_TYPE.match(first)
+    if t:
+        kind = {"refactor": "no-behaviour-change", "style": "no-behaviour-change", "docs": "docs-only",
+                "test": "tests-only", "tests": "tests-only"}.get(t.group("type").lower())
+        if kind:
+            d.claims.append(Claim(kind, first.strip(), confidence=0.6))
+    for s in sentences(text):
+        if _NO_BEHAVIOUR.search(s):
+            d.claims.append(Claim("no-behaviour-change", s))
+        if _COMPAT.search(s):
+            d.claims.append(Claim("non-breaking", s))
+        if _DOCS_ONLY.search(s):
+            d.claims.append(Claim("docs-only", s))
+        if _TESTS_ONLY.search(s):
+            d.claims.append(Claim("tests-only", s))
+        for m in _NEGATIVE.finditer(s):
+            what = m.group("what") or m.group("what2") or m.group("what3") or ""
+            targets = mentions(what)
+            if targets and not _NO_BEHAVIOUR.search(s):
+                d.claims.append(Claim("does-not-change", s, targets))
+        for m in _RENAME.finditer(s):
+            d.claims.append(Claim("rename", s, [m.group("a")], new_name=m.group("b")))
+        if _REMOVE.search(s) and not _RENAME.search(s):
+            targets = mentions(s)
+            if targets:
+                d.claims.append(Claim("remove", s, targets, confidence=0.7))
+        if _TESTS.search(s) or _TEST_NAME.search(s):
+            d.claims.append(Claim("tests", s, [m.group(1) for m in _TEST_NAME.finditer(s)]))
+    return d
+
+
+def from_event(path: str | Path) -> str:
+    """Title and body of the pull request in a GitHub event payload ("" if it has none)."""
+    try:
+        pr = json.loads(Path(path).read_text()).get("pull_request") or {}
+    except (OSError, ValueError):
+        return ""
+    return "\n\n".join(x for x in (pr.get("title") or "", pr.get("body") or "") if x)
+
+
+def from_commits(repo: str | Path, base: str, head: str) -> str:
+    """The commit messages of ``base..head`` (oldest first): the description of a change with no pull request."""
+    try:
+        proc = subprocess.run(["git", "log", "--reverse", "--format=%B%x00", "--end-of-options", f"{base}..{head}"],
+                              cwd=repo, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return "\n\n".join(m.strip() for m in proc.stdout.split("\0") if m.strip()) if proc.returncode == 0 else ""
+
+
+# ── the why of touched lines ────────────────────────────────────────────────
+
+
+@dataclass
+class Reason:
+    sha: str
+    subject: str
+    refs: list[str]
+    lines: list[int]
+
+
+def why_of_lines(repo: str | Path, sha: str, path: str, lines: list[int]) -> list[Reason]:
+    """Which commits added these lines of *path* at *sha*, with their subjects and the issues they cite.
+
+    ``git blame`` on the base side, one call per contiguous block. This is the hook for a richer why layer (commit
+    bodies, PR discussions, linked issues): it takes the same arguments and returns the same records."""
+    if not lines:
+        return []
+    blocks: list[tuple[int, int]] = []
+    for ln in sorted(set(lines)):
+        if blocks and ln == blocks[-1][1] + 1:
+            blocks[-1] = (blocks[-1][0], ln)
+        else:
+            blocks.append((ln, ln))
+    by_sha: dict[str, list[int]] = {}
+    for a, b in blocks[:20]:
+        try:
+            proc = subprocess.run(["git", "blame", "--porcelain", "-L", f"{a},{b}", sha, "--", path], cwd=repo,
+                                  capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)", proc.stdout, re.MULTILINE):
+            by_sha.setdefault(m.group(1), []).append(int(m.group(2)))
+    out = []
+    for c, lns in by_sha.items():
+        try:
+            msg = subprocess.run(["git", "show", "-s", "--format=%s%x00%b", c], cwd=repo, capture_output=True,
+                                 text=True, timeout=30, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        subject, _, body = msg.partition("\0")
+        out.append(Reason(c, subject.strip(), sorted(set(_REF.findall(subject + " " + body))), sorted(lns)))
+    return out
+
+
+# ── checks ───────────────────────────────────────────────────────────────────
+
+
+def _quote(c: Claim) -> Evidence:
+    # The sentence goes in the note, not the snippet: every renderer shows the note (the GitHub review comment shows
+    # only the note), and a description finding without its sentence does not say why it fired.
+    return Evidence("(description)", None, f"the description says: \u201c{c.sentence[:200]}\u201d", "", "RIGHT",
+                    "description", True)
+
+
+def _covered(d: Description, ctx, sid: str) -> bool:
+    """Does the description name this symbol, its class, its file or its module? (lenient on purpose)."""
+    node = ctx.hix.symbols.get(sid) or ctx.bix.symbols.get(sid)
+    if node is None:
+        return True
+    qual = qual_of(sid)
+    stem = Path(node.file_path).stem
+    names = {node.name, qual, *qual.split("."), stem, node.file_path, Path(node.file_path).name}
+    module = node.file_path.removesuffix(".py").replace("/", ".")
+    return bool(names & d.words) or any(module.endswith(w) and "." in w for w in d.words)
+
+
+def _resolve(ctx, name: str) -> list[str]:
+    """Graph ids (base or head) whose name, qualified name or file a description's code name refers to."""
+    leaf = name.rsplit(".", 1)[-1].removesuffix(".py")
+    out = []
+    for ix in (ctx.hix, ctx.bix):
+        for n in ix.by_name.get(leaf, []):
+            sid = n.id
+            q = qual_of(sid)
+            # `total`, `Cart.total` and `shop.pricing.Cart.total` all name Cart.total; `xtotal` does not
+            if name in (leaf, q) or q.endswith("." + name) or name.endswith("." + q):
+                out.append(sid)
+    return list(dict.fromkeys(out))
+
+
+def _ast_changed(ctx, path: str) -> bool:
+    """Did the code of *path* change, docstrings and comments aside? Python: compare syntax trees without
+    docstrings. Other files: any added or removed line that is not blank or a comment."""
+    if path.endswith(".py"):
+        trees = []
+        for snap in (ctx.base, ctx.head):
+            src = "\n".join(snap.lines(path))
+            try:
+                tree = ast.parse(src)
+            except SyntaxError:
+                return True
+            for n in ast.walk(tree):
+                body = getattr(n, "body", None)
+                if (isinstance(body, list) and body and isinstance(body[0], ast.Expr)
+                        and isinstance(getattr(body[0], "value", None), ast.Constant)
+                        and isinstance(body[0].value.value, str)):
+                    n.body = body[1:] or [ast.Pass()]
+            trees.append(ast.dump(tree, include_attributes=False))
+        return trees[0] != trees[1]
+    texts = [ctx.head.line(path, ln) for ln in ctx.added_by_file.get(path, ())]
+    texts += [ctx.base.line(path, ln) for ln in ctx.removed_by_file.get(path, ())]
+    return any(t.strip() and not re.match(r"\s*(#|//|/\*|\*|--|<!--)", t) for t in texts)
+
+
+_DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc")
+
+
+def check_description(report: Report, d: Description, repo: str | Path | None = None) -> list[Finding]:
+    ctx = report.context
+    if ctx is None:
+        return []
+    out: list[Finding] = []
+    graph = [f for f in report.findings if f.source == "graph"]
+    changed = [c for c in report.changed if not is_test_path(c.path)]
+    paths = sorted(set(ctx.added_by_file) | set(ctx.removed_by_file))
+
+    # 1. contradictions
+    for c in d.claims:
+        if c.kind in ("no-behaviour-change", "non-breaking"):
+            rules = BEHAVIOUR_RULES if c.kind == "no-behaviour-change" else BREAKING_RULES
+            against = [f for f in graph if f.rule in rules and f.severity in ("error", "warning")]
+            if against:
+                worst = "error" if any(f.severity == "error" for f in against) else "warning"
+                what = "no behaviour change" if c.kind == "no-behaviour-change" else "nothing breaks"
+                out.append(Finding(
+                    rule="description-contradiction", severity=worst, confidence=0.9 * c.confidence + 0.05,
+                    title=f"The description says {what}, but {len(against)} graph finding(s) say otherwise",
+                    message="; ".join(f"`{f.rule}`: {f.title}" for f in against[:3])
+                            + ("" if len(against) <= 3 else f"; and {len(against) - 3} more"),
+                    path=against[0].path, line=against[0].line, side=against[0].side, symbol=against[0].symbol,
+                    evidence=[_quote(c)] + [Evidence(f.path, f.line, f"{f.rule}: {f.title}", "", f.side, f.rule, True)
+                                            for f in against[:6]],
+                    suggestion="Correct the description (say what changes for callers), or change the code back.",
+                    facts={"claim": c.kind},
+                ))
+        elif c.kind in ("docs-only", "tests-only"):
+            code = [p for p in paths if not p.endswith(_DOC_SUFFIXES)
+                    and (c.kind == "docs-only" or not is_test_path(p)) and _ast_changed(ctx, p)]
+            if code:
+                scope = "documentation" if c.kind == "docs-only" else "tests"
+                out.append(Finding(
+                    rule="description-contradiction", severity="warning", confidence=0.85 * c.confidence + 0.1,
+                    title=f"The description says it changes only {scope}, but code changed in {len(code)} file(s)",
+                    message="Files whose code (not just docstrings or comments) changed: " + ", ".join(code[:5]),
+                    path=code[0], line=None, symbol="",
+                    evidence=[_quote(c)] + [Evidence(p, None, "code changed (syntax tree differs)", "", "RIGHT",
+                                                     "ast", True) for p in code[:5]],
+                    suggestion="Describe the code change, or move it to its own pull request.",
+                    facts={"claim": c.kind},
+                ))
+        elif c.kind == "does-not-change":
+            for t in c.targets:
+                hit = [s for s in _resolve(ctx, t) if s in ctx.modified_ids | ctx.removed_ids | ctx.added_ids
+                       or s in ctx.renamed or s in ctx.moved]
+                files = [p for p in paths if p == t or p.endswith("/" + t)]
+                if hit or files:
+                    sym = hit[0] if hit else ""
+                    node = (ctx.hix.symbols.get(sym) or ctx.bix.symbols.get(sym)) if sym else None
+                    out.append(Finding(
+                        rule="description-contradiction", severity="warning", confidence=0.85,
+                        title=f"The description says `{t}` does not change, but the diff changes it",
+                        message="", path=node.file_path if node else files[0],
+                        line=(ctx.anchor_head(node) if node and sym in ctx.hix.symbols else None), symbol=sym,
+                        evidence=[_quote(c)], suggestion="Correct the description or revert that change.",
+                        facts={"claim": c.kind, "target": t},
+                    ))
+
+    # 2. claims the diff does not carry out
+    for c in d.claims:
+        if c.kind == "rename":
+            old, new = c.targets[0], c.new_name
+            renamed_ok = any(qual_of(b).rsplit(".", 1)[-1] == old.rsplit(".", 1)[-1]
+                             and qual_of(h).rsplit(".", 1)[-1] == new.rsplit(".", 1)[-1] for b, h in ctx.renamed.items())
+            still = [s for s in _resolve(ctx, old) if s in ctx.hix.symbols]
+            added = [s for s in _resolve(ctx, new) if s in ctx.hix.symbols]
+            if not renamed_ok and (still or not added):
+                out.append(Finding(
+                    rule="description-claim-unmet", severity="warning", confidence=0.75,
+                    title=f"The description says `{old}` is renamed to `{new}`, but "
+                          + (f"`{old}` still exists" if still else f"there is no `{new}`"),
+                    message="", path=(ctx.hix.symbols[still[0]].file_path if still else paths[0] if paths else ""),
+                    line=(ctx.hix.symbols[still[0]].start_line if still else None), symbol=still[0] if still else "",
+                    evidence=[_quote(c)], suggestion="Finish the rename, or correct the description.",
+                    facts={"claim": "rename", "old": old, "new": new},
+                ))
+        elif c.kind == "remove":
+            for t in c.targets:
+                ids = _resolve(ctx, t)
+                if not ids:
+                    continue  # not a symbol of this repository (a dependency, an option name, a file)
+                kept = [s for s in ids if s in ctx.hix.symbols and s not in ctx.modified_ids]
+                gone = [s for s in ids if s in ctx.removed_ids or s in ctx.renamed or s in ctx.moved]
+                if kept and not gone:
+                    n = ctx.hix.symbols[kept[0]]
+                    out.append(Finding(
+                        rule="description-claim-unmet", severity="warning", confidence=0.6,
+                        title=f"The description says `{t}` is removed, but it is still there, unchanged",
+                        message="", path=n.file_path, line=n.start_line, symbol=kept[0],
+                        evidence=[_quote(c)], suggestion="Remove it, or correct the description.",
+                        facts={"claim": "remove", "target": t},
+                    ))
+
+    # 3. tests
+    test_files_changed = [p for p in paths if is_test_path(p)]
+    reaching = set(report.tests_to_run)
+    for c in d.claims:
+        if c.kind != "tests":
+            continue
+        if not c.targets and not test_files_changed:
+            out.append(Finding(
+                rule="description-tests", severity="warning", confidence=0.7,
+                title="The description says tests were added, but the diff changes no test file",
+                message="", path=paths[0] if paths else "", line=None,
+                evidence=[_quote(c)], suggestion="Add the tests, or correct the description.",
+                facts={"claim": "tests"},
+            ))
+        for t in c.targets:
+            leaf = t.rsplit("::", 1)[-1]
+            in_head = (any(p == t or p.endswith("/" + t) for p in ctx.head.files) if t.endswith(".py")
+                       else any(ctx.hix.is_test(n) for n in ctx.hix.by_name.get(leaf, [])))
+            if not in_head:
+                out.append(Finding(
+                    rule="description-tests", severity="warning", confidence=0.75,
+                    title=f"The description names the test `{t}`, which is not in the repository after this change",
+                    message="", path=paths[0] if paths else "", line=None, evidence=[_quote(c)],
+                    suggestion="Add the test, or name the test that covers the change.", facts={"test": t},
+                ))
+            elif reaching and not any(leaf in r or r.startswith(t) for r in reaching) and not t.endswith(".py"):
+                out.append(Finding(
+                    rule="description-tests", severity="info", confidence=0.5,
+                    title=f"The test `{t}` that the description names does not reach the changed code in the graph",
+                    message="Within 4 call hops, the graph finds no path from it to a changed symbol. It may test the "
+                            "change indirectly (fixtures, subprocess, dynamic dispatch).",
+                    path=paths[0] if paths else "", line=None, evidence=[_quote(c)], facts={"test": t},
+                ))
+
+    # 4. unclaimed changes with consequences
+    findings_by_sym: dict[str, list[Finding]] = {}
+    for f in graph:
+        findings_by_sym.setdefault(f.symbol, []).append(f)
+    if d.text.strip():
+        candidates = []
+        for s in changed:
+            loud = [f for f in findings_by_sym.get(s.id, []) if f.severity in ("error", "warning")]
+            if not (loud or s.public or s.hub or s.callers_outside_diff):
+                continue
+            if _covered(d, ctx, s.id):
+                continue
+            candidates.append((0 if loud else 1, -(s.callers or 0), s, loud))
+        candidates.sort(key=lambda x: (x[0], x[1], x[2].path))
+        for _, _, s, loud in candidates[:MAX_UNCLAIMED]:
+            what = {"added": "adds", "removed": "removes", "modified": "modifies", "moved": "moves"}.get(s.change, "modifies")
+            facts = [f"{s.callers} caller(s), {s.callers_outside_diff} outside the diff"] if s.callers else []
+            facts += ["public"] if s.public else []
+            facts += ["hub"] if s.hub else []
+            out.append(Finding(
+                rule="description-unclaimed-change", severity="warning" if loud else "info",
+                confidence=0.8 if loud else 0.55,
+                title=f"This change {what} `{qual_of(s.id)}` ({', '.join(facts) or 'has consequences'}); "
+                      "the description does not mention it",
+                message=("It also has graph findings: " + "; ".join(f"`{f.rule}`" for f in loud)) if loud else "",
+                path=s.path, line=s.line, symbol=s.id,
+                evidence=[Evidence(s.path, s.line, f"{s.change} here", "", "LEFT" if s.change == "removed" else "RIGHT",
+                                   "diff + graph", True)],
+                suggestion="Say in the description what changes here and why, so a reviewer looks at it.",
+                facts={"callers": s.callers},
+            ))
+        if len(candidates) > MAX_UNCLAIMED:
+            out.append(Finding(
+                rule="description-unclaimed-change", severity="info", confidence=0.5,
+                title=f"{len(candidates)} changes with callers or public reach are not mentioned in the description",
+                message="The description may be describing a different change, or only part of this one.",
+                path=paths[0] if paths else "", line=None,
+            ))
+
+    # 5. why: lines removed or rewritten here were added for a reason the description does not address
+    if repo is not None:
+        out += _why(report, d, Path(repo))
+    for f in out:
+        f.source = "description"  # not a graph fact on its own: a claim checked against graph facts
+    return out
+
+
+def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
+    ctx = report.context
+    out: list[Finding] = []
+    seen: set[str] = set()
+    syms = sorted((s for s in report.changed if s.change in ("modified", "removed") and not is_test_path(s.path)),
+                  key=lambda s: -(s.callers or 0))
+    for s in syms:
+        if len(out) >= MAX_WHY:
+            break
+        node = ctx.bix.symbols.get(s.id)
+        if node is None:
+            continue
+        a, b = node.start_line or 0, node.end_line or node.start_line or 0
+        lines = sorted(ln for ln in ctx.removed_by_file.get(node.file_path, ()) if a <= ln <= b)
+        if not lines:
+            continue
+        for r in why_of_lines(repo, report.base_sha, node.file_path, lines):
+            if r.sha in seen or not (r.refs or _REASON.search(r.subject)):
+                continue
+            seen.add(r.sha)
+            if set(r.refs) & d.refs or r.sha[:7] in d.text:
+                continue  # the description already talks about that change
+            ref = f" (#{', #'.join(r.refs)})" if r.refs else ""
+            out.append(Finding(
+                rule="description-why", severity="info", confidence=0.5,
+                title=f"`{qual_of(s.id)}`: lines this change removes were added in {r.sha[:8]} "
+                      f"\"{r.subject[:80]}\"{ref}",
+                message="The description does not say why that reason no longer applies.",
+                path=node.file_path, line=r.lines[0], side="LEFT", symbol=s.id,
+                evidence=[Evidence(node.file_path, ln, "removed line", ctx.base.line(node.file_path, ln).strip()[:160],
+                                   "LEFT", f"git blame: {r.sha[:8]}", True) for ln in r.lines[:3]],
+                suggestion="Say in the description why the original reason no longer holds (or keep the lines).",
+                facts={"commit": r.sha, "refs": r.refs},
+            ))
+            if len(out) >= MAX_WHY:
+                break
+    return out

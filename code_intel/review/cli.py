@@ -25,11 +25,13 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Exit 1 when a finding of this severity (or worse) remains")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
+@click.option("--description", default=None, metavar="FILE",
+              help="Also check this pull-request description against the diff ('-' reads stdin)")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   cache: bool, out_path: Path | None, verbose: bool) -> None:
+                   cache: bool, description: str | None, out_path: Path | None, verbose: bool) -> None:
     """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
     code and untested hub changes, each with path:line evidence from the graph."""
     from code_intel.review.engine import filter_report, review
@@ -46,6 +48,12 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
+    if description:
+        from code_intel.review.describe import check_description, parse
+        from code_intel.review.engine import _merge
+
+        desc = parse(click.open_file(description).read(), description)
+        report.findings = _merge(report.findings + check_description(report, desc, repo=repo_path))
     report = filter_report(report, min_severity, max_findings)
     data = report.to_dict()
     if out_path is not None:
