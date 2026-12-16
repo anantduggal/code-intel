@@ -81,10 +81,13 @@ def test_calls_in_a_def_nested_in_a_module_level_block_are_kept(tmp_path: Path) 
                 "except ImportError:\n"
                 "    def loads(text):\n"
                 "        return parse(text)\n"
+                "\n\n"
+                'DEFAULTS = loads("{}")\n'
             )
         },
     )
-    # The fallback ``loads`` is a module function since 2026-12-16, and the call is kept, sourced from it.
+    # The fallback ``loads`` is a module function since 2026-12-16, and the call is kept, sourced from it, so
+    # ``parse`` lives as long as ``loads`` does (here it runs at import).
     calls = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == "CALLS"}
     assert ("shop/codec.py:loads:Function", "shop/codec.py:parse:Function") in calls
     assert dead_status(graph, "shop/codec.py:parse:Function") != "dead"
