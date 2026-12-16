@@ -22,7 +22,7 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult
@@ -827,6 +827,11 @@ def create_serve_app(
     static_dir = Path(__file__).parent / "static"
     if static_dir.exists():
         from starlette.staticfiles import StaticFiles
+
+        @app.get("/explorer", include_in_schema=False)
+        def explorer_slash() -> RedirectResponse:
+            # The page is mounted at /explorer/; without the slash a request fell through to the MCP app (a 404).
+            return RedirectResponse("/explorer/", status_code=307)
 
         app.mount("/explorer", StaticFiles(directory=str(static_dir), html=True), name="explorer")
 

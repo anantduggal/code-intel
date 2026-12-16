@@ -284,3 +284,11 @@ def test_changes_overlay_is_the_diff_impact_tools_answer(db, monkeypatch):
         moved = _payload(client, "changes", {"ref": "", "max_depth": 3})
     assert moved["files"] == ["shop/orders.py"] and moved["counts"] == payload["counts"]
 
+
+def test_the_explorer_answers_its_own_urls(db):
+    """No 404s of its own: /explorer redirects to the page, and the page names an icon (so no /favicon.ico request)."""
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        bare = client.get("/explorer", follow_redirects=False)
+        page = client.get("/explorer/")
+    assert bare.status_code == 307 and bare.headers["location"] == "/explorer/"
+    assert page.status_code == 200 and 'rel="icon"' in page.text
