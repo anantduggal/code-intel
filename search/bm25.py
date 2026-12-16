@@ -23,7 +23,7 @@ from typing import Any
 import bm25s
 import numpy as np
 
-from search.tokenizer import tokenize
+from search.tokenizer import TOKENIZER_VERSION, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +44,8 @@ class BM25Index:
         self.k1 = k1
         self.b = b
         self.doc_ids: list[str] = []
+        #: Tokenizer the index was built with (None: an index from before versions were recorded).
+        self.tokenizer: str | None = TOKENIZER_VERSION
         self._pending: list[list[str]] = []
         self._engine: bm25s.BM25 | None = None
         self._index_of: dict[str, int] | None = None
@@ -51,6 +53,11 @@ class BM25Index:
     @property
     def doc_count(self) -> int:
         return len(self.doc_ids)
+
+    @property
+    def needs_rebuild(self) -> bool:
+        """True when the index was built with another tokenizer than the one queries use now."""
+        return self.tokenizer != TOKENIZER_VERSION
 
     def add_document(self, doc_id: str, text: str) -> None:
         """Add a document. Call build() after all documents are added."""
@@ -119,6 +126,7 @@ class BM25Index:
             "format": _FORMAT,
             "arrays": arrays.name if self._engine is not None else None,
             "doc_ids": self.doc_ids,
+            "tokenizer": self.tokenizer,
             "k1": self.k1,
             "b": self.b,
         }
@@ -133,6 +141,7 @@ class BM25Index:
         data = json.loads(path.read_text())
         index = cls(k1=data.get("k1", 1.5), b=data.get("b", 0.75))
         index.doc_ids = list(data["doc_ids"])
+        index.tokenizer = data.get("tokenizer")
         if data.get("format") == _FORMAT:
             if data.get("arrays"):
                 index._engine = bm25s.BM25.load(str(path.with_name(data["arrays"])))

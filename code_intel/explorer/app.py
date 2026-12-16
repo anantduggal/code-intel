@@ -307,7 +307,7 @@ def register_tools(
         warning = _HYBRID_FALLBACK_WARNING if fallback else ""
 
         return warning + format_query_results(
-            results, process_groups, staleness_header,
+            results, process_groups, staleness_header + search_engine.notice,
             include_hints=include_hints, include=include,
             mode=effective_mode, fallback=fallback, scope=scope, prefiltered=search_engine.can_filter,
         )

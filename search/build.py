@@ -12,6 +12,7 @@ from code_intel.graph import KnowledgeGraph
 from search.bm25 import build_bm25_index
 from search.symbols import SYMBOLS_FILE, SymbolIndex
 from search.text_repr import generate_body_representations
+from search.tokenizer import TOKENIZER_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ def write_search_indexes(
         build_bm25(generate_body_representations(graph, source_roots)).save(output_dir / BODY_INDEX_FILE)
     manifest = {
         "format": _MANIFEST_FORMAT,
+        "tokenizer": TOKENIZER_VERSION,
         "source_roots": {prefix: str(Path(root).resolve()) for prefix, root in (source_roots or {}).items()},
     }
     (output_dir / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2))

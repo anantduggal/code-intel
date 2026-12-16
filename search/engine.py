@@ -54,6 +54,13 @@ class SearchEngine:
     _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
 
     @property
+    def notice(self) -> str:
+        """A one-line note for search output when the index should be rebuilt; empty otherwise."""
+        if self.meta.needs_rebuild or (self.body is not None and self.body.needs_rebuild):
+            return "> Note: the search index was built by an older version. Run `code-intel build` for better matches.\n\n"
+        return ""
+
+    @property
     def can_filter(self) -> bool:
         """True when filters are applied before ranking (needs the symbol index)."""
         return self.symbols is not None
