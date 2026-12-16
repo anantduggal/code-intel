@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 
 from code_intel.constants import NodeKind
 from pipeline.frameworks.base import AliveBase, AliveFunctions, BaseFrameworkPlugin
@@ -55,7 +56,7 @@ class TaskQueuePlugin(BaseFrameworkPlugin):
         ("alive_celery", r"@(periodic_task|dramatiq\.actor|actor|job)\b"),
         ("alive_signal", r"@[\w.]+\.connect\b"),
     )
-    alive_bases = {
+    alive_bases: Mapping[str, AliveBase] = {
         "Task": AliveBase("task class", frozenset({"run", "on_failure", "on_success", "on_retry", "after_return",
                                                    "before_start", "__call__"})),
     }
@@ -93,7 +94,7 @@ class ModelLibrariesPlugin(BaseFrameworkPlugin):
         ("alive_framework", r"@(marshmallow\.)?(pre_load|post_load|pre_dump|post_dump|validates_schema)\b"),
         ("alive_framework", r"@strawberry\.(type|input|interface|enum|field|mutation|subscription|federation\.\w+)\b"),
     )
-    alive_bases = {
+    alive_bases: Mapping[str, AliveBase] = {
         "ObjectType": AliveBase("GraphQL type", frozenset({"mutate"}), prefixes=("resolve_",)),
         "Mutation": AliveBase("GraphQL mutation", frozenset({"mutate"}), prefixes=("resolve_",)),
     }
@@ -153,7 +154,7 @@ class TestRunnerPlugin(BaseFrameworkPlugin):
         ("alive_test", r"@(pytest\.)?hookimpl\b"),
         ("alive_test", r"@fixture\b"),
     )
-    alive_bases = {
+    alive_bases: Mapping[str, AliveBase] = {
         b: AliveBase("test case", _UNITTEST_METHODS, prefixes=("test",))
         for b in ("TestCase", "IsolatedAsyncioTestCase", "SimpleTestCase", "TransactionTestCase",
                   "LiveServerTestCase", "StaticLiveServerTestCase", "APITestCase", "APISimpleTestCase",

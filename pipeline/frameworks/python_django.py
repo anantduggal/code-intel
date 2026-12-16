@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
@@ -92,7 +92,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
         ("alive_framework", r"@action\s*\("),
         ("alive_framework", r"@api_view\b"),
     )
-    alive_bases = {
+    alive_bases: Mapping[str, AliveBase] = {
         "Model": AliveBase(
             "model",
             frozenset({"__str__", "save", "delete", "clean", "clean_fields", "full_clean", "validate_unique",
@@ -175,8 +175,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
             elif stmt.type == "call":
                 call = pyast.as_call(stmt)
                 if call and call.func in ("urlpatterns.append", "urlpatterns.extend", "urlpatterns.insert"):
-                    for a in call.args:
-                        yield a
+                    yield from call.args
 
     def _collect(self, ctx: FrameworkCtx, fp: str, value: Any, conf: _UrlConf, prefix: str, style: str) -> None:
         idx = py_index(ctx)
@@ -337,7 +336,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
         if vs is None:
             return
         members = {m.name.rsplit(".", 1)[-1]: m for m in ctx.members(vs)}
-        actions = set(a for a in _VIEWSET_ACTIONS if a in members)
+        actions = {a for a in _VIEWSET_ACTIONS if a in members}
         anc = ctx.ancestry(vs)
         for b, acts in _VIEWSET_BASE_ACTIONS.items():
             if b in anc:

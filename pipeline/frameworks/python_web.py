@@ -10,7 +10,7 @@ is left out and flagged (``prefix_dynamic``).
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from pipeline.frameworks import pyast, routes
@@ -32,7 +32,7 @@ class RouterObj:
 class _RouterFramework(BaseFrameworkPlugin):
     """Shared machinery; subclasses set the constructor table, decorator verbs and mount call."""
 
-    ctors: dict[str, str] = {}  # constructor simple name -> "app" | "router"
+    ctors: Mapping[str, str] = {}  # constructor simple name -> "app" | "router"
     prefix_kw = "prefix"
     mount_call = ""  # "include_router" | "register_blueprint"
     mount_prefix_kw = "prefix"
@@ -224,7 +224,7 @@ def _nested_assignments(root) -> list[tuple[str, object]]:
 class FastAPIPlugin(_RouterFramework):
     id = "fastapi"
     display_name = "FastAPI"
-    ctors = {"FastAPI": "app", "APIRouter": "router"}
+    ctors: Mapping[str, str] = {"FastAPI": "app", "APIRouter": "router"}
     prefix_kw = "prefix"
     mount_call = "include_router"
     mount_prefix_kw = "prefix"
@@ -263,7 +263,7 @@ class FastAPIPlugin(_RouterFramework):
 class FlaskPlugin(_RouterFramework):
     id = "flask"
     display_name = "Flask"
-    ctors = {"Flask": "app", "Blueprint": "router", "Quart": "app"}
+    ctors: Mapping[str, str] = {"Flask": "app", "Blueprint": "router", "Quart": "app"}
     prefix_kw = "url_prefix"
     mount_call = "register_blueprint"
     mount_prefix_kw = "url_prefix"
@@ -282,7 +282,7 @@ class FlaskPlugin(_RouterFramework):
             r"|template_test|app_template_test|shell_context_processor|before_serving|after_serving)\b",
         ),
     )
-    alive_bases = {
+    alive_bases: Mapping[str, AliveBase] = {
         "MethodView": AliveBase("class-based view", frozenset({*_HTTP, "dispatch_request"})),
     }
 
