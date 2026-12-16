@@ -8,15 +8,17 @@ context prioritization, adaptive schema selection, and retry with backoff.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import anthropic
 import backoff
 
+from code_intel.extras import require
 from code_intel.synthesis.assembler import AssembledContext
 from code_intel.synthesis.prompts import (
     FULL_SCHEMA,
@@ -28,7 +30,16 @@ from code_intel.synthesis.prompts import (
     render_markdown,
 )
 
+if TYPE_CHECKING:
+    import anthropic
+
 logger = logging.getLogger(__name__)
+
+
+def _anthropic() -> Any:
+    """Import the Anthropic SDK (optional 'synthesis' extra)."""
+    return require("synthesis", "anthropic")
+
 
 # Default model for synthesis.
 DEFAULT_MODEL = "claude-sonnet-4-6"
@@ -86,7 +97,7 @@ def synthesize_feature(
         SynthesisResult with markdown output and metadata.
     """
     if client is None:
-        client = anthropic.Anthropic()
+        client = _anthropic().Anthropic()
 
     # Classify feature size and select schema
     symbol_count = len(ctx.changed_symbols)
@@ -137,13 +148,33 @@ def synthesize_feature(
     )
 
 
-@backoff.on_exception(
-    backoff.expo,
-    (anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError),
-    max_tries=3,
-    jitter=backoff.full_jitter,
-)
+@functools.cache
+def _with_retry(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap *fn* with exponential backoff on the SDK's transient errors.
+
+    Built on first use so the SDK is imported only when synthesis actually runs.
+    """
+    sdk = _anthropic()
+    return backoff.on_exception(
+        backoff.expo,
+        (sdk.RateLimitError, sdk.APIConnectionError, sdk.InternalServerError),
+        max_tries=3,
+        jitter=backoff.full_jitter,
+    )(fn)
+
+
 def _call_claude(
+    client: anthropic.Anthropic,
+    model: str,
+    system: str,
+    content: str,
+    schema: dict[str, Any],
+) -> dict[str, Any]:
+    """Call Claude API with structured output, retrying transient errors (see :func:`_call_claude_once`)."""
+    return _with_retry(_call_claude_once)(client, model, system, content, schema)
+
+
+def _call_claude_once(
     client: anthropic.Anthropic,
     model: str,
     system: str,
@@ -250,7 +281,7 @@ def synthesize_parallel(
     """
     import time
 
-    client = anthropic.Anthropic()
+    client = _anthropic().Anthropic()
     results: list[tuple[AssembledContext, SynthesisResult]] = []
     completed = 0
     failed = 0

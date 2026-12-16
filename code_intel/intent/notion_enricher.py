@@ -9,17 +9,20 @@ Uses the official notion-client SDK for API calls with retry on transient errors
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 import backoff
-from notion_client import Client as NotionClient
-from notion_client.errors import APIResponseError
-from notion_client.helpers import iterate_paginated_api
 
+from code_intel.extras import require
 from code_intel.intent.models import SOURCE_TYPE_NOTION, EnrichmentResult, EnrichmentState, IntentRecord
 from code_intel.intent.store import IntentStore
+
+if TYPE_CHECKING:
+    from notion_client import Client as NotionClient
 
 logger = logging.getLogger(__name__)
 
@@ -35,14 +38,19 @@ _MAX_CONTENT_BYTES = 2048
 # ---------------------------------------------------------------------------
 
 
-@backoff.on_exception(
-    backoff.expo,
-    APIResponseError,
-    max_tries=3,
-    jitter=backoff.full_jitter,
-)
+@functools.cache
+def _with_retry(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap *fn* with exponential backoff on Notion API errors (SDK imported on first use)."""
+    errors = require("intent", "notion_client.errors")
+    return backoff.on_exception(backoff.expo, errors.APIResponseError, max_tries=3, jitter=backoff.full_jitter)(fn)
+
+
 def _notion_search(notion: NotionClient, query: str) -> list[dict[str, Any]]:
     """Search Notion for pages matching the query title, with retry."""
+    return _with_retry(_notion_search_once)(notion, query)
+
+
+def _notion_search_once(notion: NotionClient, query: str) -> list[dict[str, Any]]:
     results = notion.search(
         query=query,
         filter={"property": "object", "value": "page"},
@@ -51,14 +59,12 @@ def _notion_search(notion: NotionClient, query: str) -> list[dict[str, Any]]:
     return results.get("results", [])
 
 
-@backoff.on_exception(
-    backoff.expo,
-    APIResponseError,
-    max_tries=3,
-    jitter=backoff.full_jitter,
-)
 def _notion_get_page(notion: NotionClient, page_id: str) -> dict[str, Any]:
     """Retrieve a Notion page by ID, with retry."""
+    return _with_retry(_notion_get_page_once)(notion, page_id)
+
+
+def _notion_get_page_once(notion: NotionClient, page_id: str) -> dict[str, Any]:
     return notion.pages.retrieve(page_id)
 
 
@@ -109,7 +115,8 @@ def _extract_notion_content(notion: NotionClient, page_id: str) -> str:
     found_paragraph = False
 
     try:
-        for block in iterate_paginated_api(notion.blocks.children.list, block_id=page_id):
+        helpers = require("intent", "notion_client.helpers")
+        for block in helpers.iterate_paginated_api(notion.blocks.children.list, block_id=page_id):
             block_type = block.get("type", "")
 
             if block_type in ("heading_1", "heading_2", "heading_3"):
@@ -168,7 +175,7 @@ def enrich_with_notion_docs(
     if not notion_token:
         raise ValueError("Notion integration token is required for enrichment")
 
-    notion = NotionClient(auth=notion_token)
+    notion = require("intent", "notion_client").Client(auth=notion_token)
 
     links = enrichment_state.enrichment_links
     if not links:

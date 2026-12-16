@@ -8,8 +8,9 @@ Usage::
 The server communicates over stdin/stdout using the MCP JSON-RPC protocol.
 Claude Desktop and other MCP clients can connect via this stdio transport.
 
-Set ``PINECONE_API_KEY`` to enable intent tools (query_intent, link_doc).
-If the key is not set, intent tools are silently skipped.
+Intent tools (query_intent, link_doc, query_feature) need the optional ``intent``
+extra (``pip install 'code-intel[intent]'``) and ``PINECONE_API_KEY``; without
+either they are skipped and the core tools still work.
 """
 
 from __future__ import annotations

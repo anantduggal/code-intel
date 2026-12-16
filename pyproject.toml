@@ -22,24 +22,34 @@ dependencies = [
     # Community detection
     "igraph>=0.11",
     "leidenalg>=0.10",
-    # Search — embeddings
-    "google-genai>=1.0",
-    # Synthesis
-    "anthropic>=0.40",
+    # Retry helper (used by the optional vendor integrations)
     "backoff>=2.0",
     # HTTP client
     "httpx>=0.24",
     # Config parsing
     "pyyaml>=6.0",
-    # Intent + feature store
-    "pinecone>=5.0",
-    "notion-client>=2.0",
 ]
 
 [project.optional-dependencies]
+# Vendor integrations are optional: the core install (build, serve, structural MCP tools,
+# BM25 search) needs none of them. See code_intel/extras.py.
+embeddings = [
+    "google-genai>=1.0",
+]
+synthesis = [
+    "anthropic>=0.40",
+]
+intent = [
+    "pinecone>=5.0",
+    "notion-client>=2.0",
+]
+all = [
+    "code-intel[embeddings,synthesis,intent]",
+]
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
+    "code-intel[all]",
 ]
 
 [project.scripts]

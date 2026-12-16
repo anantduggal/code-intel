@@ -25,6 +25,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.extras import MissingExtraError, has_module
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.staleness import check_staleness, format_staleness_header
 from code_intel.mcp.tools.context import format_context
@@ -49,7 +50,13 @@ from search.hybrid import HybridSearch, SearchResult
 logger = logging.getLogger(__name__)
 
 _MCP_NAME = "code-intel"
-_MCP_INSTRUCTIONS = (
+# Tools backed by the optional 'intent' extra (vector store); listed only when they are registered.
+_INTENT_TOOLS_TEXT = (
+    "query_intent (search developer intent: commit messages, PRs, comments), "
+    "link_doc (link design documents to code symbols), "
+    "query_feature (search feature docs), "
+)
+_MCP_INSTRUCTIONS_HEAD = (
     "Code Intelligence Graph MCP Server. "
     "Tools: query (search symbols by name/concept), "
     "context (360-degree view of a symbol's relationships), "
@@ -59,9 +66,8 @@ _MCP_INSTRUCTIONS = (
     "dead_code (find unreachable symbols), "
     "coupling (show co-change file pairs), "
     "cypher (run read-only Cypher queries), "
-    "query_intent (search developer intent: commit messages, PRs, comments), "
-    "link_doc (link design documents to code symbols), "
-    "query_feature (search feature docs), "
+)
+_MCP_INSTRUCTIONS_TAIL = (
     "list_features (browse feature catalog), "
     "feature_context (read full feature doc), "
     "feature_flag (trace a feature flag across FE+BE: gated components, behaviors, dead signals), "
@@ -78,9 +84,26 @@ _MCP_INSTRUCTIONS = (
 )
 
 
+def _mcp_instructions(intent_tools: bool = False) -> str:
+    """Server instructions listing only the tools that will be registered."""
+    return _MCP_INSTRUCTIONS_HEAD + (_INTENT_TOOLS_TEXT if intent_tools else "") + _MCP_INSTRUCTIONS_TAIL
+
+
+_MCP_INSTRUCTIONS = _mcp_instructions(intent_tools=False)
+
+
+def _intent_tools_status() -> tuple[bool, str]:
+    """Whether the vector-store tools (query_intent, link_doc, query_feature) can be registered, and why not."""
+    if not os.getenv("PINECONE_API_KEY"):
+        return False, "PINECONE_API_KEY not set"
+    if not has_module("pinecone"):
+        return False, "the optional 'intent' extra is not installed (pip install 'code-intel[intent]')"
+    return True, ""
+
+
 _HYBRID_FALLBACK_WARNING = (
-    "Warning: Hybrid unavailable (no GCP credentials) -- BM25 only. "
-    "Set GCP_CREDENTIALS_JSON for hybrid search.\n\n"
+    "Warning: Hybrid unavailable (embeddings not configured) -- BM25 only. "
+    "For hybrid search, install code-intel[embeddings] and set GCP_CREDENTIALS_JSON.\n\n"
 )
 
 _VALID_MODES = {"hybrid", "bm25", "semantic"}
@@ -100,7 +123,7 @@ def _resolve_search_mode(
 
     if mode in ("hybrid", "semantic") and not embeddings_available:
         if mode == "semantic":
-            return mode, False, "Semantic search unavailable (no GCP credentials). Use mode='hybrid' or mode='bm25'."
+            return mode, False, "Semantic search unavailable (embeddings not configured). Use mode='hybrid' or mode='bm25'."
         # hybrid -> fall back to bm25
         return "bm25", True, None
 
@@ -171,6 +194,9 @@ def register_tools(
             genai_client = _init_genai_client()
             cached_embed = make_cached_embed_query(genai_client)
             logger.info("Initialized Gemini client for hybrid search")
+        except MissingExtraError as exc:
+            logger.info("Hybrid/semantic search unavailable: %s", exc)
+            embedding_index = None
         except Exception:
             logger.warning("Failed to init Gemini client -- hybrid/semantic search unavailable", exc_info=True)
             embedding_index = None  # Can't use embeddings without client
@@ -413,9 +439,10 @@ def register_tools(
         """
         return format_cypher(adapter, query, staleness_header, include_hints=include_hints)
 
-    # -- Register intent tools (graceful degradation if Pinecone key missing) --
+    # -- Register intent tools (graceful degradation if the key or the 'intent' extra is missing) --
+    intent_tools, intent_reason = _intent_tools_status()
     pinecone_key = os.getenv("PINECONE_API_KEY")
-    if pinecone_key:
+    if intent_tools:
         try:
             from code_intel.intent.store import IntentStore
 
@@ -426,7 +453,7 @@ def register_tools(
         except Exception:
             logger.warning("Failed to initialize intent tools -- skipping", exc_info=True)
     else:
-        logger.info("PINECONE_API_KEY not set -- intent tools (query_intent, link_doc) not registered")
+        logger.info("%s -- intent tools (query_intent, link_doc, query_feature) not registered", intent_reason)
 
     # -- Register feature query tools (list + context always; query_feature needs Pinecone) --
     docs_dir = Path("docs/features")
@@ -435,7 +462,7 @@ def register_tools(
     register_feature_flag_tool(mcp, adapter, staleness_header)
     register_api_surface_tool(mcp, adapter, staleness_header)
 
-    if pinecone_key:
+    if intent_tools:
         try:
             from code_intel.synthesis.store import FeatureStore
 
@@ -523,7 +550,7 @@ def create_mcp_server(db_path: Path, verbose: bool = False) -> FastMCP:
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=False,
     )
-    mcp = FastMCP(name=_MCP_NAME, instructions=_MCP_INSTRUCTIONS, stateless_http=True, transport_security=transport_security)
+    mcp = FastMCP(name=_MCP_NAME, instructions=_mcp_instructions(intent_tools=_intent_tools_status()[0]), stateless_http=True, transport_security=transport_security)
     register_tools(mcp, adapter, repo_path=repo_path, db_path=db_path)
     return mcp
 

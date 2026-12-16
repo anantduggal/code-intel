@@ -843,7 +843,12 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     SCOPE can be a PR number (e.g. 42), a commit range (e.g. abc..def),
     or omitted when using --recent.
     """
-    # Validate ANTHROPIC_API_KEY before doing any work
+    # Validate the optional 'synthesis' extra and ANTHROPIC_API_KEY before doing any work
+    from code_intel.extras import has_extra
+
+    if not has_extra("synthesis"):
+        click.echo("Error: synthesize needs the optional 'synthesis' extra: pip install 'code-intel[synthesis]'", err=True)
+        sys.exit(1)
     if not os.getenv("ANTHROPIC_API_KEY"):
         click.echo("Error: ANTHROPIC_API_KEY not set.", err=True)
         sys.exit(1)

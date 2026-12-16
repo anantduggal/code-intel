@@ -223,7 +223,16 @@ Then point any Claude Code MCP config at the ngrok URL and everyone queries the 
 ```bash
 git clone https://github.com/anantduggal/code-intel.git
 cd code-intel
-pip install -e .
+pip install -e .            # core: build, serve, structural MCP tools, BM25 search
+```
+
+Vendor integrations are optional extras; the core install needs no account or API key:
+
+```bash
+pip install -e '.[embeddings]'   # hybrid search with Gemini embeddings (google-genai)
+pip install -e '.[synthesis]'    # `code-intel synthesize` with Claude (anthropic)
+pip install -e '.[intent]'       # intent + feature vector store (pinecone), Notion enrichment
+pip install -e '.[all]'          # everything above
 ```
 
 ### Build a graph
@@ -294,6 +303,7 @@ code-intel explore --port 8765
 ### Generate feature documentation
 
 ```bash
+pip install -e '.[synthesis]'
 export ANTHROPIC_API_KEY=sk-ant-...
 code-intel synthesize --db .code-intel/graph.db --recent
 ```
@@ -515,15 +525,15 @@ Features:
 | `click` | CLI framework | Yes |
 | `fastapi` / `uvicorn` | Explorer REST API + HTTP MCP transport | Yes |
 | `mcp[cli]` | Model Context Protocol server | Yes |
-| `anthropic` | Claude API client for synthesis | Yes |
+| `anthropic` | Claude API client for synthesis | `[synthesis]` |
 | `backoff` | Retry with exponential backoff | Yes |
 | `httpx` | HTTP client for Linear GraphQL | Yes |
 | `pyyaml` | pnpm-workspace.yaml parsing | Yes |
-| `pinecone` | Vector store for intent + feature docs | Optional* |
-| `notion-client` | Notion API for document enrichment | Optional* |
-| `google-genai` | GCP Gemini embeddings | Optional* |
+| `pinecone` | Vector store for intent + feature docs | `[intent]` |
+| `notion-client` | Notion API for document enrichment | `[intent]` |
+| `google-genai` | GCP Gemini embeddings | `[embeddings]` |
 
-\* Core install includes these; features are gated by env vars. Without keys, the system degrades gracefully to BM25-only search.
+Entries marked `[extra]` are optional extras (`pip install 'code-intel[extra]'`, or `[all]`). Without them, and without their keys, the system degrades gracefully: BM25-only search, and the vector-store tools are not registered.
 
 ## Configuration
 

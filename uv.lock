@@ -205,20 +205,16 @@ name = "code-intel"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "anthropic" },
     { name = "backoff" },
     { name = "click" },
     { name = "fastapi" },
-    { name = "google-genai" },
     { name = "httpx" },
     { name = "igraph" },
     { name = "kuzu" },
     { name = "leidenalg" },
     { name = "mcp", extra = ["cli"] },
-    { name = "notion-client" },
     { name = "numpy" },
     { name = "pandas" },
-    { name = "pinecone" },
     { name = "pyyaml" },
     { name = "starlette" },
     { name = "tree-sitter" },
@@ -228,27 +224,49 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+all = [
+    { name = "anthropic" },
+    { name = "google-genai" },
+    { name = "notion-client" },
+    { name = "pinecone" },
+]
 dev = [
+    { name = "anthropic" },
+    { name = "google-genai" },
+    { name = "notion-client" },
+    { name = "pinecone" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+]
+embeddings = [
+    { name = "google-genai" },
+]
+intent = [
+    { name = "notion-client" },
+    { name = "pinecone" },
+]
+synthesis = [
+    { name = "anthropic" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "anthropic", specifier = ">=0.40" },
+    { name = "anthropic", marker = "extra == 'synthesis'", specifier = ">=0.40" },
     { name = "backoff", specifier = ">=2.0" },
     { name = "click", specifier = ">=8.0" },
+    { name = "code-intel", extras = ["all"], marker = "extra == 'dev'" },
+    { name = "code-intel", extras = ["embeddings", "synthesis", "intent"], marker = "extra == 'all'" },
     { name = "fastapi", specifier = ">=0.100" },
-    { name = "google-genai", specifier = ">=1.0" },
+    { name = "google-genai", marker = "extra == 'embeddings'", specifier = ">=1.0" },
     { name = "httpx", specifier = ">=0.24" },
     { name = "igraph", specifier = ">=0.11" },
     { name = "kuzu", specifier = "==0.11.3" },
     { name = "leidenalg", specifier = ">=0.10" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.27,<2" },
-    { name = "notion-client", specifier = ">=2.0" },
+    { name = "notion-client", marker = "extra == 'intent'", specifier = ">=2.0" },
     { name = "numpy", specifier = ">=1.24,<2.1" },
     { name = "pandas", specifier = ">=2.0,<3.0" },
-    { name = "pinecone", specifier = ">=5.0" },
+    { name = "pinecone", marker = "extra == 'intent'", specifier = ">=5.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -258,7 +276,7 @@ requires-dist = [
     { name = "tree-sitter-typescript", specifier = ">=0.23" },
     { name = "uvicorn", specifier = ">=0.20" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["embeddings", "synthesis", "intent", "all", "dev"]
 
 [[package]]
 name = "colorama"

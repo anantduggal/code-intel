@@ -10,12 +10,14 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from google import genai
-from google.genai.types import EmbedContentConfig
-from google.oauth2 import service_account
+
+from code_intel.extras import require
+
+if TYPE_CHECKING:
+    from google import genai
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,8 @@ MAX_WORKERS = 8
 
 def _init_genai_client() -> genai.Client:
     """Initialize the Google Gemini client from environment credentials."""
+    genai = require("embeddings", "google.genai")
+    service_account = require("embeddings", "google.oauth2.service_account")
     creds_json = os.environ.get("GCP_CREDENTIALS_JSON") or os.environ.get("GOOGLE_CREDENTIALS_JSON")
     if not creds_json:
         raise ValueError(
@@ -76,11 +80,12 @@ def _embed_batch(
     total_batches: int,
 ) -> list[np.ndarray[Any, np.dtype[np.float32]]]:
     """Embed a single batch and return L2-normalized vectors."""
+    genai_types = require("embeddings", "google.genai.types")
     cleaned = [_clean_text(t) for t in batch_texts]
     response = client.models.embed_content(
         model=MODEL,
         contents=cleaned,
-        config=EmbedContentConfig(task_type=task_type, output_dimensionality=EMBEDDING_DIM),
+        config=genai_types.EmbedContentConfig(task_type=task_type, output_dimensionality=EMBEDDING_DIM),
     )
 
     results: list[np.ndarray[Any, np.dtype[np.float32]]] = []

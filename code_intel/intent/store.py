@@ -10,8 +10,7 @@ import logging
 import os
 from typing import Any
 
-from pinecone import Pinecone
-
+from code_intel.extras import require
 from code_intel.intent.models import BATCH_SIZE, PINECONE_INDEX, PINECONE_NAMESPACE, RERANKER_MODEL, IntentRecord
 
 logger = logging.getLogger(__name__)
@@ -28,7 +27,8 @@ class IntentStore:
         key = api_key or os.getenv("PINECONE_API_KEY")
         if not key:
             raise ValueError("Pinecone API key required via argument or PINECONE_API_KEY env var")
-        self._client = Pinecone(api_key=key)
+        pinecone = require("intent", "pinecone")
+        self._client = pinecone.Pinecone(api_key=key)
         self._index = self._client.Index(PINECONE_INDEX)
 
     def upsert_batch(self, records: list[IntentRecord]) -> int:
