@@ -30,6 +30,18 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from code_intel.constants import NodeKind
+from pipeline.languages.java_jdk import (
+    BOX,
+    JAVA_LANG,
+    JDK_ANY_RETURNS,
+    JDK_CONSTANTS,
+    JDK_FINAL,
+    JDK_STATIC_RETURNS,
+    JDK_STRING_RETURNS,
+    JDK_SUPERS,
+    OBJECT_METHODS,
+    UNBOX,
+)
 
 TypeKey = tuple[str, str]  # (package, "Outer.Inner")
 
@@ -45,143 +57,9 @@ _WIDENING = {"byte": frozenset({"short", "int", "long", "float", "double"}),
              "short": frozenset({"int", "long", "float", "double"}), "char": frozenset({"int", "long", "float", "double"}),
              "int": frozenset({"long", "float", "double"}), "long": frozenset({"float", "double"}),
              "float": frozenset({"double"})}
-_BOX = {"boolean": "Boolean", "byte": "Byte", "short": "Short", "char": "Character", "int": "Integer", "long": "Long",
-        "float": "Float", "double": "Double"}
-_UNBOX = {v: k for k, v in _BOX.items()}
 _ARRAY_SUPERS = frozenset({"Object", "Cloneable", "Serializable"})
-# JDK facts used only to type call arguments for overload choice (never to link): return types that hold for any
-# receiver, String's methods, the boxes' parse/valueOf and their constants
-_JDK_ANY_RETURNS = {"toString": "String", "hashCode": "int", "equals": "boolean", "getClass": "Class",
-                    "compareTo": "int", "getMessage": "String", "getSimpleName": "String", "getName": "String",
-                    "ordinal": "int", "length": "int", "size": "int", "isEmpty": "boolean", "intValue": "int",
-                    "longValue": "long", "doubleValue": "double", "floatValue": "float", "booleanValue": "boolean",
-                    "charValue": "char", "byteValue": "byte", "shortValue": "short"}
-_JDK_STRING_RETURNS = {**dict.fromkeys(("substring", "trim", "strip", "toUpperCase", "toLowerCase", "replace", "replaceAll", "concat", "repeat", "intern", "valueOf", "format", "join", "formatted"), "String"),
-                       **dict.fromkeys(("startsWith", "endsWith", "contains", "matches", "equalsIgnoreCase", "isBlank"), "boolean"),
-                       "charAt": "char", "indexOf": "int", "lastIndexOf": "int", "codePointAt": "int",
-                       "toCharArray": "char[]", "getBytes": "byte[]", "split": "String[]"}
-_JDK_STATIC_RETURNS = {(b, "valueOf"): b for b in _UNBOX} | {
-    ("Integer", "parseInt"): "int", ("Long", "parseLong"): "long", ("Double", "parseDouble"): "double",
-    ("Float", "parseFloat"): "float", ("Short", "parseShort"): "short", ("Byte", "parseByte"): "byte",
-    ("Boolean", "parseBoolean"): "boolean"}
-_JDK_CONSTANTS = {(b, c): p for b, p in (("Integer", "int"), ("Long", "long"), ("Short", "short"), ("Byte", "byte"),
-                                         ("Character", "char"), ("Double", "double"), ("Float", "float"))
-                  for c in ("MAX_VALUE", "MIN_VALUE")} | {
-    (b, c): p for b, p in (("Double", "double"), ("Float", "float"))
-    for c in ("NaN", "POSITIVE_INFINITY", "NEGATIVE_INFINITY")} | {("Boolean", "TRUE"): "Boolean",
-                                                                   ("Boolean", "FALSE"): "Boolean"}
 _BOOLEAN_OPERATORS = frozenset({"==", "!=", "<", ">", "<=", ">=", "&&", "||"})
-# final JDK classes: a parameter of one accepts that class only (and null), whatever the argument's type
-_JDK_FINAL = frozenset({"String", "Integer", "Long", "Short", "Byte", "Character", "Boolean", "Double", "Float",
-                        "Class", "StringBuilder", "StringBuffer", "UUID", "Locale", "Optional", "Duration", "Instant",
-                        "Pattern", "Matcher", "Method", "Constructor", "Field"})
-_OBJECT_METHODS = frozenset({"getClass", "hashCode", "equals", "toString", "clone", "finalize", "notify",
-                             "notifyAll", "wait"})
 
-# Direct supertypes of common JDK types. With them a JDK-typed argument is checked against an overload's parameter by
-# static typing instead of counting as unknown: on commons-lang, `Strings.CS.equals(cs1, cs2)` with CharSequence
-# arguments otherwise picks equals(String, String), and a StringBuffer argument cannot tell format(.., StringBuffer)
-# from format(.., B extends Appendable). Consulted only for names that are JDK types where they are used (see _jdk).
-_JDK_DIRECT: dict[str, tuple[str, ...]] = {
-    "Object": (), "CharSequence": (), "Comparable": (), "Serializable": (), "Appendable": (), "Cloneable": (),
-    "Iterable": (), "AutoCloseable": (), "Closeable": ("AutoCloseable",), "Flushable": (), "Readable": (),
-    "Runnable": (), "Constable": (), "ConstantDesc": (),
-    "String": ("CharSequence", "Comparable", "Serializable", "Constable", "ConstantDesc"),
-    "AbstractStringBuilder": ("Appendable", "CharSequence"),
-    "StringBuilder": ("AbstractStringBuilder", "Serializable", "Comparable"),
-    "StringBuffer": ("AbstractStringBuilder", "Serializable", "Comparable"),
-    "Number": ("Serializable",),
-    **dict.fromkeys(("Integer", "Long", "Float", "Double"), ("Number", "Comparable", "Constable", "ConstantDesc")),
-    **dict.fromkeys(("Short", "Byte"), ("Number", "Comparable", "Constable")),
-    "Character": ("Serializable", "Comparable", "Constable"), "Boolean": ("Serializable", "Comparable", "Constable"),
-    "BigInteger": ("Number", "Comparable"), "BigDecimal": ("Number", "Comparable"),
-    "AtomicInteger": ("Number",), "AtomicLong": ("Number",), "AtomicBoolean": ("Serializable",),
-    "AtomicReference": ("Serializable",),
-    "Collection": ("Iterable",), "SequencedCollection": ("Collection",), "List": ("SequencedCollection",),
-    "Set": ("Collection",), "SequencedSet": ("Set", "SequencedCollection"), "SortedSet": ("SequencedSet",),
-    "NavigableSet": ("SortedSet",), "Queue": ("Collection",), "Deque": ("Queue", "SequencedCollection"),
-    "AbstractCollection": ("Collection",), "AbstractList": ("AbstractCollection", "List"),
-    "AbstractSequentialList": ("AbstractList",), "AbstractSet": ("AbstractCollection", "Set"),
-    "ArrayList": ("AbstractList", "RandomAccess", "Cloneable", "Serializable"), "RandomAccess": (),
-    "LinkedList": ("AbstractSequentialList", "Deque", "Cloneable", "Serializable"),
-    "HashSet": ("AbstractSet", "Cloneable", "Serializable"), "LinkedHashSet": ("HashSet", "SequencedSet"),
-    "TreeSet": ("AbstractSet", "NavigableSet", "Cloneable", "Serializable"),
-    "Map": (), "SequencedMap": ("Map",), "SortedMap": ("SequencedMap",), "NavigableMap": ("SortedMap",),
-    "ConcurrentMap": ("Map",), "AbstractMap": ("Map",), "HashMap": ("AbstractMap", "Cloneable", "Serializable"),
-    "LinkedHashMap": ("HashMap", "SequencedMap"), "TreeMap": ("AbstractMap", "NavigableMap", "Cloneable", "Serializable"),
-    "ConcurrentHashMap": ("AbstractMap", "ConcurrentMap", "Serializable"),
-    "Iterator": (), "ListIterator": ("Iterator",), "Enumeration": (), "Optional": (),
-    "BaseStream": ("AutoCloseable",), "Stream": ("BaseStream",),
-    "Supplier": (), "Function": (), "BiFunction": (), "Consumer": (), "BiConsumer": (), "Predicate": (),
-    "BiPredicate": (), "UnaryOperator": ("Function",), "BinaryOperator": ("BiFunction",), "Callable": (),
-    "Comparator": (),
-    "Throwable": ("Serializable",), "Exception": ("Throwable",), "Error": ("Throwable",),
-    "RuntimeException": ("Exception",), "IllegalArgumentException": ("RuntimeException",),
-    "IllegalStateException": ("RuntimeException",), "NullPointerException": ("RuntimeException",),
-    "UnsupportedOperationException": ("RuntimeException",), "IndexOutOfBoundsException": ("RuntimeException",),
-    "ArrayIndexOutOfBoundsException": ("IndexOutOfBoundsException",),
-    "StringIndexOutOfBoundsException": ("IndexOutOfBoundsException",), "ClassCastException": ("RuntimeException",),
-    "ArithmeticException": ("RuntimeException",), "NumberFormatException": ("IllegalArgumentException",),
-    "UncheckedIOException": ("RuntimeException",), "IOException": ("Exception",),
-    "InterruptedException": ("Exception",), "ReflectiveOperationException": ("Exception",),
-    **dict.fromkeys(("ClassNotFoundException", "NoSuchMethodException", "NoSuchFieldException", "IllegalAccessException", "InstantiationException", "InvocationTargetException"), ("ReflectiveOperationException",)),
-    "ExecutionException": ("Exception",), "TimeoutException": ("Exception",),
-    "CloneNotSupportedException": ("Exception",),
-    "Class": ("Serializable", "GenericDeclaration", "Type", "AnnotatedElement", "Constable"),
-    "Type": (), "AnnotatedElement": (), "GenericDeclaration": ("AnnotatedElement",), "Member": (),
-    "AccessibleObject": ("AnnotatedElement",), "Executable": ("AccessibleObject", "Member", "GenericDeclaration"),
-    "Method": ("Executable",), "Constructor": ("Executable",), "Field": ("AccessibleObject", "Member"),
-    "ParameterizedType": ("Type",), "TypeVariable": ("Type",), "WildcardType": ("Type",),
-    "GenericArrayType": ("Type",), "Annotation": (), "Enum": ("Comparable", "Serializable", "Constable"),
-    "Date": ("Serializable", "Cloneable", "Comparable"), "Calendar": ("Serializable", "Cloneable", "Comparable"),
-    "GregorianCalendar": ("Calendar",), "TimeZone": ("Serializable", "Cloneable"), "Locale": ("Cloneable", "Serializable"),
-    "TemporalAmount": (), "TemporalAccessor": (), "TemporalAdjuster": (), "Temporal": ("TemporalAccessor",),
-    "Duration": ("TemporalAmount", "Comparable", "Serializable"),
-    "Instant": ("Temporal", "TemporalAdjuster", "Comparable", "Serializable"),
-    "Writer": ("Appendable", "Closeable", "Flushable"), "StringWriter": ("Writer",), "PrintWriter": ("Writer",),
-    "BufferedWriter": ("Writer",), "OutputStreamWriter": ("Writer",), "FileWriter": ("OutputStreamWriter",),
-    "StringReader": ("Reader",), "BufferedReader": ("Reader",), "InputStreamReader": ("Reader",),
-    "FileReader": ("InputStreamReader",), "ByteArrayInputStream": ("InputStream",),
-    "ByteArrayOutputStream": ("OutputStream",), "EOFException": ("IOException",),
-    "FileNotFoundException": ("IOException",),
-    "Reader": ("Readable", "Closeable"), "InputStream": ("Closeable",), "OutputStream": ("Closeable", "Flushable"),
-    "FilterOutputStream": ("OutputStream",), "PrintStream": ("FilterOutputStream", "Appendable"),
-    "Buffer": (), "CharBuffer": ("Buffer", "Comparable", "Appendable", "CharSequence", "Readable"),
-    "Pattern": ("Serializable",), "MatchResult": (), "Matcher": ("MatchResult",), "Charset": ("Comparable",),
-    "Thread": ("Runnable",), "Executor": (), "ExecutorService": ("Executor", "AutoCloseable"), "Future": (),
-    "ThreadFactory": (), "BitSet": ("Cloneable", "Serializable"), "UUID": ("Serializable", "Comparable"),
-}
-
-
-def _jdk_closure() -> dict[str, frozenset[str]]:
-    out: dict[str, frozenset[str]] = {}
-
-    def supers(t: str, seen: frozenset = frozenset()) -> frozenset[str]:
-        if t not in out:
-            acc = {t, "Object"}
-            for d in _JDK_DIRECT.get(t, ()):
-                if d not in seen:
-                    acc |= supers(d, seen | {t})
-            out[t] = frozenset(acc)
-        return out[t]
-
-    for t in _JDK_DIRECT:
-        supers(t)
-    return out
-
-
-JDK_SUPERS = _jdk_closure()  # JDK type -> itself and all its supertypes
-_JAVA_LANG = frozenset({"Object", "CharSequence", "Comparable", "Appendable", "Cloneable", "Iterable", "AutoCloseable",
-                        "Readable", "Runnable", "String", "AbstractStringBuilder", "StringBuilder", "StringBuffer",
-                        "Number", "Integer", "Long", "Float", "Double", "Short", "Byte", "Character", "Boolean",
-                        "Throwable", "Exception", "Error", "RuntimeException", "IllegalArgumentException",
-                        "IllegalStateException", "NullPointerException", "UnsupportedOperationException",
-                        "IndexOutOfBoundsException", "ArrayIndexOutOfBoundsException",
-                        "StringIndexOutOfBoundsException", "ClassCastException", "ArithmeticException",
-                        "NumberFormatException", "InterruptedException", "ReflectiveOperationException",
-                        "ClassNotFoundException", "NoSuchMethodException", "NoSuchFieldException",
-                        "IllegalAccessException", "InstantiationException", "CloneNotSupportedException", "Class",
-                        "Enum", "Thread", "Record"})
 
 
 def _text(node, source: bytes) -> str:
@@ -850,7 +728,7 @@ class JavaIndex:
         if a == _NULL:
             return None if p in PRIMITIVES else (1, 1)
         if a == _LAMBDA:
-            return None if p in PRIMITIVES or p in _UNBOX or p in ("String", "Object") or p.endswith("]") else (1, 0)
+            return None if p in PRIMITIVES or p in UNBOX or p in ("String", "Object") or p.endswith("]") else (1, 0)
         if a == p:
             return 1, 3
         if a == "Object" and p not in PRIMITIVES:  # only an Object parameter accepts a value typed Object
@@ -859,12 +737,12 @@ class JavaIndex:
         if ap and pp:
             return (1, 2) if p in _WIDENING.get(a, ()) else None
         if ap:  # boxing, then widening reference conversion
-            box = _BOX.get(a)
+            box = BOX.get(a)
             if p == box:
                 return 2, 2
             return (2, 1) if p in JDK_SUPERS.get(box, ()) else None
         if pp:  # unboxing, then widening primitive conversion
-            prim = _UNBOX.get(a)
+            prim = UNBOX.get(a)
             if prim is None:
                 return None
             return (2, 2) if prim == p else (2, 1) if p in _WIDENING.get(prim, ()) else None
@@ -880,7 +758,7 @@ class JavaIndex:
             return (1, c[1]) if c is not None else None
         if p == "Object":
             return 1, 1
-        if p in _JDK_FINAL and self._jdk(p, m.path) is not None:  # nothing else is ever a String, Integer, ..
+        if p in JDK_FINAL and self._jdk(p, m.path) is not None:  # nothing else is ever a String, Integer, ..
             return None
         jdk = self._jdk(a, m.path)
         if jdk is not None:  # closed world: a JDK type's supertypes are all known
@@ -930,7 +808,7 @@ class JavaIndex:
             return supers if fq.startswith(("java.", "javax.")) else None
         if self.resolve_type(name, path, None) is not None:
             return None
-        if name in _JAVA_LANG or (fs is not None and any(p.startswith("java.") for p in fs.on_demand)):
+        if name in JAVA_LANG or (fs is not None and any(p.startswith("java.") for p in fs.on_demand)):
             return supers
         return None
 
@@ -981,7 +859,7 @@ class JavaIndex:
             return None
         if kind == "qname":
             prefix, _, last = ir[1].rpartition(".")
-            const = _JDK_CONSTANTS.get((prefix, last))
+            const = JDK_CONSTANTS.get((prefix, last))
             if const is not None:
                 return const
             base, _ = self.eval(("qname", prefix) if "." in prefix else ("name", prefix), site)
@@ -999,11 +877,11 @@ class JavaIndex:
                 text = self._return_text(targets[0], ir[1], site)
                 return erase(text) if text is not None else None
             recv, name = ir[1], ir[2]
-            if recv is not None and recv[0] == "name" and (recv[1], name) in _JDK_STATIC_RETURNS:
-                return _JDK_STATIC_RETURNS[(recv[1], name)]
+            if recv is not None and recv[0] == "name" and (recv[1], name) in JDK_STATIC_RETURNS:
+                return JDK_STATIC_RETURNS[(recv[1], name)]
             if recv is not None and (recv == ("name", "String") or self.value_type(recv, site) == "String"):
-                return _JDK_STRING_RETURNS.get(name) or _JDK_ANY_RETURNS.get(name)
-            return _JDK_ANY_RETURNS.get(name)
+                return JDK_STRING_RETURNS.get(name) or JDK_ANY_RETURNS.get(name)
+            return JDK_ANY_RETURNS.get(name)
         return None
 
     def _field_text(self, key: TypeKey, name: str, site: CallSite) -> str | None:
@@ -1137,7 +1015,7 @@ class JavaIndex:
                         return found, "static_import"
             if owners:  # e.g. assertEquals from `import static org.junit.jupiter.api.Assertions.*`
                 return [], "external_static_import"
-            if name in _OBJECT_METHODS:
+            if name in OBJECT_METHODS:
                 return [], "inherited_external"
             return [], "unresolved"
         if recv == _UNKNOWN:
