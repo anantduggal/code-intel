@@ -1,7 +1,7 @@
 """CLI for the impact compiler oracle.
 
     python -m eval.oracle --repo PATH --graph PATH/.code-intel [--via graph|impact] [--targets 120] [--seed 0]
-                          [--targets-file list.json | --save-targets list.json] [--batch 0] [--out result.json]
+                          [--targets-file list.json | --save-targets list.json] [--batch 10] [--out result.json]
 
 Build the repo first (``code-intel build --repo PATH --db PATH/.code-intel/graph.db``). ``--graph`` is the
 ``graph.pickle`` or its directory; ``--via impact`` reads the Kuzu DB (``--db``, default ``<graph dir>/graph.db``)
@@ -72,7 +72,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--include-tests", action="store_true", help="also sample targets defined in test files")
     ap.add_argument("--targets-file", type=Path, help="use this fixed target list instead of sampling")
     ap.add_argument("--save-targets", type=Path, help="write the sampled target list here")
-    ap.add_argument("--batch", type=int, default=0, help="targets mutated per checker run (0 = all in one run)")
+    ap.add_argument(
+        "--batch",
+        type=int,
+        default=10,
+        help="targets mutated per checker run (default 10; 0 = all at once, faster but co-mutated targets can hide "
+        "callers whose receiver type comes from another mutated call; 1 = one at a time)",
+    )
     ap.add_argument("--rows", action="store_true", help="include per-target rows in the output")
     ap.add_argument("--out", type=Path, help="write the JSON result here (default: stdout)")
     args = ap.parse_args(argv)

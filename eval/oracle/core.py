@@ -228,7 +228,12 @@ def run_oracle(
     batch: int = 0,
     log: Callable[[str], None] = lambda _m: None,
 ) -> RunResult:
-    """Mutate targets in batches (0 = all at once), run the checker, restore, and collect truth vs prediction."""
+    """Mutate targets in batches (0 = all at once), run the checker, restore, and collect truth vs prediction.
+
+    Batching is not free: when a call to one mutated target fails, the checker may type its result as Unknown and
+    stop checking method calls on it, hiding another target's callers. Small batches (the CLI default is 10)
+    matched one-at-a-time truth on the prototype's 109 targets; one batch of all of them lost 2 of 316 pairs.
+    """
     pred_all = predicted([t.id for t in targets])
     result = RunResult()
     size = batch if batch > 0 else max(len(targets), 1)
