@@ -61,6 +61,7 @@ from pipeline.fingerprint import (
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.parser import parse_repo
+from pipeline.name_cascade import changed_definition_names, files_mentioning, graph_definition_names
 from pipeline.process_detector import detect_processes
 from pipeline.structure_sync import sync_file_structure
 from pipeline.ts_file_walker import walk_ts_repo
@@ -294,6 +295,10 @@ def _try_incremental_build(
     # Step 9: Save old graph for later diff
     old_graph = copy.deepcopy(graph)
 
+    # Definition names the previous build saw in changed files (for the name-keyed cascade).
+    old_def_names = graph_definition_names(graph, be_changed_paths)
+    tracked_py = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.endswith(".py")}
+
     # Step 10: Remove old nodes for changed+removed files
     removed_ids = graph.remove_nodes_for_files(all_changed_paths)
     removed_id_set = set(removed_ids)
@@ -301,6 +306,18 @@ def _try_incremental_build(
 
     # Step 11: Compute cascade set (D-03, D-05)
     cascade_files = _compute_cascade_set(graph, removed_id_set)
+    # Name-keyed cascade: unchanged files that mention a name whose definitions changed
+    # (an import that now resolves, a fuzzy call that is now ambiguous). Edge-keyed
+    # cascade cannot see them because they had no edge into the changed files.
+    added_or_gone = set(be_changes.added) | {p for pair in be_changes.renamed for p in pair} | be_gone_paths
+    changed_names = changed_definition_names(
+        old_def_names, repo_path, be_changed_paths - be_gone_paths, added_or_gone
+    )
+    if changed_names:
+        named = files_mentioning(repo_path, changed_names, tracked_py - be_changed_paths - cascade_files)
+        if named:
+            _log(f"Name cascade: {len(named)} files mention {len(changed_names)} changed names")
+            cascade_files |= named
     if len(cascade_files) + len(all_changed_paths) > INCREMENTAL_CASCADE_CAP:
         _log(
             f"Cascade set too large ({len(cascade_files)} + {len(all_changed_paths)} "

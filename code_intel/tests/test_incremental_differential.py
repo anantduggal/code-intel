@@ -175,12 +175,10 @@ def test_rename_ghosts(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "rename_ghosts")
 
 
-@pytest.mark.xfail(strict=True, reason="a new same-name def does not drop the stale fuzzy call (name-keyed cascade)")
 def test_stale_fuzzy_call_after_ambiguity(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "stale_fuzzy_call_after_ambiguity")
 
 
-@pytest.mark.xfail(strict=True, reason="unchanged importer of an added module is not re-resolved (name-keyed cascade)")
 def test_unchanged_importer_of_added_module(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "unchanged_importer_of_added_module")
 
