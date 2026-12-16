@@ -18,7 +18,8 @@ code-intel keeps the graph current as the code changes, without blocking the age
 - `<rev>` is `<UTC timestamp>-<commit sha12>`. The 3 newest revisions are kept, and CURRENT is never removed.
 - A build that fails publishes nothing, and the previous revision stays current.
 - A second build while one is running exits with code **3** ("another build is running"). A post-merge hook or a watcher can treat that as "already catching up".
-- Servers (`code-intel serve`, `code-intel mcp-stdio`) open the graph read-only, so builds never wait for them.
+- Servers (`code-intel serve`, and the stdio server `python -m code_intel.mcp.server`) open the graph read-only, so builds never wait for them.
+- Any code that reads a graph goes through `resolve_graph()` / `graph_dir()` (`code_intel/freshness/revisions.py`), never `Path(db).parent`.
 - Each server checks CURRENT on every request, which costs one `stat` (about 5 µs). When CURRENT has moved, the server loads the new revision and swaps it in. Requests already running finish on the revision they started with. No restart is needed.
 - A state directory from before revisions (files directly in `.code-intel/`) is read as it is, and the first build migrates it.
 
