@@ -287,6 +287,10 @@ def _extract_from_children(
             else:
                 caller_id = f"{file_path}:{func_name}:{NodeKind.FUNCTION}"
                 enclosing_class_id = None
+            if graph.get_node(caller_id) is None:
+                # e.g. a def nested in a module-level ``if``/``try`` that the parser
+                # does not extract: attribute its calls to the enclosing scope.
+                caller_id = class_node_id or file_node_id
 
             # Extract calls from function body
             body = actual.child_by_field_name("body")
@@ -321,6 +325,36 @@ def _extract_from_children(
                     class_name=full_cls_name,
                     class_node_id=cls_node_id,
                 )
+
+        else:
+            # Module-level or class-body statement (assignments, ``if __name__ ==
+            # "__main__":`` blocks, registrations, ...): calls here run at import or
+            # class-creation time, so the File or Class node is the caller.
+            _walk_scope_statement(
+                child, out, file_path, file_node_id, graph, class_name, class_node_id,
+            )
+
+
+def _walk_scope_statement(
+    node: Any,
+    out: list[RawCall],
+    file_path: str,
+    file_node_id: str,
+    graph: KnowledgeGraph,
+    class_name: str | None,
+    class_node_id: str | None,
+) -> None:
+    """Find calls in a module/class-body statement; nested definitions are handled as definitions."""
+    if node.type in ("function_definition", "class_definition", "decorated_definition"):
+        _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id)
+        return
+    if node.type == "call":
+        owner_id = class_node_id if class_name else file_node_id
+        raw = _parse_call_node(node, owner_id, file_path, None)
+        if raw is not None:
+            out.append(raw)
+    for child in node.children:
+        _walk_scope_statement(child, out, file_path, file_node_id, graph, class_name, class_node_id)
 
 
 def _walk_for_calls(
@@ -382,7 +416,7 @@ def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
     consistent fields: call_line, resolution_tier, call_type, arg_count,
     is_method, source_line.
     """
-    return {
+    meta: dict[str, Any] = {
         "call_line": call.call_line,
         "resolution_tier": resolution_tier,
         "call_type": call.call_type,
@@ -390,6 +424,11 @@ def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
         "is_method": call.call_type != "simple",
         "source_line": call.call_line,
     }
+    if call.caller_node_id.endswith(f":{NodeKind.FILE}"):
+        meta["caller_scope"] = "module"
+    elif call.caller_node_id.endswith(f":{NodeKind.CLASS}"):
+        meta["caller_scope"] = "class_body"
+    return meta
 
 
 def _parse_call_node(
