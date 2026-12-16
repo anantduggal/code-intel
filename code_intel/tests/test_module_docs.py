@@ -308,7 +308,7 @@ def _bump_facts(out: Path, page: str) -> None:
 
 
 def test_summaries_are_kept_until_the_facts_change(shop, tmp_path):
-    """A5 with ci-feat-pr: an LLM summary is asked for only when a page's facts changed, a keyless run keeps it (marked
+    """The rule agreed for the docs CI: an LLM summary is asked for only when a page's facts changed, a keyless run keeps it (marked
     stale if the facts moved), and a failing summarizer never blocks a page."""
     root, graph = shop
     out = tmp_path / "docs"

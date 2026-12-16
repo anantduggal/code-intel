@@ -8,6 +8,8 @@ Measured at code-intel `2b5aab6e8` on public repos pinned to the commits the lab
 uv run --extra dev python eval/doc_numbers.py --subject click=<click@8.1.8> --subject rich=<rich@v13.9.4> --self . --work /tmp/ci-numbers --write
 ```
 
+Indexing speed on larger repositories (Django, CPython, VS Code and more), base against a change, is measured by a separate driver: [Indexing speed](perf.md).
+
 | Subject | Commit |
 |---|---|
 | click | `934813e4d` |

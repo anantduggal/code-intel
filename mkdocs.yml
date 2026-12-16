@@ -53,7 +53,9 @@ nav:
       - CLI: reference/cli.md
       - MCP tools: reference/mcp-tools.md
       - Languages: reference/languages.md
-  - Benchmarks: benchmarks.md
+  - Benchmarks:
+      - Accuracy and build: benchmarks.md
+      - Indexing speed (end to end): perf.md
   - Architecture: architecture.md
   - Design decisions:
       - decisions/index.md
