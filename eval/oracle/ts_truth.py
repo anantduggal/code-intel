@@ -101,7 +101,7 @@ def load_truth(path: Path, kinds: set[str], scope) -> list[dict]:
     return [r for r in rows if scope(r["caller_file"]) and not r["callee_file"].endswith(".d.ts")]
 
 
-def score(graph, rows: list[dict], prefix: str) -> dict:
+def score(graph, rows: list[dict], prefix: str, caller_scope=lambda path: True) -> dict:
     idx = SymbolIndex(graph, prefix)
     covered = {r["caller_file"] for r in rows} | {r["callee_file"] for r in rows}
 
@@ -137,9 +137,13 @@ def score(graph, rows: list[dict], prefix: str) -> dict:
     def_hit = sum(1 for f, line in callees if idx.at(f, line) is not None)
     fn_hit = [p for p in pairs if p in edges]
     rel = lambda nid: nid.split(":", 1)[0][len(prefix):]  # noqa: E731
+    # A predicted edge is judged only if the truth enumerated its caller's calls: the caller passes the same scope
+    # as the truth rows. Without this, `--under` judged every edge between two callee-side files too: on the
+    # held-out TanStack packages, query-core -> query-core edges counted as false positives (precision 0.35).
     pred = [
         (s, t) for s, t in edges
-        if idx.kind.get(s) in FN_KINDS and idx.kind.get(t) is not None and rel(s) in covered and rel(t) in covered
+        if idx.kind.get(s) in FN_KINDS and idx.kind.get(t) is not None
+        and rel(s) in covered and rel(t) in covered and caller_scope(rel(s))
     ]
     confirmed = [p for p in pred if p in pairs]
     zero = [n for n in truth_callee_nodes if not in_edges.get(n)]
@@ -173,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         return not a.under or any(path.startswith(u.rstrip("/") + "/") for u in a.under)
 
     rows = load_truth(a.truth, set(a.kinds.split(",")), scope)
-    rep = score(load_graph(a.graph), rows, a.prefix)
+    rep = score(load_graph(a.graph), rows, a.prefix, caller_scope=scope)
     if a.json:
         out = {k: v for k, v in rep.items() if k not in ("missed", "extra")}
         out["missed"] = rep["missed"][: a.samples]
