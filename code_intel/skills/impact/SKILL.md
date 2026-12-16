@@ -22,8 +22,8 @@ then check each level with `code-intel sites`, which joins the graph with a word
    common; for a nested def `outer.inner` with no graph node, use `--name inner`). Its callers are level 2. Go one
    level further only if the question asks for depth 3.
 4. **Tests to run:** the impact line "Tests that reach it", plus `--tests` hits from step 2. Run the narrowest first.
-5. **Answer:** level 1 first, then level 2, each item as `path:Qualified.name` (the def that contains the call; a method overloaded in its file adds its
-   parameter types, `Counter.add(String)`).
+5. **Answer:** level 1 first, then level 2, each item as `path:Qualified.name` (the def that contains the call; a method defined more than once in its
+   file, a Java overload or several Rust trait impls, adds its parameter types: `Counter.add(String)`).
    Leave out the target itself and anything the question excludes (tests, examples).
 
 ## Graph gap or real absence

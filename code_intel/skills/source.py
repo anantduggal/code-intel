@@ -18,11 +18,11 @@ import re
 import subprocess
 import tokenize
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol
 
 #: Directories skipped when there is no git to say which files are the project's (build output, dependencies, caches).
 _WALK_SKIP = frozenset(
@@ -47,8 +47,9 @@ _WALK_SKIP = frozenset(
 _OWN_STATE = ".code-intel"
 MAX_FILE_BYTES = 2_000_000
 _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|export\s+\*|use\s|#include\b|require\()")
-# Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows.
-_COMMENT_LINE = re.compile(r"^\s*(//|/\*|<!--|(#|--|\*)(\s|$)|\*/)")
+# Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows; a
+# ``/*`` only when it is not closed again on the line (``/* a */ total()`` is code).
+_COMMENT_LINE = re.compile(r"^\s*(//|/\*(?!.*\*/)|<!--|(#|--|\*)(\s|$)|\*/)")
 _DEFINING_KEYWORD = re.compile(r"(\b(def|class|func|fn|fun|function|interface|type|struct|enum|trait)|\bfunc\s*\([^)]*\))\s+$")
 _CALL_AFTER = re.compile(r"\s*(\(|<[^>]*>\s*\(|!?\s*\()")  # name( / name<T>( / name!( (a Rust macro)
 _DECORATOR_BEFORE = re.compile(r"^\s*@[\w.]*$")
@@ -56,6 +57,11 @@ _RECEIVER_BEFORE = re.compile(r"([\w.()\[\]]*)\.\s*$")
 _LINE_END = 10**9
 #: The quote characters that open a string, per file extension; Rust's ``'`` also starts a lifetime (``Foo<'a>``).
 _QUOTES: Mapping[str, tuple[str, ...]] = defaultdict(lambda: ('"', "'", "`"), {".rs": ('"',)})
+#: Languages where ``//`` and ``/*`` start a comment anywhere on a line (in Python ``//`` divides).
+_SLASH_COMMENTS = frozenset(
+    {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".java", ".rs", ".kt", ".kts", ".scala", ".c", ".h"}
+    | {".cc", ".cpp", ".hpp", ".cs", ".swift", ".php", ".dart"}
+)
 
 
 @dataclass(frozen=True, order=True)
@@ -204,6 +210,11 @@ class SourceView(Protocol):
         """The name this import binds the match to (``import x as y`` gives ``y``), if it renames it."""
         ...
 
+    def local(self, m: Match) -> bool:
+        """The match names something local, never a def elsewhere: a parameter, a ``name=`` keyword label, or a name
+        its function binds for itself (assigns, loops over, catches) and does not import, define or declare global."""
+        ...
+
 
 def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) -> SourceView:
     """The exact view for a Python file that parses, the line-pattern view for anything else. ``def_starts``: the
@@ -215,23 +226,26 @@ def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) ->
             view = None
         if view is not None:
             return view
-    return LineView(_QUOTES[os.path.splitext(path)[1]], def_starts)
+    ext = os.path.splitext(path)[1]
+    return LineView(_QUOTES[ext], def_starts, slash_comments=ext in _SLASH_COMMENTS)
 
 
 @dataclass
 class LineView:
-    """Line patterns for any language: a comment line, an odd number of quotes before the match, a defining keyword."""
+    """Line patterns for any language: a comment line or a trailing comment, an odd number of quotes before the
+    match, a defining keyword."""
 
     quotes: tuple[str, ...] = ('"', "'", "`")
     def_starts: Mapping[int, Collection[str]] = field(default_factory=dict)
+    slash_comments: bool = False  # ``//`` and ``/*`` start a comment mid-line
 
     def enclosing(self, line: int) -> str | None:
         return None
 
     def text_at(self, m: Match) -> str | None:
-        if _COMMENT_LINE.match(m.text):
-            return ""
         before = m.text[: m.col]
+        if _COMMENT_LINE.match(m.text) or (self.slash_comments and _comment_open(before, self.quotes)):
+            return ""
         open_quote = next((q for q in self.quotes if _unescaped(before, q) % 2 == 1), None)
         if open_quote is None or (open_quote == "`" and _in_template_code(before)):
             return None
@@ -246,6 +260,21 @@ class LineView:
     def import_alias(self, m: Match) -> str | None:
         alias = re.search(r"\b" + re.escape(m.name) + r"\s+as\s+(\w+)", m.text) if self.imports(m) else None
         return alias.group(1) if alias else None
+
+    def local(self, m: Match) -> bool:
+        return False
+
+
+def _comment_open(before: str, quotes: Sequence[str]) -> bool:
+    """A ``//``, or a ``/*`` not closed again, outside any string before the match."""
+    for marker in ("//", "/*"):
+        i = before.find(marker)
+        while i != -1:
+            outside = all(_unescaped(before[:i], q) % 2 == 0 for q in quotes)
+            if outside and (marker == "//" or "*/" not in before[i:]):
+                return True
+            i = before.find(marker, i + 1)
+    return False
 
 
 def _unescaped(text: str, quote: str) -> int:
@@ -276,6 +305,8 @@ class PythonView:
     text_spans: dict[int, list[tuple[int, int, str]]] = field(default_factory=dict)  # line -> (from col, to col, value)
     import_lines: set[int] = field(default_factory=set)  # every line of an import statement
     aliases: dict[tuple[int, str], str] = field(default_factory=dict)  # (line, imported name) -> the name it is bound to
+    tree: ast.Module | None = None
+    locals_of: dict[str, set[tuple[int, int]]] = field(default_factory=dict)  # name -> (line, col) of its local uses
 
     @classmethod
     def parse(cls, text: str) -> PythonView | None:
@@ -284,7 +315,7 @@ class PythonView:
             tree = ast.parse(text)
         except (SyntaxError, ValueError):
             return None
-        view = cls(text_spans=_string_and_comment_spans(text))
+        view = cls(text_spans=_string_and_comment_spans(text), tree=tree)
         view._add_defs(tree, "")
         view._add_imports(tree)
         return view
@@ -324,6 +355,11 @@ class PythonView:
     def import_alias(self, m: Match) -> str | None:
         return self.aliases.get((m.line, m.name))
 
+    def local(self, m: Match) -> bool:
+        if m.name not in self.locals_of:
+            self.locals_of[m.name] = _local_uses(self.tree, m.name) if self.tree else set()
+        return (m.line, m.col) in self.locals_of[m.name]
+
 
 def _string_and_comment_spans(text: str) -> dict[int, list[tuple[int, int, str]]]:
     """Per line, the columns covered by string and comment tokens. A tokenize error ends the scan; the spans found
@@ -359,3 +395,165 @@ def _literal(token: str) -> str:
     except (ValueError, SyntaxError, MemoryError, RecursionError):
         return ""
     return value if isinstance(value, str) else ""
+
+
+# ------------------------------------------------------------------------------------------------ Python scopes
+# Which uses of a name are local, by Python's own rule: a name a function binds anywhere in its body is local to it
+# throughout, unless declared ``global`` (or ``nonlocal``: then the enclosing function decides). Only bindings that
+# cannot be the target count: a parameter, an assignment, a loop, ``with`` or ``except`` target. A function that
+# imports the name or defines a nested def or class of it may hold the target itself, so its uses stay open, as do
+# class bodies (an attribute there can be an override). Defaults, decorators and annotations run in the outer scope.
+
+_FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_COMPREHENSION = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_NEW_SCOPE = (*_FUNCTION, ast.ClassDef, *_COMPREHENSION)
+_Function = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
+_Comprehension = ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+
+
+class _Binding(Enum):
+    """How one scope binds the name: what a bare use of it there refers to."""
+
+    NONE = "none"  # not bound here: the enclosing scope decides
+    LOCAL = "local"  # a parameter or an assignment: never the target
+    MAYBE_TARGET = "maybe"  # an import, a nested def or class, ``global``: may be the target
+    NONLOCAL = "nonlocal"  # the enclosing function decides
+    CLASS = "class"  # a class body: open there; skipped by the functions inside it
+
+
+def _local_uses(tree: ast.Module, name: str) -> set[tuple[int, int]]:
+    """(line, col) of every local use of ``name``: parameters, keyword labels, names a function binds for itself."""
+    out: set[tuple[int, int]] = set()
+    _visit(tree, name, (), out)
+    return out
+
+
+def _visit(node: ast.AST, name: str, scopes: tuple[_Binding, ...], out: set[tuple[int, int]]) -> None:
+    """``scopes``: how each enclosing function, comprehension or class body binds ``name``, innermost last."""
+    if _is_local_use(node, name, scopes):
+        out.add((getattr(node, "lineno", 0), getattr(node, "col_offset", 0)))
+    if isinstance(node, _FUNCTION):
+        _visit_function(node, name, scopes, out)
+    elif isinstance(node, _COMPREHENSION):
+        first, *rest = node.generators
+        _visit(first.iter, name, scopes, out)  # the first iterable runs in the enclosing scope
+        inner = (*scopes, _binding(node, name))
+        for part in (first.target, *first.ifs, *rest, *_results(node)):
+            _visit(part, name, inner, out)
+    elif isinstance(node, ast.ClassDef):
+        for part in (*node.decorator_list, *node.bases, *node.keywords):
+            _visit(part, name, scopes, out)
+        for stmt in node.body:
+            _visit(stmt, name, (*scopes, _Binding.CLASS), out)
+    else:
+        for child in ast.iter_child_nodes(node):
+            _visit(child, name, scopes, out)
+
+
+def _is_local_use(node: ast.AST, name: str, scopes: Sequence[_Binding]) -> bool:
+    if isinstance(node, ast.keyword):  # f(name=...): a label for f's parameter
+        return node.arg == name
+    if isinstance(node, ast.arg):
+        return node.arg == name
+    return isinstance(node, ast.Name) and node.id == name and _resolves_locally(scopes)
+
+
+def _visit_function(fn: _Function, name: str, scopes: tuple[_Binding, ...], out: set[tuple[int, int]]) -> None:
+    """Decorators, defaults and annotations in the scope around ``fn``; parameters and body in its own."""
+    for part in _outer_parts(fn):
+        _visit(part, name, scopes, out)
+    inner = (*scopes, _binding(fn, name))
+    for part in (*_params(fn.args), *_body(fn)):
+        _visit(part, name, inner, out)
+
+
+def _outer_parts(fn: _Function) -> list[ast.AST]:
+    """The parts of a function evaluated where it is defined: defaults, annotations, decorators, return type."""
+    a = fn.args
+    parts: list[ast.AST] = [*a.defaults, *filter(None, a.kw_defaults)]
+    parts += filter(None, (x.annotation for x in _params(a)))
+    if not isinstance(fn, ast.Lambda):
+        parts += [*fn.decorator_list, *filter(None, [fn.returns])]
+    return parts
+
+
+def _params(a: ast.arguments) -> list[ast.arg]:
+    return [x for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if x is not None]
+
+
+def _resolves_locally(scopes: Sequence[_Binding]) -> bool:
+    """A bare name, used in the innermost of ``scopes``, refers to a local binding (not to a module-level def)."""
+    for depth, binding in enumerate(reversed(scopes)):
+        if binding is _Binding.LOCAL:
+            return True
+        if binding is _Binding.MAYBE_TARGET or (binding is _Binding.CLASS and depth == 0):
+            return False
+    return False
+
+
+def _binding(scope: _Function | _Comprehension, name: str) -> _Binding:
+    """How ``scope`` binds ``name`` in its own body; an import, def, class or ``global`` outranks an assignment."""
+    found = {_binding_of(node, name) for node in _own_nodes(scope)}
+    if isinstance(scope, _FUNCTION) and _is_param(scope.args, name):
+        found.add(_Binding.LOCAL)
+    return next((b for b in (_Binding.MAYBE_TARGET, _Binding.NONLOCAL, _Binding.LOCAL) if b in found), _Binding.NONE)
+
+
+def _stored(n: ast.Name) -> list[str]:
+    return [n.id] if isinstance(n.ctx, (ast.Store, ast.Del)) else []
+
+
+def _caught(n: ast.ExceptHandler) -> list[str]:
+    return [n.name] if n.name else []
+
+
+def _imported(n: ast.Import | ast.ImportFrom) -> list[str]:
+    return [a.asname or a.name.split(".")[0] for a in n.names]
+
+
+#: Per kind of node: the names it binds in the scope that holds it, and what a use of such a name then refers to.
+_BINDERS: tuple[tuple[type | tuple[type, ...], Callable[[Any], list[str]], _Binding], ...] = (
+    (ast.Name, _stored, _Binding.LOCAL),
+    (ast.ExceptHandler, _caught, _Binding.LOCAL),
+    ((ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef), lambda n: [n.name], _Binding.MAYBE_TARGET),
+    ((ast.Import, ast.ImportFrom), _imported, _Binding.MAYBE_TARGET),
+    (ast.Global, lambda n: n.names, _Binding.MAYBE_TARGET),
+    (ast.Nonlocal, lambda n: n.names, _Binding.NONLOCAL),
+)
+
+
+def _binding_of(node: ast.AST, name: str) -> _Binding:
+    """What one node binds ``name`` to, in the scope that holds it."""
+    for kinds, bound, binding in _BINDERS:
+        if isinstance(node, kinds):
+            return binding if name in bound(node) else _Binding.NONE
+    return _Binding.NONE
+
+
+def _is_param(a: ast.arguments, name: str) -> bool:
+    return any(x.arg == name for x in _params(a))
+
+
+def _results(node: _Comprehension) -> list[ast.expr]:
+    return [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+
+
+def _body(scope: _Function) -> list[ast.AST]:
+    return [scope.body] if isinstance(scope, ast.Lambda) else list(scope.body)
+
+
+def _own_nodes(scope: _Function | _Comprehension) -> list[ast.AST]:
+    """The nodes evaluated in ``scope`` itself: not inside a nested function, class or comprehension (their names are
+    their own), but each nested def or class node itself (its name binds here)."""
+    if isinstance(scope, _COMPREHENSION):
+        first, *rest = scope.generators
+        stack: list[ast.AST] = [first.target, *first.ifs, *rest, *_results(scope)]
+    else:
+        stack = _body(scope)
+    out: list[ast.AST] = []
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        if not isinstance(node, _NEW_SCOPE):
+            stack.extend(ast.iter_child_nodes(node))
+    return out

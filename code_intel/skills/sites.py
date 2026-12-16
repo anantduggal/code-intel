@@ -95,6 +95,7 @@ KINDS: dict[str, Kind] = {
     "calls-other": Kind("CALLS ANOTHER SYMBOL WITH THIS NAME"),
     "import": Kind("IMPORTS / RE-EXPORTS", evidence=True),
     "definition": Kind("DEFINITIONS of this name"),
+    "local": Kind("LOCAL NAMES: parameters, `name=` labels, locals that shadow it; not the target"),
     "text": Kind("IN STRINGS OR COMMENTS", sample=True),
     "unindexed": Kind("FILES THE GRAPH DOES NOT INDEX (docs, config, other languages)", sample=True),
 }
@@ -397,6 +398,8 @@ class _File:
             enclosing = _scope_around_definition(enclosing, m.name)
         nested = scope is not None and bool(outer) and enclosing.startswith(outer + ".")
         use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, receivers, outer if nested else "")
+        if use.cls in _SHADOWABLE and edges.target and self.view.local(m):  # open, but scope rules settle it: not
+            use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
         return Hit(m.path, m.line, m.text.strip()[:160], use.cls, m.name, enclosing, self.is_test, use.resolved_to, use.how, use.note)
 
     def _lexical_class(self, m: Match) -> str:
@@ -422,6 +425,10 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, receivers: Mapping[int, C
     cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
     note = f"the graph credits the outer def {outer}" if outer else ""
     return _Use(cls, edges.target if to_target else sorted(res.reached)[0], res.how, note)
+
+
+#: The open classes a local binding can settle: a bare name, never a string.
+_SHADOWABLE = frozenset({"reference", "unresolved-call"})
 
 
 def _scope_around_definition(enclosing: str, name: str) -> str:

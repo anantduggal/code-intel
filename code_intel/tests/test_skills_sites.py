@@ -13,7 +13,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.db import KuzuAdapter
 from code_intel.skills.report import render
-from code_intel.skills.sites import Hit, Sites, find_sites
+from code_intel.skills.sites import OPEN_CLASSES, Hit, Sites, find_sites
 from code_intel.skills.source import LineView, Match, PythonView, Shape, search, use_shape, view_of
 from code_intel.tests.graph_fixture import build_python_graph
 
@@ -252,6 +252,14 @@ def commented():
     # helper, called through its alias
     return h(2)
 """,
+    "lib/local.py": """from lib.core import helper
+
+
+def configure(helper=None, *, retries=1):
+    if helper:
+        return dict(helper=helper, retries=retries)
+    return helper
+""",
 }
 FRESH = "lib/fresh.py", "from lib.core import helper\n\n\ndef late():\n    return helper(4)\n"
 
@@ -319,6 +327,18 @@ def test_a_multi_line_import_is_an_import_and_its_alias_is_followed(edge_repo: t
 def test_an_edge_from_a_def_whose_only_mention_is_prose_is_graph_only(edge_repo: tuple[Path, KuzuAdapter]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function", follow_import_aliases=False)
     assert "lib/use.py:commented:Function" in [g.caller for g in sites.graph_only]
+
+
+def test_a_parameter_its_keyword_label_and_its_uses_are_local_not_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    sites = sites_of(edge_repo, "lib/core.py:helper:Function")
+    for needle in ("def configure(helper=None", "if helper:", "dict(helper=helper", "return helper"):
+        assert hit_at(sites, "lib/local.py", needle).cls == "local", needle
+    assert not [h for h in sites.hits if h.path == "lib/local.py" and h.cls in OPEN_CLASSES]
+
+
+def test_in_name_mode_a_parameter_of_that_name_is_wanted_not_local(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+    sites = sites_of(edge_repo, "name:helper")
+    assert hit_at(sites, "lib/local.py", "if helper:").cls == "reference"
 
 
 # ------------------------------------------------------------------------------------------------ source.py
@@ -399,10 +419,77 @@ def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> 
         ("lib.c", "#define T total(x)"),  # the preprocessor, not a comment
         ("lib.c", "--n; total();"),
         ("app.js", "const s = `${total(x)}`;"),  # a template substitution is code
+        ("tool.py", "n = a // total(b)"),  # Python's // divides (a file that does not parse falls back to lines)
+        ("app.js", 'u = "http://x/" + total(1);'),  # // inside a string
+        ("app.js", "/* a */ total(1);"),  # a block comment closed before the name
     ],
 )
 def test_line_patterns_never_read_code_as_prose(path: str, text: str) -> None:
     assert view_of(Path("."), path, {}).text_at(match(text)) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("app.js", "var t; // run in total order"),
+        ("main.go", "x := 1 /* the total */"),
+        ("Lib.java", 'int x = f("a"); // total'),
+        ("lib.rs", "let x = 1; // total"),
+    ],
+)
+def test_a_trailing_comment_is_prose(path: str, text: str) -> None:
+    assert view_of(Path("."), path, {}).text_at(match(text)) == ""
+
+
+SCOPES = """from lib import total
+def sort(items, total=False):
+    if not total:
+        return sorted(items, total=total)
+def view(request, total=total):
+    return request
+def fetch():
+    from lib import total
+    return total(1)
+def reset():
+    global total
+    total = None
+def squares(xs):
+    sums = [total for total in xs]
+    return total(sums)
+class Report:
+    total = total
+    def run(self):
+        return total(2)
+def outer(total):
+    def inner():
+        return total()
+    return inner
+"""
+
+
+@pytest.mark.parametrize(
+    ("needle", "nth", "local"),
+    [
+        ("def sort(items, total=False)", 0, True),  # a parameter
+        ("if not total:", 0, True),  # the parameter, used
+        ("sorted(items, total=total)", 0, True),  # a keyword label
+        ("sorted(items, total=total)", 1, True),  # the parameter, passed on
+        ("def view(request, total=total)", 1, False),  # a default runs in the scope around: the module's total
+        ("return total(1)", 0, False),  # the function imports it: may be the target
+        ("total = None", 0, False),  # declared global
+        ("sums = [total for total in xs]", 0, True),  # a comprehension's own variable
+        ("return total(sums)", 0, False),  # ... which does not leak into the function
+        ("    total = total", 0, False),  # a class attribute: may be an override
+        ("return total(2)", 0, False),  # a method does not see its class's names
+        ("return total()", 0, True),  # an enclosing function's parameter
+    ],
+)
+def test_python_scopes_decide_which_uses_are_local(needle: str, nth: int, local: bool) -> None:
+    view = PythonView.parse(SCOPES)
+    assert view is not None
+    number, line = next((n, t) for n, t in enumerate(SCOPES.split("\n"), 1) if needle in t)
+    col = [m.start() for m in re.finditer(r"\btotal\b", line)][nth]
+    assert view.local(Match("a.py", number, col, line, "total")) is local
 
 
 def test_a_call_inside_an_f_string_is_code() -> None:
