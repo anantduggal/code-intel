@@ -21,6 +21,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from code_intel.models import is_nested_def
+
 _SYMBOL_KINDS = ["Function", "Method", "Class", "Constant"]
 _KIND_RANK = {"Class": 0, "Function": 0, "Method": 1, "Constant": 2, "File": 3}
 _FILE_LINE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
@@ -133,6 +135,13 @@ def find_by_name(adapter: Any, name: str, kinds: list[str] | None = None) -> tup
     return _rows_to_dicts(rows), "name-ci"
 
 
+def _kind_rank(c: dict[str, Any]) -> float:
+    """Class/function, method, nested def (``outer.inner``), constant, file."""
+    if is_nested_def(c.get("id") or "", c["kind"]):
+        return _KIND_RANK["Method"] + 0.5
+    return _KIND_RANK.get(c["kind"], 9)
+
+
 def rank_candidates(adapter: Any, cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Best first: non-test, then kind (class/function, method, constant), then most callers, then path."""
     counts = caller_counts(adapter, [c["id"] for c in cands])
@@ -140,7 +149,7 @@ def rank_candidates(adapter: Any, cands: list[dict[str, Any]]) -> list[dict[str,
         c["callers"] = counts.get(c["id"], 0)
     return sorted(
         cands,
-        key=lambda c: (c["is_test"], _KIND_RANK.get(c["kind"], 9), -c["callers"], c["file_path"], c["start_line"] or 0),
+        key=lambda c: (c["is_test"], _kind_rank(c), -c["callers"], c["file_path"], c["start_line"] or 0),
     )
 
 
@@ -195,7 +204,7 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
         return Resolution(ranked[0]["id"], ranked, how=how)
     best, second = ranked[0], ranked[1]
     clear = not best["is_test"] and (
-        second["is_test"] or _KIND_RANK.get(best["kind"], 9) < _KIND_RANK.get(second["kind"], 9)
+        second["is_test"] or _kind_rank(best) < _kind_rank(second)
     )
     if clear:
         return Resolution(best["id"], ranked, how=how)

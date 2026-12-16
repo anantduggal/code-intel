@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.mcp.serving import ServingGraph
-from search.symbols import _PIN_PRIORITY, SymbolIndex, normalize_name_query
+from search.symbols import SymbolIndex, normalize_name_query, pin_priority
 
 #: Candidates listed when a name is ambiguous.
 _MAX_CANDIDATES = 8
@@ -60,7 +60,7 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
         if symbols is None:
             return (0,)
         e = symbols.entries[node_id]
-        return (q not in (e.name, e.key), e.is_test, _PIN_PRIORITY.get(e.kind, 9))
+        return (q not in (e.name, e.key), e.is_test, pin_priority(e.id, e.kind))
 
     best, runner_up = rank(ids[0]), rank(ids[1])
     others = ids[1 : 1 + _MAX_CANDIDATES]
