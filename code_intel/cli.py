@@ -968,5 +968,37 @@ def backfill_features(docs_dir: str) -> None:
         click.echo("Pinecone sync skipped (PINECONE_API_KEY not set)")
 
 
+@cli.command()
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph to check (its graph.pickle is read)")
+@click.option("--baseline", default=None, help="Optional reference graph of the same commit (e.g. a full build)")
+@click.option("--repo", default=None, help="Optional repo root: File nodes must be tracked at its HEAD")
+@click.option("--tolerance", default=0.10, show_default=True, help="Count-band tolerance against --baseline")
+def check(db: str, baseline: str | None, repo: str | None, tolerance: float) -> None:
+    """Check graph invariants; exit 1 on any violation."""
+    import subprocess
+
+    from pipeline.invariants import check_invariants
+
+    def _load(path: str) -> KnowledgeGraph:
+        pickle_path = Path(path).parent / "graph.pickle"
+        if not pickle_path.exists():
+            click.echo(f"Error: {pickle_path} not found", err=True)
+            sys.exit(2)
+        graph, _ = KnowledgeGraph.deserialize(pickle_path)
+        return graph
+
+    graph = _load(db)
+    base = _load(baseline) if baseline else None
+    tracked = None
+    if repo:
+        out = subprocess.run(["git", "ls-files"], cwd=repo, capture_output=True, text=True, check=True).stdout
+        tracked = set(out.splitlines())
+    violations = check_invariants(graph, baseline=base, tracked_files=tracked, tolerance=tolerance)
+    for v in violations:
+        click.echo(f"FAIL {v}")
+    click.echo(f"{len(violations)} violations ({graph.node_count} nodes, {graph.edge_count} edges)")
+    sys.exit(1 if violations else 0)
+
+
 if __name__ == "__main__":
     cli()

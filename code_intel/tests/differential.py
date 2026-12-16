@@ -1,0 +1,253 @@
+"""Incremental == full differential harness (shared by tests and eval scripts).
+
+A scripted shop-domain repository with one commit per edit class. For every
+commit the harness runs an incremental build (chained from the previous
+commit's state) and a fresh full build of the same commit, then compares
+Layer-1 structure (see ``pipeline.invariants``).
+
+Edit classes, each a known way an incremental build can drift:
+  add_module      an unchanged file imports a module that only now exists
+  ambiguity       a second same-name def makes an unimported (fuzzy) call ambiguous
+  cascade         a base-class/type file changes; dependents must keep EXTENDS/USES_TYPE
+  delete          a file is deleted
+  rename          a file moves to a new folder
+  comment_only    comments shift line numbers in a file
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from click.testing import CliRunner
+
+from code_intel.graph import KnowledgeGraph
+from pipeline.invariants import Layer1Diff, Violation, check_invariants, diff_layer1
+
+INITIAL_FILES: dict[str, str] = {
+    "shop/__init__.py": "",
+    "shop/core/__init__.py": "",
+    "shop/core/base.py": (
+        "class BaseModel:\n"
+        '    """Base for persisted models."""\n'
+        "\n"
+        "    def save(self):\n"
+        "        return True\n"
+        "\n"
+        "\n"
+        "class Repository:\n"
+        "    def get(self, key):\n"
+        "        return key\n"
+    ),
+    "shop/orders/__init__.py": "",
+    "shop/orders/models.py": (
+        "from shop.core.base import BaseModel\n"
+        "\n"
+        "\n"
+        "class Order(BaseModel):\n"
+        "    def total(self):\n"
+        "        return 0\n"
+        "\n"
+        "\n"
+        "class OrderLine(BaseModel):\n"
+        "    def amount(self):\n"
+        "        return 1\n"
+    ),
+    "shop/products/__init__.py": "",
+    "shop/products/catalog.py": (
+        "from shop.core.base import BaseModel, Repository\n"
+        "\n"
+        "\n"
+        "class Product(BaseModel):\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "def find_product(repo: Repository, sku: str) -> Product:\n"
+        "    return repo.get(sku)\n"
+    ),
+    "shop/products/pricing.py": "def price(amount):\n    return amount * 2\n",
+    "shop/cart/__init__.py": "",
+    "shop/cart/cart.py": (
+        "from shop.core.base import BaseModel\n"
+        "from shop.orders.models import Order\n"
+        "\n"
+        "\n"
+        "class Cart(BaseModel):\n"
+        "    def add(self, order: Order) -> Order:\n"
+        "        return order\n"
+        "\n"
+        "\n"
+        "def add_item(order: Order) -> Order:\n"
+        "    return Cart().add(order)\n"
+    ),
+    "shop/checkout/__init__.py": "",
+    "shop/checkout/flow.py": (
+        "from shop.cart.cart import add_item\n"
+        "from shop.orders.models import Order\n"
+        "from shop.products.catalog import find_product\n"
+        "\n"
+        "\n"
+        "def checkout(order: Order) -> Order:\n"
+        '    find_product(None, "sku")\n'
+        "    return add_item(order)\n"
+    ),
+    # Imports a module that does not exist yet (added in step add_module).
+    "shop/checkout/receipt.py": (
+        "from shop.invoice.render import render_invoice\n"
+        "\n"
+        "\n"
+        "def print_receipt():\n"
+        "    return render_invoice()\n"
+    ),
+    # Calls a function it never imports: resolved by the global fuzzy tier.
+    "shop/checkout/reminder.py": "def send_reminder():\n    return format_reminder_text()\n",
+    "shop/notify/__init__.py": "",
+    "shop/notify/text.py": 'def format_reminder_text():\n    return "reminder"\n',
+    "shop/widget/__init__.py": "",
+    "shop/widget/dark_mode.py": "def is_dark_mode_enabled():\n    return False\n",
+    "shop/widget/banner.py": 'def banner_text():\n    return "sale"\n',
+}
+
+
+def _step_add_module(repo: "Repo") -> None:
+    repo.write("shop/invoice/__init__.py", "")
+    repo.write("shop/invoice/render.py", 'def render_invoice():\n    return "invoice"\n')
+
+
+def _step_ambiguity(repo: "Repo") -> None:
+    repo.write("shop/widget/reminders.py", 'def format_reminder_text():\n    return "widget"\n')
+
+
+def _step_cascade(repo: "Repo") -> None:
+    text = (repo.path / "shop/core/base.py").read_text()
+    repo.write("shop/core/base.py", "TABLE_PREFIX = 'shop_'\n\n\n" + text)
+
+
+def _step_delete(repo: "Repo") -> None:
+    repo.git("rm", "-q", "shop/products/pricing.py")
+
+
+def _step_rename(repo: "Repo") -> None:
+    (repo.path / "shop/marketing").mkdir(parents=True, exist_ok=True)
+    repo.write("shop/marketing/__init__.py", "")
+    repo.git("mv", "shop/widget/banner.py", "shop/marketing/banner.py")
+
+
+def _step_comment_only(repo: "Repo") -> None:
+    text = (repo.path / "shop/orders/models.py").read_text()
+    repo.write("shop/orders/models.py", "# Order models.\n# Persisted via BaseModel.\n" + text)
+
+
+STEPS: list[tuple[str, Callable[["Repo"], None]]] = [
+    ("add_module", _step_add_module),
+    ("ambiguity", _step_ambiguity),
+    ("cascade", _step_cascade),
+    ("delete", _step_delete),
+    ("rename", _step_rename),
+    ("comment_only", _step_comment_only),
+]
+
+
+class Repo:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.mkdir(parents=True, exist_ok=True)
+        self.git("init", "-q", "-b", "main")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=self.path, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, rel: str, text: str) -> None:
+        p = self.path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def changed(self, old: str, new: str) -> set[str]:
+        out = self.git("diff", "--name-only", "--no-renames", old, new)
+        return {line for line in out.splitlines() if line}
+
+    def tracked(self) -> set[str]:
+        return set(self.git("ls-files").splitlines())
+
+
+@dataclass
+class StepResult:
+    name: str
+    sha: str
+    changed: set[str]  # files changed by this commit
+    changed_so_far: set[str]  # files changed by any commit since the initial build
+    incremental: KnowledgeGraph
+    full: KnowledgeGraph
+    tracked: set[str]
+    incremental_path_taken: bool
+    diff: Layer1Diff = field(init=False)
+    violations: list[Violation] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.diff = diff_layer1(self.incremental, self.full)
+        self.violations = check_invariants(self.incremental, baseline=self.full, tracked_files=self.tracked)
+
+
+def build(repo: Path, db: Path, *, incremental: bool) -> str:
+    """Run `code-intel build` in-process; return its output (raises on failure)."""
+    from code_intel.cli import cli
+
+    args = ["build", "--repo", str(repo), "--db", str(db), "--verbose"]
+    if incremental:
+        args.append("--incremental")
+    res = CliRunner().invoke(cli, args, catch_exceptions=False)
+    if res.exit_code != 0:
+        raise RuntimeError(f"build failed ({res.exit_code}):\n{res.output}")
+    return res.output
+
+
+def load(db: Path) -> KnowledgeGraph:
+    graph, _ = KnowledgeGraph.deserialize(db.parent / "graph.pickle")
+    return graph
+
+
+def run_replay(workdir: Path, steps: list[tuple[str, Callable[[Repo], None]]] | None = None) -> list[StepResult]:
+    """Build the fixture history: incremental chain vs full build at every commit."""
+    for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
+        os.environ.pop(key, None)  # embeddings stay off: no network, no keys
+
+    repo = Repo(workdir / "repo")
+    for rel, text in INITIAL_FILES.items():
+        repo.write(rel, text)
+    prev = repo.commit("initial shop")
+
+    inc_db = workdir / "inc" / "graph.db"
+    build(repo.path, inc_db, incremental=False)
+
+    results: list[StepResult] = []
+    so_far: set[str] = set()
+    for i, (name, apply) in enumerate(steps or STEPS, start=1):
+        apply(repo)
+        sha = repo.commit(name)
+        out = build(repo.path, inc_db, incremental=True)
+        full_db = workdir / f"full_{i}" / "graph.db"
+        changed = repo.changed(prev, sha)
+        so_far |= changed
+        build(repo.path, full_db, incremental=False)
+        results.append(
+            StepResult(
+                name=name,
+                sha=sha,
+                changed=changed,
+                changed_so_far=set(so_far),
+                incremental=load(inc_db),
+                full=load(full_db),
+                tracked=repo.tracked(),
+                incremental_path_taken="Incremental build complete" in out,
+            )
+        )
+        prev = sha
+    return results
