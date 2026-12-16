@@ -22,7 +22,7 @@ import posixpath
 import re
 import subprocess
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +52,7 @@ CALLABLE_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONE
 TYPE_KINDS = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.ENUM, NodeKind.TYPE_ALIAS})
 SOURCE_EXTENSIONS = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go"})
 ROOT_PAGE = "_root"
+FRONTEND_MOUNT = "frontend/"  # where `--frontend` mounts a second repository in the graph and on the pages
 
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,7 @@ class DocsOptions:
     only: tuple[str, ...] = ()  # folder prefixes; empty = every module
     top: int = 10  # rows per ranked table
     call_map_size: int = 12  # symbols drawn in a module's call map
-    max_commits: int = 5000  # git log depth for owners / recent changes
+    max_commits: int = 5000  # commits read per repository, counting only those that change documented code
     frontend_root: Path | None = None  # source root of paths under frontend/
     dry_run: bool = False  # compute every page and report what would change; write nothing
 
@@ -257,8 +258,8 @@ class _Sources:
         self._doc: dict[str, str] = {}
 
     def _abs(self, rel: str) -> Path | None:
-        if rel.startswith("frontend/"):
-            return self.frontend_root / rel.removeprefix("frontend/") if self.frontend_root else None
+        if rel.startswith(FRONTEND_MOUNT):
+            return self.frontend_root / rel.removeprefix(FRONTEND_MOUNT) if self.frontend_root else None
         return self.repo_root / rel
 
     def text(self, rel: str) -> str:
@@ -346,11 +347,15 @@ def _is_shallow(repo_root: Path) -> bool:
     return out.strip() == "true"
 
 
-def read_git_history(repo_root: Path, max_commits: int, prefix: str = "") -> list[Commit]:
-    """Newest-first commits with their message bodies and the files each touched (merges skipped). Empty when git is
-    unavailable."""
+def read_git_history(repo_root: Path, max_commits: int, prefix: str = "", paths: Sequence[str] = ()) -> list[Commit]:
+    """Newest-first commits with their message bodies and the files each touched (merges skipped). With ``paths``
+    (git pathspecs), only the commits that change one of them, so ``max_commits`` counts those alone. Empty when git
+    is unavailable."""
     fmt = "%x1e%H%x1f%an%x1f%cI%x1f%s%x1f%b%x1f"  # the body ends with a separator: the file list follows it
     cmd = ["git", "log", "--no-merges", f"--max-count={max_commits}", f"--format={fmt}", "--name-only", "--no-renames"]
+    if paths:
+        # --full-history: a path-limited log otherwise prunes side-branch commits the unlimited one lists
+        cmd += ["--full-history", "--", *paths]
     try:
         out = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=True, timeout=120).stdout
     except (OSError, subprocess.SubprocessError):
@@ -367,6 +372,19 @@ def read_git_history(repo_root: Path, max_commits: int, prefix: str = "") -> lis
         files = tuple(prefix + f for f in rest.splitlines() if f.strip())
         commits.append(Commit(sha.strip(), author, date, subject, files, body.strip()))
     return commits
+
+
+def _pathspecs(files: Iterable[str]) -> list[str]:
+    """Git pathspecs for ``files``: one per folder and extension (``:(glob)shop/*.py``), so the command line stays
+    short on a large repository. In a glob pathspec ``*`` does not cross ``/``, so sub-folders, which are pages of
+    their own, stay out. A file with no extension, or a glob character in its path, is named literally."""
+    specs: set[str] = set()
+    for path in files:
+        folder, name = posixpath.split(path)
+        ext = posixpath.splitext(name)[1]
+        literal = not ext or any(ch in path for ch in "*?[\\")
+        specs.add(f":(literal){path}" if literal else f":(glob){folder + '/' if folder else ''}*{ext}")
+    return sorted(specs)
 
 
 def _age_days(iso: str, ref: datetime) -> float:
@@ -1179,18 +1197,38 @@ def select_modules(idx: _Index, opts: DocsOptions) -> list[Module]:
     return sorted(mods, key=lambda m: m.path)
 
 
-def _read_history(repo_root: Path, opts: DocsOptions) -> tuple[History, set[str]]:
-    """The commits the pages cite (a frontend repository's too, with its paths prefixed), whether that history reaches
-    each repository's first commit, and the shas of ``repo_root``'s own commits: the only ones whose PR is looked up."""
+def _history_of(root: Path, files: list[str], max_commits: int, prefix: str = "") -> tuple[list[Commit], bool]:
+    """The commits that changed ``files`` in the repository at ``root``, newest first and at most ``max_commits``, and
+    whether that reaches back to the first of them (so the oldest one read is the one that added a module)."""
+    commits = read_git_history(root, max_commits, prefix, _pathspecs(files)) if files else []
+    return commits, len(commits) < max_commits and not _is_shallow(root)
+
+
+def _split_frontend(files: list[str], has_frontend: bool) -> tuple[list[str], list[str]]:
+    """The documented files of the repository itself, and those of the frontend repository mounted at
+    ``frontend/`` relative to its own root. Without a frontend repository, ``frontend/`` is an ordinary folder."""
+    if not has_frontend:
+        return files, []
+    own = [f for f in files if not f.startswith(FRONTEND_MOUNT)]
+    return own, [f.removeprefix(FRONTEND_MOUNT) for f in files if f.startswith(FRONTEND_MOUNT)]
+
+
+def _read_history(repo_root: Path, opts: DocsOptions, mods: list[Module]) -> tuple[History, set[str]]:
+    """The commits that changed the documented files (a frontend repository's too, its paths prefixed), whether that
+    history is complete, and the shas of ``repo_root``'s own commits: the only ones whose PR is looked up.
+
+    Only commits that change documented code count against ``max_commits``. A commit elsewhere, such as a README edit
+    or the committed docs themselves, then never pushes one out of a full window and changes the pages.
+    """
     if not opts.git:
         return History(), set()
-    own = read_git_history(repo_root, opts.max_commits)
-    history = History(commits=own, complete=len(own) < opts.max_commits and not _is_shallow(repo_root))
-    if opts.frontend_root is not None:
-        fe = read_git_history(opts.frontend_root, opts.max_commits, prefix="frontend/")
-        history.commits = sorted(own + fe, key=lambda c: c.date, reverse=True)
-        history.complete = history.complete and len(fe) < opts.max_commits and not _is_shallow(opts.frontend_root)
-    return history, {c.sha for c in own}
+    own_files, fe_files = _split_frontend([f.file_path for m in mods for f in m.files], opts.frontend_root is not None)
+    own, complete = _history_of(repo_root, own_files, opts.max_commits)
+    if opts.frontend_root is None:
+        return History(commits=own, complete=complete), {c.sha for c in own}
+    fe, fe_complete = _history_of(opts.frontend_root, fe_files, opts.max_commits, prefix=FRONTEND_MOUNT)
+    commits = sorted(own + fe, key=lambda c: c.date, reverse=True)
+    return History(commits=commits, complete=complete and fe_complete), {c.sha for c in own}
 
 
 def _merge_prs_for_pages(repo_root: Path, history: History, mods: list[Module], own: set[str]) -> dict[str, int]:
@@ -1219,7 +1257,6 @@ def generate_docs(
     sources = _Sources(repo_root, opts.frontend_root)
     idx = _Index(graph, sources)
     head, head_date = _git_head(repo_root) if opts.git else ("", None)
-    history, own = _read_history(repo_root, opts)
 
     manifest_path = out_dir / MANIFEST_NAME
     old_manifest: dict[str, Any] = {}
@@ -1235,6 +1272,7 @@ def generate_docs(
 
     mods = select_modules(idx, opts)
     documented = {m.path for m in mods}
+    history, own = _read_history(repo_root, opts, mods)
     history.prs = _merge_prs_for_pages(repo_root, history, mods, own)
     pages: list[PageInfo] = []
     writes: dict[str, str] = {}

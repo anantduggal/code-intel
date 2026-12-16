@@ -44,6 +44,9 @@
   so a CI job that commits on a diff would have committed on every merge.
 - Generated module pages make no call-based claims about symbols whose language is not call-traced yet
   (`calls_traced: false`, for example Java at L2): no test reach, call map or dead code, and a note saying why.
+- A module page's history counts only the commits that change documented code. In a repository with more than
+  5,000 commits, any commit (a README edit, or the commit of the regenerated pages) used to push the oldest commit
+  out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
 
