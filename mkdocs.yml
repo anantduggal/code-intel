@@ -53,6 +53,7 @@ nav:
   - Frameworks, flags and API calls: frameworks.md
   - Intent layer (optional): intent.md
   - Serving the graph: serving.md
+  - Graph explorer: explorer.md
   - Reference:
       - CLI: reference/cli.md
       - MCP tools: reference/mcp-tools.md

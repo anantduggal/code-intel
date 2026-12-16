@@ -33,3 +33,6 @@ code-intel serve --db .code-intel/graph.db --port 8765 --allowed-host <your-subd
 - The `cypher` tool accepts only reading clauses: no `LOAD FROM`, `COPY`, `CALL`, writes or extensions.
 
 Restart the server after a full `code-intel build` to pick up the new graph.
+
+The HTTP server also serves the 3D [graph explorer](explorer.md) at `/explorer/`. `code-intel explore` opens it
+on localhost in one step.
