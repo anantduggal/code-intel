@@ -45,6 +45,7 @@ SPEC = LanguageSpec(
     default_excludes=("target/", "vendor/"),
 )
 
+_CFG_TEST = re.compile(r"cfg\s*\(\s*test\s*\)")
 _TEST_ATTRS = re.compile(r"^(?:[\w:]+::)?(?:test|bench|rstest|test_case|quickcheck)\b")
 _SOURCE_CAP = 4000
 
@@ -88,6 +89,7 @@ class Module:
     cfg: tuple[str, ...] = ()  # cfg(...) gates on the `mod` declarations that lead here
     uses: list[Use] = field(default_factory=list)  # module-level `use` bindings (incl. `pub use` re-exports)
     macro_use: bool = False  # declared `#[macro_use] mod x`: its macros stay visible after the declaration
+    public: bool = False  # declared `pub mod x`: a library's public API goes through it (dead-code roots)
 
     @property
     def qual(self) -> str:
@@ -105,6 +107,7 @@ class Use:
     file: str  # graph path of the file it is written in
     line: int
     target: tuple | None = None  # resolved: ("module", Module) | ("item", Item) | ("variant", Item, name) | ("external", segs)
+    public: bool = False  # `pub use`: a re-export (a library's public API, dead-code roots)
 
 
 @dataclass
@@ -257,6 +260,7 @@ class _RepoState:
     fn_uses: dict[str, list[Use]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> its body's uses
     # name -> (crate root, rules, generates a test, row separator of a table macro or None)
     fn_macros: dict[str, list[tuple[str, list, bool, str | None]]] = field(default_factory=dict)
+    macro_defs: list[tuple[str, int]] = field(default_factory=list)  # (macro node id, start byte): bodies walked in L3
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -334,6 +338,10 @@ class RustPlugin(BaseLanguagePlugin):
 
         stats = trace_calls(self, graph, st, ctx)
         ctx.log("Rust calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+        from pipeline.languages.rust_roots import mark_roots
+
+        roots = mark_roots(graph, st)  # after the calls: functions and methods join dead code (decision 0060)
+        ctx.log("Rust dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(roots.items())))
         return graph
 
     # -- imports -------------------------------------------------------------------------------------------------
@@ -993,8 +1001,9 @@ class _Emitter:
             qual = f"{qual}#{line}"
         self.seen.add(node_id)
         attrs, doc = self._leading(decl)
-        test = is_test or any(_TEST_ATTRS.match(a) for a in attrs)
         cfgs = self._cfgs(decl)
+        # `#[test]`, or `#[cfg(test)]` on the item itself (as on a module or an impl): test code, in the test build only
+        test = is_test or any(_TEST_ATTRS.match(a) for a in attrs) or any(_CFG_TEST.fullmatch(c) for c in cfgs)
         if cfgs:
             meta = {**meta, "cfg": cfgs}
         anc = decl.parent
@@ -1091,6 +1100,7 @@ class _Emitter:
             item = Item(name, "macro", "", module)
             node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
                              parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
+            self.st.macro_defs.append((node.id, child.start_byte))
             module.items[name + "!"].append(item)
             if any(re.match(r"macro_export\b", a) for a in (node.decorators or [])):  # lives at the crate root
                 root = module
@@ -1100,10 +1110,14 @@ class _Emitter:
                     root.items[name + "!"].append(item)
         elif t == "mod_item" and name_node is not None:
             body = child.child_by_field_name("body")
+            declared = module.children.get(self.t(name_node)) if body is None and not in_fn else None
+            if declared is not None and self._vis(child) == "pub":  # `pub mod x;`: placed with the module tree
+                declared.public = True
             if body is not None and not in_fn:
                 name = self.t(name_node)
                 attrs, _doc = self._leading(child)
                 inner = self.p._inline_module(module, (name,))
+                inner.public = inner.public or self._vis(child) == "pub"
                 inner.macro_use = inner.macro_use or any(re.match(r"macro_use\b", a) for a in attrs)
                 test = is_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in attrs)
                 self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
@@ -1118,6 +1132,8 @@ class _Emitter:
             paths = (self._type_path(ty), self._type_path(trait_node) if trait_node is not None else None)
             self.st.impls.append((module, *paths))
             generics = self._generics(child)
+            # `#[cfg(test)] impl X { .. }`: its members are test code, compiled only in the test build
+            is_test = is_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in self._leading(child)[0])
             self._members(body, module, prefix=prefix, owner=self_type, trait=trait, parent_id=None, is_test=is_test,
                           trait_body=False, paths=paths, generics=generics, self_text=self.t(ty))
             if trait is not None and re.search(r"(?:^|\.)Deref$", trait):
@@ -1148,7 +1164,8 @@ class _Emitter:
                     item = Item(name, "fn", "", module)
                     self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
                               qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
-                              is_test=is_test, meta={"extern": True}, params=self._params(sig), item=item)
+                              is_test=is_test, meta={"extern": True, "foreign": True}, params=self._params(sig),
+                              item=item)
                     module.items[name].append(item)
                 elif sig.type == "static_item" and nn is not None:
                     name = self.t(nn)
@@ -1252,7 +1269,8 @@ class _Emitter:
         arg = decl.child_by_field_name("argument")
         if arg is None:
             return []
-        return [Use(n, p, g, module, self.rf.path, line) for n, p, g in _flatten_use(arg, self.src, ())]
+        public = self._vis(decl) == "pub"
+        return [Use(n, p, g, module, self.rf.path, line, public=public) for n, p, g in _flatten_use(arg, self.src, ())]
 
     def _type_path(self, ty) -> tuple[str, ...] | None:
         """Path segments of a (self or trait) type: ``&mut foo::Bar<T>`` -> (foo, Bar); None for non-path types."""

@@ -10,7 +10,8 @@
 | L1 symbols | One File node per `.rs` file. Functions, methods (inherent `Type.m`, trait impls `<Type as Trait>.m`), trait members, structs, unions, enums, traits, type aliases, consts, statics, `macro_rules!` (`name!`), extern fns, and the functions that test-generating macros expand to (`rgtest!(name, ..)` → `fn name`, and one per row of a table macro `cases! { name: input, .. }`). Each has line spans, docs, attributes, `cfg` gates and `is_test`. DEFINES edges run from a type to its methods, even when the `impl` sits in another module. |
 | L2 imports | IMPORTS from a file to the file that defines each item it `use`s, with `pub use` re-exports followed to the definition. One ExternalModule node per external crate (`std`, `serde`, ...). |
 | L3 calls | CALLS from each function, method, trait default method and const/static initializer to the workspace function, method or macro it calls. Path calls (`f()`, `Type::new()`, `Self::f()`, `<T as Trait>::f()`) are tier `same_file` or `import_resolved`. Method calls (`recv.m()`) are tier `receiver_method` (confidence 0.8), resolved from the receiver's inferred type. Calls inside macro arguments (`assert_eq!(..)`, `format!(..)`) count for the enclosing function. |
-| Heritage (L4, part) | IMPLEMENTS from a type to each workspace trait it implements, and from each impl method to the trait's declaration of it (`<StandardSink as Sink>.matched` → `Sink.matched`). EXTENDS from a trait to its workspace supertraits. Impls of std or dependency traits (`Display`, `From`) make no edge, because those traits have no node. |
+| L4 heritage | IMPLEMENTS from a type to each workspace trait it implements, and from each impl method to the trait's declaration of it (`<StandardSink as Sink>.matched` → `Sink.matched`). EXTENDS from a trait to its workspace supertraits. Impls of std or dependency traits (`Display`, `From`) make no edge, because those traits have no node. |
+| L4 dead code | Functions and methods get a `dead_status`, from the roots rustc itself starts from: `main`, trait impl items, a library's public API, `#[no_mangle]`/`extern`, functions an attribute names. Types, consts and macros are not judged yet. |
 
 Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `<Frame as fmt::Display>::fmt`.
 
@@ -44,6 +45,24 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
 
+## How dead code decides
+
+A Rust function is alive when an alive function calls it, or when it is a root
+([decision 0060](decisions/0060-plugin-dead-code-roots.md)). The reason is in `metadata.alive_reason`:
+
+| Root | `alive_reason` starts with |
+|---|---|
+| `fn main` of a binary, example, build script, test or bench crate | `alive_entry` |
+| Any item of an `impl Trait for Type` block (`fmt`, `drop`, `from`, `next`: std and operators call them) | `alive_protocol` |
+| A trait's declaration of a method that an impl implements | `alive_protocol` |
+| A library crate's public API: `pub` and reachable from the crate root through `pub mod` or `pub use`, or a `pub` type that an exposed signature or field names | `alive_public_api` |
+| `#[no_mangle]`, `#[export_name]`, a declaration in an `extern` block | `alive_exported` |
+| A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
+
+Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
+`macro_rules!` body. These keep a function alive only while the function using it is alive. They are in
+`metadata.dead_code_refs` of the user, and are not CALLS edges.
+
 ## What to expect
 
 Measured against rust-analyzer's SCIP index, built with full cargo metadata. Run
@@ -68,11 +87,12 @@ rust-analyzer index of the default features does not see. The calls phase takes 
 - **Only test-generating macros are expanded.** Items made by other `macro_rules!`, by proc macros or by
   `include!` of build output are not in the graph.
 - **Visibility is not checked.** Code that compiles only names items it can see.
-- **Dead code skips Rust symbols for now.** Trait impl methods, `main`, a library's public API and `#[no_mangle]`
-  functions are live without a caller in the graph, and dead code does not model those Rust roots yet. Reporting
-  them would call most Rust functions dead, so they are left out until L4
-  ([decision 0012](decisions/0012-dead-code-roots-before-dead-code.md)). `callers` still shows when a function has
-  no callers.
+- **Dead code judges functions and methods only.** Structs, enums, consts, statics and macros keep
+  `dead_code_roots: false` and get no verdict: a struct literal, a const read and a macro use are not CALLS edges yet.
+  Neither do functions in a file outside every module tree (`orphan`), which `include!` or a build script may
+  still compile.
+- **Test helpers are never called dead.** Like every test symbol, a helper in a `#[cfg(test)]` module is alive. On
+  ripgrep these are 4 of the 8 functions rustc calls dead.
 - **No edge without a type.** A receiver typed only by its later use (`v.sort_by(|a, b| a.name()..)` on an
   un-annotated `Vec`), or by a proc macro's output, makes no edge. Calls into `std` and external crates make no
   edge either, because those crates have no nodes.

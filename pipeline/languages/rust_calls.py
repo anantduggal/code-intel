@@ -37,6 +37,15 @@ _QUERY = """
 (function_item) @body
 (const_item) @body
 (static_item) @body
+(macro_definition) @mdef
+(arguments [(identifier) (scoped_identifier)] @ref)
+(array_expression [(identifier) (scoped_identifier)] @ref)
+(tuple_expression [(identifier) (scoped_identifier)] @ref)
+(field_initializer value: [(identifier) (scoped_identifier)] @ref)
+(let_declaration value: [(identifier) (scoped_identifier)] @ref)
+(assignment_expression right: [(identifier) (scoped_identifier)] @ref)
+(return_expression [(identifier) (scoped_identifier)] @ref)
+(reference_expression value: [(identifier) (scoped_identifier)] @ref)
 """
 
 # smart pointers and guards: method calls and fields go through to the first type argument
@@ -303,9 +312,16 @@ class CallTracer:
             if item.kind in _CALLABLE:  # (the trait's arguments are in the id: From<u32> and From<String> differ)
                 groups[(_TWIN_SUFFIX.sub("", nid), item.self_text)].append(item)
         self.twins = {id(i): g for g in groups.values() if len(g) > 1 for i in g}
+        # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
+        # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs)
+        self.refs: dict[str, set[str]] = defaultdict(set)
+        self.ref_only = False
+        self.macro_at = {(nid.rsplit(":", 2)[0], start): nid for nid, start in st.macro_defs}
 
     # -- driver ------------------------------------------------------------------------------------------------------
     def run(self) -> None:
+        for path in sorted({p for p, _b in self.macro_at} - self.st.bodies.keys()):
+            self.st.bodies[path] = []  # a file of macros only: its macro bodies are walked too
         for path, bodies in self.st.bodies.items():
             rf = self.st.files.get(path)
             if rf is None or rf.module is None:
@@ -346,12 +362,18 @@ class CallTracer:
             caller = spans.get((start, -neg_end)) if spans else None
             if caller is not None and (name == "body" or name == "macro"):
                 frame = self.push(caller, -neg_end, frame)
+            if name == "mdef":
+                if spans is not None:  # not in a re-parsed token tree (its byte offsets are not the file's)
+                    self.on_macro_def(node, src, line0)
+                continue
             if frame is None:
                 continue
             if name == "call":
                 self.on_call(node, src, line0, frame, cache)
             elif name == "macro":
                 self.on_macro(node, src, line0, frame, cache)
+            elif name == "ref":
+                self.on_ref(node, src, frame)
             elif name == "let":
                 pending.append((node.end_byte, node, frame))
             elif name == "letc":
@@ -446,6 +468,44 @@ class CallTracer:
         tree = self.p._grammar.parse(synthetic)
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
 
+    def on_ref(self, node, src: bytes, frame: Frame) -> None:
+        """A function named as a value (`.map(Error::regex)`, `.or_else(default_fn)`): used, not called here."""
+        if node.type == "identifier":
+            name = _t(node, src)
+            item = None if name in frame.env else self.value(name, frame)
+        else:
+            item = self.path_value(node, src, frame)
+        if item is not None and item.kind in ("fn", "method") and item.node_id:
+            self.ref(frame.caller, item)
+
+    def ref(self, caller: str, callee) -> None:
+        for target in self.twins.get(id(callee), (callee,)):
+            if target.node_id and target.node_id != caller:
+                self.refs[caller].add(target.node_id)
+
+    def on_macro_def(self, node, src: bytes, line0: int) -> None:
+        """Each rule's transcriber of a `macro_rules!`, walked as a body of the macro. ripgrep's `message!` calls
+        `crate::messages::messages()`: nothing else does. Its calls are recorded as uses (dead_code_refs), not
+        CALLS edges: rust-analyzer indexes no reference in a macro definition, and the expansion sites are where
+        the call happens."""
+        caller = self.macro_at.get((self.path, node.start_byte))
+        if caller is None or caller not in self.st.items:
+            return
+        for rule in node.named_children:
+            right = rule.child_by_field_name("right") if rule.type == "macro_rule" else None
+            if right is None or right.end_byte - right.start_byte < 4:
+                continue
+            body = _transcriber(src[right.start_byte + 1: right.end_byte - 1])
+            synthetic = b"fn __ci_m(){" + body + b"}"
+            frame = self.push(caller, len(synthetic) + 1, None)
+            saved, self.ref_only = self.ref_only, True
+            try:
+                self.walk(self.p._grammar.parse(synthetic).root_node, synthetic, line0 + right.start_point[0], None,
+                          frame)
+            finally:
+                self.ref_only = saved
+            self.stats["macro_bodies"] += 1
+
     def resolve_call(self, node, src: bytes, frame: Frame, cache) -> tuple:
         key = node.id
         if key in cache:
@@ -530,6 +590,9 @@ class CallTracer:
         return "same_file" if self.file_of.get(id(item)) == self.path else "import_resolved"
 
     def edge(self, caller: str, callee, tier: str, line: int, extra: dict) -> None:
+        if self.ref_only:
+            self.ref(caller, callee)
+            return
         for target in self.twins.get(id(callee), (callee,)):
             key = (caller, target.node_id, line)
             if key in self.seen or not target.node_id:
@@ -1551,7 +1614,43 @@ def _t(node, src: bytes) -> str:
     return src[node.start_byte:node.end_byte].decode("utf-8", "replace")
 
 
+def _transcriber(body: bytes) -> bytes:
+    """A macro rule's right-hand side as Rust that parses: ``$crate`` -> ``crate``, ``$x`` -> a placeholder name, and
+    ``$( ... ),*`` -> its contents (the separator and the repetition operator dropped)."""
+    out = bytearray()
+    stack: list[bool] = []  # one entry per open paren: True for a `$(` repetition
+    i, n = 0, len(body)
+    while i < n:
+        c = body[i:i + 1]
+        if c == b"$" and body[i + 1:i + 2] == b"(":
+            stack.append(True)
+            out += b" "
+            i += 2
+            continue
+        if c == b"$":
+            m = re.match(rb"\$([A-Za-z_]\w*)", body[i:])
+            if m:
+                out += b"crate" if m.group(1) == b"crate" else b"__ci_" + m.group(1)
+                i += m.end()
+                continue
+        if c == b"(":
+            stack.append(False)
+        elif c == b")" and stack and stack.pop():  # the end of a `$(` repetition (a plain `)` is copied below)
+            out += b" "
+            m = re.match(rb"\s*[^\s*+?()\[\]{}]?\s*[*+?]", body[i + 1:])
+            i += 1 + (m.end() if m else 0)
+            continue
+        out += c
+        i += 1
+    return bytes(out)
+
+
 def trace_calls(plugin, graph, st, ctx) -> dict[str, int]:
     tracer = CallTracer(plugin, graph, st, ctx)
     tracer.run()
+    for caller, targets in tracer.refs.items():  # pipeline/dead_code.py counts each as a caller (decision 0060)
+        node = graph.get_node(caller)
+        if node is not None:
+            node.metadata["dead_code_refs"] = sorted(targets)
+            tracer.stats["value_refs"] += len(targets)
     return dict(tracer.stats)
