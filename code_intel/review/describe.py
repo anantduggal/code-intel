@@ -200,15 +200,23 @@ class Reason:
     subject: str
     refs: list[str]
     lines: list[int]
+    stated: list[str] = field(default_factory=list)  # sentences of the message that give a reason
+    mechanical: bool = False  # a formatter / typo / lint commit: it moved the lines, it does not say why
 
 
 def why_of_lines(repo: str | Path, sha: str, path: str, lines: list[int]) -> list[Reason]:
     """Which commits added these lines of *path* at *sha*, with their subjects and the issues they cite.
 
-    ``git blame`` on the base side, one call per contiguous block. This is the hook for a richer why layer (commit
-    bodies, PR discussions, linked issues): it takes the same arguments and returns the same records."""
+    ``git blame`` on the base side, one call per contiguous block. Each commit's message is read with the why
+    layer's readers (:mod:`code_intel.advanced.why`), the ones ``code-intel why`` uses: issue references, the
+    sentences that state a reason, and whether the commit only reformats."""
     if not lines:
         return []
+    # The why layer's own readers (code_intel.advanced.why): ticket styles beyond "#N" (gh-N, "Fixed #N --", issue
+    # URLs), the sentences that state a reason, and the commits that only reformat. Imported here, so a review that
+    # never reaches this check does not load it.
+    from code_intel.advanced.why import is_mechanical, parse_refs, reasons
+
     blocks: list[tuple[int, int]] = []
     for ln in sorted(set(lines)):
         if blocks and ln == blocks[-1][1] + 1:
@@ -232,7 +240,11 @@ def why_of_lines(repo: str | Path, sha: str, path: str, lines: list[int]) -> lis
         except (OSError, subprocess.SubprocessError):
             continue
         subject, _, body = msg.partition("\0")
-        out.append(Reason(c, subject.strip(), sorted(set(_REF.findall(subject + " " + body))), sorted(lns)))
+        subject = subject.strip()
+        refs = set(_REF.findall(subject + " " + body))
+        refs |= {m.group(1) for r in parse_refs(subject + "\n" + body) if (m := re.search(r"(\d+)$", r))}
+        out.append(Reason(c, subject, sorted(refs), sorted(lns), stated=reasons(subject, body),
+                          mechanical=is_mechanical(subject)))
     return out
 
 
@@ -492,8 +504,8 @@ def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
         if not lines:
             continue
         for r in why_of_lines(repo, report.base_sha, node.file_path, lines):
-            if r.sha in seen or not (r.refs or _REASON.search(r.subject)):
-                continue
+            if r.sha in seen or r.mechanical or not (r.refs or r.stated or _REASON.search(r.subject)):
+                continue  # a reformat says nothing about why; a commit with no reason has none to defend
             seen.add(r.sha)
             if set(r.refs) & d.refs or r.sha[:7] in d.text:
                 continue  # the description already talks about that change
@@ -502,12 +514,13 @@ def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
                 rule="description-why", severity="info", confidence=0.5,
                 title=f"`{qual_of(s.id)}`: lines this change removes were added in {r.sha[:8]} "
                       f"\"{r.subject[:80]}\"{ref}",
-                message="The description does not say why that reason no longer applies.",
+                message=(f"Its message says: \u201c{r.stated[0]}\u201d " if r.stated else "")
+                        + "The description does not say why that reason no longer applies.",
                 path=node.file_path, line=r.lines[0], side="LEFT", symbol=s.id,
                 evidence=[Evidence(node.file_path, ln, "removed line", ctx.base.line(node.file_path, ln).strip()[:160],
                                    "LEFT", f"git blame: {r.sha[:8]}", True) for ln in r.lines[:3]],
                 suggestion="Say in the description why the original reason no longer holds (or keep the lines).",
-                facts={"commit": r.sha, "refs": r.refs},
+                facts={"commit": r.sha, "refs": r.refs, "reasons": r.stated},
             ))
             if len(out) >= MAX_WHY:
                 break
