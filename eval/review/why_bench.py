@@ -23,22 +23,38 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
 import time
-from collections import Counter
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
 
-from code_intel.review import describe
 from code_intel.review.checks import is_test_path
+from code_intel.review.describe import Reason, why_of_lines
+from code_intel.review.snapshot import git
 
-ARMS = ("plain", "past-formatting")
+ARMS = {"plain": False, "past-formatting": True}  # arm -> why_of_lines(look_past_formatting=...)
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.MULTILINE)
 
 
+@dataclass
+class Arm:
+    owners: dict[str, int] = field(default_factory=dict)  # owner kind -> lines (a dict: asdict() miscopies a Counter)
+    seconds: float = 0.0
+
+
+@dataclass
+class Result:
+    repo: str
+    rev: str
+    commits: int
+    lines: int = 0
+    arms: dict[str, Arm] = field(default_factory=lambda: {a: Arm() for a in ARMS})
+    commits_reaching_a_reason_past_formatting: int = 0
+    examples_formatting_to_reason: list[dict[str, object]] = field(default_factory=list)
+
+
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True, timeout=120).stdout
+    return str(git(repo, *args))
 
 
 def commits(repo: Path, rev: str, n: int) -> list[str]:
@@ -56,90 +72,66 @@ def removed_lines(repo: Path, commit: str) -> dict[str, list[int]]:
     """{base path: base lines the commit removes or rewrites}, non-test Python files only (what the check blames)."""
     try:
         files = _git(repo, "diff", "--name-only", "--diff-filter=MD", f"{commit}^", commit, "--", "*.py").split()
-    except subprocess.CalledProcessError:
+    except RuntimeError:
         return {}  # a root commit
     out: dict[str, list[int]] = {}
-    for path in files:
-        if is_test_path(path):
-            continue
+    for path in (f for f in files if not is_test_path(f)):
         diff = _git(repo, "diff", "-U0", "--no-color", f"{commit}^", commit, "--", path)
-        lines = [
-            ln
-            for m in _HUNK.finditer(diff)
-            for ln in range(int(m.group(1)), int(m.group(1)) + (1 if m.group(2) is None else int(m.group(2))))
-        ]
+        lines = [ln for m in _HUNK.finditer(diff) for ln in range(int(m.group(1)), int(m.group(1)) + int(m.group(2) or 1))]
         if lines:
             out[path] = lines
     return out
 
 
-def run(repo: Path, rev: str, n: int) -> dict[str, Any]:
+def owner_kind(r: Reason) -> str:
+    """What owns a line: a formatting commit, a commit with a reason (what description-why may cite), or neither."""
+    return "formatting" if r.mechanical else "reason" if r.gives_a_reason else "no-reason"
+
+
+def _owners(repo: Path, base: str, path: str, lines: list[int], arm: str, res: Result) -> dict[int, str]:
+    """{line: owner kind} under *arm*, with its time and counts added to *res*."""
+    t0 = time.perf_counter()
+    reasons = why_of_lines(repo, base, path, lines, look_past_formatting=ARMS[arm])
+    res.arms[arm].seconds += time.perf_counter() - t0
+    kind = {ln: owner_kind(r) for r in reasons for ln in r.lines}
+    owners = res.arms[arm].owners
+    for k in (kind.get(ln, "not-blamed") for ln in lines):
+        owners[k] = owners.get(k, 0) + 1
+    return kind
+
+
+def run(repo: Path, rev: str, n: int) -> Result:
     picked = commits(repo, rev, n)
-    totals: dict[str, Counter] = {a: Counter() for a in ARMS}
-    seconds = dict.fromkeys(ARMS, 0.0)
-    examples: list[dict[str, Any]] = []
+    res = Result(repo.name, _git(repo, "rev-parse", "--short", rev).strip(), len(picked))
     gained_commits: set[str] = set()  # commits with a line that reaches a reason only past a formatting commit
-    saved = describe._MAX_REBLAME, describe._ignore_revs_file
-    # how each arm runs why_of_lines: ``plain`` turns off the look past formatting commits (the saved settings are
-    # the shipped ones: read them once, before any arm changes them)
-    settings = {"plain": (0, lambda _repo, _sha: set()), "past-formatting": saved}
-    try:
-        for i, c in enumerate(picked):
-            base = _git(repo, "rev-parse", f"{c}^").strip()
-            for path, lines in removed_lines(repo, c).items():
-                owned: dict[str, dict[int, str]] = {}
-                for arm in ARMS if i % 2 == 0 else ARMS[::-1]:  # alternate the order: git's cache favours the second
-                    describe._MAX_REBLAME, describe._ignore_revs_file = settings[arm]
-                    t0 = time.perf_counter()
-                    reasons = describe.why_of_lines(repo, base, path, lines)
-                    seconds[arm] += time.perf_counter() - t0
-                    kind: dict[int, str] = {}
-                    for r in reasons:
-                        k = (
-                            "formatting"
-                            if r.mechanical
-                            else "reason"
-                            if (r.refs or r.stated or describe._REASON.search(r.subject))
-                            else "no-reason"
-                        )
-                        for ln in r.lines:
-                            kind[ln] = k
-                    for ln in lines:
-                        totals[arm][kind.get(ln, "not-blamed")] += 1
-                    owned[arm] = kind
-                gained = [ln for ln in lines if owned["plain"].get(ln) == "formatting" and owned["past-formatting"].get(ln) == "reason"]
-                if gained:
-                    gained_commits.add(c)
-                    if len(examples) < 10:
-                        examples.append({"commit": c[:10], "path": path, "lines": gained[:5]})
-    finally:
-        describe._MAX_REBLAME, describe._ignore_revs_file = saved
-    return {
-        "repo": repo.name,
-        "rev": _git(repo, "rev-parse", "--short", rev).strip(),
-        "commits": len(picked),
-        "lines": sum(totals["plain"].values()),
-        "arms": {a: {**dict(totals[a]), "seconds": round(seconds[a], 1)} for a in ARMS},
-        "commits_reaching_a_reason_past_formatting": len(gained_commits),
-        "examples_formatting_to_reason": examples,
-    }
+    for i, c in enumerate(picked):
+        base = _git(repo, "rev-parse", f"{c}^").strip()
+        order = list(ARMS) if i % 2 == 0 else list(ARMS)[::-1]  # alternate: git's cache favours the second arm
+        for path, lines in removed_lines(repo, c).items():
+            res.lines += len(lines)
+            kind = {arm: _owners(repo, base, path, lines, arm, res) for arm in order}
+            gained = [ln for ln in lines if kind["plain"].get(ln) == "formatting" and kind["past-formatting"].get(ln) == "reason"]
+            if gained:
+                gained_commits.add(c)
+                if len(res.examples_formatting_to_reason) < 10:
+                    res.examples_formatting_to_reason.append({"commit": c[:10], "path": path, "lines": gained[:5]})
+    res.commits_reaching_a_reason_past_formatting = len(gained_commits)
+    return res
 
 
-def table(res: dict[str, Any]) -> str:
+def table(res: Result) -> str:
     rows = [
-        f"{res['commits']} commits of {res['repo']} at {res['rev']}, {res['lines']} removed or rewritten lines",
+        f"{res.commits} commits of {res.repo} at {res.rev}, {res.lines} removed or rewritten lines",
         "",
         "| arm | owned by formatting | owned by a commit with a reason | with no reason | not blamed | seconds |",
         "|---|---:|---:|---:|---:|---:|",
     ]
-    for arm, s in res["arms"].items():
-        rows.append(
-            f"| {arm} | {s.get('formatting', 0)} | {s.get('reason', 0)} | {s.get('no-reason', 0)} | "
-            f"{s.get('not-blamed', 0)} | {s['seconds']} |"
-        )
+    for name, arm in res.arms.items():
+        o = {k: arm.owners.get(k, 0) for k in ("formatting", "reason", "no-reason", "not-blamed")}
+        rows.append(f"| {name} | {o['formatting']} | {o['reason']} | {o['no-reason']} | {o['not-blamed']} | {arm.seconds:.1f} |")
     rows += [
         "",
-        f"commits with a line that reaches a reason only past a formatting commit: {res['commits_reaching_a_reason_past_formatting']}",
+        f"commits with a line that reaches a reason only past a formatting commit: {res.commits_reaching_a_reason_past_formatting}",
     ]
     return "\n".join(rows)
 
@@ -154,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     res = run(args.repo.resolve(), args.rev, args.commits)
     print(table(res))
     if args.out:
-        args.out.write_text(json.dumps(res, indent=2) + "\n")
+        args.out.write_text(json.dumps(asdict(res), indent=2) + "\n")
     return 0
 
 

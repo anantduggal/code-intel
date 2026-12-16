@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from code_intel.review.describe import check_description, parse, sentences
+from code_intel.review.describe import check_description, parse, sentences, why_of_lines
 from code_intel.review.engine import review
 from code_intel.tests import test_review_checks as base
 from code_intel.tests.test_review_checks import _change
@@ -120,80 +120,83 @@ def test_tests_claims(shop):
     assert any("`test_round_digits`" in t and "not in the repository" in t for t in titles)
 
 
-def test_why_of_removed_lines_comes_from_the_commit_that_added_them(shop):
-    _change(shop, "shop/pricing.py", "    return round(value, 2)", "    value = value or 0\n    return round(value, 2)")
+GUARD = "    value = value or 0\n"
+
+
+def _commit(shop, old: str, new: str, message: str) -> str:
+    """Edit shop/pricing.py and commit it with *message*: the commit's sha."""
     import subprocess
 
-    subprocess.run(["git", "commit", "-q", "--amend", "-m", "Fix crash on None prices (#12)"], cwd=shop.path,
-                   check=True, capture_output=True)
-    _change(shop, "shop/pricing.py", "    value = value or 0\n", "")
-    report = review(shop.path, "HEAD~1..HEAD")
-    [f] = [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
-    assert "#12" in f.title and "Fix crash on None prices" in f.title and f.side == "LEFT"
-    assert not [f for f in _desc(report, "Simplify `round_price`; #12 is fixed upstream.", repo=shop.path)
-                if f.rule == "description-why"]
-
-
-def _commit_line_then_remove_it(shop, message: str):
-    import subprocess
-
-    _change(shop, "shop/pricing.py", "    return round(value, 2)", "    value = value or 0\n    return round(value, 2)")
+    _change(shop, "shop/pricing.py", old, new)
     subprocess.run(["git", "commit", "-q", "--amend", "-m", message], cwd=shop.path, check=True, capture_output=True)
-    _change(shop, "shop/pricing.py", "    value = value or 0\n", "")
+    return _sha(shop.path, "HEAD")
+
+
+def _add_guard(shop, message: str, guard: str = GUARD) -> str:
+    return _commit(shop, "    return round(value, 2)", guard + "    return round(value, 2)", message)
+
+
+def _guard_reformatted(shop, reformat_message: str) -> str:
+    """A guard added for a reason (#12), then its line reformatted in a commit of its own: that commit's sha."""
+    _add_guard(shop, "Fix crash on None prices (#12)", guard="    value = value  or 0\n")
+    return _commit(shop, "    value = value  or 0\n", GUARD, reformat_message)
+
+
+def _review_removing_the_guard(shop):
+    _change(shop, "shop/pricing.py", GUARD, "")
     return review(shop.path, "HEAD~1..HEAD")
+
+
+def _why_findings(report, shop, description: str = "Simplify `round_price`."):
+    return [f for f in _desc(report, description, repo=shop.path) if f.rule == "description-why"]
+
+
+def test_why_of_removed_lines_comes_from_the_commit_that_added_them(shop):
+    _add_guard(shop, "Fix crash on None prices (#12)")
+    report = _review_removing_the_guard(shop)
+    [f] = _why_findings(report, shop)
+    assert "#12" in f.title and "Fix crash on None prices" in f.title and f.side == "LEFT"
+    assert not _why_findings(report, shop, "Simplify `round_price`; #12 is fixed upstream.")
 
 
 def test_why_quotes_the_reason_the_commit_message_states(shop):
     # No "fix", no issue number: only the body says why. The why layer's reader finds that sentence.
-    report = _commit_line_then_remove_it(
-        shop, "Default missing prices\n\nFree items arrive with no price, so the value must default to 0 to avoid a "
-              "TypeError in round().")
-    [f] = [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+    _add_guard(shop, "Default missing prices\n\nFree items arrive with no price, so the value must default to 0 to "
+                     "avoid a TypeError in round().")
+    [f] = _why_findings(_review_removing_the_guard(shop), shop)
     assert "must default to 0 to avoid a TypeError" in f.message
 
 
 def test_why_ignores_lines_a_formatter_added(shop):
     # A reformat moved the lines; it says nothing about why they exist, so it is not cited as their reason.
-    report = _commit_line_then_remove_it(shop, "style: run black (fix #7)")
-    assert not [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+    _add_guard(shop, "style: run black (fix #7)")
+    assert not _why_findings(_review_removing_the_guard(shop), shop)
 
 
 def test_why_looks_past_a_formatter_to_the_commit_that_wrote_the_line(shop):
-    # The guard is written for a reason, then a formatter rewrites its line. Plain blame stops at the formatter,
-    # which says nothing; blame past it reaches the reason, and the evidence names the commit it looked past.
-    import subprocess
-
-    _change(shop, "shop/pricing.py", "    return round(value, 2)", "    value = value  or 0\n    return round(value, 2)")
-    subprocess.run(["git", "commit", "-q", "--amend", "-m", "Fix crash on None prices (#12)"], cwd=shop.path,
-                   check=True, capture_output=True)
-    _change(shop, "shop/pricing.py", "    value = value  or 0\n", "    value = value or 0\n")
-    subprocess.run(["git", "commit", "-q", "--amend", "-m", "style: run black"], cwd=shop.path, check=True,
-                   capture_output=True)
-    black = _sha(shop.path, "HEAD")
-    _change(shop, "shop/pricing.py", "    value = value or 0\n", "")
-    report = review(shop.path, "HEAD~1..HEAD")
-    [f] = [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+    # Plain blame stops at the formatter, which says nothing; blame past it reaches the reason, and the evidence
+    # names the commit it looked past, so the claim can be checked.
+    black = _guard_reformatted(shop, "style: run black")
+    [f] = _why_findings(_review_removing_the_guard(shop), shop)
     assert "#12" in f.title and "Fix crash on None prices" in f.title
     assert f.evidence[0].fact == f"git blame: {f.facts['commit'][:8]}, past formatting {black[:8]}"
     assert f.facts["past_formatting"] == [black]
 
 
-def test_why_skips_the_commits_in_git_blame_ignore_revs_and_survives_unknown_ones(shop):
-    # A project lists its formatter passes in .git-blame-ignore-revs; a sha this clone lacks must not break blame.
-    import subprocess
+def test_plain_blame_names_the_formatter(shop):
+    black = _guard_reformatted(shop, "style: run black")
+    line = (shop.path / "shop/pricing.py").read_text().splitlines().index(GUARD.rstrip("\n")) + 1
+    [r] = why_of_lines(shop.path, "HEAD", "shop/pricing.py", [line], look_past_formatting=False)
+    assert r.sha == black and r.mechanical and not r.gives_a_reason
 
-    _change(shop, "shop/pricing.py", "    return round(value, 2)", "    value = value  or 0\n    return round(value, 2)")
-    subprocess.run(["git", "commit", "-q", "--amend", "-m", "Fix crash on None prices (#12)"], cwd=shop.path,
-                   check=True, capture_output=True)
-    _change(shop, "shop/pricing.py", "    value = value  or 0\n", "    value = value or 0\n")
-    subprocess.run(["git", "commit", "-q", "--amend", "-m", "Tidy pricing"], cwd=shop.path, check=True,
-                   capture_output=True)  # a reformat whose subject does not say so: only the file knows
-    tidy = _sha(shop.path, "HEAD")
+
+def test_why_skips_the_commits_in_git_blame_ignore_revs_and_survives_unknown_ones(shop):
+    # "Tidy pricing" does not say it only reformats: only the project's list does. A listed sha this clone lacks
+    # must not break blame.
+    tidy = _guard_reformatted(shop, "Tidy pricing")
     (shop.path / ".git-blame-ignore-revs").write_text(f"# formatter passes\n{tidy}\n{'0' * 39}1  # not in this clone\n")
     shop.commit("list the formatter pass")
-    _change(shop, "shop/pricing.py", "    value = value or 0\n", "")
-    report = review(shop.path, "HEAD~1..HEAD")
-    [f] = [f for f in _desc(report, "Simplify `round_price`.", repo=shop.path) if f.rule == "description-why"]
+    [f] = _why_findings(_review_removing_the_guard(shop), shop)
     assert "#12" in f.title
 
 

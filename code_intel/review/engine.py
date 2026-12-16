@@ -12,13 +12,14 @@ from pathlib import Path
 
 from code_intel.review.checks import (
     ALL_CHECKS,
+    Context,
     build_context,
     changed_symbols,
     is_test_path,
     run_checks,
 )
 from code_intel.review.linemap import Diff, git_diff
-from code_intel.review.model import SEVERITIES, Finding, Report
+from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
 from code_intel.review.snapshot import (
     WORKTREE,
     Snapshot,
@@ -138,20 +139,32 @@ def review_snapshots(
     report.context = ctx
     report.findings = _merge(run_checks(ctx, checks))
     report.changed = changed_symbols(ctx)
-    # Every changed symbol's selected tests, each at its best rank across symbols (call paths first, then paths
-    # through an object, then names), so the first ids are the closest tests of the whole change.
+    selected = _tests_to_run(ctx, report.changed)
+    report.tests_to_run = selected[:40]
+    report.units = units(ctx, report)
+    timings["checks_s"] = round(time.perf_counter() - t, 3)
+    report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
+    if _has_non_python_code(report):
+        report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
+                            "indexed language")
+    return report
+
+
+def _tests_to_run(ctx: Context, changed: list[ChangedSymbol]) -> list[str]:
+    """Every changed symbol's selected tests, each at its best rank across symbols (call paths first, then paths
+    through an object, then names), so the first ids are the closest tests of the whole change."""
     best: dict[str, tuple] = {}
-    for c in report.changed:
+    for c in changed:
         ix = ctx.bix if c.change in ("removed", "moved", "renamed") else ctx.hix
         for h in ix.selected_tests(c.id):
             key = (*h.rank(), h.node_id)
-            if h.node_id not in best or key < best[h.node_id]:
-                best[h.node_id] = key
-    report.tests_to_run = [tid for tid, _ in sorted(best.items(), key=lambda kv: kv[1])][:40]
-    selected = len(best)
-    report.units = units(ctx, report)
-    timings["checks_s"] = round(time.perf_counter() - t, 3)
-    report.stats = {
+            best[h.node_id] = min(key, best.get(h.node_id, key))
+    return [tid for tid, _ in sorted(best.items(), key=lambda kv: kv[1])]
+
+
+def _stats(bsnap: Snapshot, hsnap: Snapshot, ctx: Context, report: Report, timings: dict[str, float],
+           tests_selected: int) -> dict:
+    return {
         "timings": timings,
         "base_graph": {"nodes": bsnap.graph.node_count, "edges": bsnap.graph.edge_count},
         "head_graph": {"nodes": hsnap.graph.node_count, "edges": hsnap.graph.edge_count},
@@ -159,13 +172,12 @@ def review_snapshots(
         "symbols": {"added": len(ctx.added_ids), "removed": len(ctx.removed_ids),
                     "modified": len(ctx.modified_ids), "moved": len(ctx.moved), "renamed": len(ctx.renamed)},
         "test_files_changed": sum(1 for f in report.files if is_test_path(f["path"])),
-        "tests_selected": selected,  # tests_to_run lists the first 40
+        "tests_selected": tests_selected,  # tests_to_run lists the first 40
     }
-    non_py = sorted({f["path"] for f in report.files if not f["path"].endswith(".py")})
-    if any(p.endswith((".ts", ".tsx", ".js", ".jsx", ".go")) for p in non_py):
-        report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
-                            "indexed language")
-    return report
+
+
+def _has_non_python_code(report: Report) -> bool:
+    return any(f["path"].endswith((".ts", ".tsx", ".js", ".jsx", ".go")) for f in report.files)
 
 
 UNIT_MAX_LINES = 300
