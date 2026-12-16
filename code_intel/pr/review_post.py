@@ -14,19 +14,27 @@ module decides how GitHub shows it, which has rules of its own:
   review's body, are skipped, and a push with nothing new posts no review.
 - **A fallback.** If GitHub still rejects an anchor, the same findings are posted once more, all in the body: a review
   in the body is better than none.
+- **Fixed threads close.** When a later push no longer has a finding, its inline thread gets a "fixed in <sha>" reply
+  and is resolved, so the open threads are the problems that are still there. Only when the findings are complete
+  (the checks ran, none failed, none were cut). Otherwise a finding that is missing is unknown, not fixed. A
+  finding that comes back reopens the thread code-intel resolved; a thread a person resolved, or reopened after
+  code-intel's reply, is theirs and is left alone.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from code_intel.pr.diff import FileDiff
 
 REVIEW_MARKER = "<!-- code-intel:review -->"
 _KEY = "<!-- code-intel:finding:{} -->"
 _KEY_RE = re.compile(r"<!-- code-intel:finding:([0-9a-zA-Z_-]+) -->")
+_MARK = "<!-- code-intel:{}:{} -->"  # (fixed | reopened, finding id) on code-intel's replies in a thread
+_MARK_RE = re.compile(r"<!-- code-intel:(fixed|reopened):([0-9a-zA-Z_-]+) -->")
 _ICON = {"error": "🔴", "warning": "🟡", "info": "🔵"}
 #: Findings listed per review body; the rest are counted (GitHub caps a body at 65,536 characters).
 _BODY_LIMIT = 40
@@ -161,3 +169,110 @@ def post_review(client: Any, number: int, head_sha: str, findings: list[dict[str
         # GitHub's diff did not show one of the anchors (it computes hunks itself): keep the review, lose the anchors.
         client.create_review(number, head_sha, review_body(plan, findings, all_in_body=True), [], event=event)
         return f"review: {len(fresh)} in the body (GitHub rejected an inline anchor) ({event})"
+
+
+def checks_complete(report: dict[str, Any]) -> bool:
+    """True when ``report["findings"]`` is every finding the checks found: they ran, did not fail, and nothing was cut.
+    Only then does a finding's absence mean it was fixed."""
+    checks = report.get("checks")
+    if "findings" not in report or not isinstance(checks, dict) or checks.get("error"):
+        return False
+    return not any("not shown" in str(n) for n in checks.get("notes") or [])  # engine.filter_report's cut
+
+
+@dataclass
+class ThreadPlan:
+    resolve: list[tuple[dict[str, Any], str, bool]] = field(default_factory=list)  # (thread, finding id, reply first)
+    reopen: list[tuple[dict[str, Any], str]] = field(default_factory=list)
+
+
+def plan_threads(threads: list[dict[str, Any]], current: set[str]) -> ThreadPlan:
+    """Which code-intel threads to resolve (their finding is gone) and which to reopen (it came back).
+
+    A thread is code-intel's when its first comment carries exactly one finding key. Its later code-intel replies
+    carry a mark (fixed / reopened), so the thread's own text says what code-intel did last, and nothing is stored
+    anywhere else.
+    """
+    plan = ThreadPlan()
+    for t in threads:
+        fid = _finding_of(t)
+        if fid is None:
+            continue
+        action = _thread_action(t, fid, current)
+        if action == "reopen":
+            plan.reopen.append((t, fid))
+        elif action:
+            plan.resolve.append((t, fid, action == "reply-and-resolve"))
+    return plan
+
+
+def _finding_of(thread: dict[str, Any]) -> str | None:
+    """The finding a code-intel thread is about; None for a thread code-intel did not open."""
+    bodies = thread.get("bodies") or []
+    keys = _KEY_RE.findall(bodies[0]) if bodies else []
+    return keys[0] if len(keys) == 1 and thread.get("comment_id") else None
+
+
+def _thread_action(thread: dict[str, Any], fid: str, current: set[str]) -> Literal["reply-and-resolve", "resolve", "reopen"] | None:
+    """What one code-intel thread needs. None: nothing, or the call is a person's (they resolved or reopened it)."""
+    bodies = thread["bodies"]
+    last_is_our_fix = ("fixed", fid) in _MARK_RE.findall(bodies[-1])
+    if fid in current:
+        return "reopen" if thread.get("resolved") and last_is_our_fix else None
+    if thread.get("resolved"):
+        return None
+    marks = _marks_for(fid, bodies[1:])
+    if not marks or marks[-1] == "reopened":
+        return "reply-and-resolve"
+    # replied "fixed" before but the resolve did not go through: retry it. Otherwise a person reopened it: theirs now
+    return "resolve" if last_is_our_fix else None
+
+
+def _marks_for(fid: str, replies: list[str]) -> list[str]:
+    """What code-intel said about *fid* in these replies, oldest first: "fixed" / "reopened"."""
+    return [kind for body in replies for kind, mid in _MARK_RE.findall(body) if mid == fid]
+
+
+def sync_threads(client: Any, number: int, head_sha: str, report: dict[str, Any]) -> str:
+    """Resolve the threads of findings this push fixed, reopen those that came back. Returns a one-line summary.
+    A GitHub error here is reported, never raised: the comment and the review are already posted."""
+    from code_intel.pr.github import GitHubError
+
+    if not checks_complete(report):
+        return "threads: left as they are (the checks did not all run, so a missing finding is not a fixed one)"
+    current = {f["id"] for f in report["findings"] if f.get("id")}
+    t0 = time.perf_counter()
+    try:
+        plan = plan_threads(client.review_threads(number), current)
+    except GitHubError as exc:
+        return f"threads: not read ({exc})"
+    resolved, reopened, failed = _apply_thread_plan(client, number, head_sha[:8], plan)
+    # The time is printed because it is GitHub's (one GraphQL read, plus a reply and a mutation per thread changed):
+    # the job log is where it gets measured.
+    line = f"threads: {resolved} resolved as fixed, {reopened} reopened"
+    line += f" in {round((time.perf_counter() - t0) * 1000)} ms"
+    return line + (f" ({len(failed)} failed: {failed[0]})" if failed else "")
+
+
+def _apply_thread_plan(client: Any, number: int, short: str, plan: ThreadPlan) -> tuple[int, int, list[str]]:
+    """Carry out *plan*: (threads resolved, threads reopened, GitHub errors). One failure never stops the others."""
+    from code_intel.pr.github import GitHubError
+
+    resolved, reopened, failed = 0, 0, []
+    for t, fid, reply in plan.resolve:
+        try:
+            if reply:
+                body = f"✅ Fixed in `{short}`: the checks no longer report this.\n\n" + _MARK.format("fixed", fid)
+                client.reply_to_review_comment(number, t["comment_id"], body)
+            client.set_thread_resolved(t["id"], True)
+            resolved += 1
+        except GitHubError as exc:
+            failed.append(str(exc))
+    for t, fid in plan.reopen:
+        try:
+            client.set_thread_resolved(t["id"], False)
+            client.reply_to_review_comment(number, t["comment_id"], f"↩️ Reported again in `{short}`.\n\n" + _MARK.format("reopened", fid))
+            reopened += 1
+        except GitHubError as exc:
+            failed.append(str(exc))
+    return resolved, reopened, failed

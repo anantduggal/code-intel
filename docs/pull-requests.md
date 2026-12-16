@@ -56,6 +56,16 @@ each one sits on the line it is about:
 - each finding has a stable id, hidden in its comment. A later push posts only the findings that are not on the pull
   request yet, and a push with nothing new posts no review. The comment above it is still edited on every push.
 
+When a later push fixes a finding, so that the checks no longer report it, its thread gets a reply "Fixed in
+`<sha>`" and is resolved. The open threads are then the problems that are still there. If the finding comes back,
+the thread is reopened. Two rules keep this from closing anything it should not:
+- it acts only when the findings are complete: the checks ran, none failed, and none were cut. Otherwise a missing
+  finding means unknown, not fixed;
+- a thread a person resolved, or reopened after the "fixed" reply, belongs to them and is left alone.
+
+`resolve-fixed: "false"` (locally `--keep-fixed`) leaves threads as they are. Why it works this way:
+[decision 0027](decisions/0027-fixed-findings-resolve-their-threads.md).
+
 `review: "false"` turns it off. `review-event: request-changes` blocks the merge while a new finding is an error;
 the default is a plain comment. Locally, `code-intel pr --base main --head HEAD --review` prints where each finding
 would go, without posting.

@@ -84,6 +84,8 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
               help="Also post the report's findings as one GitHub review, inline on the changed lines")
 @click.option("--review-event", type=click.Choice(["comment", "request-changes"]), default="comment", show_default=True,
               help="request-changes: block the merge when a new finding is an error")
+@click.option("--resolve-fixed/--keep-fixed", default=True, show_default=True,
+              help="With --review: resolve the thread of a finding this push no longer has, reopen one that is back")
 @click.option("--token", envvar="GITHUB_TOKEN", default=None, help="Token for --post (default $GITHUB_TOKEN)")
 @click.option("--gh-repo", envvar="GITHUB_REPOSITORY", default=None, help="owner/name (default: from the event)")
 @click.option("--api-url", envvar="GITHUB_API_URL", default=None, help="GitHub API root (default api.github.com)")
@@ -99,7 +101,7 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
 def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo: str, post: bool, token: str | None,
        gh_repo: str | None, api_url: str | None, server_url: str, output: Path | None, note: str, depth: int,
        fail_on: tuple[str, ...], as_json: bool, checks: bool = True, with_review: bool = False,
-       review_event: str = "comment") -> None:
+       review_event: str = "comment", resolve_fixed: bool = True) -> None:
     """The pull-request report: changed symbols, blast radius, callers outside the diff, dead code, hubs, tests.
 
     In GitHub Actions it reads the pull request from the event; locally pass --base/--head (a dry run unless
@@ -185,6 +187,10 @@ def pr(event_path: str | None, base: str | None, head: str | None, db: str, repo
                 from code_intel.pr.review_post import post_review
 
                 click.echo(post_review(client, number, head_sha, report["findings"], review_diffs, mode=review_event))
+                if resolve_fixed:
+                    from code_intel.pr.review_post import sync_threads
+
+                    click.echo(sync_threads(client, number, head_sha, report))
         except GitHubError as exc:
             # A fork's token is read-only: the report is still in the job summary.
             click.echo(f"Warning: could not post the comment ({exc}); the report is in the job summary.", err=True)
