@@ -61,9 +61,12 @@ How much the column says depends on how a project writes its commits. On code-in
 state a reason, and none has a PR number, because its history is linear. On click 8.1.7, 1 of 57 states a reason
 and 21 have a PR, from their merge commits.
 
+The pages read the latest 5,000 commits that change documented code. Commits that change only other files do not
+count, so a README edit, or a commit of the generated pages themselves, never pushes an older change off a page.
+
 The "Introduced in" line is written only when the history was read back to the first commit. In a shallow clone
-(`git clone --depth`, a CI default) or with more commits than the history limit, the oldest commit read did not add
-the module, so the page says nothing rather than something false.
+(`git clone --depth`, a CI default) or with more commits to documented code than that limit, the oldest commit read
+did not add the module, so the page says nothing rather than something false.
 
 For one symbol rather than a whole module, `code-intel why <symbol>` follows its current lines through blame and
 `git log -L`.

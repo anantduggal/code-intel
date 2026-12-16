@@ -16,7 +16,7 @@ from code_intel.cli import cli
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.synthesis.module_docs import DocsOptions, generate_docs, is_test_path
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.graph_fixture import build_python_graph, write_repo
 from pipeline.symbol_table import SymbolTable
 
 _EVAL_DIR = Path(__file__).resolve().parents[2] / "eval"
@@ -100,11 +100,15 @@ def test_service():
 }
 
 
+def _commit_env(date: str, author: str = "Dana Shop") -> dict[str, str]:
+    """A git environment that commits as ``author`` at ``date``, so page output does not depend on the clock."""
+    return {**os.environ, "GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": "dev@example.com",
+            "GIT_COMMITTER_NAME": author, "GIT_COMMITTER_EMAIL": "dev@example.com",
+            "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+
+
 def _commit(root: Path) -> None:
-    env = {**os.environ, "GIT_AUTHOR_NAME": "Dana Shop", "GIT_AUTHOR_EMAIL": "dana@example.com",
-           "GIT_COMMITTER_NAME": "Dana Shop", "GIT_COMMITTER_EMAIL": "dana@example.com",
-           "GIT_AUTHOR_DATE": "2026-01-02T03:04:05+00:00", "GIT_COMMITTER_DATE": "2026-01-02T03:04:05+00:00"}
-    subprocess.run(["git", "commit", "-q", "-m", "add the shop"], cwd=root, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "-m", "add the shop"], cwd=root, check=True, env=_commit_env("2026-01-02T03:04:05+00:00"))
 
 
 def _git(root: Path, *args: str) -> str:
@@ -419,12 +423,12 @@ def test_a_summary_does_not_disturb_the_checked_facts(shop, tmp_path):
 
 
 def _commit_change(root: Path, path: str, message: str, date: str, author: str = "Dana Shop") -> None:
-    """Append a comment to ``path`` and commit it with ``message`` at ``date``."""
+    """Append a line to ``path`` (created when missing) and commit it with ``message`` at ``date``."""
     target = root / path
-    target.write_text(target.read_text(encoding="utf-8") + f"# {date}\n", encoding="utf-8")
-    env = {**os.environ, "GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": "dev@example.com",
-           "GIT_COMMITTER_NAME": author, "GIT_COMMITTER_EMAIL": "dev@example.com",
-           "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    old = target.read_text(encoding="utf-8") if target.exists() else ""
+    target.write_text(old + f"# {date}\n", encoding="utf-8")
+    env = _commit_env(date, author)
     subprocess.run(["git", "add", path], cwd=root, check=True, env=env)
     subprocess.run(["git", "commit", "-q", "-m", message], cwd=root, check=True, env=env)
 
@@ -490,6 +494,53 @@ def test_history_without_a_full_read_does_not_claim_an_introducing_commit(shop, 
     assert "Owners and recent changes" in page and "Introduced in" not in page
 
 
+def _docs_output(out: Path) -> dict[str, bytes]:
+    """Every file ``code-intel docs`` wrote, by path: what a commit outside the documented code must leave alone,
+    the index's commit stamp and docs.json included."""
+    return {str(p.relative_to(out)): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["NOTES.txt", "docs/code-intel/index.md", "shop/tests/test_cart.py"],
+    ids=["a notes file", "the committed docs", "an undocumented sub-folder"],
+)
+def test_a_commit_outside_the_documented_code_does_not_slide_a_full_history_window(shop, tmp_path, path):
+    """The window (``max_commits``) counts only commits that touch documented code. A commit elsewhere, the merge of
+    a committed-docs pull request included, would otherwise push the oldest commit out and change the pages."""
+    root, graph = shop
+    _commit_change(root, "shop/cart.py", "fix(cart): keep the cart sorted", "2026-02-01T10:00:00+00:00")
+    out, opts = tmp_path / "docs", DocsOptions(max_commits=1)
+    generate_docs(graph, root, out, opts)
+    before = _docs_output(out)
+    _commit_change(root, path, "chore: notes", "2026-03-01T10:00:00+00:00")
+    generate_docs(graph, root, out, opts)
+    assert _docs_output(out) == before
+
+
+def test_a_frontend_repository_counts_only_its_own_commits_to_documented_code(tmp_path):
+    """A repository mounted with ``--frontend`` has its own history and its own window, read from its own root."""
+    root, web = tmp_path / "shop-repo", tmp_path / "web-repo"
+    app = '"""Storefront pages."""\n\n\ndef home():\n    """The landing page."""\n    return "home"\n'
+    graph = build_python_graph(root, {**SHOP, "frontend/web/app.py": app})
+    _commit(root)
+    write_repo(web, {"web/app.py": app})
+    _commit(web)
+    _commit_change(web, "web/app.py", "feat(web): show the cart count", "2026-02-01T10:00:00+00:00")
+    _commit_change(web, "README.md", "docs: how to run the storefront", "2026-03-01T10:00:00+00:00")
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out, DocsOptions(max_commits=1, frontend_root=web))
+    page = next(p for p in json.loads((out / "docs.json").read_text())["pages"] if p["module"] == "frontend/web")
+    assert "show the cart count" in (out / page["page"]).read_text()
+
+
+def test_the_history_is_read_for_each_folder_and_extension_and_names_odd_files_literally():
+    from code_intel.synthesis.module_docs import _pathspecs
+
+    specs = _pathspecs(["shop/cart.py", "shop/models.py", "Makefile", "odd[1].py", "setup.py"])
+    assert specs == [":(glob)*.py", ":(glob)shop/*.py", ":(literal)Makefile", ":(literal)odd[1].py"]
+
+
 def test_a_quoted_reason_keeps_its_angle_brackets(shop, tmp_path):
     """A reason is free text from a commit message: "List<str>" must not render as an HTML tag and vanish."""
     root, graph = shop
@@ -504,9 +555,7 @@ def test_a_quoted_reason_keeps_its_angle_brackets(shop, tmp_path):
 def test_a_change_merged_through_a_pull_request_shows_that_pr(shop, tmp_path):
     """A commit that came in through a "Merge pull request #N" merge gets that PR, by the `why` tool's own rule."""
     root, graph = shop
-    env = {**os.environ, "GIT_AUTHOR_NAME": "Dana Shop", "GIT_AUTHOR_EMAIL": "dev@example.com",
-           "GIT_COMMITTER_NAME": "Dana Shop", "GIT_COMMITTER_EMAIL": "dev@example.com",
-           "GIT_AUTHOR_DATE": "2026-02-03T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-02-03T10:00:00+00:00"}
+    env = _commit_env("2026-02-03T10:00:00+00:00")
     main = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=root, capture_output=True, text=True,
                           check=True).stdout.strip()
     subprocess.run(["git", "checkout", "-q", "-b", "order-notes"], cwd=root, check=True, env=env)
