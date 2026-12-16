@@ -292,6 +292,19 @@ def test_two_records_with_one_number_fail_with_the_fix(tmp_path: Path) -> None:
         hooks.records(tmp_path)
 
 
+def test_a_record_may_start_with_front_matter(tmp_path: Path) -> None:
+    """Front matter is allowed and ignored: the index reads the title line and the Status line."""
+    hooks = _docs_hooks()
+    folder = tmp_path / "decisions"
+    folder.mkdir()
+    _write_record(folder, "0020-hook.md", "Proposed. Refines [0006](0006-x.md).")
+    page = (folder / "0020-hook.md").read_text(encoding="utf-8")
+    (folder / "0020-hook.md").write_text("---\nnumber: 20\ntitle: ignored\n---\n\n" + page, encoding="utf-8")
+    (record,) = hooks.records(tmp_path)
+    assert (record.number, record.title, record.status_words) == ("0020", "Record 0020", "Proposed")
+    assert record.relations[0].target == "0006"
+
+
 def test_the_index_table_replaces_the_note_for_github_readers() -> None:
     hooks = _docs_hooks()
     index = (DOCS / "decisions" / "index.md").read_text(encoding="utf-8")

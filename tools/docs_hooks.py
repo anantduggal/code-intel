@@ -24,6 +24,9 @@ INDEX = f"{DECISIONS}/index.md"
 TABLE_START, TABLE_END = "<!-- decision-records -->", "<!-- /decision-records -->"
 RECORD_NAME = re.compile(r"^(\d{4})-[\w.-]+\.md$")
 TITLE = re.compile(r"^# (\d{4})\. (.+)$")
+# A record may start with YAML front matter (MkDocs strips it from the page). The index does not read it: the title
+# line and the Status line are the record's own words, and one source cannot drift from another.
+FRONT_MATTER = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
 STATUS = re.compile(r"^\*\*Status:\*\*\s*(.+)$", re.MULTILINE)
 STATUS_WORDS = re.compile(r"\b(accepted|proposed|in progress|superseded|deprecated|rejected)\b", re.IGNORECASE)
 # "Extends [0001](...)", "Refines [0006](...)", "Supersedes the on-disk format in [0002](...)": the verb, then the
@@ -82,11 +85,14 @@ def parse_record(path: Path) -> Record:
     match = RECORD_NAME.match(path.name)
     if not match:
         raise RecordError(f"{path.name}: a record is named NNNN-slug.md")
-    text = path.read_text(encoding="utf-8")
-    first = text.splitlines()[0] if text else ""
+    text = FRONT_MATTER.sub("", path.read_text(encoding="utf-8"), count=1)
+    first = next((line for line in text.splitlines() if line.strip()), "")
     title = TITLE.match(first)
     if not title or title.group(1) != match.group(1):
-        raise RecordError(f"{path.name}: the first line must be '# {match.group(1)}. <title>'")
+        raise RecordError(
+            f"{path.name}: the first line must be '# {match.group(1)}. <title>' (after the front matter, if any); "
+            "the index reads the title and the **Status:** line, not front matter"
+        )
     status = STATUS.search(text)
     if not status:
         raise RecordError(f"{path.name}: no '**Status:**' line")

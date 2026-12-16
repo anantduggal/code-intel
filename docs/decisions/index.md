@@ -9,6 +9,7 @@ A change that makes a design decision adds one file, `docs/decisions/NNNN-slug.m
 below and the site's navigation are built from the records when the site is built (`tools/docs_hooks.py`), so no
 other file lists them.
 - **Title**: the first line is `# NNNN. Title`, with the next number in your block (see [Numbering](#numbering)).
+  Front matter above it is allowed but not read: the table comes from the title line and the Status line.
 - **Status**: a `**Status:**` line saying Accepted, Proposed or In progress, with the commit. If the record
   extends, refines or supersedes an older one, it says so there with a link, for example "Refines
   [0006](0006-calls-traced-below-l3.md)." The older record's page then names the newer one. The older file is not
