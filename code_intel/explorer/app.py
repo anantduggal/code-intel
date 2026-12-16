@@ -66,7 +66,7 @@ from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
-from search.engine import SearchEngine, load_search_engine, looks_like_identifier
+from search.engine import SearchEngine, load_engine_neighbours, load_search_engine, looks_like_identifier
 from search.hybrid import SearchResult
 from search.literal import LiteralIndex, looks_like_literal
 from search.local_embed import load_local_semantic
@@ -234,6 +234,7 @@ def register_tools(
             semantic=semantic,
             body=body_index,
             literal=LiteralIndex(symbols, roots) if symbols is not None and roots else None,
+            neighbours=load_engine_neighbours(db_path.parent, symbols) if db_path else None,
         )
         if local is not None:
             search_engine.semantic_weight = local[1].semantic_weight
