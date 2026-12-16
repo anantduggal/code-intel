@@ -7,6 +7,7 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import INITIAL_FILES, Repo, build, load
@@ -62,7 +63,7 @@ def test_summary_pickle_and_db_agree(tmp_path: Path, monkeypatch) -> None:
     pickled: dict[str, int] = {}
     for e in load(db).iter_edges():
         pickled[e.type.value] = pickled.get(e.type.value, 0) + 1
-    adapter = KuzuAdapter(db)
+    adapter = KuzuAdapter(resolve_graph(db))
     adapter.init_db()
     rows = adapter.query("MATCH ()-[r:CodeRelation]->() RETURN r.type, count(*)")
     stored = {t: int(n) for t, n in rows}

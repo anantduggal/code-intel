@@ -30,6 +30,7 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from code_intel.constants import EdgeType
+from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph
 from pipeline.invariants import Layer1Diff, Violation, check_invariants, diff_layer1
 
@@ -261,8 +262,9 @@ class SearchSidecars:
 
 
 def load_search(db: Path) -> SearchSidecars:
-    text = json.loads((db.parent / "text_representations.json").read_text())
-    docs = json.loads((db.parent / "bm25_index.json").read_text())["doc_ids"]
+    index_dir = resolve_graph(db).parent
+    text = json.loads((index_dir / "text_representations.json").read_text())
+    docs = json.loads((index_dir / "bm25_index.json").read_text())["doc_ids"]
     return SearchSidecars(text, docs)
 
 
@@ -289,7 +291,7 @@ def build(repo: Path, db: Path, *, incremental: bool) -> str:
 
 
 def load(db: Path) -> KnowledgeGraph:
-    graph, _ = KnowledgeGraph.deserialize(db.parent / "graph.pickle")
+    graph, _ = KnowledgeGraph.deserialize(resolve_graph(db).parent / "graph.pickle")
     return graph
 
 

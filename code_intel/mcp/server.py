@@ -21,6 +21,7 @@ from pathlib import Path
 import click
 
 from code_intel.explorer.app import create_mcp_server
+from code_intel.freshness.revisions import resolve_graph
 
 _DEFAULT_DB_PATH = ".code-intel/graph.db"
 
@@ -47,7 +48,7 @@ _DEFAULT_DB_PATH = ".code-intel/graph.db"
 )
 def cli(db: str, repo: str | None, verbose: bool) -> None:
     """Start the code-intelligence MCP server over stdio transport."""
-    db_path = Path(db)
+    db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
         click.echo(
             f"Error: Database not found at '{db_path}'.\nRun `code-intel build` first to create the graph.",
