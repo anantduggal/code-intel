@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from importlib import metadata
+from typing import cast
 
 from pipeline.languages.base import PHASES, BaseLanguagePlugin, LanguagePlugin, RepoCtx
 
@@ -44,13 +45,17 @@ class PluginInfo:
 
 
 def _builtins() -> list[LanguagePlugin]:
+    from pipeline.languages.cfamily import CPlugin, CppPlugin
     from pipeline.languages.go import GoPlugin
     from pipeline.languages.java import JavaPlugin
     from pipeline.languages.python import PythonPlugin
     from pipeline.languages.rust import RustPlugin
     from pipeline.languages.typescript import TypeScriptPlugin
 
-    return [PythonPlugin(), TypeScriptPlugin(), GoPlugin(), JavaPlugin(), RustPlugin()]
+    # each plug-in sets `maturity` as a plain class attribute (a str to the checker, a Maturity by convention)
+    return cast(
+        "list[LanguagePlugin]", [PythonPlugin(), TypeScriptPlugin(), GoPlugin(), JavaPlugin(), RustPlugin(), CPlugin(), CppPlugin()]
+    )
 
 
 def _validate(obj: object) -> LanguagePlugin:

@@ -1,0 +1,173 @@
+"""C and C++: definitions from tree-sitter-c and tree-sitter-cpp (L1), read from each file as written (decision 0061).
+
+Which grammar reads a file. ``.c`` is C; ``.cc .cpp .cxx .c++`` and ``.hh .hpp .hxx .h++ .ipp .tpp .inl`` are C++. A
+``.h`` belongs to C in a repository with no C++ source file, to C++ in one with no C source file, and otherwise to C++
+only when its text has C++-only syntax (a namespace or class body, a template, an access label) outside its
+``#ifdef __cplusplus`` branches: redis 7.2 has one C++ file (in vendored jemalloc) next to 300+ C headers, so an "any
+C++ file" rule would read its C headers as C++.
+
+A file is read in three steps, one module each: the repository's macros that break declarations are rewritten in
+place (`cfamily_macros`), the grammar parses the result, and the emitter walks the tree (`cfamily_emit`), with lexical
+scans where the tree is wrong (`cfamily_text`).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from pathlib import PurePosixPath
+
+from code_intel.constants import NodeKind
+from pipeline.languages.base import BaseLanguagePlugin
+from pipeline.languages.cfamily_emit import ClassIndex, Emitter, ParsedFile, Scope, collect_classes
+from pipeline.languages.cfamily_macros import macro_rewriter
+from pipeline.languages.cfamily_text import outside_cplusplus, text_guard
+from pipeline.languages.engine import Grammar, LanguageSpec
+
+C_SOURCES = frozenset({".c"})
+CPP_SOURCES = frozenset({".cc", ".cpp", ".cxx", ".c++"})
+CPP_HEADERS = frozenset({".hh", ".hpp", ".hxx", ".h++", ".ipp", ".tpp", ".inl"})
+_ALL_SUFFIXES = C_SOURCES | CPP_SOURCES | CPP_HEADERS | {".h"}
+
+SPEC_C = LanguageSpec(id="c", extensions=C_SOURCES | {".h"}, grammar_module="tree_sitter_c", queries=())
+SPEC_CPP = LanguageSpec(id="cpp", extensions=CPP_SOURCES | CPP_HEADERS | {".h"}, grammar_module="tree_sitter_cpp", queries=())
+
+# syntax a C compiler rejects, at the start of a line: what makes a `.h` of a mixed repository C++
+_CPP_ONLY = re.compile(
+    rb"(?m)^[ \t]*(?:template[ \t]*<|namespace(?:[ \t]+[\w:]+)?[ \t]*\{|class[ \t]+\w+[^;(]*\{"
+    rb"|(?:public|private|protected)[ \t]*:|using[ \t]+namespace\b"
+    rb"|#[ \t]*include[ \t]*<(?:string|vector|memory|map|unordered_map|iostream|cstdint|cstddef|cstdio|cstring"
+    rb"|utility|algorithm|functional|type_traits|atomic|mutex|thread)>)"
+)
+
+_TEST_DIRS = frozenset({"test", "tests", "testing", "unittest", "unittests"})
+_TEST_FILE = re.compile(r"(?:^test_.*|.*_(?:unit)?tests?)\.(?:c|cc|cpp|cxx|c\+\+)$")
+
+
+def source_language(rel: str, has_c: bool, has_cpp: bool, read: Callable[[], bytes]) -> str | None:
+    """ "c", "cpp" or None for one repository-relative path (see the module docstring for headers)."""
+    suffix = PurePosixPath(rel).suffix
+    if suffix in C_SOURCES:
+        return "c"
+    if suffix in CPP_SOURCES or suffix in CPP_HEADERS:
+        return "cpp"
+    if suffix != ".h":
+        return None
+    if not has_cpp:
+        return "c"
+    if not has_c:
+        return "cpp"
+    return "cpp" if _CPP_ONLY.search(outside_cplusplus(read())) else "c"
+
+
+def is_test_path(rel: str) -> bool:
+    """A file under a test directory, or named as a test (`test_x.c`, `x_test.cc`, `x_unittest.cpp`)."""
+    p = PurePosixPath(rel)
+    return any(part.lower() in _TEST_DIRS for part in p.parts[:-1]) or bool(_TEST_FILE.match(p.name.lower()))
+
+
+class _Sources:
+    """The C and C++ files of one mount, each read once, and which of the two languages the repository has."""
+
+    def __init__(self, graph, ctx) -> None:
+        self.mount, self.root = ctx.mount, ctx.root
+        self.file_ids = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.startswith(self.mount)}
+        self.paths = [p for p in self.file_ids if PurePosixPath(p).suffix in _ALL_SUFFIXES]
+        suffixes = {PurePosixPath(p).suffix for p in self.paths}
+        self.has_c, self.has_cpp = bool(suffixes & C_SOURCES), bool(suffixes & CPP_SOURCES)
+        self._cache: dict[str, bytes] = {}
+
+    def rel(self, path: str) -> str:
+        """A graph path relative to the repository root."""
+        return path[len(self.mount) :]
+
+    def read(self, path: str) -> bytes:
+        """The file's bytes; empty when it cannot be read."""
+        if path not in self._cache:
+            try:
+                self._cache[path] = (self.root / self.rel(path)).read_bytes()
+            except OSError:
+                self._cache[path] = b""
+        return self._cache[path]
+
+    def of_language(self, language: str) -> list[str]:
+        """The graph paths of the files ``language`` reads, sorted."""
+        return sorted(p for p in self.paths if source_language(self.rel(p), self.has_c, self.has_cpp, lambda p=p: self.read(p)) == language)
+
+
+class _CFamilyPlugin(BaseLanguagePlugin):
+    maturity = "L1"
+    spec: LanguageSpec
+
+    def __init__(self) -> None:
+        self._grammar = Grammar(self.spec)
+
+    def owns(self, rel_path: str) -> bool:
+        """Whether a path has one of this language's extensions (a `.h` is decided per file in `parse`)."""
+        return PurePosixPath(rel_path).suffix in self.extensions
+
+    def parse(self, graph, symtab, ctx):
+        """Add the definitions of every file this language reads to the graph and the symbol table."""
+        sources = _Sources(graph, ctx)
+        paths = sources.of_language(self.id)
+        if not paths:
+            return graph
+        ctx.log(f"Parsing {len(paths)} {self.display_name} files...")
+        files = self._parsed(sources, paths)
+        classes = ClassIndex()
+        if self.id == "cpp":
+            for f in files:
+                collect_classes(f, classes)
+        count = 0
+        for f in files:
+            emitter = Emitter(graph, symtab, f, classes, self._grammar.parse)
+            emitter.walk(f.tree.root_node, Scope())
+            count += len(emitter.seen)
+        classes.link_pending(graph)
+        ctx.log(f"Parsed {len(files)} {self.display_name} files: {count} definitions")
+        return graph
+
+    def _parsed(self, sources: _Sources, paths: list[str]) -> list[ParsedFile]:
+        # the macros' definitions may sit in headers read as the other language (leveldb's export.h defines
+        # LEVELDB_EXPORT), so the rewrite learns from every C and C++ file
+        rewrite = macro_rewriter(sources.read(p) for p in sources.paths)
+        files = []
+        for p in paths:
+            src = rewrite(sources.read(p))
+            guard_name, guard_line = text_guard(src)
+            tree = self._grammar.parse(src)
+            files.append(
+                ParsedFile(
+                    p,
+                    sources.rel(p),
+                    self.id,
+                    src,
+                    tree,
+                    sources.file_ids[p],
+                    is_test_path(sources.rel(p)),
+                    original=sources.read(p),
+                    guard_name=guard_name,
+                    guard_line=guard_line,
+                )
+            )
+        return files
+
+
+class CPlugin(_CFamilyPlugin):
+    """C: `.c` files, and the headers of a repository read as C."""
+
+    id = "c"
+    display_name = "C"
+    spec = SPEC_C
+    extensions = SPEC_C.extensions
+    grammar_module = SPEC_C.grammar_module
+
+
+class CppPlugin(_CFamilyPlugin):
+    """C++: its source and header extensions, and the `.h` headers of a repository read as C++."""
+
+    id = "cpp"
+    display_name = "C++"
+    spec = SPEC_CPP
+    extensions = SPEC_CPP.extensions
+    grammar_module = SPEC_CPP.grammar_module
