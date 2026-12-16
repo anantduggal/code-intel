@@ -416,7 +416,9 @@ def _walk_hook_calls(
                             source_id=parent_id,
                             target_id=f"__unresolved__:{name}",
                             type=EdgeType.CALLS,
-                            metadata={"hook_category": "data_fetch", "fetch_url": url},
+                            # Resolved later by bare name across the repo: the global tier, as for Python.
+                            confidence=0.5,
+                            metadata={"hook_category": "data_fetch", "fetch_url": url, "resolution_tier": "global_fuzzy"},
                         )
                     )
                 else:
@@ -958,7 +960,7 @@ def _handle_lexical_declaration(
                         source_id=new_node.id,
                         target_id=wrapper_target_id,
                         type=EdgeType.CALLS,
-                        metadata={"wrapper": wrapper_name},
+                        metadata={"wrapper": wrapper_name, "resolution_tier": "same_file"},
                     )
                 )
                 # RENDERS and hook call edges for Component/Hook nodes (memo/forwardRef wrappers)

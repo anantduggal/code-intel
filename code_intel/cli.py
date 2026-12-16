@@ -1060,7 +1060,8 @@ def backfill_features(docs_dir: str) -> None:
 @click.option("--baseline", default=None, help="Optional reference graph of the same commit (e.g. a full build)")
 @click.option("--repo", default=None, help="Optional repo root: File nodes must be tracked at its HEAD")
 @click.option("--tolerance", default=0.10, show_default=True, help="Count-band tolerance against --baseline")
-def check(db: str, baseline: str | None, repo: str | None, tolerance: float) -> None:
+@click.option("--frontend", default=None, help="Optional frontend repo root, mounted at frontend/ (with --repo)")
+def check(db: str, baseline: str | None, repo: str | None, tolerance: float, frontend: str | None = None) -> None:
     """Check graph invariants; exit 1 on any violation."""
     import subprocess
 
@@ -1080,6 +1081,9 @@ def check(db: str, baseline: str | None, repo: str | None, tolerance: float) -> 
     if repo:
         out = subprocess.run(["git", "ls-files"], cwd=repo, capture_output=True, text=True, check=True).stdout
         tracked = set(out.splitlines())
+        if frontend:
+            out = subprocess.run(["git", "ls-files"], cwd=frontend, capture_output=True, text=True, check=True).stdout
+            tracked |= {f"frontend/{p}" for p in out.splitlines()}
     violations = check_invariants(graph, baseline=base, tracked_files=tracked, tolerance=tolerance)
     for v in violations:
         click.echo(f"FAIL {v}")

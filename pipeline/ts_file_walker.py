@@ -270,7 +270,11 @@ def walk_ts_repo(
             if s != ".":
                 folders.add(s)
 
-    # 4. Create Folder nodes with frontend/ prefix
+    # 4. Create Folder nodes with frontend/ prefix, under a root Folder for the mount itself, so
+    #    top-level folders and root files have a CONTAINS parent like every other nested path.
+    root_id = "frontend:frontend:Folder"
+    if matched_files:
+        graph.add_node(Node(id=root_id, name="frontend", kind=NodeKind.FOLDER, file_path="frontend"))
     for folder in sorted(folders):
         folder_id = f"frontend/{folder}:{Path(folder).name}:Folder"
         graph.add_node(
@@ -320,13 +324,11 @@ def walk_ts_repo(
         if not abs_path.is_file():
             continue
         parent_dir = str(Path(file_path).parent)
-        if parent_dir == ".":
-            continue
         prefixed_path = f"frontend/{file_path}"
         file_name = Path(file_path).name
         graph.add_edge(
             Edge(
-                source_id=f"frontend/{parent_dir}:{Path(parent_dir).name}:Folder",
+                source_id=root_id if parent_dir == "." else f"frontend/{parent_dir}:{Path(parent_dir).name}:Folder",
                 target_id=f"{prefixed_path}:{file_name}:File",
                 type=EdgeType.CONTAINS,
             )
@@ -335,7 +337,9 @@ def walk_ts_repo(
     # 6b. Create CONTAINS edges (Folder -> Folder)
     for folder in folders:
         folder_parent = str(Path(folder).parent)
-        if folder_parent != "." and folder_parent in folders:
+        if folder_parent == ".":
+            graph.add_edge(Edge(source_id=root_id, target_id=f"frontend/{folder}:{Path(folder).name}:Folder", type=EdgeType.CONTAINS))
+        elif folder_parent in folders:
             graph.add_edge(
                 Edge(
                     source_id=f"frontend/{folder_parent}:{Path(folder_parent).name}:Folder",

@@ -178,6 +178,7 @@ def resolve_ts_imports(
                         "import_style": "named",
                         "resolution_method": resolution_method,
                         "source_specifier": specifier,
+                        **({"resolution_tier": "import_resolved"} if edge_type == EdgeType.CALLS else {}),
                     },
                 ))
                 edges_created += 1

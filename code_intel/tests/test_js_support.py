@@ -13,6 +13,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.constants import EdgeType
 from code_intel.graph_diff import load_graph
 from pipeline.fingerprint import _is_ts_source
 from pipeline.ts_file_walker import walk_ts_repo
@@ -180,3 +181,46 @@ def test_commonjs_require_shapes() -> None:
         {"source": "./a", "specifiers": [{"name": "a", "type_only": False}], "type_only": False},
         {"source": "./b.js", "specifiers": [{"name": "b", "type_only": False}, {"name": "c", "type_only": False}], "type_only": False},
     ]
+
+
+# ---------------------------------------------------------------------------
+# Invariants: every TS/JS CALLS edge carries a resolution tier (`code-intel check`)
+# ---------------------------------------------------------------------------
+
+
+def test_check_passes_on_a_js_site_full_and_incremental(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    db = tmp_path / "out" / "graph.db"
+    runner = CliRunner()
+    assert runner.invoke(cli, ["build", "--repo", str(site), "--frontend", str(site), "--db", str(db)]).exit_code == 0
+    g = load_graph(db.parent)
+    calls = [e for e in g.iter_edges() if str(e.type) == "CALLS"]
+    assert calls and all(e.metadata.get("resolution_tier") == "import_resolved" for e in calls), calls
+    res = runner.invoke(cli, ["check", "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    assert "0 violations" in res.output
+    res = runner.invoke(cli, ["check", "--db", str(db), "--repo", str(site), "--frontend", str(site)])
+    assert res.exit_code == 0, res.output
+    assert g.get_node("frontend:frontend:Folder") is not None
+
+    noop = runner.invoke(cli, ["build", "--repo", str(site), "--frontend", str(site), "--db", str(db), "--incremental"])
+    assert noop.exit_code == 0, noop.output
+    res = runner.invoke(cli, ["check", "--db", str(db)])
+    assert res.exit_code == 0, res.output
+
+
+def test_wrapper_and_data_fetch_calls_have_tiers() -> None:
+    from pipeline.ts_parser import _extract_ts_symbols
+
+    source = textwrap.dedent(
+        """
+        const Inner = () => <div />;
+        export const Card = memo(Inner);
+        export function Orders() { useSWR('/v1/orders'); return <Card />; }
+        """
+    ).encode()
+    tree = Parser(TSX_LANGUAGE).parse(source)
+    _nodes, edges = _extract_ts_symbols(tree, source, "frontend/js/orders.jsx")
+    calls = [e for e in edges if e.type == EdgeType.CALLS]
+    tiers = {(e.metadata.get("wrapper"), e.metadata.get("hook_category")): (e.metadata["resolution_tier"], e.confidence) for e in calls}
+    assert tiers == {("memo", None): ("same_file", 1.0), (None, "data_fetch"): ("global_fuzzy", 0.5)}
