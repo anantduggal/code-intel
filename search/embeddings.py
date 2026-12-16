@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 EMBEDDING_DIM = 768
 BATCH_SIZE = 100
 MODEL = "gemini-embedding-001"
+#: The only model and dimension caches were written with before the key was recorded.
+_LEGACY_CACHE_KEY = "gemini-embedding-001:768"
 MAX_TEXT_LENGTH = 2048
 MAX_WORKERS = 8
 
@@ -136,31 +138,49 @@ def _embed_texts_parallel(
 # ---------------------------------------------------------------------------
 
 
+def default_cache_key() -> str:
+    """What a cached vector depends on besides its text: the model and the output dimension."""
+    return f"{MODEL}:{EMBEDDING_DIM}"
+
+
 @dataclass
 class _EmbeddingCache:
     """On-disk cache mapping content hashes to embedding vectors.
 
+    A cache is only reused for the same ``key`` (model and dimension): vectors from another model are not
+    comparable, and reusing them silently ruins semantic search. A manifest from before keys were recorded holds
+    {node_id: hash} only; it was necessarily written with the defaults of the time, so it counts as that key.
+
     Cache files:
-      - {cache_dir}/embedding_cache_manifest.json: {node_id: content_hash}
+      - {cache_dir}/embedding_cache_manifest.json: {"key": ..., "hashes": {node_id: content_hash}}
       - {cache_dir}/embedding_cache_matrix.npy: (N, EMBEDDING_DIM) float32
       - {cache_dir}/embedding_cache_ids.json: ordered list of node_ids matching matrix rows
     """
 
     hashes: dict[str, str]  # node_id -> content_hash
     vectors: dict[str, np.ndarray[Any, np.dtype[np.float32]]]  # node_id -> vector
+    key: str = _LEGACY_CACHE_KEY
 
     @classmethod
-    def load(cls, cache_dir: Path) -> _EmbeddingCache:
-        """Load cache from disk. Returns empty cache if files don't exist."""
+    def load(cls, cache_dir: Path, key: str | None = None) -> _EmbeddingCache:
+        """Load cache from disk. Returns an empty cache if files don't exist or were made for another key."""
+        key = key or default_cache_key()
         manifest_path = cache_dir / "embedding_cache_manifest.json"
         matrix_path = cache_dir / "embedding_cache_matrix.npy"
         ids_path = cache_dir / "embedding_cache_ids.json"
 
         if not (manifest_path.exists() and matrix_path.exists() and ids_path.exists()):
-            return cls(hashes={}, vectors={})
+            return cls(hashes={}, vectors={}, key=key)
 
         with open(manifest_path) as f:
-            hashes = json.load(f)
+            manifest = json.load(f)
+        if isinstance(manifest, dict) and isinstance(manifest.get("hashes"), dict):
+            stored_key, hashes = manifest.get("key", _LEGACY_CACHE_KEY), manifest["hashes"]
+        else:
+            stored_key, hashes = _LEGACY_CACHE_KEY, manifest
+        if stored_key != key:
+            logger.info("Embedding cache was built for %s, not %s: embedding everything again", stored_key, key)
+            return cls(hashes={}, vectors={}, key=key)
         matrix = np.load(str(matrix_path))
         with open(ids_path) as f:
             doc_ids = json.load(f)
@@ -171,14 +191,14 @@ class _EmbeddingCache:
                 vectors[nid] = matrix[i]
 
         logger.info("Loaded embedding cache: %d vectors", len(vectors))
-        return cls(hashes=hashes, vectors=vectors)
+        return cls(hashes=hashes, vectors=vectors, key=key)
 
     def save(self, cache_dir: Path) -> None:
         """Persist cache to disk."""
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         with open(cache_dir / "embedding_cache_manifest.json", "w") as f:
-            json.dump(self.hashes, f)
+            json.dump({"key": self.key, "hashes": self.hashes}, f)
 
         if self.vectors:
             ordered_ids = list(self.vectors.keys())
@@ -253,6 +273,7 @@ def build_embedding_index(
     text_representations: dict[str, str],
     client: genai.Client | None = None,
     cache_dir: Path | None = None,
+    cache_key: str | None = None,
 ) -> EmbeddingIndex:
     """Build an embedding index from text representations.
 
@@ -263,6 +284,8 @@ def build_embedding_index(
         text_representations: Mapping of node_id -> text (from generate_text_representations).
         client: Optional pre-initialized Gemini client. Created from env vars if None.
         cache_dir: Optional directory for embedding cache. Enables incremental builds.
+        cache_key: What the vectors depend on besides the text (default: model and dimension); a cache made for
+            another key is not reused.
 
     Returns:
         EmbeddingIndex ready for searching.
@@ -273,7 +296,8 @@ def build_embedding_index(
     doc_ids = list(text_representations.keys())
 
     # Load cache if available
-    cache = _EmbeddingCache.load(cache_dir) if cache_dir else _EmbeddingCache(hashes={}, vectors={})
+    key = cache_key or default_cache_key()
+    cache = _EmbeddingCache.load(cache_dir, key) if cache_dir else _EmbeddingCache(hashes={}, vectors={}, key=key)
 
     # Compute content hashes and partition into cached vs uncached
     current_hashes: dict[str, str] = {}
@@ -324,7 +348,7 @@ def build_embedding_index(
 
     # Update and save cache
     if cache_dir:
-        updated_cache = _EmbeddingCache(hashes=current_hashes, vectors={})
+        updated_cache = _EmbeddingCache(hashes=current_hashes, vectors={}, key=key)
         for i, nid in enumerate(doc_ids):
             updated_cache.vectors[nid] = final_matrix[i]
         updated_cache.save(cache_dir)
