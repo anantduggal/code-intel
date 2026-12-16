@@ -626,6 +626,14 @@ def _detect_dead_sccs(
 # ---------------------------------------------------------------------------
 
 
+def _self_reaches(reader_cls: str | None, target_cls: str | None, family: Callable[[str], set[str]]) -> bool:
+    """Whether getattr on self, read in *reader_cls* (None: outside any class, such as a property factory), can
+    reach a symbol of *target_cls*. Self is an instance, so only a method; in a class, only one of its family."""
+    if target_cls is None:
+        return False
+    return reader_cls is None or target_cls in family(reader_cls)
+
+
 def _name_read_demotions(
     graph: KnowledgeGraph,
     symbol_by_id: dict[str, Node],
@@ -722,9 +730,8 @@ def _name_read_demotions(
             if not bare.startswith(prefix) or bare == prefix:
                 continue
             for f, ln in sorted(reads[key]):
-                cls = reader_class(owner[(f, ln)]) if scoped else None
-                if cls is not None and class_of.get(nid) not in family(cls):
-                    continue  # self-dispatch in a class reaches only that class's family
+                if scoped and not _self_reaches(reader_class(owner[(f, ln)]), class_of.get(nid), family):
+                    continue
                 out.append((f, ln, key))
         return out
 
@@ -1709,7 +1716,7 @@ def detect_dead_code(
         alive_reasons.setdefault(nid, reason)
     for nid, reason in _marker_decorator_roots(graph, symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
-    for nid, reason in override_roots(graph, symbol_by_id).items():
+    for nid, reason in override_roots(graph, symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
 
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks)

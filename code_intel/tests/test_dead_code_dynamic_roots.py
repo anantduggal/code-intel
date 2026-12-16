@@ -130,17 +130,22 @@ def test_a_one_character_prefix_counts_only_on_self(tmp_path: Path) -> None:
     assert _status(graph, "shop/caption.py:Ticket._stub:Method") == "dead"
 
 
-def test_a_one_character_prefix_on_self_outside_a_class_keeps_nothing_alive(tmp_path: Path) -> None:
-    # a module-level property factory: no class family scopes the read, and "_*" would reach every private name
+def test_getattr_on_self_outside_a_class_reaches_methods_not_functions(tmp_path: Path) -> None:
+    # a module-level property factory: self is an instance, so "_" + name reaches methods, never a module function
     source = (
-        "def _proxy(name):\n"
-        "    return property(lambda self: getattr(self, '_' + name))\n\n\n"
+        "def _computed(name):\n"
+        "    return property(lambda self: getattr(self, '_' + name)())\n\n\n"
         "def _never_called():\n"
         "    return 1\n\n\n"
-        "SIZE = _proxy('size')\n"
+        "class Shape:\n"
+        "    area = _computed('area')\n\n"
+        "    def _area(self):\n"
+        "        return 1\n\n\n"
+        "def run():\n"
+        "    return Shape().area\n"
     )
-    graph = build_python_graph(tmp_path, {"shop/props.py": source})
-    assert _status(graph, "shop/props.py:_proxy:Function") == "alive"
+    graph = build_python_graph(tmp_path, {"shop/props.py": source, "main.py": "from shop.props import run\nrun()\n"})
+    assert _status(graph, "shop/props.py:Shape._area:Method") == "alive"
     assert _status(graph, "shop/props.py:_never_called:Function") == "dead"
 
 

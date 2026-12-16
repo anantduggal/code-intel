@@ -182,6 +182,23 @@ def test_a_string_argument_of_a_generic_type_is_a_forward_reference_and_a_dict_k
     assert _dead_imports(graph, "shop/types.py") == {"Invoice": 3}
 
 
+def test_strings_in_lookups_literals_and_annotated_metadata_name_no_type(tmp_path: Path) -> None:
+    source = (
+        "import json\n"
+        "import csv\n"
+        "from typing import Annotated, Literal\n"
+        "from colors import RED\n"
+        "Settings = {}\n"
+        "Color = {}\n"
+        "x = Settings['json']\n"
+        "Format = Literal['csv']\n"
+        "Raw = Annotated[str, 'json']\n"
+        "c = Color['RED']\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/config.py": source})
+    assert _dead_imports(graph, "shop/config.py") == {"json": 1, "csv": 2, "RED": 4}
+
+
 def test_every_way_of_building_dunder_all_exports_its_names(tmp_path: Path) -> None:
     source = (
         "from json import dumps\n"
