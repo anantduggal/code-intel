@@ -152,26 +152,42 @@ def _code_step(target: Target, repo: Path) -> str:
 
 
 def _decision(target: Target, body: Iterator[str]) -> str:
-    actions = {
-        "if": "Exercise both sides of the condition and adjust the guard",
-        "raise": "Check the exception trigger and narrow it",
-        "throw": "Check the exception trigger and narrow it",
-        "return": "Compare the returned value with the expected result and correct the expression",
-        "match": "Check which case receives the input and adjust that case",
-        "switch": "Check which case receives the input and adjust that case",
-    }
-    fallback = ""
-    for line, raw in enumerate(body, target.start):
+    # The issue can name a setting and a common literal. Cite the setting instead of the first unrelated true/false.
+    terms = set(target.matched_terms) - {"true", "false", "none", "null", "undefined", "return", "throw", "raise", "else"}
+    lines = list(body)
+    best = None
+    for offset, raw in enumerate(lines):
         match = re.match(r"\s*(if|throw|raise|return|match|switch)\b", raw)
         if not match:
             continue
-        if "NotImplemented" in raw:
-            return f"{target.name} appears to be a stub at {target.file}:{line}. Trace the caller to the concrete implementation before editing."
-        step = f"In {target.name} at {target.file}:{line}, inspect “{_quote(raw.strip()[:120])}”. {actions[match[1]]} if the regression confirms it."
-        if set(target.matched_terms).intersection(re.findall(r"\w+", raw.lower())):
-            return step
-        fallback = fallback or step
-    return fallback
+        words = terms.intersection(re.findall(r"\w+", raw.lower()))
+        strength = max(map(len, words), default=0)
+        if best is None or strength > best[0]:
+            best = (strength, offset, match[1])
+    if best is None:
+        return ""
+    strength, offset, kind = best
+    snippet = lines[offset].strip()
+    location = f"{target.file}:{target.start + offset}"
+    if "NotImplemented" in snippet:
+        return f"{target.name} appears to be a stub at {location}. Trace the caller to the concrete implementation before editing."
+    if not strength and len(lines) > 10:
+        return ""
+    return _edit_step(target.name, location, kind, snippet, lines[offset + 1 : offset + 2])
+
+
+def _edit_step(name: str, location: str, kind: str, snippet: str, following: list[str]) -> str:
+    actions = {
+        "if": "Test both branches. Correct the first divergent value while preserving the passing case.",
+        "raise": "Check when the exception should propagate and correct its trigger if needed.",
+        "throw": "Check when the exception should propagate and correct its trigger if needed.",
+        "return": "Compare the returned value with the expected result and correct the expression if needed.",
+        "match": "Check which case receives the input and correct its result if needed.",
+        "switch": "Check which case receives the input and correct its result if needed.",
+    }
+    if kind == "if" and following and snippet.endswith(("{", ":")):
+        snippet += " " + following[0].strip()
+    return f"In {name} at {location}, inspect “{_quote(snippet[:160])}”. {actions[kind]}"
 
 
 def _outline(issue: str, target: Target, checks: list[Check], repo: Path) -> list[str]:
