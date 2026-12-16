@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """CALLS recall against Jedi, over every call site in non-test code (dev extra only).
 
 For each call expression, Jedi (static; it never runs the subject code) is asked where the callee name goes
@@ -60,7 +59,9 @@ def _shape(fn) -> str:
 def _load_graph(db: str):
     import kuzu
 
-    from code_intel.db import open_database  # bounded address-space reservation (main 39f503e)
+    from code_intel.db import (
+        open_database,  # bounded address-space reservation (main 39f503e)
+    )
 
     conn = kuzu.Connection(open_database(db, read_only=True))
     res = conn.execute(
@@ -85,9 +86,8 @@ def _enclosing(spans, file_path: str, line: int) -> str:
     """Innermost extracted symbol whose span holds ``line``; else the file."""
     best = None
     for start, end, nid, kind, _ in spans:
-        if start <= line <= end and kind in ("Function", "Method", "Class"):
-            if best is None or start >= best[0]:
-                best = (start, nid)
+        if start <= line <= end and kind in ("Function", "Method", "Class") and (best is None or start >= best[0]):
+            best = (start, nid)
     return best[1] if best else f"{file_path}:{Path(file_path).name}:File"
 
 
@@ -138,7 +138,7 @@ def _jedi_sites(src: Path, files: list[str]) -> list[dict]:
                 found = script.goto(line, col, follow_imports=True)
                 if not any(d.type in ("function", "class") for d in found):
                     found = list(found) + list(script.infer(line, col))
-            except Exception:  # noqa: BLE001 - Jedi raises internal errors on unusual code
+            except Exception:  # noqa: BLE001, S112 - Jedi raises internal errors on unusual code; skip the site
                 continue
             defs = []
             for d in found:
@@ -204,7 +204,7 @@ def _impact(pairs, up_g: dict[str, set[str]], depth: int) -> tuple[int, int, int
     up_j: dict[str, set[str]] = defaultdict(set)
     for caller, target in pairs:
         up_j[target].add(caller)
-    test_node = lambda nid: _is_test_path(nid.split(":", 1)[0])  # noqa: E731
+    test_node = lambda nid: _is_test_path(nid.split(":", 1)[0])
     n = tot = got = complete = t_tot = t_got = 0
     for target in sorted(up_j):
         if test_node(target):

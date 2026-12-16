@@ -8,8 +8,8 @@ import pytest
 
 pytest.importorskip("jedi")
 
-from eval.jedi_calls import Oracle  # noqa: E402
-from eval.jedi_recall import _upstream  # noqa: E402
+from eval.jedi_calls import Oracle
+from eval.jedi_recall import _upstream
 
 SHOP = (
     "class Widget:\n"            # 1
