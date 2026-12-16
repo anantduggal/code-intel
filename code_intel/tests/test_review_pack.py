@@ -87,3 +87,40 @@ def test_skill_points_at_commands_that_exist():
     flags = {o for p in review.params for o in getattr(p, "opts", [])}
     for flag in ("--format", "--out", "--description", "--context"):
         assert flag in skill and flag in flags
+
+
+# ── the optional LLM pass (a fake model; no network) ────────────────────────
+
+
+def test_llm_pass_keeps_only_findings_the_graph_can_place(shop):
+    from code_intel.review.engine import review
+    from code_intel.review.llm import llm_pass
+
+    _change(shop, "shop/pricing.py", "    if percent > 0:", "    if percent >= 0:")
+    report = review(shop.path, "HEAD~1..HEAD")
+    seen = {}
+
+    def fake(prompt: str, model: str) -> str:
+        seen["prompt"] = prompt
+        return json.dumps({"findings": [
+            {"path": "shop/pricing.py", "line": 2, "severity": "warning", "symbol": "apply_discount",
+             "title": "a zero percent discount now takes the discount branch"},
+            {"path": "shop/orders.py", "line": 9, "severity": "error", "symbol": "quote", "title": "made up"},
+            {"path": "nowhere.py", "line": 1, "severity": "error", "symbol": "x", "title": "hallucinated"},
+        ]})
+
+    kept = llm_pass(shop.path, report, complete=fake)
+    assert "## Code graph" in seen["prompt"] and "apply_discount" in seen["prompt"]
+    assert [(f.path, f.line, f.source) for f in kept] == [("shop/pricing.py", 2, "llm")]
+    assert any(f.rule == "llm" for f in report.findings)
+    assert "1 kept after the graph check" in report.notes[-1]
+
+
+def test_llm_arms_dry_run_builds_both_prompts(tmp_path, shop):
+    from eval.review.llm_arms import main as arms
+    from eval.review.seeded import main as seeded
+
+    cases = tmp_path / "cases.json"
+    assert seeded(["--repo", str(shop.path), "--per-kind", "1", "--clean", "0", "--out", str(cases)]) == 0
+    assert arms(["--cases", str(cases), "--arms", "plain,graph+llm", "--dry-run", "--limit", "2",
+                 "--out", str(tmp_path / "arms.json")]) == 0
