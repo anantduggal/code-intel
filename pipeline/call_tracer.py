@@ -340,11 +340,15 @@ def _build_name_to_nodes_index(
     """Build symbol_name -> [Node] for tier 4 global fuzzy matching.
 
     Tier 4 only resolves simple (bare-name) calls, which can never reach a
-    method, so methods are not candidates.
+    method, so methods are not candidates. Nor can they reach a def nested in
+    another def from outside it: click's termui ``_getchar(echo)`` (a module
+    global) was name-matched to ``CliRunner.isolation._getchar``, the repo's only
+    *def* of that name, once nested defs became nodes (Jedi: DISAGREE).
     """
     index: dict[str, list[Node]] = {}
     for node in graph.iter_nodes():
-        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and "." not in node.name:
+        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and "." not in node.name and not (
+                node.metadata or {}).get("nested_in"):
             index.setdefault(node.name, []).append(node)
     return index
 

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Node
+from code_intel.models import Node, is_nested_def
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,14 @@ _PIN_PRIORITY: dict[str, int] = {
     NodeKind.CONSTANT.value: 3,
     NodeKind.FILE.value: 4,
 }
+
+
+def pin_priority(node_id: str, kind: str) -> float:
+    """``_PIN_PRIORITY``, with a nested def (``outer.inner``) after methods: its bare name is in scope only inside its
+    owner, so ``query`` should name ``Adapter.query`` before a tool function nested in ``register_tools``."""
+    if is_nested_def(node_id, kind):
+        return _PIN_PRIORITY[NodeKind.METHOD.value] + 0.5
+    return _PIN_PRIORITY.get(kind, 9)
 
 _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
 
@@ -152,7 +160,7 @@ class SymbolIndex:
         def rank(node_id: str) -> tuple:
             e = self.entries[node_id]
             case_exact = q in (e.name, e.key)
-            return (not case_exact, e.is_test, _PIN_PRIORITY[e.kind], len(e.file_path), e.id)
+            return (not case_exact, e.is_test, pin_priority(e.id, e.kind), len(e.file_path), e.id)
 
         return sorted(ids, key=rank)
 

@@ -21,6 +21,7 @@ from typing import Any
 
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.models import is_nested_def
 
 #: Kinds a person means when they type a symbol name (not processes, communities, folders or flags).
 SYMBOL_KINDS: tuple[str, ...] = (
@@ -137,8 +138,9 @@ def matching_nodes(adapter: KuzuAdapter, match: str, params: dict[str, Any], ali
 
 
 def _rank(info: NodeInfo) -> tuple[Any, ...]:
-    return (info.is_test, _KIND_RANK.get(info.kind, len(_KIND_RANK)), len(info.file_path), info.file_path,
-            info.start_line or 0)
+    kind = _KIND_RANK[NodeKind.METHOD.value] + 0.5 if is_nested_def(info.id, info.kind) else _KIND_RANK.get(
+        info.kind, len(_KIND_RANK))
+    return (info.is_test, kind, len(info.file_path), info.file_path, info.start_line or 0)
 
 
 def _ranked(query: str, rows: list[list[Any]], how: str) -> Resolution:
