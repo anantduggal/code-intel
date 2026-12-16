@@ -107,10 +107,11 @@ def main():
     db.Database = MeasuredDatabase
     sys.modules["kuzu"] = db
     from code_intel.db import KuzuAdapter
-    from code_intel.graph import KnowledgeGraph
 
     args.output.mkdir(parents=True)
-    graph, _ = KnowledgeGraph.deserialize(args.state / "graph.pickle")
+    from code_intel.graph_diff import load_graph
+
+    graph = load_graph(args.state)  # a state directory reads its published revision
     nodes = graph.nodes()
     best = {}
     for e in graph.iter_edges():

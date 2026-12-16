@@ -25,7 +25,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from code_intel.graph import KnowledgeGraph  # noqa: E402
 from pipeline.frameworks import load_frameworks  # noqa: E402
 from pipeline.frameworks.context import FrameworkCtx  # noqa: E402
 from pipeline.frameworks.stage import repo_sections  # noqa: E402
@@ -37,8 +36,9 @@ def truth_rows(path: Path) -> list[dict[str, str]]:
 
 
 def extract(graph_path: Path, repo: Path, under: str = "", frontend: Path | None = None) -> list[dict[str, str]]:
-    pickle = graph_path / "graph.pickle" if graph_path.is_dir() else graph_path
-    graph, _ = KnowledgeGraph.deserialize(pickle)
+    from code_intel.graph_diff import load_graph
+
+    graph = load_graph(graph_path)  # a state directory reads its published revision
     sections = repo_sections(repo)
     roots = [("", repo)] + ([("frontend/", frontend)] if frontend is not None else [])
     ctx = FrameworkCtx(graph, roots, config=sections)

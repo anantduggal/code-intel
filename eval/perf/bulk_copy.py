@@ -9,7 +9,6 @@ from pathlib import Path
 from time import perf_counter
 
 from code_intel import db
-from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import peak_rss_bytes
 from eval.perf.storage import digest
 
@@ -39,7 +38,9 @@ def main():
         parser.error("Invalid COPY or database limit")
     args.output.mkdir(parents=True)
     path = args.output / "graph.db"
-    graph, _ = KnowledgeGraph.deserialize(args.state / "graph.pickle")
+    from code_intel.graph_diff import load_graph
+
+    graph = load_graph(args.state)  # a state directory reads its published revision
     db._COPY_ROWS = args.rows
 
     class ConfiguredDatabase(db.kuzu.Database):

@@ -48,7 +48,10 @@ def _build(repo: Path, db: Path, *, incremental: bool = False) -> tuple[int, str
 
 
 def _load(db: Path) -> KnowledgeGraph:
-    graph, _symbols = KnowledgeGraph.deserialize(db.parent / "graph.pickle")
+    from code_intel.freshness.revisions import resolve_graph
+
+    # The build publishes each graph as a revision (<state>/graphs/<rev>/), so the pickle sits next to the resolved path.
+    graph, _symbols = KnowledgeGraph.deserialize(resolve_graph(db).parent / "graph.pickle")
     return graph
 
 
