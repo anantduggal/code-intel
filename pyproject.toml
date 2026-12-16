@@ -127,6 +127,7 @@ exclude = [
     "code_intel/mcp/tools/impact.py",
     "code_intel/mcp/tools/impact_answer.py",
     "code_intel/mcp/tools/query.py",
+    "code_intel/synthesis/module_docs.py",
     "code_intel/tests/conftest.py",
     "code_intel/tests/differential.py",
     "code_intel/tests/mcp_fixture.py",
@@ -147,6 +148,7 @@ exclude = [
     "code_intel/tests/test_decorator_calls.py",
     "code_intel/tests/test_deterministic_outputs.py",
     "code_intel/tests/test_diff_impact.py",
+    "code_intel/tests/test_docs_site.py",
     "code_intel/tests/test_eval_oracle.py",
     "code_intel/tests/test_feature_flag_detector.py",
     "code_intel/tests/test_forward_bfs.py",
@@ -167,6 +169,7 @@ exclude = [
     "code_intel/tests/test_languages.py",
     "code_intel/tests/test_module_and_class_body_calls.py",
     "code_intel/tests/test_module_attribute_calls.py",
+    "code_intel/tests/test_module_docs.py",
     "code_intel/tests/test_name_cascade.py",
     "code_intel/tests/test_optional_extras.py",
     "code_intel/tests/test_schema.py",
@@ -192,6 +195,8 @@ exclude = [
     "eval/agent_ab/sanity_check.py",
     "eval/agent_ab/score.py",
     "eval/agent_ab/testdata/fake_claude.py",
+    "eval/doc_numbers.py",
+    "eval/docs_facts.py",
     "eval/impact_refs.py",
     "eval/jedi_calls.py",
     "eval/oracle/__main__.py",
@@ -223,6 +228,7 @@ exclude = [
     "search/literal.py",
     "search/symbols.py",
     "search/text_repr.py",
+    "tools/docs_gen.py",
 ]
 
 [tool.basedpyright]

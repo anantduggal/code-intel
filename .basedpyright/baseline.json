@@ -144,6 +144,24 @@
                 }
             }
         ],
+        "./code_intel/synthesis/module_docs.py": [
+            {
+                "code": "reportOptionalSubscript",
+                "range": {
+                    "startColumn": 23,
+                    "endColumn": 33,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 128,
+                    "endColumn": 137,
+                    "lineCount": 1
+                }
+            }
+        ],
         "./code_intel/synthesis/synthesizer.py": [
             {
                 "code": "reportArgumentType",
@@ -282,6 +300,16 @@
                 "range": {
                     "startColumn": 11,
                     "endColumn": 41,
+                    "lineCount": 1
+                }
+            }
+        ],
+        "./code_intel/tests/test_docs_site.py": [
+            {
+                "code": "reportArgumentType",
+                "range": {
+                    "startColumn": 32,
+                    "endColumn": 36,
                     "lineCount": 1
                 }
             }
@@ -1090,6 +1118,42 @@
                 "range": {
                     "startColumn": 59,
                     "endColumn": 66,
+                    "lineCount": 1
+                }
+            }
+        ],
+        "./eval/doc_numbers.py": [
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 53,
+                    "endColumn": 58,
+                    "lineCount": 1
+                }
+            }
+        ],
+        "./eval/docs_facts.py": [
+            {
+                "code": "reportAttributeAccessIssue",
+                "range": {
+                    "startColumn": 149,
+                    "endColumn": 154,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportAttributeAccessIssue",
+                "range": {
+                    "startColumn": 32,
+                    "endColumn": 38,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportOptionalMemberAccess",
+                "range": {
+                    "startColumn": 53,
+                    "endColumn": 58,
                     "lineCount": 1
                 }
             }

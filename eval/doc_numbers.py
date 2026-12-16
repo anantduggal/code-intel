@@ -56,7 +56,7 @@ def measure(name: str, src: Path, work: Path, label_set: str | None, jedi: bool)
     db.parent.mkdir(parents=True, exist_ok=True)
     r: dict = {"subject": name, "sha": _git_sha(src), "commands": {}}
 
-    cmd = _code_intel() + ["build", "--repo", str(src), "--db", str(db)]
+    cmd = [*_code_intel(), "build", "--repo", str(src), "--db", str(db)]
     out, took = _run(cmd)
     m_nodes = re.search(r"Nodes: (\d+)", out)
     m_edges = re.search(r"Edges: (\d+)", out)
@@ -96,7 +96,7 @@ def measure(name: str, src: Path, work: Path, label_set: str | None, jedi: bool)
         r["commands"]["impact"] = f"python eval/impact_refs.py --db {name}.db --src {name} --k 5"
 
     docs_out = work / name / "docs"
-    out, took = _run(_code_intel() + ["docs", "--repo", str(src), "--db", str(db), "--out", str(docs_out), "--json"])
+    out, took = _run([*_code_intel(), "docs", "--repo", str(src), "--db", str(db), "--out", str(docs_out), "--json"])
     r["docs_s"] = round(took, 1)
     r["docs_pages"] = len(json.loads(out)["pages"])
     facts_cmd = [PY, str(EVAL / "docs_facts.py"), "--docs", str(docs_out), "--src", str(src), "--db", str(db), "--json"]

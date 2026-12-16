@@ -222,8 +222,8 @@ def code_map(out_dir: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "graph.db"
         base = [sys.executable, "-m", "code_intel.cli"]
-        subprocess.run(base + ["build", "--repo", str(ROOT), "--db", str(db)], check=True, capture_output=True)
-        subprocess.run(base + ["docs", "--repo", str(ROOT), "--db", str(db), "--out", str(out_dir)], check=True)
+        subprocess.run([*base, "build", "--repo", str(ROOT), "--db", str(db)], check=True, capture_output=True)
+        subprocess.run([*base, "docs", "--repo", str(ROOT), "--db", str(db), "--out", str(out_dir)], check=True)
 
 
 def main() -> None:
