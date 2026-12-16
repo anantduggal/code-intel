@@ -36,8 +36,9 @@ class TsIndex:
     def module(self, file_path: str) -> tsast.ModuleInfo:
         if file_path not in self._modules:
             tree = self.ctx.tree(file_path, LANG)
-            self._modules[file_path] = (tsast.module_info(tree.root_node, getattr(tree, "language", None))
-                                        if tree is not None else tsast.ModuleInfo())
+            self._modules[file_path] = (
+                tsast.module_info(tree.root_node, getattr(tree, "language", None)) if tree is not None else tsast.ModuleInfo()
+            )
         return self._modules[file_path]
 
     def consts(self, file_path: str) -> dict[str, str]:
@@ -55,8 +56,12 @@ class TsIndex:
             return s
         if node.type == "identifier":
             name, member = tsast.txt(node), ""
-        elif node.type == "member_expression" and (obj := node.child_by_field_name("object")) is not None \
-                and obj.type == "identifier" and (prop := node.child_by_field_name("property")) is not None:
+        elif (
+            node.type == "member_expression"
+            and (obj := node.child_by_field_name("object")) is not None
+            and obj.type == "identifier"
+            and (prop := node.child_by_field_name("property")) is not None
+        ):
             name, member = tsast.txt(obj), "." + tsast.txt(prop)
         else:
             return None

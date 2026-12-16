@@ -100,9 +100,9 @@ def as_call(node: Node | None) -> Call | None:
     """A ``call_expression`` (``new X()`` too) as callee + positional arguments; ``await`` is looked through."""
     if node is None:
         return None
-    if node.type == "await_expression" and node.named_children:
-        node = node.named_children[0]
-    if node.type not in ("call_expression", "new_expression"):
+    if node.type == "await_expression":
+        node = node.named_children[0] if node.named_children else None
+    if node is None or node.type not in ("call_expression", "new_expression"):
         return None
     callee = node.child_by_field_name("function") or node.child_by_field_name("constructor")
     args_node = node.child_by_field_name("arguments")
@@ -235,9 +235,13 @@ def _export(node: Node, info: ModuleInfo) -> None:
 
 def _declared_names(decl: Node) -> list[str]:
     if decl.type in ("lexical_declaration", "variable_declaration"):
-        return [txt(d.child_by_field_name("name")) for d in decl.named_children
-                if d.type == "variable_declarator" and d.child_by_field_name("name") is not None
-                and d.child_by_field_name("name").type == "identifier"]
+        return [
+            txt(d.child_by_field_name("name"))
+            for d in decl.named_children
+            if d.type == "variable_declarator"
+            and d.child_by_field_name("name") is not None
+            and d.child_by_field_name("name").type == "identifier"
+        ]
     name = decl.child_by_field_name("name")
     return [txt(name)] if name is not None else []
 

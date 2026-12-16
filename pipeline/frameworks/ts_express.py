@@ -16,7 +16,7 @@ Alive roots: route handlers (through their Endpoints) and the middleware handed 
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Set
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,14 +27,22 @@ from pipeline.frameworks.tsindex import LANG, ts_index
 
 _PACKAGES = ("express", "hono", "koa-router", "@koa/router", "fastify")
 _GATE = tuple(p.encode() for p in _PACKAGES)
-_VERBS = {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE", "del": "DELETE",
-          "options": "OPTIONS", "head": "HEAD", "all": "ANY"}
+_VERBS = {
+    "get": "GET",
+    "post": "POST",
+    "put": "PUT",
+    "patch": "PATCH",
+    "delete": "DELETE",
+    "del": "DELETE",
+    "options": "OPTIONS",
+    "head": "HEAD",
+    "all": "ANY",
+}
 _TYPES = {"Router", "Express", "Application", "Hono", "FastifyInstance", "IRouter"}
 _MAX_PREFIXES = 8  # as for Django include(): bounded, so a mount cycle cannot multiply routes
 
 Obj = tuple[str, str]  # (file, local name)
-_FUNCTIONS = {"function_declaration", "function_expression", "function", "arrow_function",
-              "generator_function_declaration"}
+_FUNCTIONS = {"function_declaration", "function_expression", "function", "arrow_function", "generator_function_declaration"}
 
 
 @dataclass
@@ -102,7 +110,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
         ctx.__dict__["_express_scans"] = out
         return out
 
-    def _scan(self, ctx: FrameworkCtx, fp: str, extra_objects: set[str] = frozenset()) -> _FileScan:
+    def _scan(self, ctx: FrameworkCtx, fp: str, extra_objects: Set[str] = frozenset()) -> _FileScan:
         idx = ts_index(ctx)
         mod = idx.module(fp)
         scan = _FileScan()
@@ -136,7 +144,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
 
     @staticmethod
     def _factory(ctx: FrameworkCtx, fp: str, mod: tsast.ModuleInfo, value: Any) -> str | None:
-        """"app" for express() / Fastify() / new Hono(), "router" for express.Router() / Router() / new
+        """ "app" for express() / Fastify() / new Hono(), "router" for express.Router() / Router() / new
         Router() (koa-router); None for anything else. The callee must come from one of the packages."""
         call = tsast.as_call(value)
         if call is None:
@@ -156,7 +164,9 @@ class ExpressPlugin(BaseFrameworkPlugin):
         if callee.type != "identifier":
             return None
         b = mod.bindings.get(tsast.txt(callee))
-        pkg = ctx.ts_package_of(b.module, fp) if b is not None else None
+        if b is None:
+            return None
+        pkg = ctx.ts_package_of(b.module, fp)
         if pkg not in _PACKAGES:
             return None
         if pkg in ("koa-router", "@koa/router") or b.imported == "Router":
@@ -224,8 +234,11 @@ class ExpressPlugin(BaseFrameworkPlugin):
         url = idx.string(fp, tsast.object_value(opts, "url") or tsast.object_value(opts, "path"))
         handler = tsast.object_value(opts, "handler")
         mnode = tsast.object_value(opts, "method")
-        methods = [idx.string(fp, mnode)] if mnode is not None and mnode.type != "array" else [
-            idx.string(fp, m) for m in (mnode.named_children if mnode is not None else [])]
+        methods = (
+            [idx.string(fp, mnode)]
+            if mnode is not None and mnode.type != "array"
+            else [idx.string(fp, m) for m in (mnode.named_children if mnode is not None else [])]
+        )
         for m in methods:
             if url is not None and m:
                 scan.routes[obj].append(_Route(m.upper(), url, handler, [], line))
@@ -265,8 +278,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
         params = fn.child_by_field_name("parameters")
         if params is None:
             return None
-        names = [p.child_by_field_name("pattern") for p in params.named_children
-                 if p.type in ("required_parameter", "optional_parameter")]
+        names = [p.child_by_field_name("pattern") for p in params.named_children if p.type in ("required_parameter", "optional_parameter")]
         names = names or [p for p in params.named_children if p.type == "identifier"]  # plain JS
         if argi >= len(names) or names[argi] is None or names[argi].type != "identifier":
             return None
@@ -353,8 +365,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
                             if routes.match_key(path) in seen:
                                 continue
                             seen.add(routes.match_key(path))
-                            yield EndpointHit(r.method, path, handler.id if handler else None, fp, r.line,
-                                              self.id, meta)
+                            yield EndpointHit(r.method, path, handler.id if handler else None, fp, r.line, self.id, meta)
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots: dict[str, str] = {}

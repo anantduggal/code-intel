@@ -27,32 +27,98 @@ from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.tsindex import LANG, ts_index
 
-_ROUTE_DECORATORS = {"Get": "GET", "Post": "POST", "Put": "PUT", "Patch": "PATCH", "Delete": "DELETE",
-                     "Options": "OPTIONS", "Head": "HEAD", "All": "ANY", "Search": "SEARCH", "Sse": "GET"}
-_CLASS_DECORATORS = {"Controller", "Injectable", "Module", "Resolver", "WebSocketGateway", "Catch", "Processor",
-                     "Global", "Scene", "Update", "Command", "SubCommand", "QueryHandler", "CommandHandler",
-                     "EventsHandler", "Saga"}
+_ROUTE_DECORATORS = {
+    "Get": "GET",
+    "Post": "POST",
+    "Put": "PUT",
+    "Patch": "PATCH",
+    "Delete": "DELETE",
+    "Options": "OPTIONS",
+    "Head": "HEAD",
+    "All": "ANY",
+    "Search": "SEARCH",
+    "Sse": "GET",
+}
+_CLASS_DECORATORS = {
+    "Controller",
+    "Injectable",
+    "Module",
+    "Resolver",
+    "WebSocketGateway",
+    "Catch",
+    "Processor",
+    "Global",
+    "Scene",
+    "Update",
+    "Command",
+    "SubCommand",
+    "QueryHandler",
+    "CommandHandler",
+    "EventsHandler",
+    "Saga",
+}
 _METHOD_DECORATORS = set(_ROUTE_DECORATORS) | {
-    "Cron", "Interval", "Timeout", "OnEvent", "MessagePattern", "EventPattern", "SubscribeMessage", "Query",
-    "Mutation", "Subscription", "ResolveField", "ResolveReference", "Process", "OnQueueActive",
-    "OnQueueCompleted", "OnQueueFailed", "OnWorkerEvent", "Sse", "GrpcMethod", "GrpcStreamMethod", "Option",
-    "Action", "On", "Start", "Help",
+    "Cron",
+    "Interval",
+    "Timeout",
+    "OnEvent",
+    "MessagePattern",
+    "EventPattern",
+    "SubscribeMessage",
+    "Query",
+    "Mutation",
+    "Subscription",
+    "ResolveField",
+    "ResolveReference",
+    "Process",
+    "OnQueueActive",
+    "OnQueueCompleted",
+    "OnQueueFailed",
+    "OnWorkerEvent",
+    "Sse",
+    "GrpcMethod",
+    "GrpcStreamMethod",
+    "Option",
+    "Action",
+    "On",
+    "Start",
+    "Help",
 }
 # What Nest calls on the classes it manages (lifecycle hooks and the guard / interceptor / pipe / filter /
 # middleware / module / strategy interfaces)
-_LIFECYCLE = {"onModuleInit", "onApplicationBootstrap", "onModuleDestroy", "beforeApplicationShutdown",
-              "onApplicationShutdown", "canActivate", "intercept", "transform", "catch", "use", "configure",
-              "validate", "handleConnection", "handleDisconnect", "afterInit", "execute", "handle", "run",
-              "createTypeOrmOptions", "createMongooseOptions", "createJwtOptions", "createGqlOptions"}
+_LIFECYCLE = {
+    "onModuleInit",
+    "onApplicationBootstrap",
+    "onModuleDestroy",
+    "beforeApplicationShutdown",
+    "onApplicationShutdown",
+    "canActivate",
+    "intercept",
+    "transform",
+    "catch",
+    "use",
+    "configure",
+    "validate",
+    "handleConnection",
+    "handleDisconnect",
+    "afterInit",
+    "execute",
+    "handle",
+    "run",
+    "createTypeOrmOptions",
+    "createMongooseOptions",
+    "createJwtOptions",
+    "createGqlOptions",
+}
 
 
 @dataclass
 class _Controller:
     file: str
     name: str
-    paths: list[str]
+    paths: list[str | None]  # None: a path that is there but cannot be read
     line: int
-    methods: list[tuple[str, str, list[str], int]] = field(default_factory=list)  # (method name, verb, paths, line)
+    methods: list[tuple[str, str, list[str | None], int]] = field(default_factory=list)  # (name, verb, paths, line)
 
 
 class NestPlugin(BaseFrameworkPlugin):
@@ -66,8 +132,7 @@ class NestPlugin(BaseFrameworkPlugin):
     def _files(self, ctx: FrameworkCtx) -> list[str]:
         cached = ctx.__dict__.get("_nest_files")
         if cached is None:
-            cached = [fp for fp in ctx.files(LANG, scan_only=False)
-                      if (src := ctx.source(fp)) is not None and b"@nestjs/" in src]
+            cached = [fp for fp in ctx.files(LANG, scan_only=False) if (src := ctx.source(fp)) is not None and b"@nestjs/" in src]
             ctx.__dict__["_nest_files"] = cached
         return cached
 
@@ -89,8 +154,7 @@ class NestPlugin(BaseFrameworkPlugin):
                         app = ctx.ts_package_dir(fp)
                         found.setdefault(app, set()).add(s)
                         opts = call.args[1] if len(call.args) > 1 else None
-                        exclude = tsast.object_value(opts, "exclude") if opts is not None and opts.type == "object" \
-                            else None
+                        exclude = tsast.object_value(opts, "exclude") if opts is not None and opts.type == "object" else None
                         excluded.setdefault(app, set()).update(self._excluded(idx, fp, exclude))
         return {d: (next(iter(v)), excluded.get(d, set())) for d, v in found.items() if len(v) == 1}
 
@@ -117,8 +181,7 @@ class NestPlugin(BaseFrameworkPlugin):
                 item_node = tsast.object_value(item_node, "path")
             path = idx.string(ifp, item_node) if item_node is not None else None
             if path is not None:
-                yield (None if method in (None, "ALL") else method,
-                       routes.match_key(routes.canonical(path, "colon")))
+                yield (None if method in (None, "ALL") else method, routes.match_key(routes.canonical(path, "colon")))
 
     def _classes(self, ctx: FrameworkCtx) -> list[tuple[str, Any, list[tuple[str, list[Any]]]]]:
         """(file, class node, [(decorator name, args)]) for every class in a file that imports NestJS; read once
@@ -128,7 +191,8 @@ class NestPlugin(BaseFrameworkPlugin):
             idx = ts_index(ctx)
             cached = ctx.__dict__["_nest_classes"] = [
                 (fp, cls, [tsast.decorator_call(d) for d in tsast.decorators(cls)])
-                for fp in self._files(ctx) for cls in idx.find(fp, {"class_declaration", "abstract_class_declaration"})
+                for fp in self._files(ctx)
+                for cls in idx.find(fp, {"class_declaration", "abstract_class_declaration"})
             ]
         return cached
 
@@ -142,16 +206,21 @@ class NestPlugin(BaseFrameworkPlugin):
             ctrl = next((args for name, args in decs if name == "Controller"), None)
             if ctrl is None:
                 continue
-            c = _Controller(fp, tsast.txt(cls.child_by_field_name("name")), self._paths(idx, fp, ctrl[:1], "path"),
-                            cls.start_point[0] + 1)
+            c = _Controller(fp, tsast.txt(cls.child_by_field_name("name")), self._paths(idx, fp, ctrl[:1], "path"), cls.start_point[0] + 1)
             body = cls.child_by_field_name("body")
             for m in body.named_children if body is not None else ():
                 if m.type != "method_definition":
                     continue
                 for dname, dargs in (tsast.decorator_call(d) for d in tsast.decorators(m)):
                     if dname in _ROUTE_DECORATORS:
-                        c.methods.append((tsast.txt(m.child_by_field_name("name")), _ROUTE_DECORATORS[dname],
-                                          self._paths(idx, fp, dargs[:1], None), m.start_point[0] + 1))
+                        c.methods.append(
+                            (
+                                tsast.txt(m.child_by_field_name("name")),
+                                _ROUTE_DECORATORS[dname],
+                                self._paths(idx, fp, dargs[:1], None),
+                                m.start_point[0] + 1,
+                            )
+                        )
             out.append(c)
         ctx.__dict__["_nest_controllers"] = out
         return out
@@ -196,8 +265,9 @@ class NestPlugin(BaseFrameworkPlugin):
                             out = (None, key) in excluded or (verb, key) in excluded
                             full = own if out else routes.join(gprefix, cpath, mpath)
                         meta["raw_path"] = full
-                        yield EndpointHit(verb, routes.canonical(full, "colon"), handler.id if handler else None,
-                                          c.file, line, self.id, meta)
+                        yield EndpointHit(
+                            verb, routes.canonical(full, "colon"), handler.id if handler else None, c.file, line, self.id, meta
+                        )
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots: dict[str, str] = {}
@@ -214,8 +284,13 @@ class NestPlugin(BaseFrameworkPlugin):
                     continue
                 mname = tsast.txt(m.child_by_field_name("name"))
                 mdecs = [n for n, _ in (tsast.decorator_call(d) for d in tsast.decorators(m)) if n in _METHOD_DECORATORS]
-                reason = (f"@{mdecs[0]} method" if mdecs else
-                          f"{mname}() Nest calls on @{nest[0]} classes" if nest and mname in _LIFECYCLE else None)
+                reason = (
+                    f"@{mdecs[0]} method"
+                    if mdecs
+                    else f"{mname}() Nest calls on @{nest[0]} classes"
+                    if nest and mname in _LIFECYCLE
+                    else None
+                )
                 node = ctx.symbol(fp, f"{cname}.{mname}") if reason else None
                 if node is not None:
                     roots.setdefault(node.id, f"alive_framework: {self.id}: {reason}")

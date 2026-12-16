@@ -44,12 +44,17 @@ def _routes(graph) -> dict[tuple[str, str], set[str]]:
     for e in graph.iter_edges():
         if e.type == EdgeType.ROUTES_TO:
             handlers.setdefault(e.source_id, set()).add(e.target_id)
-    return {tuple(n.name.split(" ", 1)): handlers.get(n.id, set())
-            for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT}
+    return {tuple(n.name.split(" ", 1)): handlers.get(n.id, set()) for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT}
+
+
+def _meta(graph, node_id: str) -> dict:
+    node = graph.get_node(node_id)
+    assert node is not None, node_id
+    return node.metadata or {}
 
 
 def _status(graph, node_id: str) -> tuple[str | None, str]:
-    m = graph.get_node(node_id).metadata or {}
+    m = _meta(graph, node_id)
     return m.get("dead_status"), m.get("alive_reason") or ""
 
 
@@ -112,9 +117,9 @@ def test_express_routes_compose_mounts_across_files(tmp_path: Path) -> None:
     assert got[("GET", "/health")] == {f"{F}src/server.ts:health:Function"}
     assert got[("DELETE", "/cart/{itemId}")] == {f"{F}src/routes/cart.js:removeItem:Function"}  # installer
     assert ("GET", "/env") not in got  # app.get("env") reads a setting
-    stray = graph.get_node("endpoint:POST:/refunds")  # a Router() nothing visibly mounts
-    assert stray.metadata["prefix_dynamic"] is True and stray.metadata["framework"] == "express"
-    assert graph.get_node("endpoint:GET:/health").metadata.get("prefix_dynamic") is None
+    stray = _meta(graph, "endpoint:POST:/refunds")  # a Router() nothing visibly mounts
+    assert stray["prefix_dynamic"] is True and stray["framework"] == "express"
+    assert _meta(graph, "endpoint:GET:/health").get("prefix_dynamic") is None
     # handlers and middleware are alive; an unrouted export is not kept alive by the framework
     assert _status(graph, f"{h}:getOrder:Function")[0] == "alive"
     assert "middleware" in _status(graph, f"{F}src/auth.ts:requireUser:Function")[1]
@@ -171,7 +176,7 @@ NEST = {
 
 def test_nest_controllers_global_prefix_and_container_roots(tmp_path: Path) -> None:
     graph = _build(tmp_path, NEST)
-    got = {k: v for k, v in _routes(graph).items()}
+    got = _routes(graph)
     c = f"{F}src/orders.controller.ts:OrdersController"
     assert got[("GET", "/api/orders")] == {f"{c}.list:Method"}
     assert got[("GET", "/api/orders/{id}")] == {f"{c}.get:Method"}
@@ -307,12 +312,14 @@ def test_nest_enum_paths_prefix_exclusions_and_unreadable_paths(tmp_path: Path) 
     graph = _build(tmp_path, files)
     got = set(_routes(graph))
     assert got == {
-        ("GET", "/api/orders/recent"), ("POST", "/api/orders"),  # enum member + namespace-imported constant
+        ("GET", "/api/orders/recent"),
+        ("POST", "/api/orders"),  # enum member + namespace-imported constant
         ("GET", "/.well-known/shop"),  # excluded from the prefix by the spread constant
-        ("GET", "/health"), ("POST", "/api/health"),  # { path, method } excludes only that method
+        ("GET", "/health"),
+        ("POST", "/api/health"),  # { path, method } excludes only that method
         ("GET", "/status"),  # controller path unreadable: method path only, flagged
     }  # @Get(computedPath()) has no readable path: no route
-    assert graph.get_node("endpoint:GET:/status").metadata["prefix_dynamic"] is True
+    assert _meta(graph, "endpoint:GET:/status")["prefix_dynamic"] is True
 
 
 def test_express_imported_by_path_from_its_own_package(tmp_path: Path) -> None:
@@ -330,8 +337,12 @@ def test_express_imported_by_path_from_its_own_package(tmp_path: Path) -> None:
         """,
     }
     got = _routes(_build(tmp_path, files))
-    assert set(got) == {("GET", "/orders/{id}.{format}"), ("GET", "/orders/{id}"),
-                        ("GET", "/search/{query}"), ("GET", "/search")}  # each optional part: with and without
+    assert set(got) == {
+        ("GET", "/orders/{id}.{format}"),
+        ("GET", "/orders/{id}"),
+        ("GET", "/search/{query}"),
+        ("GET", "/search"),
+    }  # each optional part: with and without
 
 
 @pytest.mark.parametrize(

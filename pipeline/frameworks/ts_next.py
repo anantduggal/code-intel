@@ -32,14 +32,35 @@ _PAGE_EXT = (".tsx", ".ts", ".jsx", ".js")
 _CONFIGS = ("next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs", "next.config.mts")
 _VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 _PAGES_SPECIAL = {"_app", "_document", "_error", "404", "500", "_middleware"}
-_APP_FILES = {"page", "layout", "template", "loading", "error", "global-error", "not-found", "default",
-              "forbidden", "unauthorized"}
+_APP_FILES = {"page", "layout", "template", "loading", "error", "global-error", "not-found", "default", "forbidden", "unauthorized"}
 _METADATA_FILES = {"sitemap", "robots", "manifest", "icon", "apple-icon", "opengraph-image", "twitter-image"}
 _FRAMEWORK_EXPORTS = {
-    "getServerSideProps", "getStaticProps", "getStaticPaths", "getInitialProps", "reportWebVitals",
-    "generateMetadata", "generateStaticParams", "generateViewport", "generateImageMetadata", "generateSitemaps",
-    "metadata", "viewport", "revalidate", "dynamic", "dynamicParams", "fetchCache", "runtime", "preferredRegion",
-    "maxDuration", "experimental_ppr", "config", "middleware", "register", "onRequestError", "size", "alt",
+    "getServerSideProps",
+    "getStaticProps",
+    "getStaticPaths",
+    "getInitialProps",
+    "reportWebVitals",
+    "generateMetadata",
+    "generateStaticParams",
+    "generateViewport",
+    "generateImageMetadata",
+    "generateSitemaps",
+    "metadata",
+    "viewport",
+    "revalidate",
+    "dynamic",
+    "dynamicParams",
+    "fetchCache",
+    "runtime",
+    "preferredRegion",
+    "maxDuration",
+    "experimental_ppr",
+    "config",
+    "middleware",
+    "register",
+    "onRequestError",
+    "size",
+    "alt",
     "contentType",
 }
 
@@ -103,7 +124,7 @@ class NextPlugin(BaseFrameworkPlugin):
                 for fp in ctx.files(LANG, scan_only=False):
                     if not fp.startswith(prefix) or not fp.endswith(_PAGE_EXT):
                         continue
-                    rel = PurePosixPath(fp[len(prefix):])
+                    rel = PurePosixPath(fp[len(prefix) :])
                     stem = rel.name.rsplit(".", 1)[0]
                     segs = list(rel.parent.parts)
                     if kind == "pages":
@@ -129,23 +150,41 @@ class NextPlugin(BaseFrameworkPlugin):
             if kind == "pages":
                 is_api = path == "/api" or path.startswith("/api/")
                 handler = self._default_export(ctx, fp)
-                yield EndpointHit("ANY" if is_api else "GET", canon, handler.id if handler else None, fp,
-                                  handler.start_line if handler and handler.start_line else 1, self.id,
-                                  {"raw_path": path, "router": "pages", "kind": "api" if is_api else "page"})
+                yield EndpointHit(
+                    "ANY" if is_api else "GET",
+                    canon,
+                    handler.id if handler else None,
+                    fp,
+                    handler.start_line if handler and handler.start_line else 1,
+                    self.id,
+                    {"raw_path": path, "router": "pages", "kind": "api" if is_api else "page"},
+                )
             elif kind == "app" and stem == "page":
                 handler = self._default_export(ctx, fp)
-                yield EndpointHit("GET", canon, handler.id if handler else None, fp,
-                                  handler.start_line if handler and handler.start_line else 1, self.id,
-                                  {"raw_path": path, "router": "app", "kind": "page"})
+                yield EndpointHit(
+                    "GET",
+                    canon,
+                    handler.id if handler else None,
+                    fp,
+                    handler.start_line if handler and handler.start_line else 1,
+                    self.id,
+                    {"raw_path": path, "router": "app", "kind": "page"},
+                )
             elif kind == "app" and stem == "route":
                 info = idx.module(fp)
                 for verb in _VERBS:
                     if verb not in info.named_exports:
                         continue
                     handler = idx.symbol(fp, info.named_exports[verb])
-                    yield EndpointHit(verb, canon, handler.id if handler else None, fp,
-                                      handler.start_line if handler and handler.start_line else 1, self.id,
-                                      {"raw_path": path, "router": "app", "kind": "route"})
+                    yield EndpointHit(
+                        verb,
+                        canon,
+                        handler.id if handler else None,
+                        fp,
+                        handler.start_line if handler and handler.start_line else 1,
+                        self.id,
+                        {"raw_path": path, "router": "app", "kind": "route"},
+                    )
 
     def _default_export(self, ctx: FrameworkCtx, fp: str):
         local = ts_index(ctx).module(fp).default_export
@@ -181,11 +220,13 @@ class NextPlugin(BaseFrameworkPlugin):
                 kind, stem = routed.get(fp, (None, PurePosixPath(fp).name.rsplit(".", 1)[0]))
                 info = idx.module(fp)
                 in_app = "app" in routers and fp.startswith(routers["app"] + "/")
-                rel_base = fp[len(_join(base, "")):]
+                rel_base = fp[len(_join(base, "")) :]
                 top_level = rel_base.count("/") == 0 or (rel_base.startswith("src/") and rel_base.count("/") == 1)
-                special = (kind in ("pages", "pages-special")
-                           or (in_app and (stem in _APP_FILES or stem in _METADATA_FILES or stem == "route"))
-                           or (top_level and stem in ("middleware", "instrumentation", "instrumentation-client")))
+                special = (
+                    kind in ("pages", "pages-special")
+                    or (in_app and (stem in _APP_FILES or stem in _METADATA_FILES or stem == "route"))
+                    or (top_level and stem in ("middleware", "instrumentation", "instrumentation-client"))
+                )
                 if special:
                     dflt = self._default_export(ctx, fp)
                     if dflt is not None:
@@ -194,8 +235,8 @@ class NextPlugin(BaseFrameworkPlugin):
                         if exported in _FRAMEWORK_EXPORTS or (stem == "route" and exported in _VERBS):
                             keep(fp, local, f"{exported} export of {stem}")
                 if self._use_server(ctx, fp):
-                    for exported, local in info.named_exports.items():
-                        keep(fp, local, "server action (exported from a \"use server\" module)")
+                    for local in info.named_exports.values():
+                        keep(fp, local, 'server action (exported from a "use server" module)')
         return roots
 
     @staticmethod
