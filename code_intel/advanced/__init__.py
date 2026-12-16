@@ -10,9 +10,10 @@ small; the CLI commands are always available.
 - ``tests_for``: which tests exercise a symbol, a file or a diff, ranked, with the command to run them.
 - ``overview``: the shape of a folder, a file or a community: entry points, hubs, dependencies both ways.
 - ``changes``: what changed in and around a symbol, a file or a folder since a date or a ref.
+- ``plan``: a proposed fix order with definitions, callers, tests and file history.
 """
 
 from __future__ import annotations
 
 #: Every advanced tool, in the order the server registers them.
-ADVANCED_TOOLS: tuple[str, ...] = ("trace", "span", "why", "tests_for", "overview", "changes")
+ADVANCED_TOOLS: tuple[str, ...] = ("trace", "span", "why", "tests_for", "overview", "changes", "plan")

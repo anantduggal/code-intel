@@ -1,5 +1,6 @@
 """One checkable path per caller, with a hard limit on rendered characters."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from code_intel.advanced.budget import Budget
@@ -9,7 +10,9 @@ from code_intel.mcp.tools.impact import _is_test_path
 
 
 @dataclass(frozen=True)
-class _Call:
+class Call:
+    """A direct caller with the evidence for one edge to a numbered parent."""
+
     caller: str
     name: str
     path: str
@@ -44,7 +47,7 @@ def _target(adapter: KuzuAdapter, symbol: str) -> NodeInfo:
     return match.best
 
 
-def _incoming(adapter: KuzuAdapter, frontier: dict[str, int], seen: set[str]) -> list[_Call]:
+def _calls(adapter: KuzuAdapter, frontier: dict[str, int]) -> Iterator[Call]:
     # The generic impact query mixes dependency types and drops call-site metadata.
     rows = adapter.query(
         "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
@@ -52,11 +55,10 @@ def _incoming(adapter: KuzuAdapter, frontier: dict[str, int], seen: set[str]) ->
         "RETURN a.id, a.name, a.file_path, a.start_line, a.is_test, b.id, r.confidence, r.metadata",
         {"ids": list(frontier)},
     )
-    best: dict[str, _Call] = {}
     for caller, name, path, start, test, parent, confidence, metadata in rows:
-        if caller in seen or test or _is_test_path(path):
+        if caller == parent or test or _is_test_path(path):
             continue
-        call = _Call(
+        yield Call(
             caller,
             qualified_name(caller, path, name),
             path,
@@ -65,9 +67,24 @@ def _incoming(adapter: KuzuAdapter, frontier: dict[str, int], seen: set[str]) ->
             frontier[parent],
             1.0 if confidence is None else confidence,
         )
-        if caller not in best or call.rank() < best[caller].rank():
-            best[caller] = call
-    return sorted(best.values(), key=_Call.rank)
+
+
+def direct_callers(adapter: KuzuAdapter, ids: list[str]) -> list[list[Call]]:
+    """One ranked list per target, retaining shared callers and collapsing repeated calls within each list."""
+    by_target: list[dict[str, Call]] = [{} for _ in ids]
+    for call in _calls(adapter, {node: i for i, node in enumerate(ids)}):
+        best = by_target[call.parent]
+        if call.caller not in best or call.rank() < best[call.caller].rank():
+            best[call.caller] = call
+    return [sorted(group.values(), key=Call.rank) for group in by_target]
+
+
+def _incoming(adapter: KuzuAdapter, frontier: dict[str, int], seen: set[str]) -> list[Call]:
+    best: dict[str, Call] = {}
+    for call in sorted(_calls(adapter, frontier), key=Call.rank):
+        if call.caller not in seen:
+            best.setdefault(call.caller, call)
+    return list(best.values())
 
 
 def caller_pack(adapter: KuzuAdapter, symbol: str, *, depth: int, budget: int) -> str:

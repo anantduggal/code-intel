@@ -26,3 +26,35 @@ def pack(symbol: str, depth: int, budget: int, db: str, repo: str) -> None:
     if note := staleness_note(db, repo):
         click.echo(note, err=True)
     click.echo(text)
+
+
+@click.command("plan")
+@click.argument("issue")
+@click.option("--limit", type=click.IntRange(1, 10), default=5, show_default=True, help="Maximum candidate functions.")
+@click.option("--db", type=click.Path(), help="Graph path. Defaults to .code-intel/graph.db under --repo.")
+@click.option(
+    "--repo", type=click.Path(exists=True, file_okay=False), default=".", show_default=True, help="Checkout for source and history."
+)
+@click.option("--json", "as_json", is_flag=True, help="Return the evidence as JSON.")
+def plan(issue: str, limit: int, db: str | None, repo: str, as_json: bool) -> None:
+    """Propose a fix order for ISSUE with functions, callers, tests and local history."""
+    import json
+    from dataclasses import asdict
+    from pathlib import Path
+
+    from code_intel.cli_graph.commands import open_graph, staleness_note
+    from code_intel.contextpack.plan import format_plan, make_plan
+
+    path = Path(db) if db else Path(repo) / ".code-intel" / "graph.db"
+    with open_graph(str(path)) as adapter:
+        try:
+            result = make_plan(adapter, path.parent, Path(repo), issue, limit)
+        except (ValueError, OSError) as exc:
+            raise click.ClickException(str(exc)) from exc
+    note = staleness_note(str(path), repo)
+    if as_json:
+        click.echo(json.dumps({**asdict(result), "staleness": note}))
+    else:
+        if note:
+            click.echo(note)
+        click.echo(format_plan(result))

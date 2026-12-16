@@ -274,6 +274,27 @@ def register_advanced_tools(
         mcp.add_tool(changes, name="changes")  # type: ignore[attr-defined]
         registered.append("changes")
 
+    if "plan" in names:
+        from code_intel.contextpack.plan import format_plan, make_plan
+        from code_intel.mcp.envelope import Status, tool_error
+
+        async def plan(issue: str, limit: int = 5):
+            """How could I fix this issue? Candidate functions, caller impact, tests and local fixes. Limit 1 to 10."""
+            repo = Path(repo_path or ".")
+            index = Path(db_path).parent if db_path else repo / ".code-intel"
+            try:
+                answer = make_plan(adapter, index, repo, issue, limit)
+            except FileNotFoundError as exc:
+                return tool_error(Status.NO_INDEX, str(exc))
+            except (OSError, ValueError) as exc:
+                return tool_error(Status.BAD_INPUT, str(exc))
+            if not answer.targets:
+                return tool_error(Status.NOT_FOUND, format_plan(answer))
+            return staleness_header + format_plan(answer)
+
+        mcp.add_tool(plan, name="plan")  # type: ignore[attr-defined]
+        registered.append("plan")
+
     if registered:
         logger.info("Advanced tools served: %s", ", ".join(registered))
     return registered
