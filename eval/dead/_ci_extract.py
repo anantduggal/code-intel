@@ -25,6 +25,7 @@ def main(db_path: str) -> None:
         "MATCH (n:CodeNode) WHERE n.kind IN $kinds RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.metadata",
         {"kinds": list(SYMBOL_KINDS)},
     )
+    assert not isinstance(res, list)  # one statement, one result
     while res.has_next():
         nid, name, kind, file_path, start, end, meta = res.get_next()
         m = json.loads(meta) if meta else {}

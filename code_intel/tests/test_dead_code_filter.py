@@ -124,12 +124,14 @@ def test_dead_detail_expanded(tmp_path):
 
     # Expanded view should show bracket tags
     expanded = format_dead_code(adapter, None, "", include_hints=False, include=["all"])
+    assert isinstance(expanded, str)  # the success path returns text; bad input returns an error result
     # possibly-dead rows carry their detail tag; confirmed rows sit under their own heading, untagged
     assert "[confirmed]" not in expanded, f"[confirmed] tag in expanded output:\n{expanded}"
     assert "[test_only]" in expanded, f"Missing [test_only] in expanded output:\n{expanded}"
 
     # Compact mode must NOT show bracket tags
     compact = format_dead_code(adapter, None, "", include_hints=False, include=None)
+    assert isinstance(compact, str)  # the success path returns text; bad input returns an error result
     assert "[confirmed]" not in compact, f"[confirmed] leaked into compact output:\n{compact}"
     assert "[test_only]" not in compact, f"[test_only] leaked into compact output:\n{compact}"
     assert "[decorator]" not in compact, f"[decorator] leaked into compact output:\n{compact}"
@@ -157,4 +159,5 @@ def test_dead_detail_missing_backward_compat(tmp_path):
 
     # Expanded view should not crash and should not show empty brackets
     expanded = format_dead_code(adapter, None, "", include_hints=False, include=["all"])
+    assert isinstance(expanded, str)  # the success path returns text; bad input returns an error result
     assert "[]" not in expanded, f"Empty brackets in output:\n{expanded}"

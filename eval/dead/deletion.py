@@ -667,7 +667,8 @@ def _pyflakes_undefined(path: Path) -> set[str]:
                 self.names.add(msg.message_args[0])
 
     rep_ = _Collect()
-    api.check(path.read_text(encoding="utf-8"), str(path), rep_)
+    # pyflakes calls only flake / syntaxError / unexpectedError, so a duck-typed collector is its reporter
+    api.check(path.read_text(encoding="utf-8"), str(path), rep_)  # pyright: ignore[reportArgumentType]
     return rep_.names
 
 
@@ -917,7 +918,7 @@ def grade_keys(fx: Fixture, keys: list[str], out: Path, run_tests: bool = True) 
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--repo", required=True, choices=sorted(FIXTURES))
     ap.add_argument("--key", action="append", default=[], help="inventory key file::qualname (repeatable)")
     ap.add_argument("--no-tests", action="store_true")

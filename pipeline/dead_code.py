@@ -761,7 +761,7 @@ def _name_read_demotions(
     for nid in dead_candidates - demoted.keys():
         node = symbol_by_id[nid]
         cls = class_of.get(nid)
-        if is_dead(cls):
+        if cls is not None and is_dead(cls):
             notes[nid] = f"its class {symbol_by_id[cls].name} is dead, so it cannot run"
             continue
         if node.file_path not in files_with_reads:
@@ -1339,9 +1339,9 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
             if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
         for node in nodes:
-            bare = node.name.rsplit(".", 1)[-1]
+            bare, first = node.name.rsplit(".", 1)[-1], node.start_line or 0
             # the node's start line may be its first decorator's line; the def is within a few lines of it
-            fn = next((defs[(bare, ln)] for ln in range(node.start_line, node.start_line + 20) if (bare, ln) in defs), None)
+            fn = next((defs[(bare, ln)] for ln in range(first, first + 20) if (bare, ln) in defs), None)
             if fn is not None and _stores_a_parameter(fn):
                 registrars.setdefault(bare, f"{file_path}:{node.start_line}")
     roots: dict[str, str] = {}
