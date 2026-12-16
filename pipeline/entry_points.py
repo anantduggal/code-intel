@@ -40,6 +40,7 @@ def detect_entry_points(
     graph: KnowledgeGraph,
     repo_path: Path,
     changed_files: set[str] | None = None,
+    frontend_root: Path | None = None,
 ) -> KnowledgeGraph:
     """Detect entry points and add Endpoint/Workflow/Activity nodes + ROUTES_TO edges.
 
@@ -56,6 +57,8 @@ def detect_entry_points(
         repo_path: Absolute path to the repository root.
         changed_files: If provided, only scan files in this set. Unchanged
             files' entry points are preserved from the previous build.
+        frontend_root: The ``--frontend`` repository, whose files the graph holds under ``frontend/``; the
+            TypeScript/JavaScript framework plug-ins read them from there.
 
     Returns:
         The same KnowledgeGraph enriched with entry point nodes and ROUTES_TO edges.
@@ -63,7 +66,8 @@ def detect_entry_points(
     # Routes: every framework plug-in (pipeline/frameworks)
     from pipeline.frameworks.stage import detect_framework_endpoints
 
-    detect_framework_endpoints(graph, [("", repo_path)], changed_files=changed_files)
+    roots = [("", repo_path)] + ([("frontend/", frontend_root)] if frontend_root is not None else [])
+    detect_framework_endpoints(graph, roots, changed_files=changed_files)
 
     # Step 1: Pre-filter candidate files by scanning existing node decorators
     candidates = _collect_candidates(graph, changed_files=changed_files)

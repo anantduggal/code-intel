@@ -1,0 +1,59 @@
+# nestjs/nest tag v11.2.14 (c133b03f8dda8f03f570ca5096abc2ac44614d9e), sample/ only (sparse checkout), built with
+# --repo <clone> --frontend <clone>, scored --under frontend/sample/
+# Hand-listed from every @Controller class in sample/*/src, .ts and .js (09-babel-example is JavaScript). Each
+# sample is its own app; every controller is listed in its module's `controllers`. Path = the app's global prefix
+# (only 24-serve-static sets one: 'api') + controller path + method path. @Sse('sse') serves GET. GraphQL resolvers, gateways and microservice handlers are
+# not HTTP routes: not listed.
+method	path	handler
+POST	/cats	frontend/sample/01-cats-app/src/cats/cats.controller.ts:CatsController.create:Method
+GET	/cats	frontend/sample/01-cats-app/src/cats/cats.controller.ts:CatsController.findAll:Method
+GET	/cats/{id}	frontend/sample/01-cats-app/src/cats/cats.controller.ts:CatsController.findOne:Method
+GET	/	frontend/sample/03-microservices/src/math/math.controller.ts:MathController.execute:Method
+GET	/hero	frontend/sample/04-grpc/src/hero/hero.controller.ts:HeroController.getMany:Method
+GET	/hero/{id}	frontend/sample/04-grpc/src/hero/hero.controller.ts:HeroController.getById:Method
+POST	/users	frontend/sample/05-sql-typeorm/src/users/users.controller.ts:UsersController.create:Method
+GET	/users	frontend/sample/05-sql-typeorm/src/users/users.controller.ts:UsersController.findAll:Method
+GET	/users/{id}	frontend/sample/05-sql-typeorm/src/users/users.controller.ts:UsersController.findOne:Method
+DELETE	/users/{id}	frontend/sample/05-sql-typeorm/src/users/users.controller.ts:UsersController.remove:Method
+POST	/cats	frontend/sample/06-mongoose/src/cats/cats.controller.ts:CatsController.create:Method
+GET	/cats	frontend/sample/06-mongoose/src/cats/cats.controller.ts:CatsController.findAll:Method
+GET	/cats/{id}	frontend/sample/06-mongoose/src/cats/cats.controller.ts:CatsController.findOne:Method
+POST	/cats/{id}	frontend/sample/06-mongoose/src/cats/cats.controller.ts:CatsController.update:Method
+DELETE	/cats/{id}	frontend/sample/06-mongoose/src/cats/cats.controller.ts:CatsController.delete:Method
+POST	/users	frontend/sample/07-sequelize/src/users/users.controller.ts:UsersController.create:Method
+GET	/users	frontend/sample/07-sequelize/src/users/users.controller.ts:UsersController.findAll:Method
+GET	/users/{id}	frontend/sample/07-sequelize/src/users/users.controller.ts:UsersController.findOne:Method
+DELETE	/users/{id}	frontend/sample/07-sequelize/src/users/users.controller.ts:UsersController.remove:Method
+GET	/	frontend/sample/08-webpack/src/app.controller.ts:AppController.getHello:Method
+POST	/cats	frontend/sample/09-babel-example/src/cats/cats.controller.js:CatsController.create:Method
+GET	/cats	frontend/sample/09-babel-example/src/cats/cats.controller.js:CatsController.findAll:Method
+GET	/cats/{id}	frontend/sample/09-babel-example/src/cats/cats.controller.js:CatsController.findOne:Method
+POST	/cats	frontend/sample/10-fastify/src/cats/cats.controller.ts:CatsController.create:Method
+GET	/cats	frontend/sample/10-fastify/src/cats/cats.controller.ts:CatsController.findAll:Method
+GET	/cats/{id}	frontend/sample/10-fastify/src/cats/cats.controller.ts:CatsController.findOne:Method
+POST	/cats	frontend/sample/11-swagger/src/cats/cats.controller.ts:CatsController.create:Method
+GET	/cats/{id}	frontend/sample/11-swagger/src/cats/cats.controller.ts:CatsController.findOne:Method
+GET	/photo	frontend/sample/13-mongo-typeorm/src/photo/photo.controller.ts:PhotoController.findAll:Method
+POST	/cats	frontend/sample/14-mongoose-base/src/cats/cats.controller.ts:CatsController.create:Method
+GET	/cats	frontend/sample/14-mongoose-base/src/cats/cats.controller.ts:CatsController.findAll:Method
+GET	/	frontend/sample/15-mvc/src/app.controller.ts:AppController.root:Method
+GET	/	frontend/sample/17-mvc-fastify/src/app.controller.ts:AppController.root:Method
+POST	/auth/login	frontend/sample/19-auth-jwt/src/auth/auth.controller.ts:AuthController.signIn:Method
+GET	/auth/profile	frontend/sample/19-auth-jwt/src/auth/auth.controller.ts:AuthController.getProfile:Method
+GET	/	frontend/sample/20-cache/src/app.controller.ts:AppController.findAll:Method
+GET	/	frontend/sample/21-serializer/src/app.controller.ts:AppController.findOne:Method
+GET	/api	frontend/sample/24-serve-static/src/app.controller.ts:AppController.getHello:Method
+GET	/	frontend/sample/25-dynamic-modules/src/app.controller.ts:AppController.getHello:Method
+POST	/audio/transcode	frontend/sample/26-queues/src/audio/audio.controller.ts:AudioController.transcode:Method
+GET	/	frontend/sample/28-sse/src/app.controller.ts:AppController.index:Method
+GET	/sse	frontend/sample/28-sse/src/app.controller.ts:AppController.sse:Method
+GET	/	frontend/sample/29-file-upload/src/app.controller.ts:AppController.sayHello:Method
+POST	/file	frontend/sample/29-file-upload/src/app.controller.ts:AppController.uploadFile:Method
+POST	/file/pass-validation	frontend/sample/29-file-upload/src/app.controller.ts:AppController.uploadFileAndPassValidation:Method
+POST	/file/fail-validation	frontend/sample/29-file-upload/src/app.controller.ts:AppController.uploadFileAndFailValidation:Method
+POST	/orders	frontend/sample/30-event-emitter/src/orders/orders.controller.ts:OrdersController.create:Method
+GET	/	frontend/sample/34-using-esm-packages/src/app.controller.ts:AppController.getHello:Method
+GET	/	frontend/sample/35-use-esm-package-after-node22/src/app.controller.ts:AppController.getHello:Method
+POST	/cats	frontend/sample/36-hmr-esm/src/cats/cats.controller.ts:CatsController.create:Method
+GET	/cats	frontend/sample/36-hmr-esm/src/cats/cats.controller.ts:CatsController.findAll:Method
+GET	/cats/{id}	frontend/sample/36-hmr-esm/src/cats/cats.controller.ts:CatsController.findOne:Method

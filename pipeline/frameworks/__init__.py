@@ -64,6 +64,9 @@ def _builtins() -> list[FrameworkPlugin]:
         TestRunnerPlugin,
     )
     from pipeline.frameworks.python_web import FastAPIPlugin, FlaskPlugin
+    from pipeline.frameworks.ts_express import ExpressPlugin
+    from pipeline.frameworks.ts_nest import NestPlugin
+    from pipeline.frameworks.ts_next import NextPlugin
 
     return [
         FastAPIPlugin(),
@@ -77,6 +80,9 @@ def _builtins() -> list[FrameworkPlugin]:
         TaskQueuePlugin(),
         MigrationsPlugin(),
         ModelLibrariesPlugin(),
+        ExpressPlugin(),
+        NestPlugin(),
+        NextPlugin(),
     ]
 
 

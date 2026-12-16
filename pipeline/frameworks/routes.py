@@ -12,7 +12,10 @@ from __future__ import annotations
 import re
 
 _ANGLE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")  # <int:pk> / <pk>
-_COLON = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)\??")  # :id / :id?
+# :id / :id? / :id(\\d+) (Express) / :id{[0-9]+} (Hono): the name stays, a pattern after it goes
+_COLON = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\)|\{[^}]*\})?\??")
+_OPTIONAL_SEGMENT = re.compile(r"\{(/[^{}]*)\}")  # Express 5 "/orders{/:id}": the segment, braces dropped
+_SPLAT = re.compile(r"(?<![A-Za-z0-9_}])\*([A-Za-z_][A-Za-z0-9_]*)?")  # Express "*" / "*rest" (5), Hono "*"
 _BRACKET = re.compile(r"\[\[?\.{0,3}([^\]]+)\]?\]")  # [id] / [...slug] / [[...slug]]
 _BRACE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}")  # {id} / {id:path} / {id:[0-9]+}
 _NAMED_GROUP = re.compile(r"\(\?P<([A-Za-z_][A-Za-z0-9_]*)>[^)]*\)")
@@ -64,10 +67,65 @@ def fragment(path: str, style: str = "brace") -> str:
     elif style == "angle":
         p = _ANGLE.sub(lambda m: "{" + m.group(1) + "}", p)
     elif style == "colon":
+        p = _OPTIONAL_SEGMENT.sub(lambda m: m.group(1), p)
         p = _COLON.sub(lambda m: "{" + m.group(1) + "}", p)
+        p = _SPLAT.sub(lambda m: "{" + (m.group(1) or "param") + "}", p)
     elif style == "bracket":
         p = _BRACKET.sub(lambda m: "{" + m.group(1).lstrip(".") + "}", p)
     return _BRACE.sub(lambda m: "{" + m.group(1) + "}", p)
+
+
+_OPTIONAL_PARAM = re.compile(r"/:[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\)|\{[^}]*\})?\?")  # Express 4 / Koa "/:id?"
+_PARAM_BEFORE = re.compile(r":[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def colon_forms(path: str, limit: int = 4) -> list[str]:
+    """The URL shapes an Express-style path serves, fullest first, at most *limit*.
+
+    An optional part is present in the first form and absent in the next: Express 5 ``/user/:id{/:op}`` serves
+    ``/user/:id/:op`` and ``/user/:id``; Express 4 / Koa ``/search/:query?`` serves ``/search/:query`` and
+    ``/search``. A brace right after a parameter with no parameter of its own and no leading ``/`` is Hono's
+    pattern for that parameter (``:id{[0-9]+}``), not an optional part.
+    """
+    out: list[str] = []
+    stack = [path]
+    while stack and len(out) < limit:
+        p = stack.pop(0)
+        span = _optional_group(p)
+        if span is not None:
+            start, end = span
+            stack[:0] = [p[:start] + p[start + 1 : end - 1] + p[end:], p[:start] + p[end:]]
+            continue
+        m = _OPTIONAL_PARAM.search(p)
+        if m is not None:
+            stack[:0] = [p[: m.end() - 1] + p[m.end() :], p[: m.start()] + p[m.end() :]]
+            continue
+        if p not in out:
+            out.append(p)
+    return out or [path]
+
+
+def _optional_group(p: str) -> tuple[int, int] | None:
+    """(start, end) of the first ``{...}`` optional group, nesting respected; None if there is none."""
+    i = 0
+    while i < len(p):
+        if p[i] == "{":
+            depth, j = 0, i
+            while j < len(p):
+                depth += {"{": 1, "}": -1}.get(p[j], 0)
+                j += 1
+                if depth == 0:
+                    break
+            if depth != 0:
+                return None
+            inner = p[i + 1 : j - 1]
+            # after ":id", "{[0-9]+}" / "{.+\\.png}" is Hono's pattern for it; "{/:op}" / "{.:format}" is optional
+            if not _PARAM_BEFORE.search(p[:i]) or ":" in inner or inner.startswith("/"):
+                return (i, j)
+            i = j
+            continue
+        i += 1
+    return None
 
 
 def finish(p: str) -> str:
