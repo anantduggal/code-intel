@@ -164,7 +164,7 @@ def test_strict_is_exact_where_count_bands_are_not() -> None:
 
 
 def test_strict_compares_every_stored_column() -> None:
-    """Codex 01:13: File.size_bytes / line_count went stale and the key attributes never looked at them."""
+    """File.size_bytes / line_count went stale, and the key-attribute comparison never looked at them."""
     base = _shop_graph()
     sized = _shop_graph()
     node = sized.get_node("shop/cart.py:total:Function")
