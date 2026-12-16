@@ -106,10 +106,17 @@ def legacy_plans(
     disabled: set[str],
     scan=None,
     log: Callable[[str], None] = lambda _m: None,
+    root_languages: list[str] | tuple[str, ...] | None = None,
 ) -> list[RepoPlan]:
-    """Today's layout: the root repository with Python, plus an optional ``--frontend`` repository with TS/JS."""
+    """Today's layout: the root repository, plus an optional ``--frontend`` repository with TS/JS.
+
+    The root repository gets ``root_languages``; None or ["auto"] means every plug-in except typescript, which
+    (as before plug-ins) indexes only the ``--frontend`` repository.
+    """
     root_ctx = RepoCtx(name="root", root=repo_path, mount="", side="be", scan=scan, workspace_root=repo_path, log=log)
-    plans = [RepoPlan(root_ctx, select_plugins(plugins, ["python"], disabled, log), full_walk=True)]
+    if not root_languages or list(root_languages) == ["auto"]:
+        root_languages = [p.id for p in plugins if p.id != "typescript"]
+    plans = [RepoPlan(root_ctx, select_plugins(plugins, list(root_languages), disabled, log), full_walk=True)]
     if frontend_root is not None and frontend_root.exists():
         fe_plugins = select_plugins(plugins, ["typescript"], disabled, log)
         if fe_plugins:

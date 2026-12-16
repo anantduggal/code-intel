@@ -157,6 +157,19 @@ def _backfill_cross_references(store: "IntentStore", enrichment_state: "Enrichme
     return updated
 
 
+def _changed_by_full_build_languages(repo_path: Path, old_sha: str, new_sha: str, scan: ScanContext) -> list[str]:
+    """Changed root-repo files owned by a language plug-in other than python/typescript (full builds only)."""
+    from pipeline.languages import load_plugins
+
+    plugins = [p for p in load_plugins() if p.id not in ("python", "typescript")]
+    if not plugins:
+        return []
+    owned = scan.source_predicate("be", lambda rel: any(p.owns(rel) for p in plugins))
+    changes = compute_changed_files(repo_path, old_sha, new_sha, owned)
+    paths = {*changes.added, *changes.modified, *changes.removed, *(p for pair in changes.renamed for p in pair)}
+    return sorted(p for p in paths if owned(p))
+
+
 def _in_backend_tree(path: str) -> bool:
     """True for paths of the main repo; the sibling frontend tree lives under ``frontend/``."""
     return path != "frontend" and not path.startswith("frontend/")
@@ -247,6 +260,10 @@ def _try_incremental_build(
     # Step 4: Compute changed file sets
     be_head = _git_rev_parse(repo_path)
     be_changes = compute_changed_files(repo_path, manifest.be_commit_sha, be_head, scan.source_predicate("be", _is_python_source))
+    other = _changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan)
+    if other:
+        _log(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]}) -- falling back to full build")
+        return False
 
     fe_changes = ChangedFileSet()
     fe_head = ""
