@@ -98,6 +98,23 @@ def _by_rule(report, rule: str):
 # ── graph checks ──────────────────────────────────────────────────────────────
 
 
+def test_a_hub_no_test_reaches_is_a_note_not_a_warning(git_repo):
+    # Five modules call `fmt`, and the test selection finds no test for it. On click that is right for one function
+    # in three (eval/review/untested_truth.py), so it is reported as a lead, never as a warning.
+    repo = git_repo("hub")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/__init__.py", "")
+    repo.write("app/util.py", "def fmt(x):\n    return str(x)\n")
+    for i in range(5):
+        repo.write(f"app/m{i}.py", f"from app.util import fmt\n\n\ndef use{i}(v):\n    return fmt(v)\n")
+    repo.commit("hub")
+    _change(repo, "app/util.py", "    return str(x)", "    return repr(x)")
+    [f] = _by_rule(review(repo.path, "HEAD~1..HEAD"), "untested-hub-change")
+    assert f.severity == "info" and f.confidence < 0.5
+    assert "no test that code-intel can find" in f.title and "fixtures" in f.message
+
+
+
 def test_signature_change_flags_every_call_site_outside_the_diff(shop):
     _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
     report = review(shop.path, "HEAD~1..HEAD")

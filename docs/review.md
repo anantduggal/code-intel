@@ -36,7 +36,7 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 | `removed-still-referenced` | a removed, renamed or moved symbol that imports, calls or subclasses still use | base-graph references mapped through the exact diff line map, re-checked against the head graph |
 | `public-api-break` | a public symbol removed or changed incompatibly (lost default, new required parameter, reordered parameters) | dead-code public-API and `__all__` roots |
 | `override-drift` | a method whose signature changed while its overrides or base did not; an override renamed or removed so that it silently stops overriding | EXTENDS chains, external bases |
-| `untested-hub-change` | a symbol in the top decile of fan-in changed and no test reaches it | reverse CALLS to tests (4 hops) |
+| `untested-hub-change` | a symbol in the top decile of fan-in changed and code-intel's [test selection](tests-for.md) finds no test for it. A note, not a warning: a test can still run code in ways no static link shows (a CLI runner, dynamic dispatch) | the test selection: call paths, fixtures, class heritage, imports, test names |
 | `logic-flip` | an inverted condition (`not`, `==`/`!=`, `<`/`>=`, `and`/`or`) in a function with callers, with no test change | diff hunks, fan-in, tests |
 | `new-dead-code` | new code nothing reaches, or code whose last caller this change removed | dead-code analysis on both sides |
 
