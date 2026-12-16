@@ -25,8 +25,8 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   commands, tasks), communities, execution flows and git co-change. Each call edge records how it was resolved,
   and a call the resolver cannot place is left out rather than guessed.
 - **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
-  definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span` and more are
-  opt-in (see [MCP server](#mcp-server)).
+  definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
+  history behind a symbol) and more are opt-in (see [MCP server](#mcp-server)).
 - **Generated docs, no LLM:** `code-intel docs` writes a page per module. Each page has its purpose, entry points,
   key types, a Mermaid call map, tests, dead code and owners. Every fact is cited and machine-checked
   (`eval/docs_facts.py`).
@@ -35,6 +35,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **On pull requests:** one sticky comment per pull request with what the diff can break, callers outside the diff,
   removed-but-referenced definitions and the tests to run. It comes from a GitHub Action, or locally from
   `code-intel prepush` ([Pull requests](docs/pull-requests.md)).
+- **Why it is this way:** `code-intel why <symbol>` cites the history behind a symbol's current lines: the commit
+  that introduced them, the commits and PRs that changed them, issue references and the reasons their messages give.
+  It reads local git, with no network and no build step ([Why](docs/why.md)).
 - **Code review:** `code-intel review main...HEAD` builds the graph of both sides of a diff and reports broken calls,
   removed-but-used symbols, API breaks, override drift, logic flips and new dead code, each with `path:line`
   evidence. The same findings appear in the pull-request comment ([Code review](docs/review.md)).
@@ -115,6 +118,7 @@ These keep the optional `scope` parameter (`fe` / `be` / `cross` / null).
 | `api_surface` | Bidirectional endpoint ↔ frontend caller lookup with confidence + orphan status |
 | `trace` | How does A reach B? Call paths between two symbols, shortest first, with path:line per hop ([docs](docs/trace.md)) |
 | `span` | Which code emits this trace span? Emitting symbol, callers and tests ([docs](docs/span.md)) |
+| `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |
 | `list_features` | Browse the feature doc catalog |
 | `feature_context` | Read a full feature document |
 | `query_intent` | Search the "why" layer for commits, PRs, issues and docs (needs the `intent` extra and `PINECONE_API_KEY`) |
@@ -131,8 +135,8 @@ parameters. [Serving the graph](docs/serving.md) covers HTTP and sharing with a 
 The docs site is built from [`docs/`](docs/) by `mkdocs build` (see [`docs/requirements.txt`](docs/requirements.txt)):
 - [Quickstart](docs/quickstart.md) and [Concepts](docs/concepts.md): nodes, edges, resolution tiers, freshness.
 - [Generated docs](docs/generated-docs.md) and [Configuration](docs/configuration.md).
-- [Terminal commands](docs/terminal.md), [pull requests](docs/pull-requests.md), [code review](docs/review.md) and the
-  [graph explorer](docs/explorer.md).
+- [Terminal commands](docs/terminal.md), [pull requests](docs/pull-requests.md), [code review](docs/review.md),
+  [why a symbol is the way it is](docs/why.md) and the [graph explorer](docs/explorer.md).
 - [Frameworks, flags and API calls](docs/frameworks.md), the [intent layer](docs/intent.md) and [serving](docs/serving.md).
 - [Architecture](docs/architecture.md) and [Benchmarks](docs/benchmarks.md).
 - The CLI, MCP tool and language references, generated from the code by `tools/docs_gen.py`.
