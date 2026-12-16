@@ -19,6 +19,11 @@ Per call site (caller, line) of the index:
   conditional import, an import shadowed by a later ``def``), where scip-python follows the first binding and Python
   the last. On the PyCG micro-benchmark that rule decided 2 sites, and the plug-in was right on both.
 
+Java (decision 0056): the Java plug-in writes one edge per (caller, callee) with a ``sites`` count. Such an edge
+stands for every call of its pair: any call confirms it, an added pair gets one edge too, and a rival goes only if the
+index never makes its call. A constructor (``<init>``) maps to the constructor node the graph names after its class; a
+call in a constant's initializer belongs to the constant; a type's occurrence is never a call.
+
 Callers follow the plug-ins' convention: a call belongs to the innermost function or class around it that is a graph
 node, else to the file. "Around it" draws on the index's definition ranges and the graph's spans both (``_caller``).
 
@@ -66,6 +71,15 @@ _BOUND_TIERS = frozenset({"same_file", "import_resolved"})
 _REBINDING_EXTS = frozenset({".py", ".pyi"})
 # a name as source spells it (`<init>` and other synthetic names are not)
 _WORD = re.compile(r"[A-Za-z_$][\w$]*")
+# JVM indexers name a constructor `<init>`, a method of its class; the graph names it after the class. A type's own
+# occurrence there is never a call: in `new List<Pair<A, B>>()` the call is the constructor's occurrence, and `Pair`
+# followed by `>(` is a type argument
+_CONSTRUCTOR = "<init>"
+_JVM_EXTS = frozenset({".java"})
+# what a call can belong to besides functions, methods and classes, per language (the plug-ins' conventions): in Java,
+# a call in a constant's initializer belongs to the constant, and one in an interface or enum body to that type.
+# Python has Constant nodes too, but its calls at module level belong to the file
+_EXTRA_CALLER_KINDS = {".java": (NodeKind.INTERFACE, NodeKind.ENUM, NodeKind.CONSTANT)}
 # graph files an index of these documents is expected to cover (for the coverage report)
 _SAME_LANGUAGE = {
     ".py": (".py",),
@@ -90,6 +104,7 @@ class OverlayStats:
     stale: list[str] = field(default_factory=list)  # documents skipped: the file changed since it was indexed
     call_sites: int = 0  # index call sites whose caller and callee are graph symbols
     unmapped_callee: int = 0  # callee defined in the index but not a graph node (a nested def, a lambda target)
+    implicit_constructor: int = 0  # `new T()` of a class that declares no constructor: no node, as in the plug-ins
     confirmed: int = 0
     added: int = 0
     replaced: int = 0
@@ -137,10 +152,10 @@ def _is_stale(doc: Document, lines: list[str]) -> bool:
 
 def _definitions(
     doc: Document,
-    spans: list[tuple[int, int, int, str]],
     by_name: dict[tuple[str, str], list[tuple[int, int, int, str]]],
     qual_ids: dict[tuple[str, str], str],
     node_of: dict[str, str],
+    constructors: set[str],
 ) -> list[tuple[int, int, int, str | None]]:
     """The document's function and class definitions as (def line, end line, size, graph node or None), 1-based,
     recording each symbol's graph node in ``node_of``.
@@ -148,26 +163,36 @@ def _definitions(
     A definition maps by qualified name, built from how the definitions nest (``Account.balance``), so the getter,
     setter and deleter of a property all reach the graph's one ``Account.balance`` node. Failing that (no enclosing
     ranges, or a name the graph spells otherwise, like a Java overload), it maps by name to the smallest graph symbol
-    whose span holds the definition's line."""
+    whose span holds the definition's line.
+
+    A JVM constructor (``Cart#`<init>`().``) is named after its class and maps by position, like an overload, to a
+    constructor node (``constructors``), never to the class. So a class's implicit default constructor, which no
+    source declares and the indexer defines at the class's own name, maps to nothing (see ``_implicit_constructors``).
+    """
     out: list[tuple[int, int, int, str | None]] = []
     open_defs: list[tuple[int, str]] = []  # (end line, qualified name) of the definitions around this one
-    for occ in sorted(
+    defs = sorted(
         (
             o
             for o in doc.occurrences
             if o.is_definition and o.symbol and not is_local(o.symbol) and descriptor_class(o.symbol) in ("method", "type")
         ),
         key=lambda o: (o.line, o.col),
-    ):
+    )
+    for occ in defs:
         name = descriptor_name(occ.symbol)
+        ctor = name == _CONSTRUCTOR
+        if ctor:
+            name = descriptor_name(occ.symbol[: occ.symbol.rindex(f"`{_CONSTRUCTOR}`")])
         line = occ.line + 1
         end = occ.enclosing[2] + 1 if occ.enclosing else line
         while open_defs and open_defs[-1][0] < line:
             open_defs.pop()
         qual = f"{open_defs[-1][1]}.{name}" if open_defs else name
-        nid = qual_ids.get((doc.path, qual)) if occ.enclosing else None
+        nid = qual_ids.get((doc.path, qual)) if occ.enclosing and not ctor else None
         if nid is None:
-            nid = _innermost(by_name.get((doc.path, name), []), line)
+            candidates = by_name.get((doc.path, name), [])
+            nid = _innermost([s for s in candidates if s[3] in constructors] if ctor else candidates, line)
         if nid is not None:
             node_of.setdefault(occ.symbol, nid)
         out.append((line, end, end - line, nid))
@@ -176,6 +201,15 @@ def _definitions(
     if not any(end > line for line, end, _size, _nid in out):
         return []  # no enclosing ranges: callers come from the graph's spans
     return out
+
+
+def _implicit_constructors(doc: Document) -> set[str]:
+    """JVM constructors no source declares: the indexer defines a class's implicit default constructor at the class's
+    own name (the same position as the class's definition)."""
+    if PurePosixPath(doc.path).suffix not in _JVM_EXTS:
+        return set()
+    types = {(o.line, o.col) for o in doc.occurrences if o.is_definition and descriptor_class(o.symbol) == "type"}
+    return {o.symbol for o in doc.occurrences if o.is_definition and (o.line, o.col) in types and descriptor_name(o.symbol) == _CONSTRUCTOR}
 
 
 def _caller(bodies: list[tuple[int, int, int, str | None]], spans: list[tuple[int, int, int, str]], line: int) -> str | None:
@@ -214,15 +248,28 @@ def apply_scip_overlay(graph: KnowledgeGraph, index: ScipIndex | str | Path, rep
     stats = OverlayStats(name, tool=" ".join(x for x in (index.tool, index.version) if x))
 
     files: dict[str, str] = {}  # path -> File node id
-    spans: dict[str, list[tuple[int, int, int, str]]] = defaultdict(list)  # path -> (start, end, size, node id)
+    # what a call can belong to (path -> (start, end, size, node id)), and among those, what an index definition can
+    # map to: by name and by qualified name. Only symbols: a Java constant and a method may share a name
+    spans: dict[str, list[tuple[int, int, int, str]]] = defaultdict(list)
     by_name: dict[tuple[str, str], list[tuple[int, int, int, str]]] = defaultdict(list)
+    qual_ids: dict[tuple[str, str], str] = {}  # (path, qualified name) -> node id; ids are path:qualname:Kind
+    constructors: set[str] = set()
     for n in graph.iter_nodes():
         if n.kind == NodeKind.FILE:
             files[n.file_path] = n.id
-        elif n.kind in _SYMBOL_KINDS and n.start_line is not None and n.end_line is not None:
+            continue
+        symbol = n.kind in _SYMBOL_KINDS
+        if not symbol and n.kind not in _EXTRA_CALLER_KINDS.get(PurePosixPath(n.file_path).suffix, ()):
+            continue
+        if symbol and n.id.startswith(n.file_path + ":"):
+            qual_ids.setdefault((n.file_path, n.id[len(n.file_path) + 1 :].rsplit(":", 1)[0]), n.id)
+        if n.kind == NodeKind.METHOD and (n.metadata or {}).get("constructor"):
+            constructors.add(n.id)
+        if n.start_line is not None and n.end_line is not None:
             span = (n.start_line, n.end_line, n.end_line - n.start_line, n.id)
             spans[n.file_path].append(span)
-            by_name[(n.file_path, n.name)].append(span)
+            if symbol:
+                by_name[(n.file_path, n.name)].append(span)
 
     in_graph = [d for d in index.documents if d.path in files]
     stats.documents, stats.documents_in_graph = len(index.documents), len(in_graph)
@@ -245,16 +292,12 @@ def apply_scip_overlay(graph: KnowledgeGraph, index: ScipIndex | str | Path, rep
     stats.stale.sort()
     docs = [d for d in in_graph if d.path in source]
 
-    qual_ids: dict[tuple[str, str], str] = {}  # (path, qualified name) -> node id; ids are path:qualname:Kind
-    for n in graph.iter_nodes():
-        if n.kind in _SYMBOL_KINDS and n.id.startswith(n.file_path + ":"):
-            qual_ids.setdefault((n.file_path, n.id[len(n.file_path) + 1 :].rsplit(":", 1)[0]), n.id)
-
     # index definitions -> graph nodes, each definition with the lines its body covers
     node_of: dict[str, str] = {}  # index symbol -> node id
     bodies: dict[str, list[tuple[int, int, int, str | None]]] = {}  # path -> (def line, end line, size, node id), 1-based
+    implicit = {sym for doc in index.documents for sym in _implicit_constructors(doc)}
     for doc in docs:
-        bodies[doc.path] = _definitions(doc, spans[doc.path], by_name, qual_ids, node_of)
+        bodies[doc.path] = _definitions(doc, by_name, qual_ids, node_of, constructors)
     defined = {occ.symbol for doc in index.documents for occ in doc.occurrences if occ.is_definition}
 
     # index call sites: (caller, line) -> {callee}
@@ -264,8 +307,11 @@ def apply_scip_overlay(graph: KnowledgeGraph, index: ScipIndex | str | Path, rep
         lines = source[doc.path]
         decorators = PurePosixPath(doc.path).suffix in _DECORATOR_EXTS
         rebinds = PurePosixPath(doc.path).suffix in _REBINDING_EXTS
+        jvm = PurePosixPath(doc.path).suffix in _JVM_EXTS
         for occ in doc.occurrences:
             if occ.is_definition or not occ.symbol or is_local(occ.symbol):
+                continue
+            if jvm and descriptor_class(occ.symbol) == "type":
                 continue
             text = lines[occ.line] if occ.line < len(lines) else ""
             if _DEF_BEFORE.search(text[: occ.col]):
@@ -277,7 +323,9 @@ def apply_scip_overlay(graph: KnowledgeGraph, index: ScipIndex | str | Path, rep
                 continue
             callee = node_of.get(occ.symbol)
             if callee is None:
-                if occ.symbol in defined:
+                if occ.symbol in implicit:
+                    stats.implicit_constructor += 1
+                elif occ.symbol in defined:
                     stats.unmapped_callee += 1
                 continue
             line = occ.line + 1
@@ -288,24 +336,37 @@ def apply_scip_overlay(graph: KnowledgeGraph, index: ScipIndex | str | Path, rep
             if rebinds:
                 rebinding.add((caller, line))
 
-    # merge, site by site
+    # merge, site by site. Most plug-ins write one edge per call site; the Java plug-in writes one per (caller, callee),
+    # at its first site, with a `sites` count. Such an edge stands for every call of its pair: any site of the pair
+    # confirms it, an added pair follows the same convention, and a rival goes only if the index never makes its call
     existing: dict[tuple[str, int], list[Edge]] = defaultdict(list)
+    per_pair: dict[tuple[str, str], Edge] = {}
     for e in graph.get_edges(edge_type=EdgeType.CALLS):
-        line = (e.metadata or {}).get("call_line")
-        if line is not None:
-            existing[(e.source_id, line)].append(e)
+        meta = e.metadata or {}
+        if meta.get("call_line") is not None:
+            existing[(e.source_id, meta["call_line"])].append(e)
+        if "sites" in meta:
+            per_pair.setdefault((e.source_id, e.target_id), e)
+    pair_exts = {PurePosixPath(n.file_path).suffix for src, _t in per_pair if (n := graph.get_node(src)) is not None}
+    index_pairs = {(caller, callee) for (caller, _line), callees in sites.items() for callee in callees}
+    added_pairs: dict[tuple[str, str], Edge] = {}
     drop: list[Edge] = []
-    for (caller, line), callees in sites.items():
+    for (caller, line), callees in sorted(sites.items()):
         here = existing.get((caller, line), [])
         stats.call_sites += len(callees)
         for callee in sorted(callees):
-            match = next((e for e in here if e.target_id == callee), None)
+            match = next((e for e in here if e.target_id == callee), None) or per_pair.get((caller, callee))
             if match is not None:
                 meta = match.metadata if match.metadata is not None else {}
                 meta.setdefault("tree_sitter_tier", meta.get("resolution_tier"))
                 meta["resolution_tier"] = TIER
                 match.metadata, match.confidence = meta, 1.0
                 stats.confirmed += 1
+                continue
+            own = added_pairs.get((caller, callee))
+            if own is not None:  # another site of a pair added above
+                own.metadata["sites"] += 1
+                stats.added += 1
                 continue
             # the plug-in linked a call of this name at this site to another symbol
             callee_node = graph.get_node(callee)
@@ -326,9 +387,19 @@ def apply_scip_overlay(graph: KnowledgeGraph, index: ScipIndex | str | Path, rep
                 meta["caller_scope"] = "module"
             elif caller_node is not None and caller_node.kind == NodeKind.CLASS:
                 meta["caller_scope"] = "class_body"
-            graph.add_edge(Edge(caller, callee, EdgeType.CALLS, 1.0, meta))
+            pairwise = caller_node is not None and PurePosixPath(caller_node.file_path).suffix in pair_exts
+            if pairwise:
+                meta["sites"] = 1
+            edge = Edge(caller, callee, EdgeType.CALLS, 1.0, meta)
+            graph.add_edge(edge)
+            if pairwise:
+                added_pairs[(caller, callee)] = edge
             stats.added += 1
-            drop.extend(e for e in rivals if all(e is not d for d in drop))
+            drop.extend(
+                e
+                for e in rivals
+                if all(e is not d for d in drop) and ("sites" not in (e.metadata or {}) or (caller, e.target_id) not in index_pairs)
+            )
     stats.replaced = graph.remove_edges(drop)
     stats.seconds = time.perf_counter() - t0
     return stats

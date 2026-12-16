@@ -56,6 +56,9 @@ plug-in over the main sources. Scored with the shared SCIP oracle (`eval/scip_or
 | commons-lang 3.20.0, 259 main files, 4,687 oracle calls | 0.975 | 0.996 | 0.997 / 0.993 | 1.000 / 0.996 |
 | gson 2.13.2, 84 main files, 1,330 oracle calls | 0.989 | 0.970 (0.999 with the 40 `anonymous_subclass` edges set apart) | 1.000 / 1.000 | 1.000 / 0.993 |
 
+With a scip-java index, precise mode (`code-intel build --scip`) lays javac's answers over these edges: CALLS recall
+is 1.000 on both repositories, and the calls fixed are checked by reading the source ([precise mode](precise-mode.md)).
+
 The oracle has no `anonymous_subclass` edges, so it counts all 40 of gson's as wrong. They are true at run time,
 which is why they are kept and reported apart. The calls left out are mostly arguments whose type only generics
 would give: a lambda's parameters, the element type of `List<T>.get`.
