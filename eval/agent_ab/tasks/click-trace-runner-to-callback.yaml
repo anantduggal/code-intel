@@ -2,6 +2,7 @@ id: click-trace-runner-to-callback
 repo: click
 class: trace-flow
 smoke: true
+tier: easy   # ceiling in smoke1 (both arms F1 1.00): kept as an easy control
 question: >-
   Trace the call chain from `CliRunner.invoke` (in `src/click/testing.py`) to the line that finally calls a
   plain (non-group) command's callback function. List every function or method on that chain, both ends included,

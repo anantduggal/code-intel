@@ -119,8 +119,14 @@ def parse_item(raw: str, repo_files: Iterable[str] | None = None) -> Item | None
     return Item(path=path, symbol=symbol)
 
 
-def score_items(pred_raw: Iterable[str], truth_raw: Iterable[str], repo_files: Iterable[str] | None = None) -> dict:
-    """Return ``{"strict": Score, "lenient": Score, "n_pred_unparsed": int}`` as plain dicts."""
+def score_items(pred_raw: Iterable[str], truth_raw: Iterable[str], repo_files: Iterable[str] | None = None,
+                k: int | None = None) -> dict:
+    """Return ``{"strict": Score, "lenient": Score, ...}`` as plain dicts.
+
+    With ``k`` (ranked tasks such as impact), also ``"at_k"``: the lenient score of the first ``k`` distinct parsed
+    predictions against the full truth (F1@k, as in fixed-k impact grading: a longer, better list is not punished
+    for its tail), plus ``recall_norm`` = hits / min(k, |truth|).
+    """
     files = set(repo_files) if repo_files is not None else None
     truth = []
     seen_t = set()
@@ -143,13 +149,19 @@ def score_items(pred_raw: Iterable[str], truth_raw: Iterable[str], repo_files: I
             seen_p.add(it.key())
             preds.append(it)
 
-    return {
+    out = {
         "strict": _match(preds, truth, lenient=False).as_dict(),
         "lenient": _match(preds, truth, lenient=True).as_dict(),
         "n_pred": len(preds),
         "n_pred_unparsed": unparsed,
         "n_truth": len(truth),
     }
+    if k:
+        at = _match(preds[:k], truth, lenient=True).as_dict()
+        at["k"] = k
+        at["recall_norm"] = round(at["tp"] / min(k, len(truth)), 4) if truth else 1.0
+        out["at_k"] = at
+    return out
 
 
 def _match(preds: list[Item], truth: list[Item], lenient: bool) -> Score:

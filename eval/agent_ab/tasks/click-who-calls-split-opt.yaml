@@ -2,6 +2,7 @@ id: click-who-calls-split-opt
 repo: click
 class: who-calls
 smoke: true
+tier: easy   # ceiling in smoke1 (both arms F1 1.00): kept as an easy control
 question: >-
   Which functions or methods directly call `split_opt` (defined in `src/click/parser.py`)? Consider the whole
   repository: library code, tests, examples and docs.

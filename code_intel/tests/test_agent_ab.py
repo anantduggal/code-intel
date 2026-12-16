@@ -159,3 +159,32 @@ def test_report_paired_deltas_and_ci():
     assert d["tok_in"]["rel_pct"] == pytest.approx(-40.0)
     assert d["f1_wtl"] == [6, 0, 0]
     assert data["arms"]["B"]["adoption_pct"] == 100.0
+
+
+def test_f1_at_k_scores_only_the_first_k_ranked_items():
+    truth = [f"src/shop/cart.py:f{i}" for i in range(6)]
+    pred = ["src/shop/cart.py:f0", "src/shop/cart.py:f1", "src/shop/cart.py:x", "src/shop/cart.py:f2",
+            "src/shop/cart.py:y", "src/shop/cart.py:z"]
+    s = score_items(pred, truth, FILES, k=3)
+    assert s["at_k"]["tp"] == 2 and s["at_k"]["fp"] == 1 and s["at_k"]["k"] == 3
+    assert s["at_k"]["recall_norm"] == pytest.approx(2 / 3, abs=1e-3)
+    assert s["lenient"]["tp"] == 3  # the unranked set score still sees the whole list
+    assert "at_k" not in score_items(pred, truth, FILES)
+
+
+def test_impact_tasks_are_graded_at_fixed_k_and_prompted_to_rank():
+    t = {"id": "x", "class": "impact", "question": "q?", "truth": {"items": []}}
+    assert run.task_k(t) == run.RANKED_K
+    assert run.task_k({**t, "class": "who-calls"}) is None
+    assert run.task_k({**t, "scoring": {"metric": "set_f1"}}) is None
+    assert "only the first 10 items are scored" in run.build_prompt(t, {"describe": "a shop"})
+
+
+def test_parse_stream_records_turn_one_prompt_size():
+    lines = [json.dumps({"type": "assistant", "message": {"id": m, "usage": {"input_tokens": 2,
+                                                                             "cache_creation_input_tokens": c,
+                                                                             "cache_read_input_tokens": r},
+                                                          "content": []}})
+             for m, c, r in (("a", 100, 900), ("a", 100, 900), ("b", 50, 1000))]
+    p = run.parse_stream(lines)
+    assert p["first_turn_in"] == 1002 and p["n_requests"] == 2 and p["per_request_in"] == [1002, 1052]

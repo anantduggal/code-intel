@@ -2,6 +2,7 @@ id: click-dead-candidates-1
 repo: click
 class: is-dead
 smoke: true
+tier: easy   # ceiling in smoke1 (both arms F1 1.00): kept as an easy control
 question: >-
   Which of these five symbols are dead code, meaning that deleting it would break or change nothing: not the
   library, not its public API, not the tests, examples or docs?

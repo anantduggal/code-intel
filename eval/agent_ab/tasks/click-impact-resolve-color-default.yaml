@@ -2,6 +2,7 @@ id: click-impact-resolve-color-default
 repo: click
 class: impact
 smoke: true
+tier: easy   # ceiling in smoke1 (both arms F1 1.00): kept as an easy control
 question: >-
   If `resolve_color_default` (defined in `src/click/globals.py`) were deleted, which code in the repository would
   break? Include every function or method whose body uses it, and every module whose module-level code (for

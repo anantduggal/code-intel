@@ -21,17 +21,20 @@ from statistics import mean
 
 METRICS = [
     # key, label, getter, format
-    ("f1", "F1", lambda r: r.get("f1") or 0.0, "{:.3f}"),
+    ("f1", "F1 (impact: F1@k)", lambda r: r.get("f1") or 0.0, "{:.3f}"),
+    ("f1_set", "set-F1", lambda r: r.get("f1_set", r.get("f1")) or 0.0, "{:.3f}"),
     ("precision", "precision", lambda r: r.get("precision") or 0.0, "{:.3f}"),
     ("recall", "recall", lambda r: r.get("recall") or 0.0, "{:.3f}"),
     ("tok_in", "tokens in", lambda r: (r.get("tokens") or {}).get("total_in", 0), "{:,.0f}"),
     ("tok_out", "tokens out", lambda r: (r.get("tokens") or {}).get("output", 0), "{:,.0f}"),
     ("cost", "cost $", lambda r: r.get("cost_usd") or 0.0, "{:.3f}"),
+    ("first_in", "turn-1 tokens in", lambda r: r.get("first_turn_in") or 0, "{:,.0f}"),
+    ("requests", "model requests", lambda r: r.get("n_requests") or 0, "{:.1f}"),
     ("turns", "turns", lambda r: r.get("num_turns") or 0, "{:.1f}"),
     ("tools", "tool calls", lambda r: r.get("n_tool_calls") or 0, "{:.1f}"),
     ("wall", "wall s", lambda r: r.get("wall_s") or 0.0, "{:.0f}"),
 ]
-DELTA_KEYS = ["f1", "recall", "precision", "tok_in", "tok_out", "cost", "turns", "wall"]
+DELTA_KEYS = ["f1", "recall", "precision", "tok_in", "first_in", "tok_out", "cost", "turns", "wall"]
 BOOT = 10_000
 
 
@@ -144,6 +147,59 @@ def build(rows: list[dict]) -> tuple[str, dict]:
             wl.append(f"{a} vs A on F1: {w} better / {len(common) - w - lo_} tied / {lo_} worse")
             out["deltas"][f"{a}-A"]["f1_wtl"] = [w, len(common) - w - lo_, lo_]
         lines += ["- " + x for x in wl] + [""]
+
+    # ---- tool-definition overhead: the turn-1 prompt grows by the MCP tool definitions + server instructions;
+    # every later request re-sends them, so the overhead of a run is about (turn-1 delta) x (model requests)
+    if "A" in arms and len(arms) > 1:
+        f_in = per_task(ok, "first_in")
+        reqs = per_task(ok, "requests")
+        tin = per_task(ok, "tok_in")
+        lines += ["## Tool-definition overhead vs arm A (turn-1 prompt size, paired by task)", "",
+                  "| arm | turn-1 tokens in | overhead per request | est. overhead per run | share of tokens in | "
+                  "tokens in net of overhead | net delta vs A |", "|---|---|---|---|---|---|---|"]
+        out["overhead"] = {}
+        for a in arms:
+            common = sorted(set(f_in.get("A", {})) & set(f_in.get(a, {})))
+            if not common:
+                continue
+            per_req = mean(f_in[a][t] - f_in["A"][t] for t in common)
+            per_run = mean((f_in[a][t] - f_in["A"][t]) * reqs[a][t] for t in common)
+            share = per_run / mean(tin[a][t] for t in common) * 100 if a != "A" else 0.0
+            net = [tin[a][t] - (f_in[a][t] - f_in["A"][t]) * reqs[a][t] for t in common]
+            net_d = [n - tin["A"][t] for n, t in zip(net, common)]
+            lo, hi = boot_ci(net_d)
+            out["overhead"][a] = {"first_in": mean(f_in[a][t] for t in common), "per_request": per_req,
+                                  "per_run": per_run, "share_pct": share, "net_tok_in": mean(net),
+                                  "net_delta": mean(net_d), "net_delta_ci95": [lo, hi]}
+            lines.append(f"| {a} | {mean(f_in[a][t] for t in common):,.0f} | {per_req:+,.0f} | {per_run:+,.0f} | "
+                         f"{share:.0f}% | {mean(net):,.0f} | "
+                         + ("-" if a == "A" else f"{mean(net_d):+,.0f} [{fmt(lo, '{:+,.0f}')}, {fmt(hi, '{:+,.0f}')}]")
+                         + " |")
+        lines.append("")
+
+    # ---- per tier (easy = ceiling controls, hard = the tasks the delta is about)
+    tiers = sorted({r.get("tier", "hard") for r in ok})
+    if len(tiers) > 1:
+        lines += ["## Per tier (mean F1 | mean tokens in)", "", "| tier | tasks | " + " | ".join(arms) + " | " +
+                  " | ".join(f"F1 {a}-A" for a in arms if a != "A") + " |",
+                  "|" + "---|" * (2 + len(arms) + len([a for a in arms if a != "A"]))]
+        for tr in tiers:
+            rt = [r for r in ok if r.get("tier", "hard") == tr]
+            cells = [tr, str(len({r["task_id"] for r in rt}))]
+            for a in arms:
+                ra = [r for r in rt if r["arm"] == a]
+                cells.append(f"{mean(r.get('f1') or 0.0 for r in ra):.2f} \\| "
+                             f"{mean((r.get('tokens') or {}).get('total_in', 0) for r in ra)/1000:.0f}k" if ra else "-")
+            pt_f1 = per_task(rt, "f1")
+            for a in arms:
+                if a == "A":
+                    continue
+                common = sorted(set(pt_f1.get("A", {})) & set(pt_f1.get(a, {})))
+                diffs = [pt_f1[a][t] - pt_f1["A"][t] for t in common]
+                lo, hi = boot_ci(diffs)
+                cells.append(f"{mean(diffs):+.2f} [{fmt(lo, '{:+.2f}')}, {fmt(hi, '{:+.2f}')}]" if diffs else "-")
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
 
     # ---- per class
     classes = sorted({r["class"] for r in ok})

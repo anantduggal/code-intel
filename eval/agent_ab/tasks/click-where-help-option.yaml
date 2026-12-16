@@ -2,6 +2,7 @@ id: click-where-help-option
 repo: click
 class: localization
 smoke: true
+tier: easy   # ceiling in smoke1 (both arms F1 1.00): kept as an easy control
 question: >-
   When a user passes `--help` to a click command, where is that handled? Name exactly two things: (1) the method
   that creates the `--help` option object for a command, and (2) the callback that runs when the flag is given,

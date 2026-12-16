@@ -142,13 +142,16 @@ def ensure_source(cache: Path, name: str, fx: dict, local: dict[str, str]) -> Pa
     tmp = dest.with_name(dest.name + ".part")
     if tmp.exists():
         shutil.rmtree(tmp)
-    print(f"[prep] clone {name} from {src} at {fx['sha'][:10]}", flush=True)
-    _git("clone", "--quiet", "--no-checkout", src, str(tmp))
-    try:
+    print(f"[prep] fetch {name} from {src} at {fx['sha'][:10]}", flush=True)
+    if Path(src).exists():  # a local clone: cheap full clone
+        _git("clone", "--quiet", "--no-checkout", src, str(tmp))
         _git("checkout", "--quiet", fx["sha"], cwd=tmp)
-    except subprocess.CalledProcessError:
+    else:  # remote: shallow fetch of just that commit (GitHub serves any reachable sha)
+        tmp.mkdir(parents=True)
+        _git("init", "--quiet", cwd=tmp)
+        _git("remote", "add", "origin", src, cwd=tmp)
         _git("fetch", "--quiet", "--depth", "1", "origin", fx["sha"], cwd=tmp)
-        _git("checkout", "--quiet", fx["sha"], cwd=tmp)
+        _git("checkout", "--quiet", "FETCH_HEAD", cwd=tmp)
     if _git("rev-parse", "HEAD", cwd=tmp) != fx["sha"]:
         raise SystemExit(f"{name}: checkout is not at {fx['sha']}")
     tmp.rename(dest)
@@ -221,11 +224,26 @@ def ensure_graph(cache: Path, name: str, fx: dict, src: Path, py: str, ci_ver: s
 # --------------------------------------------------------------------------------------------- one run
 
 
+RANKED_K = 10  # impact tasks are graded at a fixed k (F1@k); unranked set-F1 shows false drops on longer lists
+RANKED_NOTE = ("Rank the list: the most directly affected first (direct callers before indirect ones). List all "
+               "you find; only the first {k} items are scored.")
+
+
+def task_k(task: dict) -> int | None:
+    sc = task.get("scoring") or {}
+    if sc.get("metric") == "set_f1":
+        return None
+    if sc.get("metric") == "f1_at_k" or task["class"] == "impact":
+        return int(sc.get("k", RANKED_K))
+    return None
+
+
 def build_prompt(task: dict, fx: dict) -> str:
     return PROMPT_TEMPLATE.format(
         describe=fx["describe"],
         question=task["question"].strip(),
-        answer_spec=(task.get("answer_spec") or DEFAULT_ANSWER_SPEC).strip(),
+        answer_spec=(task.get("answer_spec") or DEFAULT_ANSWER_SPEC).strip()
+        + ("\n" + RANKED_NOTE.format(k=task_k(task)) if task_k(task) else ""),
     )
 
 
@@ -278,6 +296,7 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     init: dict[str, Any] = {}
     assistant_msgs = 0
+    per_request_in: list[int] = []  # prompt size of each model request (input + cache write + cache read)
     usage_sum = Counter()
     seen_msg_ids: set[str] = set()
     tool_errors = 0
@@ -298,7 +317,11 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
             if mid and mid not in seen_msg_ids:
                 seen_msg_ids.add(mid)
                 assistant_msgs += 1
-                for k, v in (msg.get("usage") or {}).items():
+                u = msg.get("usage") or {}
+                req_in = sum(int(u.get(k, 0) or 0) for k in ("input_tokens", "cache_creation_input_tokens",
+                                                              "cache_read_input_tokens"))
+                per_request_in.append(req_in)
+                for k, v in u.items():
                     if isinstance(v, (int, float)):
                         usage_sum[k] += v
             texts = []
@@ -336,6 +359,9 @@ def parse_stream(lines: list[str]) -> dict[str, Any]:
         "cost_usd": result.get("total_cost_usd"),
         "tokens": {"input": inp, "cache_creation": cc, "cache_read": cr, "output": out,
                    "total_in": inp + cc + cr, "total": inp + cc + cr + out},
+        "first_turn_in": per_request_in[0] if per_request_in else 0,
+        "n_requests": len(per_request_in),
+        "per_request_in": per_request_in,
         "tool_calls": dict(tool_calls),
         "n_tool_calls": sum(tool_calls.values()),
         "n_ci_calls": len(ci_seq),
@@ -390,15 +416,19 @@ def run_one(args: argparse.Namespace, task: dict, arm: str, seed: int, ctx: dict
             (raw_dir / f"{tag}.stderr").write_text(stderr)
         parsed = parse_stream(stdout.splitlines())
         answer, how = extract_answer(parsed["final_text"])
-        score = score_items(answer or [], task["truth"]["items"], ctx["files"][task["repo"]])
+        k = task_k(task)
+        score = score_items(answer or [], task["truth"]["items"], ctx["files"][task["repo"]], k)
+        head = score["at_k"] if k else score["lenient"]
         final_text = parsed.pop("final_text")
         row = {
-            "task_id": task["id"], "class": task["class"], "repo": task["repo"], "arm": arm, "seed": seed,
+            "task_id": task["id"], "class": task["class"], "tier": task.get("tier", "hard"), "repo": task["repo"],
+            "arm": arm, "seed": seed,
             "model": args.model, "ci_version": ctx["ci_ver"], "subject_sha": fx["sha"],
             "exit_code": rc, "wall_s": round(wall, 2),
             "answer": answer, "answer_parse": how, "answer_ok": answer is not None,
-            "f1": score["lenient"]["f1"], "precision": score["lenient"]["precision"],
-            "recall": score["lenient"]["recall"], "f1_strict": score["strict"]["f1"],
+            "metric": f"f1@{k}" if k else "set_f1",
+            "f1": head["f1"], "precision": head["precision"], "recall": head["recall"],
+            "f1_set": score["lenient"]["f1"], "f1_strict": score["strict"]["f1"],
             "score": score, **parsed,
             "final_text_tail": final_text[-1500:] if final_text else "",
             "workdir_name": work.name, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -433,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--effort", default="", help="optional --effort level passed to claude")
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--max-budget-usd", type=float, default=0.0, help="optional per-run budget cap")
+    ap.add_argument("--batch-budget-usd", type=float, default=0.0,
+                    help="stop starting new runs once the batch has spent this much (sum of reported cost)")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per run")
     ap.add_argument("--jobs", type=int, default=1, help="runs in parallel")
     ap.add_argument("--out", required=True, help="batch output dir")
@@ -525,9 +557,18 @@ def main(argv: list[str] | None = None) -> int:
            "specs": specs}
     lock = threading.Lock()
     n_done = 0
+    spent = [0.0]
+    if res_path.exists():
+        for ln in res_path.read_text().splitlines():
+            try:
+                spent[0] += float(json.loads(ln).get("cost_usd") or 0.0)
+            except (json.JSONDecodeError, ValueError):
+                pass
 
     def _do(job):
         t, a, s = job
+        if args.batch_budget_usd and spent[0] >= args.batch_budget_usd:
+            return job, {}
         try:
             row = run_one(args, t, a, s, ctx)
         except Exception as e:  # keep the batch going; record the failure
@@ -542,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             with lock:
                 n_done += 1
+                spent[0] += float(row.get("cost_usd") or 0.0)
                 with res_path.open("a") as fh:
                     fh.write(json.dumps(row) + "\n")
             t, a, s = job
@@ -550,7 +592,10 @@ def main(argv: list[str] | None = None) -> int:
                 flag = f" [harness error {row['harness_error'][:80]}]"
             print(f"[{n_done}/{len(jobs)}] {t['id']} {a} s{s}: F1 {row.get('f1')} turns {row.get('num_turns')} "
                   f"tok_in {row.get('tokens', {}).get('total_in')} ci_calls {row.get('n_ci_calls')} "
-                  f"{row.get('wall_s')}s{flag}", flush=True)
+                  f"{row.get('wall_s')}s ${spent[0]:.2f} spent{flag}", flush=True)
+    if args.batch_budget_usd and spent[0] >= args.batch_budget_usd:
+        print(f"[run] batch budget ${args.batch_budget_usd:.2f} reached (${spent[0]:.2f}); "
+              f"{len(jobs) - n_done} runs not started. Re-run the same command to resume.", flush=True)
     return 0
 
 
