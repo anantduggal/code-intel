@@ -14,6 +14,7 @@ Edit classes, each a known way an incremental build can drift:
   comment_only    comments shift line numbers in a file
   co_change_N     two files change together three times (git co-change coupling)
   coupled_cascade a file both coupled files import changes: they become cascade files
+  external_type_* an annotation names a type defined nowhere in the repo, then it goes away
 """
 
 from __future__ import annotations
@@ -151,6 +152,19 @@ def _step_coupled_cascade(repo: Repo) -> None:
     repo.write("shop/orders/models.py", text + "\n\ndef order_count():\n    return 0\n")
 
 
+_COUPON = "\n\ndef apply_coupon(code: CouponCode) -> None:\n    return None\n"
+
+
+def _step_external_type_added(repo: Repo) -> None:
+    text = (repo.path / "shop/notify/text.py").read_text()
+    repo.write("shop/notify/text.py", text + _COUPON)
+
+
+def _step_external_type_removed(repo: Repo) -> None:
+    text = (repo.path / "shop/notify/text.py").read_text()
+    repo.write("shop/notify/text.py", text.replace(_COUPON, ""))
+
+
 def _co_change(n: int) -> Callable[[Repo], None]:
     def apply(repo: Repo) -> None:
         for rel in ("shop/cart/cart.py", "shop/checkout/flow.py"):
@@ -171,6 +185,8 @@ STEPS: list[tuple[str, Callable[[Repo], None]]] = [
     ("co_change_2", _co_change(2)),
     ("co_change_3", _co_change(3)),
     ("coupled_cascade", _step_coupled_cascade),
+    ("external_type_added", _step_external_type_added),
+    ("external_type_removed", _step_external_type_removed),
 ]
 
 
