@@ -76,7 +76,7 @@ description and check each one against the diff and both graphs:
 | `description-unclaimed-change` | a change with callers outside the diff, public reach or hub fan-in is never named, by symbol, class, file or module (a warning when that change also has a graph finding) |
 | `description-claim-unmet` | "rename A to B" or "remove X", and the diff does not do it |
 | `description-tests` | "adds tests" with no test file in the diff; a named test that does not exist, or that reaches none of the changed code |
-| `description-why` | lines this change removes were added by a commit that gave a reason (a fix, a workaround, `#123`), and the description does not address it. The lines come from `git blame` on the base, and the commit message is read as [`code-intel why`](why.md) reads it: issue references, the sentence that states the reason (quoted), and formatter or typo commits skipped |
+| `description-why` | lines this change removes were added by a commit that gave a reason (a fix, a workaround, `#123`), and the description does not address it. The lines come from `git blame` on the base, and the commit message is read as [`code-intel why`](why.md) reads it: issue references, the sentence that states the reason (quoted), and formatter or typo commits skipped. Blame looks past a commit that only reformats, and past the shas in `.git-blame-ignore-revs`, to the commit that wrote the line; the evidence names the formatting commits it looked past |
 
 Each finding quotes the sentence it comes from. Claims are read with patterns, not a model, so a reader can see why
 a finding fired. Fenced code, HTML comments (an unfilled template) and quoted replies are ignored. A conventional-commit

@@ -202,12 +202,14 @@ class Reason:
     lines: list[int]
     stated: list[str] = field(default_factory=list)  # sentences of the message that give a reason
     mechanical: bool = False  # a formatter / typo / lint commit: it moved the lines, it does not say why
+    past: list[str] = field(default_factory=list)  # formatting commits blame looked past to reach this one
 
 
 def why_of_lines(repo: str | Path, sha: str, path: str, lines: list[int]) -> list[Reason]:
     """Which commits added these lines of *path* at *sha*, with their subjects and the issues they cite.
 
-    ``git blame`` on the base side, one call per contiguous block. Each commit's message is read with the why
+    ``git blame`` on the base side, one call per contiguous block, again past any commit that only reformats (and
+    past the shas in ``.git-blame-ignore-revs``). Each commit's message is read with the why
     layer's readers (:mod:`code_intel.advanced.why`), the ones ``code-intel why`` uses: issue references, the
     sentences that state a reason, and whether the commit only reformats."""
     if not lines:
@@ -217,35 +219,100 @@ def why_of_lines(repo: str | Path, sha: str, path: str, lines: list[int]) -> lis
     # never reaches this check does not load it.
     from code_intel.advanced.why import is_mechanical, parse_refs, reasons
 
+    # A formatter pass owns every line it touched, so plain blame answers "black" for most of a formatted file
+    # (12.5% of click's src lines). Blame skips the shas the project lists in .git-blame-ignore-revs, then looks
+    # again past each commit that only reformats, so the lines reach the commit that wrote them and its reason.
+    ignored = _ignore_revs_file(repo, sha)
+    owners = _blame(repo, sha, path, _blocks(lines)[:20], ignored)
+    messages: dict[str, tuple[str, str]] = {}
+    past: dict[str, list[str]] = {}  # commit -> the formatting commits blame looked past to reach it
+    for _ in range(_MAX_REBLAME):
+        for c in owners:
+            if c not in messages:
+                messages[c] = _message(repo, c)
+        fmt = sorted(c for c in owners if c not in ignored and is_mechanical(messages[c][0]))
+        if not fmt:
+            break
+        ignored |= set(fmt)
+        again = _blame(repo, sha, path, _blocks([ln for c in fmt for ln in owners[c]])[:20], ignored)
+        if not again:
+            break  # blame failed past them: keep the formatting commits as owners
+        through = set(fmt) | {p for c in fmt for p in past.get(c, [])}  # black, then ruff: both were looked past
+        moved = {ln for lns in again.values() for ln in lns}
+        for c in fmt:  # a line the second blame did not reach (a failed block, past the block cap) keeps its owner
+            kept = [ln for ln in owners[c] if ln not in moved]
+            if kept:
+                owners[c] = kept
+            else:
+                del owners[c]
+        for c, lns in again.items():
+            owners.setdefault(c, []).extend(lns)
+            if c not in fmt:
+                past[c] = sorted(set(past.get(c, [])) | through)
+    out = []
+    for c, lns in owners.items():
+        subject, body = messages.get(c) or _message(repo, c)
+        if not subject and not body:
+            continue
+        refs = set(_REF.findall(subject + " " + body))
+        refs |= {m.group(1) for r in parse_refs(subject + "\n" + body) if (m := re.search(r"(\d+)$", r))}
+        out.append(Reason(c, subject, sorted(refs), sorted(set(lns)), stated=reasons(subject, body),
+                          mechanical=is_mechanical(subject), past=past.get(c, [])))
+    return out
+
+
+_MAX_REBLAME = 3  # formatting passes to look past (black, then ruff, then a typo sweep is already a deep case)
+_MAX_IGNORED = 50  # --ignore-rev arguments per blame call
+
+
+def _blocks(lines: list[int]) -> list[tuple[int, int]]:
     blocks: list[tuple[int, int]] = []
     for ln in sorted(set(lines)):
         if blocks and ln == blocks[-1][1] + 1:
             blocks[-1] = (blocks[-1][0], ln)
         else:
             blocks.append((ln, ln))
-    by_sha: dict[str, list[int]] = {}
-    for a, b in blocks[:20]:
+    return blocks
+
+
+def _blame(repo: str | Path, sha: str, path: str, blocks: list[tuple[int, int]], ignored: set[str]) -> dict[str, list[int]]:
+    """{commit: lines of *path* at *sha* it wrote}, one ``git blame`` per block, skipping the *ignored* commits."""
+    skip = [arg for c in sorted(ignored)[:_MAX_IGNORED] for arg in ("--ignore-rev", c)]
+    owners: dict[str, list[int]] = {}
+    for a, b in blocks:
         try:
-            proc = subprocess.run(["git", "blame", "--porcelain", "-L", f"{a},{b}", sha, "--", path], cwd=repo,
+            proc = subprocess.run(["git", "blame", "--porcelain", *skip, "-L", f"{a},{b}", sha, "--", path], cwd=repo,
                                   capture_output=True, text=True, timeout=30, check=False)
         except (OSError, subprocess.SubprocessError):
             continue
         for m in re.finditer(r"^([0-9a-f]{40}) \d+ (\d+)", proc.stdout, re.MULTILINE):
-            by_sha.setdefault(m.group(1), []).append(int(m.group(2)))
-    out = []
-    for c, lns in by_sha.items():
-        try:
-            msg = subprocess.run(["git", "show", "-s", "--format=%s%x00%b", c], cwd=repo, capture_output=True,
-                                 text=True, timeout=30, check=False).stdout
-        except (OSError, subprocess.SubprocessError):
-            continue
-        subject, _, body = msg.partition("\0")
-        subject = subject.strip()
-        refs = set(_REF.findall(subject + " " + body))
-        refs |= {m.group(1) for r in parse_refs(subject + "\n" + body) if (m := re.search(r"(\d+)$", r))}
-        out.append(Reason(c, subject, sorted(refs), sorted(lns), stated=reasons(subject, body),
-                          mechanical=is_mechanical(subject)))
-    return out
+            owners.setdefault(m.group(1), []).append(int(m.group(2)))
+    return owners
+
+
+def _message(repo: str | Path, commit: str) -> tuple[str, str]:
+    try:
+        msg = subprocess.run(["git", "show", "-s", "--format=%s%x00%b", commit], cwd=repo, capture_output=True,
+                             text=True, timeout=30, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    subject, _, body = msg.partition("\0")
+    return subject.strip(), body
+
+
+def _ignore_revs_file(repo: str | Path, sha: str) -> set[str]:
+    """The commits *sha*'s ``.git-blame-ignore-revs`` lists that this clone has (an unknown one makes blame fail)."""
+    try:
+        text = subprocess.run(["git", "show", f"{sha}:.git-blame-ignore-revs"], cwd=repo, capture_output=True,
+                              text=True, timeout=10, check=False).stdout
+        listed = sorted({s for ln in text.splitlines() if re.fullmatch(r"[0-9a-f]{40}", s := ln.split("#", 1)[0].strip())})
+        if not listed:
+            return set()
+        have = subprocess.run(["git", "cat-file", "--batch-check"], cwd=repo, input="\n".join(listed) + "\n",
+                              capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {p[0] for ln in have.splitlines() if len(p := ln.split()) == 3 and p[1] == "commit"}  # "<sha> commit <size>"
 
 
 # ── checks ───────────────────────────────────────────────────────────────────
@@ -510,6 +577,8 @@ def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
             if set(r.refs) & d.refs or r.sha[:7] in d.text:
                 continue  # the description already talks about that change
             ref = f" (#{', #'.join(r.refs)})" if r.refs else ""
+            # plain `git blame` names the formatting commit; say which ones were looked past, so the claim can be checked
+            blame = f"git blame: {r.sha[:8]}" + (f", past formatting {', '.join(p[:8] for p in r.past[:3])}" if r.past else "")
             out.append(Finding(
                 rule="description-why", severity="info", confidence=0.5,
                 title=f"`{qual_of(s.id)}`: lines this change removes were added in {r.sha[:8]} "
@@ -518,9 +587,9 @@ def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
                         + "The description does not say why that reason no longer applies.",
                 path=node.file_path, line=r.lines[0], side="LEFT", symbol=s.id,
                 evidence=[Evidence(node.file_path, ln, "removed line", ctx.base.line(node.file_path, ln).strip()[:160],
-                                   "LEFT", f"git blame: {r.sha[:8]}", True) for ln in r.lines[:3]],
+                                   "LEFT", blame, True) for ln in r.lines[:3]],
                 suggestion="Say in the description why the original reason no longer holds (or keep the lines).",
-                facts={"commit": r.sha, "refs": r.refs, "reasons": r.stated},
+                facts={"commit": r.sha, "refs": r.refs, "reasons": r.stated, "past_formatting": r.past},
             ))
             if len(out) >= MAX_WHY:
                 break
