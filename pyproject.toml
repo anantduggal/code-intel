@@ -50,6 +50,8 @@ all = [
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
+    # eval/jedi_calls.py grades CALLS edges against Jedi (MIT); never needed at runtime
+    "jedi>=0.19",
     "code-intel[all]",
 ]
 
