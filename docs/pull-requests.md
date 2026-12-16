@@ -10,7 +10,7 @@ The comment shows:
   testing);
 - **callers outside the diff**: code that depends on the change but that the pull request does not touch;
 - **removed but still referenced**: a deleted definition whose name another file still reads;
-- dead code the diff adds, and hubs (8+ callers) it touches, with whether any test reaches them;
+- dead code the diff adds, and hubs (8+ callers) it touches, with the tests that reach them;
 - the tests to run, as a `pytest` command. Every location links to the head commit.
 
 ## The GitHub Action
@@ -122,6 +122,14 @@ writes a fake `pull_request` event, and prints the comment the action would post
 
 Why it works this way (one edited comment, a review per push for new findings only, anchors only on changed lines):
 [decision 0025](decisions/0025-pull-request-feedback.md).
+
+## How the tests are chosen
+
+The tests come from the same selection as [`code-intel tests-for`](tests-for.md). The command lists the tests with a
+direct path to the change (calls, fixtures, a method called on an object a fixture builds), closest first, then the
+test files the diff edits. A hub counts as tested when any signal reaches it, including a test that only holds an
+object of its class, or a test named after it. On click 8.3.2 → 8.3.3 the command lists all 17 test files that run
+the changed code (per-test coverage), plus 3 that do not. The 3-hop search it replaced listed 7 of the 17.
 
 ## How "removed but still referenced" works
 

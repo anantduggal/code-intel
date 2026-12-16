@@ -157,27 +157,81 @@ def test_prepush_compares_the_branch_with_main(shop):
     assert gate.exit_code == 1
 
 
-def test_removed_symbol_still_referenced_is_reported(tmp_path):
-    """A deleted function whose name another file still reads: the head graph has no node for it, the diff does."""
+def _report(tmp_path, base: dict[str, str], head: dict[str, str]) -> dict:
+    """The report for one commit that turns *base* into *head*, from a graph built at the head."""
     from code_intel.db import KuzuAdapter
     from code_intel.pr.report import build_report
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
-    from code_intel.tests.review_fixture import BASE_FILES
     from code_intel.tests.review_fixture import git as g
 
     root = tmp_path / "repo"
-    base = {**BASE_FILES, "shop/promo.py": "def apply_promo(total):\n    return total * 0.9\n",
-            "shop/billing.py": "from shop.promo import apply_promo\n\n\ndef bill(t):\n    return apply_promo(t)\n"}
     write_repo(root, base)
     g(root, "commit", "-q", "-m", "base")
-    head = {**base, "shop/promo.py": "def other():\n    return 1\n"}
     graph = build_python_graph(root, head)
-    g(root, "commit", "-q", "-am", "drop apply_promo")
+    g(root, "commit", "-q", "-am", "head")
     a = KuzuAdapter(tmp_path / "g.db")
     a.init_db()
     a.bulk_load(graph)
-    report = build_report(a, str(root), "HEAD~1..HEAD")
+    return build_report(a, str(root), "HEAD~1..HEAD")
+
+
+def test_removed_symbol_still_referenced_is_reported(tmp_path):
+    """A deleted function whose name another file still reads: the head graph has no node for it, the diff does."""
+    from code_intel.tests.review_fixture import BASE_FILES
+
+    base = {**BASE_FILES, "shop/promo.py": "def apply_promo(total):\n    return total * 0.9\n",
+            "shop/billing.py": "from shop.promo import apply_promo\n\n\ndef bill(t):\n    return apply_promo(t)\n"}
+    report = _report(tmp_path, base, {**base, "shop/promo.py": "def other():\n    return 1\n"})
     (gone,) = report["removed"]
     assert gone["name"] == "apply_promo" and gone["file_path"] == "shop/promo.py"
     assert [r["file_path"] for r in gone["referenced_by"]] == ["shop/billing.py"]
     assert report["counts"]["removed_referenced"] == 1
+
+
+# A hub: price_of has eight callers in the catalogue. The tests below differ only in how tests reach it.
+PRICING = {
+    "shop/__init__.py": "",
+    "shop/pricing.py": "def price_of(item):\n    return item[\"price\"]\n",
+    "shop/catalog.py": "from shop.pricing import price_of\n"
+    + "".join(f"\n\ndef shelf_{i}(item):\n    return price_of(item)\n" for i in range(8)),
+    "tests/__init__.py": "",
+}
+PRICE_CHANGED = {"shop/pricing.py": "def price_of(item):\n    return round(item[\"price\"], 2)\n"}
+
+
+def test_a_hub_whose_only_test_is_four_calls_away_is_tested(tmp_path):
+    """test_page → page → section → shelf_0 → price_of. A three-hop search called the hub untested (and
+    ``--fail-on untested-hub`` failed the job); tests_for's selection reaches it. A test file the diff edits outside
+    any test is listed after the selected ones."""
+    base = {**PRICING,
+            "shop/listing.py": "from shop.catalog import shelf_0\n\n\ndef section(item):\n    return shelf_0(item)\n\n\n"
+                               "def page(item):\n    return section(item)\n",
+            "tests/test_listing.py": "from shop.listing import page\n\n\ndef test_page():\n    assert page({\"price\": 2}) == 2\n",
+            "tests/test_misc.py": "LIMIT = 1\n\n\ndef test_limit():\n    assert LIMIT\n"}
+    head = {**base, **PRICE_CHANGED, "tests/test_misc.py": base["tests/test_misc.py"].replace("LIMIT = 1", "LIMIT = 2")}
+    report = _report(tmp_path, base, head)
+    (hub,) = report["hubs"]
+    assert (hub["name"], hub["untested"], hub["tests"]) == ("price_of", False, ["tests/test_listing.py"])
+    assert report["counts"]["untested_hubs"] == 0
+    assert report["tests"] == ["tests/test_listing.py", "tests/test_misc.py"]
+
+
+def test_the_tests_to_run_are_the_tests_with_a_direct_path(tmp_path):
+    """Listed: a fixture's users (not the conftest.py that holds it), and a test that calls total() on the Cart a
+    fixture builds (read from its source). Not listed, but counted for the hub: a test that only holds a Cart (it
+    may run total()), and a test named after the function that does not call it (a guess)."""
+    base = {**PRICING,
+            "shop/cart.py": "from shop.pricing import price_of\n\n\nclass Cart:\n    def total(self, items):\n"
+                            "        return sum(price_of(i) for i in items)\n\n    def size(self):\n        return 0\n",
+            "tests/conftest.py": "import pytest\n\nfrom shop.cart import Cart\nfrom shop.pricing import price_of\n\n\n"
+                                 "@pytest.fixture\ndef priced():\n    return price_of({\"price\": 1})\n\n\n"
+                                 "@pytest.fixture\ndef cart():\n    return Cart()\n",
+            "tests/test_checkout.py": "def test_total(cart):\n    assert cart.total([{\"price\": 1}]) == 1\n",
+            "tests/test_pricing.py": "def test_price_of_is_documented():\n    assert True\n",
+            "tests/test_priced.py": "def test_priced(priced):\n    assert priced == 1\n",
+            "tests/test_cart.py": "from shop.cart import Cart\n\n\ndef test_size():\n    assert Cart().size() == 0\n"}
+    report = _report(tmp_path, base, {**base, **PRICE_CHANGED})
+    assert sorted(report["tests"]) == ["tests/test_checkout.py", "tests/test_priced.py"]
+    (hub,) = report["hubs"]
+    assert not hub["untested"]
+    assert set(hub["tests"]) == {"tests/test_checkout.py", "tests/test_priced.py", "tests/test_cart.py", "tests/test_pricing.py"}
