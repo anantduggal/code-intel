@@ -17,6 +17,7 @@ the two fixes its scorer leaves to the caller:
 
 from __future__ import annotations
 
+import math
 import random
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -132,15 +133,73 @@ def mean(values: Iterable[float | None]) -> tuple[float, int, int]:
     return (sum(xs) / len(xs) if xs else 0.0, round(sum(xs)), len(xs))
 
 
-def paired_bootstrap(a: Sequence[float], b: Sequence[float], resamples: int = 5000, seed: int = 7) -> tuple[float, float, float]:
-    """mean(a - b) and its 95% percentile interval, resampling tasks (paired: one index draws both arms' values)."""
+def _resampled_mean_diffs(a: Sequence[float], b: Sequence[float], resamples: int, seed: int) -> tuple[float, list[float]]:
+    """mean(a - b) and the sorted means of ``resamples`` paired resamples of the tasks."""
     if len(a) != len(b) or not a:
-        raise ValueError("paired bootstrap needs two equally long, non-empty lists")
+        raise ValueError("a paired test needs two equally long, non-empty lists")
     rng = random.Random(seed)
     diffs = [x - y for x, y in zip(a, b, strict=True)]
     m = len(diffs)
-    stats = sorted(sum(diffs[rng.randrange(m)] for _ in range(m)) / m for _ in range(resamples))
-    return sum(diffs) / m, stats[int(0.025 * resamples)], stats[int(0.975 * resamples) - 1]
+    return sum(diffs) / m, sorted(sum(diffs[rng.randrange(m)] for _ in range(m)) / m for _ in range(resamples))
+
+
+def paired_bootstrap(a: Sequence[float], b: Sequence[float], resamples: int = 5000, seed: int = 7) -> tuple[float, float, float]:
+    """mean(a - b) and its 95% percentile interval, resampling tasks (paired: one index draws both arms' values)."""
+    diff, stats = _resampled_mean_diffs(a, b, resamples, seed)
+    return diff, stats[int(0.025 * resamples)], stats[int(0.975 * resamples) - 1]
+
+
+#: Below this many tasks that the two arms score differently, a bootstrap interval is too coarse to trust; the exact
+#: sign test over those tasks decides instead.
+MIN_DISCORDANT_FOR_BOOTSTRAP = 10
+
+
+@dataclass(frozen=True)
+class Paired:
+    """One arm against another on the same tasks: the mean difference and its 95% bootstrap interval, the tasks each
+    arm wins, and a two-sided p-value from the test the number of discordant tasks calls for."""
+
+    diff: float
+    lo: float
+    hi: float
+    won: int
+    lost: int
+    p: float
+    method: str  # "bootstrap" or "sign"
+
+
+def sign_test(won: int, lost: int) -> float:
+    """Exact two-sided sign test: how likely a split at least this uneven is, if each discordant task were a coin."""
+    n = won + lost
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(won, lost) + 1)) / 2**n
+    return min(1.0, 2 * tail)
+
+
+def paired_test(a: Sequence[float], b: Sequence[float], resamples: int = 5000, seed: int = 7) -> Paired:
+    """``a`` against ``b``: the bootstrap's percentile p-value with ``MIN_DISCORDANT_FOR_BOOTSTRAP`` discordant tasks
+    or more, the exact sign test below that. The interval is the bootstrap's either way."""
+    diff, stats = _resampled_mean_diffs(a, b, resamples, seed)
+    won = sum(x > y for x, y in zip(a, b, strict=True))
+    lost = sum(x < y for x, y in zip(a, b, strict=True))
+    lo, hi = stats[int(0.025 * resamples)], stats[int(0.975 * resamples) - 1]
+    if won + lost < MIN_DISCORDANT_FOR_BOOTSTRAP:
+        return Paired(diff, lo, hi, won, lost, sign_test(won, lost), "sign")
+    # add-one: a finite resample never shows p = 0, only p below 1 / resamples
+    below = (sum(s <= 0 for s in stats) + 1) / (resamples + 1)
+    above = (sum(s >= 0 for s in stats) + 1) / (resamples + 1)
+    return Paired(diff, lo, hi, won, lost, min(1.0, 2 * min(below, above)), "bootstrap")
+
+
+def holm(pvalues: dict[str, float]) -> dict[str, float]:
+    """Holm-adjusted p-values: the family of tests is judged together, so claiming any one of them stays at alpha."""
+    adjusted: dict[str, float] = {}
+    running = 0.0
+    for rank, name in enumerate(sorted(pvalues, key=pvalues.__getitem__)):
+        running = max(running, min(1.0, (len(pvalues) - rank) * pvalues[name]))
+        adjusted[name] = running
+    return adjusted
 
 
 # -- gold from a patch ---------------------------------------------------------------------------------------------
