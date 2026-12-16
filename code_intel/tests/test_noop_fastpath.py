@@ -11,6 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.freshness.revisions import graph_dir
 from code_intel.tests.differential import INITIAL_FILES, Repo
 
 FAST = "Nothing changed since the last build"
@@ -118,7 +119,7 @@ def test_other_options_and_old_manifests_rebuild(built) -> None:
     _assert_rebuilds(repo, db, "--exclude", "shop/products/")
     _build(repo, db)  # back to the original inputs
     assert FAST in _build(repo, db, "--incremental").output
-    manifest = db.parent / "manifest.json"
+    manifest = graph_dir(db) / "manifest.json"  # the published revision's
     data = json.loads(manifest.read_text())
     data.pop("inputs_digest")  # a manifest written before this change
     manifest.write_text(json.dumps(data))
