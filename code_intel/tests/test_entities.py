@@ -129,3 +129,16 @@ def test_a_pasted_code_line_is_answered_by_the_literal_list_alone(engine):
     results = engine.search('raise ValueError("quantity must be a positive number of units")', top_k=5)
     assert results[0].node_id == "shop/cart.py:Cart.add_item:Method"
     assert all(not {"entity", "members", "neighbours"} & set(r.sources) for r in results)
+
+
+def test_a_module_path_links_its_file_and_case_must_match(tmp_path):
+    extra = {"shop/settings.py": '"""Shop settings."""\n\nCART = "cart"\n\n\ndef load_settings():\n    return {}\n'}
+    root, index_dir, _ = build_shop_repo(tmp_path, extra)
+    linker = EntityLinker(SymbolIndex.load(index_dir / "symbols.json"))
+    cart_file = linker._files["shop/cart.py"]
+    # the whole dotted path is a module, also with a sentence-initial capital
+    assert linker.link("See shop.cart for the details of totals") == [cart_file]
+    assert linker.link("Shop.cart rounds the total down") == [cart_file]
+    # a lower-case word is not the CART constant: exact pinning is case-insensitive, linking is not
+    assert "shop/settings.py:CART:Constant" not in linker.link("the code in settings.cart is not used at all")
+    assert linker.link("we call load_settings twice on startup") == ["shop/settings.py:load_settings:Function"]

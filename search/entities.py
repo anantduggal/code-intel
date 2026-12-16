@@ -7,13 +7,17 @@ is the whole query. Here each name in the text is looked up on its own.
 
 What counts as a name (generic English words never do):
 - a backticked span;
-- a dotted path (``a.b.C.d``). It also yields ``C.d`` and ``d``, and the longest prefix that is a file of the repo;
+- a dotted path (``a.b.C.d``). It names a module file when the whole path is one (``a/b/C/d.py``); otherwise it
+  yields ``C.d``, then ``d``, then the longest prefix that is a file of the repo. A sentence-initial capital
+  (``Django.db.models.deletion``) still finds ``django/db/models/deletion.py``;
 - CamelCase with two humps or more (``ModelAdmin``, not ``Django``);
 - snake_case (``get_queryset``);
 - a call (``delete(``) when the name has at least 4 characters;
 - a ``.py`` path.
 
-A name is linked only when it is specific. It must name between 1 and ``MAX_DEFINITIONS`` non-test definitions:
+A name is linked only when it is specific, and only to definitions spelled exactly that way: exact-name pinning
+matches case-insensitively, which in prose let the module name ``deletion`` link to a ``DELETION`` constant. It must
+name between 1 and ``MAX_DEFINITIONS`` non-test definitions:
 ``Model`` or ``save`` name hundreds, and pinning them would bury the answer. Measured by the QUALITY-LOC harness
 (SWE-bench Lite Django, n=20): hard pins of every name took file@1 0.20 -> 0.45 but pinned generic names. The
 specificity filter keeps the gain and drops those.
@@ -80,16 +84,24 @@ class EntityLinker:
         self._files = {e.file_path: e.id for e in self.symbols.entries.values() if e.kind == "File"}
 
     def _definitions(self, name: str) -> list[str]:
-        ids = [i for i in self.symbols.exact(name) if not self.symbols.entries[i].is_test]
-        ids = [i for i in ids if self.symbols.entries[i].kind != "File"]
+        ids = []
+        for i in self.symbols.exact(name):
+            e = self.symbols.entries[i]
+            if not e.is_test and e.kind != "File" and name in (e.name, e.key):
+                ids.append(i)
         return ids if 0 < len(ids) <= self.max_definitions else []
+
+    def _file(self, path: str) -> str | None:
+        """The File id for a repo path, also when only its first letter was capitalised (start of a sentence)."""
+        return self._files.get(path) or self._files.get(path[:1].lower() + path[1:])
 
     def _candidates(self, name: str) -> list[tuple[str, str]]:
         """(kind, value) lookups for one mentioned name: the most specific first."""
         if "." not in name:
             return [("name", name)]
         parts = name.split(".")
-        out = [("name", ".".join(parts[-2:])), ("name", parts[-1])]
+        out = [("file", "/".join(parts) + ".py"), ("file", "/".join(parts) + "/__init__.py")]
+        out += [("name", ".".join(parts[-2:])), ("name", parts[-1])]
         for n in range(len(parts) - 1, 0, -1):  # longest module prefix that is a file: a.b.c.D -> a/b/c.py
             out.append(("file", "/".join(parts[:n]) + ".py"))
         return out
@@ -108,8 +120,9 @@ class EntityLinker:
         for name in mentioned_names(text):
             for kind, value in self._candidates(name):
                 if kind == "file":
-                    if value in self._files:
-                        add([self._files[value]])
+                    file_id = self._file(value)
+                    if file_id is not None:
+                        add([file_id])
                         break
                     continue
                 ids = self._definitions(value)
