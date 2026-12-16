@@ -410,10 +410,11 @@ def _merge_prs(repo: _Repo, facts: _Facts, shas: list[str]) -> dict[str, int]:
 
 
 def merge_prs(cwd: str | Path, shas: list[str]) -> dict[str, int]:
-    """sha -> the PR whose "Merge pull request #N" first-parent merge brought it in, for many commits in one call.
+    """sha -> the PR of the first-parent merge that brought it in, for many commits in one call.
 
-    The generated module pages (``code-intel docs``) attribute their history with it, so a page and ``code-intel
-    why`` give a commit the same PR. Commits that are not in ``cwd``'s history are left out of the answer."""
+    The rule is ``_merge_prs``'s, so the generated module pages (``code-intel docs``) and ``code-intel why`` give a
+    commit the same PR, and a change to the rule reaches both. Commits not in ``cwd``'s history, or brought in by no
+    PR merge, are left out of the answer."""
     repo = _Repo(Path(cwd))
     return _merge_prs(repo, _facts(repo), list(shas))
 
