@@ -62,21 +62,26 @@ _VIEW_BASES = (
 )
 
 
+# A route as Django composes it: the include prefixes then the route, each (text, style) piece in its own syntax
+# (path() angle brackets, re_path() regex). Django concatenates the pieces as strings, so they are converted one at
+# a time and then concatenated (see _paths); one regex style for the whole joined string misread a path() prefix
+# in front of a re_path(), and an alternation in an included pattern as spanning its prefix.
+Pieces = tuple[tuple[str, str], ...]
+
+
 @dataclass
 class _Entry:
     file: str
     line: int
-    route: str
-    style: str
+    route: Pieces  # the route pieces from this file: inline include([...]) prefixes, then the route itself
     view: Any  # the view expression node
-    prefix: str = ""  # route prefix from an inline include([...]) in the same file
 
 
 @dataclass
 class _UrlConf:
     entries: list[_Entry] = field(default_factory=list)
-    includes: list[tuple[str, str, str]] = field(default_factory=list)  # (route prefix, style, target file)
-    router_includes: list[tuple[str, str, tuple[str, str]]] = field(default_factory=list)  # (prefix, style, router)
+    includes: list[tuple[Pieces, str]] = field(default_factory=list)  # (route prefix, target file)
+    router_includes: list[tuple[Pieces, tuple[str, str]]] = field(default_factory=list)  # (prefix, router)
 
 
 class DjangoPlugin(BaseFrameworkPlugin):
@@ -156,7 +161,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
                 continue
             conf = _UrlConf()
             for value in self._urlpatterns_values(root):
-                self._collect(ctx, fp, value, conf, prefix="", style="angle")
+                self._collect(ctx, fp, value, conf, prefix=())
             if conf.entries or conf.includes or conf.router_includes:
                 out[fp] = conf
         ctx.__dict__["_django_urlconfs"] = out
@@ -177,21 +182,21 @@ class DjangoPlugin(BaseFrameworkPlugin):
                 if call and call.func in ("urlpatterns.append", "urlpatterns.extend", "urlpatterns.insert"):
                     yield from call.args
 
-    def _collect(self, ctx: FrameworkCtx, fp: str, value: Any, conf: _UrlConf, prefix: str, style: str) -> None:
+    def _collect(self, ctx: FrameworkCtx, fp: str, value: Any, conf: _UrlConf, prefix: Pieces) -> None:
         idx = py_index(ctx)
         if value.type == "binary_operator":  # [...] + router.urls
             for side in (value.child_by_field_name("left"), value.child_by_field_name("right")):
                 if side is not None:
-                    self._collect(ctx, fp, side, conf, prefix, style)
+                    self._collect(ctx, fp, side, conf, prefix)
             return
         if value.type in ("list", "tuple"):
             for item in value.named_children:
-                self._collect(ctx, fp, item, conf, prefix, style)
+                self._collect(ctx, fp, item, conf, prefix)
             return
         if value.type == "attribute" and pyast.txt(value).endswith(".urls"):
             router = idx.resolve_module_attr(fp, pyast.txt(value).rsplit(".", 1)[0])
             if router is not None:
-                conf.router_includes.append((prefix, style, router))
+                conf.router_includes.append((prefix, router))
             return
         call = pyast.as_call(value)
         if call is None or call.func is None:
@@ -203,9 +208,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
         view = call.arg(1, "view")
         if route is None or view is None:
             return
-        rstyle = _ROUTE_FUNCS[fname]
-        joined = _concat(prefix, route)
-        joined_style = "regex" if "regex" in (style, rstyle) and prefix else rstyle
+        joined = (*prefix, (route, _ROUTE_FUNCS[fname]))
         inc = pyast.as_call(view)
         if inc is not None and inc.func is not None and inc.func.rsplit(".", 1)[-1] == "include":
             target = inc.arg(0, "arg")
@@ -214,13 +217,13 @@ class DjangoPlugin(BaseFrameworkPlugin):
             if target is None:
                 return
             if target.type in ("list", "tuple"):
-                self._collect(ctx, fp, target, conf, joined, joined_style)
+                self._collect(ctx, fp, target, conf, joined)
                 return
             module = pyast.string_value(target)
             if module is not None:
                 mf = ctx.py_module_file(module, fp)
                 if mf is not None:
-                    conf.includes.append((joined, joined_style, mf))
+                    conf.includes.append((joined, mf))
                 return
             ref = pyast.dotted(target)
             if ref is None:
@@ -228,7 +231,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
             if ref.endswith(".urls"):
                 router = idx.resolve_module_attr(fp, ref.rsplit(".", 1)[0])
                 if router is not None and self._router_regs(ctx).get(router):
-                    conf.router_includes.append((joined, joined_style, router))
+                    conf.router_includes.append((joined, router))
                     return
             # include(orders.urls) with ``from orders import urls`` / ``import orders.urls``
             imp = idx.imports(fp).get(ref) or idx.imports(fp).get(ref.split(".", 1)[0])
@@ -239,45 +242,43 @@ class DjangoPlugin(BaseFrameworkPlugin):
                     module = ref
             mf = ctx.py_module_file(module, fp) if module else None
             if mf is not None:
-                conf.includes.append((joined, joined_style, mf))
+                conf.includes.append((joined, mf))
             return
-        conf.entries.append(_Entry(fp, call.node.start_point[0] + 1, joined, joined_style, view))
+        conf.entries.append(_Entry(fp, call.node.start_point[0] + 1, joined, view))
 
-    def _prefixes(self, ctx: FrameworkCtx) -> dict[str, list[tuple[str, str]]]:
-        """URLconf file -> [(prefix, style)] it is served under; a URLconf nobody includes is a root (prefix "")."""
+    def _prefixes(self, ctx: FrameworkCtx) -> dict[str, list[Pieces]]:
+        """URLconf file -> the prefixes it is served under; a URLconf nobody includes is a root (prefix ())."""
         confs = self._urlconfs(ctx)
-        included_by: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        included: set[str] = set()
         for fp, conf in confs.items():
-            for pre, style, target in conf.includes:
-                if target != fp:
-                    included_by[target].append((fp, pre, style))
+            included.update(target for _pre, target in conf.includes if target != fp)
         # Breadth-first from the root URLconfs: shortest mount chains first, at most _MAX_PREFIXES per URLconf, so
         # include cycles (a URLconf reachable from itself) stay bounded. Roots are the URLconfs settings name as
         # ROOT_URLCONF (Django serves those at / even when something else includes them) and those nobody includes.
-        out: dict[str, list[tuple[str, str]]] = {fp: [] for fp in confs}
+        out: dict[str, list[Pieces]] = {fp: [] for fp in confs}
         named = self._root_urlconfs(ctx, confs)
-        roots = [fp for fp in confs if fp in named or not included_by.get(fp)]
-        queue: deque[tuple[str, str, str]] = deque((fp, "", "angle") for fp in roots)
+        roots = [fp for fp in confs if fp in named or fp not in included]
+        queue: deque[tuple[str, Pieces]] = deque((fp, ()) for fp in roots)
         for fp in roots:
-            out[fp].append(("", "angle"))
+            out[fp].append(())
         while True:
             while queue:
-                fp, pre, style = queue.popleft()
-                for ipre, istyle, target in confs[fp].includes:
+                fp, pre = queue.popleft()
+                for ipre, target in confs[fp].includes:
                     if target not in out or target == fp:
                         continue
-                    item = (_concat(pre, ipre), "regex" if "regex" in (style, istyle) else "angle")
+                    item = pre + ipre
                     if len(out[target]) < _MAX_PREFIXES and item not in out[target]:
                         out[target].append(item)
-                        queue.append((target, *item))
+                        queue.append((target, item))
             unreached = [fp for fp in confs if not out[fp]]
             if not unreached:
                 break
             # A cycle that no root reaches and no settings name. Serve one member at /, preferring the likeliest
             # project URLconf: a urls.py, then the shallowest path (alphabetical order picked a nested include).
             entry = min(unreached, key=lambda f: (PurePosixPath(f).name != "urls.py", f.count("/"), f))
-            out[entry].append(("", "angle"))
-            queue.append((entry, "", "angle"))
+            out[entry].append(())
+            queue.append((entry, ()))
         return out
 
     def _root_urlconfs(self, ctx: FrameworkCtx, confs: dict[str, _UrlConf]) -> set[str]:
@@ -330,9 +331,10 @@ class DjangoPlugin(BaseFrameworkPlugin):
         ctx.__dict__["_django_routers"] = out
         return out
 
-    def _viewset_hits(self, ctx, prefix: str, style: str, reg, conf_file: str) -> Iterable[EndpointHit]:
+    def _viewset_hits(self, ctx, prefix: Pieces, reg, conf_file: str) -> Iterable[EndpointHit]:
         rprefix, vs, reg_file, line = reg
-        base = _concat(prefix, rprefix.strip("^").rstrip("$").strip("/"))
+        # DRF formats the registered prefix (and an @action's url_path) into a regex: "^{prefix}/{lookup}/$".
+        base = (*prefix, (rprefix.strip("^").rstrip("$").strip("/"), "regex"))
         if vs is None:
             return
         members = {m.name.rsplit(".", 1)[-1]: m for m in ctx.members(vs)}
@@ -343,11 +345,12 @@ class DjangoPlugin(BaseFrameworkPlugin):
                 actions |= set(acts)
         for act in sorted(actions, key=list(_VIEWSET_ACTIONS).index):
             method, detail = _VIEWSET_ACTIONS[act]
-            path = base + ("/{pk}/" if detail else "/")
+            pieces = (*base, ("/{pk}/" if detail else "/", "brace"))
             target = members.get(act) or vs
-            yield EndpointHit(method, routes.canonical(routes.join(path), "regex" if style == "regex" else "angle"),
-                              target.id, reg_file, line, self.id,
-                              {"raw_path": path, "view": vs.name, "action": act, "router": "drf"})
+            paths, meta = _paths(pieces)
+            for path in paths:
+                yield EndpointHit(method, path, target.id, reg_file, line, self.id,
+                                  {"raw_path": _raw(pieces), "view": vs.name, "action": act, "router": "drf", **meta})
         # @action(detail=..., methods=[...], url_path=...)
         root = py_index(ctx).tree(vs.file_path)
         if root is None:
@@ -362,12 +365,15 @@ class DjangoPlugin(BaseFrameworkPlugin):
                 detail = pyast.txt(call.kwargs.get("detail")) == "True"
                 methods = pyast.string_list(call.kwargs.get("methods")) or ["get"]
                 url_path = pyast.string_value(call.kwargs.get("url_path")) or d.name
-                path = base + ("/{pk}/" if detail else "/") + url_path + "/"
+                pieces = (*base, ("/{pk}/" if detail else "/", "brace"), (url_path, "regex"), ("/", "brace"))
                 target = ctx.symbol(vs.file_path, d.local)
+                paths, meta = _paths(pieces)
                 for m in methods:
-                    yield EndpointHit(m.upper(), routes.canonical(routes.join(path), "angle"),
-                                      target.id if target else vs.id, vs.file_path, dec.start_point[0] + 1, self.id,
-                                      {"raw_path": path, "view": vs.name, "action": d.name, "router": "drf"})
+                    for path in paths:
+                        yield EndpointHit(m.upper(), path, target.id if target else vs.id, vs.file_path,
+                                          dec.start_point[0] + 1, self.id,
+                                          {"raw_path": _raw(pieces), "view": vs.name, "action": d.name,
+                                           "router": "drf", **meta})
 
     # -- endpoints -----------------------------------------------------------------------------------------
 
@@ -380,23 +386,25 @@ class DjangoPlugin(BaseFrameworkPlugin):
         for fp, conf in confs.items():
             if ctx.scan_files is not None and fp not in ctx.scan_files:
                 continue
-            for pre, pstyle in prefixes.get(fp, [("", "angle")]):
+            for pre in prefixes.get(fp, [()]):
                 for e in conf.entries:
-                    style = "regex" if "regex" in (pstyle, e.style) else "angle"
-                    raw = _concat(pre, e.route)
+                    pieces = pre + e.route
+                    paths, meta = _paths(pieces)
+                    info = {"raw_path": "/" + _raw(pieces).lstrip("^/"), "view": pyast.txt(e.view)[:120], **meta}
                     for method, handler in self._view_methods(ctx, fp, e.view):
-                        yield EndpointHit(
-                            method, routes.canonical(raw, style), handler.id if handler else None, fp, e.line,
-                            self.id, {"raw_path": "/" + raw.lstrip("^/"), "view": pyast.txt(e.view)[:120]},
-                        )
-                for rpre, rstyle, router in conf.router_includes:
-                    style = "regex" if "regex" in (pstyle, rstyle) else "angle"
+                        for path in paths:
+                            yield EndpointHit(method, path, handler.id if handler else None, fp, e.line, self.id,
+                                              dict(info))
+                for rpre, router in conf.router_includes:
+                    base = pre + rpre
                     if ctx.__dict__.get("_django_router_kinds", {}).get(router) == "DefaultRouter":
-                        root_path = _concat(pre, rpre) or "/"
-                        yield EndpointHit("GET", routes.canonical(routes.join(root_path, "/"), "angle"), None, router[0],
-                                          1, self.id, {"raw_path": root_path, "view": "api-root", "router": "drf"})
+                        root_paths, meta = _paths((*base, ("/", "brace")))
+                        for path in root_paths:
+                            yield EndpointHit("GET", path, None, router[0], 1, self.id,
+                                              {"raw_path": _raw(base) or "/", "view": "api-root", "router": "drf",
+                                               **meta})
                     for reg in regs.get(router, ()):
-                        yield from self._viewset_hits(ctx, _concat(pre, rpre), style, reg, fp)
+                        yield from self._viewset_hits(ctx, base, reg, fp)
 
     def _view_methods(self, ctx: FrameworkCtx, fp: str, view: Any) -> list[tuple[str, Any]]:
         idx = py_index(ctx)
@@ -459,6 +467,42 @@ def _concat(prefix: str, route: str) -> str:
     if not prefix:
         return route
     return prefix.rstrip("$") + route.lstrip("^")
+
+
+def _raw(pieces: Pieces) -> str:
+    """The route as written, pieces concatenated: the Endpoint's ``raw_path``."""
+    out = ""
+    for text, _style in pieces:
+        out = _concat(out, text)
+    return out
+
+
+def _paths(pieces: Pieces) -> tuple[list[str], dict[str, Any]]:
+    """Canonical paths a route serves, primary first, and metadata to record on each of its Endpoints.
+
+    Pieces are converted one at a time and concatenated as Django does. A regex piece can serve several shapes
+    (``routes.regex_forms``); their combinations are capped at ``routes.FORMS_LIMIT`` and shapes that differ only
+    in parameter names or a trailing slash count once. A regex Python cannot read keeps the textual rewrite and is
+    marked ``regex: "unparsed"`` (Django itself rejects it at startup, so it is not served).
+    """
+    forms = [""]
+    meta: dict[str, Any] = {}
+    for text, style in pieces:
+        alts = routes.regex_forms(text) if style == "regex" else None
+        if alts is None:
+            if style == "regex":
+                meta["regex"] = "unparsed"
+            alts = [routes.fragment(text, style)]
+        forms = [a + b for a in forms for b in alts][: routes.FORMS_LIMIT]
+    out: list[str] = []
+    seen: set[str] = set()
+    for form in forms:
+        path = routes.finish(form)
+        key = routes.match_key(path)
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    return out, meta
 
 
 def _local(node) -> str:
