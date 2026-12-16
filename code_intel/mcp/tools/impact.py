@@ -1,8 +1,10 @@
 """Impact tool implementation for the code-intelligence MCP server.
 
-Performs blast-radius analysis via Python-side BFS over reverse CALLS edges,
-classifying affected symbols into three confidence tiers: WILL BREAK,
-LIKELY AFFECTED, and MAY NEED TESTING.
+Performs blast-radius analysis via Python-side BFS over reverse dependent edges
+(CALLS, EXTENDS, IMPLEMENTS, USES_TYPE, IMPORTS), classifying affected symbols
+into three confidence tiers: WILL BREAK, LIKELY AFFECTED, and MAY NEED TESTING.
+A class or file is reached through its members too. Downstream callees are a
+separate ranked tier after the callers (for a test seed: what the test exercises).
 
 BFS traversal and process lookup use batch Cypher queries (one per depth level
 for BFS, one total for process associations) to avoid N+1 query patterns.
@@ -10,6 +12,7 @@ for BFS, one total for process associations) to avoid N+1 query patterns.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any
@@ -33,6 +36,30 @@ _CUMULATIVE_LIKELY_AFFECTED_THRESHOLD = 0.3
 
 # Maximum symbols displayed per tier before truncation.
 _MAX_PER_TIER = 20
+
+# Edges whose source depends on their target, and the weight a path through each carries.
+# A subclass breaks with its base; an importer breaks on a rename; a type use rarely breaks at runtime.
+_DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
+    "CALLS": 1.0,
+    "EXTENDS": 1.0,
+    "IMPLEMENTS": 1.0,
+    "IMPORTS": 0.9,
+    "USES_TYPE": 0.8,
+}
+
+# Downstream tier: what the symbol itself calls (depth 1), ranked after every caller.
+_TIER_CALLEES = "CALLS INTO (downstream)"
+_TIER_EXERCISED = "EXERCISED BY THIS TEST"
+_MAX_CALLEES = 20
+
+# Files shown in the ranked "likely to change with it" line.
+_TOP_FILES_K = 5
+_MAX_TEST_FILES = 8
+
+_NOT_TRACKED = (
+    "No dependents found in the graph. That is not proof that nothing depends on it: calls through dynamic dispatch, "
+    "string lookups (getattr, registries, config) and code outside this repo are not tracked."
+)
 
 
 def format_impact(
@@ -71,14 +98,22 @@ def format_impact(
         )
 
     symbol_name = row[1]  # name column
+    seed_info = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.id = $id RETURN n.is_test, n.file_path, n.metadata", {"id": symbol_id}
+    )
+    seed_is_test, seed_file, seed_meta = seed_info[0] if seed_info else (False, "", None)
+    seed_is_test = bool(seed_is_test) or _is_test_path(seed_file or "")
 
     # -- Batch BFS traversal + process grouping --
     start = time.perf_counter()
     tiers = _batch_bfs(adapter, symbol_id, max_depth)
+    callees = _batch_callees(adapter, symbol_id)
 
     # Filter BFS output by scope (traverse all repos, filter display)
     if scope is not None:
         tiers = _filter_tiers_by_scope(tiers, scope)
+        callees = filter_results_by_scope(callees, scope, node_id_attr="id")
+    callee_tier = _TIER_EXERCISED if seed_is_test else _TIER_CALLEES
 
     tier_processes = _batch_process_lookup(adapter, tiers)
     elapsed = time.perf_counter() - start
@@ -116,7 +151,22 @@ def format_impact(
         if count > 0:
             summary_parts.append(f"{count} {tier_name}")
     summary_parts.append(f"{len(all_process_names)} processes impacted")
+    if callees:
+        summary_parts.append(f"{len(callees)} {callee_tier.lower()}")
     parts.append(" -- ".join(summary_parts))
+    if total == 0:
+        parts.append(_NOT_TRACKED + _public_api_note(seed_meta))
+
+    test_files = _test_files(tiers)
+    if test_files:
+        shown = ", ".join(test_files[:_MAX_TEST_FILES])
+        more = f" (+{len(test_files) - _MAX_TEST_FILES} more)" if len(test_files) > _MAX_TEST_FILES else ""
+        parts.append(f"Tests that reach it: {shown}{more}")
+    elif not seed_is_test:
+        parts.append("Tests that reach it: none found in the graph")
+    top_files = rank_impact_files(tiers, callees, k=_TOP_FILES_K, exclude_files={seed_file} if seed_file else None)
+    if top_files:
+        parts.append(f"Files most likely to change with it (top {_TOP_FILES_K}): {', '.join(top_files)}")
 
     # Compact mode: show process names on summary
     if not expand_all and "processes" not in expand:
@@ -139,7 +189,8 @@ def format_impact(
             displayed = symbols[:_MAX_PER_TIER]
             for sym in displayed:
                 ref = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
-                parts.append(f"- {ref} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f})")
+                via = f", via {sym['via']}" if sym.get("via", "CALLS") != "CALLS" else ""
+                parts.append(f"- {ref} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}{via})")
             if len(symbols) > _MAX_PER_TIER:
                 parts.append(f"- ...and {len(symbols) - _MAX_PER_TIER} more")
         else:
@@ -150,6 +201,16 @@ def format_impact(
             procs = tier_processes[tier_name]
             if procs:
                 parts.append(f"\n**Affected processes:** {', '.join(procs)}")
+        parts.append("")
+
+    # Downstream tier, after every caller tier
+    if callees and (expand_all or "callees" in expand):
+        parts.append(f"## {callee_tier} ({len(callees)})\n")
+        for sym in callees[:_MAX_PER_TIER]:
+            ref = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
+            parts.append(f"- {ref} (confidence: {sym['confidence']:.2f})")
+        if len(callees) > _MAX_PER_TIER:
+            parts.append(f"- ...and {len(callees) - _MAX_PER_TIER} more")
         parts.append("")
 
     # Full process details section when processes tag used without tier expansion
@@ -178,24 +239,28 @@ def format_impact(
 
 
 def _batch_query_callers(adapter: KuzuAdapter, target_ids: list[str]) -> list[dict[str, Any]]:
-    """Query direct callers of multiple symbols in a single batch Cypher query.
+    """Query the direct dependents of multiple symbols in a single batch Cypher query.
+
+    A dependent is the source of a CALLS, EXTENDS, IMPLEMENTS, IMPORTS or USES_TYPE edge into a
+    target. Its confidence is the edge confidence times the edge type's weight.
 
     Args:
         adapter: KuzuAdapter for Cypher queries.
-        target_ids: List of symbol IDs to find callers for.
+        target_ids: List of symbol IDs to find dependents for.
 
     Returns:
-        List of caller dicts with keys: id, name, kind, file_path, start_line,
-        confidence (edge-level), target_id (which target this caller calls).
+        List of dependent dicts with keys: id, name, kind, file_path, start_line,
+        confidence (weighted, edge-level), target_id (which target it depends on),
+        via (edge type) and is_test.
     """
     if not target_ids:
         return []
     rows = adapter.query(
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-        "WHERE target.id IN $target_ids AND r.type = 'CALLS' "
+        "WHERE target.id IN $target_ids AND r.type IN $types "
         "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, "
-        "r.confidence, target.id",
-        {"target_ids": target_ids},
+        "r.confidence, target.id, r.type, caller.is_test",
+        {"target_ids": target_ids, "types": list(_DEPENDENT_EDGE_WEIGHTS)},
     )
     return [
         {
@@ -204,11 +269,120 @@ def _batch_query_callers(adapter: KuzuAdapter, target_ids: list[str]) -> list[di
             "kind": r[2],
             "file_path": r[3],
             "start_line": r[4],
-            "confidence": r[5],
+            "confidence": (1.0 if r[5] is None else r[5]) * _DEPENDENT_EDGE_WEIGHTS[r[7]],
             "target_id": r[6],
+            "via": r[7],
+            "is_test": bool(r[8]),
         }
         for r in rows
     ]
+
+
+def _seed_members(adapter: KuzuAdapter, symbol_id: str) -> list[str]:
+    """What changing ``symbol_id`` also changes: a class's methods; a file's symbols and their methods."""
+    kind = symbol_id.rsplit(":", 1)[-1]
+    if kind not in ("Class", "File"):
+        return []
+    members: list[str] = []
+    frontier = [symbol_id]
+    for _ in range(2 if kind == "File" else 1):
+        rows = adapter.query(
+            "MATCH (a:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
+            "RETURN m.id, m.kind",
+            {"ids": frontier},
+        )
+        members.extend(r[0] for r in rows)
+        frontier = [r[0] for r in rows if r[1] == "Class"]
+        if not frontier:
+            break
+    return members
+
+
+def _batch_callees(adapter: KuzuAdapter, symbol_id: str, limit: int = _MAX_CALLEES) -> list[dict[str, Any]]:
+    """What the symbol (and, for a class or file, its members) calls directly, ranked.
+
+    Ranked by summed edge confidence over the seed's call sites, then by file and line. Callees
+    outside the repo and the seed's own members are left out.
+    """
+    seeds = [symbol_id, *_seed_members(adapter, symbol_id)]
+    rows = adapter.query(
+        "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) "
+        "WHERE s.id IN $ids AND r.type = 'CALLS' AND t.kind <> 'ExternalModule' "
+        "RETURN t.id, t.name, t.kind, t.file_path, t.start_line, r.confidence",
+        {"ids": seeds},
+    )
+    seed_set = set(seeds)
+    best: dict[str, dict[str, Any]] = {}
+    for tid, name, kind, file_path, start_line, conf in rows:
+        if tid in seed_set:
+            continue
+        conf = 1.0 if conf is None else conf
+        entry = best.setdefault(tid, {"id": tid, "name": name, "kind": kind, "file_path": file_path,
+                                      "start_line": start_line, "confidence": 0.0, "score": 0.0})
+        entry["confidence"] = max(entry["confidence"], conf)
+        entry["score"] += conf
+    ranked = sorted(best.values(), key=lambda c: (-c["score"], c["file_path"] or "", c["start_line"] or 0))
+    return ranked[:limit]
+
+
+def rank_impact_files(
+    tiers: dict[str, list[dict[str, Any]]],
+    callees: list[dict[str, Any]],
+    k: int | None = None,
+    exclude_files: set[str] | None = None,
+) -> list[str]:
+    """Files ranked by how likely they change with the seed: callers first, then downstream callees.
+
+    Callers are ordered by tier, then path confidence (high first), then depth; callees follow in
+    their own rank. Each file appears once, at its best position; cut at ``k`` (grade at a fixed k).
+    """
+    order = {t: i for i, t in enumerate(_TIER_ORDER)}
+    callers = sorted(
+        (s for t in _TIER_ORDER for s in tiers.get(t, [])),
+        key=lambda s: (order[_classify_tier(s["path_confidence"])], -s["path_confidence"], s["depth"] or 0),
+    )
+    files: list[str] = []
+    seen = set(exclude_files or ())
+    for sym in [*callers, *callees]:
+        fp = sym.get("file_path")
+        if fp and fp not in seen:
+            seen.add(fp)
+            files.append(fp)
+            if k is not None and len(files) >= k:
+                break
+    return files
+
+
+def _is_test_path(file_path: str) -> bool:
+    """Same path convention the parser uses for ``is_test``."""
+    parts = file_path.split("/")
+    name = parts[-1] if parts else ""
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py" or any(
+        p in ("tests", "test") for p in parts[:-1]
+    )
+
+
+def _test_files(tiers: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """Test files among the dependents, closest (lowest depth, highest confidence) first."""
+    tests = sorted(
+        (s for t in _TIER_ORDER for s in tiers.get(t, []) if s.get("is_test") or _is_test_path(s.get("file_path") or "")),
+        key=lambda s: (s["depth"] or 0, -s["path_confidence"]),
+    )
+    out: list[str] = []
+    for sym in tests:
+        if sym["file_path"] not in out:
+            out.append(sym["file_path"])
+    return out
+
+
+def _public_api_note(metadata_json: str | None) -> str:
+    try:
+        reason = (json.loads(metadata_json) if metadata_json else {}).get("alive_reason") or ""
+    except (TypeError, ValueError):
+        reason = ""
+    if "public_api" in reason or "exported" in reason:
+        return " It is exported or public API, so callers outside this repo are likely."
+    return ""
 
 
 def _batch_query_processes(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[str, list[str]]:
@@ -244,7 +418,7 @@ def _batch_query_processes(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[
 def _batch_bfs(
     adapter: KuzuAdapter, symbol_id: str, max_depth: int
 ) -> dict[str, list[dict[str, Any]]]:
-    """Perform BFS over reverse CALLS edges, classifying callers into tiers.
+    """Perform BFS over reverse dependent edges, classifying dependents into tiers.
 
     Uses one batch Cypher query per depth level instead of per-node queries,
     reducing query count from O(N) to O(depth).
@@ -265,9 +439,11 @@ def _batch_bfs(
         ``path_confidence`` fields).
     """
     tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
-    visited: set[str] = {symbol_id}
-    current_level: set[str] = {symbol_id}
-    cumulative_conf: dict[str, float] = {symbol_id: 1.0}
+    # A class or file changes with its members: their dependents are its dependents.
+    seeds = {symbol_id, *_seed_members(adapter, symbol_id)}
+    visited: set[str] = set(seeds)
+    current_level: set[str] = set(seeds)
+    cumulative_conf: dict[str, float] = {sid: 1.0 for sid in seeds}
     # Track tier placement for multi-path upgrades: caller_id -> (tier, index)
     tier_placement: dict[str, tuple[str, int]] = {}
 
@@ -301,15 +477,7 @@ def _batch_bfs(
                             # Remove from old tier and add to new
                             tiers[old_tier][old_idx] = None  # type: ignore[assignment]
                             caller = caller_data[caller_id]
-                            sym_dict = {
-                                "id": caller["id"],
-                                "name": caller["name"],
-                                "kind": caller["kind"],
-                                "file_path": caller["file_path"],
-                                "start_line": caller["start_line"],
-                                "depth": tiers[old_tier] and depth,  # keep original depth concept
-                                "path_confidence": child_cumulative,
-                            }
+                            sym_dict = _affected_symbol(caller, depth, child_cumulative)
                             tier_placement[caller_id] = (new_tier, len(tiers[new_tier]))
                             tiers[new_tier].append(sym_dict)
                 continue
@@ -319,18 +487,11 @@ def _batch_bfs(
 
             tier = _classify_tier(child_cumulative)
             caller = caller_data[caller_id]
-            sym_dict = {
-                "id": caller["id"],
-                "name": caller["name"],
-                "kind": caller["kind"],
-                "file_path": caller["file_path"],
-                "start_line": caller["start_line"],
-                "depth": depth,
-                "path_confidence": child_cumulative,
-            }
+            sym_dict = _affected_symbol(caller, depth, child_cumulative)
             tier_placement[caller_id] = (tier, len(tiers[tier]))
             tiers[tier].append(sym_dict)
-            next_level.add(caller_id)
+            if caller["kind"] != "File":  # an importer or module-scope caller: nothing depends on a file's code
+                next_level.add(caller_id)
 
         current_level = next_level
         if not current_level:
@@ -341,6 +502,20 @@ def _batch_bfs(
         tiers[tier_name] = [s for s in tiers[tier_name] if s is not None]
 
     return tiers
+
+
+def _affected_symbol(caller: dict[str, Any], depth: int, path_confidence: float) -> dict[str, Any]:
+    return {
+        "id": caller["id"],
+        "name": caller["name"],
+        "kind": caller["kind"],
+        "file_path": caller["file_path"],
+        "start_line": caller["start_line"],
+        "depth": depth,
+        "path_confidence": path_confidence,
+        "via": caller.get("via", "CALLS"),
+        "is_test": caller.get("is_test", False),
+    }
 
 
 def _batch_process_lookup(

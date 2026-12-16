@@ -80,7 +80,10 @@ def impact_hints(total_affected: int, tier_counts: dict[str, int]) -> str:
         lines.append("- Run context on any affected symbol to understand its own dependencies")
         lines.append("- Check coupling for co-change risks -- files that historically change together")
     else:
-        lines.append("- No downstream dependents found -- this symbol can likely be changed safely")
+        lines.append(
+            "- No dependents found in the graph -- dynamic dispatch, string lookups and callers outside this repo "
+            "are not tracked: search for its name before changing it"
+        )
 
     return "\n".join(lines)
 
