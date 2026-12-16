@@ -17,6 +17,8 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
 - **Alive roots.** These are the functions, methods and classes the framework calls. Each one is alive with an
   `alive_reason` that names the rule, for example `alive_framework: route GET /orders/{order_id}`.
 
+Why it works this way, and what lost: [decision 0065](decisions/0065-framework-plugins.md).
+
 Rules that match base classes and names run only when the repository uses the plug-in's packages. A base class
 counts only when it resolves outside the repository, so a project's own `BaseCommand` is not taken for Django's.
 
