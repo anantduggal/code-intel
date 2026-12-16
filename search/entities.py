@@ -1,0 +1,121 @@
+"""Link the names in a natural-language query to the definitions they name.
+
+An issue, a stack trace or a question names code: `QuerySet.delete()`, ``django.db.models.deletion.Collector``,
+``ModelAdmin``, ``get_queryset``, ``django/forms/models.py``. BM25 over a long text treats those names as a few
+words among hundreds, so the definition they name can rank far down. Exact-name pinning catches a name only when it
+is the whole query. Here each name in the text is looked up on its own.
+
+What counts as a name (generic English words never do):
+- a backticked span;
+- a dotted path (``a.b.C.d``). It also yields ``C.d`` and ``d``, and the longest prefix that is a file of the repo;
+- CamelCase with two humps or more (``ModelAdmin``, not ``Django``);
+- snake_case (``get_queryset``);
+- a call (``delete(``) when the name has at least 4 characters;
+- a ``.py`` path.
+
+A name is linked only when it is specific. It must name between 1 and ``MAX_DEFINITIONS`` non-test definitions:
+``Model`` or ``save`` name hundreds, and pinning them would bury the answer. Measured by the QUALITY-LOC harness
+(SWE-bench Lite Django, n=20): hard pins of every name took file@1 0.20 -> 0.45 but pinned generic names. The
+specificity filter keeps the gain and drops those.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from search.symbols import SymbolIndex
+
+#: A name that names more non-test definitions than this is too generic to pin.
+MAX_DEFINITIONS = 3
+#: At most this many linked definitions are pinned. An issue that names 20 things names some in passing.
+MAX_LINKED = 10
+
+_BACKTICK = re.compile(r"`([^`\n]{2,120})`")
+_DOTTED = re.compile(r"(?<![\w./-])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+(?!\.?[\w/])")
+_CAMEL = re.compile(r"(?<![\w./-])[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+(?!\.?\w)")
+_SNAKE = re.compile(r"(?<![\w./-])_{0,2}[a-z][a-z0-9]*(?:_[a-z0-9]+)+_{0,2}(?!\.?\w)")
+_CALL = re.compile(r"(?<![\w.])([A-Za-z_]\w{3,})\(")
+_PATH = re.compile(r"(?<![\w/.-])((?:[\w-]+/)+[\w-]+\.py)\b")
+_IDENT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z")
+_NOT_NAMES = frozenset({"None", "True", "False", "self", "cls", "this", "null", "undefined", "print", "len"})
+
+
+def is_natural_language(query: str) -> bool:
+    """A query of several words, as opposed to one name (which exact-name pinning already answers)."""
+    return len(query.split()) >= 3
+
+
+def mentioned_names(text: str) -> list[str]:
+    """Identifier-shaped names in ``text``, in order of first mention, each once."""
+    found: list[tuple[int, str]] = []
+    for m in _BACKTICK.finditer(text):
+        inner = m.group(1).strip().rstrip("()").strip()
+        call = re.match(r"([A-Za-z_][\w.]*)\(", inner)
+        if call:
+            inner = call.group(1)
+        if _IDENT.match(inner):
+            found.append((m.start(), inner))
+    for rx in (_DOTTED, _CAMEL, _SNAKE):
+        found.extend((m.start(), m.group(0)) for m in rx.finditer(text))
+    found.extend((m.start(), m.group(1)) for m in _CALL.finditer(text))
+    out: list[str] = []
+    for _, name in sorted(found):
+        if name not in out and name not in _NOT_NAMES and not name.endswith(".py"):
+            out.append(name)
+    return out
+
+
+def mentioned_paths(text: str) -> list[str]:
+    return list(dict.fromkeys(m.group(1) for m in _PATH.finditer(text)))
+
+
+@dataclass
+class EntityLinker:
+    symbols: SymbolIndex
+    max_definitions: int = MAX_DEFINITIONS
+    max_linked: int = MAX_LINKED
+
+    def __post_init__(self) -> None:
+        self._files = {e.file_path: e.id for e in self.symbols.entries.values() if e.kind == "File"}
+
+    def _definitions(self, name: str) -> list[str]:
+        ids = [i for i in self.symbols.exact(name) if not self.symbols.entries[i].is_test]
+        ids = [i for i in ids if self.symbols.entries[i].kind != "File"]
+        return ids if 0 < len(ids) <= self.max_definitions else []
+
+    def _candidates(self, name: str) -> list[tuple[str, str]]:
+        """(kind, value) lookups for one mentioned name: the most specific first."""
+        if "." not in name:
+            return [("name", name)]
+        parts = name.split(".")
+        out = [("name", ".".join(parts[-2:])), ("name", parts[-1])]
+        for n in range(len(parts) - 1, 0, -1):  # longest module prefix that is a file: a.b.c.D -> a/b/c.py
+            out.append(("file", "/".join(parts[:n]) + ".py"))
+        return out
+
+    def link(self, text: str, allowed: set[str] | None = None) -> list[str]:
+        """Definitions (and files) that ``text`` names, in order of first mention, at most ``max_linked``."""
+        linked: list[str] = []
+
+        def add(ids: list[str]) -> None:
+            for i in ids:
+                if i not in linked and (allowed is None or i in allowed):
+                    linked.append(i)
+
+        for path in mentioned_paths(text):
+            add([self._files[p] for p in (path, path.lstrip("./")) if p in self._files][:1])
+        for name in mentioned_names(text):
+            for kind, value in self._candidates(name):
+                if kind == "file":
+                    if value in self._files:
+                        add([self._files[value]])
+                        break
+                    continue
+                ids = self._definitions(value)
+                if ids:
+                    add(ids)
+                    break
+            if len(linked) >= self.max_linked:
+                break
+        return linked[: self.max_linked]
