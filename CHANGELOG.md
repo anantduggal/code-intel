@@ -69,6 +69,11 @@
 - **Help text**: `build` describes what it builds and where.
 - **README** rewritten as a landing page: what it is, a 30-second demo, measured numbers, install. The long
   sections moved to the docs site. Their example outputs, which no run had produced, were dropped.
+- **Precise mode, `code-intel build --scip INDEX`.** It lays the call edges of a SCIP index (scip-python,
+  scip-java) over the graph, call site by call site: where the index resolves a site, its answer wins, and
+  everywhere else the plug-in's edges stay. The build never runs the indexer, and without `--scip` nothing
+  changes. On the PyCG micro-benchmark, CALLS recall goes from 0.406 to 0.463 and precision from 0.887 to
+  0.877 (`eval/precise_mode.py pycg`; the Precise mode page, `docs/precise-mode.md`, and decision 0055).
 - **Every docs page is in the site's nav.** Four feature pages (local embeddings, the server's graph and repository
   settings, dead code, and searching with an issue or a long question) were unreachable from the menus. They are
   listed now and linked from the README; the first two also from the configuration and serving pages. The
