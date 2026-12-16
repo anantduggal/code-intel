@@ -7,6 +7,8 @@ python -m code_intel.mcp.server --db .code-intel/graph.db
 ```
 
 This is what an MCP client starts itself (see the [Quickstart](quickstart.md)). The graph is opened read-only.
+How either server finds its graph and the repository it was built from (`--db`, `CODE_INTEL_DB`, `--repo`,
+`CODE_INTEL_REPO`, the build manifest): [Pointing the server at a graph](serve-config.md).
 
 ## HTTP, for a team
 

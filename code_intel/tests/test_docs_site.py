@@ -123,6 +123,17 @@ def test_nav_pages_exist_or_are_generated() -> None:
     assert not missing, f"mkdocs.yml lists pages that are neither in docs/ nor generated: {missing}"
 
 
+def test_every_page_is_in_the_nav() -> None:
+    """A page missing from the nav is unreachable from the site's menus. Two feature pages landed that way.
+
+    The strict build fails on it too (mkdocs.yml `validation.nav.omitted_files`). This test says so in the suite,
+    before the docs job runs. Decision records are left out here, because tools/docs_hooks.py adds each one."""
+    nav = set(_nav_pages())
+    pages = [p.relative_to(DOCS).as_posix() for p in _hand_written() if p.is_relative_to(DOCS)]
+    orphans = [p for p in pages if p not in nav and not re.match(r"decisions/\d{4}-", p)]
+    assert not orphans, f"pages under docs/ that mkdocs.yml's nav does not list: {orphans}"
+
+
 def test_cli_reference_covers_every_command_and_option() -> None:
     page = _docs_gen().cli_reference()
     for name, cmd in cli.commands.items():

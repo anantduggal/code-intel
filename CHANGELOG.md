@@ -69,6 +69,11 @@
 - **Help text**: `build` describes what it builds and where.
 - **README** rewritten as a landing page: what it is, a 30-second demo, measured numbers, install. The long
   sections moved to the docs site. Their example outputs, which no run had produced, were dropped.
+- **Every docs page is in the site's nav.** Four feature pages (local embeddings, the server's graph and repository
+  settings, dead code, and searching with an issue or a long question) were unreachable from the menus. They are
+  listed now and linked from the README; the first two also from the configuration and serving pages. The
+  README's install line for semantic search is the local model (no API key) instead of the Gemini extra. A page left
+  out of the nav now fails the strict build (`validation.nav.omitted_files`) and `test_docs_site`.
 
 ## v2 — Cross-stack intelligence
 

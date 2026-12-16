@@ -60,7 +60,9 @@ All optional; the core install needs none of them.
 | Variable | Used for |
 |---|---|
 | `CODE_INTEL_TOKEN` | the bearer token `code-intel serve` requires (same as `--token`) |
-| `GCP_CREDENTIALS_JSON` | embeddings for semantic search (`embeddings` extra) |
+| `CODE_INTEL_DB`, `CODE_INTEL_REPO` | the graph and the repository the server uses, when `--db` / `--repo` are not given ([Pointing the server at a graph](serve-config.md)) |
+| `CODE_INTEL_EMBED_MODEL`, `CODE_INTEL_MODEL_DIR`, `CODE_INTEL_MODEL_DOWNLOAD`, `CODE_INTEL_EMBED_THREADS` | semantic search with a local model: which model (`off` turns it off), where its files live, whether `build` may download one, threads ([Local embeddings](local-embeddings.md)) |
+| `GCP_CREDENTIALS_JSON` | semantic search with Gemini embeddings instead (`embeddings` extra) |
 | `ANTHROPIC_API_KEY` | `code-intel synthesize` (`synthesis` extra) |
 | `PINECONE_API_KEY` | the intent and feature-doc vector store (`intent` extra) |
 | `LINEAR_API_KEY`, `NOTION_TOKEN` | intent enrichment from issue trackers and design docs (`build --enrich`) |
