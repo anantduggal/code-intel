@@ -8,8 +8,9 @@ Reports, for `<repo>-dead.tsv` (rows the baseline tool called dead):
   * precision on labelled rows the graph still calls dead (labelled dead / still dead),
   * labelled-dead rows the graph no longer calls dead (lost true positives; should be 0),
   * the current dead-symbol count, for context.
-and for `<repo>-calls-fuzzy.tsv` (baseline name-only CALLS edges):
-  * how many labelled edges are now resolved at a confident tier, still fuzzy, or gone,
+and for each `<repo>-calls-<sample>.tsv` (a labelled sample of CALLS edges: `fuzzy` = baseline name-only
+edges, `receiver` = receiver-typed edges added later):
+  * how many labelled edges are now resolved at each tier, or gone,
   * how many labelled-wrong edges are gone, and precision of the labelled edges that remain.
 Labels are per row and fixed to the subject repo's sha; the tool under test may change.
 """
@@ -55,12 +56,13 @@ def main() -> None:
     edges: dict[tuple[str, str], str] = {}
     res = conn.execute(
         "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' "
-        "RETURN a.qualified_name, b.qualified_name, r.metadata"
+        "RETURN a.qualified_name, a.id, b.qualified_name, b.id, r.metadata"
     )
     while res.has_next():
-        src, dst, meta = res.get_next()
+        src, src_id, dst, dst_id, meta = res.get_next()
         tier = (json.loads(meta) if meta else {}).get("resolution_tier", "")
-        edges[(src, dst)] = tier
+        # Labels name symbols by qualified name; module callers (File nodes) have none, so by node id.
+        edges[(src or src_id, dst or dst_id)] = tier
 
     out: dict[str, object] = {"repo": args.repo, "dead_symbols_now": dead_now}
 
@@ -80,37 +82,41 @@ def main() -> None:
         "remaining_fp_reasons": dict(Counter(r["reason"] for r in still if r["label"] == "alive")),
     }
 
-    call_rows = _rows(LABELS / f"{args.repo}-calls-fuzzy.tsv")
-    fate = Counter()
-    remaining = []
-    wrong_gone = 0
-    for r in call_rows:
-        tier = edges.get((r["caller"], r["callee"]))
-        fate[tier or "gone"] += 1
-        if tier:
-            remaining.append(r)
-        elif r["label"] == "wrong":
-            wrong_gone += 1
-    correct_remaining = sum(r["label"] == "correct" for r in remaining)
-    out["calls_fuzzy"] = {
-        "labelled": len(call_rows),
-        "labelled_correct": sum(r["label"] == "correct" for r in call_rows),
-        "now_by_tier": dict(fate),
-        "labelled_wrong_gone": wrong_gone,
-        "precision_of_remaining": round(correct_remaining / len(remaining), 3) if remaining else None,
-    }
+    for sheet in sorted(LABELS.glob(f"{args.repo}-calls-*.tsv")):
+        call_rows = _rows(sheet)
+        fate = Counter()
+        remaining = []
+        wrong_gone = 0
+        for r in call_rows:
+            tier = edges.get((r["caller"], r["callee"]))
+            fate[tier or "gone"] += 1
+            if tier:
+                remaining.append(r)
+            elif r["label"] == "wrong":
+                wrong_gone += 1
+        correct_remaining = sum(r["label"] == "correct" for r in remaining)
+        out["calls_" + sheet.stem.removeprefix(f"{args.repo}-calls-")] = {
+            "labelled": len(call_rows),
+            "labelled_correct": sum(r["label"] == "correct" for r in call_rows),
+            "now_by_tier": dict(fate),
+            "labelled_wrong_gone": wrong_gone,
+            "precision_of_remaining": round(correct_remaining / len(remaining), 3) if remaining else None,
+        }
 
     if args.json:
         print(json.dumps(out, sort_keys=True))
         return
-    d, c = out["dead"], out["calls_fuzzy"]
+    d = out["dead"]
     print(f"[{args.repo}] dead symbols now: {dead_now}")
     print(f"  dead labels: {d['labelled']} rows, {d['labelled_true_dead']} truly dead (baseline precision {d['baseline_precision']})")
     print(f"  still dead: {d['still_dead']}; precision on those: {d['precision_on_still_dead']}; "
           f"false positives removed: {d['fp_removed']}; lost true dead: {len(d['lost_true_dead'])} {d['lost_true_dead']}")
     print(f"  remaining false-positive reasons: {d['remaining_fp_reasons']}")
-    print(f"  fuzzy-call labels: {c['labelled']} rows ({c['labelled_correct']} correct); now by tier: {c['now_by_tier']}; "
-          f"labelled-wrong gone: {c['labelled_wrong_gone']}; precision of remaining: {c['precision_of_remaining']}")
+    for key in sorted(k for k in out if k.startswith("calls_")):
+        c = out[key]
+        print(f"  {key.removeprefix('calls_')}-call labels: {c['labelled']} rows ({c['labelled_correct']} correct); "
+              f"now by tier: {c['now_by_tier']}; labelled-wrong gone: {c['labelled_wrong_gone']}; "
+              f"precision of remaining: {c['precision_of_remaining']}")
 
 
 if __name__ == "__main__":

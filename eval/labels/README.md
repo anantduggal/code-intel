@@ -8,11 +8,14 @@ that call?) instead of counting graph growth.
 |---|---|---|
 | `<repo>-dead.tsv` | 40 per repo | a seeded, kind-stratified sample (seed 20261215) of symbols the tool at `d5d1d2c` called **dead** |
 | `<repo>-calls-fuzzy.tsv` | 25 per repo | a seeded sample of **global_fuzzy** (name-only, confidence 0.5) CALLS edges from the same build |
+| `<repo>-calls-receiver.tsv` | 13 / 10 / 12 (rich / click / code-intel) | a seeded sample (seed 20261215) of the **receiver_method** edges that receiver typing added (`x: T`, `x = T(...)`, `x = T.factory()`, `cls.m()`, inherited methods), one labelling pass |
 
-Two labellers worked independently and blind to each other: `label`/`reason`/`evidence` (first pass;
+For the dead and fuzzy sheets, two labellers worked independently and blind to each other: `label`/`reason`/`evidence` (first pass;
 adjudicated where needed) and `label_b`/`reason_b`/`evidence_b` (second pass). Agreement on the label was
 195/195 rows (Cohen's kappa 1.00 on every sheet) and 193/195 on the reason; the two reason differences
 were adjudicated (`adjudication` column).
+
+Receiver sample result: 35/35 correct (rich 13/13, click 10/10, code-intel 12/12).
 
 ## Baseline (tool at `d5d1d2c`)
 | repo | dead symbols | dead precision (labelled) | fuzzy-edge precision (labelled) |
