@@ -56,14 +56,20 @@ def collect_name_reads(
             source = (repo_path / node.file_path).read_bytes()
         except OSError:
             continue
+        tree = parser.parse(source)
         reads: dict[str, list[int]] = {}
-        for name, line in read_names_in_source(source, parser):
+        for name, line in _reads(tree.root_node, store=False):
             lines = reads.setdefault(name, [])
             if len(lines) < MAX_LINES_PER_NAME and (not lines or lines[-1] != line):
                 lines.append(line)
         if node.metadata is None:
             node.metadata = {}
         node.metadata["name_reads"] = reads
+        exported = module_dunder_all(tree.root_node)
+        if exported:
+            node.metadata["dunder_all"] = exported
+        else:
+            node.metadata.pop("dunder_all", None)
         files += 1
     logger.info("Name reads collected for %d files", files)
     return graph
@@ -73,6 +79,23 @@ def read_names_in_source(source: bytes, parser: Parser | None = None) -> Iterato
     """Yield ``(name, line)`` for every name read in a Python source file (see module docstring)."""
     tree = (parser or Parser(PY_LANGUAGE)).parse(source)
     yield from _reads(tree.root_node, store=False)
+
+
+def module_dunder_all(root: Any) -> list[str]:
+    """String entries of module-level ``__all__ = [...]`` / ``__all__ += [...]`` assignments."""
+    out: list[str] = []
+    for stmt in root.named_children:
+        expr = stmt.named_children[0] if stmt.type == "expression_statement" and stmt.named_children else None
+        if expr is None or expr.type not in ("assignment", "augmented_assignment"):
+            continue
+        left, right = expr.child_by_field_name("left"), expr.child_by_field_name("right")
+        if left is None or right is None or left.type != "identifier" or _text(left) != "__all__":
+            continue
+        for item in right.named_children:
+            value = _string_value(item)
+            if value and value not in out:
+                out.append(value)
+    return out
 
 
 def _text(node: Any) -> str:

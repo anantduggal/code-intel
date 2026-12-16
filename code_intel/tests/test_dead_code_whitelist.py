@@ -105,6 +105,7 @@ def test_asv_benchmark_methods_are_alive_only_with_an_asv_config(tmp_path: Path)
     for name in ("setup", "time_checkout", "peakmem_cart"):
         assert dead_status(with_asv, f"bench/bench_cart.py:CheckoutSuite.{name}:Method") == "alive", name
     assert dead_status(with_asv, "bench/bench_cart.py:CheckoutSuite.stale_helper:Method") == "dead"
+    assert dead_status(with_asv, "bench/bench_cart.py:CheckoutSuite:Class") == "alive"
 
     without = build_python_graph(tmp_path / "b", {"bench/bench_cart.py": bench})
     assert dead_status(without, "bench/bench_cart.py:CheckoutSuite.time_checkout:Method") == "dead"

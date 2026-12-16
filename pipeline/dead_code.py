@@ -1042,9 +1042,98 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
             if bare.startswith(_ASV_PREFIXES) or (node.kind == NodeKind.METHOD and bare in _ASV_HOOKS):
                 roots.setdefault(nid, "alive_framework: asv benchmark")
                 if node.kind == NodeKind.METHOD:
-                    cls_id = f"{node.file_path}:{node.name.rsplit('.', 1)[0]}:{NodeKind.CLASS}"
+                    cls_id = f"{node.file_path}:{nid.rsplit(':', 2)[1].rsplit('.', 1)[0]}:{NodeKind.CLASS}"
                     if cls_id in symbol_by_id:
                         roots.setdefault(cls_id, "alive_framework: asv benchmark suite")
+    return roots
+
+
+def _export_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[str, str]:
+    """Symbols a module explicitly exports: ``__all__`` entries and ``import X as X`` re-exports (PEP 484)."""
+    roots: dict[str, str] = {}
+    dunder_all: dict[str, set[str]] = {}
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE and node.metadata and node.metadata.get("dunder_all"):
+            dunder_all[node.file_path] = set(node.metadata["dunder_all"])
+    # names a module binds by import -> target symbol
+    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
+        if edge.target_id not in symbol_by_id or edge.metadata.get("deferred"):
+            continue
+        file_path = edge.source_id.rsplit(":", 2)[0]
+        target_name = symbol_by_id[edge.target_id].name
+        bound = edge.metadata.get("alias") or target_name
+        if edge.metadata.get("alias") == target_name:
+            roots.setdefault(edge.target_id, f"alive_exported: explicit re-export in {file_path}")
+        elif bound in dunder_all.get(file_path, ()):
+            roots.setdefault(edge.target_id, f"alive_exported: in __all__ of {file_path}")
+    for nid, node in symbol_by_id.items():
+        if node.kind != NodeKind.METHOD and node.name in dunder_all.get(node.file_path, ()):
+            roots.setdefault(nid, f"alive_exported: in __all__ of {node.file_path}")
+    return roots
+
+
+_NON_PACKAGE_DIRS = frozenset({"tests", "test", "testing", "examples", "example", "docs", "doc", "tools", "scripts",
+                               "benchmarks", "bench"})
+
+
+def _public_api_mode(repo_path: Path) -> bool:
+    """``[tool.code-intel.dead-code] public-api``: true/false, or "auto" (default) = this repo is a library.
+
+    A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg) and
+    declares no console or GUI scripts.
+    """
+    pyproject = repo_path / "pyproject.toml"
+    data: dict = {}
+    if pyproject.is_file():
+        try:
+            import tomllib
+
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    setting = data.get("tool", {}).get("code-intel", {}).get("dead-code", {}).get("public-api", "auto")
+    if isinstance(setting, bool):
+        return setting
+    project, poetry = data.get("project", {}), data.get("tool", {}).get("poetry", {})
+    packaged = bool(project or poetry) or (repo_path / "setup.py").is_file() or (repo_path / "setup.cfg").is_file()
+    if not packaged:
+        return False
+    if project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
+        return False
+    setup_cfg = repo_path / "setup.cfg"
+    if setup_cfg.is_file():
+        try:
+            text = setup_cfg.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        if "console_scripts" in text or "gui_scripts" in text:
+            return False
+    return True
+
+
+def _public_api_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[str, str]:
+    """A library's public API: public names in public modules of a package (no ``_`` component)."""
+    package_dirs = {
+        str(Path(n.file_path).parent) for n in graph.iter_nodes()
+        if n.kind == NodeKind.FILE and n.file_path.endswith("__init__.py")
+    }
+    roots: dict[str, str] = {}
+    for nid, node in symbol_by_id.items():
+        path = Path(node.file_path)
+        if node.is_test or str(path.parent) not in package_dirs or path.suffix != ".py":
+            continue
+        parts = list(path.parts)
+        if parts and parts[0] in ("src", "lib") and "/".join(parts[:1]) not in package_dirs:
+            parts = parts[1:]
+        if not parts or parts[0] in _NON_PACKAGE_DIRS:
+            continue
+        stem = path.stem
+        if any(p.startswith("_") for p in parts[:-1]) or (stem.startswith("_") and stem not in ("__init__", "__main__")):
+            continue
+        qual = nid.rsplit(":", 2)[1]  # "Cls.method" for methods; Node.name is the bare name
+        if any(p.startswith("_") for p in qual.split(".")):
+            continue
+        roots[nid] = f"alive_public_api: public API of a library, in {'.'.join(parts[:-1] + ([] if stem == '__init__' else [stem]))}"
     return roots
 
 
@@ -1193,6 +1282,13 @@ def detect_dead_code(
     # 3a'. Whitelists: configured globs, stdlib protocol methods, asv benchmarks
     for nid, reason in _whitelist_roots(graph, symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
+
+    # 3a''. Exports (explicit re-exports, __all__) and, for libraries, the public API
+    for nid, reason in _export_roots(graph, symbol_by_id).items():
+        alive_reasons.setdefault(nid, reason)
+    if _public_api_mode(repo_path):
+        for nid, reason in _public_api_roots(graph, symbol_by_id).items():
+            alive_reasons.setdefault(nid, reason)
 
     logger.info("Alive classifications: %d", len(alive_reasons))
 
