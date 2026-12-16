@@ -24,13 +24,16 @@ updated   AGENTS.md
 | Claude Code | `.claude/skills/code-intel-*/SKILL.md` | a managed block in `CLAUDE.md` |
 | Codex, Cursor and others | `.agents/skills/code-intel-*/SKILL.md` | a managed block in `AGENTS.md` |
 
-The index is about 340 tokens. It maps each kind of question to the file with its procedure and states four rules:
+The index is about 365 tokens. For each kind of question it names the commands that start it and the file with
+its procedure. The agent runs both in its first message: reading the procedure then costs no request of its own,
+and every request re-sends the whole prompt. It then states five rules:
 
 1. A caller list is complete only when `code-intel sites` prints `Open: 0`, or when every open line has been read
    and decided.
 2. A call inside a nested function belongs to the nested function.
 3. Literal text (an error message, a string, a config key) is found with plain Grep.
 4. When the graph, grep and the source disagree, the source file wins, and the disagreement is reported.
+5. Commands that do not depend on each other run in one message.
 
 The index is there because agents often do not invoke a skill they have. In one published agent eval, an available
 skill was never invoked in 56 % of cases, while an always-loaded index was always read.

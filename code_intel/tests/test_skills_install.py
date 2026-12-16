@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.skills.install import BLOCK_START, MARKER, PREFIX, WHEN, Skill, front_matter, index_block, install_skills, pack
+from code_intel.skills.install import BLOCK_START, INDEX, MARKER, PREFIX, Skill, front_matter, index_block, install_skills, pack
 
 NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 AGENTS = ["claude", "codex"]
@@ -21,7 +21,7 @@ def skill_text(s: Skill) -> str:
 
 
 def test_every_skill_has_an_index_line_and_every_index_line_a_skill() -> None:
-    assert {s.name for s in SKILLS} == set(WHEN)  # a skill whose front matter is not valid YAML drops out here
+    assert {s.name for s in SKILLS} == set(INDEX)  # a skill whose front matter is not valid YAML drops out here
 
 
 def test_front_matter_is_read_as_yaml_so_a_bad_one_is_caught() -> None:

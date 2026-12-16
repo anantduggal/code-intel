@@ -10,7 +10,7 @@ The pack is the folders next to this file that hold a ``SKILL.md`` (the Agent Sk
 
 Why an always-loaded index as well as skills: an agent decides from what is in its context. In a published agent
 eval an available skill was never invoked in 56 % of cases, while always-loaded text was always read. So the index
-(about 15 lines) maps each question type to the file holding its procedure, and states the four rules that matter
+(about 15 lines) maps each question type to the file holding its procedure, and states the five rules that matter
 before any procedure is read; the procedures themselves load only when needed. The index points at the file, so a
 plain Read works where the Skill tool is unavailable.
 
@@ -129,35 +129,41 @@ def _prune_empty_dirs(dest_root: Path, *, also_root: bool) -> None:
             d.rmdir()
 
 
-#: The question each skill answers, as one short line for the always-loaded index (the description is longer and
-#: is what Claude Code's own skill list shows). Every skill in the pack must have one (a test checks).
-WHEN: dict[str, str] = {
-    "code-intel-call-sites": "who calls X, every use of X, before renaming X or changing its signature",
-    "code-intel-impact": "what breaks if X changes, its callers two levels up, which tests to run",
-    "code-intel-localize": "an issue, bug report or stack trace: which functions must the fix change",
-    "code-intel-change": "remove a flag, drop or rename or migrate an API, change a config key: every site",
-    "code-intel-safe-delete": "is X dead or unused, can it be deleted",
-    "code-intel-why": "why is X written this way, is this workaround still needed",
+#: Per skill, for the always-loaded index: the question it answers, and the commands that start it. The agent runs
+#: those and reads the procedure in the same first message, so reading costs no request of its own (each request
+#: re-sends the whole prompt). Every skill in the pack must have an entry (a test checks).
+INDEX: dict[str, tuple[str, str]] = {
+    "code-intel-call-sites": ("who calls X, every use of X", "`code-intel sites X`"),
+    "code-intel-impact": ("what breaks if X changes, which tests to run", "`code-intel impact X --depth 2` + `code-intel sites X`"),
+    "code-intel-localize": (
+        "an issue, bug or stack trace: which code to change",
+        "`code-intel where` each name it gives + Grep each quoted message",
+    ),
+    "code-intel-change": ("remove a flag, drop/rename/migrate an API, change a config key", "`code-intel sites <symbol> --tests`"),
+    "code-intel-safe-delete": ("is X dead, can it be deleted", "`code-intel where X` + `code-intel sites X --tests`"),
+    "code-intel-why": ("why is X this way, is a workaround still needed", "`code-intel why X`"),
 }
 
 
 def index_block(skills: list[Skill], skills_dir: str) -> str:
-    """The always-loaded block: which procedure file to read for which question, then four rules."""
+    """The always-loaded block: per question, its start commands and procedure file, then five rules."""
     lines = [
         BLOCK_START,
-        "## Code questions: run the procedure, then answer",
+        "## Code questions: start, read the procedure, then answer",
         "",
-        "Before answering any of these, Read the procedure file named and follow its steps. Its `code-intel` commands are read-only.",
+        "In your first message, run the question's start commands AND Read its procedure file, together; then follow it. "
+        "Every `code-intel` command here is read-only.",
         "",
     ]
     for s in skills:
-        lines.append(f"- {WHEN.get(s.name, s.description)}: `{skills_dir}/{s.name}/SKILL.md`")
+        when, start = INDEX.get(s.name, (s.description, ""))
+        lines.append(f"- {when}: {start} · `{skills_dir}/{s.name}/SKILL.md`")
     lines += [
         "",
-        "Rules: (1) Run `code-intel sites X` before calling any list of X's callers complete, and call it complete "
-        "only when it prints `Open: 0` or you have decided every open line. (2) Credit a call inside a nested function "
-        "to the nested function. (3) Find literal text (an error message, a string, a config key) with plain Grep. "
-        "(4) When the graph, grep and the source disagree, the source file wins: report each disagreement.",
+        "Rules: (1) Call a caller list complete only on `Open: 0` from `code-intel sites`, or once every open line is "
+        "decided. (2) Credit a call inside a nested function to that function. (3) Find literal text (messages, keys) "
+        "with Grep. (4) When graph, grep and source disagree, the source wins: say so. (5) Run commands that do not "
+        "depend on each other in one message.",
         BLOCK_END,
     ]
     return "\n".join(lines) + "\n"
