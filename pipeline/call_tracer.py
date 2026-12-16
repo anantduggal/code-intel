@@ -26,6 +26,7 @@ from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
+from pipeline.parse_cache import cached_parse
 
 logger = logging.getLogger(__name__)
 
@@ -295,7 +296,7 @@ def _extract_calls_from_file(
     except OSError:
         return []
 
-    tree = parser.parse(source)
+    tree = cached_parse(parser, source)
     if tree.root_node.has_error:
         return []
 

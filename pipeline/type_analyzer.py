@@ -26,6 +26,7 @@ from code_intel.constants import BUILTIN_TYPE_SKIP, TYPE_WRAPPERS, EdgeType, Nod
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
+from pipeline.parse_cache import cached_parse
 
 logger = logging.getLogger(__name__)
 
@@ -212,7 +213,7 @@ def _get_parsed_tree(
         cache[file_path] = None
         return None
 
-    tree = parser.parse(source)
+    tree = cached_parse(parser, source)
     if tree.root_node.has_error:
         cache[file_path] = None
         return None

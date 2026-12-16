@@ -22,6 +22,7 @@ from tree_sitter import Language, Parser
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.parse_cache import cached_parse
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +88,7 @@ def detect_entry_points(
             logger.warning("Could not read file for entry point detection: %s", file_path)
             continue
 
-        tree = parser.parse(source)
+        tree = cached_parse(parser, source)
         if tree.root_node.has_error:
             logger.warning("Parse error in file, skipping entry point detection: %s", file_path)
             continue

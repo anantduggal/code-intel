@@ -74,6 +74,7 @@ from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
 from code_intel.extras import has_extra
+from pipeline.parse_cache import with_parse_session
 from search.build import default_source_roots, write_search_indexes
 from search.embeddings import build_embedding_index, embeddings_configured
 from search.text_repr import generate_text_representations
@@ -671,6 +672,7 @@ _register_advanced_commands()
 @click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
 @profile_build
+@with_parse_session  # each file is tree-sitter-parsed once per build, shared by all stages
 def build(
     repo: str,
     db: str,
