@@ -8,15 +8,16 @@ Thanks for your interest in contributing! This guide will help you get started.
 git clone https://github.com/anantduggal/code-intel.git
 cd code-intel
 
-# Install in development mode
+# Install in development mode (or: uv sync --extra dev, then prefix commands with `uv run`)
 pip install -e ".[dev]"
 
-# Lint / format
-ruff check .
-ruff format --check .
+# Lint / format (config in pyproject.toml [tool.ruff]; CI runs the same pinned ruff)
+ruff check .            # add --fix for the safe autofixes
+ruff format --check .   # files listed in [tool.ruff.format] exclude predate the formatter
 
-# Run the test suite (~20 test files under code_intel/tests/)
-pytest code_intel/tests/ -v
+# Run the test suite: serial, or in parallel with pytest-xdist (each module stays on one worker)
+pytest code_intel/tests/
+pytest -n 4 code_intel/tests/
 ```
 
 ## Building a graph locally
@@ -156,7 +157,8 @@ All non-`cypher` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`,
 
 ## Code style
 
-- Python: ruff with 140-char line length, type hints everywhere possible.
+- Python: ruff with 140-char line length, type hints everywhere possible. New files must be `ruff format` clean;
+  when you format an old file, delete it from the `[tool.ruff.format] exclude` list.
 - TypeScript: strict mode, no `any` where avoidable.
 - Prefer docstrings on public functions; keep them terse.
 - Keep imports sorted (ruff handles this).
@@ -184,7 +186,7 @@ pip install -r docs/requirements.txt && mkdocs serve
 
 1. Fork the repo, create a feature branch from `main`.
 2. Make your changes with clear commit messages — one conceptual change per commit.
-3. Run `ruff check .` and `pytest code_intel/tests/` before pushing.
+3. Run `ruff check .`, `ruff format --check .` and `pytest -n 4 code_intel/tests/` before pushing.
 4. Open a PR describing what changed and why. Link any issues / design docs.
 
 When your change touches a pipeline stage, include a minimal synthetic fixture in the integration test suite so the behavior is locked in end-to-end.
