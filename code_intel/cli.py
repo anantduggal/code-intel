@@ -62,6 +62,7 @@ from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
+from pipeline.structure_sync import sync_file_structure
 from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_import_resolver import resolve_ts_imports
 from pipeline.ts_parser import parse_ts_repo
@@ -150,6 +151,11 @@ def _backfill_cross_references(store: "IntentStore", enrichment_state: "Enrichme
             updated += store.upsert_batch(records_to_upsert)
 
     return updated
+
+
+def _in_backend_tree(path: str) -> bool:
+    """True for paths of the main repo; the sibling frontend tree lives under ``frontend/``."""
+    return path != "frontend" and not path.startswith("frontend/")
 
 
 def _compute_cascade_set(
@@ -322,6 +328,9 @@ def _try_incremental_build(
         for node in fresh_walk.iter_nodes():
             if node.file_path in be_changed_paths:
                 graph.add_node(node)
+        # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
+        sync_stats = sync_file_structure(graph, fresh_walk, in_scope=_in_backend_tree)
+        _log(f"File structure synced: {sync_stats}")
         graph, new_st = parse_repo(graph, repo_path, changed_files=all_py_reprocess)
         for qname, node in new_st.items():
             symbol_table.add(node)

@@ -167,7 +167,6 @@ def test_heritage_types_on_cascade_files(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "heritage_types_on_cascade_files")
 
 
-@pytest.mark.xfail(strict=True, reason="added/removed folders and files leave CONTAINS stale or missing")
 def test_folder_structure(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "folder_structure")
 
