@@ -11,6 +11,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.graph_diff import load_graph
+from code_intel.freshness.revisions import resolve_graph
 from pipeline.scan import PathFilter, Scanner, build_scan_context, compile_pattern, read_pattern_file
 
 
@@ -103,7 +104,7 @@ def test_build_excludes_patterns_from_cli_file_and_config(tmp_path: Path) -> Non
     assert not any(p.startswith(("vendor", "app")) or p.endswith("_pb2.py") for p in paths), sorted(paths)
     assert {"shop/orders.py", "shop/cart.py"} <= paths
     assert "Excluded 3 be file(s) by pattern" in res.output
-    manifest = json.loads((db.parent / "manifest.json").read_text())
+    manifest = json.loads((resolve_graph(db).parent / "manifest.json").read_text())
     assert manifest["path_filter"] and manifest["excluded"] == {"be": {"**/migrations/**": 1, "*_pb2.py": 1, "vendor/": 1}}
 
 
@@ -111,7 +112,7 @@ def test_no_patterns_means_no_manifest_filter(tmp_path: Path) -> None:
     repo = _shop(tmp_path)
     db = tmp_path / "o" / "graph.db"
     assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
-    manifest = json.loads((db.parent / "manifest.json").read_text())
+    manifest = json.loads((resolve_graph(db).parent / "manifest.json").read_text())
     assert manifest["path_filter"] is None and manifest["excluded"] == {}
 
 

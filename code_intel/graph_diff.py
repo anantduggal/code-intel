@@ -149,10 +149,16 @@ def diff_graphs(
 
 
 def load_graph(path: str | Path) -> KnowledgeGraph:
-    """Load a graph from a ``graph.pickle`` file or a directory holding one."""
+    """Load a graph from a ``graph.pickle`` file, a directory holding one, or a state directory.
+
+    A state directory with published revisions (``CURRENT``) reads the current revision.
+    """
+    from code_intel.freshness.revisions import RevisionStore
+
     p = Path(path)
     if p.is_dir():
-        p = p / "graph.pickle"
+        cur = RevisionStore(p).current()
+        p = (cur.path if cur else p) / "graph.pickle"
     graph, _symbols = KnowledgeGraph.deserialize(p)
     return graph
 

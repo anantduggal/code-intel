@@ -1,0 +1,229 @@
+"""Graph revisions: every build writes a new directory and publishes it atomically.
+
+Layout of a state directory (default ``.code-intel/``)::
+
+    CURRENT              {"rev", "sha", "published_at"}: the revision readers use; replaced atomically
+    build.lock           held by the one build that may run at a time
+    graphs/<rev>/        graph.db, graph.pickle, manifest.json, search sidecars, caches
+    graphs/.staging-*/   a build in progress, never read
+
+A build never writes into a directory a reader has open, so it no longer
+collides with Kuzu's lock (one read-write *or* many read-only holders per
+database): servers keep serving the old revision until they reopen. A crash
+before publish leaves CURRENT unchanged. Readers resolve CURRENT whenever they
+open the graph.
+
+A legacy state directory (graph files directly in it, no CURRENT) is still
+read as-is. The first build seeds from it and publishes a revision; the legacy
+files are left in place, unused.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+CURRENT_FILE = "CURRENT"
+GRAPHS_DIR = "graphs"
+LOCK_FILE = "build.lock"
+STAGING_PREFIX = ".staging-"
+DEFAULT_KEEP = 3
+
+# The database itself is rebuilt by every build; everything else (pickle, manifest,
+# search sidecars, embedding and enrichment caches) seeds the next build.
+_NOT_SEEDED = ("graph.db", "graph.db.wal", "graph.db.lock", ".lock")
+
+
+class BuildLocked(RuntimeError):
+    """Another build holds the state directory's build lock."""
+
+
+@dataclass(frozen=True)
+class Revision:
+    rev: str
+    path: Path
+    sha: str
+    published_at: str
+
+
+class RevisionStore:
+    """Revisions of one state directory."""
+
+    def __init__(self, state_dir: str | Path) -> None:
+        self.state_dir = Path(state_dir)
+        self.graphs = self.state_dir / GRAPHS_DIR
+
+    # -- reading ------------------------------------------------------------
+
+    def current(self) -> Revision | None:
+        """The published revision, or None (no CURRENT, unreadable, or its directory is gone)."""
+        try:
+            data = json.loads((self.state_dir / CURRENT_FILE).read_text())
+            rev = str(data["rev"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        path = self.graphs / rev
+        if not path.is_dir():
+            return None
+        return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
+
+    def legacy_dir(self) -> Path | None:
+        """The state directory itself, if it holds a pre-revision build."""
+        if (self.state_dir / CURRENT_FILE).exists():
+            return None
+        if (self.state_dir / "manifest.json").exists() or (self.state_dir / "graph.pickle").exists():
+            return self.state_dir
+        return None
+
+    def input_dir(self) -> Path | None:
+        """Where the next build reads its previous state from."""
+        cur = self.current()
+        return cur.path if cur else self.legacy_dir()
+
+    def revisions(self) -> list[str]:
+        """Published revision names, oldest first."""
+        if not self.graphs.is_dir():
+            return []
+        names = [p.name for p in self.graphs.iterdir() if p.is_dir() and not p.name.startswith(STAGING_PREFIX)]
+        return sorted(names, key=_published_key)
+
+    # -- writing ------------------------------------------------------------
+
+    def stage(self, seed_from: Path | None = None) -> Path:
+        """Create a staging directory, seeded with the previous state's files except the database."""
+        self.graphs.mkdir(parents=True, exist_ok=True)
+        staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        staging.mkdir()
+        if seed_from is not None and seed_from.is_dir():
+            for item in seed_from.iterdir():
+                if item.name in _NOT_SEEDED or item.name in (CURRENT_FILE, LOCK_FILE, GRAPHS_DIR):
+                    continue
+                if item.name.startswith(STAGING_PREFIX):
+                    continue
+                if item.is_dir():
+                    shutil.copytree(item, staging / item.name)
+                else:
+                    shutil.copy2(item, staging / item.name)
+        return staging
+
+    def publish(self, staging: Path, sha: str = "") -> Revision:
+        """Move a finished staging directory into place and point CURRENT at it.
+
+        A top-level ``layer2`` key in the revision's manifest.json (complete / pending,
+        written by the Layer-2 stage) is copied into CURRENT, so readers and the watcher
+        see it without opening the revision.
+        """
+        now = datetime.now(timezone.utc)
+        rev = f"{now:%Y%m%dT%H%M%S%fZ}-{(sha or 'nogit')[:12]}"
+        record: dict[str, object] = {"rev": rev, "sha": sha, "published_at": now.isoformat()}
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            layer2 = json.loads((staging / "manifest.json").read_text()).get("layer2")
+            if layer2 is not None:
+                record["layer2"] = layer2
+        target = self.graphs / rev
+        os.replace(staging, target)
+        tmp = self.state_dir / f".{CURRENT_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.state_dir / CURRENT_FILE)
+        return Revision(rev=rev, path=target, sha=sha, published_at=record["published_at"])
+
+    @staticmethod
+    def discard(staging: Path) -> None:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    def gc(self, keep: int = DEFAULT_KEEP) -> list[str]:
+        """Delete all but the newest ``keep`` revisions (never CURRENT) and leftover staging dirs.
+
+        Call it while holding the build lock, so any staging directory is from a
+        crashed build. A revision that cannot be deleted (e.g. a reader has it open
+        on Windows) is skipped and retried by the next GC.
+        """
+        removed: list[str] = []
+        cur = self.current()
+        names = self.revisions()
+        doomed = [n for n in names[: max(0, len(names) - keep)] if not cur or n != cur.rev]
+        if self.graphs.is_dir():
+            doomed += [p.name for p in self.graphs.iterdir() if p.name.startswith(STAGING_PREFIX)]
+        for name in doomed:
+            try:
+                shutil.rmtree(self.graphs / name)
+                removed.append(name)
+            except OSError:
+                continue
+        return removed
+
+    @contextlib.contextmanager
+    def lock(self) -> Iterator[None]:
+        """Hold the build lock (non-blocking); raise BuildLocked if another build has it."""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        f = open(self.state_dir / LOCK_FILE, "a+")
+        try:
+            _try_lock(f)
+        except OSError as exc:
+            f.close()
+            raise BuildLocked(f"another build is running in {self.state_dir}") from exc
+        try:
+            yield
+        finally:
+            _unlock(f)
+            f.close()
+
+
+def _published_key(name: str) -> str:
+    return name  # names start with a UTC timestamp, so they sort by publish time
+
+
+def _try_lock(f) -> None:  # noqa: ANN001
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(f) -> None:  # noqa: ANN001
+    with contextlib.suppress(OSError):
+        if os.name == "nt":
+            import msvcrt
+
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def resolve_graph(db: str | Path) -> Path:
+    """The database file to read for a ``--db`` argument.
+
+    ``<state>/graph.db`` resolves to ``<state>/graphs/<CURRENT rev>/graph.db`` when
+    the state directory has a published revision, and to itself otherwise (legacy
+    layout, or a path inside a revision).
+    """
+    db = Path(db)
+    cur = RevisionStore(db.parent).current()
+    return cur.path / db.name if cur else db
+
+
+def state_dir_of(db_path: str | Path) -> Path:
+    """The state directory a (possibly resolved) database path belongs to."""
+    db_path = Path(db_path)
+    rev_dir = db_path.parent
+    if rev_dir.parent.name == GRAPHS_DIR and (rev_dir.parent.parent / CURRENT_FILE).exists():
+        return rev_dir.parent.parent
+    return rev_dir

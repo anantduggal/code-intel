@@ -39,10 +39,13 @@ def outside_db(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 
 
 def test_manifest_records_repo_root(outside_db) -> None:
+    from code_intel.freshness.revisions import resolve_graph
     from pipeline.fingerprint import BuildManifest, resolve_repo_root
 
     repo, db = outside_db
-    assert BuildManifest.load(db.parent).repo_root == str(repo.resolve())
+    manifest = BuildManifest.load(resolve_graph(db).parent)  # written into the published revision
+    assert manifest is not None
+    assert manifest.repo_root == str(repo.resolve())
     assert resolve_repo_root(db) == repo.resolve()
     assert resolve_repo_root(db, "/elsewhere") == Path("/elsewhere").resolve()
 
@@ -53,6 +56,20 @@ def test_resolve_repo_root_falls_back_to_the_folder_above(tmp_path: Path) -> Non
     db = tmp_path / "repo" / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True)
     assert resolve_repo_root(db) == (tmp_path / "repo").resolve()
+
+
+def test_resolve_repo_root_falls_back_above_the_state_dir_of_a_revision(tmp_path: Path) -> None:
+    """A published revision lives two folders deeper (``.code-intel/graphs/<rev>/graph.db``); with no manifest the
+    repo is still the folder above ``.code-intel``, whether the caller passes the state path or the revision path."""
+    from code_intel.freshness.revisions import CURRENT_FILE, GRAPHS_DIR
+    from pipeline.fingerprint import resolve_repo_root
+
+    state = tmp_path / "repo" / ".code-intel"
+    rev = state / GRAPHS_DIR / "r1"
+    rev.mkdir(parents=True)
+    (state / CURRENT_FILE).write_text('{"rev": "r1"}')
+    assert resolve_repo_root(rev / "graph.db") == (tmp_path / "repo").resolve()
+    assert resolve_repo_root(state / "graph.db") == (tmp_path / "repo").resolve()
 
 
 def test_detect_changes_runs_in_the_recorded_repo(outside_db, monkeypatch: pytest.MonkeyPatch) -> None:

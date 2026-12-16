@@ -296,10 +296,14 @@ def create_manifest(
 def resolve_repo_root(db_path: Path, explicit: str | Path | None = None) -> Path:
     """The repository a graph belongs to: ``explicit`` (``--repo`` / ``CODE_INTEL_REPO``) when given, else the root
     recorded in the build manifest next to the database when it still exists, else the folder above the database
-    folder (the ``<repo>/.code-intel/graph.db`` layout)."""
+    folder (``<repo>/.code-intel/graph.db``, or ``<repo>/.code-intel/graphs/<rev>/graph.db`` once revisions are
+    published)."""
+    from code_intel.freshness.revisions import resolve_graph, state_dir_of
+
     if explicit:
         return Path(explicit).expanduser().resolve()
-    manifest = BuildManifest.load(Path(db_path).parent)
+    db = resolve_graph(Path(db_path))  # the manifest sits next to the published revision's database
+    manifest = BuildManifest.load(db.parent)
     if manifest is not None and manifest.repo_root and Path(manifest.repo_root).is_dir():
         return Path(manifest.repo_root)
-    return Path(db_path).resolve().parent.parent
+    return state_dir_of(db.resolve()).parent

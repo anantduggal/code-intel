@@ -73,6 +73,7 @@ from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
 from code_intel.extras import has_extra
+from code_intel.freshness.revisions import BuildLocked, RevisionStore, resolve_graph
 from pipeline.parse_cache import with_parse_session
 from search.build import default_source_roots, write_search_indexes
 from search.embeddings import build_embedding_index, embeddings_configured
@@ -88,8 +89,8 @@ INCREMENTAL_CASCADE_CAP = 500  # D-05: >500 cascade files -> full rebuild
 
 
 def _validate_db(db: str) -> Path:
-    """Validate that the database path exists, exit with a helpful message if not."""
-    db_path = Path(db)
+    """Resolve ``--db`` to the published revision and check it exists, exit with a helpful message if not."""
+    db_path = resolve_graph(db)
     if not db_path.exists():
         click.echo(
             f"Error: Database not found at '{db_path}'.\nRun `code-intel build` first to create the graph.",
@@ -656,8 +657,7 @@ _register_advanced_commands()
 @click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
 @click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
-@profile_build
-@with_parse_session  # each file is tree-sitter-parsed once per build, shared by all stages
+@profile_build  # times the whole publication: lock, stage, build, publish
 def build(
     repo: str,
     db: str,
@@ -671,7 +671,53 @@ def build(
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
 ) -> None:
-    """Build the complete code intelligence graph from a repository."""
+    """Build the complete code intelligence graph from a repository.
+
+    Each build writes a new revision under <db dir>/graphs/ and publishes it atomically
+    (<db dir>/CURRENT), so servers that have the graph open keep serving the previous
+    revision instead of blocking the build. One build runs at a time per state directory.
+    """
+    repo_path = Path(repo).resolve()
+    if not (repo_path / ".git").exists():
+        click.echo(f"Error: {repo_path} is not a git repository.", err=True)
+        sys.exit(1)
+
+    store = RevisionStore(Path(db).parent)
+    try:
+        with store.lock():
+            staging = store.stage(seed_from=store.input_dir())
+            try:
+                _build_into(
+                    repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
+                    exclude, exclude_file, config, no_language,
+                )
+                manifest = BuildManifest.load(staging)
+                revision = store.publish(staging, manifest.be_commit_sha if manifest else "")
+            except BaseException:
+                store.discard(staging)
+                raise
+            store.gc()
+    except BuildLocked as exc:
+        click.echo(f"Error: {exc}; try again when it finishes.", err=True)
+        sys.exit(3)
+    click.echo(f"Published revision {revision.rev}")
+
+
+@with_parse_session  # each file is tree-sitter-parsed once per build, shared by all stages
+def _build_into(
+    repo: str,
+    db: str,
+    verbose: bool,
+    enrich: bool,
+    full_enrichment: bool,
+    incremental: bool,
+    frontend: str,
+    exclude: tuple[str, ...] = (),
+    exclude_file: Path | None = None,
+    config: Path | None = None,
+    no_language: tuple[str, ...] = (),
+) -> None:
+    """Run the build pipeline into the directory of ``db`` (a staging revision)."""
     repo_path = Path(repo).resolve()
     if not (repo_path / ".git").exists():
         click.echo(f"Error: {repo_path} is not a git repository.", err=True)
@@ -1191,7 +1237,7 @@ def check(
         sys.exit(2)
 
     def _load(path: str) -> KnowledgeGraph:
-        pickle_path = Path(path).parent / "graph.pickle"
+        pickle_path = resolve_graph(path).parent / "graph.pickle"
         if not pickle_path.exists():
             click.echo(f"Error: {pickle_path} not found", err=True)
             sys.exit(2)
@@ -1208,7 +1254,7 @@ def check(
             out = subprocess.run(["git", "ls-files"], cwd=frontend, capture_output=True, text=True, check=True).stdout
             tracked |= {f"frontend/{p}" for p in out.splitlines()}
     violations = check_invariants(graph, baseline=base, tracked_files=tracked, tolerance=tolerance)
-    ghosts = search_ghosts(graph, Path(db).parent)
+    ghosts = search_ghosts(graph, resolve_graph(db).parent)
     if ghosts:
         violations.append(ghosts)
     if strict and base is not None:

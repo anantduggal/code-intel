@@ -64,6 +64,7 @@ from code_intel.mcp.tools.list_features import register_list_features_tool
 from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
+from code_intel.freshness.revisions import resolve_graph
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
@@ -649,6 +650,7 @@ def create_mcp_server(
     if verbose:
         logging.basicConfig(level=logging.DEBUG)
 
+    db_path = resolve_graph(db_path)  # a state dir's published revision (no-op for a resolved path)
     if adapter is None:
         adapter = KuzuAdapter(db_path)
         adapter.init_db(read_only=True)
