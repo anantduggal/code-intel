@@ -44,6 +44,32 @@ The confirmed list mixed both kinds, and the second kind did most of the damage:
    discounted under the rubric's own rule. Under that set, both tiers together are the arm the rubric matches.
    The planted, history and deletion oracles keep counting `dead_status: "dead"`, both tiers, as before.
 
+## Alternatives
+
+- **Call the second kind alive.** The published labels would agree, but the code is dead by reachability: by
+  code-intel's own definition and by the rubric's rule for references from dead code. The planted and history
+  oracles find real deletions among these symbols.
+- **One list, ranked by kind.** One headline count would still mix the kinds. An agent deleting from the top would
+  still reach chain members, and a consumer could not filter them out.
+- **A new `dead_status` value.** Every graph consumer (the pull-request report, other tools, the oracles) would have
+  to learn it: a contract change. `dead_detail` already carries the subtype.
+- **Fold each chain under the dead code that refers to it.** This reads better, but needs a nested output. The
+  evidence of each unreachable symbol already names its dead referrer.
+
+## Evidence
+
+- Tests: `code_intel/tests/test_dead_code_tiers.py`. Each kind lands in its tier; the tool lists Confirmed dead before
+  Unreachable; the two tiers share one limit; the hints count both.
+- skylos-groundtruth, DEV rounds only (`python -m eval.dead.groundtruth score --split dev`), definitions:
+  - published labels: the confirmed tier scores precision 0.71 (22/31), recall 0.96, F1 0.815; both tiers score
+    precision 0.22 (23/106), F1 0.357;
+  - secondary labels (references from dead code discounted): the confirmed tier alone has recall 0.31 (F1 0.431),
+    and both tiers score F1 0.780.
+
+  The published labels match the confirmed tier, and the rubric's rule matches both tiers, which is why both are
+  measured.
+- The planted, history and deletion oracles count `dead_status`, which this decision does not change.
+
 ## Consequences
 
 - Deleting the confirmed tier breaks nothing that is still in the code. After the deletion, a rerun promotes the

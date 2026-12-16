@@ -52,15 +52,22 @@ class _Base(NamedTuple):
     methods: frozenset[str] | None  # what the base defines; None: a third-party base, which cannot be listed
 
 
-def override_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
+def override_roots(
+    graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_path: Path, framework_classes: frozenset[str] = frozenset()
+) -> dict[str, str]:
     """Method id -> ``alive_override: ...`` reason, for each method that may override a method of a base class
-    defined outside the repository."""
+    defined outside the repository.
+
+    *framework_classes* are classes a framework plug-in claims (a Django model, a routed view). The plug-in knows
+    which of their methods the framework calls, so a third-party base does not keep all of them alive; a stdlib base's
+    real overrides still count."""
     classes = _Classes(graph, symbol_by_id, repo_path)
     roots: dict[str, str] = {}
     for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
         method = symbol_by_id.get(edge.target_id)
         if method is not None and method.kind == NodeKind.METHOD and edge.source_id in symbol_by_id:
-            reason = classes.override_reason(edge.source_id, method.name.rsplit(".", 1)[-1])
+            listed_only = edge.source_id in framework_classes
+            reason = classes.override_reason(edge.source_id, method.name.rsplit(".", 1)[-1], listed_only)
             if reason:
                 roots[edge.target_id] = reason
     return roots
@@ -82,12 +89,13 @@ class _Classes:
         self._bound: dict[str, dict[str, str]] = {}
         self._inherited: dict[str, list[_Base]] = {}
 
-    def override_reason(self, class_id: str, method: str) -> str | None:
-        """Why *method* of *class_id* may be called through a base class defined outside the repo; None if it cannot."""
+    def override_reason(self, class_id: str, method: str, listed_only: bool = False) -> str | None:
+        """Why *method* of *class_id* may be called through a base class defined outside the repo; None if it cannot.
+        With *listed_only*, only a base whose methods can be listed counts."""
         for base in self._inherited_bases(class_id):
-            if base.methods is None:
+            if base.methods is None and not listed_only:
                 return f"alive_override: may override a method of {base.expr} (defined outside the repo)"
-            if method in base.methods:
+            if base.methods is not None and method in base.methods:
                 return f"alive_override: overrides {base.expr}.{method}"
         return None
 
