@@ -18,6 +18,7 @@ dependencies = [
     "tree-sitter-typescript>=0.23",
     "tree-sitter-go>=0.23",
     "tree-sitter-java>=0.23",
+    "tree-sitter-rust>=0.23",
     # MCP server (mcp 2.x removed mcp.server.fastmcp; older 1.x releases fail to import with current pydantic)
     "mcp[cli]>=1.27,<2",
     "fastapi>=0.100",

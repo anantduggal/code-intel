@@ -1,0 +1,478 @@
+"""Rust plug-in: crates and the module tree, a definition matrix on a synthetic shop workspace, `check`, the
+grammar-missing path, incremental fallback, and the SCIP oracle's decoder and scorer."""
+
+from __future__ import annotations
+
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.constants import EdgeType, NodeKind
+from pipeline.languages.rust import RustPlugin, _args, _norm, discover_crates
+
+FILES = {
+    "Cargo.toml": """
+        [workspace]
+        members = ["crates/*"]
+
+        [workspace.dependencies]
+        shop-cart = { path = "crates/cart" }
+    """,
+    "crates/cart/Cargo.toml": """
+        [package]
+        name = "shop-cart"
+        version = "0.1.0"
+    """,
+    "crates/cart/src/lib.rs": """
+        //! Cart crate.
+        pub mod item;
+        mod pricing;
+        #[cfg(windows)]
+        mod win;
+
+        pub use item::Item;
+
+        /// A cart.
+        #[derive(Debug, Default)]
+        pub struct Cart {
+            pub items: Vec<Item>,
+            owner: Owner,
+        }
+
+        pub struct Owner {
+            pub name: String,
+        }
+
+        pub enum Status {
+            Open,
+            Closed,
+        }
+
+        pub trait Priced {
+            fn price(&self) -> u32;
+            fn discounted(&self) -> u32 {
+                self.price()
+            }
+        }
+
+        pub type Total = u32;
+        pub const MAX_ITEMS: usize = 100;
+        static GREETING: &str = "hi";
+
+        impl Cart {
+            pub const LIMIT: usize = 3;
+
+            pub fn new() -> Self {
+                Cart::default()
+            }
+
+            pub fn add(&mut self, sku: &str) {
+                self.items.push(Item { sku: sku.to_string() });
+            }
+
+            pub fn total(&self) -> Total {
+                self.items.iter().map(|i| i.price()).sum()
+            }
+        }
+
+        impl Priced for Cart {
+            fn price(&self) -> u32 {
+                self.total()
+            }
+        }
+
+        impl std::fmt::Display for Cart {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}", self.total())
+            }
+        }
+
+        impl From<u32> for Owner {
+            fn from(_n: u32) -> Self {
+                Owner { name: String::new() }
+            }
+        }
+
+        impl From<String> for Owner {
+            fn from(name: String) -> Self {
+                Owner { name }
+            }
+        }
+
+        #[cfg(unix)]
+        pub fn platform() -> &'static str {
+            "unix"
+        }
+
+        #[cfg(windows)]
+        pub fn platform() -> &'static str {
+            "windows"
+        }
+
+        macro_rules! shop_test {
+            ($name:ident, $body:expr) => {
+                #[test]
+                fn $name() {
+                    $body
+                }
+            };
+            (slow, $name:ident, $body:expr) => {
+                shop_test!($name, $body);
+            };
+        }
+
+        pub async fn checkout() {}
+
+        pub fn outer() -> u32 {
+            fn inner() -> u32 {
+                1
+            }
+            inner()
+        }
+
+        extern "C" {
+            fn c_hook(x: i32) -> i32;
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn adds() {
+                let mut c = Cart::new();
+                c.add("widget");
+            }
+
+            fn helper() {}
+
+            shop_test!(generated_case, assert!(GREETING.len() > 0));
+            shop_test!(slow, generated_slow, assert!(true));
+        }
+    """,
+    "crates/cart/src/item.rs": """
+        pub struct Item {
+            pub sku: String,
+        }
+
+        impl Item {
+            pub fn price(&self) -> u32 {
+                1
+            }
+        }
+    """,
+    "crates/cart/src/pricing/mod.rs": """
+        mod rules;
+
+        pub(crate) fn discount(n: u32) -> u32 {
+            n / 10
+        }
+    """,
+    "crates/cart/src/pricing/rules.rs": "pub fn apply() {}\n",
+    "crates/cart/src/win.rs": "pub fn only_windows() {}\n",
+    "crates/cart/src/stray.rs": "pub fn unreachable() {}\n",
+    "crates/orders/Cargo.toml": """
+        [package]
+        name = "shop-orders"
+        version = "0.1.0"
+
+        [dependencies]
+        shop-cart = { workspace = true }
+        widgets = { version = "1", package = "widget-kit" }
+
+        [[bin]]
+        name = "orders-cli"
+        path = "src/main.rs"
+    """,
+    "crates/orders/src/lib.rs": """
+        use shop_cart::{Cart, Priced};
+
+        mod a;
+        #[path = "nested/deep.rs"]
+        mod deep;
+
+        pub fn place(c: &mut Cart) -> u32 {
+            c.add("widget");
+            c.price()
+        }
+    """,
+    "crates/orders/src/a.rs": "mod b;\n\npub fn in_a() {}\n",
+    "crates/orders/src/a/b.rs": "pub fn in_b() {}\n",
+    "crates/orders/src/nested/deep.rs": "pub fn deep_fn() {}\n",
+    "crates/orders/src/main.rs": """
+        fn main() {
+            shop_orders::place(&mut shop_cart::Cart::new());
+        }
+    """,
+    "crates/orders/tests/flow.rs": """
+        #[test]
+        fn flow() {}
+    """,
+}
+
+
+def _repo(root: Path) -> Path:
+    repo = root / "shop"
+    for rel, src in FILES.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(src).lstrip())
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run([*g, "add", "-A"], cwd=repo, check=True)
+    subprocess.run([*g, "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    return repo
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory):
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    root = tmp_path_factory.mktemp("rust")
+    repo = _repo(root)
+    db = root / "out" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    return repo, db, load_graph(db.parent)
+
+
+def _node(g, node_id: str):
+    n = g.get_node(node_id)
+    assert n is not None, node_id
+    return n
+
+
+def test_definitions_kinds_and_qualified_names(built) -> None:
+    _repo_path, _db, g = built
+    lib = "crates/cart/src/lib.rs"
+    expect = {
+        f"{lib}:Cart:Class": "shop_cart::Cart",
+        f"{lib}:Owner:Class": "shop_cart::Owner",
+        f"{lib}:Status:Enum": "shop_cart::Status",
+        f"{lib}:Priced:Interface": "shop_cart::Priced",
+        f"{lib}:Total:TypeAlias": "shop_cart::Total",
+        f"{lib}:MAX_ITEMS:Constant": "shop_cart::MAX_ITEMS",
+        f"{lib}:GREETING:Constant": "shop_cart::GREETING",
+        f"{lib}:Cart.LIMIT:Constant": "shop_cart::Cart::LIMIT",
+        f"{lib}:Cart.new:Method": "shop_cart::Cart::new",
+        f"{lib}:Cart.add:Method": "shop_cart::Cart::add",
+        f"{lib}:<Cart as Priced>.price:Method": "shop_cart::<Cart as Priced>::price",
+        f"{lib}:<Cart as std.fmt.Display>.fmt:Method": "shop_cart::<Cart as std::fmt::Display>::fmt",
+        f"{lib}:<Owner as From<u32>>.from:Method": "shop_cart::<Owner as From<u32>>::from",
+        f"{lib}:<Owner as From<String>>.from:Method": "shop_cart::<Owner as From<String>>::from",
+        f"{lib}:Priced.price:Method": "shop_cart::Priced::price",
+        f"{lib}:Priced.discounted:Method": "shop_cart::Priced::discounted",
+        f"{lib}:shop_test!:Function": "shop_cart::shop_test!",
+        f"{lib}:checkout:Function": "shop_cart::checkout",
+        f"{lib}:outer.inner:Function": "shop_cart::outer::inner",
+        f"{lib}:c_hook:Function": "shop_cart::c_hook",
+        f"{lib}:tests.adds:Function": "shop_cart::tests::adds",
+        f"{lib}:tests.helper:Function": "shop_cart::tests::helper",
+        "crates/cart/src/item.rs:Item.price:Method": "shop_cart::item::Item::price",
+        "crates/cart/src/pricing/mod.rs:discount:Function": "shop_cart::pricing::discount",
+        "crates/cart/src/pricing/rules.rs:apply:Function": "shop_cart::pricing::rules::apply",
+        "crates/orders/src/lib.rs:place:Function": "shop_orders::place",
+        "crates/orders/src/a.rs:in_a:Function": "shop_orders::a::in_a",
+        "crates/orders/src/a/b.rs:in_b:Function": "shop_orders::a::b::in_b",  # non-mod-rs child directory
+        "crates/orders/src/nested/deep.rs:deep_fn:Function": "shop_orders::deep::deep_fn",  # #[path]
+        "crates/orders/src/main.rs:main:Function": "orders_cli::main",  # [[bin]] crate name
+        "crates/orders/tests/flow.rs:flow:Function": "flow::flow",  # integration test crate
+    }
+    for node_id, qual in expect.items():
+        assert _node(g, node_id).qualified_name == qual, node_id
+    add = _node(g, f"{lib}:Cart.add:Method")
+    first = textwrap.dedent(FILES[lib]).lstrip().splitlines().index("    pub fn add(&mut self, sku: &str) {") + 1
+    assert (add.start_line, add.end_line) == (first, first + 2)
+    assert add.metadata["language"] == "rust" and add.metadata["exported"] and not add.metadata["associated"]
+    assert _node(g, f"{lib}:Cart.new:Method").metadata["associated"]
+    assert _node(g, f"{lib}:checkout:Function").is_async
+    assert _node(g, f"{lib}:c_hook:Function").metadata["extern"]
+    assert _node(g, f"{lib}:outer.inner:Function").metadata["local"]
+    assert _node(g, f"{lib}:shop_test!:Function").metadata["macro"]
+    assert not _node(g, f"{lib}:Priced.price:Method").metadata["has_body"]
+    assert _node(g, f"{lib}:Priced.discounted:Method").metadata["has_body"]
+    assert _node(g, f"{lib}:<Cart as Priced>.price:Method").metadata["trait"] == "Priced"
+
+
+def test_docs_attributes_cfg_and_twins(built) -> None:
+    _repo_path, _db, g = built
+    lib = "crates/cart/src/lib.rs"
+    cart = _node(g, f"{lib}:Cart:Class")
+    assert cart.docstring == "A cart." and cart.decorators == ["derive(Debug, Default)"]
+    unix = _node(g, f"{lib}:platform:Function")
+    twins = [n for n in g.iter_nodes() if n.id.startswith(f"{lib}:platform#")]
+    assert unix.metadata["cfg"] == ["cfg(unix)"] and len(twins) == 1 and twins[0].metadata["cfg"] == ["cfg(windows)"]
+    assert _node(g, "crates/cart/src/win.rs:only_windows:Function").metadata["cfg"] == ["cfg(windows)"]  # from `mod`
+    assert _node(g, f"{lib}:tests.adds:Function").is_test
+    assert _node(g, f"{lib}:tests.helper:Function").is_test  # inside #[cfg(test)] mod tests
+    assert _node(g, "crates/orders/tests/flow.rs:flow:Function").is_test
+    assert not _node(g, f"{lib}:Cart.add:Method").is_test
+
+
+def test_macro_generated_functions(built) -> None:
+    _repo_path, _db, g = built
+    lib = "crates/cart/src/lib.rs"
+    gen = _node(g, f"{lib}:tests.generated_case:Function")
+    assert gen.is_test and gen.metadata["macro_generated"] == "shop_test"
+    slow = _node(g, f"{lib}:tests.generated_slow:Function")  # the rule with a literal first token names arg 1
+    assert slow.metadata["macro_generated"] == "shop_test"
+    assert not any(n.name == "slow" for n in g.iter_nodes() if n.kind == NodeKind.FUNCTION)
+
+
+def test_defines_edges(built) -> None:
+    _repo_path, _db, g = built
+    lib = "crates/cart/src/lib.rs"
+    defines = {(e.source_id, e.target_id) for e in g.iter_edges() if e.type == EdgeType.DEFINES}
+    for pair in (
+        (f"{lib}:lib.rs:File", f"{lib}:Cart:Class"),
+        (f"{lib}:Cart:Class", f"{lib}:Cart.add:Method"),
+        (f"{lib}:Cart:Class", f"{lib}:<Cart as Priced>.price:Method"),
+        (f"{lib}:Cart:Class", f"{lib}:Cart.LIMIT:Constant"),
+        (f"{lib}:Priced:Interface", f"{lib}:Priced.discounted:Method"),
+        ("crates/cart/src/item.rs:Item:Class", "crates/cart/src/item.rs:Item.price:Method"),
+        (f"{lib}:outer:Function", f"{lib}:outer.inner:Function"),
+    ):
+        assert pair in defines, pair
+
+
+def test_orphan_file_keeps_a_path_module(built) -> None:
+    _repo_path, _db, g = built
+    n = _node(g, "crates/cart/src/stray.rs:unreachable:Function")
+    assert n.qualified_name == "shop_cart::stray::unreachable" and n.metadata["orphan"]
+
+
+def test_check_passes(built) -> None:
+    _repo_path, db, _g = built
+    res = CliRunner().invoke(cli, ["check", "--db", str(db)])
+    assert res.exit_code == 0, res.output
+
+
+def test_grammar_missing_build_skips_rust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from code_intel.graph_diff import load_graph
+
+    monkeypatch.setattr(RustPlugin, "available", lambda self: False)
+    repo = _repo(tmp_path)
+    db = tmp_path / "o" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--verbose"])
+    assert res.exit_code == 0, res.output
+    assert "Language rust skipped" in res.output
+    g = load_graph(db.parent)
+    assert not any((n.metadata or {}).get("language") == "rust" for n in g.iter_nodes())
+    assert "crates/cart/Cargo.toml:Cargo.toml:File" in g.node_ids()  # the rest of the repository is built
+
+
+def test_no_language_rust_and_incremental_falls_back_on_rust_changes(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    repo = _repo(tmp_path)
+    db = tmp_path / "o" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--no-language", "rust"])
+    assert res.exit_code == 0
+    assert not any(n.kind == NodeKind.FUNCTION for n in load_graph(db.parent).iter_nodes())
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    (repo / "crates/cart/src/pricing/rules.rs").write_text("pub fn apply() {}\n\npub fn markup() {}\n")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                    "commit", "-qam", "markup"], cwd=repo, check=True)
+    res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--incremental", "--verbose"])
+    assert res.exit_code == 0, res.output
+    assert "without incremental support" in res.output
+    assert "crates/cart/src/pricing/rules.rs:markup:Function" in load_graph(db.parent).node_ids()
+
+
+def test_discover_crates() -> None:
+    manifests = {
+        "": {"workspace": {"members": ["crates/*"], "dependencies": {"core-x": {"path": "x", "package": "real-core"}}},
+             "package": {"name": "tool"}, "bin": [{"name": "tl", "path": "cli/main.rs"}]},
+        "crates/lib-a": {"package": {"name": "lib-a"}, "lib": {"name": "liba"},
+                         "dependencies": {"core-x": {"workspace": True}, "serde": "1"},
+                         "dev-dependencies": {"renamed": {"package": "orig", "version": "1"}}},
+    }
+    files = {"cli/main.rs", "build.rs", "crates/lib-a/src/lib.rs", "crates/lib-a/src/bin/extra.rs",
+             "crates/lib-a/src/bin/multi/main.rs", "crates/lib-a/tests/it.rs", "crates/lib-a/examples/demo.rs",
+             "crates/lib-a/benches/speed.rs", "crates/lib-a/src/main.rs"}
+    crates = {(c.name, c.kind, c.root) for c in discover_crates(manifests, files)}
+    assert crates == {
+        ("tl", "bin", "cli/main.rs"), ("build_script_build", "build", "build.rs"),
+        ("liba", "lib", "crates/lib-a/src/lib.rs"), ("lib_a", "bin", "crates/lib-a/src/main.rs"),
+        ("extra", "bin", "crates/lib-a/src/bin/extra.rs"), ("multi", "bin", "crates/lib-a/src/bin/multi/main.rs"),
+        ("it", "test", "crates/lib-a/tests/it.rs"), ("demo", "example", "crates/lib-a/examples/demo.rs"),
+        ("speed", "bench", "crates/lib-a/benches/speed.rs"),
+    }
+    by_name = {c.name: c for c in discover_crates(manifests, files)}
+    assert by_name["liba"].deps == {"core_x": "real-core", "serde": "serde", "renamed": "orig"}
+    assert by_name["extra"].deps["liba"] == "lib-a"  # a package's bins see its lib
+
+
+def test_owns_norm_and_args() -> None:
+    p = RustPlugin()
+    assert p.owns("src/lib.rs") and p.owns("crates/a/src/vendor/x.rs")
+    assert not any(p.owns(x) for x in ("target/debug/build/x.rs", "vendor/serde/src/lib.rs", "src/lib.py"))
+    assert _norm("From < io :: Error >") == "From<io.Error>"
+    assert _args('err1, "[", r#"]("#, \'[\', |a: u8, b: u8| a + b,') == ['err1', '"["', 'r#"]("#', "'['", "|a: u8",
+                                                                      "b: u8| a + b"]
+
+
+# -- SCIP oracle ---------------------------------------------------------------------------------------------------
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _field(num: int, value) -> bytes:
+    if isinstance(value, int):
+        return _varint(num << 3) + _varint(value)
+    if isinstance(value, str):
+        value = value.encode()
+    return _varint(num << 3 | 2) + _varint(len(value)) + value
+
+
+def _packed(num: int, ints: list[int]) -> bytes:
+    return _field(num, b"".join(_varint(i) for i in ints))
+
+
+def _occ(rng, symbol, roles=0, enclosing=None) -> bytes:
+    body = _packed(1, rng) + _field(2, symbol) + (_field(3, roles) if roles else b"")
+    return body + (_packed(7, enclosing) if enclosing else b"")
+
+
+def test_scip_oracle_decodes_and_scores(tmp_path: Path, built) -> None:
+    from eval.scip_oracle import build_truth, descriptor_class, descriptor_name, load_index, main
+
+    assert descriptor_class("rust-analyzer cargo x 0.1 lib/impl#[Cart][Priced]price().") == "method"
+    assert descriptor_name("rust-analyzer cargo x 0.1 lib/impl#[Cart][Priced]price().") == "price"
+    assert descriptor_name("rust-analyzer cargo x 0.1 lib/Cart#") == "Cart" and descriptor_class("a b c d m/") == "namespace"
+    assert descriptor_class("rust-analyzer cargo x 0.1 shop_test!") == "macro"
+    repo_path, db, _g = built
+    pre = "rust-analyzer cargo shop-orders 0.1.0 "
+    place, cart_add = pre + "place().", "rust-analyzer cargo shop-cart 0.1.0 impl#[Cart]add()."
+    orders = (_field(1, "crates/orders/src/lib.rs") + _field(4, "rust")
+              + _field(2, _occ([6, 7, 12], place, roles=1, enclosing=[6, 0, 9, 1]))
+              + _field(2, _occ([7, 6, 9], cart_add))
+              + _field(2, _occ([0, 15, 19], "rust-analyzer cargo shop-cart 0.1.0 Cart#"))
+              + _field(3, _field(1, place) + _field(5, 17) + _field(6, "place")))
+    cart = (_field(1, "crates/cart/src/lib.rs")
+            + _field(2, _occ([60, 11, 14], cart_add, roles=1, enclosing=[60, 4, 62, 5]))
+            + _field(2, _occ([10, 11, 15], "rust-analyzer cargo shop-cart 0.1.0 Cart#", roles=1, enclosing=[8, 0, 13, 1])))
+    meta = _field(1, _field(2, _field(1, "rust-analyzer") + _field(2, "test")))
+    index = tmp_path / "index.scip"
+    index.write_bytes(meta + _field(2, orders) + _field(2, cart))
+    idx = load_index(index)
+    assert idx.tool == "rust-analyzer" and [d.path for d in idx.documents] == ["crates/orders/src/lib.rs",
+                                                                              "crates/cart/src/lib.rs"]
+    truth = build_truth(idx, repo_path)
+    assert truth.calls == {(place, cart_add)}
+    assert truth.imports == {("crates/orders/src/lib.rs", "crates/cart/src/lib.rs")}
+    assert main(["--index", str(index), "--repo", str(repo_path), "--graph", str(db.parent)]) == 0

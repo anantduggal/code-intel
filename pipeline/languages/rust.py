@@ -1,0 +1,808 @@
+"""Rust: crates from Cargo manifests, the module tree from ``mod`` declarations, definitions from tree-sitter-rust.
+
+Crates: every tracked ``Cargo.toml`` with a ``[package]`` gives its lib (``[lib]`` or ``src/lib.rs``), bins
+(``src/main.rs``, ``src/bin/*``, ``[[bin]]``), and its tests/, examples/, benches/ and build script as crate roots.
+Files are placed in the module tree by following ``mod x;`` from each root (``x.rs`` / ``x/mod.rs``, non-mod-rs
+directories, ``#[path]``); a file no root reaches keeps a module path guessed from its location (metadata
+``orphan``).
+
+Graph model (ids follow the ``{path}:{symbol}:{kind}`` shape; in-file nesting is written with dots):
+
+  Function   ``{path}:{name}:Function``; in an inline ``mod m {}`` ``{path}:m.{name}:Function``; a fn nested in a fn
+             body ``{path}:{outer}.{name}:Function``; ``macro_rules!`` ``{path}:{name}!:Function`` (metadata macro)
+  Method     ``{path}:{Type}.{name}:Method`` for ``impl Type``, ``{path}:<{Type} as {Trait}>.{name}:Method`` for
+             ``impl Trait for Type``, ``{path}:{Trait}.{name}:Method`` for a trait's own (default or required)
+             methods. DEFINES comes from the type or trait node when it is found in the crate.
+  Class      struct, union;  Enum  enum;  Interface  trait;  TypeAlias  type;  Constant  const, static (associated
+             consts of an impl: ``{Type}.{name}``)
+
+Qualified names are Rust paths, ``{crate}::{module}::{item}`` (``{crate}::{module}::<{Type} as {Trait}>::{name}``
+for trait-impl methods), so the symbol table's bare name is the item name. A second definition with the same id in
+one file (``#[cfg(unix)]`` / ``#[cfg(windows)]`` twins) gets a ``#<line>`` suffix.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import tomllib
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.models import Edge, Node
+from pipeline.languages.base import BaseLanguagePlugin
+from pipeline.languages.engine import Grammar, LanguageSpec, text
+
+logger = logging.getLogger(__name__)
+
+SPEC = LanguageSpec(
+    id="rust",
+    extensions=frozenset({".rs"}),
+    grammar_module="tree_sitter_rust",
+    queries=(),
+    default_excludes=("target/", "vendor/"),
+)
+
+_TEST_ATTRS = re.compile(r"^(?:[\w:]+::)?(?:test|bench|rstest|test_case|quickcheck)\b")
+_SOURCE_CAP = 4000
+
+# item node type -> (NodeKind, internal kind)
+_TYPE_ITEMS = {
+    "struct_item": (NodeKind.CLASS, "struct"),
+    "union_item": (NodeKind.CLASS, "union"),
+    "enum_item": (NodeKind.ENUM, "enum"),
+    "trait_item": (NodeKind.INTERFACE, "trait"),
+    "type_item": (NodeKind.TYPE_ALIAS, "alias"),
+}
+_ITEM_TYPES = frozenset({
+    "function_item", "function_signature_item", "struct_item", "union_item", "enum_item", "trait_item", "type_item",
+    "const_item", "static_item", "macro_definition", "mod_item", "impl_item", "foreign_mod_item", "use_declaration",
+    "extern_crate_declaration",
+})
+
+
+# -- crates and modules --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Crate:
+    name: str  # the name paths use: lib name, bin name ('-' -> '_')
+    package: str
+    kind: str  # lib | bin | test | example | bench | build
+    root: str  # graph path of the crate root file
+    manifest_dir: str  # graph path of the package directory ("" at the repository root)
+    deps: dict[str, str] = field(default_factory=dict)  # extern name -> package name
+
+
+@dataclass
+class Module:
+    crate: Crate
+    path: tuple[str, ...]  # segments below the crate root
+    file: str  # graph path of the file holding the module (its own file, or the file of an inline block)
+    parent: Module | None = None
+    children: dict[str, Module] = field(default_factory=dict)
+    inline: bool = False
+    items: dict[str, list[Item]] = field(default_factory=lambda: defaultdict(list))
+    cfg: tuple[str, ...] = ()  # cfg(...) gates on the `mod` declarations that lead here
+
+    @property
+    def qual(self) -> str:
+        return "::".join((self.crate.name, *self.path))
+
+
+@dataclass
+class Item:
+    name: str
+    kind: str  # fn | struct | union | enum | trait | alias | const | static | macro | method | assoc_const
+    node_id: str
+    module: Module
+    owner: str | None = None  # self type (impl members) or trait name (trait members)
+    trait: str | None = None  # trait name, for members of `impl Trait for Type`
+
+
+@dataclass
+class RustFile:
+    path: str  # graph path
+    abs_path: Path
+    rel: str  # repository-relative path
+    module: Module | None = None
+    mod_rs: bool = True
+    orphan: bool = False
+    is_test: bool = False
+
+
+def _norm(s: str) -> str:
+    """Type/trait text for an id: whitespace collapsed, '::' written as '.' (ids are split on ':')."""
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s*::\s*", ".", s)
+    return re.sub(r"\s*([<>(),&\[\];])\s*", r"\1", s).replace(":", ".")
+
+
+def _crate_ident(name: str) -> str:
+    return name.replace("-", "_")
+
+
+def _dep_table(table: dict, workspace_deps: dict) -> dict[str, str]:
+    out = {}
+    for key, spec in (table or {}).items():
+        pkg = key
+        if isinstance(spec, dict):
+            if spec.get("workspace") and isinstance(workspace_deps.get(key), dict):
+                pkg = workspace_deps[key].get("package", key)
+            pkg = spec.get("package", pkg)
+        out[_crate_ident(key)] = pkg
+    return out
+
+
+def discover_crates(manifests: dict[str, dict], files: set[str]) -> list[Crate]:
+    """Crates of every package manifest (``{manifest dir: parsed Cargo.toml}``), roots that exist in ``files``.
+
+    Order: lib, bins, build script, tests, examples, benches; packages in path order. A file reachable from two
+    crates keeps the first.
+    """
+    workspace_deps: dict = {}
+    for data in manifests.values():
+        ws = data.get("workspace")
+        if isinstance(ws, dict) and isinstance(ws.get("dependencies"), dict):
+            workspace_deps.update(ws["dependencies"])
+    crates: list[Crate] = []
+    for mdir in sorted(manifests):
+        data = manifests[mdir]
+        pkg = data.get("package")
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+            continue
+        pname = pkg["name"]
+        prefix = f"{mdir}/" if mdir else ""
+        deps: dict[str, str] = {}
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            deps.update(_dep_table(data.get(section), workspace_deps))
+        for target in (data.get("target") or {}).values():
+            if isinstance(target, dict):
+                for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    deps.update(_dep_table(target.get(section), workspace_deps))
+
+        def add(name: str, kind: str, rel_root: str) -> None:
+            root = _normpath(prefix + rel_root)
+            if root in files and not any(c.root == root for c in crates):
+                crates.append(Crate(_crate_ident(name), pname, kind, root, mdir, dict(deps)))
+
+        lib = data.get("lib") if isinstance(data.get("lib"), dict) else {}
+        lib_name = lib.get("name", pname)
+        add(lib_name, "lib", lib.get("path", "src/lib.rs"))
+        lib_crate = next((c for c in crates if c.package == pname and c.kind == "lib"), None)
+        if lib_crate is not None:
+            deps[lib_crate.name] = pname  # bins, tests, examples and benches see their own package's lib
+        for b in data.get("bin") or []:
+            if isinstance(b, dict) and b.get("name"):
+                add(b["name"], "bin", b.get("path") or f"src/bin/{b['name']}.rs")
+                add(b["name"], "bin", f"src/bin/{b['name']}/main.rs")
+        add(pname, "bin", "src/main.rs")
+        build = pkg.get("build")
+        add("build_script_build", "build", build if isinstance(build, str) else "build.rs")
+        for section, kind, folder in (("test", "test", "tests"), ("example", "example", "examples"),
+                                      ("bench", "bench", "benches")):
+            for t in data.get(section) or []:
+                if isinstance(t, dict) and t.get("name"):
+                    add(t["name"], kind, t.get("path") or f"{folder}/{t['name']}.rs")
+        auto_bins = sorted(f for f in files if f.startswith(prefix + "src/bin/"))
+        for f in auto_bins:
+            rest = f[len(prefix + "src/bin/"):]
+            if rest.endswith(".rs") and "/" not in rest:
+                add(rest[:-3], "bin", f"src/bin/{rest}")
+            elif rest.count("/") == 1 and rest.endswith("/main.rs"):
+                add(rest.split("/")[0], "bin", f"src/bin/{rest}")
+        for kind, folder in (("test", "tests"), ("example", "examples"), ("bench", "benches")):
+            for f in sorted(x for x in files if x.startswith(f"{prefix}{folder}/")):
+                rest = f[len(f"{prefix}{folder}/"):]
+                if rest.endswith(".rs") and "/" not in rest:
+                    add(rest[:-3], kind, f"{folder}/{rest}")
+                elif rest.count("/") == 1 and rest.endswith("/main.rs"):
+                    add(rest.split("/")[0], kind, f"{folder}/{rest}")
+    return crates
+
+
+# -- the plug-in ---------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class _RepoState:
+    files: dict[str, RustFile] = field(default_factory=dict)  # graph path -> file
+    crates: list[Crate] = field(default_factory=list)
+    modules: dict[str, Module] = field(default_factory=dict)  # graph path of a module's own file -> module
+    items: dict[str, Item] = field(default_factory=dict)  # node id -> item
+    impl_links: list[tuple[str, Module, str]] = field(default_factory=list)  # (method id, impl module, self type)
+    fn_macros: dict[str, list[tuple[str, list, bool]]] = field(default_factory=dict)  # name -> (crate root, rules, test)
+
+
+class RustPlugin(BaseLanguagePlugin):
+    id = "rust"
+    display_name = "Rust"
+    extensions = SPEC.extensions
+    maturity = "L1"
+    grammar_module = SPEC.grammar_module
+
+    def __init__(self) -> None:
+        self._grammar = Grammar(SPEC)
+        self._repos: dict[str, _RepoState] = {}
+
+    def owns(self, rel_path: str) -> bool:
+        p = PurePosixPath(rel_path)
+        if p.suffix != ".rs":
+            return False
+        return not (p.parts[0] in ("target", "vendor") if len(p.parts) > 1 else False)
+
+    def state(self, ctx) -> _RepoState:
+        return self._repos.setdefault(f"{ctx.name}\0{ctx.root}", _RepoState())
+
+    # -- parse ---------------------------------------------------------------------------------------------------
+    def parse(self, graph, symtab, ctx):
+        st = self.state(ctx)
+        mount = ctx.mount
+        file_nodes = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE
+                      and n.file_path.startswith(mount)}
+        rs = sorted(p for p in file_nodes if self.owns(p[len(mount):]))
+        if not rs:
+            return graph
+        ctx.log(f"Parsing {len(rs)} Rust files...")
+        rel_files = {p[len(mount):] for p in file_nodes}
+        manifests: dict[str, dict] = {}
+        for rel in sorted(r for r in rel_files if r == "Cargo.toml" or r.endswith("/Cargo.toml")):
+            if rel.split("/")[0] in ("target", "vendor") and "/" in rel:
+                continue
+            try:
+                manifests[str(PurePosixPath(rel).parent) if "/" in rel else ""] = tomllib.loads(
+                    (ctx.root / rel).read_text(errors="replace"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                ctx.log(f"Skipping unreadable manifest {rel}: {exc}")
+        crates = discover_crates(manifests, {p[len(mount):] for p in rs})
+        for c in crates:
+            c.root = mount + c.root
+        st.crates = crates
+        sources: dict[str, bytes] = {}
+        trees = {}
+        for path in rs:
+            rel = path[len(mount):]
+            try:
+                sources[path] = (ctx.root / rel).read_bytes()
+            except OSError:
+                continue
+            trees[path] = self._grammar.parse(sources[path])
+            st.files[path] = RustFile(path, ctx.root / rel, rel)
+        self._place_files(st, trees, sources, mount)
+        self._collect_fn_macros(st, trees, sources)
+        for path in sorted(st.files):
+            rf = st.files[path]
+            self._emit_file(graph, symtab, st, rf, file_nodes[path], trees[path].root_node, sources[path])
+        self._link_impls(graph, st)
+        orphans = sum(1 for f in st.files.values() if f.orphan)
+        ctx.log(f"Parsed {len(st.files)} Rust files: {len(crates)} crates, {len(st.items)} definitions"
+                + (f", {orphans} files outside every crate's module tree" if orphans else ""))
+        return graph
+
+    # module tree ------------------------------------------------------------------------------------------------
+    def _place_files(self, st: _RepoState, trees, sources, mount: str) -> None:
+        for crate in st.crates:
+            rf = st.files.get(crate.root)
+            if rf is None or rf.module is not None:
+                continue
+            root = Module(crate, (), crate.root)
+            rf.module, rf.mod_rs, rf.is_test = root, True, crate.kind in ("test", "bench")
+            st.modules[crate.root] = root
+            queue = [rf]
+            while queue:
+                cur = queue.pop(0)
+                for name, path_attr, inline, cfg_test, cfgs in self._mod_decls(trees[cur.path].root_node,
+                                                                               sources[cur.path]):
+                    child = self._child_file(st, cur, name, path_attr, inline)
+                    if child is None or child.module is not None:
+                        continue
+                    parent = self._inline_module(cur.module, inline)
+                    mod = Module(crate, (*parent.path, name), child.path, parent, cfg=(*parent.cfg, *cfgs))
+                    parent.children[name] = mod
+                    child.module = mod
+                    child.mod_rs = path_attr is not None or child.path.endswith("/mod.rs")
+                    child.is_test = cur.is_test or cfg_test
+                    st.modules[child.path] = mod
+                    queue.append(child)
+        for rf in st.files.values():  # orphans: nearest package, path-derived module
+            if rf.module is not None:
+                continue
+            rf.orphan = True
+            pkg = max((c for c in st.crates if rf.path.startswith(mount + c.manifest_dir + "/" if c.manifest_dir else mount)),
+                      key=lambda c: (len(c.manifest_dir), c.kind == "lib"), default=None)
+            crate = pkg or Crate(_crate_ident(PurePosixPath(rf.rel).parts[0]) if "/" in rf.rel else "crate", "", "lib",
+                                 rf.path, "")
+            rel = rf.rel[len(crate.manifest_dir) + 1:] if crate.manifest_dir else rf.rel
+            parts = list(PurePosixPath(rel).with_suffix("").parts)
+            if parts and parts[0] in ("src", "tests", "examples", "benches"):
+                rf.is_test = parts[0] in ("tests", "benches")
+                parts = parts[1:]
+            if parts and parts[-1] in ("mod", "lib", "main"):
+                parts = parts[:-1]
+            rf.module = Module(crate, tuple(_crate_ident(p) for p in parts), rf.path)
+            rf.mod_rs = rf.path.endswith(("/mod.rs", "/lib.rs", "/main.rs")) or rf.path in ("mod.rs", "lib.rs", "main.rs")
+            st.modules[rf.path] = rf.module
+
+    def _mod_decls(self, root, source: bytes) -> list[tuple[str, str | None, tuple[str, ...], bool, tuple[str, ...]]]:
+        """``mod x;`` declarations of a file: (name, #[path] value, enclosing inline modules, under cfg(test), cfgs)."""
+        out = []
+
+        def scan(container, inline: tuple[str, ...], cfg_test: bool, cfgs: tuple[str, ...] = ()) -> None:
+            attrs: list[str] = []
+            for child in container.named_children:
+                if child.type == "attribute_item":
+                    attrs.append(text(child, source))
+                    continue
+                if child.type == "mod_item":
+                    name_node = child.child_by_field_name("name")
+                    if name_node is not None:
+                        name = text(name_node, source)
+                        test = cfg_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in attrs)
+                        path_attr = next((m.group(1) for a in attrs
+                                          if (m := re.search(r'#\[\s*path\s*=\s*"([^"]+)"', a))), None)
+                        gates = (*cfgs, *(m.group(1) for a in attrs if (m := re.match(r"#\[\s*(cfg\s*\(.*\))\s*\]$", a, re.S))))
+                        body = child.child_by_field_name("body")
+                        if body is None:
+                            out.append((name, path_attr, inline, test, gates))
+                        else:
+                            scan(body, (*inline, name), test, gates)
+                if child.type not in ("line_comment", "block_comment"):
+                    attrs = []
+
+        scan(root, (), False)
+        return out
+
+    def _collect_fn_macros(self, st: _RepoState, trees, sources) -> None:
+        """``macro_rules!`` whose rule expands to ``fn $x`` with ``$x:ident`` as one comma-separated argument."""
+        defs = []
+        for path, tree in trees.items():
+            rf = st.files.get(path)
+            if rf is None or rf.module is None:
+                continue
+            src = sources[path]
+            stack = [tree.root_node]
+            while stack:
+                n = stack.pop()
+                if n.type == "macro_definition":
+                    defs.append((n, src, rf.module.crate.root))
+                    continue
+                if n.type in ("source_file", "declaration_list", "mod_item"):
+                    stack.extend(n.named_children)
+        generators: set[str] = set()
+        for _round in range(4):  # a macro that forwards to a generator generates too
+            found_any = False
+            for n, src, crate_root in defs:
+                name_node = n.child_by_field_name("name")
+                if name_node is None or text(name_node, src) in generators:
+                    continue
+                if _fn_template(n, src, frozenset(generators)) is not None:
+                    generators.add(text(name_node, src))
+                    found_any = True
+            if not found_any:
+                break
+        for n, src, crate_root in defs:
+            name_node = n.child_by_field_name("name")
+            found = _fn_template(n, src, frozenset(generators)) if name_node is not None else None
+            if found is not None:
+                st.fn_macros.setdefault(text(name_node, src), []).append((crate_root, *found))
+
+    def _child_file(self, st: _RepoState, cur: RustFile, name: str, path_attr: str | None,
+                    inline: tuple[str, ...]) -> RustFile | None:
+        here = PurePosixPath(cur.path).parent
+        if path_attr is not None:
+            base = here if not inline else (here if cur.mod_rs else here / PurePosixPath(cur.path).stem).joinpath(*inline)
+            cands = [str(base / path_attr)]
+        else:
+            base = here if cur.mod_rs else here / PurePosixPath(cur.path).stem
+            base = base.joinpath(*inline) if inline else base
+            cands = [str(base / f"{name}.rs"), str(base / name / "mod.rs")]
+        for c in cands:
+            c = _normpath(c)
+            if c in st.files:
+                return st.files[c]
+        return None
+
+    def _inline_module(self, module: Module, inline: tuple[str, ...]) -> Module:
+        for name in inline:
+            nxt = module.children.get(name)
+            if nxt is None:
+                nxt = Module(module.crate, (*module.path, name), module.file, module, inline=True)
+                module.children[name] = nxt
+            module = nxt
+        return module
+
+    # definitions ------------------------------------------------------------------------------------------------
+    def _emit_file(self, graph, symtab, st: _RepoState, rf: RustFile, fnode: Node, root, source: bytes) -> None:
+        emitter = _Emitter(self, graph, symtab, st, rf, fnode, source)
+        emitter.file_cfg = [m.group(1) for c in root.named_children if c.type == "inner_attribute_item"
+                            if (m := re.match(r"#!\[\s*(cfg\s*\(.*\))\s*\]$", text(c, source), re.S))]
+        emitter.items(root, rf.module, prefix="", parent_id=fnode.id, is_test=rf.is_test)
+
+    def _link_impls(self, graph, st: _RepoState) -> None:
+        """DEFINES from the impl's self type when the crate defines it (same module first), else from the file."""
+        by_crate: dict[str, dict[str, list[Item]]] = defaultdict(lambda: defaultdict(list))
+        for item in st.items.values():
+            if item.kind in ("struct", "union", "enum", "trait", "alias"):
+                by_crate[item.module.crate.root][item.name].append(item)
+        for method_id, module, self_type in st.impl_links:
+            name = self_type.split("<", 1)[0].rsplit(".", 1)[-1]
+            cands = by_crate[module.crate.root].get(name, [])
+            same = [c for c in cands if c.module is module]
+            pick = same[0] if same else (cands[0] if len(cands) == 1 else None)
+            node = graph.get_node(method_id)
+            parent = pick.node_id if pick is not None else f"{node.file_path}:{node.file_path.rsplit('/', 1)[-1]}:File"
+            graph.add_edge(Edge(source_id=parent, target_id=method_id, type=EdgeType.DEFINES))
+
+
+def _normpath(p: str) -> str:
+    parts: list[str] = []
+    for part in p.split("/"):
+        if part == "..":
+            if parts:
+                parts.pop()
+        elif part not in (".", ""):
+            parts.append(part)
+    return "/".join(parts)
+
+
+_LITERAL = re.compile(r'b?r(#*)"(?:.|\n)*?"\1|b?"(?:\\.|[^"\\])*"|b?\'(?:\\.|[^\\\'])\'')
+
+
+def _split_top(s: str) -> list[tuple[int, str]]:
+    """Split on top-level commas, skipping string and char literals: [(offset, part)]."""
+    out, depth, start, i = [], 0, 0, 0
+    while i < len(s):
+        ch = s[i]
+        if ch in "\"'rb":
+            m = _LITERAL.match(s, i)
+            if m and (ch != "r" and ch != "b" or i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+                i = m.end()
+                continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append((start, s[start:i]))
+            start = i + 1
+        i += 1
+    out.append((start, s[start:]))
+    return out
+
+
+def _args(s: str) -> list[str]:
+    parts = [p.strip() for _off, p in _split_top(s)]
+    while parts and not parts[-1]:  # trailing comma
+        parts.pop()
+    return parts
+
+
+def _fn_template(mdef, source: bytes, generators: frozenset[str] = frozenset()
+                 ) -> tuple[list[tuple[list[str], int | None]], bool] | None:
+    """For a macro some rule of which expands to ``fn $x``: every rule as (matcher arguments, index of its first
+    ``$v:ident`` argument), and whether it generates a #[test]. A rule that forwards to another rule of the same macro
+    (``(not, $name:ident, ..) => { m!($name, .., false) }``) names the function by its first ident argument too."""
+    rules: list[tuple[list[str], int | None]] = []
+    generates, test = False, False
+    for rule in mdef.named_children:
+        if rule.type != "macro_rule":
+            continue
+        left, right = rule.child_by_field_name("left"), rule.child_by_field_name("right")
+        if left is None or right is None:
+            continue
+        rt = text(right, source)
+        forwards = any(m.group(1) in generators for m in re.finditer(r"\b(\w+)\s*!", rt))
+        if re.search(r"\bfn\s+\$\w+", rt) or forwards:
+            generates = True
+            test = test or bool(re.search(r"#\s*\[\s*(?:[\w:]+::)?test\b", rt)) or forwards
+        parts = _args(text(left, source)[1:-1])
+        idx = next((i for i, part in enumerate(parts) if re.match(r"\$\w+\s*:\s*ident\b", part)), None)
+        if idx is None and forwards and parts and re.match(r"\$\(", parts[0]):  # `($($tt:tt)*) => { m!(x, $($tt)*) }`
+            idx = 0
+        rules.append((parts, idx))
+    return (rules, test) if generates else None
+
+
+def _pick_rule(rules: list[tuple[list[str], int | None]], args: list[str]) -> int | None:
+    """Index of the name argument under the first rule whose arity and literal tokens match the invocation."""
+    def literal_ok(parts: list[str]) -> bool:
+        return all("$" in part or re.sub(r"\s+", "", part) == re.sub(r"\s+", "", arg) for part, arg in zip(parts, args))
+
+    for parts, idx in rules:  # exact arity
+        if idx is not None and idx < len(args) and len(parts) == len(args) and literal_ok(parts):
+            return idx
+    for parts, idx in rules:  # a trailing fragment or repetition can take commas the split sees (closure params)
+        if idx is not None and idx < len(args) and parts and "$" in parts[-1] and len(args) > len(parts) \
+                and literal_ok(parts):
+            return idx
+    return None
+
+
+class _Emitter:
+    """Walk one file's items, emit nodes and DEFINES edges, register items in their modules."""
+
+    def __init__(self, plugin: RustPlugin, graph, symtab, st: _RepoState, rf: RustFile, fnode: Node, source: bytes):
+        self.p, self.graph, self.symtab, self.st, self.rf, self.fnode, self.src = plugin, graph, symtab, st, rf, fnode, source
+        self.seen: set[str] = set()
+        self.file_cfg: list[str] = []
+
+    # helpers
+    def t(self, node) -> str:
+        return text(node, self.src)
+
+    def _leading(self, node) -> tuple[list[str], str | None]:
+        """Attributes and outer doc comment directly before an item."""
+        attrs: list[str] = []
+        docs: list[str] = []
+        sib = node.prev_named_sibling
+        while sib is not None and sib.type in ("attribute_item", "line_comment", "block_comment"):
+            if sib.type == "attribute_item":
+                attrs.append(self.t(sib)[2:-1].strip())
+            else:
+                doc = sib.child_by_field_name("doc")
+                outer = sib.child_by_field_name("outer")
+                if doc is None or outer is None:  # a plain comment between attributes / docs and the item
+                    sib = sib.prev_named_sibling
+                    continue
+                docs.append(self.t(doc).strip() if sib.type == "line_comment" else self.t(doc).strip(" *\n"))
+            sib = sib.prev_named_sibling
+        attrs.reverse()
+        docs.reverse()
+        return attrs, ("\n".join(docs) or None)
+
+    def _cfgs(self, decl) -> list[str]:
+        """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
+        out = list(self.rf.module.cfg) + self.file_cfg
+        n = decl
+        while n is not None:
+            if n.type in _ITEM_TYPES or n.type in ("macro_invocation", "expression_statement"):
+                out.extend(a for a in self._leading(n)[0] if re.match(r"cfg\s*\(", a))
+            n = n.parent
+        return list(dict.fromkeys(out))
+
+    def _q(self, module: Module, prefix: str, tail: str) -> str:
+        """Qualified name: the module's path (inline modules included), then in-file nesting that is not a module."""
+        lead = "".join(f"{seg}." for seg in module.path[len(self.rf.module.path):])
+        rest = prefix[len(lead):] if prefix.startswith(lead) else prefix
+        return f"{module.qual}::{rest.replace('.', '::')}{tail}"
+
+    def _vis(self, node) -> str:
+        v = next((c for c in node.named_children if c.type == "visibility_modifier"), None)
+        return self.t(v) if v is not None else ""
+
+    def _add(self, *, kind: NodeKind, symbol: str, name: str, qual: str, decl, parent_id: str, is_test: bool,
+             meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
+        node_id = f"{self.rf.path}:{symbol}:{kind}"
+        if node_id in self.seen:  # cfg twins, or two impls of one trait for one type (generic arguments differ)
+            line = decl.start_point[0] + 1
+            node_id = f"{self.rf.path}:{symbol}#{line}:{kind}"
+            qual = f"{qual}#{line}"
+        self.seen.add(node_id)
+        attrs, doc = self._leading(decl)
+        test = is_test or any(_TEST_ATTRS.match(a) for a in attrs)
+        cfgs = self._cfgs(decl)
+        if cfgs:
+            meta = {**meta, "cfg": cfgs}
+        anc = decl.parent
+        while anc is not None and anc.type not in ("function_item", "source_file"):
+            anc = anc.parent
+        if anc is not None and anc.type == "function_item":  # declared in a function body: local to it
+            meta = {**meta, "local": True}
+        node = Node(id=node_id, name=name, kind=kind, file_path=self.rf.path,
+                    start_line=decl.start_point[0] + 1, end_line=decl.end_point[0] + 1, docstring=doc,
+                    qualified_name=qual, decorators=attrs or None, parameters=params, is_async=is_async,
+                    is_test=test, source=self.t(decl)[:_SOURCE_CAP],
+                    metadata={"language": "rust", "visibility": self._vis(decl), "exported": self._vis(decl) == "pub",
+                              "crate": self.rf.module.crate.name, "module": self.rf.module.qual, **meta})
+        if self.rf.orphan:
+            node.metadata["orphan"] = True
+        self.graph.add_node(node)
+        if parent_id:
+            self.graph.add_edge(Edge(source_id=parent_id, target_id=node_id, type=EdgeType.DEFINES))
+        self.symtab.add(node)
+        if item is not None:
+            item.node_id = node_id
+            self.st.items[node_id] = item
+        return node
+
+    def _fn_flags(self, decl) -> tuple[bool, dict]:
+        mods = next((c for c in decl.children if c.type == "function_modifiers"), None)
+        words = set(self.t(mods).split()) if mods is not None else set()
+        meta = {k: True for k in ("unsafe", "const", "extern") if k in words}
+        return "async" in words, meta
+
+    def _params(self, decl) -> str | None:
+        p = decl.child_by_field_name("parameters")
+        return self.t(p) if p is not None else None
+
+    # walk
+    def items(self, container, module: Module, *, prefix: str, parent_id: str, is_test: bool) -> None:
+        for child in container.named_children:
+            self.item(child, module, prefix=prefix, parent_id=parent_id, is_test=is_test)
+
+    def item(self, child, module: Module, *, prefix: str, parent_id: str, is_test: bool, in_fn: bool = False) -> None:
+        t = child.type
+        name_node = child.child_by_field_name("name")
+        if t == "function_item" and name_node is not None:
+            name = self.t(name_node)
+            is_async, meta = self._fn_flags(child)
+            qual = self._q(module, prefix, f"{name}")
+            node = self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name, qual=qual, decl=child,
+                             parent_id=parent_id, is_test=is_test, meta=meta, params=self._params(child),
+                             is_async=is_async, item=Item(name, "fn", "", module))
+            if not prefix or not in_fn:
+                module.items[name].append(self.st.items[node.id])
+            self._nested(child, module, f"{prefix}{name}.", node.id, node.is_test)
+        elif t in _TYPE_ITEMS and name_node is not None:
+            kind, ikind = _TYPE_ITEMS[t]
+            name = self.t(name_node)
+            qual = self._q(module, prefix, f"{name}")
+            item = Item(name, ikind, "", module)
+            node = self._add(kind=kind, symbol=f"{prefix}{name}", name=name, qual=qual, decl=child, parent_id=parent_id,
+                             is_test=is_test, meta={}, item=item)
+            if not in_fn:
+                module.items[name].append(item)
+            if t == "trait_item":
+                body = child.child_by_field_name("body")
+                if body is not None:
+                    self._members(body, module, prefix=prefix, owner=name, trait=None, parent_id=node.id,
+                                  is_test=node.is_test, trait_body=True)
+        elif t in ("const_item", "static_item") and name_node is not None:
+            name = self.t(name_node)
+            qual = self._q(module, prefix, f"{name}")
+            item = Item(name, "const" if t == "const_item" else "static", "", module)
+            self._add(kind=NodeKind.CONSTANT, symbol=f"{prefix}{name}", name=name, qual=qual, decl=child,
+                      parent_id=parent_id, is_test=is_test, meta={"static": True} if t == "static_item" else {},
+                      item=item)
+            if not in_fn:
+                module.items[name].append(item)
+        elif t == "macro_definition" and name_node is not None:
+            name = self.t(name_node)
+            qual = self._q(module, prefix, f"{name}!")
+            item = Item(name, "macro", "", module)
+            self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}!", name=name, qual=qual, decl=child,
+                      parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
+            module.items[name + "!"].append(item)
+        elif t == "mod_item" and name_node is not None:
+            body = child.child_by_field_name("body")
+            if body is not None and not in_fn:
+                name = self.t(name_node)
+                attrs, _doc = self._leading(child)
+                inner = self.p._inline_module(module, (name,))
+                test = is_test or any(re.search(r"cfg\s*\(\s*test\s*\)", a) for a in attrs)
+                self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
+        elif t == "impl_item":
+            body = child.child_by_field_name("body")
+            ty = child.child_by_field_name("type")
+            if body is None or ty is None:
+                return
+            self_type = self._type_name(ty)
+            trait_node = child.child_by_field_name("trait")
+            trait = _norm(self.t(trait_node)) if trait_node is not None else None
+            self._members(body, module, prefix=prefix, owner=self_type, trait=trait, parent_id=None, is_test=is_test,
+                          trait_body=False)
+        elif (t == "macro_invocation" or t == "expression_statement" and child.named_child_count == 1
+              and child.named_children[0].type == "macro_invocation") and not in_fn:
+            self._macro_fn(child, child if t == "macro_invocation" else child.named_children[0], module, prefix=prefix,
+                           parent_id=parent_id, is_test=is_test)
+        elif t == "foreign_mod_item":
+            body = child.child_by_field_name("body")
+            if body is None:
+                return
+            for sig in body.named_children:
+                nn = sig.child_by_field_name("name")
+                if sig.type == "function_signature_item" and nn is not None:
+                    name = self.t(nn)
+                    item = Item(name, "fn", "", module)
+                    self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
+                              qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
+                              is_test=is_test, meta={"extern": True}, params=self._params(sig), item=item)
+                    module.items[name].append(item)
+                elif sig.type == "static_item" and nn is not None:
+                    name = self.t(nn)
+                    item = Item(name, "static", "", module)
+                    self._add(kind=NodeKind.CONSTANT, symbol=f"{prefix}{name}", name=name,
+                              qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
+                              is_test=is_test, meta={"extern": True, "static": True}, item=item)
+                    module.items[name].append(item)
+
+    def _macro_fn(self, decl, inv, module: Module, *, prefix: str, parent_id: str, is_test: bool) -> None:
+        """An item-position call of a crate macro that expands to ``fn <arg>`` (test generators): a Function."""
+        mac = inv.child_by_field_name("macro")
+        tt = next((c for c in inv.named_children if c.type == "token_tree"), None)
+        if mac is None or tt is None:
+            return
+        mname = self.t(mac).rsplit("::", 1)[-1]
+        templates = self.st.fn_macros.get(mname) or []
+        same = [t for t in templates if t[0] == module.crate.root]
+        pick = same[0] if same else (templates[0] if len(templates) == 1 else None)
+        if pick is None:
+            return
+        _root, rules, test = pick
+        args = _args(self.t(tt)[1:-1])
+        index = _pick_rule(rules, args)
+        if index is None:
+            return
+        name = args[index]
+        if not re.fullmatch(r"[A-Za-z_]\w*", name):
+            return
+        item = Item(name, "fn", "", module)
+        self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
+                  qual=self._q(module, prefix, f"{name}"), decl=decl, parent_id=parent_id,
+                  is_test=is_test or test, meta={"macro_generated": mname}, item=item)
+        module.items[name].append(item)
+
+    def _nested(self, fn_decl, module: Module, prefix: str, parent_id: str, is_test: bool) -> None:
+        """Items declared inside a function body (nested fns, local impls, structs)."""
+        body = fn_decl.child_by_field_name("body")
+        if body is None:
+            return
+        stack = list(reversed(body.named_children))
+        while stack:
+            n = stack.pop()
+            if n.type in _ITEM_TYPES:
+                self.item(n, module, prefix=prefix, parent_id=parent_id, is_test=is_test, in_fn=True)
+                continue
+            if n.type in ("closure_expression",) or n.type.endswith("_expression") or n.type in (
+                    "block", "expression_statement", "let_declaration", "if_expression", "match_arm", "match_block",
+                    "else_clause", "loop_expression", "while_expression", "for_expression", "unsafe_block",
+                    "async_block", "const_block"):
+                stack.extend(reversed(n.named_children))
+
+    def _type_name(self, ty) -> str:
+        """Display name of an impl's self type: the last path segment for paths (generics dropped), text otherwise."""
+        while ty is not None and ty.type in ("reference_type", "pointer_type"):
+            ty = ty.child_by_field_name("type")
+        if ty is None:
+            return "?"
+        if ty.type == "generic_type":
+            ty = ty.child_by_field_name("type") or ty
+        if ty.type == "scoped_type_identifier":
+            nm = ty.child_by_field_name("name")
+            return self.t(nm) if nm is not None else _norm(self.t(ty))
+        if ty.type == "type_identifier":
+            return self.t(ty)
+        return _norm(self.t(ty))
+
+    def _members(self, body, module: Module, *, prefix: str, owner: str, trait: str | None, parent_id: str | None,
+                 is_test: bool, trait_body: bool) -> None:
+        if trait_body:
+            sym_owner, qual_owner = f"{prefix}{owner}", self._q(module, prefix, f"{owner}")
+        elif trait is not None:
+            sym_owner = f"{prefix}<{owner} as {trait}>"
+            qual_owner = self._q(module, prefix, f"<{owner} as {trait.replace('.', '::')}>")
+        else:
+            sym_owner, qual_owner = f"{prefix}{owner}", self._q(module, prefix, f"{owner}")
+        for m in body.named_children:
+            nn = m.child_by_field_name("name")
+            if nn is None:
+                continue
+            name = self.t(nn)
+            if m.type in ("function_item", "function_signature_item"):
+                is_async, meta = self._fn_flags(m)
+                params = self._params(m)
+                meta.update({"owner": owner})
+                if trait_body:
+                    meta.update({"trait_method": True, "has_body": m.type == "function_item"})
+                elif trait is not None:
+                    meta["trait"] = trait
+                has_self = params is not None and re.match(r"\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", params)
+                meta["associated"] = not has_self
+                item = Item(name, "method", "", module, owner=owner,
+                            trait=(trait.split("<", 1)[0].rsplit(".", 1)[-1] if trait else None))
+                node = self._add(kind=NodeKind.METHOD, symbol=f"{sym_owner}.{name}", name=name,
+                                 qual=f"{qual_owner}::{name}", decl=m, parent_id=parent_id or "", is_test=is_test,
+                                 meta=meta, params=params, is_async=is_async, item=item)
+                if parent_id is None:
+                    self.st.impl_links.append((node.id, module, owner))
+                if m.type == "function_item":
+                    self._nested(m, module, f"{sym_owner}.{name}.", node.id, node.is_test)
+            elif m.type == "const_item" and not trait_body:
+                item = Item(name, "assoc_const", "", module, owner=owner)
+                node = self._add(kind=NodeKind.CONSTANT, symbol=f"{sym_owner}.{name}", name=name,
+                                 qual=f"{qual_owner}::{name}", decl=m, parent_id=parent_id or "", is_test=is_test,
+                                 meta={"owner": owner}, item=item)
+                if parent_id is None:
+                    self.st.impl_links.append((node.id, module, owner))
