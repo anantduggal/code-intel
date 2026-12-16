@@ -162,6 +162,7 @@ class SearchEngine:
 
         results: list[SearchResult] = []
         for doc_id in ordered[:top_k]:
+            entry = self.symbols.get(doc_id) if self.symbols is not None else None
             score, ranks = by_id.get(doc_id, (0.0, [None] * len(lists)))
             rank_of = dict(zip(names, ranks))
             sources = tuple(n for n, r in rank_of.items() if r is not None)
@@ -175,6 +176,7 @@ class SearchEngine:
                     semantic_rank=rank_of.get("semantic"),
                     text_snippet=self.text_reprs.get(doc_id, "")[:_SNIPPET_CHARS],
                     sources=sources,
+                    start_line=entry.start_line if entry is not None else None,
                 )
             )
         if mode != "semantic":

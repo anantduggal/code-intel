@@ -31,6 +31,8 @@ class SearchResult:
     sources: tuple[str, ...] = ()
     #: Query terms this result's records contain (set for multi-term queries), so weak hits are visible as such.
     matched_terms: tuple[str, ...] = ()
+    #: First line of the definition, when the symbol index knows it (for file:line references).
+    start_line: int | None = None
 
 
 # ---------------------------------------------------------------------------

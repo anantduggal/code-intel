@@ -31,7 +31,18 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.extras import MissingExtraError, has_module
 from code_intel.mcp.resources import register_resources
+from code_intel.mcp.descriptions import (
+    CALLERS_DESCRIPTION,
+    CONTEXT_DESCRIPTION,
+    IMPACT_DESCRIPTION,
+    SEARCH_DESCRIPTION,
+    cypher_description,
+)
+from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.staleness import check_staleness, format_staleness_header
+from code_intel.mcp.surface import enabled_tools, prune_tools
+from code_intel.mcp.surface import instructions as surface_instructions
+from code_intel.mcp.tools.callers import format_callers
 from code_intel.mcp.tools.context import format_context
 from code_intel.mcp.tools.coupling import format_coupling
 from code_intel.mcp.tools.cypher import _inject_limit, format_cypher, validate_read_query
@@ -65,46 +76,7 @@ LOOPBACK_HOST_HEADERS: tuple[str, ...] = tuple(h for n in LOOPBACK_HOSTS for h i
 LOOPBACK_ORIGINS: tuple[str, ...] = tuple(o for n in LOOPBACK_HOSTS for o in (f"http://{n}", f"http://{n}:*"))
 #: Bind addresses that are not a name a client would send in its Host header.
 WILDCARD_HOSTS: frozenset[str] = frozenset({"0.0.0.0", "::", ""})
-# Tools backed by the optional 'intent' extra (vector store); listed only when they are registered.
-_INTENT_TOOLS_TEXT = (
-    "query_intent (search developer intent: commit messages, PRs, comments), "
-    "link_doc (link design documents to code symbols), "
-    "query_feature (search feature docs), "
-)
-_MCP_INSTRUCTIONS_HEAD = (
-    "Code Intelligence Graph MCP Server. "
-    "Tools: query (search symbols by name/concept), "
-    "context (360-degree view of a symbol's relationships), "
-    "impact (blast radius analysis for change planning), "
-    "detect_changes (map git diff to graph symbols), "
-    "diff_impact (blast radius for all changed symbols in a diff), "
-    "dead_code (find unreachable symbols), "
-    "coupling (show co-change file pairs), "
-    "cypher (run read-only Cypher queries), "
-)
-_MCP_INSTRUCTIONS_TAIL = (
-    "list_features (browse feature catalog), "
-    "feature_context (read full feature doc), "
-    "feature_flag (trace a feature flag across FE+BE: gated components, behaviors, dead signals), "
-    "api_surface (FE-BE endpoint mapping: callers, handlers, orphans for a path or module). "
-    "All tools (except cypher) accept a `scope` parameter: "
-    "'fe' (Frontend TypeScript only), 'be' (backend Python only), "
-    "'cross' (shared feature flags only), or null (all repos, results partitioned by repo). "
-    "The cypher tool does not apply scope filtering -- use WHERE n.repo = 'fe' in your query if needed. "
-    "Resources: repo://schema (graph schema reference), "
-    "repo://communities (detected communities), "
-    "repo://processes (detected processes), "
-    "repo://staleness (index freshness), "
-    "repo://context (repository overview)."
-)
-
-
-def _mcp_instructions(intent_tools: bool = False) -> str:
-    """Server instructions listing only the tools that will be registered."""
-    return _MCP_INSTRUCTIONS_HEAD + (_INTENT_TOOLS_TEXT if intent_tools else "") + _MCP_INSTRUCTIONS_TAIL
-
-
-_MCP_INSTRUCTIONS = _mcp_instructions(intent_tools=False)
+# Server instructions: code_intel/mcp/surface.py (they name only the tools that are served).
 
 
 def _intent_tools_status() -> tuple[bool, str]:
@@ -312,54 +284,47 @@ def register_tools(
             mode=effective_mode, fallback=fallback, scope=scope, prefiltered=search_engine.can_filter, query=query,
         )
 
-    @mcp.tool()
-    async def context(
-        symbol_id: str, scope: str | None = None, include_hints: bool = True, include: list[str] | None = None
-    ) -> str:
-        """Get 360-degree view of a symbol: callers, callees, processes, community, types, heritage.
-
-        Args:
-            symbol_id: Composite ID "file_path:name:KIND" (e.g. "app/auth.py:login:Function").
-                Use query tool first to find valid symbol IDs.
-            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
-                "cross" (shared feature flags), or null (all repos, partitioned in output).
-            include_hints: Set false to suppress Next Steps section.
-            include: Sections to expand. Default compact overview with counts.
-                Use ["all"] for full output, or selective tags: callers, callees, processes, community, heritage, types.
-
-        Output: Identity + counts per section (callers, callees, processes, community, heritage, types).
-
-        Related: query (find IDs) | impact (blast radius) | coupling (co-change files)
-        """
-        return format_context(
-            symbol_id, adapter, staleness_header, include_hints=include_hints, include=include, scope=scope
+    @mcp.tool(description=SEARCH_DESCRIPTION)
+    async def search(query: str, top_k: int = 10, kinds: list[str] | None = None, include_tests: bool = True) -> str:
+        if search_engine is None:
+            return staleness_header + "Search index not available. Run `code-intel build` first."
+        mode = "hybrid" if embeddings_available else "bm25"
+        try:
+            results = search_engine.search(query, top_k=top_k, mode=mode, include_tests=include_tests, kinds=kinds)
+        except ValueError as exc:
+            return staleness_header + str(exc)
+        return format_query_results(
+            results, None, staleness_header + search_engine.notice, include_hints=False,
+            prefiltered=search_engine.can_filter, query=query,
         )
 
-    @mcp.tool()
-    async def impact(
-        symbol_id: str,
-        max_depth: int = 3,
-        scope: str | None = None,
-        include_hints: bool = True,
-        include: list[str] | None = None,
-    ) -> str:
-        """Analyze blast radius: who breaks if this symbol changes.
+    def _resolve(symbol_id: str) -> Resolution:
+        return resolve_symbol(symbol_id, adapter, search_engine.symbols if search_engine is not None else None)
 
-        Args:
-            symbol_id: Composite ID "file_path:name:KIND" (e.g. "app/auth.py:login:Function").
-            max_depth: BFS traversal depth (default 3).
-            scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
-                "cross" (shared feature flags), or null (all repos, partitioned in output).
-            include_hints: Set false to suppress Next Steps section.
-            include: Sections to expand. Default compact summary with tier counts.
-                Use ["all"] for full output, or selective tags: will_break, likely_affected, may_need_testing, processes.
+    @mcp.tool(description=CALLERS_DESCRIPTION)
+    async def callers(symbol_id: str) -> str:
+        r = _resolve(symbol_id)
+        if r.node_id is None:
+            return staleness_header + r.message
+        return r.message + format_callers(r.node_id, adapter, staleness_header)
 
-        Output: Total affected, tier counts (WILL BREAK, LIKELY AFFECTED, MAY NEED TESTING), impacted process names.
+    @mcp.tool(description=CONTEXT_DESCRIPTION)
+    async def context(symbol_id: str, include: list[str] | None = None) -> str:
+        r = _resolve(symbol_id)
+        if r.node_id is None:
+            return staleness_header + r.message
+        return r.message + format_context(
+            r.node_id, adapter, staleness_header, include_hints=False, include=include or ["callers", "callees"]
+        )
 
-        Related: context (symbol details) | detect_changes (find changed symbols) | coupling (co-change files)
-        """
-        return format_impact(
-            symbol_id, adapter, max_depth, staleness_header, include_hints=include_hints, include=include, scope=scope
+    @mcp.tool(description=IMPACT_DESCRIPTION)
+    async def impact(symbol_id: str, max_depth: int = 3, include: list[str] | None = None) -> str:
+        r = _resolve(symbol_id)
+        if r.node_id is None:
+            return staleness_header + r.message
+        return r.message + format_impact(
+            r.node_id, adapter, max_depth, staleness_header, include_hints=False,
+            include=include or ["will_break", "likely_affected"],
         )
 
     @mcp.tool()
@@ -455,22 +420,9 @@ def register_tools(
         f"Edge types: {', '.join(e.value for e in EdgeType)}"
     )
 
-    async def cypher(query: str, include_hints: bool = True) -> str:
-        """Execute a read-only Cypher query against the knowledge graph.
-
-        Args:
-            query: Cypher MATCH/RETURN statement (e.g. "MATCH (n:CodeNode) WHERE n.name = 'login' RETURN n.id, n.kind").
-                Write-keywords (CREATE, DELETE, SET, etc.) are rejected. LIMIT auto-injected if missing (default 100, max 1000).
-            include_hints: Set false to suppress Next Steps section.
-
-        Output: Markdown table of query results.
-
-        Related: context (structured symbol view) | query (text search) | schema resource (repo://schema)
-        """
-        return format_cypher(adapter, query, staleness_header, include_hints=include_hints)
-
-    # A docstring cannot be an f-string (it would be None), so the schema is appended here.
-    mcp.add_tool(cypher, name="cypher", description=inspect.cleandoc(cypher.__doc__ or "") + "\n\n" + _cypher_schema)
+    @mcp.tool(description=cypher_description(_cypher_schema))
+    async def cypher(query: str) -> str:
+        return format_cypher(adapter, query, staleness_header, include_hints=False)
 
     # -- Register intent tools (graceful degradation if the key or the 'intent' extra is missing) --
     intent_tools, intent_reason = _intent_tools_status()
@@ -507,6 +459,9 @@ def register_tools(
 
     # -- Register resources --
     register_resources(mcp, adapter, repo_path or "", db_path)
+
+    # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
+    prune_tools(mcp, enabled_tools())
 
 
 def _build_process_groups(
@@ -595,7 +550,10 @@ def create_mcp_server(
         allowed_hosts=allowed_hosts if allowed_hosts is not None else list(LOOPBACK_HOST_HEADERS),
         allowed_origins=allowed_origins if allowed_origins is not None else list(LOOPBACK_ORIGINS),
     )
-    mcp = FastMCP(name=_MCP_NAME, instructions=_mcp_instructions(intent_tools=_intent_tools_status()[0]), stateless_http=True, transport_security=transport_security)
+    served = enabled_tools()
+    if not _intent_tools_status()[0]:
+        served = served - {"query_intent", "link_doc", "query_feature"}
+    mcp = FastMCP(name=_MCP_NAME, instructions=surface_instructions(served), stateless_http=True, transport_security=transport_security)
     register_tools(mcp, adapter, repo_path=repo_path, db_path=db_path)
     return mcp
 
@@ -705,7 +663,7 @@ def create_serve_app(
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Query rejected: {reason}"}}
                 rows = _query_as_dicts(_inject_limit(query_str))
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
-            elif tool_name == "query":
+            elif tool_name in ("query", "search"):
                 if _engine is None:
                     content = [{"type": "text", "text": "Search index not available."}]
                 else:

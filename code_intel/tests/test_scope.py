@@ -280,13 +280,14 @@ class TestScopeToolSignatures:
         assert "scope" not in sig.parameters
 
     def test_mcp_instructions_contains_scope_docs(self) -> None:
-        """_MCP_INSTRUCTIONS in app.py documents the scope parameter."""
-        from code_intel.explorer.app import _MCP_INSTRUCTIONS
+        """With the scoped opt-in tools served, the server instructions document the scope parameter."""
+        from code_intel.mcp.surface import enabled_tools, instructions
 
-        assert "scope" in _MCP_INSTRUCTIONS
-        assert "'fe'" in _MCP_INSTRUCTIONS
-        assert "'be'" in _MCP_INSTRUCTIONS
-        assert "'cross'" in _MCP_INSTRUCTIONS
+        text = instructions(enabled_tools({"CODE_INTEL_TOOLS": "core,dead_code"}))
+        assert "scope" in text
+        assert "'fe'" in text
+        assert "'be'" in text
+        assert "'cross'" in text
 
     def test_cypher_schema_includes_repo(self) -> None:
         """_cypher_schema string mentions 'repo' column."""

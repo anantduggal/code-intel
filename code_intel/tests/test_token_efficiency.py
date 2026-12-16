@@ -679,7 +679,9 @@ class TestToolDescriptions:
         source = app_path.read_text()
         tree = ast.parse(source)
 
-        tool_names = {"query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher"}
+        # The core tools (search, callers, impact, context, cypher) carry short descriptions instead: see
+        # test_tool_surface.py. The long-form contract below still holds for the opt-in tools.
+        tool_names = {"query", "detect_changes", "diff_impact", "dead_code", "coupling"}
         docstrings: dict[str, str] = {}
 
         for node in ast.walk(tree):
@@ -699,7 +701,7 @@ class TestToolDescriptions:
 
     def test_all_seven_tools_have_docstrings(self):
         docs = self._get_tool_docstrings()
-        expected = {"query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher"}
+        expected = {"query", "detect_changes", "diff_impact", "dead_code", "coupling"}
         assert set(docs.keys()) == expected, f"Missing docstrings for: {expected - set(docs.keys())}"
 
     def test_docstrings_contain_args(self):
@@ -723,13 +725,10 @@ class TestToolDescriptions:
         # Each tool should have a concrete example in its Args section
         example_markers = {
             "query": "authentication",
-            "context": "file_path:name:KIND",
-            "impact": "file_path:name:KIND",
             "detect_changes": "HEAD~3",
             "diff_impact": "HEAD~3",
             "dead_code": "app/api/",
             "coupling": "auth.py",
-            "cypher": "MATCH",
         }
         for name, marker in example_markers.items():
             assert marker in docs[name], f"{name} docstring missing parameter example containing '{marker}'"

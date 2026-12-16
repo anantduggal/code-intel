@@ -213,7 +213,7 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
         print(json.dumps(result))
         """,
         tmp_path,
-        env_extra={"PINECONE_API_KEY": "test-not-a-real-key"},
+        env_extra={"PINECONE_API_KEY": "test-not-a-real-key", "CODE_INTEL_TOOLS": "all"},
     )
     assert out["build_exit"] == 0, out["build_out"]
     assert "pip install 'code-intel[embeddings]'" in out["build_out"]  # embedding stage skipped with a hint
@@ -252,10 +252,12 @@ def test_synthesize_without_extra_exits_with_hint(tmp_path: Path) -> None:
 
 
 def test_instructions_list_intent_tools_only_when_registered() -> None:
-    from code_intel.explorer.app import _MCP_INSTRUCTIONS, _mcp_instructions
+    from code_intel.mcp.surface import enabled_tools, instructions
 
-    assert "query_intent" not in _MCP_INSTRUCTIONS
-    assert "query_intent" in _mcp_instructions(intent_tools=True)
-    assert "GCP_CREDENTIALS_JSON" not in _MCP_INSTRUCTIONS
+    everything = enabled_tools({"CODE_INTEL_TOOLS": "all"})
+    without_intent = everything - {"query_intent", "link_doc", "query_feature"}
+    assert "query_intent" not in instructions(without_intent)
+    assert "query_intent" in instructions(everything)
+    assert "GCP_CREDENTIALS_JSON" not in instructions(everything)
     for always in ("list_features", "feature_context", "feature_flag", "api_surface", "cypher"):
-        assert always in _MCP_INSTRUCTIONS
+        assert always in instructions(without_intent)
