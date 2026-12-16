@@ -1,7 +1,7 @@
 # 0070. How the dead-code oracles decide, and why
 
-**Status:** Accepted (2026-12-16). Implements the oracles that
-[0007](0007-dead-code-bars-and-the-deletion-oracle.md) requires.
+**Status:** Accepted. Extends [0007](0007-dead-code-bars-and-the-deletion-oracle.md): how the oracles it requires
+decide a verdict.
 
 ## Context
 

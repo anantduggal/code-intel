@@ -1,6 +1,7 @@
 # 0007. Dead code graded by a deletion oracle against pre-registered bars
 
-**Status:** Accepted for the bars. In progress: the oracles under `eval/dead/`.
+**Status:** Accepted. The oracles are in `eval/dead/`; how they decide a verdict is
+[0070](0070-dead-code-oracle-design.md).
 
 ## Context
 

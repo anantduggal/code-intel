@@ -24,9 +24,20 @@ EVIDENCE = "0 callers; 0 name reads outside its definition; not exported, not an
 
 def _dead(id_: str, kind: NodeKind, file_path: str, line: int, **meta) -> Node:
     name = id_.split(":")[1].rsplit(".", 1)[-1]
-    return Node(id=id_, name=name, kind=kind, file_path=file_path, start_line=line,
-                metadata={"dead_status": "dead", "dead_reason": "zero callers, no alive classification",
-                          "dead_detail": "confirmed", "dead_evidence": EVIDENCE, **meta})
+    return Node(
+        id=id_,
+        name=name,
+        kind=kind,
+        file_path=file_path,
+        start_line=line,
+        metadata={
+            "dead_status": "dead",
+            "dead_reason": "zero callers, no alive classification",
+            "dead_detail": "confirmed",
+            "dead_evidence": EVIDENCE,
+            **meta,
+        },
+    )
 
 
 @pytest.fixture()
@@ -39,12 +50,22 @@ def adapter(tmp_path):
         _dead("shop/cart.py:_unused_cart_helper:Function", NodeKind.FUNCTION, "shop/cart.py", 7),
         _dead("web/widget.ts:renderLegacyWidget:Function", NodeKind.FUNCTION, "web/widget.ts", 5),
         _dead("tests/test_orders.py:_make_fixture_order:Function", NodeKind.FUNCTION, "tests/test_orders.py", 9),
-        Node(id="shop/checkout.py:maybe_unused:Function", name="maybe_unused", kind=NodeKind.FUNCTION,
-             file_path="shop/checkout.py", start_line=2,
-             metadata={"dead_status": "suspected", "dead_reason": "only reachable through test files",
-                       "dead_detail": "test_only"}),
-        Node(id="shop/checkout.py:checkout:Function", name="checkout", kind=NodeKind.FUNCTION,
-             file_path="shop/checkout.py", start_line=20, metadata={"dead_status": "alive"}),
+        Node(
+            id="shop/checkout.py:maybe_unused:Function",
+            name="maybe_unused",
+            kind=NodeKind.FUNCTION,
+            file_path="shop/checkout.py",
+            start_line=2,
+            metadata={"dead_status": "suspected", "dead_reason": "only reachable through test files", "dead_detail": "test_only"},
+        ),
+        Node(
+            id="shop/checkout.py:checkout:Function",
+            name="checkout",
+            kind=NodeKind.FUNCTION,
+            file_path="shop/checkout.py",
+            start_line=20,
+            metadata={"dead_status": "alive"},
+        ),
     ):
         graph.add_node(node)
     db = KuzuAdapter(tmp_path / "graph.db")
@@ -78,13 +99,16 @@ def test_legacy_scope_is_an_alias_for_language(adapter):
     assert "renderLegacyWidget" in out and "_legacy_total" not in out and "deprecated: use language=" in out
 
 
-@pytest.mark.parametrize("kwargs, needle", [
-    ({"include": ["everything"]}, "Unknown include tag 'everything'"),
-    ({"language": "cobol"}, "language 'cobol' is not one of"),
-    ({"kind": "module"}, "kind 'module' is not one of"),
-    ({"scope": "mobile"}, "scope 'mobile' is not one of"),
-    ({"limit": 0}, "limit must be >= 1"),
-])
+@pytest.mark.parametrize(
+    "kwargs, needle",
+    [
+        ({"include": ["everything"]}, "Unknown include tag 'everything'"),
+        ({"language": "cobol"}, "language 'cobol' is not one of"),
+        ({"kind": "module"}, "kind 'module' is not one of"),
+        ({"scope": "mobile"}, "scope 'mobile' is not one of"),
+        ({"limit": 0}, "limit must be >= 1"),
+    ],
+)
 def test_bad_values_are_bad_input_errors(adapter, kwargs, needle):
     out = format_dead_code(adapter, None, "", **kwargs)
     assert isinstance(out, CallToolResult) and out.isError

@@ -622,15 +622,21 @@ def _name_read_demotions(
     if not reads:
         return {}
 
-    # A read inside a dead function body keeps nothing alive. Without this, a dead module's helper called by its
-    # dead sibling was kept (planted unused_module: 0/6 found on click, rich and code-intel at 81a8c9a). The read is
-    # charged to its innermost enclosing function or method. Reads in module-level and class-level code count,
-    # because that code runs at import: `HANDLERS = {"x": handler}` is how registries are built, and they are read
-    # dynamically.
+    # A read inside dead code keeps nothing alive. The read is charged to its innermost enclosing function, method or
+    # class, and that reader is dead when it is a dead candidate, or a method of a dead class: nothing can run a
+    # method of a class nobody creates, even an override its base calls on `self` or a dunder. Why: a dead module's
+    # helper used by its dead sibling was kept (planted unused_module: 0/6 on click, rich and code-intel at 81a8c9a),
+    # and so were maintainer-removed chains (click OptionGroup._create_option_list reading _share_option_mappings).
+    # Module-level reads always count: `HANDLERS = {"x": handler}` is how registries are built, read dynamically.
     spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
     for sid, sym in symbol_by_id.items():
-        if sym.start_line and sym.kind in (NodeKind.FUNCTION, NodeKind.METHOD):
+        if sym.start_line and sym.kind in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
             spans[sym.file_path].append((sym.start_line, sym.end_line or sym.start_line, sid))
+    class_of: dict[str, str] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
+        src, dst = symbol_by_id.get(edge.source_id), symbol_by_id.get(edge.target_id)
+        if src is not None and dst is not None and src.kind == NodeKind.CLASS and dst.kind == NodeKind.METHOD:
+            class_of[edge.target_id] = edge.source_id
 
     def enclosing(file_path: str, line: int) -> str | None:
         inside = [(e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e]
@@ -640,10 +646,16 @@ def _name_read_demotions(
     owner = {(f, ln): enclosing(f, ln) for name in wanted & reads.keys() for f, ln in reads[name]}
 
     demoted: dict[str, str] = {}
+
+    def is_dead(sid: str | None) -> bool:
+        return sid is not None and sid in dead_candidates and sid not in demoted
+
     changed = True
     while changed:  # fixed point: a symbol kept alive here makes the reads inside it count on the next pass
         changed = False
         for nid in sorted(dead_candidates - demoted.keys()):
+            if is_dead(class_of.get(nid)):
+                continue  # a method of a dead class cannot run, whatever reads its name; revisited if the class is kept
             node = symbol_by_id[nid]
             bare = node.name.rsplit(".", 1)[-1]
             start, end = node.start_line or 0, node.end_line or node.start_line or 0
@@ -651,7 +663,7 @@ def _name_read_demotions(
                 if file_path == node.file_path and start <= line <= end:
                     continue
                 reader = owner[(file_path, line)]
-                if reader is not None and reader in dead_candidates and reader not in demoted:
+                if is_dead(reader) or is_dead(class_of.get(reader or "")):
                     continue
                 demoted[nid] = f"name '{bare}' is read at {file_path}:{line} (unresolved)"
                 changed = True
