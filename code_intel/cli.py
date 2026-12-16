@@ -36,6 +36,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.explorer.command import register as register_explorer
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, stage
+from code_intel.scip.cli import register as register_scip
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
@@ -1393,6 +1394,7 @@ def _register_review_command() -> None:
 
 
 _register_review_command()
+register_scip(cli)  # `build --scip`: precise mode (code_intel/scip/cli.py)
 
 
 def _register_embed_commands() -> None:

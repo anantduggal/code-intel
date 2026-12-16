@@ -13,6 +13,7 @@ dead code, coupling) run afterwards in ``code_intel.cli.build``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +35,14 @@ class LanguageBuild:
     graph: KnowledgeGraph
     symtab: SymbolTable
     ran: list[tuple[str, str, str]] = field(default_factory=list)  # (repo, plugin, phase)
+
+
+#: Overlays that refine the language phases' graph after the calls phase and before any whole-graph analysis
+#: (communities, dead code, processes), so those see the refined edges: ``(graph, symtab, plans) -> graph``. Empty by
+#: default, so a build is unchanged unless a command sets one for its run. Precise mode (``code-intel build --scip``,
+#: code_intel/scip) is the first.
+POST_CALLS: ContextVar[tuple[Callable[[KnowledgeGraph, SymbolTable, list[RepoPlan]], KnowledgeGraph], ...]] = \
+    ContextVar("post_calls", default=())
 
 
 def select_plugins(
@@ -97,6 +106,9 @@ def build_languages(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
             for plugin in plan.plugins:
                 graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
                 result.ran.append((plan.ctx.name, plugin.id, phase))
+    for overlay in POST_CALLS.get():
+        stage("overlay")
+        graph = overlay(graph, symtab, plans)
     result.graph = graph
     return result
 

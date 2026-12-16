@@ -1,0 +1,57 @@
+"""``code-intel build --scip INDEX``: precise mode on the build command, registered from here so that cli.py keeps one line.
+
+The option installs :func:`code_intel.scip.overlay.apply_scip_overlay` as a post-calls overlay for that one build
+(``pipeline.build.POST_CALLS``). The overlay runs after the language plug-ins have traced their calls and before
+communities, processes and dead code, so every one of those reads the precise edges. Light imports only: this module
+loads with every CLI command.
+"""
+
+from __future__ import annotations
+
+import functools
+from pathlib import Path
+
+import click
+
+
+def register(cli: click.Group) -> None:
+    build = cli.commands["build"]
+    if any(p.name == "scip_indexes" for p in build.params):
+        return  # registered already (the CLI module was loaded twice)
+    build.params.append(
+        click.Option(
+            ["--scip", "scip_indexes"],
+            multiple=True,
+            metavar="INDEX",
+            type=click.Path(exists=True, dir_okay=False, path_type=Path),
+            help="Precise mode: lay this SCIP index's call edges over the graph (repeatable). Index the repository root "
+            "with scip-python, scip-java, scip-typescript or rust-analyzer first; edges get tier 'scip'.",
+        )
+    )
+    original = build.callback
+    assert original is not None, "the build command has a callback"
+
+    @functools.wraps(original)
+    def callback(*args, scip_indexes: tuple[Path, ...] = (), **kwargs):
+        if not scip_indexes:
+            return original(*args, **kwargs)
+        if kwargs.get("incremental"):
+            raise click.UsageError("--scip needs a full build: leave out --incremental")
+        from code_intel.scip.overlay import apply_scip_overlay
+        from pipeline.build import POST_CALLS
+
+        repo = Path(kwargs.get("repo") or ".").resolve()
+
+        def overlay(graph, _symtab, _plans):
+            for index in scip_indexes:
+                stats = apply_scip_overlay(graph, index, repo)
+                click.echo(f"  {stats.summary()}")
+            return graph
+
+        token = POST_CALLS.set((overlay,))
+        try:
+            return original(*args, **kwargs)
+        finally:
+            POST_CALLS.reset(token)
+
+    build.callback = callback
