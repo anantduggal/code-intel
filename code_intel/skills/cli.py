@@ -50,11 +50,13 @@ def sites(
     signature. SYMBOL: a name, Class.method, path:line (the def holding that line) or a node id.
     """
     from code_intel.cli_graph.commands import _emit_json, _note, _resolve_or_exit, open_graph
-    from code_intel.skills.sites import find_sites, render
+    from code_intel.skills.report import render
+    from code_intel.skills.sites import Mounts, find_sites
 
     adapter = open_graph(db)
     node_id = f"name:{symbol}" if name_only else _resolve_or_exit(adapter, symbol, pick, as_json)
-    result = find_sites(adapter, node_id, Path(repo).resolve(), aliases=list(aliases))
+    root = Path(repo).resolve()
+    result = find_sites(adapter, node_id, root, aliases=list(aliases), mounts=Mounts.of(Path(db), root))
     if as_json:
         _emit_json(result.as_dict())
         return

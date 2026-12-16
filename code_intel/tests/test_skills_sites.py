@@ -12,7 +12,8 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.db import KuzuAdapter
-from code_intel.skills.sites import Hit, Sites, find_sites, render
+from code_intel.skills.report import render
+from code_intel.skills.sites import Hit, Sites, find_sites
 from code_intel.skills.source import LineView, Match, PythonView, Shape, search, use_shape, view_of
 from code_intel.tests.graph_fixture import build_python_graph
 
