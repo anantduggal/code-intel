@@ -32,6 +32,10 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
    - on any other object: every symbol with that prefix.
    The read is recorded as the symbol's `dead_gap`. `setattr` with a prefix creates names and reads none.
 4. All three go through the same name-read rule as plain reads, so a read inside dead code still does not count.
+5. **Third-party registries** are the framework plug-ins' job (`pipeline/frameworks`, ADR 0065): routes, request
+   hooks, tasks, pytest and pluggy hooks, Django's conventions. Dead code adds one rule they do not have: `@x` is a
+   registration when a module-level `x = HookimplMarker(...)` or `HookspecMarker(...)` exists anywhere in the repo,
+   because pluggy's marker is named by the project (`impl`, `hookimpl`, anything).
 
 ## Alternatives
 
@@ -46,10 +50,15 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
   classes alive.
 - **Ask users to whitelist these.** That stays available (`[dead_code] roots`), but the default has to be right on
   code nobody configured.
+- **Third-party decorator patterns in dead code itself.** An earlier version of this branch had its own table
+  (routes on any object, Flask hooks, Celery, Django template tags). The framework plug-ins landed on main with the
+  same coverage, so the table was dropped to keep one place that knows what a framework calls.
 
 ## Evidence
 
 - Tests: `code_intel/tests/test_dead_code_dynamic_roots.py`. Each pattern is alive, and its unused neighbour is dead.
+  The framework test's five handlers are covered by the plug-ins; the pluggy marker bound to another name is not,
+  and stays dead without rule 5.
 - Planted alive controls (`python -m eval.dead.planted run --repo click|rich|code-intel`): see
   `eval/dead/README.md` for the confirmed-tier counts before and after.
 

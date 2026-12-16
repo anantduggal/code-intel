@@ -101,16 +101,18 @@ What the numbers say:
 - **Pooled recall is below vulture's** (0.50 against 1.00 and 0.75). vulture also finds module-level variables that
   code-intel does not model: ctypes handles and example-script variables.
 
-### Alive controls (planted, 15 per repo)
-Each control is live code that no call reaches: a registering decorator, a constant read only in an f-string,
-getattr with a computed name, a closure registration, dict dispatch (3 each). A control the confirmed tier flags is
-a false positive. The numbers are the same on click, rich and code-intel.
+### Alive controls (planted, 18 per repo)
+Each control is live code that no call in the repo reaches. There are 3 of each shape: a registering decorator, a
+constant read only in an f-string, getattr with a computed name, a closure registration, dict dispatch, and a
+framework hook. The framework hooks are Flask / pluggy / Django / Celery / FastAPI handlers in a new private module;
+the frameworks are not installed. A control the confirmed tier flags is a false positive. The rows are for click and
+rich; on code-intel, ci-base and ci-main flag 2/3 framework hooks (17/18 and 11/18).
 
-| tool | registry decorator | f-string read | getattr prefix | closure registration | dict dispatch | flagged |
-|---|---|---|---|---|---|---|
-| ci-main | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 9/15 |
-| ci-lane before ADR 0071 | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 9/15 |
-| ci-lane | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/15 |
-| vulture-60 | 3/3 | 0/3 | 3/3 | 1/3 | 0/3 | 7/15 |
+| tool | registry decorator | f-string read | getattr prefix | closure registration | dict dispatch | framework hook | flagged |
+|---|---|---|---|---|---|---|---|
+| ci-base | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 18/18 |
+| ci-main | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 3/3 | 12/18 |
+| ci-lane | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/18 |
+| vulture-60 | 3/3 | 0/3 | 3/3 | 1/3 | 0/3 | 3/3 | 10/18 |
 
-Dead-plant recall stayed at 0.83 when the controls went to 0.
+Dead-plant recall stayed at 0.83 when the controls went to 0 (ci-main: 0.72).

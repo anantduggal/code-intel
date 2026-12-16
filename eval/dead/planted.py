@@ -13,7 +13,7 @@ Shapes and their expected category (the category a correct tool reports):
     unused_import                                                                            -> unused_import
     test_only (used only by a new test)                                                      -> test_only
     controls: registry_decorator, fstring_read, closure_registration, getattr_dispatch,
-              dict_dispatch                                                                  -> alive
+              dict_dispatch, framework_hook (a third-party registry calls it)               -> alive
 
 Every plant is checked: its name is unique in the repo before planting (``git grep -w``), each modified module still
 imports (or failed at baseline too), and afterwards the name occurs nowhere outside its own definition. A file whose
@@ -56,7 +56,14 @@ DEAD_SHAPES = (
     "unused_module",
     "nested_def",
 )
-CONTROL_SHAPES = ("registry_decorator", "fstring_read", "closure_registration", "getattr_dispatch", "dict_dispatch")
+CONTROL_SHAPES = (
+    "registry_decorator",
+    "fstring_read",
+    "closure_registration",
+    "getattr_dispatch",
+    "dict_dispatch",
+    "framework_hook",
+)
 PER_SHAPE = 6
 CONTROLS_PER_SHAPE = 3
 UNUSED_EXPORTS = 3  # libraries only: public functions in public modules (a separate stratum)
@@ -723,6 +730,38 @@ class Planter:
         )
         self.add("dict_dispatch", "alive", f, [self._rel_key(f, a1), self._rel_key(f, a2)], [self._rel_key(f, run)])
 
+    _FRAMEWORK_HOOKS = (
+        (  # Flask: a blueprint route shortcut and an error handler
+            "from flask import Blueprint\n\n{obj} = Blueprint({word!r}, __name__)\n\n\n",
+            '@{obj}.get("/{word}")\ndef {h1}():\n    return "ok"\n\n\n',
+            '@{obj}.errorhandler(404)\ndef {h2}(error):\n    return "missing", 404\n',
+        ),
+        (  # pluggy hook implementation and a Django template filter
+            "import pluggy\nfrom django import template\n\n{obj} = pluggy.HookimplMarker({word!r})\nregister = template.Library()\n\n\n",
+            "@{obj}\ndef {h1}(config):\n    return config\n\n\n",
+            "@register.filter\ndef {h2}(value):\n    return value\n",
+        ),
+        (  # Celery task on an app object not named app, and a FastAPI router not named router
+            "from celery import Celery\nfrom fastapi import APIRouter\n\n{obj} = Celery({word!r})\napi = APIRouter()\n\n\n",
+            "@{obj}.task\ndef {h1}(order_id):\n    return order_id\n\n\n",
+            '@api.post("/{word}")\ndef {h2}():\n    return []\n',
+        ),
+    )
+
+    def framework_hook(self, i: int) -> None:
+        """A new private module whose two functions only a third-party framework calls (not installed: never imported)."""
+        f0 = self._pick(self.hosts.private)
+        f = f"{Path(f0).parent}/{self.namer.snake('_', 2)}.py"
+        obj, word = self.namer.snake("", 1), self.namer.snake("", 1)
+        h1, h2 = self.namer.snake("", 2), self.namer.snake("", 2)
+        head, one, two = self._FRAMEWORK_HOOKS[i % len(self._FRAMEWORK_HOOKS)]
+        (self.root / f).write_text(
+            "".join(part.format(obj=obj, word=word, h1=h1, h2=h2) for part in (head, one, two)),
+            encoding="utf-8",
+        )
+        self.new_files.add(f)
+        self.add("framework_hook", "alive", f, [self._rel_key(f, h1), self._rel_key(f, h2)])
+
     # ---- driver
 
     def plant_all(self) -> None:
@@ -750,6 +789,8 @@ class Planter:
             self.closure_registration()
             self.getattr_dispatch()
             self.dict_dispatch()
+        for i in range(CONTROLS_PER_SHAPE):  # after the other plants, so their random draws are unchanged
+            self.framework_hook(i)
 
 
 # ------------------------------------------------------------------------------------------------ validation
