@@ -283,6 +283,176 @@ def test_in_java_the_index_settles_overloads(tmp_path: Path) -> None:
     assert (stats.replaced, stats.kept) == (1, 0)
 
 
+def _hand_graph(tmp_path: Path, path: str, src: str, nodes: list[Node], edges: list[Edge]) -> KnowledgeGraph:
+    (tmp_path / path).write_text(src)
+    g = KnowledgeGraph()
+    for n in [Node(f"{path}:{path}:File", path, NodeKind.FILE, path), *nodes]:
+        g.add_node(n)
+    for e in edges:
+        g.add_edge(e)
+    return g
+
+
+def _hand_occ(
+    src: str, line: int, word: str, symbol: str, *, end: int | None = None, after: str = "", definition: bool = False
+) -> Occurrence:
+    """``word`` on ``line`` (0-based; the first one after ``after``). A definition, when it has an ``end`` line (its
+    enclosing range) or ``definition``."""
+    lines = src.splitlines()
+    col = lines[line].index(word, lines[line].index(after) + len(after) if after else 0)
+    enclosing = (line, 0, end, len(lines[end])) if end is not None else None
+    role = DEFINITION if end is not None or definition else 0
+    return Occurrence(line, col, line, col + len(word), symbol, role, enclosing)
+
+
+def test_java_constructor_calls_reach_the_constructor(tmp_path: Path) -> None:
+    """scip-java names a constructor `<init>`; the graph names it after its class. A call reaches the constructor node,
+    never the class. A class that declares none gets an implicit constructor at its own name: no node, no edge. A call
+    in a constant's initializer belongs to the constant, as in the Java plug-in, but a method of the same name stays
+    the callee of `EMPTY()`. In `new ArrayList<Box<Cart>>()`, `Box` followed by `<Cart>>(` is a type argument, not a
+    call."""
+    src = textwrap.dedent("""\
+        class Cart {
+            Cart(int size) { }
+            Cart() { this(0); }
+        }
+        class Receipt { }
+        class Box<T> { }
+        class Checkout {
+            static final Cart EMPTY = new Cart();
+            static Cart EMPTY() { return EMPTY; }
+            void run() {
+                new Cart(3);
+                new Receipt();
+                Object boxes = new java.util.ArrayList<Box<Cart>>();
+                EMPTY();
+            }
+        }
+        """)
+    p = "Checkout.java"
+    cart, size_ctor, empty_ctor = f"{p}:Cart:Class", f"{p}:Cart.Cart(int):Method", f"{p}:Cart.Cart():Method"
+    receipt, box, empty, run = f"{p}:Receipt:Class", f"{p}:Box:Class", f"{p}:Checkout.EMPTY:Constant", f"{p}:Checkout.run:Method"
+    empty_method = f"{p}:Checkout.EMPTY:Method"
+    nodes = [
+        Node(cart, "Cart", NodeKind.CLASS, p, 1, 4),
+        Node(size_ctor, "Cart", NodeKind.METHOD, p, 2, 2, metadata={"constructor": True}),
+        Node(empty_ctor, "Cart", NodeKind.METHOD, p, 3, 3, metadata={"constructor": True}),
+        Node(receipt, "Receipt", NodeKind.CLASS, p, 5, 5),
+        Node(box, "Box", NodeKind.CLASS, p, 6, 6),
+        Node(f"{p}:Checkout:Class", "Checkout", NodeKind.CLASS, p, 7, 16),
+        Node(empty, "EMPTY", NodeKind.CONSTANT, p, 8, 8),  # before the method: the first of a shared name
+        Node(empty_method, "EMPTY", NodeKind.METHOD, p, 9, 9),
+        Node(run, "run", NodeKind.METHOD, p, 10, 15),
+    ]
+    g = _hand_graph(tmp_path, p, src, nodes, [])
+    sym = "semanticdb maven . . "
+    o = _hand_occ
+    doc = Document(
+        p,
+        "java",
+        [
+            o(src, 0, "Cart", sym + "Cart#", end=3),
+            o(src, 1, "Cart", sym + "Cart#`<init>`().", end=1),
+            o(src, 2, "Cart", sym + "Cart#`<init>`(+1).", end=2),
+            o(src, 2, "this", sym + "Cart#`<init>`()."),
+            o(src, 4, "Receipt", sym + "Receipt#", end=4),
+            o(src, 4, "Receipt", sym + "Receipt#`<init>`().", definition=True),  # implicit: at the class's name, no range
+            o(src, 5, "Box", sym + "Box#", end=5),
+            o(src, 6, "Checkout", sym + "Checkout#", end=15),
+            o(src, 7, "EMPTY", sym + "Checkout#EMPTY.", end=7),
+            o(src, 7, "Cart", sym + "Cart#`<init>`(+1).", after="new "),
+            o(src, 8, "EMPTY", sym + "Checkout#EMPTY().", end=8),
+            o(src, 9, "run", sym + "Checkout#run().", end=14),
+            o(src, 10, "Cart", sym + "Cart#`<init>`().", after="new "),
+            o(src, 11, "Receipt", sym + "Receipt#`<init>`().", after="new "),
+            o(src, 12, "Box", sym + "Box#"),
+            o(src, 12, "Cart", sym + "Cart#", after="Box<"),
+            o(src, 13, "EMPTY", sym + "Checkout#EMPTY()."),
+        ],
+    )
+    stats = apply_scip_overlay(g, ScipIndex("scip-java", "0", "", [doc]), tmp_path)
+    assert set(_calls(g)) == {(empty_ctor, size_ctor), (empty, empty_ctor), (run, size_ctor), (run, empty_method)}
+    assert (stats.added, stats.implicit_constructor, stats.unmapped_callee) == (4, 1, 0)
+
+
+def test_java_edges_stand_for_every_call_of_their_pair(tmp_path: Path) -> None:
+    """The Java plug-in writes one edge per (caller, callee), at its first call, with a `sites` count. Any call of the
+    pair confirms it; an added pair gets one edge too. A rival edge stands for every call of its pair, so it goes only
+    when the index makes none of them: run() calls add(long) once and add(int) twice, check() only add(int)."""
+    src = textwrap.dedent("""\
+        class Orders {
+            void add(int n) { }
+            void add(long n) { }
+            void total() { }
+            void run() {
+                total();
+                total();
+                add(1);
+                add(2L);
+                add(3);
+            }
+            void check() {
+                add(1);
+                total();
+                total();
+            }
+        }
+        """)
+    p = "Orders.java"
+    add_int, add_long, total = f"{p}:Orders.add(int):Method", f"{p}:Orders.add(long):Method", f"{p}:Orders.total:Method"
+    run, check = f"{p}:Orders.run:Method", f"{p}:Orders.check:Method"
+    nodes = [
+        Node(f"{p}:Orders:Class", "Orders", NodeKind.CLASS, p, 1, 17),
+        Node(add_int, "add", NodeKind.METHOD, p, 2, 2),
+        Node(add_long, "add", NodeKind.METHOD, p, 3, 3),
+        Node(total, "total", NodeKind.METHOD, p, 4, 4),
+        Node(run, "run", NodeKind.METHOD, p, 5, 11),
+        Node(check, "check", NodeKind.METHOD, p, 12, 16),
+    ]
+
+    def plugin(src_id: str, dst: str, line: int, sites: int) -> Edge:
+        return Edge(src_id, dst, EdgeType.CALLS, 1.0, {"call_line": line, "resolution_tier": "same_file", "sites": sites})
+
+    # the plug-in linked every add(..) of run() and check() to add(long), and missed check()'s total()
+    g = _hand_graph(tmp_path, p, src, nodes, [plugin(run, total, 6, 2), plugin(run, add_long, 8, 3), plugin(check, add_long, 13, 1)])
+    sym = "semanticdb maven . . Orders#"
+    o = _hand_occ
+    occs = [
+        o(src, 0, "Orders", sym, end=16),
+        o(src, 1, "add", sym + "add().", end=1),
+        o(src, 2, "add", sym + "add(+1).", end=2),
+        o(src, 3, "total", sym + "total().", end=3),
+        o(src, 4, "run", sym + "run().", end=10),
+        o(src, 11, "check", sym + "check().", end=15),
+    ]
+    occs += [o(src, line, "total", sym + "total().") for line in (5, 6, 13, 14)]
+    occs += [o(src, line, "add", sym + ("add(+1)." if line == 8 else "add().")) for line in (7, 8, 9, 12)]
+    stats = apply_scip_overlay(g, ScipIndex("scip-java", "0", "", [Document(p, "java", occs)]), tmp_path)
+    edges = [e for e in g.iter_edges() if e.type == EdgeType.CALLS]
+    pairs = {(e.source_id, e.target_id): e for e in edges}
+    assert len(edges) == len(pairs) == 5  # one edge per pair, none duplicated
+    assert pairs[(run, total)].metadata["resolution_tier"] == "scip" and pairs[(run, total)].metadata["sites"] == 2
+    assert pairs[(run, add_long)].metadata["resolution_tier"] == "scip"  # right for add(2L): stays
+    assert (pairs[(run, add_int)].metadata["call_line"], pairs[(run, add_int)].metadata["sites"]) == (8, 2)
+    assert (check, add_long) not in pairs and pairs[(check, add_int)].metadata["sites"] == 1
+    assert (pairs[(check, total)].metadata["call_line"], pairs[(check, total)].metadata["sites"]) == (14, 2)
+    assert (stats.call_sites, stats.confirmed, stats.added, stats.replaced, stats.kept) == (8, 3, 5, 1, 0)
+
+
+def test_python_module_level_calls_stay_with_the_file(tmp_path: Path) -> None:
+    """Python graphs have Constant nodes too, but the Python plug-in gives a module-level call to the file. Only Java
+    calls belong to a constant."""
+    src = "def compute():\n    return 1\nRATE = compute()\n"
+    p = "rates.py"
+    file, compute = f"{p}:{p}:File", f"{p}:compute:Function"
+    nodes = [Node(compute, "compute", NodeKind.FUNCTION, p, 1, 2), Node(f"{p}:RATE:Constant", "RATE", NodeKind.CONSTANT, p, 3, 3)]
+    g = _hand_graph(tmp_path, p, src, nodes, [Edge(file, compute, EdgeType.CALLS, 1.0, {"call_line": 3, "resolution_tier": "same_file"})])
+    sym = "scip-python python rates 0 rates/"
+    occs = [_hand_occ(src, 0, "compute", sym + "compute().", end=1), _hand_occ(src, 2, "compute", sym + "compute().", after="= ")]
+    stats = apply_scip_overlay(g, ScipIndex("scip-python", "0", "", [Document(p, "python", occs)]), tmp_path)
+    assert set(_calls(g)) == {(file, compute)} and (stats.confirmed, stats.added) == (1, 0)
+
+
 def test_without_enclosing_ranges_callers_come_from_the_graph(git_repo) -> None:
     repo, g = _shop(git_repo)
     stats = apply_scip_overlay(g, _index(ranges=False), repo.path)

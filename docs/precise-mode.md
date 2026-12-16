@@ -12,6 +12,8 @@ The index is an input you pass to one build. The build never runs the indexer, a
 ```bash
 # 1. index the repository, from its root (scip-python, MIT: npm install -g @sourcegraph/scip-python)
 scip-python index --project-name shop --output index.scip
+#    or, for Java (scip-java, Apache-2.0), from the root of a Maven or Gradle build
+scip-java index --output index.scip
 # 2. build with it
 code-intel build --repo . --scip index.scip
 ```
@@ -30,7 +32,7 @@ For every call site of the index whose caller and callee are both symbols of the
 |---|---|---|
 | the same edge | **confirmed** | `resolution_tier` becomes `scip`, confidence 1.0; the plug-in's tier stays in `tree_sitter_tier` |
 | no edge | **added** | a new `CALLS` edge, tier `scip`, confidence 1.0, `via: scip` |
-| an edge from that site to another symbol of the same name: in Python inferred from a receiver's type (`receiver_method`), in other languages any | **replaced** | the plug-in's edge is removed |
+| an edge from that site to another symbol of the same name: in Python inferred from a receiver's type (`receiver_method`), in other languages any (in Java, unless the index links another call of that caller to it: see below) | **replaced** | the plug-in's edge is removed |
 | in a Python file, an edge from that site to another symbol of the same name, bound through the file's own imports and definitions (`same_file`, `import_resolved`) | **kept** | the plug-in's edge stays and the index's is not added |
 
 The last row is the one place where the index does not win. In Python, a name bound twice in a file (one of two
@@ -46,6 +48,24 @@ the index's definitions or the graph's spans. Each covers what the other misses:
 spanning its last definition, so a property's getter is in the index's ranges only. scip-python records only the first
 of several `@overload` definitions, so the real one is in the graph's spans only. Recursive calls are left out, as the
 plug-ins leave them out.
+
+### Java
+
+Four rules follow the Java plug-in's graph, which differs from Python's in each:
+
+- **One edge per caller and callee.** The Java plug-in writes one `CALLS` edge per pair, at its first call, with a
+  `sites` count. Any call of the pair confirms that edge, and an added pair gets one edge with its own `sites` count.
+  The plug-in's edge to another overload of the same name is removed only when the index links none of that caller's
+  calls to it: if `run()` calls `add(1)` and `add(2L)`, its edge to `add(long)` is right for the second call.
+- **Constructors.** scip-java names a constructor `<init>`; the graph names it after its class. `new Cart(3)` and
+  `this(0)` reach the matching constructor node, never the class. A class that declares no constructor has none in
+  the graph, so `new Receipt()` links nothing, as in the plug-in.
+- **Callers.** A call in a constant's initializer belongs to the constant: an enum constant's arguments, which call
+  its enum's constructor, and the methods of an anonymous class assigned to a `static final` field. A call in an
+  interface or enum body belongs to that type.
+- **A type name is never a call.** The call is the constructor's occurrence. In `new ArrayList<Box<Cart>>()`, `Box`
+  before `<Cart>>(` is a type argument, and in `new TypeAdapter<T>() {..}` the name is the anonymous class's
+  supertype.
 
 Because the overlay runs right after the calls phase, before communities, processes and dead code, every one of
 those, and `callers`, `impact` and `trace`, reads the precise edges.
@@ -75,8 +95,9 @@ The index is a snapshot of the code when it was made, and its positions are only
 ## Which indexers
 
 The overlay reads any SCIP index: scip-python, scip-java, scip-typescript, rust-analyzer (`rust-analyzer scip .`).
-Only Python is graded so far (below); Java and TypeScript come next. Until a language is graded, treat its precise
-edges as unmeasured: the mapping from index symbols to graph nodes (overloads, constructors) is checked per language.
+Python and Java are measured (below); TypeScript comes next. Until a language is measured, treat its precise edges as
+unmeasured: the mapping from index symbols to graph nodes (overloads, constructors) is checked per language, and Java
+needed four rules of its own (above).
 
 ## How well it works
 
@@ -107,6 +128,57 @@ uv run python eval/precise_mode.py labels --src /tmp/src --out labels.json
 - **What it costs in the build:** 0.11 to 0.27 s to read the index (click, rich, code-intel). On click 8.1.7 the build
   goes from 1.19 to 1.35 s.
 
+### Java
+
+Measured with scip-java 0.14.2 on commons-lang 3.20.0 and gson 2.13.2. Each index was made by scip-java's javac
+plug-in over the main sources: the plug-in that `scip-java index` runs inside Maven or Gradle. Test sources were not
+indexed, so the index covers 259 of commons-lang's 527 Java files and 84 of gson's 258.
+
+No Java grader plays the PyCG micro-benchmark's part. JCG's Java cases annotate run-time targets, and most of them
+test reflection, serialization or invokedynamic, which no static indexer resolves. So Java has three measures, and
+only the third is independent of javac.
+
+**Agreement with javac:** the Java oracle's score of a build without and with the index. scip-java is javac, and the
+overlay takes its answers, so this shows that the answers reach the graph intact, not that they are right:
+
+```bash
+code-intel build --repo commons-lang --db plain/graph.db
+code-intel build --repo commons-lang --db precise/graph.db --scip index.scip
+uv run python -m eval.oracle.java_scip --index index.scip --repo commons-lang --graph plain
+uv run python -m eval.oracle.java_scip --index index.scip --repo commons-lang --graph precise
+```
+
+| CALLS recall / precision | tree-sitter alone | with `--scip` |
+|---|---|---|
+| commons-lang (4,687 javac calls) | 0.975 / 0.996 | 1.000 / 0.999 |
+| gson (1,330 javac calls) | 0.989 / 0.970 | 1.000 / 0.970 |
+
+The precision left is the plug-in's `anonymous_subclass` edges (`new T() {..}` to `T`'s constructor), which are true
+at run time and absent from SCIP. With them set apart, precision is 1.000 and 0.999.
+
+**What the overlay does** (`uv run python eval/precise_mode.py index --repo commons-lang --scip index.scip --out
+commons-lang.json`):
+
+| | commons-lang | gson |
+|---|---|---|
+| index call sites in graph symbols | 5,056 | 1,509 |
+| confirmed | 4,900 | 1,489 |
+| added (new edges) | 156 (154) | 20 (15) |
+| replaced | 11 | 0 |
+| callees with no graph node | 0 | 0 |
+
+**Checked by reading the source:** every replaced edge, a seeded sample of 30 of commons-lang's 154 new edges (the
+command's `sample_of_new_pairs`, `--seed 0`), and all 15 of gson's. All are correct.
+- **Replaced:** 9 are calls of `ExceptionUtils.throwUnchecked`, where both overloads apply and javac picks the more
+  specific `<T extends Throwable>`, while the plug-in picked `<T>`. The other two are `getIfNull(duration,
+  Duration.ZERO)` (a `Duration` is not a `Supplier`) and a call that the plug-in had linked to its own method.
+- **Added:** overloads the plug-in left tied or did not match, such as `IntFunction` against `Supplier` for a lambda;
+  calls on lambda parameters, whose types only javac infers; enum constants calling their enum's constructor; and
+  calls in anonymous classes assigned to constants.
+
+**What it costs in the build:** on commons-lang the index command took 0.47 s to read the index and 0.48 s for the
+overlay, against 4.6 s for the language phases (one run, on a loaded machine).
+
 ## Limits
 
 - **Value flow:** a SCIP index records what each name resolves to, not where values go. In `h = f; h()` the index
@@ -114,9 +186,13 @@ uv run python eval/precise_mode.py labels --src /tmp/src --out labels.json
   sets misses, more than half (436 of 787) are of this kind: assigned and returned functions, lambdas, and dicts and
   lists of functions.
 - **Callees that are not graph nodes**, such as nested functions and lambdas, are counted in the overlay's stats
-  (`unmapped_callee`) and get no edge.
+  (`unmapped_callee`) and get no edge. A Java class's implicit default constructor is counted apart
+  (`implicit_constructor`).
+- **Java test sources** are covered only when the index includes them: `scip-java index` run through the build tool
+  indexes every source set it compiles.
 - **Cost:** making the index takes seconds to minutes (scip-python: 7 to 17 s on click, rich and code-intel), outside
   the build. Reading it inside the build takes a fraction of a second (below).
 
 Why an overlay, and not the index alone or a type checker inside the build:
-[decision 0055](decisions/0055-precise-mode-scip-overlay.md).
+[decision 0055](decisions/0055-precise-mode-scip-overlay.md). Why Java needs rules of its own:
+[decision 0056](decisions/0056-precise-mode-jvm-rules.md).

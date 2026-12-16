@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 from code_intel.tests.test_scip_overlay import SOURCES, _encode, _index
-from eval.precise_mode import graph, label_names, mod_of, precise_graph, pycg_names, scip_call_edges
+from eval.precise_mode import graph, label_names, mod_of, precise_graph, pycg_names, run_index, scip_call_edges
 
 
 def _repo(tmp_path: Path, git_repo) -> tuple[Path, Path]:
@@ -43,3 +44,15 @@ def test_the_graph_with_and_without_the_overlay(tmp_path: Path, git_repo) -> Non
     edges, nameable = pycg_names(precise)
     assert ("shop.checkout.checkout", "shop.cart.Cart.total") in edges
     assert "shop.cart.Cart.total" in nameable and "shop.checkout" in nameable
+
+
+def test_the_index_report_says_what_changed_and_why(tmp_path: Path, git_repo) -> None:
+    """`eval/precise_mode.py index`: the overlay's outcomes, its added edges by cause, and each new pair with the source
+    line to check it against."""
+    root, index = _repo(tmp_path, git_repo)
+    report = run_index(argparse.Namespace(repo=root, scip=index, sample=5, seed=0))
+    assert report["outcomes"]["added"] == 1 and report["calls_edges"]["added"] == 1
+    assert report["added_by_cause"] == {"new pair FUNCTION -> METHOD": 1}
+    (new,) = report["sample_of_new_pairs"]
+    assert new["callee"].endswith("Cart.total:Method") and new["source"] == "return cart.total()"
+    assert report["pairs_with_more_than_one_edge"] == 0 and set(report["seconds"]) == {"graph", "read_index", "overlay"}

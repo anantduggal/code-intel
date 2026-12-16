@@ -1,5 +1,6 @@
-"""Grade precise mode (`code-intel build --scip`) on Python, with two graders that are neither pyright nor Jedi
-(scip-python is built on pyright, and a grader must stay independent of what it grades).
+"""Grade precise mode (`code-intel build --scip`). On Python, two graders that are neither pyright nor Jedi
+(scip-python is built on pyright, and a grader must stay independent of what it grades); in any language, a report of
+what one index changes in one repository's graph (`index`).
 
 PyCG micro-benchmark: 696 small programs whose call graphs were written by hand and checked by running them
 (vitsalis/PyCG at 855432172f91, Apache-2.0):
@@ -21,6 +22,21 @@ four ways: tree-sitter alone (`ts`), scip-python alone (`scip`), their union, an
 `apply_scip_overlay` on the tree-sitter graph, the code path of `build --scip`). A repository laid out under `src/`
 gets a `pyrightconfig.json` naming it, without which scip-python cannot resolve the package's own imports (click: 484
 call edges instead of 1,720).
+
+Any language (`index`): the graph of every installed plug-in, then the overlay, as `build --scip` runs it. It reports
+the timings, the coverage and the outcomes; the added edges by cause; every replaced edge with its source line; and a
+seeded sample of new pairs, each to be checked by reading the source. Java, with a scip-java index made at the
+repository root (its Maven or Gradle integration, or its javac plug-in over the sources):
+
+    uv run python eval/precise_mode.py index --repo commons-lang --scip index.scip --out commons-lang.json
+
+Agreement with javac before and after is the Java oracle's score (eval/oracle/java_scip.py) of a build without and with
+the index. It is not independent: scip-java is javac, and the overlay takes its answers:
+
+    code-intel build --repo commons-lang --db plain/graph.db
+    code-intel build --repo commons-lang --db precise/graph.db --scip index.scip
+    uv run python -m eval.oracle.java_scip --index index.scip --repo commons-lang --graph plain
+    uv run python -m eval.oracle.java_scip --index index.scip --repo commons-lang --graph precise
 
 Naming, PyCG's micro-benchmark rules: module = path without .py, '/' -> '.', '.__init__' dropped; a definition is
 module + its enclosing classes and functions + its name; a call to class C is C.__init__ when C defines one; calls in
@@ -169,6 +185,109 @@ def precise_graph(root: Path, index: Path) -> tuple[KnowledgeGraph, OverlayStats
 
     g = graph(root)
     return g, apply_scip_overlay(g, index, root)
+
+
+def languages_graph(root: Path) -> KnowledgeGraph:
+    """The language phases' graph of ``root`` through every installed plug-in (Java, Go, Rust ...), as a build makes
+    it before precise mode's overlay."""
+    from pipeline.build import build_languages, legacy_plans
+    from pipeline.languages import load_plugins
+
+    return build_languages(legacy_plans(root, None, load_plugins(), disabled=set())).graph
+
+
+# -- any language: what the overlay does to a repository's graph ---------------------------------------------------
+
+
+def run_index(a: argparse.Namespace) -> dict:
+    """Lay one SCIP index over one repository's graph and report what changed, by cause.
+
+    Added edges are split by why the plug-in did not have them: the pair was already linked at another line (a plug-in
+    that writes one edge per caller and callee), the plug-in linked that call from another caller (a caller
+    convention), or the pair is new (by caller and callee kind). Replaced edges are listed with their source line, and
+    a seeded sample of new pairs too, so each can be checked by reading the source."""
+    import random
+
+    from code_intel.constants import EdgeType
+    from code_intel.scip.overlay import apply_scip_overlay
+
+    root: Path = a.repo.resolve()
+    t0 = time.perf_counter()
+    g = languages_graph(root)
+    t1 = time.perf_counter()
+    index = load_index(a.scip)
+    t2 = time.perf_counter()
+    plain = list(g.get_edges(edge_type=EdgeType.CALLS))
+    stats = apply_scip_overlay(g, index, root)
+    t3 = time.perf_counter()
+    after = list(g.get_edges(edge_type=EdgeType.CALLS))
+    lines: dict[str, list[str]] = {}
+
+    def where(e) -> dict:
+        n = g.get_node(e.source_id)
+        path = n.file_path if n is not None else ""
+        line = (e.metadata or {}).get("call_line") or 0
+        if path not in lines:
+            try:
+                lines[path] = (root / path).read_text(errors="replace").splitlines()
+            except OSError:
+                lines[path] = []
+        text = lines[path][line - 1].strip() if 0 < line <= len(lines[path]) else ""
+        return {"caller": e.source_id, "callee": e.target_id, "at": f"{path}:{line}", "source": text}
+
+    def kind(node_id: str) -> str:
+        n = g.get_node(node_id)
+        return n.kind.name if n is not None else "?"
+
+    old = {id(e) for e in plain}
+    pairs = {(e.source_id, e.target_id) for e in plain}
+    site_callers: dict[tuple[str, int, str], str] = {}
+    for e in plain:
+        n = g.get_node(e.source_id)
+        if n is not None:
+            site_callers.setdefault((n.file_path, (e.metadata or {}).get("call_line") or 0, e.target_id), e.source_id)
+    added = [e for e in after if id(e) not in old]
+    causes: Counter = Counter()
+    new_pairs = []
+    for e in added:
+        n = g.get_node(e.source_id)
+        key = (n.file_path if n is not None else "", (e.metadata or {}).get("call_line") or 0, e.target_id)
+        if (e.source_id, e.target_id) in pairs:
+            causes["pair linked at another line"] += 1
+        elif key in site_callers and site_callers[key] != e.source_id:
+            causes[f"call linked from another caller ({kind(site_callers[key])} in the plug-in)"] += 1
+        else:
+            causes[f"new pair {kind(e.source_id)} -> {kind(e.target_id)}"] += 1
+            new_pairs.append(e)
+    now = {id(e) for e in after}
+    replaced = [e for e in plain if id(e) not in now]
+    # a plug-in that writes one edge per caller and callee (`sites`) must still have one per pair afterwards
+    pairwise = {(e.source_id, e.target_id) for e in plain if "sites" in (e.metadata or {})}
+    pairwise_files = {g.get_node(src).file_path for src, _t in pairwise if g.get_node(src) is not None}
+    per_pair: Counter = Counter(
+        (e.source_id, e.target_id) for e in after if (n := g.get_node(e.source_id)) is not None and n.file_path in pairwise_files
+    )
+    sample = sorted(random.Random(a.seed).sample(new_pairs, min(a.sample, len(new_pairs))), key=lambda e: where(e)["at"])
+    report = {
+        "repo": root.name,
+        "index": {"tool": f"{index.tool} {index.version}".strip(), "documents": len(index.documents)},
+        "seconds": {"graph": round(t1 - t0, 2), "read_index": round(t2 - t1, 2), "overlay": round(t3 - t2, 2)},
+        "overlay": stats.summary(),
+        "outcomes": {
+            k: getattr(stats, k, None)
+            for k in ("call_sites", "confirmed", "added", "replaced", "kept", "unmapped_callee", "implicit_constructor")
+        },
+        "coverage": {"covered": stats.covered, "expected": stats.files_expected, "stale": len(stats.stale)},
+        "calls_edges": {"plain": len(plain), "precise": len(after), "added": len(added), "replaced": len(replaced)},
+        "added_by_cause": dict(causes.most_common()),
+        "pairs_with_more_than_one_edge": sum(1 for c in per_pair.values() if c > 1),
+        "replaced_edges": [where(e) for e in replaced],
+        "sample_of_new_pairs": [where(e) for e in sample],
+    }
+    print(stats.summary())
+    print("seconds:", report["seconds"], "| added by cause:", report["added_by_cause"])
+    print("pairs with more than one edge (one-edge-per-pair plug-ins):", report["pairs_with_more_than_one_edge"])
+    return report
 
 
 def pycg_names(g) -> tuple[set[tuple[str, str]], set[str]]:
@@ -333,8 +452,7 @@ def run_pycg(a: argparse.Namespace) -> dict:
     for k in labels:
         s = summary[k]
         print(
-            f"{k:8s} P {s['precision']:.3f}  R {s['recall']:.3f}  tp {s['tp']}  fp {s['fp']}  truth {s['truth']}  "
-            f"exact {s['exact']}/{s['cases']}"
+            f"{k:8s} P {s['precision']}  R {s['recall']}  tp {s['tp']}  fp {s['fp']}  truth {s['truth']}  exact {s['exact']}/{s['cases']}"
         )
     print(
         f"cases {len(per_case)}, errors {sum(1 for r in per_case if r['error'])}, {time.time() - t0:.0f} s "
@@ -420,10 +538,16 @@ def main() -> None:
     q.add_argument("--repos", default=",".join(LABEL_REPOS))
     for x in (p, q):
         x.add_argument("--scip-python", default="scip-python", help="the indexer's command line")
+    r = sub.add_parser("index", help="any language: what one index does to one repository's graph, by cause")
+    r.add_argument("--repo", type=Path, required=True, help="the repository root the index was built at")
+    r.add_argument("--scip", type=Path, required=True, help="the SCIP index")
+    r.add_argument("--sample", type=int, default=30, help="new pairs to list for checking by reading the source")
+    r.add_argument("--seed", type=int, default=0)
+    for x in (p, q, r):
         x.add_argument("--out", type=Path, required=True, help="JSON report")
     a = ap.parse_args()
     logging.disable(logging.WARNING)
-    report = run_pycg(a) if a.grader == "pycg" else run_labels(a)
+    report = {"pycg": run_pycg, "labels": run_labels, "index": run_index}[a.grader](a)
     a.out.write_text(json.dumps(report, indent=1))
 
 
