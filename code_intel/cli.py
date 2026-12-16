@@ -33,7 +33,7 @@ from code_intel.companions.cli import companions
 from code_intel.contextpack import pack, plan
 from code_intel.explorer.command import register as register_explorer
 from code_intel.extras import has_extra
-from code_intel.freshness.refresh import inputs_digest, published_is_current, refresh, worktree_clean
+from code_intel.freshness.refresh import inputs_digest, published_is_current, refresh, worktrees_clean
 from code_intel.freshness.revisions import BuildLocked, Revision, RevisionStore, resolve_graph
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph
@@ -357,8 +357,7 @@ def _build_into(
     # ── Incremental build (Phase 46) ──
     frontend_root_inc = Path(frontend) if frontend else None
     digest: str | None = inputs_digest(scan, frontend_root_inc, no_language)
-    roots = [repo_path] + ([frontend_root_inc] if frontend_root_inc and frontend_root_inc.exists() else [])
-    if not all(worktree_clean(root) for root in roots):
+    if not worktrees_clean(repo_path, frontend_root_inc):
         digest = None  # a graph read from uncommitted edits is never the base of a no-op
 
     incremental_succeeded = False
