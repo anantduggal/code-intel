@@ -110,13 +110,14 @@ def trace_calls(
             graph.add_edge(edge)
 
     logger.info(
-        "Call tracing complete: %d calls extracted, %d resolved (same_file=%d, import_resolved=%d, receiver_method=%d, global_fuzzy=%d), %d skipped",
+        "Call tracing complete: %d calls extracted, %d resolved (same_file=%d, import_resolved=%d, receiver_method=%d, global_fuzzy=%d), %d recursive self-calls, %d skipped",
         stats.total,
         stats.resolved,
         stats.same_file,
         stats.import_resolved,
         stats.receiver_method,
         stats.global_fuzzy,
+        stats.self_calls,
         stats.skipped,
     )
 
@@ -136,6 +137,7 @@ class _ResolutionStats:
     import_resolved: int = 0
     receiver_method: int = 0
     global_fuzzy: int = 0
+    self_calls: int = 0
     skipped: int = 0
 
 
@@ -487,6 +489,14 @@ def _resolve_call(
 ) -> Edge | None:
     """Resolve a single call through the 4-tier cascade. First match wins."""
     stats.total += 1
+
+    # A simple call to the enclosing function's own name is recursion: it binds
+    # to the caller itself. Stop here, so it never falls through to the fuzzy
+    # tier (which would link an unrelated same-named function elsewhere).
+    if call.call_type == "simple" and same_file_index.get((call.caller_file, call.call_name)) == call.caller_node_id:
+        stats.resolved += 1
+        stats.self_calls += 1
+        return None
 
     # Tier 1: Same-file (confidence 1.0) -- simple calls only
     edge = _resolve_tier1(call, same_file_index)
