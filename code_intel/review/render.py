@@ -46,7 +46,7 @@ def render_text(report: Report, max_evidence: int = 5) -> str:
         out.append("Blast radius (changed symbols by callers):")
         for s in hot:
             out.append(f"  {s.change:9} {s.name:32} {s.callers:4} callers in {s.caller_files} file(s), "
-                       f"{s.callers_outside_diff} outside the diff, {len(s.tests)} test(s){'  [hub]' if s.hub else ''}"
+                       f"{s.callers_outside_diff} outside the diff, {s.tests_selected} test(s){'  [hub]' if s.hub else ''}"
                        f"{'  [public]' if s.public else ''}")
         out.append("")
     if report.tests_to_run:
@@ -97,7 +97,7 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
         lines += ["<details><summary>Blast radius</summary>", "", "| symbol | change | callers | files | outside diff | tests |",
                   "|---|---|---:|---:|---:|---:|"]
         for s in hot:
-            lines.append(f"| `{s.name}` | {s.change} | {s.callers} | {s.caller_files} | {s.callers_outside_diff} | {len(s.tests)} |")
+            lines.append(f"| `{s.name}` | {s.change} | {s.callers} | {s.caller_files} | {s.callers_outside_diff} | {s.tests_selected} |")
         lines += ["", "</details>", ""]
     if report.tests_to_run:
         lines += ["<details><summary>Tests that reach the change</summary>", "",

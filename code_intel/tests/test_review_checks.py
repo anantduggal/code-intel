@@ -10,6 +10,7 @@ from click.testing import CliRunner
 from code_intel.review.engine import parse_range, review
 from code_intel.review.linemap import parse_unified
 from code_intel.review.model import SCHEMA
+from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE
 
@@ -210,6 +211,19 @@ def test_body_only_change_has_no_blocking_findings(shop):
     assert report.counts()["error"] == 0 and report.counts()["warning"] == 0, [f.title for f in report.findings]
     [quote] = [c for c in report.changed if c.name == "quote"]
     assert quote.change == "modified"
+
+
+def test_blast_radius_counts_every_selected_test_not_the_five_it_lists(shop):
+    # The changed symbol lists the first 5 tests to run; its count is every test the selection finds.
+    tests = "".join(f"\n\ndef test_quote_{i}():\n    assert quote([{i}]) >= 0\n" for i in range(7))
+    shop.write("tests/test_quotes.py", "from shop.orders import quote" + tests)
+    shop.commit("quote tests")
+    _change(shop, "shop/orders.py", "    return apply_discount(Cart(items).total(), 5)",
+            "    return apply_discount(Cart(items).total(), 10)")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [quote] = [c for c in report.changed if c.name == "quote"]
+    assert len(quote.tests) == 5 and quote.tests_selected == 7
+    assert "7 test(s)" in render_text(report)
 
 
 def test_constructor_signature_change(shop):
