@@ -28,6 +28,7 @@ class BuildProfile:
         self.stage = "setup"
         self.mode = "incremental" if incremental else "full"
         self.stages: list[dict] = []
+        self.work: dict[str, int] = {}
 
     def mark(self, name: str) -> None:
         now = perf_counter()
@@ -36,6 +37,9 @@ class BuildProfile:
             "wall_s": now - self.last,
             "peak_rss_bytes": peak_rss_bytes(),
         })
+        if self.work:
+            self.stages[-1]["work"] = self.work
+            self.work = {}
         self.stage = name
         self.last = now
 
@@ -56,6 +60,16 @@ def stage(name: str) -> None:
     profile = _current.get()
     if profile is not None:
         profile.mark(name)
+
+
+def count_work(name: str, amount: int = 1) -> None:
+    """Accumulate a work counter in this occurrence of the active build stage.
+
+    Pass counts already available to the caller. Do not walk a collection to measure it.
+    """
+    profile = _current.get()
+    if profile is not None:
+        profile.work[name] = profile.work.get(name, 0) + amount
 
 
 def full_fallback() -> None:
