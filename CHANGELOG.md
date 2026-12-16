@@ -47,6 +47,20 @@
 
 ### Changed
 
+- **CLI errors say what to do next.** The missing graph, not a git repository, an unknown language, a build already
+  running, `check --strict` without a baseline, a missing API key and a missing docs folder each print an `Error:`
+  line, then a `Next:` line with the command or change that fixes it.
+- **`code-intel build --json` and `code-intel check --json`.** With `--json`, build prints one JSON object (the mode:
+  full, incremental or current; the published revision; the time; the node and edge counts) and every progress
+  line goes to stderr. check prints `ok`, the violations, the graph size and, with `--strict`, the Layer-2
+  differences it reports.
+- **One line about semantic search instead of a warning.** Without Gemini credentials, a build says nothing about
+  Gemini. When a full build ends with no semantic index at all (no local model and no Gemini index), it prints one
+  line saying so and the local step that turns it on: `pip install 'fastembed>=0.10,<0.11' && code-intel models
+  pull`, or `code-intel models pull` when fastembed is already there. Before, a plain install printed the Gemini
+  extra's install hint as a warning on every build. With `CODE_INTEL_EMBED_MODEL=off` it says nothing. With
+  credentials set, a failure still warns, then says what to do next.
+- **Help text**: `build` describes what it builds and where.
 - **README** rewritten as a landing page: what it is, a 30-second demo, measured numbers, install. The long
   sections moved to the docs site. Their example outputs, which no run had produced, were dropped.
 

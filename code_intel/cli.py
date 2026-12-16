@@ -10,7 +10,9 @@ Provides subcommands:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -20,7 +22,7 @@ import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
     from code_intel.intent.models import EnrichmentState
@@ -34,7 +36,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.explorer.command import register as register_explorer
 from code_intel.extras import has_extra
 from code_intel.freshness.delta import compute_storage_delta, storage_fingerprint
-from code_intel.freshness.revisions import BuildLocked, RevisionStore, resolve_graph
+from code_intel.freshness.revisions import BuildLocked, Revision, RevisionStore, resolve_graph
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, stage
@@ -82,6 +84,10 @@ from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
 from search.build import default_source_roots, write_search_indexes
 from search.embeddings import build_embedding_index, embeddings_configured
+from search.local_embed import DEFAULT_MODEL as DEFAULT_EMBED_MODEL
+from search.local_embed import MODEL_ENV as EMBED_MODEL_ENV
+from search.local_embed import MODELS as EMBED_MODELS
+from search.local_embed import load_local_embedder
 from search.text_repr import generate_text_representations
 
 DEFAULT_DB_PATH = ".code-intel/graph.db"
@@ -93,15 +99,20 @@ INCREMENTAL_COMMIT_THRESHOLD = 100  # D-14: >100 commits -> full rebuild
 INCREMENTAL_CASCADE_CAP = 500  # D-05: >500 cascade files -> full rebuild
 
 
+def _fail(message: str, next_step: str = "", code: int = 1) -> NoReturn:
+    """The CLI's one error style: ``Error: <message>``, then the command or change that fixes it when there is one,
+    on stderr; exit with *code*."""
+    click.echo(f"Error: {message}", err=True)
+    if next_step:
+        click.echo(f"  Next: {next_step}", err=True)
+    sys.exit(code)
+
+
 def _validate_db(db: str) -> Path:
     """Resolve ``--db`` to the published revision and check it exists, exit with a helpful message if not."""
     db_path = resolve_graph(db)
     if not db_path.exists():
-        click.echo(
-            f"Error: Database not found at '{db_path}'.\nRun `code-intel build` first to create the graph.",
-            err=True,
-        )
-        sys.exit(1)
+        _fail(f"no graph at '{db_path}'.", f"build it first: code-intel build --repo <repo> --db {db}")
     return db_path
 
 
@@ -177,23 +188,66 @@ def _changed_by_full_build_languages(
     return sorted(p for p in paths | set(dirty) if owned(p))
 
 
-def _build_embeddings(text_reprs: dict[str, str], output_dir: Path, log: Callable[[str], None]) -> None:
-    """Build the embedding index if embeddings are configured; skip quietly if not.
+def _build_embeddings(text_reprs: dict[str, str], output_dir: Path, log: Callable[[str], None]) -> bool:
+    """Build and save the Gemini embedding index when credentials are set; True if it was saved.
 
-    Embeddings are optional. With the extra installed but no credentials set, the
-    build says so only in verbose output. A missing extra still prints its install
-    hint, and a configured backend that fails still warns on stderr.
+    Embeddings are optional, so without credentials the build is quiet: one verbose line when the extra is
+    installed, and a full build's note names the local route instead (``_semantic_search_step``). With credentials,
+    a failure (a malformed key, the extra not installed) warns on stderr and names the way out: BM25 and exact-name
+    search do not need the index.
     """
-    if has_extra("embeddings") and not embeddings_configured():
-        log("Embedding index skipped (no embedding credentials configured)")
-        return
+    if not embeddings_configured():
+        if has_extra("embeddings"):
+            log("Embedding index skipped (no embedding credentials configured)")
+        return False
     log("Building embedding index...")
     try:
-        embedding = build_embedding_index(text_reprs, cache_dir=output_dir)
-        embedding.save(output_dir / "embedding_index")
-        log("Embedding index saved")
-    except Exception as exc:
+        build_embedding_index(text_reprs, cache_dir=output_dir).save(output_dir / "embedding_index")
+    except Exception as exc:  # any failure of the optional cloud step leaves a working graph; say why and move on
         click.echo(f"  Warning: Embedding index skipped ({exc})", err=True)
+        click.echo("  Next: fix what the warning names, or unset GCP_CREDENTIALS_JSON: BM25 and exact-name search "
+                   "work without it", err=True)
+        return False
+    log("Embedding index saved")
+    return True
+
+
+def _semantic_search_off_note() -> str:
+    """After a build with no semantic index: why, and the local route that turns it on (no API key, no network).
+
+    Empty when the user turned local embeddings off (CODE_INTEL_EMBED_MODEL=off): they chose it, so no note.
+    The checks are the ones ``load_local_embedder`` makes, without loading anything.
+    """
+    name = os.environ.get(EMBED_MODEL_ENV, DEFAULT_EMBED_MODEL)
+    if name.lower() in ("", "none", "off"):
+        return ""
+    if name not in EMBED_MODELS:
+        why, step = f"{EMBED_MODEL_ENV}={name!r} is not a supported model", "code-intel models list"
+    elif importlib.util.find_spec("fastembed") is None:
+        why, step = "the local embedding library is not installed", "pip install 'fastembed>=0.10,<0.11' && code-intel models pull"
+    else:
+        why, step = f"the model {name} is not downloaded", "code-intel models pull"
+    return f"  Semantic search is off: {why} (BM25 and exact-name search work without it).\n  Next: {step}"
+
+
+def _semantic_search_step(
+    text_reprs: dict[str, str], output_dir: Path, local_embedder: object | None, log: Callable[[str], None]
+) -> None:
+    """A full build's semantic search: the Gemini index when it is configured. When neither it nor a local model
+    indexed the symbols, one note that says what is missing and the command that turns it on."""
+    if not _build_embeddings(text_reprs, output_dir, log) and local_embedder is None and (note := _semantic_search_off_note()):
+        click.echo(note, err=True)
+
+
+def _build_json(mode: str, revision: Revision | None, elapsed: float, db: str, state_dir: Path) -> str:
+    """``build --json``: what was published (or found current) and its size, read from that revision's manifest.
+    One shape for every mode, so a script reads the same keys after a full, an incremental or a no-op build."""
+    folder = revision.path if revision else state_dir
+    manifest = BuildManifest.load(folder)
+    return json.dumps({
+        "mode": mode, "revision": revision.rev if revision else None, "elapsed_s": round(elapsed, 2), "db": db,
+        "nodes": getattr(manifest, "node_count", None), "edges": getattr(manifest, "edge_count", None),
+    }, indent=2)
 
 
 def _in_backend_tree(path: str) -> bool:
@@ -688,8 +742,8 @@ def _disabled_languages(plugins, no_language: tuple[str, ...], scan: ScanContext
     known = {p.id for p in plugins}
     unknown = sorted((set(no_language) | enabled) - known)
     if unknown:
-        click.echo(f"Error: unknown language(s) {', '.join(unknown)}; known: {', '.join(sorted(known))}", err=True)
-        sys.exit(1)
+        _fail(f"unknown language(s) {', '.join(unknown)}; known: {', '.join(sorted(known))}",
+              "`code-intel languages` lists the plug-ins and whether each grammar is installed")
     return disabled
 
 
@@ -726,6 +780,7 @@ _register_advanced_commands()
 @click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
 @click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print a JSON summary (progress goes to stderr)")
 @profile_build  # times the whole publication: lock, stage, build, publish
 def build(
     repo: str,
@@ -739,25 +794,45 @@ def build(
     exclude_file: Path | None = None,
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
+    as_json: bool = False,
 ) -> None:
-    """Build the complete code intelligence graph from a repository.
+    """Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.
 
     Each build writes a new revision under <db dir>/graphs/ and publishes it atomically
     (<db dir>/CURRENT), so servers that have the graph open keep serving the previous
     revision instead of blocking the build. One build runs at a time per state directory.
     """
     repo_path = Path(repo).resolve()
-    if not (repo_path / ".git").exists():
-        click.echo(f"Error: {repo_path} is not a git repository.", err=True)
-        sys.exit(1)
-
+    _require_git_repo(repo_path)
     store = RevisionStore(Path(db).parent)
     started = time.perf_counter()
+    # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
+    with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+        mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
+                                        frontend, exclude, exclude_file, config, no_language)
+    if as_json:
+        click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
+
+
+def _require_git_repo(repo_path: Path) -> None:
+    """Stop with the next step when *repo_path* is not a git checkout: the walker indexes the files git tracks."""
+    if not (repo_path / ".git").exists():
+        _fail(f"{repo_path} is not a git repository (code-intel indexes the files git tracks).",
+              "pass --repo <path to a git checkout>, or run `git init && git add -A` there first")
+
+
+def _publish_build(
+    repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
+    full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
+    config: Path | None, no_language: tuple[str, ...],
+) -> tuple[str, Revision | None]:
+    """Build into a staging revision and publish it, or find the published one current. Returns the build's mode
+    (full, incremental or current) and the revision now published."""
     if incremental and _published_is_current(repo_path, store.input_dir(), frontend, exclude, exclude_file, config,
                                              no_language, verbose):
         current = store.current()
         click.echo(f"Graph is current (revision {current.rev if current else 'legacy'}); nothing to build")
-        return
+        return "current", current
     bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock():
@@ -777,9 +852,9 @@ def build(
                           incremental=bool(went_incremental), update=not bootstrap)  # SLO: commit -> queryable
             store.gc()
     except BuildLocked as exc:
-        click.echo(f"Error: {exc}; try again when it finishes.", err=True)
-        sys.exit(3)
+        _fail(f"{exc}.", "try again when it finishes", code=3)
     click.echo(f"Published revision {revision.rev}")
+    return ("incremental" if went_incremental else "full"), revision
 
 
 @with_parse_session  # each file is tree-sitter-parsed once per build, shared by all stages
@@ -798,16 +873,13 @@ def _build_into(
 ) -> bool:
     """Run the build pipeline into the directory of ``db`` (a staging revision). True if it ran incrementally."""
     repo_path = Path(repo).resolve()
-    if not (repo_path / ".git").exists():
-        click.echo(f"Error: {repo_path} is not a git repository.", err=True)
-        sys.exit(1)
+    _require_git_repo(repo_path)
     from code_intel.repo_config import ConfigError
 
     try:
         scan = build_scan_context(repo_path, exclude, exclude_file, config)
     except ConfigError as exc:
-        click.echo(f"Error: {exc}", err=True)
-        sys.exit(1)
+        _fail(str(exc))
 
     db_path = Path(db)
     output_dir = db_path.parent
@@ -879,8 +951,7 @@ def _build_into(
     try:
         plans = legacy_plans(repo_path, frontend_root, plugins, disabled=disabled, scan=scan, log=_log)
     except ValueError as exc:
-        click.echo(f"Error: {exc}", err=True)
-        sys.exit(1)
+        _fail(str(exc))
     if len(plans) == 1:
         _log("Frontend repository not found, skipping TypeScript parsing")
     lang_build = build_languages(plans)
@@ -963,12 +1034,15 @@ def _build_into(
 
     _log("Building BM25 + symbol indexes...")
     stage("search_index")
+    # Loaded here rather than passed as "auto" (which does the same load inside), so the build knows whether
+    # semantic search is on and can say how to turn it on when it is not.
+    local_embedder = load_local_embedder()
     write_search_indexes(graph, output_dir, text_reprs, build_bm25=build_bm25_index,
-        source_roots=default_source_roots(repo_path, frontend_root), embedder="auto",
+        source_roots=default_source_roots(repo_path, frontend_root), embedder=local_embedder,
     )
 
     stage("embeddings")
-    _build_embeddings(text_reprs, output_dir, _log)
+    _semantic_search_step(text_reprs, output_dir, local_embedder, _log)
 
     # ── Intent enrichment (Phase 14 + 21, gated on --enrich) ──
     if enrich:
@@ -1170,19 +1244,16 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     from code_intel.extras import has_extra
 
     if not has_extra("synthesis"):
-        click.echo("Error: synthesize needs the optional 'synthesis' extra: pip install 'code-intel[synthesis]'", err=True)
-        sys.exit(1)
+        _fail("synthesize needs the optional 'synthesis' extra.", "pip install 'code-intel[synthesis]'")
     if not os.getenv("ANTHROPIC_API_KEY"):
-        click.echo("Error: ANTHROPIC_API_KEY not set.", err=True)
-        sys.exit(1)
+        _fail("ANTHROPIC_API_KEY not set.",
+              "export ANTHROPIC_API_KEY=..., or use `code-intel docs` for module docs that need no LLM")
 
     # Exactly one of scope or --recent must be provided
     if recent and scope:
-        click.echo("Error: Provide either SCOPE or --recent, not both.", err=True)
-        sys.exit(1)
+        _fail("Provide either SCOPE or --recent, not both.")
     if not recent and not scope:
-        click.echo("Error: Provide a SCOPE (PR number or commit range) or use --recent.", err=True)
-        sys.exit(1)
+        _fail("Provide a SCOPE (PR number or commit range) or use --recent.")
 
     db_path = _validate_db(db)
 
@@ -1251,8 +1322,8 @@ def backfill_features(docs_dir: str) -> None:
     """
     docs_path = Path(docs_dir)
     if not docs_path.exists():
-        click.echo(f"Error: Directory not found: {docs_path}", err=True)
-        sys.exit(1)
+        _fail(f"directory not found: {docs_path}",
+              "pass --docs-dir <folder of feature docs>, or write some first with `code-intel synthesize`")
 
     # Rebuild JSON index from markdown files
     index = FeatureIndex(docs_path)
@@ -1304,8 +1375,10 @@ def backfill_features(docs_dir: str) -> None:
     help="Exact comparison with --baseline: Layer-1 nodes, key attributes, edges and coupling must match; "
     "Layer-2 differences are reported, not failed",
 )
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print the result as JSON")
 def check(
-    db: str, baseline: str | None, repo: str | None, tolerance: float, frontend: str | None = None, strict: bool = False
+    db: str, baseline: str | None, repo: str | None, tolerance: float, frontend: str | None = None, strict: bool = False,
+    as_json: bool = False,
 ) -> None:
     """Check graph invariants; exit 1 on any violation."""
     import subprocess
@@ -1313,14 +1386,12 @@ def check(
     from pipeline.invariants import check_invariants, layer2_report, search_ghosts, strict_violations
 
     if strict and not baseline:
-        click.echo("Error: --strict needs --baseline (a full build of the same commit)", err=True)
-        sys.exit(2)
+        _fail("--strict needs --baseline.", "pass --baseline <graph.db of a full build of the same commit>", code=2)
 
     def _load(path: str) -> KnowledgeGraph:
         pickle_path = resolve_graph(path).parent / "graph.pickle"
         if not pickle_path.exists():
-            click.echo(f"Error: {pickle_path} not found", err=True)
-            sys.exit(2)
+            _fail(f"{pickle_path} not found.", f"build the graph first: code-intel build --repo <repo> --db {path}", code=2)
         graph, _ = KnowledgeGraph.deserialize(pickle_path)
         return graph
 
@@ -1337,14 +1408,29 @@ def check(
     ghosts = search_ghosts(graph, resolve_graph(db).parent)
     if ghosts:
         violations.append(ghosts)
+    layer2: dict[str, tuple[object, object]] = {}
     if strict and base is not None:
         violations += strict_violations(graph, base)
-        for key, (have, want) in layer2_report(graph, base).items():
+        layer2 = layer2_report(graph, base)
+    _report_check(violations, layer2, strict, graph, as_json)
+
+
+def _report_check(
+    violations: list[Any], layer2: dict[str, tuple[object, object]], strict: bool, graph: KnowledgeGraph, as_json: bool
+) -> NoReturn:
+    """Print check's result and exit 1 on any violation. As lines: INFO for each Layer-2 difference (reported, not
+    failed), FAIL for each violation, then the count. With --json, the same facts as one object on stdout."""
+    if as_json:
+        click.echo(json.dumps({"ok": not violations, "strict": strict, "violations": [str(v) for v in violations],
+                               "layer2": {k: {"graph": have, "baseline": want} for k, (have, want) in layer2.items()},
+                               "nodes": graph.node_count, "edges": graph.edge_count}, indent=2, default=str))
+    else:
+        for key, (have, want) in layer2.items():
             click.echo(f"INFO layer2 {key}: {have} vs baseline {want}")
-    for v in violations:
-        click.echo(f"FAIL {v}")
-    mode = " (strict)" if strict else ""
-    click.echo(f"{len(violations)} violations{mode} ({graph.node_count} nodes, {graph.edge_count} edges)")
+        for v in violations:
+            click.echo(f"FAIL {v}")
+        mode = " (strict)" if strict else ""
+        click.echo(f"{len(violations)} violations{mode} ({graph.node_count} nodes, {graph.edge_count} edges)")
     sys.exit(1 if violations else 0)
 
 
@@ -1378,12 +1464,7 @@ def docs(
     repo_path = Path(repo).resolve()
     db_path = resolve_graph(Path(db) if db else repo_path / DEFAULT_DB_PATH)
     if not (db_path.parent / "graph.pickle").exists():
-        click.echo(
-            f"Error: no graph at {db_path.parent / 'graph.pickle'}.\n"
-            f"Build it first: code-intel build --repo {repo} --db {db_path}",
-            err=True,
-        )
-        sys.exit(1)
+        _fail(f"no graph at {db_path.parent / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
     out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
     opts = DocsOptions(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
@@ -1416,9 +1497,7 @@ def docs(
             for rel in rels:
                 click.echo(f"    {label:8s}{rel}")
     if check and result.stale:
-        click.echo(f"Error: the docs in {out_dir} are out of date.", err=True)
-        click.echo(f"  Next: code-intel docs --repo {repo} --out {out}", err=True)
-        sys.exit(1)
+        _fail(f"the docs in {out_dir} are out of date.", f"code-intel docs --repo {repo} --out {out}")
 
 
 @cli.command()

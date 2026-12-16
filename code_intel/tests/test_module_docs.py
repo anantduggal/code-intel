@@ -233,7 +233,7 @@ def test_cli_docs_json_and_missing_graph(shop, tmp_path):
 
     missing = CliRunner().invoke(cli, ["docs", "--repo", str(tmp_path / "nowhere")])
     assert missing.exit_code == 1
-    assert "Build it first: code-intel build" in missing.output
+    assert "Next: build it first: code-intel build" in missing.output
 
 
 def test_dry_run_writes_nothing_and_reports_each_change(shop, tmp_path):
