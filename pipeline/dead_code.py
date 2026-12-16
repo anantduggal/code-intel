@@ -903,6 +903,151 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
     return targets
 
 
+# Methods a stdlib base class calls implicitly: base class name -> (method names, name prefixes).
+STDLIB_PROTOCOL_METHODS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {}
+_IO_METHODS = frozenset({
+    "read", "read1", "readall", "readinto", "readinto1", "readline", "readlines", "write", "writelines",
+    "readable", "writable", "seekable", "seek", "tell", "truncate", "flush", "close", "fileno", "isatty", "detach",
+})
+for _base in ("IOBase", "RawIOBase", "BufferedIOBase", "TextIOBase"):
+    STDLIB_PROTOCOL_METHODS[_base] = (_IO_METHODS, ())
+STDLIB_PROTOCOL_METHODS.update({
+    "NodeVisitor": (frozenset({"generic_visit", "visit"}), ("visit_",)),
+    "NodeTransformer": (frozenset({"generic_visit", "visit"}), ("visit_",)),
+    "Handler": (frozenset({"emit", "flush", "close", "handle", "format", "createLock", "acquire", "release"}), ()),
+    "StreamHandler": (frozenset({"emit", "flush", "close", "format"}), ()),
+    "Formatter": (frozenset({"format", "formatTime", "formatException", "formatStack", "formatMessage", "usesTime",
+                             "get_value", "get_field", "format_field", "convert_field", "parse", "check_unused_args"}),
+                  ()),
+    "Filter": (frozenset({"filter"}), ()),
+    "JSONEncoder": (frozenset({"default", "encode", "iterencode"}), ()),
+    "Thread": (frozenset({"run"}), ()),
+    "BaseRequestHandler": (frozenset({"setup", "handle", "finish"}), ()),
+    "StreamRequestHandler": (frozenset({"setup", "handle", "finish"}), ()),
+    "BaseHTTPRequestHandler": (frozenset({"handle", "log_message", "log_request", "log_error"}), ("do_",)),
+    "SimpleHTTPRequestHandler": (frozenset({"handle", "log_message", "translate_path"}), ("do_",)),
+    "HTMLParser": (frozenset({"close", "reset"}), ("handle_",)),
+    "Cmd": (frozenset({"default", "emptyline", "precmd", "postcmd", "preloop", "postloop", "completedefault"}),
+            ("do_", "help_", "complete_")),
+    "TestCase": (frozenset({"setUp", "tearDown", "setUpClass", "tearDownClass", "asyncSetUp", "asyncTearDown"}),
+                 ("test",)),
+    "Action": (frozenset({"format_usage"}), ()),
+})
+
+_ASV_PREFIXES = ("time_", "timeraw_", "mem_", "peakmem_", "track_")
+_ASV_HOOKS = frozenset({"setup", "teardown", "setup_cache"})
+
+
+def _dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
+    """(ignore_names, ignore_decorators) globs from ``[tool.code-intel.dead-code]``, else ``[tool.vulture]``."""
+    pyproject = repo_path / "pyproject.toml"
+    if not pyproject.is_file():
+        return [], []
+    try:
+        import tomllib
+
+        tool = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("tool", {})
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not read %s: %s", pyproject, exc)
+        return [], []
+    own = tool.get("code-intel", {}).get("dead-code")
+    if isinstance(own, dict):
+        names, decorators = own.get("ignore-names", []), own.get("ignore-decorators", [])
+    else:
+        vulture = tool.get("vulture", {})
+        names, decorators = vulture.get("ignore_names", []), vulture.get("ignore_decorators", [])
+    as_list = lambda v: [x for x in (v if isinstance(v, list) else [v]) if isinstance(x, str)]  # noqa: E731
+    return as_list(names), as_list(decorators)
+
+
+def _asv_benchmark_dir(repo_path: Path) -> str | None:
+    """The asv benchmark directory (repo-relative) when ``asv.conf.json`` exists, else None."""
+    conf = repo_path / "asv.conf.json"
+    if not conf.is_file():
+        return None
+    import json
+
+    try:
+        text = "\n".join(line for line in conf.read_text(encoding="utf-8").splitlines()
+                         if not line.lstrip().startswith("//"))
+        data = json.loads(text)
+    except (OSError, ValueError):
+        data = {}
+    bench = data.get("benchmark_dir", "benchmarks") if isinstance(data, dict) else "benchmarks"
+    return str(bench).strip("./") or "benchmarks"
+
+
+def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
+    """Alive roots that no call or read reveals (vulture's whitelist idea, as data)."""
+    import fnmatch
+
+    roots: dict[str, str] = {}
+    ignore_names, ignore_decorators = _dead_code_config(repo_path)
+    for nid, node in symbol_by_id.items():
+        bare = node.name.rsplit(".", 1)[-1]
+        for pattern in ignore_names:
+            if fnmatch.fnmatchcase(bare, pattern) or fnmatch.fnmatchcase(node.qualified_name or "", pattern):
+                roots[nid] = f"alive_whitelist: ignore-names pattern '{pattern}'"
+                break
+        else:
+            for dec in node.decorators or ():
+                normal = "@" + dec.lstrip("@").split("(", 1)[0].strip()
+                pattern = next((p for p in ignore_decorators if fnmatch.fnmatchcase(normal, p)), None)
+                if pattern is not None:
+                    roots[nid] = f"alive_whitelist: ignore-decorators pattern '{pattern}'"
+                    break
+
+    # Stdlib protocol methods: a class whose (transitive, in-repo) base is a known stdlib base
+    parents: dict[str, set[str]] = defaultdict(set)
+    for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
+        parents[edge.source_id].add(edge.target_id)
+    internal_parent_names = {cid: {pid.rsplit(":", 2)[1].rsplit(".", 1)[-1] for pid in pids} for cid, pids in parents.items()}
+    own_families: dict[str, set[str]] = {}
+    for nid, node in symbol_by_id.items():
+        if node.kind != NodeKind.CLASS:
+            continue
+        fams = set()
+        for base in (node.metadata or {}).get("base_classes") or ():
+            name = base.split("[", 1)[0].rsplit(".", 1)[-1].strip()
+            if name in STDLIB_PROTOCOL_METHODS and name not in internal_parent_names.get(nid, ()):
+                fams.add(name)
+        own_families[nid] = fams
+
+    def families(cid: str, seen: frozenset[str] = frozenset()) -> set[str]:
+        out = set(own_families.get(cid, ()))
+        for pid in parents.get(cid, ()):
+            if pid not in seen:
+                out |= families(pid, seen | {cid})
+        return out
+
+    for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
+        method = symbol_by_id.get(edge.target_id)
+        if method is None or method.kind != NodeKind.METHOD or edge.source_id not in own_families:
+            continue
+        bare = method.name.rsplit(".", 1)[-1]
+        for fam in sorted(families(edge.source_id)):
+            names, prefixes = STDLIB_PROTOCOL_METHODS[fam]
+            if bare in names or bare.startswith(prefixes):
+                roots.setdefault(edge.target_id, f"alive_protocol: {fam}.{bare} is called by the stdlib base")
+                break
+
+    # asv benchmarks: discovered by name under the benchmark dir
+    bench_dir = _asv_benchmark_dir(repo_path)
+    if bench_dir is not None:
+        prefix = bench_dir.rstrip("/") + "/"
+        for nid, node in symbol_by_id.items():
+            if not node.file_path.startswith(prefix) or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+                continue
+            bare = node.name.rsplit(".", 1)[-1]
+            if bare.startswith(_ASV_PREFIXES) or (node.kind == NodeKind.METHOD and bare in _ASV_HOOKS):
+                roots.setdefault(nid, "alive_framework: asv benchmark")
+                if node.kind == NodeKind.METHOD:
+                    cls_id = f"{node.file_path}:{node.name.rsplit('.', 1)[0]}:{NodeKind.CLASS}"
+                    if cls_id in symbol_by_id:
+                        roots.setdefault(cls_id, "alive_framework: asv benchmark suite")
+    return roots
+
+
 def _module_names_for_file(file_path: str) -> set[str]:
     """Dotted module names a file can be imported as ("src/pkg/a.py" -> {"src.pkg.a", "pkg.a"})."""
     if not file_path.endswith(".py"):
@@ -1043,6 +1188,10 @@ def detect_dead_code(
 
     # 3a. Declared entry points (console scripts, plugin entry points)
     for nid, reason in _entry_point_roots(symbol_by_id, repo_path).items():
+        alive_reasons.setdefault(nid, reason)
+
+    # 3a'. Whitelists: configured globs, stdlib protocol methods, asv benchmarks
+    for nid, reason in _whitelist_roots(graph, symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
 
     logger.info("Alive classifications: %d", len(alive_reasons))
