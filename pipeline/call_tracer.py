@@ -170,8 +170,13 @@ def _build_import_name_index(
 
     For 'from X import Y': local_name is Y (or alias if aliased).
     For 'import X.Y.Z as W': local_name is W.
+
+    Function-local (``deferred``) imports apply file-wide as a fallback: a
+    module-scope binding of the same name wins, and two deferred imports that bind
+    one name to different targets are dropped as ambiguous.
     """
     index: dict[tuple[str, str], str] = {}
+    deferred: dict[tuple[str, str], str | None] = {}
     for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
         # Extract importing file path from source_id
         # source_id format: "{file_path}:{filename}:File"
@@ -191,7 +196,15 @@ def _build_import_name_index(
                 continue
             local_name = target_parts[1]
 
-        index[(file_path, local_name)] = edge.target_id
+        key = (file_path, local_name)
+        if edge.metadata.get("deferred"):
+            prev = deferred.get(key, edge.target_id)
+            deferred[key] = edge.target_id if prev == edge.target_id else None
+        else:
+            index[key] = edge.target_id
+    for key, target in deferred.items():
+        if target is not None:
+            index.setdefault(key, target)
     return index
 
 

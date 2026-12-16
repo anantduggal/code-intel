@@ -514,20 +514,45 @@ def _extract_import_metadata(tree: Tree, file_path: str) -> list[dict[str, Any]]
 
     Returns a list of import records matching the shape expected by
     import_resolver._build_raw_imports_from_metadata().
+
+    Imports are collected in source order from module scope, including conditional
+    blocks (``if``/``try``/``except``/``with``), and from function and class bodies;
+    the latter are marked ``"deferred": True`` (bound only when the body runs).
     """
     imports: list[dict[str, Any]] = []
-    for child in tree.root_node.children:
+    _collect_import_metadata(tree.root_node, file_path, imports, deferred=False)
+    return imports
+
+
+# Statement containers that can hold an import statement (expressions never can).
+_IMPORT_CONTAINERS = frozenset({
+    "block", "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause",
+    "except_group_clause", "finally_clause", "with_statement", "for_statement", "while_statement",
+    "match_statement", "case_clause", "decorated_definition",
+})
+
+
+def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]], deferred: bool) -> None:
+    for child in node.children:
         if child.type == "import_statement":
-            imports.extend(_parse_import_stmt_meta(child, file_path))
+            recs = _parse_import_stmt_meta(child, file_path)
         elif child.type == "import_from_statement":
             rec = _parse_from_import_stmt_meta(child, file_path)
-            if rec is not None:
-                imports.append(rec)
-        elif child.type == "if_statement" and _is_type_checking_guard(child):
-            imports.extend(_extract_from_block_meta(child, file_path))
-        elif child.type == "try_statement":
-            imports.extend(_extract_from_try_block_meta(child, file_path))
-    return imports
+            recs = [rec] if rec is not None else []
+        elif child.type in ("function_definition", "class_definition"):
+            body = child.child_by_field_name("body")
+            if body is not None:
+                _collect_import_metadata(body, file_path, out, deferred=True)
+            continue
+        elif child.type in _IMPORT_CONTAINERS:
+            _collect_import_metadata(child, file_path, out, deferred)
+            continue
+        else:
+            continue
+        for rec in recs:
+            if deferred:
+                rec["deferred"] = True
+            out.append(rec)
 
 
 def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:

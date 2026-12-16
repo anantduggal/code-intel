@@ -41,6 +41,7 @@ class RawImport:
     dot_count: int  # Number of leading dots (0 for absolute)
     is_star: bool  # True if "from X import *"
     line: int  # Source line number
+    deferred: bool = False  # True if inside a function/class body (bound only when it runs)
 
 
 # ---------------------------------------------------------------------------
@@ -101,9 +102,12 @@ def resolve_imports(
         cache_hits, len(all_imports) - cache_hits, len(all_imports),
     )
 
-    # Pass 2: resolve each import
+    # Pass 2: resolve each import. Module-scope imports first; a deferred
+    # (function/class-local) import adds an edge only where module scope has none,
+    # and its edges are marked ``deferred``.
     external_modules: dict[str, Node] = {}
-    for imp in all_imports:
+    module_scope_pairs: set[tuple[str, str]] = set()
+    for imp in sorted(all_imports, key=lambda i: i.deferred):
         if imp.is_star:
             continue
         edges = _resolve_import(
@@ -118,6 +122,13 @@ def resolve_imports(
             reexport_map,
         )
         for edge in edges:
+            pair = (edge.source_id, edge.target_id)
+            if imp.deferred:
+                if pair in module_scope_pairs:
+                    continue
+                edge.metadata["deferred"] = True
+            else:
+                module_scope_pairs.add(pair)
             graph.add_edge(edge)
 
     return graph
@@ -347,6 +358,7 @@ def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> 
                 dot_count=rec.get("dot_count", 0),
                 is_star=rec.get("is_star", False),
                 line=rec.get("line", 0),
+                deferred=bool(rec.get("deferred", False)),
             )
         )
     return results
