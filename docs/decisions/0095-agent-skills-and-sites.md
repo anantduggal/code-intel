@@ -19,7 +19,10 @@ Ship a skill pack and the command it relies on.
 
 - `code-intel sites SYMBOL` joins the graph's dependent edges into the symbol, and into every symbol of the same name,
   with a whole-word search of the files. It puts every hit in one class and ends with `Open: N`, where N counts the
-  lines only reading can decide. The list is called complete only at `Open: 0`.
+  lines only reading can decide. The list is called complete only at `Open: 0`. A use is closed only when the
+  graph or the source settles it: a resolved edge, a string or comment, or, in Python, the scope rules (a parameter,
+  a keyword label, a name its function assigns for itself). Anything else stays open, because a wrong close hides a
+  caller while a wrong open costs one read.
 - Six skills in the Agent Skills format: call sites, impact, localize, change, safe delete and why. Each is a
   procedure with exact commands, the signals of a graph gap and their fallback, and a gate at the end.
 - `code-intel setup --skills` installs the pack: `.claude/skills` with an index block in `CLAUDE.md` for Claude Code,
