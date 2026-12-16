@@ -5,6 +5,10 @@ repo_name: anantduggal/code-intel
 edit_uri: edit/main/docs/
 strict: true
 
+# Builds the design-decision index and nav from the records, so adding a record is one new file.
+hooks:
+  - tools/docs_hooks.py
+
 theme:
   name: material
   features:
@@ -63,18 +67,8 @@ nav:
       - Accuracy and build: benchmarks.md
       - Indexing speed (end to end): perf.md
   - Architecture: architecture.md
-  - Design decisions:
-      - decisions/index.md
-      - decisions/0001-kuzu-and-the-graphstore-seam.md
-      - decisions/0002-bm25s.md
-      - decisions/0003-resolution-tiers-and-confidence.md
-      - decisions/0004-layer-1-and-layer-2.md
-      - decisions/0005-five-tool-mcp-surface.md
-      - decisions/0006-calls-traced-below-l3.md
-      - decisions/0007-dead-code-bars-and-the-deletion-oracle.md
-      - decisions/0008-deterministic-outputs.md
-      - decisions/0012-dead-code-roots-before-dead-code.md
-      - decisions/0013-generated-docs-regenerate-fully.md
+  # tools/docs_hooks.py adds every record under this entry, in number order. Do not list records here.
+  - Design decisions: decisions/index.md
   - "Code map of code-intel": code-map/index.md
   - Contributing: contributing.md
   - Changelog: changelog.md

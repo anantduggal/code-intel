@@ -159,6 +159,9 @@ pip install -r docs/requirements.txt && mkdocs serve
   `python eval/doc_numbers.py --write`.
 - `code_intel/tests/test_docs_site.py` fails when a page shows a command or flag the CLI lacks, has a broken link,
   or names a nav page that does not exist.
+- A design decision is one new file, `docs/decisions/NNNN-slug.md`, numbered from your block. Its row in the
+  decisions index and its nav entry are built from the file (`tools/docs_hooks.py`), so add neither by hand.
+  `docs/decisions/index.md` says what a record holds.
 
 ## Pull requests
 

@@ -26,12 +26,20 @@ def _hand_written() -> list[Path]:
     return pages
 
 
-def _docs_gen():
-    spec = importlib.util.spec_from_file_location("docs_gen", ROOT / "tools" / "docs_gen.py")
+def _tool(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / f"{name}.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _docs_gen():
+    return _tool("docs_gen")
+
+
+def _docs_hooks():
+    return _tool("docs_hooks")
 
 
 def _shell_lines(text: str) -> list[str]:
@@ -204,17 +212,92 @@ DECISIONS = sorted((DOCS / "decisions").glob("[0-9][0-9][0-9][0-9]-*.md"))
 
 @pytest.mark.parametrize("adr", DECISIONS, ids=lambda p: p.stem)
 def test_each_decision_record_is_complete_and_reachable(adr: Path) -> None:
-    """A decision record states its status, the problem, the choice, what lost, the evidence and what follows; it is
-    in the index and the nav, and a concept page links to it (so a reader meets the why next to the what)."""
+    """A decision record states its number and title, its status, the problem, the choice, what lost, the evidence and
+    what follows. The site reaches it through the generated index table and the generated nav, so the record is the
+    only file a change adds."""
     text = adr.read_text(encoding="utf-8")
-    assert text.startswith(f"# {adr.stem[:4]}. "), "title must start with its number"
-    assert "**Status:**" in text
+    hooks = _docs_hooks()
+    record = hooks.parse_record(adr)  # raises with the fix: '# NNNN. Title' on line 1, a '**Status:**' line
     for section in ("## Context", "## Decision", "## Alternatives", "## Evidence", "## Consequences"):
         assert f"\n{section}\n" in text, f"{adr.name} lacks {section}"
-    assert f"({adr.name})" in (DOCS / "decisions" / "index.md").read_text(encoding="utf-8")
-    assert f"decisions/{adr.name}" in _nav_pages()
-    linked_from = [p for p in _hand_written() if p.parent != adr.parent and f"decisions/{adr.name}" in p.read_text(encoding="utf-8")]
-    assert linked_from, f"no concept page links to {adr.name}"
+    found = hooks.records(DOCS)
+    assert f"]({adr.name})" in hooks.index_table(found)
+    nav = hooks.expand_nav([{"Design decisions": hooks.INDEX}], found)
+    assert f"decisions/{adr.name}" in nav[0]["Design decisions"]
+    assert record.status_words != "-", f"{adr.name}: the Status line names no status (Accepted, Proposed, In progress)"
+
+
+def test_decision_records_are_listed_only_by_the_generator() -> None:
+    """Listing records by hand in mkdocs.yml or the index makes every new record edit the same lines, so records
+    written in parallel conflict. tools/docs_hooks.py lists them; this keeps it that way."""
+    nav = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+    index = (DOCS / "decisions" / "index.md").read_text(encoding="utf-8")
+    hooks = _docs_hooks()
+    in_nav = re.findall(r"decisions/\d{4}-[\w.-]+\.md", nav)
+    assert not in_nav, f"remove these lines from mkdocs.yml, the nav lists records by itself: {in_nav}"
+    rows = re.findall(r"^\|\s*\[\d{4}\]\(", index, re.MULTILINE)
+    assert not rows, "remove the hand-written rows from docs/decisions/index.md, the table is generated"
+    assert hooks.TABLE_START in index and hooks.TABLE_END in index
+    assert "- Design decisions: decisions/index.md" in nav and "tools/docs_hooks.py" in nav
+
+
+def _write_record(folder: Path, name: str, status: str) -> None:
+    number = name[:4]
+    body = "".join(f"\n## {s}\n\nText.\n" for s in ("Context", "Decision", "Alternatives", "Evidence", "Consequences"))
+    (folder / name).write_text(f"# {number}. Record {number}\n\n**Status:** {status}\n{body}", encoding="utf-8")
+
+
+def test_a_newer_record_is_named_on_the_page_of_the_one_it_builds_on(tmp_path: Path) -> None:
+    hooks = _docs_hooks()
+    folder = tmp_path / "decisions"
+    folder.mkdir()
+    _write_record(folder, "0001-base.md", "Kuzu: Accepted. Seam: Proposed.")
+    _write_record(folder, "0002-search.md", "Accepted (`abc1234`).")
+    _write_record(folder, "0009-arrow.md", "Accepted (`cc2ae93`). Extends [0001](0001-base.md).")
+    supersedes = "Supersedes the on-disk format in [0002](0002-search.md) while keeping its scores."
+    _write_record(folder, "0010-postings.md", f"Accepted. {supersedes}")
+    found = hooks.records(tmp_path)
+    assert [r.number for r in found] == ["0001", "0002", "0009", "0010"]  # number order; gaps are fine
+
+    table = hooks.index_table(found)
+    assert "| [0001](0001-base.md) | Record 0001 | Accepted; Proposed | Extended by [0009](0009-arrow.md) |" in table
+    assert "| [0010](0010-postings.md) | Record 0010 | Accepted | Supersedes [0002](0002-search.md) |" in table
+
+    # The older page quotes the newer record's own sentence, so "supersedes the on-disk format" is not flattened.
+    page = (folder / "0002-search.md").read_text(encoding="utf-8")
+    shown = hooks.with_later_records(page, found[1], found)
+    assert "**Later records:** [0010](0010-postings.md): Accepted. Supersedes the on-disk format" not in shown
+    assert f"**Later records:** [0010](0010-postings.md): {supersedes}" in shown
+
+    # An older record that already links its successor by hand is not given a duplicate line.
+    by_hand = "**Status:** Accepted. Superseded in part by [0010](0010-postings.md)."
+    linked = page.replace("**Status:** Accepted (`abc1234`).", by_hand)
+    assert "**Later records:**" not in hooks.with_later_records(linked, found[1], found)
+
+    nav = hooks.expand_nav([{"Home": "index.md"}, {"Design decisions": "decisions/index.md"}], found)
+    assert nav[1] == {"Design decisions": ["decisions/index.md", *(f"decisions/{r.name}" for r in found)]}
+
+
+def test_two_records_with_one_number_fail_with_the_fix(tmp_path: Path) -> None:
+    hooks = _docs_hooks()
+    folder = tmp_path / "decisions"
+    folder.mkdir()
+    _write_record(folder, "0009-one.md", "Accepted.")
+    _write_record(folder, "0009-two.md", "Accepted.")
+    with pytest.raises(hooks.RecordError, match="share a number: 0009"):
+        hooks.records(tmp_path)
+    (folder / "0009-two.md").unlink()
+    (folder / "0011-three.md").write_text("# 0012. Wrong number\n\n**Status:** Accepted.\n", encoding="utf-8")
+    with pytest.raises(hooks.RecordError, match=r"first line must be '# 0011\. <title>'"):
+        hooks.records(tmp_path)
+
+
+def test_the_index_table_replaces_the_note_for_github_readers() -> None:
+    hooks = _docs_hooks()
+    index = (DOCS / "decisions" / "index.md").read_text(encoding="utf-8")
+    built = hooks.fill_index(index, hooks.records(DOCS))
+    assert hooks.TABLE_START not in built and "numbered files in this folder" not in built
+    assert built.count("| [0") == len(DECISIONS)
 
 
 def test_there_are_decision_records() -> None:

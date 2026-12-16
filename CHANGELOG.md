@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- **One file per design decision.** The decisions index table and the site nav are built from the records
+  (`tools/docs_hooks.py`, a MkDocs hook). A record that extends, refines or supersedes an older one is named on the
+  older record's page automatically.
 
 - **`code-intel docs`: generated module documentation, no LLM.** One Markdown page per module (folder of source
   files) plus an index. Pages hold the purpose (docstring), files, entry points, public API, key types, most-called
