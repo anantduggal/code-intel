@@ -20,7 +20,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from code_intel.repo_config import RepoConfig, RepoSpec
 
 
 def _glob_to_regex(glob: str) -> str:
@@ -184,18 +187,21 @@ def build_scan_context(
     Global ``[exclude]`` / ``[include]`` patterns apply to every repository; a repo's own ``exclude`` /
     ``include`` (in ``[[repos]]``) apply to that repository (here: the ``--repo`` one).
     """
-    from code_intel.repo_config import ConfigError, load_repo_config
+    from code_intel.repo_config import load_repo_config
 
     patterns = list(exclude) + (read_pattern_file(exclude_file) if exclude_file else [])
     cfg = load_repo_config(repo_path, config, exclude=patterns)
-    if len(cfg.repos) > 1:
-        raise ConfigError(
-            f"{cfg.source}: several [[repos]] are not supported by `build` yet; "
-            "use --repo (and --frontend for a second repo) until multi-repo builds land"
-        )
+    # With several [[repos]] these are the first repository's filters; `build` gives each repository its own
+    # context (repo_scan_context).
     first = cfg.repos[0]
     return ScanContext(
         be=PathFilter(cfg.exclude + first.exclude, cfg.include + first.include),
         fe=PathFilter(cfg.exclude, cfg.include),
         config=cfg,
     )
+
+
+def repo_scan_context(cfg: RepoConfig, spec: RepoSpec, scanner: Scanner | None = None) -> ScanContext:
+    """One repository of a several-repository build: the global patterns plus its own, for all its languages."""
+    flt = PathFilter(cfg.exclude + spec.exclude, cfg.include + spec.include)
+    return ScanContext(be=flt, fe=PathFilter(flt.exclude, flt.include), scanner=scanner or Scanner(), config=cfg)

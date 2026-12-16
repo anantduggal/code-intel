@@ -1,0 +1,388 @@
+"""Several repositories in one graph: ``[[repos]]`` in ``.code-intel.toml``.
+
+Each repository is built on its own in the single-repository layout, then moved under its mount and merged;
+communities and processes run on the merged graph. TS/JS API calls link to routes any repository serves.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.freshness.revisions import graph_dir
+from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
+from code_intel.models import Edge, Node
+from code_intel.workspace import Workspace
+from pipeline.invariants import check_invariants
+from pipeline.symbol_table import SymbolTable
+from pipeline.workspace_graph import RepoGraph, WorkspaceGraph
+
+_G = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+
+_TOML = """\
+[[repos]]
+name = "api"
+path = "api"
+
+[[repos]]
+name = "web"
+path = "web"
+
+[[repos]]
+name = "orders"
+path = "mono/services/orders"
+mount = "svc/orders"
+"""
+
+_REPOS = {
+    "api": {
+        "shop/__init__.py": "",
+        "shop/products.py": "def price(sku):\n    return 1\n",
+        "shop/orders.py": "from shop.products import price\n\n\ndef total(skus):\n    return sum(price(s) for s in skus)\n",
+        "shop/routes.py": 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/v1/orders")\ndef list_orders():\n    return []\n',
+    },
+    "web": {
+        "package.json": '{"name": "web", "private": true}\n',
+        "tsconfig.json": '{"compilerOptions": {"jsx": "react-jsx"}}\n',
+        "src/cart.ts": "export function addToCart(id: string): string {\n  return id;\n}\n",
+        "src/app.tsx": 'import { addToCart } from "./cart";\n\nexport function App() {\n  addToCart("x");\n  return null;\n}\n',
+        "packages/app/src/api/orders.ts": 'import request from "./request";\n\nexport function listOrders() {\n  return request.get("/v1/orders");\n}\n',
+    },
+    "mono": {
+        "services/orders/orders/__init__.py": "",
+        "services/orders/orders/core.py": "def place():\n    return check()\n\n\ndef check():\n    return 1\n",
+        "services/checkout/checkout.py": "def pay():\n    return 2\n",
+    },
+}
+
+
+def _git_repo(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
+        subprocess.run([*_G, *args], cwd=root, check=True)
+
+
+def _workspace(root: Path) -> Path:
+    for name, files in _REPOS.items():
+        _git_repo(root / name, files)
+    (root / ".code-intel.toml").write_text(_TOML)
+    return root
+
+
+def _build(*args: str) -> str:
+    res = CliRunner().invoke(cli, ["build", *args])
+    assert res.exit_code == 0, res.output
+    return res.output
+
+
+def _build_fails(ws: Path, tmp_path: Path, *args: str) -> str:
+    res = CliRunner().invoke(cli, ["build", "--repo", str(ws), "--db", str(tmp_path / "x" / "graph.db"), *args])
+    assert res.exit_code == 1, res.output
+    return res.output
+
+
+class Built(NamedTuple):
+    ws: Path  # the workspace folder, holding .code-intel.toml
+    graph: KnowledgeGraph
+    out: Path  # the published revision's folder: graph.db, workspace.json and manifest.json
+    output: str  # what the build printed
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> Built:
+    """The three-repository workspace, built once."""
+    ws = _workspace(tmp_path_factory.mktemp("ws"))
+    db = tmp_path_factory.mktemp("out") / "graph.db"
+    output = _build("--repo", str(ws), "--db", str(db))
+    return Built(ws, load_graph(db.parent), graph_dir(db), output)
+
+
+def _repo(node: Node) -> str | None:
+    return (node.metadata or {}).get("repo")
+
+
+def _files(g: KnowledgeGraph) -> set[str]:
+    return {n.file_path for n in g.iter_nodes() if n.kind == NodeKind.FILE}
+
+
+def _calls(g: KnowledgeGraph) -> set[tuple[str, str]]:
+    out = set()
+    for e in g.iter_edges():
+        s, t = g.get_node(e.source_id), g.get_node(e.target_id)
+        if e.type == EdgeType.CALLS and s is not None and t is not None:
+            out.add((f"{s.file_path}:{s.name}", f"{t.file_path}:{t.name}"))
+    return out
+
+
+def test_files_sit_under_their_repository_mounts(built: Built) -> None:
+    files = _files(built.graph)
+    assert {"api/shop/orders.py", "web/src/app.tsx", "web/src/cart.ts", "svc/orders/orders/core.py"} <= files
+    assert all(p.startswith(("api/", "web/", "svc/orders/")) for p in files), sorted(files)
+
+
+def test_ts_files_lose_the_frontend_segment_of_a_single_build(built: Built) -> None:
+    assert not any(p.startswith("frontend/") for p in _files(built.graph))
+
+
+def test_a_repository_in_a_sub_folder_leaves_its_siblings_out(built: Built) -> None:
+    assert not any("checkout" in p for p in _files(built.graph))
+
+
+def test_calls_resolve_inside_each_language_under_the_mounts(built: Built) -> None:
+    calls = _calls(built.graph)
+    assert ("api/shop/orders.py:total", "api/shop/products.py:price") in calls
+    assert ("web/src/app.tsx:App", "web/src/cart.ts:addToCart") in calls
+    assert ("svc/orders/orders/core.py:place", "svc/orders/orders/core.py:check") in calls
+
+
+def test_an_api_call_links_to_the_route_another_repository_serves(built: Built) -> None:
+    """The single build links --frontend calls to --repo routes; with [[repos]] any repository's routes count."""
+    links = [
+        (built.graph.get_node(e.source_id), built.graph.get_node(e.target_id))
+        for e in built.graph.iter_edges()
+        if e.type == EdgeType.CALLS_ENDPOINT
+    ]
+    assert [(c.file_path, _repo(c), r.id, _repo(r)) for c, r in links if c and r] == [
+        ("web/packages/app/src/api/orders.ts", "web", "endpoint:GET:/v1/orders", "api")
+    ]
+
+
+def test_an_api_call_id_carries_its_mount(built: Built) -> None:
+    calls = [n.id for n in built.graph.iter_nodes() if n.kind == NodeKind.API_CALL]
+    assert calls == ["apicall:GET:/v1/orders:web/packages/app/src/api/orders.ts:4"]
+
+
+def test_feature_flags_are_skipped_with_a_note(built: Built) -> None:
+    assert "Feature flags are not detected" in built.output
+    assert not any(n.kind == NodeKind.FEATURE_FLAG for n in built.graph.iter_nodes())
+
+
+def test_every_file_and_function_is_stamped_with_its_repository(built: Built) -> None:
+    owner = {"api/": "api", "web/": "web", "svc/orders/": "orders"}
+    for n in built.graph.iter_nodes():
+        if n.kind in (NodeKind.FILE, NodeKind.FUNCTION):
+            assert _repo(n) == next(r for m, r in owner.items() if n.file_path.startswith(m)), n.id
+
+
+def test_communities_take_the_repository_of_their_members(built: Built) -> None:
+    """They are computed on the merged graph, after the merge stamped every node it moved."""
+    communities = [n for n in built.graph.iter_nodes() if n.kind == NodeKind.COMMUNITY]
+    assert communities and {_repo(n) for n in communities} <= {"api", "web", "orders", "shared"}
+    assert all(_repo(n) for n in built.graph.iter_nodes())
+
+
+def test_the_merged_graph_keeps_every_invariant(built: Built) -> None:
+    assert check_invariants(built.graph) == []
+
+
+def test_workspace_json_maps_graph_paths_back_to_repositories_and_files(built: Built) -> None:
+    ws = Workspace.load_sidecar(built.out)
+    assert ws is not None and ws.names == ("api", "web", "orders")
+    assert ws.repo_of("svc/orders/orders/core.py") == "orders"
+    assert ws.abs_path("web/src/app.tsx").resolve() == (built.ws / "web" / "src" / "app.tsx").resolve()
+
+
+def test_the_manifest_path_filter_names_the_repositories(built: Built) -> None:
+    """A single build's pattern fingerprint never equals it, so `build --incremental` of one repository over this
+    graph falls back to a full build instead of patching paths it does not have."""
+    manifest = json.loads((built.out / "manifest.json").read_text())
+    assert manifest["path_filter"].startswith("repos:")
+
+
+def test_db_repo_column_is_the_repository_name() -> None:
+    from code_intel.db import _derive_repo
+
+    assert _derive_repo("api/shop/x.py:f:Function", "Function", json.dumps({"repo": "api"})) == "api"
+
+
+def test_db_repo_column_of_a_single_build_keeps_fe_and_be() -> None:
+    from code_intel.db import _derive_repo
+
+    assert _derive_repo("frontend/src/a.ts:f:Function", "Function", None) == "fe"
+    assert _derive_repo("shop/x.py:f:Function", "Function", None) == "be"
+    assert _derive_repo("frontend/src/a.ts:a.ts:File", "File", json.dumps({"repo": "fe"})) == "fe"
+    assert _derive_repo("flag:dark-mode:FeatureFlag", "FeatureFlag", json.dumps({"repo": "cross"})) == "cross"
+
+
+def test_incremental_with_several_repos_runs_a_full_build(tmp_path: Path) -> None:
+    db = tmp_path / "out" / "graph.db"
+    output = _build("--repo", str(_workspace(tmp_path / "ws")), "--db", str(db), "--incremental")
+    assert "several repositories" in output
+    assert (graph_dir(db) / "workspace.json").is_file()
+
+
+def test_frontend_flag_with_several_repos_is_refused(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path / "ws")
+    assert "[[repos]]" in _build_fails(ws, tmp_path, "--frontend", str(ws / "web"))
+
+
+def test_an_unknown_language_in_a_repos_entry_is_an_error(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path / "ws")
+    (ws / ".code-intel.toml").write_text(_TOML.replace('path = "api"\n', 'path = "api"\nlanguages = ["cobol"]\n'))
+    assert "[[repos]] api: unknown language(s) cobol" in _build_fails(ws, tmp_path)
+
+
+def test_a_repository_outside_git_is_an_error(tmp_path: Path) -> None:
+    """Files are listed with `git ls-files`, so a plain folder has none to list."""
+    ws = _workspace(tmp_path / "ws")
+    (ws / "plain").mkdir()
+    (ws / "plain" / "x.py").write_text("def f():\n    return 1\n")
+    (ws / ".code-intel.toml").write_text(_TOML + '\n[[repos]]\nname = "plain"\npath = "plain"\n')
+    assert "[[repos]] plain: " in _build_fails(ws, tmp_path)
+
+
+def test_a_top_level_frontend_folder_beside_a_ts_build_is_refused(tmp_path: Path) -> None:
+    """TS/JS is built under frontend/, so a real frontend/ folder would share its paths; listing that folder as its
+    own [[repos]] entry is the way out, and the message says so."""
+    ws = _workspace(tmp_path / "ws")
+    _git_repo(ws / "full", {"frontend/src/a.ts": "export const a = 1;\n", "server/b.py": "def b():\n    return 2\n"})
+    (ws / ".code-intel.toml").write_text(_TOML + '\n[[repos]]\nname = "full"\npath = "full"\n')
+    assert "[[repos]] full: its top-level frontend/ folder clashes" in _build_fails(ws, tmp_path)
+
+
+def test_coupling_paths_are_relative_to_a_sub_folder_repository(tmp_path: Path) -> None:
+    from pipeline.coupling import _parse_git_log
+
+    _git_repo(tmp_path / "mono", _REPOS["mono"])
+    commits = _parse_git_log(tmp_path / "mono" / "services" / "orders", 10)
+    assert {f for c in commits for f in c.files} == {"orders/__init__.py", "orders/core.py"}
+
+
+# -- WorkspaceGraph: moving one repository's graph under its mount ---------------------------------------------------
+
+
+def _ts_repo() -> tuple[KnowledgeGraph, SymbolTable]:
+    """A TS repository as a single build lays it out: everything under frontend/, plus a flag and an external call."""
+    g, st = KnowledgeGraph(), SymbolTable()
+    for path in ("frontend", "frontend/src"):
+        g.add_node(Node(id=f"{path}:{Path(path).name}:Folder", name=Path(path).name, kind=NodeKind.FOLDER, file_path=path))
+    g.add_node(Node(id="frontend/src/a.ts:a.ts:File", name="a.ts", kind=NodeKind.FILE, file_path="frontend/src/a.ts"))
+    fn = Node(
+        id="frontend/src/a.ts:go:Function",
+        name="go",
+        kind=NodeKind.FUNCTION,
+        file_path="frontend/src/a.ts",
+        qualified_name="frontend/src/a.ts:go",
+    )
+    g.add_node(fn)
+    st.add(fn)
+    g.add_node(Node(id="flag:dark-mode:FeatureFlag", name="dark-mode", kind=NodeKind.FEATURE_FLAG, file_path=""))
+    g.add_edge(Edge("frontend:frontend:Folder", "frontend/src:src:Folder", EdgeType.CONTAINS))
+    g.add_edge(Edge("frontend/src:src:Folder", "frontend/src/a.ts:a.ts:File", EdgeType.CONTAINS))
+    g.add_edge(Edge("frontend/src/a.ts:a.ts:File", fn.id, EdgeType.DEFINES))
+    g.add_edge(Edge(fn.id, "<external>:fetch", EdgeType.CALLS))
+    g.add_edge(Edge(fn.id, "flag:dark-mode:FeatureFlag", EdgeType.GATES))
+    return g, st
+
+
+@pytest.fixture()
+def two_ts_repos() -> WorkspaceGraph:
+    merged = WorkspaceGraph()
+    for name, mount in (("web", "web/"), ("admin", "apps/admin/")):
+        g, st = _ts_repo()
+        merged.add(RepoGraph(name, mount, g, st, has_ts=True))
+    return merged
+
+
+def _edges(g: KnowledgeGraph) -> set[tuple[str, str, EdgeType]]:
+    return {(e.source_id, e.target_id, e.type) for e in g.iter_edges()}
+
+
+def test_paths_and_path_ids_move_to_the_mount(two_ts_repos: WorkspaceGraph) -> None:
+    ids = {n.id for n in two_ts_repos.graph.iter_nodes()}
+    assert {"web/src/a.ts:go:Function", "apps/admin/src/a.ts:go:Function"} <= ids
+    assert not any(i.startswith("frontend") for i in ids)
+    fn = two_ts_repos.graph.get_node("web/src/a.ts:go:Function")
+    assert fn is not None and fn.qualified_name == "web/src/a.ts:go"
+
+
+def test_a_scheme_id_two_repositories_have_is_one_node_marked_shared(two_ts_repos: WorkspaceGraph) -> None:
+    flag = two_ts_repos.graph.get_node("flag:dark-mode:FeatureFlag")
+    assert flag is not None and _repo(flag) == "shared"
+    assert sum(1 for e in two_ts_repos.graph.iter_edges() if e.type == EdgeType.GATES) == 2
+
+
+def test_an_edge_to_a_scheme_id_keeps_its_target(two_ts_repos: WorkspaceGraph) -> None:
+    assert ("web/src/a.ts:go:Function", "<external>:fetch", EdgeType.CALLS) in _edges(two_ts_repos.graph)
+
+
+def test_a_folder_holding_two_mounts_is_one_shared_node_with_one_edge_per_child() -> None:
+    merged = WorkspaceGraph()
+    for name in ("a", "b"):
+        g, st = _ts_repo()
+        merged.add(RepoGraph(name, f"svc/{name}/", g, st, has_ts=True))
+    svc = merged.graph.get_node("svc:svc:Folder")
+    assert svc is not None and _repo(svc) == "shared"
+    children = sorted(e.target_id for e in merged.graph.iter_edges() if e.source_id == svc.id)
+    assert children == ["svc/a:a:Folder", "svc/b:b:Folder"]
+
+
+def test_mount_folders_give_every_nested_path_a_parent(two_ts_repos: WorkspaceGraph) -> None:
+    edges = _edges(two_ts_repos.graph)
+    assert ("web:web:Folder", "web/src:src:Folder", EdgeType.CONTAINS) in edges
+    assert ("apps:apps:Folder", "apps/admin:admin:Folder", EdgeType.CONTAINS) in edges
+    assert [v for v in check_invariants(two_ts_repos.graph) if v.check == "nested_paths_have_folder_parent"] == []
+
+
+def test_symbols_follow_their_nodes_to_the_mount(two_ts_repos: WorkspaceGraph) -> None:
+    assert two_ts_repos.symtab.get("apps/admin/src/a.ts:go") is not None
+
+
+def test_at_the_root_mount_the_ts_root_folder_and_its_edges_disappear() -> None:
+    g, st = _ts_repo()
+    merged = WorkspaceGraph()
+    merged.add(RepoGraph("one", "", g, st, has_ts=True))
+    assert merged.graph.get_node("src:src:Folder") is not None and merged.graph.get_node("frontend:frontend:Folder") is None
+    assert not any("frontend" in (e.source_id + e.target_id) for e in merged.graph.iter_edges())
+
+
+def test_merge_keeps_a_function_that_calls_itself() -> None:
+    """Recursion is a CALLS edge from a node to itself. The merge drops a self-edge only when the move folded two
+    different nodes into one (the TS root folder into the mount); a 15-edge gap on go-chi found the earlier rule."""
+    g = KnowledgeGraph()
+    walk = Node(id="tree.go:walk:Function", name="walk", kind=NodeKind.FUNCTION, file_path="tree.go")
+    g.add_node(Node(id="tree.go:tree.go:File", name="tree.go", kind=NodeKind.FILE, file_path="tree.go"))
+    g.add_node(walk)
+    g.add_edge(Edge(source_id=walk.id, target_id=walk.id, type=EdgeType.CALLS))
+    merged = WorkspaceGraph()
+    merged.add(RepoGraph("router", "router/", g, SymbolTable(), has_ts=False))
+    assert [(e.source_id, e.target_id) for e in merged.graph.iter_edges() if e.type == EdgeType.CALLS] == [
+        ("router/tree.go:walk:Function", "router/tree.go:walk:Function")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mount", "has_ts", "path", "expected"),
+    [
+        ("store/", False, "src/cart.ts", "store/src/cart.ts:save:Function"),  # a repository under its mount
+        ("shop/", True, "frontend/src/cart.ts", "shop/src/cart.ts:save:Function"),  # its TS/JS under the mount
+    ],
+)
+def test_a_use_moves_with_the_node_it_names_declared_before_or_after(mount: str, has_ts: bool, path: str, expected: str) -> None:
+    """A plug-in's ``dead_code_refs`` (decision 0060) name nodes by id, so they move with them. The user is declared
+    before the function it uses, so the move must know every id first."""
+    g = KnowledgeGraph()
+    user = Node(
+        id=f"{path}:cart:Function",
+        name="cart",
+        kind=NodeKind.FUNCTION,
+        file_path=path,
+        metadata={"dead_code_refs": [f"{path}:save:Function"]},
+    )
+    g.add_node(user)
+    g.add_node(Node(id=f"{path}:save:Function", name="save", kind=NodeKind.FUNCTION, file_path=path))
+    merged = WorkspaceGraph()
+    merged.add(RepoGraph("shop", mount, g, SymbolTable(), has_ts=has_ts))
+    moved_user = merged.graph.get_node(expected.replace(":save:", ":cart:"))
+    assert moved_user is not None and (moved_user.metadata or {}).get("dead_code_refs") == [expected]

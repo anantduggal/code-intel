@@ -138,11 +138,13 @@ def test_incremental_ignores_excluded_edits_and_rebuilds_on_new_patterns(tmp_pat
     assert any(n.file_path.startswith("vendor") for n in load_graph(db.parent).iter_nodes() if n.file_path)
 
 
-def test_multi_repo_config_is_refused_until_supported(tmp_path: Path) -> None:
+def test_multi_repo_config_builds_every_repo(tmp_path: Path) -> None:
+    """Several [[repos]] used to be refused; now each is built under its mount (test_workspace_build.py has the rest)."""
     repo = _shop(tmp_path)
     (repo / ".code-intel.toml").write_text("[[repos]]\npath = '.'\n[[repos]]\nname = 'web'\npath = '.'\n")
     res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(tmp_path / "x" / "graph.db")])
-    assert res.exit_code == 1 and "several [[repos]]" in res.output
+    assert res.exit_code == 0, res.output
+    assert "Repositories: 2" in res.output
 
 
 def test_scanner_lists_each_root_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

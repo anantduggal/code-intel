@@ -32,17 +32,17 @@ def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> st
     """Derive the repo classification for a node.
 
     Rules:
+    - metadata.repo when set: the repository name in a [[repos]] build ("shared" for a node two repositories
+      have); in a legacy build "fe"/"be"/"cross", as before
     - frontend/ prefix -> "fe"
-    - FeatureFlag with metadata.repo -> use that value ("cross", "fe", or "be")
     - Everything else -> "be"
     """
-    if node_id.startswith("frontend/"):
-        return "fe"
-    if kind_value == NodeKind.FEATURE_FLAG.value and metadata_json is not None:
-        meta = json.loads(metadata_json)
-        repo = meta.get("repo")
+    if metadata_json is not None and '"repo"' in metadata_json:  # parse only the few nodes that may carry one
+        repo = json.loads(metadata_json).get("repo")
         if repo:
             return repo
+    if node_id.startswith("frontend/"):
+        return "fe"
     return "be"
 
 
