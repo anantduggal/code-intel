@@ -45,6 +45,10 @@ nav:
   - Quickstart: quickstart.md
   - Concepts: concepts.md
   - Generated docs: generated-docs.md
+  - Terminal commands: terminal.md
+  - Pull requests: pull-requests.md
+  - Call paths (trace): trace.md
+  - Span names (span): span.md
   - Configuration: configuration.md
   - Frameworks, flags and API calls: frameworks.md
   - Intent layer (optional): intent.md
@@ -53,6 +57,7 @@ nav:
       - CLI: reference/cli.md
       - MCP tools: reference/mcp-tools.md
       - Languages: reference/languages.md
+      - Rust: rust.md
   - Benchmarks:
       - Accuracy and build: benchmarks.md
       - Indexing speed (end to end): perf.md

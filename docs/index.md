@@ -36,5 +36,6 @@ Every number here comes from a script in `eval/`; [Benchmarks](benchmarks.md) li
 - [Quickstart](quickstart.md): from install to an agent using it, in two minutes.
 - [Concepts](concepts.md): nodes, edges, resolution tiers, freshness.
 - [Generated docs](generated-docs.md): `code-intel docs`, and how its accuracy is checked.
+- [Terminal commands](terminal.md) and [pull requests](pull-requests.md): the same answers for people, and a report on every pull request.
 - [Design decisions](decisions/index.md): why the graph, the search and the tools are built the way they are.
 - [CLI](reference/cli.md) and [MCP tools](reference/mcp-tools.md) reference.

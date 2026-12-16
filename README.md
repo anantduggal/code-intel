@@ -25,10 +25,16 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   commands, tasks), communities, execution flows and git co-change. Each call edge records how it was resolved,
   and a call the resolver cannot place is left out rather than guessed.
 - **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
-  definitions small. `dead_code`, `diff_impact`, `coupling` and more are opt-in (see [MCP server](#mcp-server)).
+  definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span` and more are
+  opt-in (see [MCP server](#mcp-server)).
 - **Generated docs, no LLM:** `code-intel docs` writes a page per module. Each page has its purpose, entry points,
   key types, a Mermaid call map, tests, dead code and owners. Every fact is cited and machine-checked
   (`eval/docs_facts.py`).
+- **In the terminal:** `code-intel where`, `callers`, `impact`, `dead` and `diff-impact` print the answers the MCP
+  tools give, as tables for people ([Ask the graph from the terminal](docs/terminal.md)).
+- **On pull requests:** one sticky comment per pull request with what the diff can break, callers outside the diff,
+  removed-but-referenced definitions and the tests to run. It comes from a GitHub Action, or locally from
+  `code-intel prepush` ([Pull requests](docs/pull-requests.md)).
 - **Fresh:** `--incremental` rebuilds only what changed; `code-intel check` validates graph invariants.
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
   languages, and an optional frontend repository for cross-stack flags and API calls.
@@ -102,6 +108,8 @@ These keep the optional `scope` parameter (`fe` / `be` / `cross` / null).
 | `coupling` | Find files that always change together |
 | `feature_flag` | Look up a flag: definition + gated symbols per repo + FE/BE coverage gap |
 | `api_surface` | Bidirectional endpoint ↔ frontend caller lookup with confidence + orphan status |
+| `trace` | How does A reach B? Call paths between two symbols, shortest first, with path:line per hop ([docs](docs/trace.md)) |
+| `span` | Which code emits this trace span? Emitting symbol, callers and tests ([docs](docs/span.md)) |
 | `list_features` | Browse the feature doc catalog |
 | `feature_context` | Read a full feature document |
 | `query_intent` | Search the "why" layer for commits, PRs, issues and docs (needs the `intent` extra and `PINECONE_API_KEY`) |
@@ -118,6 +126,7 @@ parameters. [Serving the graph](docs/serving.md) covers HTTP and sharing with a 
 The docs site is built from [`docs/`](docs/) by `mkdocs build` (see [`docs/requirements.txt`](docs/requirements.txt)):
 - [Quickstart](docs/quickstart.md) and [Concepts](docs/concepts.md): nodes, edges, resolution tiers, freshness.
 - [Generated docs](docs/generated-docs.md) and [Configuration](docs/configuration.md).
+- [Terminal commands](docs/terminal.md) and [pull requests](docs/pull-requests.md).
 - [Frameworks, flags and API calls](docs/frameworks.md), the [intent layer](docs/intent.md) and [serving](docs/serving.md).
 - [Architecture](docs/architecture.md) and [Benchmarks](docs/benchmarks.md).
 - The CLI, MCP tool and language references, generated from the code by `tools/docs_gen.py`.
