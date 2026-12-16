@@ -152,3 +152,41 @@ def test_asv_class_without_a_benchmark_method_is_not_a_suite(tmp_path: Path) -> 
     )
     assert dead_status(graph, "benchmarks/bench_cart.py:CartSuite:Class") == "dead"
     assert dead_status(graph, "benchmarks/bench_cart.py:CartSuite.setup:Method") == "dead"
+
+
+def test_a_duck_typed_stream_keeps_its_file_protocol_methods(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/streams.py": (
+                "class ReceiptStream:\n"
+                "    def __init__(self, raw):\n"
+                "        self.raw = raw\n"
+                "\n"
+                "    def write(self, text):\n"
+                "        return self.raw.write(text)\n"
+                "\n"
+                "    def writelines(self, lines):\n"
+                "        for line in lines:\n"
+                "            self.write(line)\n"
+                "\n"
+                "    def isatty(self):\n"
+                "        return False\n"
+                "\n"
+                "    def stale_helper(self):\n"
+                "        return 1\n"
+                "\n\n"
+                "class Order:\n"
+                "    def close(self):\n"
+                "        return None\n"
+                "\n\n"
+                "def open_receipt(raw):\n"
+                "    return ReceiptStream(raw), Order()\n"
+            ),
+        },
+    )
+    for m in ("writelines", "isatty"):
+        assert dead_status(graph, f"shop/streams.py:ReceiptStream.{m}:Method") == "alive", m
+    assert dead_status(graph, "shop/streams.py:ReceiptStream.stale_helper:Method") == "dead"
+    # one protocol-named method does not make a class a stream
+    assert dead_status(graph, "shop/streams.py:Order.close:Method") == "dead"

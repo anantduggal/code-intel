@@ -909,6 +909,8 @@ _IO_METHODS = frozenset({
     "read", "read1", "readall", "readinto", "readinto1", "readline", "readlines", "write", "writelines",
     "readable", "writable", "seekable", "seek", "tell", "truncate", "flush", "close", "fileno", "isatty", "detach",
 })
+_IO_READ_WRITE = frozenset({"read", "read1", "readall", "readinto", "readinto1", "readline", "readlines", "write",
+                            "writelines"})
 for _base in ("IOBase", "RawIOBase", "BufferedIOBase", "TextIOBase"):
     STDLIB_PROTOCOL_METHODS[_base] = (_IO_METHODS, ())
 STDLIB_PROTOCOL_METHODS.update({
@@ -1033,6 +1035,21 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
             roots.setdefault(nid, f"alive_dunder: {bare}")
         elif bare.startswith(_DUCK_PROTOCOL_PREFIXES) and bare.endswith("_"):
             roots.setdefault(nid, f"alive_protocol: {bare} (IPython display protocol)")
+
+    # Duck-typed streams: a class with a read/write method and another file-protocol method is file-like,
+    # and the stdlib (TextIOWrapper, print, shutil, ...) calls its file-protocol methods.
+    io_methods: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
+        method = symbol_by_id.get(edge.target_id)
+        if method is not None and method.kind == NodeKind.METHOD:
+            bare = method.name.rsplit(".", 1)[-1]
+            if bare in _IO_METHODS:
+                io_methods[edge.source_id].append((edge.target_id, bare))
+    for cls_id, methods in io_methods.items():
+        names = {bare for _, bare in methods}
+        if len(names) >= 2 and names & _IO_READ_WRITE:
+            for mid, bare in methods:
+                roots.setdefault(mid, f"alive_protocol: {bare} of a file-like class (called by stdlib io)")
 
     for edge in graph.get_edges(edge_type=EdgeType.DEFINES):
         method = symbol_by_id.get(edge.target_id)
