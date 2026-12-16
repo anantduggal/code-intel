@@ -314,9 +314,9 @@ FILES = {
 }
 
 
-def _repo(root: Path) -> Path:
+def _repo(root: Path, files: dict[str, str] = FILES) -> Path:
     repo = root / "shop"
-    for rel, src in FILES.items():
+    for rel, src in files.items():
         p = repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(textwrap.dedent(src).lstrip())
@@ -512,6 +512,36 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
+
+
+def test_a_call_in_a_chain_is_on_the_line_that_names_its_method(tmp_path: Path) -> None:
+    """`Builder::new()`, then `.verbose(..)` and `.quiet(..)` on the lines below: each call is on the line that names
+    its callee, as the Java plug-in and rust-analyzer's index write it, not on the chain's first line."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    chain = """
+        pub struct Builder;
+        impl Builder {
+            pub fn new() -> Builder { Builder }
+            pub fn verbose(self, _on: bool) -> Builder { self }
+            pub fn quiet(self, _on: bool) -> Builder { self }
+        }
+        pub fn make() -> Builder {
+            Builder::new()
+                .verbose(true)
+                .quiet(false)
+        }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "chain"\nversion = "0.1.0"\n', "src/lib.rs": chain})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    sites = sorted(
+        (e.target_id.split(":")[1], e.metadata["call_line"])
+        for e in load_graph(db.parent).get_edges(edge_type=EdgeType.CALLS)
+        if e.source_id == "src/lib.rs:make:Function"
+    )
+    assert sites == [("Builder.new", 8), ("Builder.quiet", 10), ("Builder.verbose", 9)]
 
 
 def test_macro_calls_and_table_macros(built) -> None:
