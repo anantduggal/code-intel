@@ -14,15 +14,14 @@ graph knows those exactly. This skill makes every reviewer start from those fact
 - The range. A PR: `BASE...HEAD` (merge base, what the PR shows). A branch: `main...HEAD`. Uncommitted work: no range.
 - What the change is for (the PR description, the task). Keep it next to you; every finding is judged against it.
 
-## 1. Graph checks first (always, about a second per side on a mid-size repo)
+## 1. Graph checks first (always; seconds on a mid-size repository, the base side is cached)
 
 ```bash
 code-intel review BASE...HEAD --format json --out .code-intel/review.json --description pr.md
 code-intel review BASE...HEAD --context      # the same, readable, plus the graph context per changed symbol
 ```
 `--description` takes the PR description (title and body) and adds the description checks: claims the diff
-contradicts, changes the text never mentions, removed lines whose original reason it does not address. If the MCP
-server serves `review_diff`, it returns the same in one call.
+contradicts, changes the text never mentions, removed lines whose original reason it does not address.
 
 The report gives you, per finding: rule, severity, confidence, the anchor (`path:line`, on a changed line when one
 exists), the evidence (every site with `path:line`, the code on that line, and the graph fact behind it; sites in files
@@ -52,6 +51,7 @@ most 150 words. Reviewers read code; they do not edit it.
 |---|---|---|
 | `review-area` × one per unit (`units[]`, at most ~300 changed lines each) | depth on one unit | for every changed function: `callers` and `impact` (depth 2) → what each caller now receives; follows every changed value to where it is read |
 | `review-lens` × lenses: **consumers** (outside the diff), **contracts** (public API, overrides, wire and file formats), **state** (defaults, persisted data, flags, old data meeting new code), **failure** (errors, edge cases, resource cleanup), **tests** (does a test go red without this change?) | breadth over the whole change, one lens each | builds the lens's table (e.g. changed symbol × caller; branch × test that covers it) from `callers` / `impact` / `context` / `tests`; a finding is an empty or wrong cell |
+| `review-owner` | the touched modules | as their maintainers: right layer, an existing mechanism (`search`), a necessary surface, every affected caller told (`callers`, `impact`); `code-intel why <symbol>` for the reasons a changed hub or public symbol is the way it is |
 | `review-premortem` | the whole change | writes the three most likely incident reports dated after merge, each with the enabling line and a cheap check, run read-only |
 | `review-crosscheck` (after the others) | every finding | verifies, de-duplicates, sets severity (below) |
 
