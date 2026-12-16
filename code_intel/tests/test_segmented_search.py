@@ -57,3 +57,17 @@ def test_deleted_terms_and_tokenizer_migration(tmp_path):
     path.write_text(json.dumps(header))
     assert BM25Index.load(path).needs_rebuild
     assert write_segments(path, docs, incremental=True, dirty=frozenset()) == 2
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a"), ("b", "c")])
+def test_shared_rows_require_identical_document_order(order):
+    from search.engine import SearchEngine
+
+    meta = build_bm25_index({"a": "apple", "b": "basket"})
+    body = build_bm25_index({key: "apple" if key == "a" else "cart" for key in order})
+    SearchEngine(meta=meta, body=body)
+    assert meta._index_of is not None
+    assert (meta._index_of is body._index_of) == (order == ("a", "b"))
+    assert body.doc_ids is not meta.doc_ids
+    assert body.index_of("b") == order.index("b")
+    assert body.terms_in(["b"], ["cart"]) == {"b": {"cart"}}

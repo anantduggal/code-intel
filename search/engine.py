@@ -66,6 +66,11 @@ class SearchEngine:
     literal: LiteralIndex | None = None
     _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
 
+    def __post_init__(self) -> None:
+        # Explaining a compound name used to allocate a full map per index
+        # on the first search. Build one at load and release duplicate IDs.
+        self.meta.prepare_lookup(self.body)
+
     @property
     def notice(self) -> str:
         """A one-line note for search output when the index should be rebuilt; empty otherwise."""

@@ -74,9 +74,22 @@ class BM25Index:
             self._engine = engine
         self._pending = []
 
-    def index_of(self, doc_id: str) -> int | None:
+    def prepare_lookup(self, body: BM25Index | None = None) -> None:
+        """Prepare one row map for matching search terms in this server revision.
+
+        Metadata and body have independent files, but usually the same document
+        order. Share their immutable IDs and lookup table only after checking
+        every row. Older or partial builds may differ even at the same size.
+        """
         if self._index_of is None:
             self._index_of = {d: i for i, d in enumerate(self.doc_ids)}
+        if body is not None and body.doc_ids == self.doc_ids:
+            body.doc_ids = self.doc_ids.copy()
+            body._index_of = self._index_of
+
+    def index_of(self, doc_id: str) -> int | None:
+        if self._index_of is None:
+            self.prepare_lookup()
         return self._index_of.get(doc_id)
 
     def has_term(self, token: str) -> bool:
