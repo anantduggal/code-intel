@@ -121,6 +121,14 @@ def test_walker_takes_js_without_a_workspace(tmp_path: Path) -> None:
     ]  # test files and minified bundles are excluded, like their TS counterparts
 
 
+def test_walker_takes_a_workspace_whose_root_is_a_package(tmp_path: Path) -> None:
+    site = _site(tmp_path)
+    (site / "package.json").write_text('{"name": "shop"}\n', encoding="utf-8")
+    (site / "pnpm-workspace.yaml").write_text("packages:\n  - .\n", encoding="utf-8")
+    files = {n.file_path for n in walk_ts_repo(site, subdirs=None).iter_nodes() if str(n.kind) == "File"}
+    assert "frontend/js/cart.js" in files  # "." is the repo root, not a directory named "."
+
+
 def test_change_detection_matches_the_walker() -> None:
     assert _is_ts_source("js/cart.js") and _is_ts_source("a/b.cjs") and _is_ts_source("c.mjs") and _is_ts_source("d.jsx")
     assert not _is_ts_source("js/cart.test.js") and not _is_ts_source("vendor/lib.min.js") and not _is_ts_source("x.json")
