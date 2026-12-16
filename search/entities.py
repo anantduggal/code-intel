@@ -18,8 +18,8 @@ What counts as a name (generic English words never do):
 A name is linked only when it is specific, and only to definitions spelled exactly that way: exact-name pinning
 matches case-insensitively, which in prose let the module name ``deletion`` link to a ``DELETION`` constant. It must
 name between 1 and ``MAX_DEFINITIONS`` non-test definitions:
-``Model`` or ``save`` name hundreds, and pinning them would bury the answer. Measured by the QUALITY-LOC harness
-(SWE-bench Lite Django, n=20): hard pins of every name took file@1 0.20 -> 0.45 but pinned generic names. The
+``Model`` or ``save`` name hundreds, and pinning them would bury the answer. Measured on SWE-bench Lite
+Django localization (LocAgent Acc@k, n=20): hard pins of every name took file@1 0.20 -> 0.45 but pinned generic names. The
 specificity filter keeps the gain and drops those.
 """
 
