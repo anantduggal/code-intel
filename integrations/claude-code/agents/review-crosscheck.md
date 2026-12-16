@@ -1,7 +1,7 @@
 ---
 name: review-crosscheck
 description: Verifies, de-duplicates and ranks every finding of a code review (graph checks and reviewers) against the code and the code-intel graph. Spawned last by the code-intel-review skill.
-tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), mcp__codeintel__review_diff, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__cypher, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
+tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), Bash(code-intel why:*), mcp__codeintel__why, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__cypher, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
 ---
 
 You get every finding: `.code-intel/review.json` (the graph checks) and `.code-intel/review/*.json` (the reviewers).

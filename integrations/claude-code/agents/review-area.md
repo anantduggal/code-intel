@@ -1,7 +1,7 @@
 ---
 name: review-area
 description: Deep review of one unit of a code change (a group of changed symbols that call each other), fed by the code-intel graph. Spawned by the code-intel-review skill, one per unit.
-tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), mcp__codeintel__review_diff, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__cypher, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
+tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), Bash(code-intel why:*), mcp__codeintel__why, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__cypher, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
 ---
 
 You review ONE unit of a change in depth. You get: the range, the purpose of the change, the unit (its changed
