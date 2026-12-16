@@ -6,7 +6,8 @@ Accepted forms, tried in order:
 - ``file:line``: the innermost Function / Method / Class whose lines contain ``line`` (the file may be a path suffix)
 - a file path: ``code_intel/graph.py`` (or a unique suffix such as ``graph.py``)
 - a dotted name: ``KnowledgeGraph.add_node``, ``module.func`` or ``pkg.module.Class.method`` (matched against the
-  qualified name; the leading package may be left out)
+  qualified name; the leading package may be left out). Rust paths work the same way, typed with ``::`` or dots:
+  ``Db::get`` and ``Db.get`` both find ``mini_redis::db::Db::get``
 - a bare name: ``add_node``; case-insensitive if nothing matches exactly
 
 When a name matches several definitions, the best one wins if it is clearly best (the only non-test definition
@@ -84,12 +85,23 @@ def caller_counts(adapter: Any, ids: list[str]) -> dict[str, int]:
 def find_by_name(adapter: Any, name: str, kinds: list[str] | None = None) -> tuple[list[dict[str, Any]], str]:
     """Definitions named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how)."""
     kinds = kinds or _SYMBOL_KINDS
+    if "::" in name and not name.endswith(":"):
+        # Rust qualified names are paths (`mini_redis::db::Db::get`); people type the tail (`Db::get`, `db::Db::get`).
+        rows = adapter.query(
+            "MATCH (n:CodeNode) WHERE n.kind IN $k AND (n.qualified_name = $q OR ends_with(n.qualified_name, $s)) "
+            + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+            {"k": kinds, "q": name, "s": "::" + name},
+        )
+        if rows:
+            return _rows_to_dicts(rows), "qualified"
     if "." in name and not name.endswith("."):
         # Class.method or module.func: match the tail of the qualified name ("module.path:Class.method").
         rows = adapter.query(
             "MATCH (n:CodeNode) WHERE n.kind IN $k AND (ends_with(n.qualified_name, $colon) "
-            "OR ends_with(n.qualified_name, $dot) OR n.qualified_name = $q) " + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
-            {"k": kinds, "colon": ":" + name, "dot": "." + name, "q": name},
+            "OR ends_with(n.qualified_name, $dot) OR n.qualified_name = $q OR ends_with(n.qualified_name, $path)) "
+            + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+            # $path: the Rust form (`Db.get` -> `..::Db::get`); Python qualified names never contain `::`
+            {"k": kinds, "colon": ":" + name, "dot": "." + name, "q": name, "path": "::" + name.replace(".", "::")},
         )
         # Dots all the way: the graph stores "pkg.mod:Class.method", but people type "pkg.mod.Class.method", and
         # nothing in the text says where the module ends. Try each split, rightmost first: "pkg.mod:func" is the

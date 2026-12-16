@@ -5,7 +5,7 @@ Accepted forms, tried in order:
 - a full node id, ``path:name:Kind`` (``shop/cart.py:Cart.total:Method``);
 - ``path:name`` (``shop/cart.py:checkout``) or ``path::name``;
 - a file path (``shop/cart.py``), which names the File node;
-- a qualified name, ``Class.method`` (``Cart.total``);
+- a qualified name, ``Class.method`` (``Cart.total``), or a Rust path (``Cart::total``, ``cart::Cart::total``);
 - a bare name (``checkout``), exact first, then case-insensitive.
 
 A name can match several symbols. The candidates are ranked: production code before tests, functions and methods
@@ -178,6 +178,15 @@ def resolve(adapter: KuzuAdapter, query: str) -> Resolution:
         )
         if rows:
             return _ranked(query, rows, "file")
+
+    # A Rust path: ids nest with dots in every language (`src/db.rs:Db.get:Method`), so `Db::get` is `Db.get`.
+    # Leading module segments are not in the id; drop them one at a time (`db::Db::get` -> `Db.get`).
+    if "::" in q and "/" not in q:
+        parts = [p for p in q.split("::") if p]
+        for i in range(max(len(parts) - 1, 1)):
+            rows = _match(adapter, "n.id CONTAINS $qual", {"qual": ":" + ".".join(parts[i:]) + ":"})
+            if rows:
+                return _ranked(query, rows, "qualified")
 
     # Class.method (or any dotted qualified name)
     if "." in q:

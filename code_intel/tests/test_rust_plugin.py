@@ -518,6 +518,25 @@ def test_macro_calls_and_table_macros(built) -> None:
     assert (f"{calls_rs}:one:Function", f"{calls_rs}:two:Function") not in calls  # rows are data, not calls
 
 
+def test_terminal_commands_take_rust_paths(built) -> None:
+    """`code-intel callers Cart::total` (and `Cart.total`, `cart::Cart::total`) resolve against Rust's `::` names."""
+    repo, db, _g = built
+    for typed in ("Cart::total", "Cart.total", "shop_cart::Cart::total"):
+        res = CliRunner().invoke(cli, ["callers", typed, "--repo", str(repo), "--db", str(db), "--json"])
+        assert res.exit_code == 0, (typed, res.output)
+        assert "crates/cart/src/lib.rs:Cart.total:Method" in res.output, typed
+        assert "Ledger.first_total" in res.output, typed
+
+
+def test_trace_takes_rust_paths(built) -> None:
+    """`code-intel trace Ledger::first_total Cart::total` finds the call path through Rust `::` names."""
+    _repo, db, _g = built
+    res = CliRunner().invoke(cli, ["trace", "Ledger::first_total", "shop_cart::Cart::total", "--db", str(db), "--json"])
+    assert res.exit_code == 0, res.output
+    assert "crates/orders/src/calls.rs:Ledger.first_total:Method" in res.output
+    assert "crates/cart/src/lib.rs:Cart.total:Method" in res.output
+
+
 def test_orphan_file_keeps_a_path_module(built) -> None:
     _repo_path, _db, g = built
     n = _node(g, "crates/cart/src/stray.rs:unreachable:Function")
