@@ -292,3 +292,28 @@ def test_the_explorer_answers_its_own_urls(db):
         page = client.get("/explorer/")
     assert bare.status_code == 307 and bare.headers["location"] == "/explorer/"
     assert page.status_code == 200 and 'rel="icon"' in page.text
+
+
+def test_trace_branch_is_the_trace_tools_answer(db):
+    """'Show path A→B' asks the bridge's `trace` branch, which returns the trace tool's own result as JSON."""
+    from code_intel.advanced.trace import TRACE_EDGE_TYPES, trace
+
+    src, dst = "shop/orders.py:place_order:Function", "shop/cart.py:cart_total:Function"
+    with TestClient(create_serve_app(db), base_url=LOCAL) as client:
+        got = _payload(client, "trace", {"source": src, "target": dst})
+        back = _payload(client, "trace", {"source": dst, "target": src})
+        wide = _payload(client, "trace", {"source": src, "target": dst, "all_edges": True})
+        same = _payload(client, "trace", {"source": src, "target": src})
+    assert [s["id"] for s in got["paths"][0]["steps"]] == [src, dst]
+    assert got["paths"][0]["steps"][1]["via"] == "CALLS"
+
+    adapter = KuzuAdapter(db)
+    adapter.init_db(read_only=True)
+    want = trace(adapter, src, dst).as_dict()
+    assert {k: v for k, v in got.items() if k != "elapsed_ms"} == {k: v for k, v in want.items() if k != "elapsed_ms"}
+    # No path the other way: the answer says so and offers the reverse path, which the page draws instead.
+    assert back["paths"] == [] and [s["id"] for s in back["reverse"]["steps"]] == [src, dst]
+    # "Any edge" is the tool's own list of edge types, so the page keeps no copy of it.
+    assert wide["edge_types"] == list(TRACE_EDGE_TYPES)
+    # The tool's refusals come through as its message (the page shows it).
+    assert same["error"] == "source and target are the same symbol" and same["paths"] == []

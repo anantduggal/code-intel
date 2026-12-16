@@ -1,6 +1,18 @@
-import { DEAD_COLORS, IMPACT_COLORS, STELLAR_LEGEND } from "@/lib/colors";
+import { DEAD_COLORS, IMPACT_COLORS, PATH_COLORS, STELLAR_LEGEND } from "@/lib/colors";
 
-export function Legend({ mode, overlay }: { mode: "galaxy" | "community"; overlay?: "impact" | "changes" | "dead" | null }) {
+export function Legend({ mode, overlay }: { mode: "galaxy" | "community"; overlay?: "impact" | "path" | "changes" | "dead" | null }) {
+  if (overlay === "path") {
+    const dot = (c: string) => ({ background: c, boxShadow: `0 0 6px ${c}` });
+    return (
+      <div className="glass-soft pointer-events-auto flex items-center gap-4 rounded-full px-4 py-1.5 text-[11px] text-muted-foreground">
+        <span>path</span>
+        <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={dot(PATH_COLORS.source)} />from</span>
+        <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={dot(PATH_COLORS.hop)} />through</span>
+        <span className="flex items-center gap-1"><span className="size-2 rounded-full" style={dot(PATH_COLORS.target)} />to</span>
+        {mode === "galaxy" && <span>· stars it crosses light up</span>}
+      </div>
+    );
+  }
   if (overlay === "changes") {
     const dot = (c: string) => ({ background: c, boxShadow: `0 0 6px ${c}` });
     return (

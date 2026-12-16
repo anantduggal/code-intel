@@ -29,6 +29,8 @@ from mcp.types import CallToolResult
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
+from code_intel.advanced.trace import DEFAULT_MAX_HOPS, DEFAULT_MAX_PATHS, TRACE_EDGE_TYPES
+from code_intel.advanced.trace import trace as trace_paths
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.changes import changes_payload
@@ -628,6 +630,21 @@ def impact_payload(adapter: KuzuAdapter, symbol_id: str, max_depth: int = 3) -> 
     }
 
 
+def trace_payload(adapter: KuzuAdapter, args: dict[str, Any]) -> dict[str, Any]:
+    """The path overlay's answer: the `trace` tool's own search and ranking as JSON, hops capped at 8, paths at 10.
+
+    Served to the local page whether or not the opt-in MCP tool is enabled, since it only reads. `all_edges` means
+    the tool's whole TRACE_EDGE_TYPES list, so the page keeps no copy of it."""
+    types = tuple(TRACE_EDGE_TYPES) if args.get("all_edges") else (args.get("edge_types") or None)
+    result = trace_paths(
+        adapter, str(args.get("source", "")), str(args.get("target", "")),
+        max_hops=max(1, min(int(args.get("max_hops", DEFAULT_MAX_HOPS)), 8)),
+        max_paths=max(1, min(int(args.get("max_paths", DEFAULT_MAX_PATHS)), 10)),
+        edge_types=types,
+    )
+    return result.as_dict()
+
+
 def create_mcp_server(
     db_path: Path,
     verbose: bool = False,
@@ -831,6 +848,8 @@ def create_serve_app(
                 # The changes overlay: a diff's blast radius as lists (diff_impact's pieces; see changes.py).
                 payload = changes_payload(_adapter, str(repo_root), tool_args.get("ref"), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]
+            elif tool_name == "trace":
+                content = [{"type": "text", "text": json.dumps(trace_payload(_adapter, tool_args), default=str)}]
             elif tool_name == "impact":
                 payload = impact_payload(_adapter, str(tool_args.get("symbol_id", "")), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]

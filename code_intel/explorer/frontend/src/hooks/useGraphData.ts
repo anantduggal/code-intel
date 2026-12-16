@@ -17,6 +17,7 @@ import type {
   NodeConnection,
   NodeInfo,
   SearchHit,
+  TraceResult,
   View,
 } from "@/lib/types";
 
@@ -379,6 +380,21 @@ export async function fetchImpact(id: string, maxDepth = 3): Promise<ImpactResul
 export async function fetchChanges(ref: string, maxDepth = 3): Promise<ChangesResult> {
   const r = await callTool<ChangesResult | { status: "bad_ref"; error: string }>("changes", { ref, max_depth: maxDepth });
   if (r.status !== "ok") throw new Error(r.error);
+  return r;
+}
+
+/**
+ * "Show path A→B" from the bridge's `trace` branch: the trace tool's own search and ranking, so the page draws the
+ * paths an agent's `trace` call returns. Ids resolve exactly. `allEdges` follows the tool's dependency edges
+ * (imports, extends, uses type, ...) as well as calls. No path is `paths: []`, with the shortest path the other way
+ * in `reverse` when there is one; an argument the tool refuses, or an id not in the graph, throws with a message.
+ */
+export async function fetchTrace(source: string, target: string, allEdges = false): Promise<TraceResult> {
+  const r = await callTool<TraceResult>("trace", { source, target, all_edges: allEdges });
+  if (r.error) throw new Error(r.error);
+  // An id with no match is not in the graph (it was rebuilt under the page): say so, not "no path".
+  const missing = [r.source.matches.length ? "" : source, r.target.matches.length ? "" : target].filter(Boolean);
+  if (missing.length) throw new Error(`Not in the graph: ${missing.join(", ")}. Reload the page after a rebuild.`);
   return r;
 }
 
