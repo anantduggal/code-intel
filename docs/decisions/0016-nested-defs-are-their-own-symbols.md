@@ -1,6 +1,6 @@
 # 0016. Nested defs are their own symbols
 
-**Status:** Accepted (`e0596df`). Extends [0003](0003-resolution-tiers-and-confidence.md).
+**Status:** Accepted (`8d85501`). Extends [0003](0003-resolution-tiers-and-confidence.md).
 
 ## Context
 
@@ -62,8 +62,8 @@ How common nested defs are, in non-test code, by a tree-sitter count:
 ## Evidence
 
 - **Call-site recall against Jedi** (`python eval/jedi_recall.py --db <graph.db> --src <repo>`, non-test call sites).
-  A call whose caller or callee has no graph node counts as a miss (`4ab368c`). Graphs before nested defs
-  (`0960c8b`) → after (`62ab9b5`):
+  A call whose caller or callee has no graph node counts as a miss (`cff005b`). Graphs before nested defs
+  (`ad8a0d2`) → after (`141266b`):
 
   | | Before | After | Callers nested in a def | Callers under a module-level block | Pairs with a node-less end |
   |---|---|---|---|---|---|
@@ -75,9 +75,10 @@ How common nested defs are, in non-test code, by a tree-sitter count:
   - rich: 0.786 → 0.834, with affected tests 0.806 → 0.838.
 - **Precision:** Jedi's precision of all CALLS edges is 1.000 on click, rich and code-intel (`python eval/jedi_calls.py
   edges`). `code-intel check` gives 0 violations on all three.
-- **The A/B cases on code-intel:** code-intel was built at `62ab9b5`'s own source. Depth-3 impact on the four A/B
-  targets reaches the nested caller in 5 of 5 (target, caller) pairs, against 0 of 5 on main `ac7dd61`. A sixth
-  pair from the A/B's older source has no call path in today's source, on either graph.
+- **The A/B cases on code-intel:** each side builds code-intel's own source, this branch at `141266b` and main at
+  `8d34098`. Depth-3 impact on the four A/B targets reaches the nested caller in 5 of 5 (target, caller) pairs on
+  this branch and in 0 of 5 on main; main `ac7dd61` also gave 0 of 5. A sixth pair from the A/B's older source has no
+  call path in today's source, on either graph.
 - **Dead code** (`python eval/score_labels.py`): labelled confirmed-dead precision stays 1.0 on all three repos, and 0
   true dead symbols are lost. The three labelled call edges whose call sits in a nested def are kept, now coming from
   that def. code-intel gains one dead symbol, `register_synthesize_tool.synthesize_feature_tool`, a closure of an
