@@ -11,7 +11,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.freshness.revisions import resolve_graph
-from code_intel.graph_diff import load_graph
+from code_intel.graph_diff import diff_graphs, load_graph
 from pipeline.scan import PathFilter, Scanner, build_scan_context, compile_pattern, read_pattern_file
 
 
@@ -136,6 +136,48 @@ def test_incremental_ignores_excluded_edits_and_rebuilds_on_new_patterns(tmp_pat
     assert res2.exit_code == 0, res2.output
     assert "Include/exclude patterns changed -- falling back to full build" in res2.output
     assert any(n.file_path.startswith("vendor") for n in load_graph(db.parent).iter_nodes() if n.file_path)
+
+
+def _web(tmp_path: Path) -> Path:
+    web = tmp_path / "web"
+    files = {
+        "src/cart.ts": "export function total(items: number[]): number {\n  return items.reduce((a, b) => a + b, 0);\n}\n",
+        "src/orders.ts": "import { total } from './cart';\n\nexport function placeOrder(items: number[]): number {\n  return total(items);\n}\n",
+        "tests/fixtures/carts.ts": "export function sampleCart(): number[] {\n  return [1, 2];\n}\n",
+    }
+    # Enough sources that one changed file stays under the share that sends a refresh to a full build.
+    for name in ("tax", "discount", "shipping", "invoice"):
+        files[f"src/{name}.ts"] = f"export function {name}(amount: number): number {{\n  return amount;\n}}\n"
+    for rel, text in files.items():
+        (web / rel).parent.mkdir(parents=True, exist_ok=True)
+        (web / rel).write_text(text)
+    subprocess.run(["git", "init", "-q"], cwd=web, check=True)
+    _commit(web, "init")
+    return web
+
+
+def test_typescript_edits_under_an_excluded_folder_leave_the_refresh_equal_to_a_full_build(tmp_path: Path) -> None:
+    """The TypeScript twin of the test above: test data is left out identically by both builds, on every column."""
+    web = _web(tmp_path)
+    flags = ["--repo", str(web), "--frontend", str(web), "--exclude", "tests/"]
+    refreshed = tmp_path / "inc" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", *flags, "--db", str(refreshed)]).exit_code == 0
+
+    fixtures = web / "tests" / "fixtures" / "carts.ts"
+    fixtures.write_text(fixtures.read_text() + "\nexport function emptyCart(): number[] {\n  return [];\n}\n")
+    cart = web / "src" / "cart.ts"
+    cart.write_text(cart.read_text() + "\nexport function count(items: number[]): number {\n  return items.length;\n}\n")
+    _commit(web, "a fixture and a source edit in one commit")
+    res = CliRunner().invoke(cli, ["build", *flags, "--db", str(refreshed), "--incremental", "--verbose"])
+    assert res.exit_code == 0, res.output
+    assert "falling back" not in res.output, res.output
+
+    full = tmp_path / "full" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", *flags, "--db", str(full)]).exit_code == 0
+    after, rebuilt = load_graph(refreshed.parent), load_graph(full.parent)
+    assert not any("tests/" in n.file_path for n in after.iter_nodes() if n.file_path)
+    assert any(n.name == "count" for n in after.iter_nodes())  # the source edit did land
+    assert diff_graphs(after, rebuilt, all_columns=True).identical
 
 
 def test_multi_repo_config_builds_every_repo(tmp_path: Path) -> None:
