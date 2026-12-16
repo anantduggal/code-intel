@@ -75,6 +75,34 @@ jobs:
         # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml)
         run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto code_intel/tests
 
+  dogfood:
+    # code-intel on its own repository (eval/dogfood.py): full build + `code-intel check` (fails on any violation). On a
+    # PR it also builds the base branch, updates that graph incrementally to the PR head and compares it with the full
+    # build (reported, not enforced yet). Dead code and graph stats go to the job summary.
+    name: dogfood (code-intel on itself)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # coupling reads git history; the PR comparison needs the base commit
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install (locked, core only)
+        run: uv sync --locked --python 3.12
+
+      - name: Build, check and report
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          rc=0
+          uv run --python 3.12 python eval/dogfood.py ${BASE_REF:+--base "$BASE_REF"} --summary "$RUNNER_TEMP/dogfood.md" || rc=$?
+          cat "$RUNNER_TEMP/dogfood.md" >> "$GITHUB_STEP_SUMMARY" || true
+          exit $rc
+
   install-smoke:
     # What a new user does: plain pip, no lock file, no API keys.
     name: fresh pip install + structural build

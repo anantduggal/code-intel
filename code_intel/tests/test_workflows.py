@@ -118,3 +118,12 @@ def test_types_job_checks_against_the_committed_baseline() -> None:
     # CI must never fold new errors into the baseline; only a reviewed commit changes it.
     assert "writebaseline" not in runs
     assert (ROOT / ".basedpyright" / "baseline.json").is_file()
+
+
+def test_dogfood_job_builds_and_checks_this_repo() -> None:
+    job = _load("test.yml")["jobs"]["dogfood"]
+    runs = " ".join(s.get("run", "") for s in job["steps"])
+    assert "eval/dogfood.py" in runs and (ROOT / "eval" / "dogfood.py").is_file()
+    assert "exit $rc" in runs, "the job fails when the check fails"
+    checkout = next(s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert checkout.get("with", {}).get("fetch-depth") == 0, "the PR comparison needs the base commit"

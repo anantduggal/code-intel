@@ -18,6 +18,10 @@ ruff format --check .   # files listed in [tool.ruff.format] exclude predate the
 # Types: pyright (basic; strict on core modules) with a baseline of older errors; fails only on new ones
 uvx basedpyright        # after a fix, commit the smaller .basedpyright/baseline.json it writes
 
+# Dogfood: build this repo with your change, run `code-intel check`, list dead code; --base also compares an
+# incremental update from that ref with the full build (the CI `dogfood` job does this on every PR)
+python eval/dogfood.py --base origin/main
+
 # Run the test suite: serial, or in parallel with pytest-xdist (each module stays on one worker)
 pytest code_intel/tests/
 pytest -n 4 code_intel/tests/
