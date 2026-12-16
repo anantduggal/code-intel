@@ -23,8 +23,8 @@ from typing import Any
 import bm25s
 import numpy as np
 
-from search.tokenizer import TOKENIZER_VERSION, tokenize
 from search.segments import FORMAT, Postings
+from search.tokenizer import TOKENIZER_VERSION, tokenize
 
 logger = logging.getLogger(__name__)
 

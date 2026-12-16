@@ -17,12 +17,10 @@ import json
 import os
 from pathlib import Path
 
-
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
-
 
 # ---------------------------------------------------------------------------
 # Helpers: build synthetic Frontend directory tree for testing

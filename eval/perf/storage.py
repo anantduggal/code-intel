@@ -5,8 +5,8 @@ Use only local trusted graph.pickle files. The benchmark never opens a productio
 
 import argparse
 import hashlib
-import inspect
 import importlib
+import inspect
 import json
 import resource
 import statistics

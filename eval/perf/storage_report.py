@@ -43,4 +43,5 @@ def report(root: Path):
 
 
 if __name__ == "__main__":
-    sys.exit(any([report(Path(arg)) for arg in sys.argv[1:]]))
+    # A list, not a generator: every report must print even after one fails (any() would stop at the first True).
+    sys.exit(any([report(Path(arg)) for arg in sys.argv[1:]]))  # noqa: C419

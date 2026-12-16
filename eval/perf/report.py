@@ -19,7 +19,7 @@ def render(directory):
         if not row.get("hit"):
             mode += " (no hit)"
 
-        def number(key, scale=1):
+        def number(key, scale=1.0, row=row):  # bind this iteration's row (B023); scale is fractional for byte -> MiB
             value = row.get(key)
             return "—" if value is None else f"{value * scale:.3f}"
 

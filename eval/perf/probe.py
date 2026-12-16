@@ -3,6 +3,7 @@
 import sys
 import time
 
+
 async def probe(db, query, dest, start):
     import json
     import statistics

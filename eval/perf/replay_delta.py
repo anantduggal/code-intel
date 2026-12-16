@@ -83,8 +83,8 @@ def main():
         stored = rows(a), rows(b)
         (folder / "rows.json").write_text(json.dumps(stored))
         rank = scores(a) == scores(b)
-        info = dict(sha=sha, attrs=same, rows=stored[0] == stored[1], top10=rank,
-                    incremental="Incremental build complete" in log, strict=True)
+        info = {"sha": sha, "attrs": same, "rows": stored[0] == stored[1], "top10": rank,
+                "incremental": "Incremental build complete" in log, "strict": True}
         failed |= not all(info.values())
         print(json.dumps(info), flush=True)
     raise SystemExit(int(failed))

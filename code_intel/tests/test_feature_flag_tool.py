@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 
-
 class TestBuildKeyMatchClause:
     """Tests for _build_key_match_clause wildcard-to-Cypher translation."""
 

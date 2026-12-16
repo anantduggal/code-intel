@@ -12,6 +12,9 @@ Plus backward-compatible fields:
 """
 
 
+import tree_sitter_python
+from tree_sitter import Language, Parser
+
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
@@ -22,9 +25,6 @@ from pipeline.call_tracer import (
     _count_call_args,
     _parse_call_node,
 )
-
-import tree_sitter_python
-from tree_sitter import Language, Parser
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
 

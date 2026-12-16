@@ -12,7 +12,6 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import patch
 
-
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
@@ -28,7 +27,6 @@ from code_intel.mcp.tools.impact import (
     _TIER_WILL_BREAK,
 )
 from code_intel.models import Edge, Node
-
 
 # ---------------------------------------------------------------------------
 # Unit tests: _merge_bfs_results

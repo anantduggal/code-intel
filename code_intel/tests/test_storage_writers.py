@@ -117,7 +117,7 @@ def test_ten_private_revisions_in_one_process(tmp_path):
                 db.apply_delta(graph, delta)
             assert db.find_node("child")[14] == str(i)
             assert db.query("MATCH ()-[r:CodeRelation]->() RETURN count(r)") == [[1]]
-            assert db.query("MATCH ()-[r:CodeRelation]->() RETURN r.metadata") == [['{"line": %d}' % i]]
+            assert db.query("MATCH ()-[r:CodeRelation]->() RETURN r.metadata") == [[f'{{"line": {i}}}']]
         finally:
             db._conn.close()
             db._db.close()

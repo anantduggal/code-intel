@@ -20,7 +20,7 @@ def test_context_limits_guidance_to_ancestors_nearest_first(tmp_path):
     for name in ("AGENTS.md", "shop/AGENTS.md", ".agents/skills/orders/SKILL.md",
                  "shop/.claude/skills/orders/SKILL.md", "other/.agents/skills/widget/SKILL.md"):
         _write(tmp_path / name)
-    opts = dict(source_roots={"": tmp_path})
+    opts = {"source_roots": {"": tmp_path}}
     assert "AGENTS.md" not in format_context("cart", adapter, "", **opts)
     result = format_context("cart", adapter, "", include=["skills"], **opts)
     assert result.index("shop/AGENTS.md") < result.index("shop/.claude/skills/orders/SKILL.md") < result.index("`AGENTS.md`")
