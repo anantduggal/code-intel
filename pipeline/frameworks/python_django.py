@@ -337,7 +337,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
         base = (*prefix, (rprefix.strip("^").rstrip("$").strip("/"), "regex"))
         if vs is None:
             return
-        members = {m.name.rsplit(".", 1)[-1]: m for m in ctx.members(vs)}
+        members = py_index(ctx).inherited_members(vs)
         actions = {a for a in _VIEWSET_ACTIONS if a in members}
         anc = ctx.ancestry(vs)
         for b, acts in _VIEWSET_BASE_ACTIONS.items():
@@ -414,8 +414,13 @@ class DjangoPlugin(BaseFrameworkPlugin):
             cls = idx.handler(fp, ref)
             if cls is None:
                 return [(_generic_view_method(ref.rsplit(".", 1)[-1]), None)]
-            members = {m.name.rsplit(".", 1)[-1]: m for m in ctx.members(cls)}
-            hits = [(verb.upper(), members[verb]) for verb in _HTTP if verb in members]
+            # A view serves the verbs it defines or inherits from an in-repo base ("class OrderView(ShopView)" with
+            # get() on ShopView serves GET). Django's own View defines options() for every view, so an inherited
+            # options() says nothing about this one; outside Django's repo View is not in the repo and never shows.
+            members = idx.inherited_members(cls)
+            own = {m.name.rsplit(".", 1)[-1] for m in ctx.members(cls)}
+            hits = [(verb.upper(), members[verb]) for verb in _HTTP
+                    if verb in members and (verb != "options" or verb in own)]
             # DRF ViewSet.as_view({"get": "list", "post": "create"})
             if not hits and call.args and call.args[0].type == "dictionary":
                 for pair in call.args[0].named_children:

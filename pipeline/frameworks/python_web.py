@@ -328,8 +328,8 @@ class FlaskPlugin(_RouterFramework):
                 prefixes = self._full_prefixes(ctx, *found) if found else [("", False)]
                 methods = pyast.string_list(call.kwargs.get("methods"))
                 if methods is None and handler is not None and handler.kind.value == "Class":
-                    methods = [m.name.rsplit(".", 1)[-1].upper() for m in ctx.members(handler)
-                               if m.name.rsplit(".", 1)[-1] in _HTTP] or ["ANY"]
+                    # MethodView collects the verbs its in-repo bases define too
+                    methods = [name.upper() for name in idx.inherited_members(handler) if name in _HTTP] or ["ANY"]
                 for prefix, dynamic in prefixes:
                     full = routes.join(prefix, rule)
                     for method in methods or ["GET"]:
