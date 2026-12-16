@@ -493,6 +493,21 @@ def _try_incremental_build(
     return True
 
 
+def _disabled_languages(plugins, no_language: tuple[str, ...], scan: ScanContext) -> set[str]:
+    """Languages switched off by --no-language, [languages] disabled, or left out of [languages] enabled."""
+    cfg = scan.config
+    disabled = set(no_language) | set(getattr(cfg, "languages_disabled", ()) or ())
+    enabled = set(getattr(cfg, "languages_enabled", ()) or ())
+    if enabled:
+        disabled |= {p.id for p in plugins if p.id not in enabled}
+    known = {p.id for p in plugins}
+    unknown = sorted((set(no_language) | enabled) - known)
+    if unknown:
+        click.echo(f"Error: unknown language(s) {', '.join(unknown)}; known: {', '.join(sorted(known))}", err=True)
+        sys.exit(1)
+    return disabled
+
+
 @click.group()
 def cli() -> None:
     """Code Intelligence CLI."""
@@ -516,6 +531,7 @@ def cli() -> None:
 @click.option("--exclude", "exclude", multiple=True, help="Path pattern to leave out (repeatable): 'vendor/', '**/migrations/**', '*_pb2.py'")
 @click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
 @click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
+@click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
 def build(
     repo: str,
     db: str,
@@ -527,6 +543,7 @@ def build(
     exclude: tuple[str, ...] = (),
     exclude_file: Path | None = None,
     config: Path | None = None,
+    no_language: tuple[str, ...] = (),
 ) -> None:
     """Build the complete code intelligence graph from a repository."""
     repo_path = Path(repo).resolve()
@@ -594,51 +611,24 @@ def build(
     adapter.init_db()
     adapter.drop_and_recreate()
 
-    # ── Sequential critical path (Phases 2-5) ──
-    _log("Walking repository...")
-    graph = walk_repo(repo_path, **scan.walk_kwargs("be", repo_path))
-    _log(f"Found {graph.node_count} files/folders")
+    # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──
+    from pipeline.build import build_languages, legacy_plans
+    from pipeline.languages import load_plugins
 
-    _log("Parsing Python files...")
-    graph, symbol_table = parse_repo(graph, repo_path)
-    _log(f"Parsed {graph.node_count} nodes")
-
-    # -- TypeScript parsing (v1.2) --
     frontend_root = Path(frontend) if frontend else None
-    if frontend_root and frontend_root.exists():
-        _log("Walking Frontend repository...")
-        ts_graph = walk_ts_repo(frontend_root, subdirs=None, **scan.walk_kwargs("fe", frontend_root))
-        _log(f"Found {ts_graph.node_count} Frontend files/folders")
-
-        # Merge TS file nodes into main graph
-        for node in ts_graph.iter_nodes():
-            graph.add_node(node)
-        for edge in ts_graph.iter_edges():
-            graph.add_edge(edge)
-
-        _log("Parsing TypeScript files...")
-        graph, ts_symbol_table = parse_ts_repo(graph, frontend_root)
-        _log(f"Parsed {graph.node_count} total nodes (including TS)")
-
-        # Merge TS symbols into main symbol table
-        for qname, node in ts_symbol_table.items():
-            symbol_table.add(node)
-    else:
+    plugins = load_plugins()
+    disabled = _disabled_languages(plugins, no_language, scan)
+    try:
+        plans = legacy_plans(repo_path, frontend_root, plugins, disabled=disabled, scan=scan, log=_log)
+    except ValueError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    if len(plans) == 1:
         _log("Frontend repository not found, skipping TypeScript parsing")
+    lang_build = build_languages(plans)
+    graph, symbol_table = lang_build.graph, lang_build.symtab
     for side, counts in scan.excluded().items():
         click.echo(f"  Excluded {sum(counts.values())} {side} file(s) by pattern: " + ", ".join(f"{p} ({n})" for p, n in counts.items()))
-
-    # -- TypeScript import resolution (v1.2 Phase 38) --
-    if frontend_root and frontend_root.exists():
-        _log("Resolving TypeScript imports...")
-        graph = resolve_ts_imports(graph, symbol_table, frontend_root)
-        _log(f"Resolved TS imports, {graph.edge_count} total edges")
-
-    _log("Resolving imports...")
-    graph = resolve_imports(graph, symbol_table, repo_path)
-
-    _log("Tracing calls...")
-    graph = trace_calls(graph, symbol_table, repo_path)
 
     # -- Feature flag detection (v1.2 Phase 39) --
     if frontend_root and frontend_root.exists():
@@ -1090,6 +1080,34 @@ def check(db: str, baseline: str | None, repo: str | None, tolerance: float, fro
     click.echo(f"{len(violations)} violations ({graph.node_count} nodes, {graph.edge_count} edges)")
     sys.exit(1 if violations else 0)
 
+
+
+@cli.command()
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+def languages(as_json: bool) -> None:
+    """List the language plug-ins: id, extensions, maturity, whether the grammar is installed, where it comes from."""
+    import json as _json
+
+    from pipeline.languages import discover
+
+    rows = []
+    for info in discover():
+        p = info.plugin
+        rows.append({
+            "id": info.id,
+            "name": getattr(p, "display_name", "") if p else "",
+            "extensions": sorted(p.extensions) if p else [],
+            "maturity": getattr(p, "maturity", "") if p else "",
+            "available": bool(p and p.available()),
+            "source": info.source,
+            "error": info.error,
+        })
+    if as_json:
+        click.echo(_json.dumps(rows, indent=2))
+        return
+    for r in rows:
+        state = "ok" if r["available"] else ("error: " + r["error"] if r["error"] else "grammar not installed")
+        click.echo(f"{r['id']:12s} {r['maturity'] or '-':3s} {' '.join(r['extensions']) or '-':40s} {state:22s} {r['source']}")
 
 if __name__ == "__main__":
     cli()

@@ -43,6 +43,20 @@ class SymbolTable:
     def __contains__(self, qualified_name: str) -> bool:
         return qualified_name in self._symbols
 
+    def merge(self, other: SymbolTable) -> None:
+        """Add another table's symbols (one language's, into the build's shared table).
+
+        An empty table takes the other's indexes as they are, so the first language's table is used exactly as
+        built (bare-name entries of overwritten definitions included). A non-empty table adds the other's current
+        symbols, last write winning.
+        """
+        if not self._symbols and not self._by_name:
+            self._symbols = other._symbols
+            self._by_name = other._by_name
+            return
+        for _qname, node in other.items():
+            self.add(node)
+
     def items(self) -> list[tuple[str, Node]]:
         """Return all (qualified_name, Node) pairs."""
         return list(self._symbols.items())

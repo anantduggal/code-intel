@@ -1,0 +1,100 @@
+"""Language plug-in registry: the built-in plug-ins plus any registered under the ``code_intel.languages`` entry point.
+
+An out-of-tree plug-in package declares, in its ``pyproject.toml``::
+
+    [project.entry-points."code_intel.languages"]
+    mylang = "mylang_plugin:MyLangPlugin"
+
+The target is a plug-in object or a class taking no arguments. It must provide the ``LanguagePlugin`` members
+(``pipeline/languages/base.py``); ``BaseLanguagePlugin`` supplies no-op defaults. A plug-in that fails to load is
+skipped with a warning and listed by ``code-intel languages``; it never breaks a build of other languages.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from importlib import metadata
+
+from pipeline.languages.base import PHASES, BaseLanguagePlugin, LanguagePlugin, RepoCtx
+
+logger = logging.getLogger(__name__)
+
+ENTRY_POINT_GROUP = "code_intel.languages"
+
+__all__ = [
+    "ENTRY_POINT_GROUP",
+    "PHASES",
+    "BaseLanguagePlugin",
+    "LanguagePlugin",
+    "PluginInfo",
+    "RepoCtx",
+    "all_extensions",
+    "get_plugin",
+    "load_plugins",
+]
+
+
+@dataclass(frozen=True)
+class PluginInfo:
+    plugin: LanguagePlugin | None
+    id: str
+    source: str  # "builtin" or "entry point <name> (<dist>)"
+    error: str | None = None
+
+
+def _builtins() -> list[LanguagePlugin]:
+    from pipeline.languages.python import PythonPlugin
+    from pipeline.languages.typescript import TypeScriptPlugin
+
+    return [PythonPlugin(), TypeScriptPlugin()]
+
+
+def _validate(obj: object) -> LanguagePlugin:
+    plugin = obj() if isinstance(obj, type) else obj
+    missing = [m for m in ("id", "extensions", "available", "owns", "walk", *PHASES) if not hasattr(plugin, m)]
+    if missing:
+        raise TypeError(f"not a language plug-in (missing {', '.join(missing)})")
+    if not isinstance(plugin.id, str) or not plugin.id:
+        raise TypeError("plug-in id must be a non-empty string")
+    return plugin  # type: ignore[return-value]
+
+
+def discover() -> list[PluginInfo]:
+    """Every plug-in: built-ins first, then entry points in name order. A later duplicate id is rejected."""
+    infos = [PluginInfo(p, p.id, "builtin") for p in _builtins()]
+    seen = {i.id for i in infos}
+    try:
+        eps = sorted(metadata.entry_points(group=ENTRY_POINT_GROUP), key=lambda e: e.name)
+    except Exception as exc:  # pragma: no cover - broken environment metadata
+        logger.warning("Could not list %s entry points: %s", ENTRY_POINT_GROUP, exc)
+        eps = []
+    for ep in eps:
+        dist = getattr(getattr(ep, "dist", None), "name", None) or "?"
+        source = f"entry point {ep.name} ({dist})"
+        try:
+            plugin = _validate(ep.load())
+        except Exception as exc:
+            logger.warning("Language plug-in %s failed to load: %s", ep.name, exc)
+            infos.append(PluginInfo(None, ep.name, source, f"{type(exc).__name__}: {exc}"))
+            continue
+        if plugin.id in seen:
+            infos.append(PluginInfo(None, plugin.id, source, f"duplicate id {plugin.id!r} (already registered)"))
+            continue
+        seen.add(plugin.id)
+        infos.append(PluginInfo(plugin, plugin.id, source))
+    return infos
+
+
+def load_plugins() -> list[LanguagePlugin]:
+    """The plug-ins that loaded, in registry order."""
+    return [i.plugin for i in discover() if i.plugin is not None]
+
+
+def get_plugin(plugin_id: str) -> LanguagePlugin | None:
+    return next((p for p in load_plugins() if p.id == plugin_id), None)
+
+
+def all_extensions(plugins: list[LanguagePlugin] | None = None) -> frozenset[str]:
+    """Extensions any plug-in indexes (the files whose changes can change the graph)."""
+    return frozenset(ext for p in (plugins if plugins is not None else load_plugins()) for ext in p.extensions)

@@ -1,0 +1,48 @@
+"""TypeScript and JavaScript: an adapter over the existing TS walker, parser and import resolver.
+
+Calls inside function bodies are not traced yet: the CALLS edges come from imports (tier import_resolved),
+wrappers and data-fetch hooks.
+"""
+
+from __future__ import annotations
+
+from pipeline.languages.base import BaseLanguagePlugin
+from pipeline.ts_file_walker import _TS_EXTENSIONS
+
+
+class TypeScriptPlugin(BaseLanguagePlugin):
+    id = "typescript"
+    display_name = "TypeScript / JavaScript"
+    extensions = frozenset(_TS_EXTENSIONS)
+    maturity = "L2"
+    grammar_module = "tree_sitter_typescript"
+
+    def owns(self, rel_path: str) -> bool:
+        from pipeline.fingerprint import _is_ts_source
+
+        return _is_ts_source(rel_path)
+
+    def walk(self, ctx):
+        from pipeline.ts_file_walker import walk_ts_repo
+
+        ctx.log("Walking Frontend repository...")
+        walked = walk_ts_repo(ctx.root, subdirs=None, **ctx.walk_kwargs())
+        ctx.log(f"Found {walked.node_count} Frontend files/folders")
+        return walked
+
+    def parse(self, graph, symtab, ctx):
+        from pipeline.ts_parser import parse_ts_repo
+
+        ctx.log("Parsing TypeScript files...")
+        graph, own = parse_ts_repo(graph, ctx.root)
+        symtab.merge(own)
+        ctx.log(f"Parsed {graph.node_count} total nodes (including TS)")
+        return graph
+
+    def resolve_imports(self, graph, symtab, ctx):
+        from pipeline.ts_import_resolver import resolve_ts_imports
+
+        ctx.log("Resolving TypeScript imports...")
+        graph = resolve_ts_imports(graph, symtab, ctx.root)
+        ctx.log(f"Resolved TS imports, {graph.edge_count} total edges")
+        return graph

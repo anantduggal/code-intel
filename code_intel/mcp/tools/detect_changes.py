@@ -14,10 +14,19 @@ from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType
-from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.languages import all_extensions, load_plugins
 
 # File extensions that map to graph symbols.
-_GRAPH_EXTENSIONS = {".py", *_TS_EXTENSIONS}
+_PLUGINS = load_plugins()
+# Files whose change can change the graph: every language plug-in's extensions.
+_GRAPH_EXTENSIONS = set(all_extensions(_PLUGINS))
+# Legacy scopes: "be" is the root repository's language, "fe" the --frontend mount's.
+_SCOPE_LANGUAGE = {"be": "python", "fe": "typescript"}
+
+
+def _scope_extensions(scope: str) -> tuple[str, ...]:
+    plugin = next((p for p in _PLUGINS if p.id == _SCOPE_LANGUAGE[scope]), None)
+    return tuple(sorted(plugin.extensions)) if plugin else ()
 
 
 def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
@@ -116,9 +125,9 @@ def format_detect_changes(
 
     # Apply scope filter to graph_files before mapping
     if scope == "fe":
-        graph_files = [f for f in graph_files if f.endswith(tuple(_TS_EXTENSIONS))]
+        graph_files = [f for f in graph_files if f.endswith(_scope_extensions("fe"))]
     elif scope == "be":
-        graph_files = [f for f in graph_files if f.endswith(".py")]
+        graph_files = [f for f in graph_files if f.endswith(_scope_extensions("be"))]
     elif scope == "cross":
         graph_files = []  # No changed files are cross-repo (flags are not files)
 

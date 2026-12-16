@@ -1,0 +1,107 @@
+"""The language plug-in contract.
+
+A language plug-in turns the files of one language in one repository into graph nodes and edges. The build
+(``pipeline/build.py``) runs the plug-ins phase by phase over every repository: all ``parse`` calls first, then
+all ``resolve_imports``, then all ``trace_calls``, so a phase can rely on every symbol of every language being in
+the shared symbol table. Language-independent stages (heritage, types, communities, dead code, ...) run after.
+
+Out-of-tree plug-ins register an object (or a zero-argument class) under the ``code_intel.languages`` entry-point
+group; see ``pipeline/languages/__init__.py``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from code_intel.graph import KnowledgeGraph
+    from pipeline.scan import ScanContext
+    from pipeline.symbol_table import SymbolTable
+
+Maturity = Literal["L0", "L1", "L2", "L3", "L4"]
+"""L0 files only · L1 symbols · L2 + imports · L3 + calls · L4 + types/heritage/dead code tuned."""
+
+PHASES: tuple[str, ...] = ("parse", "resolve_imports", "trace_calls")
+
+
+@dataclass
+class RepoCtx:
+    """One repository of the build, as a plug-in sees it."""
+
+    name: str
+    root: Path  # absolute repository root
+    mount: str = ""  # graph path prefix of this repository ("" or "frontend/")
+    side: str = "be"  # scan side for include/exclude filters ("be" for the root repo, "fe" for the frontend)
+    scan: ScanContext | None = None
+    workspace_root: Path | None = None  # root repository, which repo-level stages read (git history, AGENTS.md)
+    log: Callable[[str], None] = field(default=lambda _msg: None)
+
+    def walk_kwargs(self) -> dict:
+        return self.scan.walk_kwargs(self.side, self.root) if self.scan is not None else {}
+
+
+@runtime_checkable
+class LanguagePlugin(Protocol):
+    id: str
+    display_name: str
+    extensions: frozenset[str]
+    maturity: Maturity
+
+    def available(self) -> bool:
+        """True when the grammar and anything else the plug-in needs can be imported."""
+
+    def owns(self, rel_path: str) -> bool:
+        """True for a repository-relative path this plug-in indexes."""
+
+    def walk(self, ctx: RepoCtx) -> KnowledgeGraph | None:
+        """File/Folder skeleton for a repository whose skeleton the plug-ins provide (the legacy frontend mount).
+
+        Return None when the plug-in has no skeleton of its own (the root repository is walked in full).
+        """
+
+    def parse(self, graph: KnowledgeGraph, symtab: SymbolTable, ctx: RepoCtx) -> KnowledgeGraph:
+        """Add symbols (and their DEFINES/CONTAINS-level edges) for this language's files; register them in symtab."""
+
+    def resolve_imports(self, graph: KnowledgeGraph, symtab: SymbolTable, ctx: RepoCtx) -> KnowledgeGraph:
+        """Add IMPORTS (and import-implied) edges."""
+
+    def trace_calls(self, graph: KnowledgeGraph, symtab: SymbolTable, ctx: RepoCtx) -> KnowledgeGraph:
+        """Add CALLS edges, each with a resolution_tier."""
+
+
+class BaseLanguagePlugin:
+    """Defaults: extension ownership, no own skeleton, every phase a no-op."""
+
+    id = ""
+    display_name = ""
+    extensions: frozenset[str] = frozenset()
+    maturity: Maturity = "L0"
+    grammar_module: str | None = None
+
+    def available(self) -> bool:
+        if not self.grammar_module:
+            return True
+        import importlib.util
+
+        return importlib.util.find_spec(self.grammar_module) is not None
+
+    def owns(self, rel_path: str) -> bool:
+        return Path(rel_path).suffix in self.extensions
+
+    def walk(self, ctx: RepoCtx):
+        return None
+
+    def parse(self, graph, symtab, ctx):
+        return graph
+
+    def resolve_imports(self, graph, symtab, ctx):
+        return graph
+
+    def trace_calls(self, graph, symtab, ctx):
+        return graph
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.id}>"

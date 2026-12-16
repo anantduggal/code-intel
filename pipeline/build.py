@@ -1,0 +1,119 @@
+"""The language part of a full build: repositories × language plug-ins, phase by phase.
+
+    skeleton   the root repository is walked in full (every tracked file and folder); a repository mounted
+               the legacy way (``--frontend``) gets its skeleton from its plug-ins' ``walk``
+    parse      every (repository, plug-in), in order
+    imports    every (repository, plug-in), in order
+    calls      every (repository, plug-in), in order
+
+Language-independent stages (feature flags, entry points, API clients, heritage, types, communities, processes,
+dead code, coupling) run afterwards in ``code_intel.cli.build``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from code_intel.graph import KnowledgeGraph
+from pipeline.languages import PHASES, LanguagePlugin, RepoCtx
+from pipeline.symbol_table import SymbolTable
+
+
+@dataclass
+class RepoPlan:
+    ctx: RepoCtx
+    plugins: list[LanguagePlugin]
+    full_walk: bool  # walk every tracked file (root repository) or only the plug-ins' own skeletons
+
+
+@dataclass
+class LanguageBuild:
+    graph: KnowledgeGraph
+    symtab: SymbolTable
+    ran: list[tuple[str, str, str]] = field(default_factory=list)  # (repo, plugin, phase)
+
+
+def select_plugins(
+    plugins: list[LanguagePlugin],
+    wanted: tuple[str, ...] | list[str],
+    disabled: set[str],
+    log: Callable[[str], None] = lambda _m: None,
+) -> list[LanguagePlugin]:
+    """The plug-ins for one repository: those named in ``wanted`` (registry order), minus disabled/unavailable ones."""
+    by_id = {p.id: p for p in plugins}
+    unknown = [w for w in wanted if w not in by_id]
+    if unknown:
+        raise ValueError(f"unknown language(s) {', '.join(unknown)}; known: {', '.join(by_id)}")
+    out = []
+    for p in plugins:
+        if p.id not in wanted or p.id in disabled:
+            continue
+        if not p.available():
+            log(f"Language {p.id} skipped: its grammar is not installed")
+            continue
+        out.append(p)
+    return out
+
+
+def _merge(graph: KnowledgeGraph, part: KnowledgeGraph) -> None:
+    for node in part.iter_nodes():
+        graph.add_node(node)
+    for edge in part.iter_edges():
+        graph.add_edge(edge)
+
+
+def build_languages(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], KnowledgeGraph] | None = None) -> LanguageBuild:
+    """Run the skeleton and the language phases for every repository plan, in order."""
+    from pipeline.file_walker import DEFAULT_EXTENSIONS, walk_repo
+
+    def _walk_root(plan: RepoPlan) -> KnowledgeGraph:
+        ctx = plan.ctx
+        ctx.log("Walking repository...")
+        # config/infra files plus every extension a plug-in of this repository indexes
+        extensions = DEFAULT_EXTENSIONS | {ext for p in plan.plugins for ext in p.extensions}
+        walked = walk_repo(ctx.root, extensions=frozenset(extensions), **ctx.walk_kwargs())
+        ctx.log(f"Found {walked.node_count} files/folders")
+        return walked
+
+    walk_root = walk_root or _walk_root
+    graph = KnowledgeGraph()
+    symtab = SymbolTable()
+    result = LanguageBuild(graph, symtab)
+    for plan in plans:
+        if plan.full_walk:
+            _merge(graph, walk_root(plan))
+        else:
+            for plugin in plan.plugins:
+                part = plugin.walk(plan.ctx)
+                if part is not None:
+                    _merge(graph, part)
+    for phase in PHASES:
+        for plan in plans:
+            for plugin in plan.plugins:
+                graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
+                result.ran.append((plan.ctx.name, plugin.id, phase))
+    result.graph = graph
+    return result
+
+
+def legacy_plans(
+    repo_path: Path,
+    frontend_root: Path | None,
+    plugins: list[LanguagePlugin],
+    *,
+    disabled: set[str],
+    scan=None,
+    log: Callable[[str], None] = lambda _m: None,
+) -> list[RepoPlan]:
+    """Today's layout: the root repository with Python, plus an optional ``--frontend`` repository with TS/JS."""
+    root_ctx = RepoCtx(name="root", root=repo_path, mount="", side="be", scan=scan, workspace_root=repo_path, log=log)
+    plans = [RepoPlan(root_ctx, select_plugins(plugins, ["python"], disabled, log), full_walk=True)]
+    if frontend_root is not None and frontend_root.exists():
+        fe_plugins = select_plugins(plugins, ["typescript"], disabled, log)
+        if fe_plugins:
+            fe_ctx = RepoCtx(name="frontend", root=frontend_root, mount="frontend/", side="fe", scan=scan,
+                             workspace_root=repo_path, log=log)
+            plans.append(RepoPlan(fe_ctx, fe_plugins, full_walk=False))
+    return plans

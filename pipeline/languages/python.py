@@ -1,0 +1,34 @@
+"""Python: an adapter over the existing parser, import resolver and call tracer."""
+
+from __future__ import annotations
+
+from pipeline.languages.base import BaseLanguagePlugin
+
+
+class PythonPlugin(BaseLanguagePlugin):
+    id = "python"
+    display_name = "Python"
+    extensions = frozenset({".py"})
+    maturity = "L4"
+    grammar_module = "tree_sitter_python"
+
+    def parse(self, graph, symtab, ctx):
+        from pipeline.parser import parse_repo
+
+        ctx.log("Parsing Python files...")
+        graph, own = parse_repo(graph, ctx.root)
+        symtab.merge(own)
+        ctx.log(f"Parsed {graph.node_count} nodes")
+        return graph
+
+    def resolve_imports(self, graph, symtab, ctx):
+        from pipeline.import_resolver import resolve_imports
+
+        ctx.log("Resolving imports...")
+        return resolve_imports(graph, symtab, ctx.root)
+
+    def trace_calls(self, graph, symtab, ctx):
+        from pipeline.call_tracer import trace_calls
+
+        ctx.log("Tracing calls...")
+        return trace_calls(graph, symtab, ctx.root)

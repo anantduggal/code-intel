@@ -141,6 +141,7 @@ class ScanContext:
     be: PathFilter = field(default_factory=PathFilter)
     fe: PathFilter = field(default_factory=PathFilter)
     scanner: Scanner = field(default_factory=Scanner)
+    config: Any = None  # the RepoConfig the filters came from (None when built without one)
 
     def fingerprint(self) -> str | None:
         """Stored in the manifest: a different pattern set forces a full build."""
@@ -193,4 +194,5 @@ def build_scan_context(
     return ScanContext(
         be=PathFilter(cfg.exclude + first.exclude, cfg.include + first.include),
         fe=PathFilter(cfg.exclude, cfg.include),
+        config=cfg,
     )
