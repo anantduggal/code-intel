@@ -54,7 +54,8 @@ and unused-import plants are reported as their own strata.
 | name | what |
 |---|---|
 | `ci-base` | code-intel at d5d1d2c (before the dead-code false-positive work) |
-| `ci-main` | code-intel at 81a8c9a |
+| `ci-main` | code-intel at 81a8c9a, frozen so the pre-registered baseline does not move |
+| `ci-now` | code-intel at the current main: `tools/main-now`, a worktree moved to origin/main; its cache is keyed by that commit (last run: 8d34098) |
 | `ci-proto8` | 81a8c9a plus the call-graph resolver prototypes (protos 1-8 + value references): "the call graph after the resolver work lands". It splits call-graph recall from classification. |
 | `ci-lane` | this branch |
 | `vulture-60`, `vulture-100` | vulture 2.16 at `--min-confidence 60` / `100`, run on the whole repo (tests included, as its users run it) |
@@ -106,13 +107,15 @@ Each control is live code that no call in the repo reaches. There are 3 of each 
 constant read only in an f-string, getattr with a computed name, a closure registration, dict dispatch, and a
 framework hook. The framework hooks are Flask / pluggy / Django / Celery / FastAPI handlers in a new private module;
 the frameworks are not installed. A control the confirmed tier flags is a false positive. The rows are for click and
-rich; on code-intel, ci-base and ci-main flag 2/3 framework hooks (17/18 and 11/18).
+rich; on code-intel, ci-base and ci-main flag 2/3 framework hooks (17/18 and 11/18). ci-now has the framework
+plug-ins: they cover all but the pluggy marker bound to a custom name, the same on all three repos.
 
 | tool | registry decorator | f-string read | getattr prefix | closure registration | dict dispatch | framework hook | flagged |
 |---|---|---|---|---|---|---|---|
 | ci-base | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 18/18 |
 | ci-main | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 3/3 | 12/18 |
+| ci-now (8d34098) | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 1/3 | 10/18 |
 | ci-lane | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/18 |
 | vulture-60 | 3/3 | 0/3 | 3/3 | 1/3 | 0/3 | 3/3 | 10/18 |
 
-Dead-plant recall stayed at 0.83 when the controls went to 0 (ci-main: 0.72).
+Dead-plant recall stayed at 0.83 when the controls went to 0 (ci-main and ci-now: 0.72).
