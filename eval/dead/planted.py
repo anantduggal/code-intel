@@ -45,16 +45,45 @@ from eval.dead.symbols import Index, inventory, tracked_py_files
 
 SEED = 20261216
 DEFAULT_TOOLS = ("vulture-60", "vulture-100", "ci-main", "ci-base", "ci-proto8")
-DEAD_SHAPES = ("private_helper", "public_function", "unused_method", "unused_class", "orphaned_override",
-               "dead_after_refactor", "unused_constant", "unused_module", "nested_def")
+DEAD_SHAPES = (
+    "private_helper",
+    "public_function",
+    "unused_method",
+    "unused_class",
+    "orphaned_override",
+    "dead_after_refactor",
+    "unused_constant",
+    "unused_module",
+    "nested_def",
+)
 CONTROL_SHAPES = ("registry_decorator", "fstring_read", "closure_registration", "getattr_dispatch", "dict_dispatch")
 PER_SHAPE = 6
 CONTROLS_PER_SHAPE = 3
 UNUSED_EXPORTS = 3  # libraries only: public functions in public modules (a separate stratum)
-STDLIB_FOR_IMPORT = ("colorsys", "sched", "fractions", "statistics", "bisect", "heapq", "zlib", "difflib", "fnmatch",
-                     "calendar", "uuid", "graphlib", "netrc", "mailbox", "quopri", "wave", "chunk", "sndhdr")
-_UNSAFE_BASES = re.compile(r"\b(TypedDict|NamedTuple|Enum|IntEnum|StrEnum|Flag|IntFlag|Protocol|Exception|"
-                           r"BaseException|Error|Warning|Model|Form|ModelForm|Field|type)\b")
+STDLIB_FOR_IMPORT = (
+    "colorsys",
+    "sched",
+    "fractions",
+    "statistics",
+    "bisect",
+    "heapq",
+    "zlib",
+    "difflib",
+    "fnmatch",
+    "calendar",
+    "uuid",
+    "graphlib",
+    "netrc",
+    "mailbox",
+    "quopri",
+    "wave",
+    "chunk",
+    "sndhdr",
+)
+_UNSAFE_BASES = re.compile(
+    r"\b(TypedDict|NamedTuple|Enum|IntEnum|StrEnum|Flag|IntFlag|Protocol|Exception|"
+    r"BaseException|Error|Warning|Model|Form|ModelForm|Field|type)\b"
+)
 RESULTS = WORK / "results"
 TRUTH = WORK / "planted"
 COPIES = WORK / "copies"
@@ -74,6 +103,7 @@ class Plant:
 
 # ------------------------------------------------------------------------------------------------ helpers
 
+
 def _git(repo: Path, *args: str, check: bool = True) -> str:
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, env=git_env(), check=check).stdout
 
@@ -82,7 +112,7 @@ def _module_name(fixture: Fixture, file: str) -> str | None:
     for root in fixture.pythonpath:
         prefix = "" if root in (".", "") else root.rstrip("/") + "/"
         if file.startswith(prefix) and file.endswith(".py"):
-            dotted = file[len(prefix):-3].replace("/", ".")
+            dotted = file[len(prefix) : -3].replace("/", ".")
             return dotted.removesuffix(".__init__")
     return None
 
@@ -103,12 +133,13 @@ def _import_check(fixture: Fixture, root: Path, modules: list[str]) -> dict[str,
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(str(root / p) for p in fixture.pythonpath)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run([str(fixture.python), "-c", code, json.dumps(modules)], cwd=root, capture_output=True,
-                          text=True, env=env, timeout=600)
+    proc = subprocess.run(
+        [str(fixture.python), "-c", code, json.dumps(modules)], cwd=root, capture_output=True, text=True, env=env, timeout=600
+    )
     try:
         return json.loads(proc.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError):
-        return {m: f"checker crashed: {proc.stderr[-300:]}" for m in modules}
+        return dict.fromkeys(modules, f"checker crashed: {proc.stderr[-300:]}")
 
 
 def _tokens(repo: Path) -> Counter:
@@ -227,7 +258,7 @@ def _append_module(root: Path, file: str, block: str) -> None:
         _write(root, file, text + "\n\n" + block.strip("\n") + "\n")
         return
     lines = text.splitlines(keepends=True)
-    lines[guard - 1:guard - 1] = [block.strip("\n") + "\n\n\n"]
+    lines[guard - 1 : guard - 1] = [block.strip("\n") + "\n\n\n"]
     _write(root, file, "".join(lines))
 
 
@@ -253,6 +284,7 @@ def _parse(root: Path, file: str) -> ast.Module | None:
 
 # ------------------------------------------------------------------------------------------------ hosts
 
+
 @dataclass
 class Hosts:
     modules: list[str]  # importable package modules (no __init__.py, no __main__ block)
@@ -266,7 +298,7 @@ def _is_private_module(fixture: Fixture, file: str) -> bool:
     rel = file
     for pkg in fixture.packages:
         if file.startswith(pkg.rstrip("/") + "/"):
-            rel = file[len(pkg.rstrip("/")) + 1:]
+            rel = file[len(pkg.rstrip("/")) + 1 :]
             break
     parts = rel[:-3].split("/")
     return any(p.startswith("_") and p not in ("__init__", "__main__") for p in parts)
@@ -281,8 +313,9 @@ def find_hosts(fixture: Fixture, root: Path) -> Hosts:
         name = Path(f).name
         if name in ("__init__.py", "__main__.py") or name.startswith("test") or name == "conftest.py":
             continue
-        if any(seg in f.split("/") for seg in ("tests", "test", "testing", "migrations", "locale", "templates",
-                                               "fixtures", "gis", "postgres")):
+        if any(
+            seg in f.split("/") for seg in ("tests", "test", "testing", "migrations", "locale", "templates", "fixtures", "gis", "postgres")
+        ):
             continue
         if len(_read(root, f)) < 200:
             continue
@@ -296,12 +329,12 @@ def find_hosts(fixture: Fixture, root: Path) -> Hosts:
     else:
         private, public = list(importable), []
     test_dir = fixture.tests.rstrip("/") + "/"
-    tests = sorted(f for f in files if f.startswith(test_dir) and Path(f).name.startswith("test_")
-                   and "__name__ ==" not in _read(root, f))
+    tests = sorted(f for f in files if f.startswith(test_dir) and Path(f).name.startswith("test_") and "__name__ ==" not in _read(root, f))
     return Hosts(importable, private, public, tests, _tokens(root))
 
 
 # ------------------------------------------------------------------------------------------------ planting
+
 
 class Planter:
     def __init__(self, fixture: Fixture, root: Path) -> None:
@@ -326,8 +359,7 @@ class Planter:
     def _rel_key(self, file: str, qual: str) -> str:
         return f"{file}::{qual}"
 
-    def add(self, shape: str, expected: str, file: str, keys: list[str], secondary: list[str] | None = None,
-            note: str = "") -> None:
+    def add(self, shape: str, expected: str, file: str, keys: list[str], secondary: list[str] | None = None, note: str = "") -> None:
         self.plants.append(Plant(self._id(shape), shape, expected, keys, file, 0, secondary or [], note))
         self.modified.add(file)
 
@@ -337,8 +369,11 @@ class Planter:
         f = self._pick(self.hosts.modules)
         name = self.namer.snake("_")
         a = self.namer.word()
-        _append_module(self.root, f, f'def {name}({a}):\n    """Return {a} unchanged unless it is empty."""\n'
-                                     f'    if not {a}:\n        return None\n    return {a}\n')
+        _append_module(
+            self.root,
+            f,
+            f'def {name}({a}):\n    """Return {a} unchanged unless it is empty."""\n    if not {a}:\n        return None\n    return {a}\n',
+        )
         self.add("private_helper", "dead", f, [self._rel_key(f, name)])
 
     def public_function(self, public_module: bool = False) -> None:
@@ -348,11 +383,13 @@ class Planter:
         a, b = self.namer.word(), self.namer.word()
         if a == b:
             b = b + "s"
-        _append_module(self.root, f, f'def {name}({a}, {b}=None):\n    """Combine {a} and {b}."""\n'
-                                     f'    return ({a}, {b}) if {b} is not None else ({a},)\n')
+        _append_module(
+            self.root,
+            f,
+            f'def {name}({a}, {b}=None):\n    """Combine {a} and {b}."""\n    return ({a}, {b}) if {b} is not None else ({a},)\n',
+        )
         expected = "unused_export" if public_module else "dead"
-        self.add("public_function", expected, f, [self._rel_key(f, name)],
-                 note="public module of a library" if public_module else "")
+        self.add("public_function", expected, f, [self._rel_key(f, name)], note="public module of a library" if public_module else "")
 
     def _classes(self, files: list[str], need_method: bool = False) -> list[tuple[str, ast.ClassDef]]:
         out = []
@@ -380,9 +417,15 @@ class Planter:
 
     @staticmethod
     def _overridable(cls: ast.ClassDef) -> list[ast.FunctionDef]:
-        return [n for n in cls.body if isinstance(n, ast.FunctionDef) and not n.decorator_list
-                and not (n.name.startswith("__") and n.name.endswith("__")) and n.args.args
-                and n.args.args[0].arg == "self"]
+        return [
+            n
+            for n in cls.body
+            if isinstance(n, ast.FunctionDef)
+            and not n.decorator_list
+            and not (n.name.startswith("__") and n.name.endswith("__"))
+            and n.args.args
+            and n.args.args[0].arg == "self"
+        ]
 
     def unused_method(self) -> None:
         f, cls = self.rng.choice(self._classes(self.hosts.modules))
@@ -398,28 +441,41 @@ class Planter:
         f = self._pick(self.hosts.modules)
         name = self.namer.camel("_")
         meth = self.namer.snake("", 1, ("value",))
-        _append_module(self.root, f, f'class {name}:\n    """A holder for one value."""\n\n'
-                                     f'    def __init__(self, value):\n        self.value = value\n\n'
-                                     f'    def {meth}(self):\n        return self.value\n')
+        _append_module(
+            self.root,
+            f,
+            f'class {name}:\n    """A holder for one value."""\n\n'
+            f"    def __init__(self, value):\n        self.value = value\n\n"
+            f"    def {meth}(self):\n        return self.value\n",
+        )
         self.add("unused_class", "dead", f, [self._rel_key(f, name)], [self._rel_key(f, f"{name}.{meth}")])
 
     def orphaned_override(self) -> None:
         f, cls = self.rng.choice(self._classes(self.hosts.modules, need_method=True))
         m = self.rng.choice(self._overridable(cls))
         name = self.namer.camel("_" + cls.name.lstrip("_"), 1)
-        _append_module(self.root, f, f'class {name}({cls.name}):\n    """{cls.name} with one override."""\n\n'
-                                     f'    def {m.name}(self, *args, **kwargs):\n'
-                                     f'        return super().{m.name}(*args, **kwargs)\n')
-        self.add("orphaned_override", "dead", f, [self._rel_key(f, name)], [self._rel_key(f, f"{name}.{m.name}")],
-                 note=f"overrides {cls.name}.{m.name}")
+        _append_module(
+            self.root,
+            f,
+            f'class {name}({cls.name}):\n    """{cls.name} with one override."""\n\n'
+            f"    def {m.name}(self, *args, **kwargs):\n"
+            f"        return super().{m.name}(*args, **kwargs)\n",
+        )
+        self.add(
+            "orphaned_override",
+            "dead",
+            f,
+            [self._rel_key(f, name)],
+            [self._rel_key(f, f"{name}.{m.name}")],
+            note=f"overrides {cls.name}.{m.name}",
+        )
 
     def unused_constant(self, public: bool) -> None:
         f = self._pick(self.hosts.private)
         name = self.namer.upper("" if public else "_")
         value = self.rng.choice(['"default"', "42", "0.25", "(1, 2, 3)", '"utf-8"'])
         _append_module(self.root, f, f"{name} = {value}\n")
-        self.add("unused_constant", "dead", f, [self._rel_key(f, name)],
-                 note="public UPPER name" if public else "private UPPER name")
+        self.add("unused_constant", "dead", f, [self._rel_key(f, name)], note="public UPPER name" if public else "private UPPER name")
 
     def unused_module(self) -> None:
         f0 = self._pick(self.hosts.modules)
@@ -428,9 +484,11 @@ class Planter:
         f = f"{pkg_dir}/{stem}.py"
         a, b = self.namer.snake("_", 2), self.namer.snake("", 2)
         const = self.namer.upper("_")
-        body = (f'"""Helpers for {stem.strip("_").replace("_", " ")}."""\n\n{const} = 8\n\n\n'
-                f'def {a}(value):\n    return value[:{const}]\n\n\n'
-                f'def {b}(values):\n    return [{a}(v) for v in values]\n')
+        body = (
+            f'"""Helpers for {stem.strip("_").replace("_", " ")}."""\n\n{const} = 8\n\n\n'
+            f"def {a}(value):\n    return value[:{const}]\n\n\n"
+            f"def {b}(values):\n    return [{a}(v) for v in values]\n"
+        )
         (self.root / f).write_text(body, encoding="utf-8")
         self.new_files.add(f)
         self.add("unused_module", "dead", f, [self._rel_key(f, a), self._rel_key(f, b)], [self._rel_key(f, const)])
@@ -442,13 +500,17 @@ class Planter:
             if tree is None:
                 continue
             for node in tree.body:
-                if (isinstance(node, ast.FunctionDef) and not node.decorator_list and node.body
-                        and node.body[0].lineno > node.lineno and self.hosts.tokens[node.name] >= 2):
+                if (
+                    isinstance(node, ast.FunctionDef)
+                    and not node.decorator_list
+                    and node.body
+                    and node.body[0].lineno > node.lineno
+                    and self.hosts.tokens[node.name] >= 2
+                ):
                     live.append((f, node))
         f, fn = self.rng.choice(live)
         first = fn.body[0]
-        if isinstance(first, ast.Expr) and isinstance(getattr(first, "value", None), ast.Constant) \
-                and isinstance(first.value.value, str):
+        if isinstance(first, ast.Expr) and isinstance(getattr(first, "value", None), ast.Constant) and isinstance(first.value.value, str):
             after = first.end_lineno
             indent = first.col_offset
         else:
@@ -527,18 +589,18 @@ class Planter:
         if isinstance(stmt, ast.Expr) and stmt.value is expr:
             first = lines[stmt.lineno - 1]
             last = lines[(stmt.end_lineno or stmt.lineno) - 1]
-            if first[:stmt.col_offset].strip() or last[stmt.end_col_offset:].strip():
+            if first[: stmt.col_offset].strip() or last[stmt.end_col_offset :].strip():
                 return False
-            new = lines[: stmt.lineno - 1] + [" " * stmt.col_offset + "pass\n"] + lines[stmt.end_lineno:]
+            new = [*lines[: stmt.lineno - 1], " " * stmt.col_offset + "pass\n", *lines[stmt.end_lineno :]]
         else:
             sl, sc, el, ec = expr.lineno, expr.col_offset, expr.end_lineno, expr.end_col_offset
             if sl == el:
                 ln = lines[sl - 1]
                 new_line = ln[:sc] + "None" + ln[ec:]
-                new = lines[: sl - 1] + [new_line] + lines[sl:]
+                new = [*lines[: sl - 1], new_line, *lines[sl:]]
             else:
                 head = lines[sl - 1][:sc] + "None" + lines[el - 1][ec:]
-                new = lines[: sl - 1] + [head] + lines[el:]
+                new = [*lines[: sl - 1], head, *lines[el:]]
         candidate = "".join(new)
         try:
             ast.parse(candidate)
@@ -556,8 +618,9 @@ class Planter:
             if not imports:
                 continue
             mod = self.rng.choice(STDLIB_FOR_IMPORT)
-            if re.search(rf"\b{mod}\b", text) or (f, mod) in {(p.file, p.keys[0].split('::')[1]) for p in self.plants
-                                                             if p.shape == "unused_import"}:
+            if re.search(rf"\b{mod}\b", text) or (f, mod) in {
+                (p.file, p.keys[0].split("::")[1]) for p in self.plants if p.shape == "unused_import"
+            }:
                 continue
             try:
                 __import__(mod)
@@ -573,10 +636,10 @@ class Planter:
         mod = _module_name(self.fx, f)
         name = self.namer.snake("", 2)
         test_file = self._pick(self.hosts.tests)
-        _append_module(self.root, f, f'def {name}(text):\n    """Normalise whitespace in text."""\n'
-                                     f'    return " ".join(text.split())\n')
-        _append_module(self.root, test_file, f'def test_{name}():\n    from {mod} import {name}\n\n'
-                                             f'    assert {name}("  a   b ") == "a b"\n')
+        _append_module(self.root, f, f'def {name}(text):\n    """Normalise whitespace in text."""\n    return " ".join(text.split())\n')
+        _append_module(
+            self.root, test_file, f'def test_{name}():\n    from {mod} import {name}\n\n    assert {name}("  a   b ") == "a b"\n'
+        )
         self.add("test_only", "test_only", f, [self._rel_key(f, name)], note=f"used only by {test_file}")
         self.modified.add(test_file)
 
@@ -586,59 +649,78 @@ class Planter:
         f = self._pick(self.hosts.private)
         reg, deco = self.namer.upper("_", 2), self.namer.snake("_register_", 1)
         h1, h2, run = self.namer.snake("_", 2), self.namer.snake("_", 2), self.namer.snake("_run_", 1)
-        _append_module(self.root, f, f'{reg} = {{}}\n\n\ndef {deco}(name):\n    def deco(fn):\n'
-                                     f'        {reg}[name] = fn\n        return fn\n\n    return deco\n\n\n'
-                                     f'@{deco}("first")\ndef {h1}(value):\n    return value\n\n\n'
-                                     f'@{deco}("second")\ndef {h2}(value):\n    return value\n\n\n'
-                                     f'def {run}(value):\n'
-                                     f'    return [fn(value) for _, fn in sorted({reg}.items())]\n\n\n'
-                                     f'{run}(0)\n')
-        self.add("registry_decorator", "alive", f, [self._rel_key(f, h1), self._rel_key(f, h2)],
-                 [self._rel_key(f, deco), self._rel_key(f, run)])
+        _append_module(
+            self.root,
+            f,
+            f"{reg} = {{}}\n\n\ndef {deco}(name):\n    def deco(fn):\n"
+            f"        {reg}[name] = fn\n        return fn\n\n    return deco\n\n\n"
+            f'@{deco}("first")\ndef {h1}(value):\n    return value\n\n\n'
+            f'@{deco}("second")\ndef {h2}(value):\n    return value\n\n\n'
+            f"def {run}(value):\n"
+            f"    return [fn(value) for _, fn in sorted({reg}.items())]\n\n\n"
+            f"{run}(0)\n",
+        )
+        self.add(
+            "registry_decorator", "alive", f, [self._rel_key(f, h1), self._rel_key(f, h2)], [self._rel_key(f, deco), self._rel_key(f, run)]
+        )
 
     def fstring_read(self) -> None:
         f = self._pick(self.hosts.private)
         prefix, tag, fn = self.namer.upper("", 2), self.namer.upper("", 2), self.namer.snake("_", 2)
-        _append_module(self.root, f, f'{prefix} = "{self.namer.word()}"\n{tag} = f"{{{prefix}}}-tag"\n\n\n'
-                                     f'def {fn}(name):\n    return f"{{{tag}}}:{{name}}"\n\n\n{fn}("init")\n')
+        _append_module(
+            self.root,
+            f,
+            f'{prefix} = "{self.namer.word()}"\n{tag} = f"{{{prefix}}}-tag"\n\n\n'
+            f'def {fn}(name):\n    return f"{{{tag}}}:{{name}}"\n\n\n{fn}("init")\n',
+        )
         self.add("fstring_read", "alive", f, [self._rel_key(f, prefix)], [self._rel_key(f, tag), self._rel_key(f, fn)])
 
     def closure_registration(self) -> None:
         f = self._pick(self.hosts.private)
         outer, inner = self.namer.snake("_install_", 1), self.namer.snake("_on_", 1)
         if self._n["closure_registration"] % 2 == 0:
-            block = (f'def {outer}(hooks):\n    def {inner}(event):\n        return event\n\n'
-                     f'    hooks.append({inner})\n    return hooks\n\n\n{outer}([])\n')
+            block = (
+                f"def {outer}(hooks):\n    def {inner}(event):\n        return event\n\n"
+                f"    hooks.append({inner})\n    return hooks\n\n\n{outer}([])\n"
+            )
         else:
-            block = (f'def {outer}(tools):\n    def tool(fn):\n'
-                     f'        tools[fn.__name__] = fn\n        return fn\n\n'
-                     f'    @tool\n    def {inner}(value):\n        return value\n\n'
-                     f'    return tools\n\n\n{outer}({{}})\n')
+            block = (
+                f"def {outer}(tools):\n    def tool(fn):\n"
+                f"        tools[fn.__name__] = fn\n        return fn\n\n"
+                f"    @tool\n    def {inner}(value):\n        return value\n\n"
+                f"    return tools\n\n\n{outer}({{}})\n"
+            )
         _append_module(self.root, f, block)
-        self.add("closure_registration", "alive", f, [self._rel_key(f, f"{outer}.<locals>.{inner}"),
-                                                     self._rel_key(f, outer)])
+        self.add("closure_registration", "alive", f, [self._rel_key(f, f"{outer}.<locals>.{inner}"), self._rel_key(f, outer)])
 
     def getattr_dispatch(self) -> None:
         f = self._pick(self.hosts.private)
         cls = self.namer.camel("_", 2)
         h1, h2 = self.namer.snake("_handle_", 2), self.namer.snake("_handle_", 2)
         w1, w2 = h1.removeprefix("_handle_"), h2.removeprefix("_handle_")
-        _append_module(self.root, f, f'class {cls}:\n    def dispatch(self, kind, value):\n'
-                                     f'        return getattr(self, "_handle_" + kind)(value)\n\n'
-                                     f'    def {h1}(self, value):\n        return value\n\n'
-                                     f'    def {h2}(self, value):\n        return value\n\n\n'
-                                     f'{cls}().dispatch("{w1}", 1)\n')
-        self.add("getattr_dispatch", "alive", f, [self._rel_key(f, f"{cls}._handle_{w1}"),
-                                                 self._rel_key(f, f"{cls}._handle_{w2}")])
+        _append_module(
+            self.root,
+            f,
+            f"class {cls}:\n    def dispatch(self, kind, value):\n"
+            f'        return getattr(self, "_handle_" + kind)(value)\n\n'
+            f"    def {h1}(self, value):\n        return value\n\n"
+            f"    def {h2}(self, value):\n        return value\n\n\n"
+            f'{cls}().dispatch("{w1}", 1)\n',
+        )
+        self.add("getattr_dispatch", "alive", f, [self._rel_key(f, f"{cls}._handle_{w1}"), self._rel_key(f, f"{cls}._handle_{w2}")])
 
     def dict_dispatch(self) -> None:
         f = self._pick(self.hosts.private)
         a1, a2 = self.namer.snake("_", 2), self.namer.snake("_", 2)
         table, run = self.namer.upper("_", 2), self.namer.snake("_run_", 1)
-        _append_module(self.root, f, f'def {a1}(value):\n    return value\n\n\ndef {a2}(value):\n    return value\n\n\n'
-                                     f'{table} = {{"first": {a1}, "second": {a2}}}\n\n\n'
-                                     f'def {run}(name, value):\n    return {table}[name](value)\n\n\n'
-                                     f'{run}("first", 1)\n')
+        _append_module(
+            self.root,
+            f,
+            f"def {a1}(value):\n    return value\n\n\ndef {a2}(value):\n    return value\n\n\n"
+            f'{table} = {{"first": {a1}, "second": {a2}}}\n\n\n'
+            f"def {run}(name, value):\n    return {table}[name](value)\n\n\n"
+            f'{run}("first", 1)\n',
+        )
         self.add("dict_dispatch", "alive", f, [self._rel_key(f, a1), self._rel_key(f, a2)], [self._rel_key(f, run)])
 
     # ---- driver
@@ -672,6 +754,7 @@ class Planter:
 
 # ------------------------------------------------------------------------------------------------ validation
 
+
 def validate(pl: Planter, baseline_root: Path) -> None:
     """Compile + import every modified module; restore files whose plants break them; locate every key."""
     root, fx = pl.root, pl.fx
@@ -696,8 +779,7 @@ def validate(pl: Planter, baseline_root: Path) -> None:
             (root / f).unlink(missing_ok=True)
         else:
             _git(root, "checkout", "HEAD", "--", f)
-    pl.plants = [p for p in pl.plants if p.file not in broken
-                 and not any(k.split("::")[0] in broken for k in p.keys)]
+    pl.plants = [p for p in pl.plants if p.file not in broken and not any(k.split("::")[0] in broken for k in p.keys)]
     # test-only plants also need their test file intact
     pl.plants = [p for p in pl.plants if not (p.shape == "test_only" and p.note.split()[-1] in broken)]
     index = Index(inventory(root))
@@ -737,6 +819,7 @@ def uniqueness_check(pl: Planter) -> None:
 
 # ------------------------------------------------------------------------------------------------ copy + run + score
 
+
 def make_copy(fx: Fixture) -> Path:
     path = COPIES / f"{fx.name}-planted"
     COPIES.mkdir(parents=True, exist_ok=True)
@@ -758,10 +841,19 @@ def plant(fx: Fixture) -> tuple[Path, list[Plant], list[str]]:
     uniqueness_check(pl)
     _git(copy, "add", "-A")
     TRUTH.mkdir(parents=True, exist_ok=True)
-    (TRUTH / f"{fx.name}-truth.json").write_text(json.dumps(
-        {"repo": fx.name, "sha": fx.sha, "seed": SEED, "plants": [asdict(p) for p in pl.plants],
-         "problems": pl.problems, "hosts": {"modules": len(pl.hosts.modules), "private": len(pl.hosts.private),
-                                            "public": len(pl.hosts.public)}}, indent=1))
+    (TRUTH / f"{fx.name}-truth.json").write_text(
+        json.dumps(
+            {
+                "repo": fx.name,
+                "sha": fx.sha,
+                "seed": SEED,
+                "plants": [asdict(p) for p in pl.plants],
+                "problems": pl.problems,
+                "hosts": {"modules": len(pl.hosts.modules), "private": len(pl.hosts.private), "public": len(pl.hosts.public)},
+            },
+            indent=1,
+        )
+    )
     return copy, pl.plants, pl.problems
 
 
@@ -828,11 +920,16 @@ def score(plants: list[Plant], flags_by_tool: dict[str, list]) -> dict:
         out[tool] = {
             "recall_confirmed": round(dead_c / dead_n, 3) if dead_n else None,
             "recall_any": round(dead_a / dead_n, 3) if dead_n else None,
-            "n_dead": dead_n, "found_confirmed": dead_c, "found_any": dead_a,
+            "n_dead": dead_n,
+            "found_confirmed": dead_c,
+            "found_any": dead_a,
             "per_shape": dict(per_shape),
             "controls_fp_confirmed": round(controls["flagged_confirmed"] / controls["n"], 3) if controls["n"] else None,
             "controls_fp_any": round(controls["flagged_any"] / controls["n"], 3) if controls["n"] else None,
-            "controls": controls, "test_only": test_only, "unused_import": imports, "unused_export": exports,
+            "controls": controls,
+            "test_only": test_only,
+            "unused_import": imports,
+            "unused_export": exports,
             "misses": misses,
         }
     return out
@@ -866,8 +963,10 @@ def run(repo: str, tools: tuple[str, ...]) -> dict:
     fx = FIXTURES[repo]
     t0 = time.monotonic()
     copy, plants, problems = plant(fx)
-    print(f"[{repo}] planted {len(plants)} ({Counter(p.shape for p in plants)}) in {time.monotonic() - t0:.0f}s; "
-          f"problems: {len(problems)}", flush=True)
+    print(
+        f"[{repo}] planted {len(plants)} ({Counter(p.shape for p in plants)}) in {time.monotonic() - t0:.0f}s; problems: {len(problems)}",
+        flush=True,
+    )
     for pr in problems:
         print("   problem:", pr, flush=True)
     index = Index(inventory(copy))
@@ -880,9 +979,15 @@ def run(repo: str, tools: tuple[str, ...]) -> dict:
         flags_by_tool[tool] = _run_tool_isolated(tool, copy, tag, index)
         timings[tool] = round(time.monotonic() - t, 1)
         print(f"  {tool}: {len(flags_by_tool[tool])} flags in {timings[tool]}s", flush=True)
-    result = {"repo": repo, "sha": fx.sha, "n_plants": len(plants),
-              "n_by_expected": dict(Counter(p.expected for p in plants)),
-              "per_tool": score(plants, flags_by_tool), "seconds": timings, "problems": problems}
+    result = {
+        "repo": repo,
+        "sha": fx.sha,
+        "n_plants": len(plants),
+        "n_by_expected": dict(Counter(p.expected for p in plants)),
+        "per_tool": score(plants, flags_by_tool),
+        "seconds": timings,
+        "problems": problems,
+    }
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / f"planted-{repo}.json").write_text(json.dumps(result, indent=1))
     return result
@@ -908,8 +1013,13 @@ def rescore(repo: str, rerun: tuple[str, ...] = ("vulture-60", "vulture-100")) -
         result = json.loads(res_file.read_text())
         tools_now += [t for t in result["per_tool"] if t not in tools_now]
     else:
-        result = {"repo": repo, "sha": fx.sha, "n_plants": len(plants),
-                  "n_by_expected": dict(Counter(p.expected for p in plants)), "problems": truth.get("problems", [])}
+        result = {
+            "repo": repo,
+            "sha": fx.sha,
+            "n_plants": len(plants),
+            "n_by_expected": dict(Counter(p.expected for p in plants)),
+            "problems": truth.get("problems", []),
+        }
     result["partial"] = sorted(set(DEFAULT_TOOLS) - set(tools_now))
     index = Index(inventory(copy))
     flags_by_tool = {}
@@ -926,23 +1036,26 @@ def rescore(repo: str, rerun: tuple[str, ...] = ("vulture-60", "vulture-100")) -
 
 
 def report() -> str:
-    rows = ["| repo | tool | dead recall (confirmed) | dead recall (any tier) | controls flagged conf / any | "
-            "test-only found / wrongly dead | unused import | unused export flagged |",
-            "|---|---|---|---|---|---|---|---|"]
+    rows = [
+        "| repo | tool | dead recall (confirmed) | dead recall (any tier) | controls flagged conf / any | "
+        "test-only found / wrongly dead | unused import | unused export flagged |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
     shape_rows = []
     for path in sorted(RESULTS.glob("planted-*.json")):
         r = json.loads(path.read_text())
         for tool, t in r["per_tool"].items():
             c = t["controls"]
             to = t["test_only"]
-            rows.append(f"| {r['repo']} | {tool} | {t['found_confirmed']}/{t['n_dead']} = {t['recall_confirmed']} | "
-                        f"{t['found_any']}/{t['n_dead']} = {t['recall_any']} | "
-                        f"{c['flagged_confirmed']}/{c['n']} / {c['flagged_any']}/{c['n']} | "
-                        f"{to['found']}/{to['n']} / {to['wrongly_confirmed_dead']} | "
-                        f"{t['unused_import']['found']}/{t['unused_import']['n']} | "
-                        f"{t['unused_export']['flagged_confirmed']}/{t['unused_export']['n']} |")
-            shapes = " ".join(f"{s}={v['confirmed']}/{v['n']}" for s, v in sorted(t["per_shape"].items())
-                              if s in DEAD_SHAPES)
+            rows.append(
+                f"| {r['repo']} | {tool} | {t['found_confirmed']}/{t['n_dead']} = {t['recall_confirmed']} | "
+                f"{t['found_any']}/{t['n_dead']} = {t['recall_any']} | "
+                f"{c['flagged_confirmed']}/{c['n']} / {c['flagged_any']}/{c['n']} | "
+                f"{to['found']}/{to['n']} / {to['wrongly_confirmed_dead']} | "
+                f"{t['unused_import']['found']}/{t['unused_import']['n']} | "
+                f"{t['unused_export']['flagged_confirmed']}/{t['unused_export']['n']} |"
+            )
+            shapes = " ".join(f"{s}={v['confirmed']}/{v['n']}" for s, v in sorted(t["per_shape"].items()) if s in DEAD_SHAPES)
             shape_rows.append(f"| {r['repo']} | {tool} | {shapes} |")
     shape_head = "\n\nPer shape (confirmed tier, dead shapes):\n\n| repo | tool | shapes |\n|---|---|---|\n"
     return "\n".join(rows) + shape_head + "\n".join(shape_rows)

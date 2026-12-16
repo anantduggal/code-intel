@@ -21,7 +21,6 @@ import json
 import os
 from collections import Counter
 
-
 from eval.dead.deletion import grade_keys, sample_keys
 from eval.dead.fixtures import FIXTURES, WORK
 from eval.dead.symbols import Index, inventory
@@ -38,7 +37,8 @@ def _precision(verdicts: dict, keys: list[str]) -> dict:
     n = sum(c.values())
     dead, unsure = c.get("dead", 0), c.get("unsure", 0)
     return {
-        "graded": n, "verdicts": dict(sorted(c.items())),
+        "graded": n,
+        "verdicts": dict(sorted(c.items())),
         "strict": round(dead / n, 3) if n else None,
         "lenient": round(dead / (n - unsure), 3) if n - unsure > 0 else None,
     }
@@ -55,6 +55,7 @@ def grade_repo(repo: str, tools: tuple[str, ...] = BASELINE_TOOLS, run_tests: bo
         if repo == "django" and tool in CODE_INTEL_TOOLS:
             # a Django build is ~16 min of CPU; builds of that size run only at a 1-min load <= 20 (shared machine)
             from eval.dead.planted import _wait_for_load
+
             print(f"  load before {tool}: {_wait_for_load():.1f}", flush=True)
         flags = run_tool(tool, fx.checkout, tag, index)
         flags_by_tool[tool] = flags
@@ -143,18 +144,19 @@ def table(repos: list[str]) -> str:
             planted_all[repo] = json.loads(p.read_text())
     hist_path = WORK / "results" / "history.json"
     history = json.loads(hist_path.read_text()) if hist_path.exists() else {}
-    lines = ["| repo | tool | confirmed flagged (MCP-visible) | precision strict / lenient (n) | verdicts | "
-             "package code only: flagged, precision strict (n) | planted recall | history recall (n) | "
-             "pooled recall (pool n) | F1 planted / history | possibly: flagged, precision strict (n) |",
-             "|---|---|---|---|---|---|---|---|---|---|---|"]
+    lines = [
+        "| repo | tool | confirmed flagged (MCP-visible) | precision strict / lenient (n) | verdicts | "
+        "package code only: flagged, precision strict (n) | planted recall | history recall (n) | "
+        "pooled recall (pool n) | F1 planted / history | possibly: flagged, precision strict (n) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
     for repo in repos:
         bp = WORK / "results" / f"baseline-{repo}.json"
         if not bp.exists():
             continue
         base = json.loads(bp.read_text())
         pool = set(_pool(repo))
-        for tool, row in sorted(base["tools"].items(), key=lambda kv: TABLE_ORDER.index(kv[0])
-                                if kv[0] in TABLE_ORDER else 99):
+        for tool, row in sorted(base["tools"].items(), key=lambda kv: TABLE_ORDER.index(kv[0]) if kv[0] in TABLE_ORDER else 99):
             conf = row.get("confirmed", {"flagged": 0, "precision": {}, "mcp_visible": None})
             prec = conf.get("precision", {})
             pl = planted_all.get(repo, {}).get("per_tool", {}).get(tool, {})
@@ -162,18 +164,17 @@ def table(repos: list[str]) -> str:
             hn = history.get("per_repo", {}).get(repo, {}).get("n_cases")
             pr, hr_r = pl.get("recall_confirmed"), hr.get("recall_confirmed")
             poss = row.get("possibly")
-            poss_txt = (f"{poss['flagged']}, {_fmt(poss['precision'].get('strict'))} ({poss['precision'].get('graded')})"
-                        if poss else "—")
+            poss_txt = f"{poss['flagged']}, {_fmt(poss['precision'].get('strict'))} ({poss['precision'].get('graded')})" if poss else "—"
             mcp = f" ({conf['mcp_visible']})" if conf.get("mcp_visible") is not None else ""
             verd = ", ".join(f"{k} {v}" for k, v in prec.get("verdicts", {}).items())
             pk = row.get("confirmed_pkg")
-            pkg_txt = (f"{pk['flagged']}, {_fmt(pk['precision'].get('strict'))} ({pk['precision'].get('graded')})"
-                       if pk else "0")
+            pkg_txt = f"{pk['flagged']}, {_fmt(pk['precision'].get('strict'))} ({pk['precision'].get('graded')})" if pk else "0"
             lines.append(
                 f"| {repo} | {tool} | {conf['flagged']}{mcp} | {_fmt(prec.get('strict'))} / {_fmt(prec.get('lenient'))}"
                 f" ({prec.get('graded', 0)}) | {verd} | {pkg_txt} | {_fmt(pr)} | {_fmt(hr_r)} ({hn if hn is not None else '—'}) | "
                 f"{_fmt(len(pool & set(conf.get('keys', []))) / len(pool) if pool else None)} ({len(pool)}) | "
-                f"{_fmt(_f1(prec.get('strict'), pr))} / {_fmt(_f1(prec.get('strict'), hr_r))} | {poss_txt} |")
+                f"{_fmt(_f1(prec.get('strict'), pr))} / {_fmt(_f1(prec.get('strict'), hr_r))} | {poss_txt} |"
+            )
     return "\n".join(lines)
 
 
@@ -189,10 +190,16 @@ def main() -> None:
     args = ap.parse_args()
     if args.cmd == "grade":
         res = grade_repo(args.repo, tuple(args.tools), run_tests=not args.no_tests)
-        print(json.dumps({t: {k: v for k, v in r.items() if k in ("confirmed", "possibly")} and
-                          {tier: {kk: vv for kk, vv in r[tier].items() if kk != "sample"}
-                           for tier in ("confirmed", "possibly") if tier in r}
-                          for t, r in res["tools"].items()}, indent=1))
+        print(
+            json.dumps(
+                {
+                    t: {k: v for k, v in r.items() if k in ("confirmed", "possibly")}
+                    and {tier: {kk: vv for kk, vv in r[tier].items() if kk != "sample"} for tier in ("confirmed", "possibly") if tier in r}
+                    for t, r in res["tools"].items()
+                },
+                indent=1,
+            )
+        )
     else:
         print(table(args.repos))
 

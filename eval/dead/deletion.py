@@ -50,21 +50,51 @@ from eval.dead.fixtures import FIXTURES, WORK, Fixture, git_env
 from eval.dead.symbols import Index, Symbol, inventory
 
 IMPORT_ALL = Path(__file__).resolve().parent / "_import_all.py"
-IO_PROTOCOL = frozenset({
-    "read", "read1", "readall", "readinto", "readinto1", "readline", "readlines", "write", "writelines", "readable",
-    "writable", "seekable", "seek", "tell", "truncate", "flush", "close", "fileno", "isatty", "detach", "closed",
-    "buffer", "encoding", "errors", "newlines", "mode", "name"})
+IO_PROTOCOL = frozenset(
+    {
+        "read",
+        "read1",
+        "readall",
+        "readinto",
+        "readinto1",
+        "readline",
+        "readlines",
+        "write",
+        "writelines",
+        "readable",
+        "writable",
+        "seekable",
+        "seek",
+        "tell",
+        "truncate",
+        "flush",
+        "close",
+        "fileno",
+        "isatty",
+        "detach",
+        "closed",
+        "buffer",
+        "encoding",
+        "errors",
+        "newlines",
+        "mode",
+        "name",
+    }
+)
 # Modules a framework reads by NAME, never through an import in the repo: Sphinx's docs/conf.py, Django settings,
 # pytest's conftest.py, nox/fabric task files, setup.py. A module-level name there is consumed by the framework
 # (first seen: click docs/conf.py::autodoc_preserve_defaults graded dead by the first oracle run, 02:17).
 FRAMEWORK_READ_FILE_RE = re.compile(
     r"(^|/)(conf|settings|[\w]*_settings|settings_[\w]+|conftest|noxfile|fabfile|setup|manage|wsgi|asgi|"
-    r"gunicorn[\w.]*|celeryconfig|tasks|dodo|pavement)\.py$")
+    r"gunicorn[\w.]*|celeryconfig|tasks|dodo|pavement)\.py$"
+)
 # Methods an outside framework finds by NAME on any object (no in-repo reference): IPython / Jupyter display hooks,
 # the rich console protocol, pickling and copy hooks, numpy / pandas interop. Calibration (rich, 02:35) found
 # `_repr_mimebundle_` human-alive and oracle-dead before this rule.
-DUCK_PROTOCOL_RE = re.compile(r"^(_repr_\w+_|_ipython_\w+|_rich_\w*|__rich\w*__|_repr_html_|__getstate__|__setstate__|"
-                              r"__reduce\w*__|__array\w*__|__dataframe__|__fspath__|__json__|__html__|__pt_repr__)$")
+DUCK_PROTOCOL_RE = re.compile(
+    r"^(_repr_\w+_|_ipython_\w+|_rich_\w*|__rich\w*__|_repr_html_|__getstate__|__setstate__|"
+    r"__reduce\w*__|__array\w*__|__dataframe__|__fspath__|__json__|__html__|__pt_repr__)$"
+)
 # module-level names pytest looks up itself (markers, plugins, collection control); deleting one changes which tests
 # run or how, which a test run on another platform cannot see (rich's Windows-only pytestmark)
 PYTEST_MAGIC_NAMES = frozenset({"pytestmark", "pytest_plugins", "collect_ignore", "collect_ignore_glob"})
@@ -83,12 +113,15 @@ TRANSPARENT_DECORATORS = re.compile(
     r"(functools\.)?(wraps\(.*\)|lru_cache.*|cache|cached_property|total_ordering|singledispatch\w*)|"
     r"(contextlib\.)?(async)?contextmanager|(typing\.|t\.|typing_extensions\.)?(overload|final|override|no_type_check)|"
     r"(dataclasses\.)?dataclass(\(.*\))?|(t\.)?runtime_checkable|deprecated.*|pytest\.mark\..*|"
-    r"(unittest\.)?(skip\w*|expectedFailure).*|mock\.patch.*|patch.*)$", re.DOTALL)
+    r"(unittest\.)?(skip\w*|expectedFailure).*|mock\.patch.*|patch.*)$",
+    re.DOTALL,
+)
 REGISTRATION_WORDS = re.compile(
     r"\b(command|group|route|register\w*|connect|receiver|fixture|hook\w*|task|callback|result_callback|handler|"
     r"listen\w*|subscribe\w*|on_\w+|signal|plugin|implementation|impl|add_\w+|get|post|put|delete|patch|"
     r"websocket|before_request|after_request|teardown_\w+|errorhandler|template_\w+|context_processor|"
-    r"app_\w+|filter|simple_tag|inclusion_tag|admin\.register|display|action)\b")
+    r"app_\w+|filter|simple_tag|inclusion_tag|admin\.register|display|action)\b"
+)
 
 
 @dataclass
@@ -116,7 +149,7 @@ def is_public_api(fx: Fixture, sym: Symbol) -> bool:
     pkg = next((p for p in fx.packages if sym.file.startswith(p + "/")), None)
     if pkg is None:
         return False
-    rel_parts = sym.file[len(pkg) + 1:].split("/")
+    rel_parts = sym.file[len(pkg) + 1 :].split("/")
     if any(p.startswith("_") for p in rel_parts[:-1]):
         return False
     stem = rel_parts[-1][:-3]
@@ -127,12 +160,14 @@ def is_public_api(fx: Fixture, sym: Symbol) -> bool:
 
 # ---------------------------------------------------------------- the static scan of other occurrences
 
+
 class _FileFacts:
     """Where a name occurs in one Python file, by role. Built once per (file, name)."""
 
     def __init__(self, text: str, name: str) -> None:
         self.roles: dict[int, set[str]] = {}
-        self.attr_cols: list[tuple[int, int]] = []  # (line, col of the attribute name) for Jedi
+        # (line, col of the attribute name, top-level module the base name was imported as, or None) for Jedi
+        self.attr_cols: list[tuple[int, int, str | None]] = []
         self.doctest = ">>>" in text
         try:
             tree = ast.parse(text)
@@ -145,10 +180,20 @@ class _FileFacts:
         for node in ast.walk(tree):
             if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 body = getattr(node, "body", [])
-                if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
-                        and isinstance(body[0].value.value, str):
+                if (
+                    body
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)
+                ):
                     docstring_nodes.add(id(body[0].value))
         word = re.compile(rf"\b{re.escape(name)}\b")
+        module_alias = {  # `import setuptools` / `import os.path as osp`: the name is a module, not a repo object
+            a.asname or a.name.split(".")[0]: a.name.split(".")[0]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for a in node.names
+        }
         for node in ast.walk(tree):
             ln = getattr(node, "lineno", None)
             if ln is None:
@@ -160,7 +205,8 @@ class _FileFacts:
                 role = "attr_load" if isinstance(node.ctx, ast.Load) else "attr_store"
                 if role == "attr_load":
                     end_ln, end_col = node.end_lineno or ln, node.end_col_offset or 0
-                    self.attr_cols.append((end_ln, max(end_col - len(name), 0)))
+                    base = module_alias.get(node.value.id) if isinstance(node.value, ast.Name) else None
+                    self.attr_cols.append((end_ln, max(end_col - len(name), 0), base))
             elif isinstance(node, ast.ImportFrom) and any(a.name == name for a in node.names):
                 role = "import"
             elif isinstance(node, ast.Import) and any(a.name.split(".")[-1] == name for a in node.names):
@@ -197,10 +243,18 @@ class Scanner:
         self.fx = fx
         self.root = checkout
         self._jedi_project = None
+        # top-level importable names of the repo (packages and their parents): a module read on anything else is external
+        self._repo_tops = {Path(p).parts[-1] for p in fx.packages} | {Path(p).parts[0] for p in fx.packages}
 
     def _grep(self, name: str) -> dict[str, list[int]]:
-        proc = subprocess.run(["git", "grep", "-n", "-w", "-I", "-F", "-e", name], cwd=self.root,
-                              capture_output=True, text=True, errors="replace", env=git_env())
+        proc = subprocess.run(
+            ["git", "grep", "-n", "-w", "-I", "-F", "-e", name],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=git_env(),
+        )
         hits: dict[str, list[int]] = {}
         # split on "\n" only: str.splitlines() also breaks on \x0b, \x1c and \u2028, which rich's test data
         # contains, and the pieces are not "path:line:text" records (Text.on, Bar and Color errored that way)
@@ -281,8 +335,13 @@ class Scanner:
                         elif role in ("string", "doctest", "unparsed"):
                             unsure.append(f"{role} at {path}:{ln}")
                             nontest_use |= not test
-                attr_sites.extend((path, ln, col) for ln, col in facts.attr_cols
-                                  if not (path == sym.file and sym.start <= ln <= sym.end))
+                # `setuptools.setup(...)` cannot name a repo symbol: reads on a module from outside the repo are skipped
+                # (rich's setup.py made SegmentSuite.setup "unsure")
+                attr_sites.extend(
+                    (path, ln, col)
+                    for ln, col, base in facts.attr_cols
+                    if not (path == sym.file and sym.start <= ln <= sym.end) and (base is None or base in self._repo_tops)
+                )
             elif path.endswith(CONFIG_SUFFIXES) or path in ("setup.py", "setup.cfg", "pyproject.toml"):
                 # a word hit in a data file is a name reference only as a value or key, not inside prose or as a
                 # fragment (calibration: rich's asv results JSON matched `on` 40 times by accident)
@@ -336,9 +395,11 @@ class Scanner:
 
 def _config_mentions(line: str, name: str) -> bool:
     n = re.escape(name)
-    return bool(re.search(rf"""["'](?:[\w./-]*[.:/])?{n}(?:[.:][\w.:]*)?["']""", line)  # "name", "pkg.mod:name", "pkg.Cls.m"
-                or re.search(rf"[:=]\s*(?:[\w.]*[.:])?{n}\s*(?:#.*)?$", line)  # key = pkg.mod:name / key: name
-                or re.search(rf"^\s*[\"']?{n}[\"']?\s*[:=]", line))          # name = ... / name: ...
+    return bool(
+        re.search(rf"""["'](?:[\w./-]*[.:/])?{n}(?:[.:][\w.:]*)?["']""", line)  # "name", "pkg.mod:name", "pkg.Cls.m"
+        or re.search(rf"[:=]\s*(?:[\w.]*[.:])?{n}\s*(?:#.*)?$", line)  # key = pkg.mod:name / key: name
+        or re.search(rf"^\s*[\"']?{n}[\"']?\s*[:=]", line)
+    )  # name = ... / name: ...
 
 
 @lru_cache(maxsize=8192)
@@ -402,7 +463,8 @@ def _external_override(sym: Symbol, index: Index) -> str | None:
         return None
     names = {s.name for s in index.by_key.values() if s.kind == "class"}
     top_packages = {s.file.split("/", 1)[0] for s in index.by_key.values()} | {
-        p.rsplit("/", 1)[-1] for s in index.by_key.values() for p in [s.file.rsplit("/", 1)[0]]}
+        p.rsplit("/", 1)[-1] for s in index.by_key.values() for p in [s.file.rsplit("/", 1)[0]]
+    }
     own = index.get(sym.file, sym.parent_class)
     seen, todo = set(), [own] if own else []
     while todo:
@@ -413,8 +475,7 @@ def _external_override(sym: Symbol, index: Index) -> str | None:
         for b in c.bases:
             head = b.split("[", 1)[0].strip()
             bare = head.rsplit(".", 1)[-1]
-            if bare in ("object", "Generic", "Protocol", "NamedTuple", "TypedDict", "Enum", "IntEnum", "ABC") \
-                    or "metaclass" in b:
+            if bare in ("object", "Generic", "Protocol", "NamedTuple", "TypedDict", "Enum", "IntEnum", "ABC") or "metaclass" in b:
                 continue
             # "textwrap.TextWrapper" under a class that is itself named TextWrapper: the dotted head names a
             # module outside the repo, so the base is external (calibration: click _handle_long_word, 02:05)
@@ -427,6 +488,7 @@ def _external_override(sym: Symbol, index: Index) -> str | None:
 
 # ---------------------------------------------------------------- the dynamic checks
 
+
 def delete_symbol(path: Path, sym: Symbol) -> None:
     """Remove the symbol's lines; an emptied block gets ``pass`` at the removed statement's indentation."""
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -434,7 +496,7 @@ def delete_symbol(path: Path, sym: Symbol) -> None:
     indent = first[: len(first) - len(first.lstrip())]
     if sym.kind == "import":
         # drop only this name from the import statement; the whole statement if it was the only one
-        stmt = "".join(lines[sym.start - 1: sym.end])
+        stmt = "".join(lines[sym.start - 1 : sym.end])
         tree = ast.parse(stmt.strip() if not indent else "if 1:\n" + stmt)
         node = next(n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)))
         keep = [a for a in node.names if (a.asname or a.name.split(".", 1)[0]) != sym.name]
@@ -445,7 +507,7 @@ def delete_symbol(path: Path, sym: Symbol) -> None:
             replacement = [indent + "pass\n"]
     else:
         replacement = []
-    new = lines[: sym.start - 1] + replacement + lines[sym.end:]
+    new = lines[: sym.start - 1] + replacement + lines[sym.end :]
     if not replacement and _block_emptied(new, sym.start - 1, indent):
         new.insert(sym.start - 1, indent + "pass\n")
     path.write_text("".join(new), encoding="utf-8")
@@ -471,13 +533,17 @@ class Workspace:
         self.root = WORK / "copies" / f"{fx.name}-{name}"
         env = git_env()
         if self.root.exists():
-            subprocess.run(["git", "worktree", "remove", "--force", str(self.root)], cwd=fx.checkout, env=env,
-                           capture_output=True)
+            subprocess.run(["git", "worktree", "remove", "--force", str(self.root)], cwd=fx.checkout, env=env, capture_output=True)
         if self.root.exists():
             subprocess.run(["rm", "-rf", str(self.root)], check=True)
         self.root.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "worktree", "add", "--detach", "--force", str(self.root), fx.sha], cwd=fx.checkout,
-                       env=env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", "--force", str(self.root), fx.sha],
+            cwd=fx.checkout,
+            env=env,
+            check=True,
+            capture_output=True,
+        )
         self.env = dict(env)
         self.env["PYTHONPATH"] = os.pathsep.join(str(self.root / p) for p in fx.pythonpath)
         self.env["PYTHONPYCACHEPREFIX"] = str(WORK / "pycache" / f"{fx.name}-{name}")
@@ -492,8 +558,7 @@ class Workspace:
         subprocess.run(["git", "checkout", "--", "."], cwd=self.root, env=git_env(), check=True)
 
     def import_failures(self, modules: list[str] | None = None) -> dict[str, str]:
-        cmd = ["taskpolicy", "-c", "background", str(self.fx.python), str(IMPORT_ALL), str(self.root),
-               *self.fx.packages]
+        cmd = ["taskpolicy", "-c", "background", str(self.fx.python), str(IMPORT_ALL), str(self.root), *self.fx.packages]
         if self.fx.runner == "django":
             cmd.append("--django")
         if modules is not None:
@@ -511,9 +576,14 @@ class Workspace:
         and a transitive importer only fails through it; Django's ~900 modules took ~60 s per symbol under
         background QoS, the affected set a few seconds."""
         stem = Path(sym.file).stem if Path(sym.file).stem != "__init__" else Path(sym.file).parent.name
-        proc = subprocess.run(["git", "grep", "-l", "-w", "-I", "-e", stem, "-e", sym.name, "--",
-                               *[f"{p}/" for p in self.fx.packages]], cwd=self.root, capture_output=True, text=True,
-                              errors="replace", env=git_env())
+        proc = subprocess.run(
+            ["git", "grep", "-l", "-w", "-I", "-e", stem, "-e", sym.name, "--", *[f"{p}/" for p in self.fx.packages]],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=git_env(),
+        )
         files = {sym.file} | {f for f in proc.stdout.splitlines() if f.endswith(".py")}
         mods = set()
         for f in files:
@@ -521,7 +591,7 @@ class Workspace:
                 if f.startswith(pkg + "/"):
                     parts = pkg.split("/")
                     parts = parts[1:] if parts[0] in ("src", "lib") and len(parts) > 1 else parts
-                    rel = f[len(pkg) + 1: -3].split("/")
+                    rel = f[len(pkg) + 1 : -3].split("/")
                     if rel[-1] == "__init__":
                         rel = rel[:-1]
                     if rel and rel[-1] == "__main__":
@@ -536,9 +606,14 @@ class Workspace:
             return (self.fx.tests,)
         module_stem = Path(sym.file).stem if Path(sym.file).stem != "__init__" else Path(sym.file).parent.name
         pats = [sym.name, module_stem]
-        proc = subprocess.run(["git", "grep", "-l", "-w", "-I", *sum((["-e", p] for p in pats), []), "--",
-                               f"{self.fx.tests}/"], cwd=self.root, capture_output=True, text=True, errors="replace",
-                              env=git_env())
+        proc = subprocess.run(
+            ["git", "grep", "-l", "-w", "-I", *[arg for p in pats for arg in ("-e", p)], "--", f"{self.fx.tests}/"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=git_env(),
+        )
         files = sorted(f for f in proc.stdout.split("\n") if f.endswith(".py"))
         # selection runs after the deletion, so the symbol's own file no longer names it: add it back when it is a
         # test file (rich's tests/test_windows_renderer.py::pytestmark was graded by an unrelated file's tests)
@@ -556,11 +631,11 @@ class Workspace:
             cmd = [str(self.fx.python), "tests/runtests.py", "--parallel", "1", "-v", "1", *targets]
             fail_re = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^)]+)\)", re.MULTILINE)
         else:
-            cmd = [str(self.fx.python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", "-x" if False else
-                   "--maxfail=50", *targets]
+            cmd = [str(self.fx.python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", "-x" if False else "--maxfail=50", *targets]
             fail_re = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
-        proc = subprocess.run(["taskpolicy", "-c", "background", *cmd], cwd=self.root, capture_output=True,
-                              text=True, env=self.env, timeout=1800)
+        proc = subprocess.run(
+            ["taskpolicy", "-c", "background", *cmd], cwd=self.root, capture_output=True, text=True, env=self.env, timeout=1800
+        )
         out = proc.stdout + "\n" + proc.stderr
         fails = {" ".join(m) if isinstance(m, tuple) else m for m in fail_re.findall(out)}
         if proc.returncode not in (0, 1) and not fails:
@@ -612,8 +687,7 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
     # Dunders are called by the language (operators, isinstance via __subclasshook__, the descriptor protocol):
     # deleting one changes behaviour with no name anywhere in the repo (calibration: rich
     # RichRenderable.__subclasshook__ human-alive, oracle-dead before this rule)
-    if sym.kind in ("method", "nested") and len(sym.name) > 4 and sym.name.startswith("__") \
-            and sym.name.endswith("__"):
+    if sym.kind in ("method", "nested") and len(sym.name) > 4 and sym.name.startswith("__") and sym.name.endswith("__"):
         checks["dynamic"] = "skipped: dunder"
         return done("alive", f"dunder {sym.name} is called by the language", [f"{sym.file}:{sym.line}"])
     if sym.kind in ("constant", "variable") and sym.name in PYTEST_MAGIC_NAMES and "." not in sym.qualname:
@@ -621,8 +695,7 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
         return done("alive", f"pytest reads module-level {sym.name} by name", [f"{sym.file}:{sym.line}"])
     if sym.kind in ("method", "nested") and DUCK_PROTOCOL_RE.match(sym.name):
         checks["dynamic"] = "skipped: duck-typed protocol name"
-        return done("unsure", f"{sym.name} is a protocol hook an outside framework looks up by name",
-                    [f"{sym.file}:{sym.line}"])
+        return done("unsure", f"{sym.name} is a protocol hook an outside framework looks up by name", [f"{sym.file}:{sym.line}"])
     asv = _asv_discovered(ws.fx, sym, index)
     if asv:
         checks["dynamic"] = "skipped: asv benchmark"
@@ -632,10 +705,8 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
         return done("alive", "pytest hook (called by pytest by name)", [f"{sym.file}:{sym.line}"])
     if FRAMEWORK_READ_FILE_RE.search(sym.file) and sym.kind in ("variable", "constant", "function", "class"):
         checks["dynamic"] = "skipped: framework-read module"
-        return done("unsure", f"module-level name in {Path(sym.file).name}, which a framework reads by name",
-                    [f"{sym.file}:{sym.line}"])
-    registration = next((d for d in sym.decorators if not TRANSPARENT_DECORATORS.match(d.strip())
-                         and REGISTRATION_WORDS.search(d)), None)
+        return done("unsure", f"module-level name in {Path(sym.file).name}, which a framework reads by name", [f"{sym.file}:{sym.line}"])
+    registration = next((d for d in sym.decorators if not TRANSPARENT_DECORATORS.match(d.strip()) and REGISTRATION_WORDS.search(d)), None)
     if registration is not None:
         checks["dynamic"] = "skipped: registration decorator"
         return done("alive", f"registered by decorator @{registration}", [f"@{registration} at {sym.file}:{sym.start}"])
@@ -676,8 +747,7 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
                 checks["tests_tail"] = tail
                 if new_fails:
                     test_failures = new_fails
-                elif re.search(r"\bno tests ran\b|^\s*\d+ skipped in\b", tail.strip().splitlines()[-1] if tail.strip()
-                               else "no tests ran"):
+                elif re.search(r"\bno tests ran\b|^\s*\d+ skipped in\b", tail.strip().splitlines()[-1] if tail.strip() else "no tests ran"):
                     static["unsure"].append(f"the selected tests did not run ({tail.strip()[-60:]})")
     finally:
         ws.restore()
@@ -692,8 +762,9 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
     if test_failures:
         return done("test_only", f"only tests break: {test_failures[0]}", test_failures + static["alive"])
     if static["alive"]:
-        test_only = all(is_test_path(e.rsplit(" at ", 1)[-1].split(":")[0]) for e in static["alive"]
-                        if " at " in e) and not static["nontest_use"]
+        test_only = (
+            all(is_test_path(e.rsplit(" at ", 1)[-1].split(":")[0]) for e in static["alive"] if " at " in e) and not static["nontest_use"]
+        )
         return done("test_only" if test_only else "alive", static["alive"][0], static["alive"])
     if is_public_api(fx, sym):
         return done("unused_export", "library public API with no in-repo use", static["unsure"])
@@ -701,7 +772,7 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
     if duck:
         return done("unsure", duck, static["unsure"])
     ext = _external_override(sym, index)
-    if ext and sym.name in {n for n in _external_method_names(ext)}:
+    if ext and sym.name in set(_external_method_names(ext)):
         return done("unsure", f"overrides a method of external base {ext}", static["unsure"])
     if static["unsure"]:
         return done("unsure", static["unsure"][0], static["unsure"])
@@ -729,11 +800,20 @@ def _asv_discovered(fx: Fixture, sym: Symbol, index: Index) -> str | None:
     if sym.name.startswith(ASV_PREFIXES):
         return f"asv benchmark {sym.name} (discovered by name under {bench}/)"
     if sym.kind == "class":
-        if any(s.parent_class == sym.qualname and s.name.startswith(ASV_PREFIXES)
-               for s in index.by_key.values() if s.file == sym.file and s.kind == "method"):
+        if any(
+            s.parent_class == sym.qualname and s.name.startswith(ASV_PREFIXES)
+            for s in index.by_key.values()
+            if s.file == sym.file and s.kind == "method"
+        ):
             return f"asv benchmark suite {sym.name} (its time_/mem_/track_ methods are discovered by name)"
     if sym.kind == "method" and sym.name in ASV_HOOKS:
-        return f"asv {sym.name} hook of a benchmark suite"
+        # a hook runs only for a suite asv runs: rich's SegmentSuite has no time_/mem_ method, so its setup is dead
+        if any(
+            s.parent_class == sym.parent_class and s.name.startswith(ASV_PREFIXES)
+            for s in index.by_key.values()
+            if s.file == sym.file and s.kind == "method"
+        ):
+            return f"asv {sym.name} hook of a benchmark suite"
     return None
 
 
@@ -743,8 +823,7 @@ def _duck_io_method(sym: Symbol, index: Index) -> str | None:
     ConsoleStream.writelines were human-alive, oracle-dead before this rule)."""
     if sym.kind != "method" or sym.name not in IO_PROTOCOL:
         return None
-    siblings = {s.name for s in index.by_key.values() if s.kind == "method" and s.file == sym.file
-                and s.parent_class == sym.parent_class}
+    siblings = {s.name for s in index.by_key.values() if s.kind == "method" and s.file == sym.file and s.parent_class == sym.parent_class}
     others = (siblings - {sym.name}) & IO_PROTOCOL
     if others:
         return f"file-protocol method of a file-like class (also defines {sorted(others)[0]})"
@@ -754,9 +833,32 @@ def _duck_io_method(sym: Symbol, index: Index) -> str | None:
 def _external_method_names(base: str) -> set[str]:
     """Method names of an external base, looked up by importing it in the ORACLE interpreter (stdlib only)."""
     mod, _, cls = base.rpartition(".")
-    candidates = [mod] if mod else ["builtins", "io", "textwrap", "logging", "argparse", "collections", "abc",
-                                    "string", "json", "threading", "socketserver", "http.server", "html.parser",
-                                    "cmd", "unittest", "ast", "enum", "typing", "codecs", "numbers"]
+    candidates = (
+        [mod]
+        if mod
+        else [
+            "builtins",
+            "io",
+            "textwrap",
+            "logging",
+            "argparse",
+            "collections",
+            "abc",
+            "string",
+            "json",
+            "threading",
+            "socketserver",
+            "http.server",
+            "html.parser",
+            "cmd",
+            "unittest",
+            "ast",
+            "enum",
+            "typing",
+            "codecs",
+            "numbers",
+        ]
+    )
     out: set[str] = set()
     import importlib
 
@@ -772,6 +874,7 @@ def _external_method_names(base: str) -> set[str]:
 
 
 # ---------------------------------------------------------------- sampling + CLI
+
 
 def sample_keys(keys: list[str], n: int, seed: int = SEED) -> list[str]:
     keys = sorted(set(keys))

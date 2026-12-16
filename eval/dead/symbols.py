@@ -46,8 +46,7 @@ class Symbol:
 def tracked_py_files(repo: Path) -> list[str]:
     from eval.dead.fixtures import git_env
 
-    out = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=repo, capture_output=True, text=True, check=True,
-                         env=git_env())
+    out = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=repo, capture_output=True, text=True, check=True, env=git_env())
     return sorted(p for p in out.stdout.split("\0") if p)
 
 
@@ -68,7 +67,7 @@ class _Collector(ast.NodeVisitor):
             parts.append(n)
             if kind == "function":
                 parts.append("<locals>")
-        return ".".join(parts + [name])
+        return ".".join([*parts, name])
 
     def _defn(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, kind: str) -> None:
         start = min([d.lineno for d in node.decorator_list] + [node.lineno])
@@ -79,8 +78,20 @@ class _Collector(ast.NodeVisitor):
         bases: tuple[str, ...] = ()
         if isinstance(node, ast.ClassDef):
             bases = tuple(ast.get_source_segment(self.source, b) or "" for b in node.bases)
-        self.out.append(Symbol(self.file, self._qual(node.name), kind, node.name, node.lineno, start,
-                               node.end_lineno or node.lineno, parent_class, bases, decorators))
+        self.out.append(
+            Symbol(
+                self.file,
+                self._qual(node.name),
+                kind,
+                node.name,
+                node.lineno,
+                start,
+                node.end_lineno or node.lineno,
+                parent_class,
+                bases,
+                decorators,
+            )
+        )
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         in_function = any(k == "function" for k, _ in self.scope)

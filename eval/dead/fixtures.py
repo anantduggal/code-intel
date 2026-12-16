@@ -45,27 +45,58 @@ class Fixture:
 
 FIXTURES: dict[str, Fixture] = {
     "click": Fixture(
-        name="click", url="https://github.com/pallets/click", tag="8.1.8", sha="934813e",
-        kind="library", packages=("src/click",), pythonpath=("src",), tests="tests",
+        name="click",
+        url="https://github.com/pallets/click",
+        tag="8.1.8",
+        sha="934813e",
+        kind="library",
+        packages=("src/click",),
+        pythonpath=("src",),
+        tests="tests",
     ),
     "rich": Fixture(
-        name="rich", url="https://github.com/Textualize/rich", tag="v13.9.4", sha="43d3b04",
-        kind="library", packages=("rich",), pythonpath=(".",), tests="tests",
+        name="rich",
+        url="https://github.com/Textualize/rich",
+        tag="v13.9.4",
+        sha="43d3b04",
+        kind="library",
+        packages=("rich",),
+        pythonpath=(".",),
+        tests="tests",
     ),
     "flask": Fixture(
-        name="flask", url="https://github.com/pallets/flask", tag="3.1.0", sha="ab81496",
-        kind="library", packages=("src/flask",), pythonpath=("src",), tests="tests",
+        name="flask",
+        url="https://github.com/pallets/flask",
+        tag="3.1.0",
+        sha="ab81496",
+        kind="library",
+        packages=("src/flask",),
+        pythonpath=("src",),
+        tests="tests",
     ),
     "django": Fixture(
-        name="django", url="https://github.com/django/django", tag="5.1.4", sha="2d4add1",
-        kind="library", packages=("django",), pythonpath=(".",), tests="tests", runner="django",
+        name="django",
+        url="https://github.com/django/django",
+        tag="5.1.4",
+        sha="2d4add1",
+        kind="library",
+        packages=("django",),
+        pythonpath=(".",),
+        tests="tests",
+        runner="django",
     ),
     "code-intel": Fixture(
-        name="code-intel", url=".", tag="main", sha="81a8c9a",
-        kind="application", packages=("code_intel", "pipeline", "search"), pythonpath=(".",),
+        name="code-intel",
+        url=".",
+        tag="main",
+        sha="81a8c9a",
+        kind="application",
+        packages=("code_intel", "pipeline", "search"),
+        pythonpath=(".",),
         tests="code_intel/tests",
     ),
 }
+
 
 def git_env() -> dict[str, str]:
     """The environment for every git call: no user/global config (the sandbox denies ~/.gitconfig, and a user's
