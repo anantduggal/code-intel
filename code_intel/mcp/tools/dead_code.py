@@ -281,7 +281,7 @@ def forbid_unknown_arguments(mcp: Any, tool_name: str) -> None:
     """
     from pydantic import ConfigDict
 
-    tool = mcp._tool_manager.get_tool(tool_name)  # noqa: SLF001 - FastMCP has no public hook for this
+    tool = mcp._tool_manager.get_tool(tool_name)  # FastMCP has no public hook for this
     if tool is None:
         return
     base = tool.fn_metadata.arg_model

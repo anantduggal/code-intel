@@ -102,6 +102,35 @@ def test_a_read_from_dead_code_keeps_nothing_alive(tmp_path: Path) -> None:
     assert _status(graph, "shop/legacy.py:_format_line:Function")[0] != "dead"
 
 
+def test_a_read_from_a_method_of_a_dead_class_keeps_nothing_alive(tmp_path: Path) -> None:
+    # a maintainer-removed chain (click 8.x OptionGroup): the override is called by its base on `self`, so it looks
+    # alive, but nothing creates the subclass
+    widgets = (
+        "def _share_labels(owner):\n"
+        "    return owner\n"
+        "\n\n"
+        "class Panel:\n"
+        "    def __init__(self):\n"
+        "        self._setup()\n"
+        "\n"
+        "    def _setup(self):\n"
+        "        return None\n"
+        "\n\n"
+        "class LegacyPanel(Panel):\n"
+        "    def __init__(self, owner):\n"
+        "        self.owner = owner\n"
+        "        super().__init__()\n"
+        "\n"
+        "    def _setup(self):\n"
+        "        return _share_labels(self.owner)\n"
+        "\n\n"
+        "PANEL = Panel()\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/widgets.py": widgets})
+    assert _status(graph, "shop/widgets.py:LegacyPanel:Class")[0] == "dead"
+    assert _status(graph, "shop/widgets.py:_share_labels:Function")[0] == "dead"
+
+
 def test_definitions_stores_params_and_keywords_are_not_reads() -> None:
     src = (
         "from shop.tax import rate as tax_rate, region\n"
