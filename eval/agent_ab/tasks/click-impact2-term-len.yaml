@@ -1,0 +1,72 @@
+id: click-impact2-term-len
+repo: click
+class: impact
+tier: hard
+question: 'If the behaviour of `term_len` (defined in `src/click/_compat.py`) changed, which functions and methods in the
+  library `src/` (not `tests/`, `examples/` or `docs/`) could be affected through calls, up to two levels: the ones that
+  call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source code (a
+  call that resolves to that function or method, including through `self.`). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - src/click/_termui_impl.py:ProgressBar.render_progress
+  - src/click/formatting.py:HelpFormatter.write_dl
+  - src/click/formatting.py:HelpFormatter.write_usage
+  - src/click/formatting.py:measure_table
+  - src/click/formatting.py:wrap_text
+  - src/click/_termui_impl.py:ProgressBar.__enter__
+  - src/click/_termui_impl.py:ProgressBar.__iter__
+  - src/click/_termui_impl.py:ProgressBar.generator
+  - src/click/_termui_impl.py:ProgressBar.update
+  - src/click/core.py:Command.format_options
+  - src/click/core.py:Command.format_usage
+  - src/click/core.py:MultiCommand.format_commands
+  - src/click/formatting.py:HelpFormatter.write_text
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 2, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the library `src/` (not `tests/`, `examples/` or `docs/`). review list empty.'
+  evidence:
+  - src/click/_termui_impl.py:247 clutter_length = term_len(self.format_progress_line()) (ProgressBar.render_progress ->
+    term_len)
+  - src/click/_termui_impl.py:261 line_len = term_len(line) (ProgressBar.render_progress -> term_len)
+  - src/click/formatting.py:17 widths[idx] = max(widths.get(idx, 0), term_len(col)) (measure_table -> term_len)
+  - src/click/formatting.py:85 orig_len = term_len(line) (wrap_text -> term_len)
+  - src/click/formatting.py:87 indent = orig_len - term_len(line) (wrap_text -> term_len)
+  - 'src/click/formatting.py:161 if text_width >= (term_len(usage_prefix) + 20): (HelpFormatter.write_usage -> term_len)'
+  - src/click/formatting.py:163 indent = " " * term_len(usage_prefix) (HelpFormatter.write_usage -> term_len)
+  - src/click/formatting.py:176 indent = " " * (max(self.current_indent, term_len(prefix)) + 4) (HelpFormatter.write_usage
+    -> term_len)
+  - 'src/click/formatting.py:236 if term_len(first) <= first_col - col_spacing: (HelpFormatter.write_dl -> term_len)'
+  - src/click/formatting.py:237 self.write(" " * (first_col - term_len(first))) (HelpFormatter.write_dl -> term_len)
+  - src/click/_termui_impl.py:111 self.render_progress() (ProgressBar.__enter__ -> ProgressBar.render_progress)
+  - src/click/_termui_impl.py:125 self.render_progress() (ProgressBar.__iter__ -> ProgressBar.render_progress)
+  - src/click/_termui_impl.py:320 self.render_progress() (ProgressBar.update -> ProgressBar.render_progress)
+  - src/click/_termui_impl.py:353 self.render_progress() (ProgressBar.generator -> ProgressBar.render_progress)
+  - src/click/_termui_impl.py:359 self.render_progress() (ProgressBar.generator -> ProgressBar.render_progress)
+  - src/click/formatting.py:225 widths = measure_table(rows) (HelpFormatter.write_dl -> measure_table)
+  - src/click/formatting.py:165 wrap_text( (HelpFormatter.write_usage -> wrap_text)
+  - src/click/formatting.py:178 wrap_text( (HelpFormatter.write_usage -> wrap_text)
+  - src/click/formatting.py:200 wrap_text( (HelpFormatter.write_text -> wrap_text)
+  - src/click/formatting.py:243 wrapped_text = wrap_text(second, text_width, preserve_paragraphs=True) (HelpFormatter.write_dl
+    -> wrap_text)
+  - src/click/core.py:1275 formatter.write_usage(ctx.command_path, " ".join(pieces)) (Command.format_usage -> HelpFormatter.write_usage)
+  - src/click/core.py:1397 formatter.write_dl(opts) (Command.format_options -> HelpFormatter.write_dl)
+  - src/click/core.py:1646 formatter.write_dl(rows) (MultiCommand.format_commands -> HelpFormatter.write_dl)
+  levels:
+    src/click/_termui_impl.py:ProgressBar.render_progress: 1
+    src/click/formatting.py:measure_table: 1
+    src/click/formatting.py:wrap_text: 1
+    src/click/formatting.py:HelpFormatter.write_usage: 1
+    src/click/formatting.py:HelpFormatter.write_dl: 1
+    src/click/_termui_impl.py:ProgressBar.__enter__: 2
+    src/click/_termui_impl.py:ProgressBar.__iter__: 2
+    src/click/_termui_impl.py:ProgressBar.update: 2
+    src/click/_termui_impl.py:ProgressBar.generator: 2
+    src/click/formatting.py:HelpFormatter.write_text: 2
+    src/click/core.py:Command.format_usage: 2
+    src/click/core.py:Command.format_options: 2
+    src/click/core.py:MultiCommand.format_commands: 2
+scoring:
+  metric: f1_at_k
+  k: 15

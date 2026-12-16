@@ -1,0 +1,22 @@
+id: click-who-calls-context-fail
+repo: click
+class: who-calls
+tier: hard
+question: Which functions or methods in the library `src/` (not `tests/`, `examples/` or `docs/`) call `Context.fail` (defined
+  in `src/click/core.py`) directly? Only calls that run this method count, not calls of other functions or methods that
+  happen to share its name.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - src/click/core.py:Command.parse_args
+  - src/click/core.py:MultiCommand.invoke
+  - src/click/core.py:MultiCommand.resolve_command
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: the 15 other fail( sites are self.fail( inside ParamType subclasses in types.py
+    (ParamType.fail, a different method with the same name): excluded.'
+  evidence:
+  - src/click/core.py:1420 ctx.fail( (Command.parse_args -> Context.fail)
+  - src/click/core.py:1677 ctx.fail(_("Missing command.")) (MultiCommand.invoke -> Context.fail)
+  - src/click/core.py:1755 ctx.fail(_("No such command {name!r}.").format(name=original_cmd_name)) (MultiCommand.resolve_command
+    -> Context.fail)

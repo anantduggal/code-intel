@@ -1,0 +1,60 @@
+id: click-impact3-wrap-text
+repo: click
+class: impact
+tier: hard
+question: 'If the behaviour of `wrap_text` (defined in `src/click/formatting.py`) changed, which functions and methods in
+  the library `src/` (not `tests/`, `examples/` or `docs/`) could be affected through calls, up to three levels: the ones
+  that call it directly, the ones that call a direct caller, and the ones that call one of those? Count only explicit calls
+  in the source code (a call that resolves to that function or method, including through `self.`). Do not count the function
+  itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName.
+truth:
+  items:
+  - src/click/formatting.py:HelpFormatter.write_dl
+  - src/click/formatting.py:HelpFormatter.write_text
+  - src/click/formatting.py:HelpFormatter.write_usage
+  - src/click/core.py:Command.format_epilog
+  - src/click/core.py:Command.format_help_text
+  - src/click/core.py:Command.format_options
+  - src/click/core.py:Command.format_usage
+  - src/click/core.py:MultiCommand.format_commands
+  - src/click/core.py:Command.format_help
+  - src/click/core.py:Command.get_usage
+  - src/click/core.py:MultiCommand.format_options
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py impact --depth 3, pyright 1.1.408): a required keyword-only parameter
+    is added to each frontier function, one pyright run per level, reportCallIssue sites mapped to enclosing defs, scope
+    the library `src/` (not `tests/`, `examples/` or `docs/`). review list empty.'
+  evidence:
+  - src/click/formatting.py:165 wrap_text( (HelpFormatter.write_usage -> wrap_text)
+  - src/click/formatting.py:178 wrap_text( (HelpFormatter.write_usage -> wrap_text)
+  - src/click/formatting.py:200 wrap_text( (HelpFormatter.write_text -> wrap_text)
+  - src/click/formatting.py:243 wrapped_text = wrap_text(second, text_width, preserve_paragraphs=True) (HelpFormatter.write_dl
+    -> wrap_text)
+  - src/click/core.py:1275 formatter.write_usage(ctx.command_path, " ".join(pieces)) (Command.format_usage -> HelpFormatter.write_usage)
+  - src/click/core.py:1385 formatter.write_text(text) (Command.format_help_text -> HelpFormatter.write_text)
+  - src/click/core.py:1406 formatter.write_text(epilog) (Command.format_epilog -> HelpFormatter.write_text)
+  - src/click/core.py:1397 formatter.write_dl(opts) (Command.format_options -> HelpFormatter.write_dl)
+  - src/click/core.py:1646 formatter.write_dl(rows) (MultiCommand.format_commands -> HelpFormatter.write_dl)
+  - src/click/core.py:1257 self.format_usage(ctx, formatter) (Command.get_usage -> Command.format_usage)
+  - src/click/core.py:1365 self.format_usage(ctx, formatter) (Command.format_help -> Command.format_usage)
+  - src/click/core.py:1366 self.format_help_text(ctx, formatter) (Command.format_help -> Command.format_help_text)
+  - src/click/core.py:1368 self.format_epilog(ctx, formatter) (Command.format_help -> Command.format_epilog)
+  - src/click/core.py:1367 self.format_options(ctx, formatter) (Command.format_help -> Command.format_options)
+  - src/click/core.py:1572 super().format_options(ctx, formatter) (MultiCommand.format_options -> Command.format_options)
+  - src/click/core.py:1573 self.format_commands(ctx, formatter) (MultiCommand.format_options -> MultiCommand.format_commands)
+  levels:
+    src/click/formatting.py:HelpFormatter.write_usage: 1
+    src/click/formatting.py:HelpFormatter.write_text: 1
+    src/click/formatting.py:HelpFormatter.write_dl: 1
+    src/click/core.py:Command.format_usage: 2
+    src/click/core.py:Command.format_help_text: 2
+    src/click/core.py:Command.format_epilog: 2
+    src/click/core.py:Command.format_options: 2
+    src/click/core.py:MultiCommand.format_commands: 2
+    src/click/core.py:Command.get_usage: 3
+    src/click/core.py:Command.format_help: 3
+    src/click/core.py:MultiCommand.format_options: 3
+scoring:
+  metric: f1_at_k
+  k: 15

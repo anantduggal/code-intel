@@ -1,0 +1,40 @@
+id: click-who-calls-paramtype-fail
+repo: click
+class: who-calls
+tier: hard
+question: Which functions or methods in the library `src/` (not `tests/`, `examples/` or `docs/`) call `ParamType.fail`
+  (defined in `src/click/types.py`) directly? Only calls that run this method count, not calls of other functions or methods
+  that happen to share its name.
+answer_spec: List the calling functions or methods (the def that contains each call site), not the call lines.
+truth:
+  items:
+  - src/click/types.py:BoolParamType.convert
+  - src/click/types.py:Choice.convert
+  - src/click/types.py:DateTime.convert
+  - src/click/types.py:File.convert
+  - src/click/types.py:FuncParamType.convert
+  - src/click/types.py:Path.convert
+  - src/click/types.py:Tuple.convert
+  - src/click/types.py:UUIDParameterType.convert
+  - src/click/types.py:_NumberParamTypeBase.convert
+  - src/click/types.py:_NumberRangeBase.convert
+  source: oracle
+  method: 'compiler oracle (eval/agent_ab/oracle_truth.py calls, pyright 1.1.408) plus hand adjudication of every by-name
+    call site the oracle did not flag. review: core.py:1420/:1677/:1755 ctx.fail( are Context.fail, a different method with
+    the same name: excluded.'
+  evidence:
+  - src/click/types.py:186 self.fail(value, param, ctx) (FuncParamType.convert -> ParamType.fail)
+  - src/click/types.py:297 self.fail( (Choice.convert -> ParamType.fail)
+  - src/click/types.py:391 self.fail( (DateTime.convert -> ParamType.fail)
+  - src/click/types.py:414 self.fail( (_NumberParamTypeBase.convert -> ParamType.fail)
+  - src/click/types.py:470 self.fail( (_NumberRangeBase.convert -> ParamType.fail)
+  - src/click/types.py:611 self.fail( (BoolParamType.convert -> ParamType.fail)
+  - src/click/types.py:635 self.fail( (UUIDParameterType.convert -> ParamType.fail)
+  - 'src/click/types.py:745 self.fail(f"''{format_filename(value)}'': {e.strerror}", param, ctx) (File.convert -> ParamType.fail)'
+  - src/click/types.py:880 self.fail( (Path.convert -> ParamType.fail)
+  - src/click/types.py:889 self.fail( (Path.convert -> ParamType.fail)
+  - src/click/types.py:897 self.fail( (Path.convert -> ParamType.fail)
+  - src/click/types.py:906 self.fail( (Path.convert -> ParamType.fail)
+  - src/click/types.py:915 self.fail( (Path.convert -> ParamType.fail)
+  - src/click/types.py:924 self.fail( (Path.convert -> ParamType.fail)
+  - src/click/types.py:990 self.fail( (Tuple.convert -> ParamType.fail)
