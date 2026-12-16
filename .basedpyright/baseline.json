@@ -824,16 +824,6 @@
                 }
             }
         ],
-        "./code_intel/tests/test_dead_code_name_reads.py": [
-            {
-                "code": "reportOperatorIssue",
-                "range": {
-                    "startColumn": 11,
-                    "endColumn": 41,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./code_intel/tests/test_deterministic_outputs.py": [
             {
                 "code": "reportArgumentType",
