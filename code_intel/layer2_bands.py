@@ -13,10 +13,12 @@ is still equally good, by fixed bands against a full build of the same commit:
   - the same process entry points, with steps differing only inside communities that differ;
   - identical co-change coupling (it has no band).
 
-Over a replay, ``schedule_ok`` also checks the bounded re-partition: when NMI falls below 0.98, the next step's Layer 2
-must equal the full build's, and no more than 50 steps pass between two such steps.
+MCP replies (``--replies``, two files of tool calls and replies taken on fixed seeds) must be byte-equal once the parts
+that render community or process membership are masked (``mask_layer2``); those parts are judged by NMI and process
+equivalence. Over a replay, ``schedule_ok`` also checks the bounded re-partition: when NMI falls below 0.98, the next
+step's Layer 2 must equal the full build's, and no more than 50 steps pass between two such steps.
 
-    python -m code_intel.layer2_bands REFRESHED FULL [--prev PREVIOUS] [--changed PATH ...]
+    python -m code_intel.layer2_bands REFRESHED FULL [--prev PREVIOUS] [--changed PATH ...] [--replies OURS FULL]
 
 Each graph is a graph.pickle, a directory holding one, or a state directory. Prints a JSON report and exits 0 when
 the refresh passes.
@@ -27,11 +29,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -61,6 +65,7 @@ class Report:
     id_stability: tuple[int, int] | None  # (kept, untouched); None without a previous refresh
     processes_equivalent: bool
     coupling_identical: bool
+    mcp_differences: int | None = None  # replies that differ once Layer 2 is masked; None when none were given
 
     @property
     def within_bands(self) -> bool:
@@ -71,7 +76,8 @@ class Report:
 
     @property
     def passed(self) -> bool:
-        return self.layer1_identical and (self.layer2_identical or self.within_bands)
+        replies_ok = not self.mcp_differences  # None (not compared) or 0
+        return self.layer1_identical and replies_ok and (self.layer2_identical or self.within_bands)
 
 
 def check(
@@ -186,6 +192,65 @@ def _coupling(graph: KnowledgeGraph) -> set[tuple[str, str, float, str]]:
     }
 
 
+# What MCP replies render of community or process membership, per tool. Under the bands these parts are judged by NMI
+# and process equivalence, so they are dropped before replies are compared byte for byte. Dropped, not replaced by a
+# marker: one side may print a line (or a section of any length) that the other leaves out.
+_CONTEXT_SECTIONS = ("## Processes", "## Community")
+_CONTEXT_LINES = ("Processes: ", "Community: ")
+_IMPACT_LINES = ("Processes: ", "**Affected processes")
+_IMPACTED = re.compile(r"\d+ processes impacted")
+_GROUPED_HINT = "- Results are grouped by process"
+
+
+def _mask_context(reply: str) -> str:
+    kept: list[str] = []
+    in_section = False
+    for line in reply.splitlines():
+        if line.startswith("## "):
+            in_section = line.startswith(_CONTEXT_SECTIONS)
+        if not (in_section or line.startswith(_CONTEXT_LINES)):
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _mask_impact(reply: str) -> str:
+    kept = [line for line in reply.splitlines() if not line.lstrip().startswith(_IMPACT_LINES)]
+    return _IMPACTED.sub("N processes impacted", "\n".join(kept))
+
+
+def _mask_query(reply: str) -> str:
+    """Grouping by process moves results under ### headers, and only a side whose results are in a process groups
+    them. Every result line carries its global rank, so the lines after the results header are compared as a set."""
+    lines = [line for line in reply.splitlines() if not line.startswith(_GROUPED_HINT)]
+    header = next((i for i, line in enumerate(lines) if line.startswith("## ")), len(lines) - 1)
+    body = sorted(line for line in lines[header + 1 :] if line.strip() and not line.startswith("### "))
+    return "\n".join([*lines[: header + 1], *body])
+
+
+_MASKERS: dict[str, Callable[[str], str]] = {
+    "context": _mask_context,
+    "impact": _mask_impact,
+    "diff_impact": _mask_impact,
+    "query": _mask_query,
+}
+
+
+def mask_layer2(tool: str, reply: str) -> str:
+    """``reply`` without what renders community or process membership (a tool that renders none: as is)."""
+    masker = _MASKERS.get(tool)
+    return masker(reply) if masker else reply
+
+
+def mcp_differences(ours: Sequence[Mapping[str, object]], full: Sequence[Mapping[str, object]]) -> int:
+    """How many tool calls (same tool, same arguments, in the same order) reply differently once Layer 2 is masked."""
+    if [(r["tool"], r["arguments"]) for r in ours] != [(r["tool"], r["arguments"]) for r in full]:
+        return max(len(ours), len(full))  # not the same questions: nothing is comparable
+    return sum(
+        mask_layer2(str(a["tool"]), str(a["reply"])) != mask_layer2(str(b["tool"]), str(b["reply"]))
+        for a, b in zip(ours, full, strict=True)
+    )
+
+
 def schedule_ok(steps: Sequence[Report]) -> bool:
     """The bounded re-partition over a replay: drift past 0.02 is repaired at the next step, and gaps stay <= 50."""
     since_full = 0
@@ -205,9 +270,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("full", help="a full build of the same commit")
     ap.add_argument("--prev", help="the refresh before this one, for community-id stability")
     ap.add_argument("--changed", action="append", default=[], help="a file changed since --prev (repeatable)")
+    ap.add_argument("--replies", nargs=2, metavar=("OURS", "FULL"), help="MCP replies of both sides (JSON lists)")
     args = ap.parse_args(argv)
     previous = load_graph(args.prev) if args.prev else None
     report = check(load_graph(args.refreshed), load_graph(args.full), previous, frozenset(args.changed))
+    if args.replies:
+        ours, theirs = (json.loads(Path(path).read_text()) for path in args.replies)
+        report = replace(report, mcp_differences=mcp_differences(ours, theirs))
     print(json.dumps({**asdict(report), "within_bands": report.within_bands, "passed": report.passed}, indent=2))
     return 0 if report.passed else 1
 
