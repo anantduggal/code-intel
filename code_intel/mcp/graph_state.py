@@ -9,6 +9,11 @@ started with, and the old revision is closed when the last of them drops it. If 
 revision cannot be loaded, the server keeps serving the old one and does not retry that
 revision.
 
+A watcher thread (:meth:`GraphFollower.watch`) runs the same check every 50 ms, so a new revision
+is loaded as soon as it is published, not by the first request after it: that request finds it
+loaded. A request that arrives while the load runs waits for it, as before, so an agent that
+builds and then asks still gets the new revision's answer.
+
 A server opened on a legacy layout (no CURRENT) serves it as before, and moves to the first
 revision a build publishes.
 """
@@ -18,6 +23,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -92,6 +98,26 @@ class GraphFollower:
                 logger.info("Graph revision %s -> %s", self._state.rev, new.rev)
             self._state, self._key = new, key
             return new
+
+    def watch(self, interval: float = 0.05) -> threading.Event:
+        """Check CURRENT every ``interval`` seconds on a daemon thread and load a new revision as soon as it appears.
+
+        Returns the event that stops the watcher. The thread holds the follower weakly and ends when the follower
+        is collected. If it ever stops on an unexpected error, requests still reload on their own, as without it.
+        """
+        stop = threading.Event()
+        ref = weakref.ref(self)
+
+        def run() -> None:
+            while not stop.wait(interval):
+                follower = ref()
+                if follower is None:
+                    return
+                follower.get()
+                del follower  # hold the follower only while checking
+
+        threading.Thread(target=run, name=f"graph-watch {self.db.parent}", daemon=True).start()
+        return stop
 
 
 class FollowingFastMCP(FastMCP):
