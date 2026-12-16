@@ -6,6 +6,7 @@
     code-intel why Cart.total
     code-intel tests-for Cart.total
     code-intel tests-for --diff main...HEAD --command
+    code-intel overview src/shop
 """
 
 from __future__ import annotations
@@ -168,7 +169,31 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
         sys.exit(2)
 
 
-COMMANDS = (trace_cmd, span_cmd, why_cmd, tests_for_cmd)
+@click.command("overview")
+@click.argument("target", required=False, default="")
+@click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")
+@click.option("--limit", default=6, show_default=True, help="Most items per section")
+@click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
+              help="Answer size cap in tokens")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+def overview_cmd(target: str, db: str, limit: int, token_budget: int, as_json: bool) -> None:
+    """What is TARGET? The shape of a folder, a file or a community (its id or name); with no TARGET, the repo.
+
+    Its size, entry points, most-called symbols and hubs, what it depends on and what depends on it (tests apart),
+    the packages it imports, its layout and communities. Counted from the graph; no model.
+    """
+    from code_intel.advanced.overview import format_overview, overview
+
+    result = overview(_open(db), target, limit=limit)
+    if as_json:
+        click.echo(json.dumps(result.as_dict(), indent=2))
+    else:
+        click.echo(format_overview(result, token_budget=token_budget))
+    if result.error:
+        sys.exit(2)
+
+
+COMMANDS = (trace_cmd, span_cmd, why_cmd, tests_for_cmd, overview_cmd)
 
 
 def register_cli(group: click.Group) -> None:

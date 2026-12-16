@@ -215,6 +215,31 @@ def register_advanced_tools(
         mcp.add_tool(tests_for, name="tests_for")  # type: ignore[attr-defined]
         registered.append("tests_for")
 
+    if "overview" in names:
+        from code_intel.advanced.overview import DEFAULT_LIMIT, format_overview
+        from code_intel.advanced.overview import overview as run_overview
+
+        async def overview(target: str = "", limit: int = DEFAULT_LIMIT, token_budget: int = DEFAULT_TOKEN_BUDGET) -> str:
+            """What is this part of the codebase? The shape of a folder, a file or a community, from the graph.
+
+            Gives its size, its entry points (what code outside it uses; what nothing calls), its most-called
+            symbols and hubs, the folders it depends on and that depend on it (tests counted apart), the packages it
+            imports, its layout and its communities. Every line is counted from the graph: no model, no network.
+
+            Args:
+                target: A folder ("src/shop"), a file ("shop/cart.py", or the end of its path), a community id or
+                    name (see repo://communities), or "" for the whole repository.
+                limit: Most items per section (default 6).
+                token_budget: Answer size cap in tokens (default 1500); whole sections are cut, the last first.
+
+            Related: context (one symbol in depth) | trace (how one symbol reaches another) | tests_for (its tests)
+            """
+            result = run_overview(adapter, target, limit=limit)
+            return staleness_header + format_overview(result, token_budget=token_budget)
+
+        mcp.add_tool(overview, name="overview")  # type: ignore[attr-defined]
+        registered.append("overview")
+
     if registered:
         logger.info("Advanced tools served: %s", ", ".join(registered))
     return registered
