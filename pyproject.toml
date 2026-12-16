@@ -284,6 +284,7 @@ exclude = [
     "search/symbols.py",
     "search/text_repr.py",
     "tools/docs_gen.py",
+    "tools/docs_hooks.py",
 ]
 
 [tool.basedpyright]
