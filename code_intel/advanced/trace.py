@@ -32,6 +32,7 @@ from code_intel.advanced.resolve import (
     resolve,
 )
 from code_intel.db import KuzuAdapter
+from code_intel.mcp.tools.impact import dependent_weight
 
 DEFAULT_MAX_HOPS = 6
 DEFAULT_MAX_PATHS = 5
@@ -45,6 +46,10 @@ _CONSTRUCTORS = ("__init__", "__new__", "__post_init__", "constructor")
 _CLASS_KINDS = ("Class", "Interface")
 _CONSTRUCTS = "constructs"
 _OVERRIDE = "override"
+_NESTED = "nested"
+#: A CALLS edge of tier override_dispatch: the call on a base-typed receiver may run this subclass override.
+_DISPATCH = "dispatch"
+_DEF_KINDS = ("Function", "Method")
 #: Confidence of an override hop: the base call may reach this subclass's method, or another one.
 OVERRIDE_CONFIDENCE = 0.6
 #: Edge types a trace may follow (CALLS by default). Dependency edges answer "how does A depend on B".
@@ -135,7 +140,8 @@ def _expand(
     out: list[tuple[str, str, EdgeInfo]] = []
     for src, dst, etype, conf, meta, far_kind in rows:
         kinds[dst if forward else src] = far_kind or ""
-        out.append((src, dst, EdgeInfo(etype, 1.0 if conf is None else float(conf), edge_line(meta))))
+        via = _DISPATCH if etype == "CALLS" and meta and '"override_dispatch"' in meta else etype
+        out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), edge_line(meta))))
 
     # A method reaches the same-named methods of its class's direct subclasses (dynamic dispatch).
     if "CALLS" in edge_types:
@@ -161,6 +167,29 @@ def _expand(
             for src, dst, kind in rows:
                 kinds[src] = kind or ""
                 out.append((src, dst, EdgeInfo(_OVERRIDE, OVERRIDE_CONFIDENCE, None)))
+
+    # A def reaches the defs nested in it: the owner returns, registers or calls them, and their calls are theirs
+    # (``outer.inner`` nodes, DEFINES owner -> inner), so a path through a closure goes owner -> closure -> callee.
+    if "CALLS" in edge_types:
+        weight = dependent_weight("DEFINES")  # the weight impact gives the same link
+        if forward:
+            rows = adapter.query(
+                "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
+                "AND a.kind IN $def_kinds AND b.kind = 'Function' RETURN a.id, b.id, b.kind",
+                {"ids": list(ids), "def_kinds": list(_DEF_KINDS)},
+            )
+            for src, dst, kind in rows:
+                kinds[dst] = kind or ""
+                out.append((src, dst, EdgeInfo(_NESTED, weight, None)))
+        else:
+            rows = adapter.query(
+                "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids AND r.type = 'DEFINES' "
+                "AND a.kind IN $def_kinds AND b.kind = 'Function' RETURN a.id, b.id, a.kind",
+                {"ids": list(ids), "def_kinds": list(_DEF_KINDS)},
+            )
+            for src, dst, kind in rows:
+                kinds[src] = kind or ""
+                out.append((src, dst, EdgeInfo(_NESTED, weight, None)))
 
     # A call to a class reaches its constructor.
     if forward:
@@ -393,9 +422,13 @@ def _hop_lines(path: TracePath) -> list[str]:
             notes.append("constructor")
         elif hop.via == _OVERRIDE:
             notes.append(f"override of {prev.qualified}: dynamic dispatch")
+        elif hop.via == _NESTED:
+            notes.append(f"nested def in {prev.qualified}")
+        elif hop.via == _DISPATCH:
+            notes.append(f"called at {prev.file_path}:{hop.call_line}, may dispatch to this override")
         elif hop.call_line:
             notes.append(f"called at {prev.file_path}:{hop.call_line}")
-        if hop.via and hop.via not in ("CALLS", _CONSTRUCTS, _OVERRIDE):
+        if hop.via and hop.via not in ("CALLS", _CONSTRUCTS, _OVERRIDE, _NESTED, _DISPATCH):
             notes.append(f"via {hop.via}")
         if hop.confidence < 0.999 and hop.via != _OVERRIDE:
             notes.append(f"conf {hop.confidence:.2f}")
