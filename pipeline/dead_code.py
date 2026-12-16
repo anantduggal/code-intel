@@ -626,6 +626,23 @@ def _detect_dead_sccs(
 # ---------------------------------------------------------------------------
 
 
+def _framework_roots(
+    graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node]
+) -> tuple[dict[str, str], frozenset[str]]:
+    """The framework plug-ins' roots among the symbols, and the classes they claim by a base or a route. A user's
+    ``[dead_code] alive_patterns`` (the config plug-in) keeps a class without saying which of its methods run, so it
+    claims none."""
+    from pipeline.frameworks.stage import framework_alive_roots
+
+    roots = {nid: r for nid, r in framework_alive_roots(graph, repo_path).items() if nid in symbol_by_id}
+    claimed = frozenset(
+        nid
+        for nid, reason in roots.items()
+        if symbol_by_id[nid].kind == NodeKind.CLASS and not reason.startswith("alive_framework: config:")
+    )
+    return roots, claimed
+
+
 def _self_reaches(reader_cls: str | None, target_cls: str | None, family: Callable[[str], set[str]]) -> bool:
     """Whether getattr on self, read in *reader_cls* (None: outside any class, such as a property factory), can
     reach a symbol of *target_cls*. Self is an instance, so only a method; in a class, only one of its family."""
@@ -1716,15 +1733,13 @@ def detect_dead_code(
         alive_reasons.setdefault(nid, reason)
     for nid, reason in _marker_decorator_roots(graph, symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
-    for nid, reason in override_roots(graph, symbol_by_id, repo_path).items():
+    # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks). Computed
+    # first: a class a plug-in claims is left to it by the override rule, but overrides keep their place as reasons.
+    framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
+    for nid, reason in override_roots(graph, symbol_by_id, repo_path, claimed).items():
         alive_reasons.setdefault(nid, reason)
-
-    # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks)
-    from pipeline.frameworks.stage import framework_alive_roots
-
-    for nid, reason in framework_alive_roots(graph, repo_path).items():
-        if nid in symbol_by_id:
-            alive_reasons.setdefault(nid, reason)
+    for nid, reason in framework_roots.items():
+        alive_reasons.setdefault(nid, reason)
 
     # 3a''. Exports (explicit re-exports, __all__) and, for libraries, the public API
     for nid, reason in _export_roots(graph, symbol_by_id).items():
