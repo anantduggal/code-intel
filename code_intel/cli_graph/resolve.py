@@ -5,7 +5,8 @@ Accepted forms, tried in order:
 - a full node id: ``code_intel/graph.py:KnowledgeGraph.add_node:Method``
 - ``file:line``: the innermost Function / Method / Class whose lines contain ``line`` (the file may be a path suffix)
 - a file path: ``code_intel/graph.py`` (or a unique suffix such as ``graph.py``)
-- a dotted name: ``KnowledgeGraph.add_node`` or ``module.func`` (matched against the qualified name)
+- a dotted name: ``KnowledgeGraph.add_node``, ``module.func`` or ``pkg.module.Class.method`` (matched against the
+  qualified name; the leading package may be left out)
 - a bare name: ``add_node``; case-insensitive if nothing matches exactly
 
 When a name matches several definitions, the best one wins if it is clearly best (the only non-test definition
@@ -90,13 +91,20 @@ def find_by_name(adapter: Any, name: str, kinds: list[str] | None = None) -> tup
             "OR ends_with(n.qualified_name, $dot) OR n.qualified_name = $q) " + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
             {"k": kinds, "colon": ":" + name, "dot": "." + name, "q": name},
         )
-        if not rows:
-            # module.func written with dots all the way: "code_intel.graph.KnowledgeGraph" -> "code_intel.graph:KnowledgeGraph"
-            head, _, tail = name.rpartition(".")
+        # Dots all the way: the graph stores "pkg.mod:Class.method", but people type "pkg.mod.Class.method", and
+        # nothing in the text says where the module ends. Try each split, rightmost first: "pkg.mod:func" is the
+        # first split tried (the common case), "pkg.mod:Class.method" the next. Matching ".<split>" as a suffix too
+        # lets the leading package be left out ("click.core.Context.invoke" for "src.click.core:Context.invoke").
+        # At most one query per dot, and the first split that matches wins.
+        parts = name.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            if rows:
+                break
+            split = ".".join(parts[:i]) + ":" + ".".join(parts[i:])
             rows = adapter.query(
-                "MATCH (n:CodeNode) WHERE n.kind IN $k AND ends_with(n.qualified_name, $q) " + _RETURN
-                + f" LIMIT {_CANDIDATE_LIMIT}",
-                {"k": kinds, "q": f"{head}:{tail}"},
+                "MATCH (n:CodeNode) WHERE n.kind IN $k AND (n.qualified_name = $q OR ends_with(n.qualified_name, $dq)) "
+                + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+                {"k": kinds, "q": split, "dq": "." + split},
             )
         if rows:
             return _rows_to_dicts(rows), "qualified"

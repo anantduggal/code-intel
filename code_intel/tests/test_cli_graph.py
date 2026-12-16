@@ -178,3 +178,21 @@ def test_diff_impact_bad_ref_is_a_clean_error(shop):
 def test_missing_graph_is_a_clean_error(tmp_path):
     res = CliRunner().invoke(cli, ["where", "x", "--db", str(tmp_path / "none.db")])
     assert res.exit_code == 1 and "code-intel build" in res.output
+
+
+def test_a_fully_dotted_method_path_resolves(tmp_path):
+    """`pkg.mod.Class.method` is stored as `pkg.mod:Class.method`; the split point is found, the package may be left out."""
+    from code_intel.cli_graph.resolve import resolve
+    from code_intel.db import KuzuAdapter
+    from code_intel.tests.graph_fixture import build_python_graph, write_repo
+
+    files = {"src/shop/__init__.py": "", "src/shop/cart.py": "class Cart:\n    def add_item(self, x):\n        return x\n"}
+    root = write_repo(tmp_path / "repo", files)
+    a = KuzuAdapter(tmp_path / "g.db")
+    a.init_db()
+    a.drop_and_recreate()
+    a.bulk_load(build_python_graph(root, files))
+    want = "src/shop/cart.py:Cart.add_item:Method"
+    for typed in ("Cart.add_item", "src.shop.cart.Cart.add_item", "shop.cart.Cart.add_item"):
+        assert resolve(a, typed).node_id == want, typed
+    assert resolve(a, "src.shop.cart.Cart").node_id == "src/shop/cart.py:Cart:Class"
