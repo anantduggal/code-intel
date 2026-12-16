@@ -15,6 +15,8 @@ from eval.dead.polyglot.deletion import Checks, grade
         ("ui.tsx", "/* π */ export const Cart = () => <div/>;\nconst value = 1", 1, "Cart", "/* π */ \nconst value = 1"),
         ("shop.ts", "@Injectable()\nexport class Shop {}\nexport const other = 2", 1, "Shop", "\nexport const other = 2"),
         ("shop.ts", "class Shop { @Get()\norder() {} }", 2, "order", "class Shop {  }"),
+        ("cart.go", "package shop\ntype Cart struct{}\n", 2, "Cart", "package shop\n\n"),
+        ("cart.go", "type (\nCart = View\nCost int\n)", 2, "Cart", "type (\n\nCost int\n)"),
         ("cart.go", "package shop\nfunc (c Cart) add() {}\nfunc keep() {}", 2, "add", "package shop\n\nfunc keep() {}"),
         ("Shop.java", "class Shop { void add() {}\nprivate void add(int n) {} }", 2, "add", "class Shop { void add() {}\n }"),
     ],
@@ -103,3 +105,26 @@ def test_cli_rejects_out_of_tree_claims() -> None:
     with pytest.raises(SystemExit) as error:
         main(["--repo", ".", "--compile", "compile", "--tests", "test", "../outer.ts:1:spare"])
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("source", "name", "expected"),
+    [
+        ("export default cart.total;\nuse(cart)", "default", "\nuse(cart)"),
+        ("export type Money = number;", "Money", ""),
+        ("export interface Cart {}", "Cart", ""),
+        ("export const { a, b, c } = cart", "a", "export const { b, c } = cart"),
+        ("export const { a, b, c } = cart", "b", "export const { a, c } = cart"),
+        ("export const { a, b, c } = cart", "c", "export const { a, b } = cart"),
+    ],
+)
+def test_typescript_export_reports_preserve_siblings(source: str, name: str, expected: str) -> None:
+    data = source.encode()
+    symbol = locate(Claim("entry.ts", 1, name), data)
+    assert symbol and symbol.public
+    assert (data[: symbol.start] + data[symbol.end :]).decode() == expected
+
+
+def test_dependent_bindings_cannot_be_removed_independently() -> None:
+    for pattern in ("{ a, ...rest }", "{ a, b = a }", "[a, b]"):
+        assert locate(Claim("entry.ts", 1, "a"), f"export const {pattern} = cart".encode()) is None

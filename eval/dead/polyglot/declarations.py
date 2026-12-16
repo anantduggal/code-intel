@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -26,6 +27,10 @@ _DECLARATIONS = frozenset(
         "method_declaration",
         "class_declaration",
         "abstract_class_declaration",
+        "type_alias_declaration",
+        "type_spec",
+        "type_alias",
+        "interface_declaration",
         "variable_declarator",
     }
 )
@@ -65,6 +70,14 @@ def _walk(root: Node):
         stack.extend(reversed(node.named_children))
 
 
+def _go_type_span(node: Node) -> tuple[int, int]:
+    # An ungrouped Go type needs the leading keyword removed too.
+    parent = node.parent
+    if parent and not any(c.type == "(" for c in parent.children):
+        return parent.start_byte, parent.end_byte
+    return node.start_byte, node.end_byte
+
+
 def _span(node: Node) -> tuple[int, int] | None:
     parent = node.parent
     if node.type == "variable_declarator":
@@ -72,6 +85,8 @@ def _span(node: Node) -> tuple[int, int] | None:
             return None  # Removing the statement would silently delete siblings.
         node = parent
         parent = node.parent
+    if node.type in {"type_spec", "type_alias"}:
+        return _go_type_span(node)
     if parent is not None and parent.type == "export_statement":
         node = parent
     start = node.start_byte
@@ -95,25 +110,51 @@ def _public(node: Node, suffix: str, name: str) -> bool:
     return parent is not None and parent.type == "export_statement"
 
 
+def _bindings(file: str, pattern: Node, public: bool) -> Iterator[Definition]:
+    """Remove one shorthand property and its separator. Rest and default bindings can depend on siblings."""
+    members = pattern.named_children
+    if len(members) < 2 or any(child.type != "shorthand_property_identifier_pattern" for child in members):
+        return
+    for index, member in enumerate(members):
+        start, end = member.start_byte, member.end_byte
+        if index + 1 < len(members):
+            end = members[index + 1].start_byte
+        else:
+            start = members[index - 1].end_byte
+        key = Claim(file, member.start_point.row + 1, (member.text or b"").decode())
+        yield Definition(key, start, end, public)
+
+
 def definitions(file: str, source: bytes) -> list[Definition]:
     """Index only independently removable declarations with an unambiguous name."""
     suffix = Path(file).suffix
     if suffix not in _GRAMMARS:
         return []
     root = Parser(_language(suffix)).parse(source).root_node
-    result = []
-    for node in _walk(root):
-        if node.type not in _DECLARATIONS or node.has_error:
-            continue
-        ident = node.child_by_field_name("name")
-        if ident is None or ident.type in {"object_pattern", "array_pattern"}:
-            continue
-        span = _span(node)
-        if span is not None:
-            name = source[ident.start_byte : ident.end_byte].decode()
-            key = Claim(file, ident.start_point.row + 1, name)
-            result.append(Definition(key, *span, _public(node, suffix, name)))
-    return result
+    return [item for node in _walk(root) if not node.has_error for item in _definitions_at(file, node, suffix)]
+
+
+def _default_expression(node: Node) -> bool:
+    return node.child_by_field_name("value") is not None and any(c.type == "default" for c in node.children)
+
+
+def _definitions_at(file: str, node: Node, suffix: str) -> Iterator[Definition]:
+    if node.type == "export_statement":
+        if _default_expression(node):
+            key = Claim(file, node.start_point.row + 1, "default")
+            yield Definition(key, node.start_byte, node.end_byte, True)
+        return
+    if node.type not in _DECLARATIONS:
+        return
+    ident = node.child_by_field_name("name")
+    if ident is None or ident.type == "array_pattern":
+        return
+    name = (ident.text or b"").decode()
+    public = _public(node, suffix, name)
+    if ident.type == "object_pattern":
+        yield from _bindings(file, ident, public)
+    elif span := _span(node):
+        yield Definition(Claim(file, ident.start_point.row + 1, name), *span, public)
 
 
 def locate(claim: Claim, source: bytes) -> Definition | None:
