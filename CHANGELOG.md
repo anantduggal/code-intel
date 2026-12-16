@@ -84,6 +84,11 @@
   answer: a symbol's blast radius (`impact`), the dead code, and what a diff changes and may break
   (`diff_impact`; uncommitted work by default, or a ref such as `main...HEAD`). It reads the graph through the
   server's read-only bridge and fetches nothing from third parties (the Graph explorer page, `docs/explorer.md`).
+- **`code-intel companions`: files that may need to change with yours.** It reads the staged paths, or the paths
+  given, and suggests up to three files (1-20 with `--limit`) that changed together with them in the last 500
+  first-parent commits, or share their name. Each shared change comes with the commit to inspect. It needs only
+  local git, no graph build, and the suggestions are hints (the Companion files page, `docs/companions.md`, and
+  decision 0105).
 
 ## v2 — Cross-stack intelligence
 

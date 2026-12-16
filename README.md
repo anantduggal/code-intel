@@ -47,6 +47,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **Code review:** `code-intel review main...HEAD` builds the graph of both sides of a diff and reports broken calls,
   removed-but-used symbols, API breaks, override drift, logic flips and new dead code, each with `path:line`
   evidence. The same findings appear in the pull-request comment ([Code review](docs/review.md)).
+- **Companion files:** before you commit, `code-intel companions` lists up to three tracked files that often change
+  with your staged paths or have similar filenames, each shared change with the commit to inspect. Pass paths to ask
+  before staging. It needs only local git, no graph ([Companion files](docs/companions.md)).
 - **See it:** `code-intel explore` opens a 3D map of the graph in the browser. You can drill into a community, search
   a name, and overlay a symbol's blast radius, the dead code, or what a diff changes and may break: your uncommitted
   work, or any ref such as `main...HEAD` ([Graph explorer](docs/explorer.md)).
@@ -54,8 +57,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   are not in the code. No API key, and no network at build or query time:
   `pip install 'fastembed>=0.10,<0.11' && code-intel models pull`. On click, concept recall@10 goes from 0.800 to
   1.000 (`eval/retrieval/run.py`; [Local embeddings](docs/local-embeddings.md)).
-- **Frameworks:** plug-ins for FastAPI, Flask, Django, Celery, Click/Typer, pytest, Temporal, Ray, Alembic and more
-  turn each route into an `Endpoint` node linked to its handler, and mark the code a framework calls for you
+- **Frameworks:** plug-ins for FastAPI, Flask, Django, Celery, Click/Typer, pytest, Temporal, Ray, Alembic and more,
+  and for Express-style routers, NestJS and Next.js in a `--frontend` repository, turn each route into an `Endpoint`
+  node linked to its handler, and mark the code a framework calls for you
   (handlers, models, commands, tasks, fixtures) as alive, so it is not reported dead
   ([Frameworks](docs/frameworks.md)).
 - **Fresh:** `--incremental` rebuilds only what changed; `code-intel check` validates graph invariants.
