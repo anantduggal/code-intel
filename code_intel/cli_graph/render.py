@@ -159,22 +159,39 @@ def render_where(out: Out, d: dict[str, Any]) -> None:
     )
 
 
+#: The tiers ``code-intel dead`` lists: (title, key in the data, row style). Unreachable: only dead code refers to
+#: these, so they are deleted together with it (docs/decisions/0072-dead-code-tiers.md).
+DEAD_TIERS = (("Confirmed dead", "confirmed", "red"), ("Unreachable (only dead code refers to these)", "unreachable", "yellow"))
+
+
 def render_dead(out: Out, d: dict[str, Any], limit: int, show_possibly: bool) -> None:
+    """``code-intel dead``: the counts, then each tier's symbols grouped by file, cut at *limit* per tier."""
     c = d["counts"]
     scope = f" under {d['path']}" if d["path"] else ""
-    out.markup(f"[bold]Dead code{scope}:[/] {c['confirmed']} confirmed, {c['possibly']} possibly dead")
+    unreachable = f", {c['unreachable']} unreachable" if c["unreachable"] else ""
+    out.markup(f"[bold]Dead code{scope}:[/] {c['confirmed']} confirmed{unreachable}, {c['possibly']} possibly dead")
     out.line()
-    shown = d["confirmed"][:limit]
-    out.table(f"Confirmed dead ({c['confirmed']})", ["symbol", "kind", "where", "why"],
-              [[label(r), r["kind"], loc(r), r.get("dead_evidence") or r.get("dead_reason") or ""] for r in shown],
-              styles=["red"] * len(shown), more=c["confirmed"] - len(shown))
-    if show_possibly:
+    for title, key, style in DEAD_TIERS:
+        if key == "confirmed" or c[key]:
+            shown = d[key][:limit]
+            out.table(f"{title} ({c[key]})", ["symbol", "kind", "where", "why"], [_dead_row(r) for r in shown],
+                      styles=[style] * len(shown), more=c[key] - len(shown))
+    _render_possibly(out, d, limit, show_possibly)
+
+
+def _render_possibly(out: Out, d: dict[str, Any], limit: int, show: bool) -> None:
+    count = d["counts"]["possibly"]
+    if show:
         shown = d["possibly"][:limit]
-        out.table(f"Possibly dead ({c['possibly']})", ["symbol", "kind", "where", "status", "why"],
+        out.table(f"Possibly dead ({count})", ["symbol", "kind", "where", "status", "why"],
                   [[label(r), r["kind"], loc(r), r["status"], r.get("dead_detail") or r.get("dead_reason") or ""]
-                   for r in shown], more=c["possibly"] - len(shown))
-    elif c["possibly"]:
-        out.line(f"{c['possibly']} possibly-dead symbols hidden (--possibly to list them).", style="dim")
+                   for r in shown], more=count - len(shown))
+    elif count:
+        out.line(f"{count} possibly-dead symbols hidden (--possibly to list them).", style="dim")
+
+
+def _dead_row(r: dict[str, Any]) -> list[Any]:
+    return [label(r), r["kind"], loc(r), r.get("dead_evidence") or r.get("dead_reason") or ""]
 
 
 def render_report(out: Out, r: dict[str, Any], limit: int) -> None:

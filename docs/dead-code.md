@@ -1,11 +1,16 @@
 # Dead code
 
 `dead_code` (MCP, opt-in: `CODE_INTEL_TOOLS=core,dead_code`) and `code-intel dead` (CLI) answer one question: **what
-can I delete, and why is it safe?** Both read one data core, and so does the PR comment's "dead code this diff adds".
+can I delete, and why is it safe?** Both read one data core. The PR comment flags the changed symbols that the graph
+marks dead.
 
 ## What it lists
-The default call lists the **confirmed-dead** symbols. They are grouped by file, with the densest files first. Each
-symbol comes with its line, its kind and the evidence for the verdict:
+The default call lists two tiers ([ADR 0072](decisions/0072-dead-code-tiers.md)):
+- **Confirmed dead:** nothing refers to the symbol, so it can be deleted on its own.
+- **Unreachable:** only dead code refers to it, so it goes together with that code.
+
+Each tier is grouped by file, with the densest files first. Each symbol comes with its line, its kind and the evidence
+for the verdict:
 
 ```text
 # Dead code (path `src/click/`): 3 confirmed in 1 files
@@ -22,10 +27,30 @@ A symbol is confirmed dead only when every gate came back empty:
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
 
-A symbol whose only callers are themselves dead is "transitively dead", and its evidence names those callers. When
-a name read was found but did not count, the evidence says why: "its class SegmentSuite is dead, so it cannot run",
-or "its name is read only inside dead code (render_legacy at shop/legacy.py:6)". For a language whose name reads are
-not collected yet, it says so instead of claiming zero reads.
+A symbol is **unreachable** when no live code reaches it but dead code refers to it, and its evidence names that
+code. Three cases:
+- its callers are all dead ("transitively dead");
+- it sits in a dead cycle;
+- its name is read only where it cannot run: "its name is read only inside dead code (render_legacy at
+  shop/legacy.py:6)", or "its class SegmentSuite is dead, so it cannot run (its name is read at ...)".
+
+Deleted alone, an unreachable symbol would leave a dangling name in that code. Delete the confirmed tier first, and
+the next run lists what the deletion orphaned. For a language whose name reads are not collected yet, the evidence
+says so instead of claiming zero reads.
+
+**Unused imports** (Python) are listed with kind `Import`. An import is unused when both hold:
+- the file never reads the name it binds;
+- no other module takes the name from this file: `from shop.cart import Money` is a re-export, and so is a `*` import
+  of the file, or `import shop.cart` followed by `cart.Money`.
+
+Not listed:
+- imports marked `# noqa` or `# noqa: F401`;
+- `try` / `except ImportError` availability probes;
+- `x as x` re-exports;
+- `__future__` imports;
+- imports in a package `__init__`, which re-exports for importers outside the repository.
+
+A function's own unused import is listed even when the module imports the same name and reads it elsewhere.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
 have a single low-confidence caller, or that are deprecated. `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
@@ -43,7 +68,7 @@ in module-level and class-level code always count, because that code runs at imp
 |---|---|---|
 | `path` | `PATH` | file or folder prefix |
 | `language` | `--language` | `python`, `typescript`, `javascript`, `go`, `rust`, `java` |
-| `kind` | `--kind` | `function`, `method`, `class`, `constant` |
+| `kind` | `--kind` | `function`, `method`, `class`, `constant`, `import` |
 | `limit` | `--limit` | most symbols listed (default 30 in MCP); the rest are counted |
 | `include_tests` | `--tests` | also list dead symbols in test files |
 | `scope` | — | **deprecated** alias: `be` = python, `fe` = typescript/javascript |
@@ -61,7 +86,11 @@ Some live code is reached by no call and no plain read of its name. code-intel k
 - handlers a framework calls (routes, hooks, tasks, Django conventions): see [frameworks](frameworks.md). Dead code
   adds pluggy markers bound to any name (`impl = pluggy.HookimplMarker("shop")`, then `@impl`);
 - methods reached by `getattr` with a literal prefix: `getattr(self, "_handle_" + kind)` keeps the `_handle_*`
-  methods of that class, its bases and its subclasses; on any other object, every `_handle_*`.
+  methods of that class, its bases and its subclasses; on any other object, every `_handle_*`;
+- methods that override a base class defined outside the repository, because the base's own code calls them
+  (`forward` of a torch `nn.Module` subclass, `handle_error` of an `HTTPServer` subclass). A stdlib or builtin base
+  is read from the interpreter, so only real overrides count. A third-party base cannot be listed where the graph is
+  built, so every method of a class built on one stays alive, with the base named in the reason.
 
 Anything else (plug-ins loaded by path, third-party hook decorators, names used from templates) can be declared in
 `.code-intel.toml`:

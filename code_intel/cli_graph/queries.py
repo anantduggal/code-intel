@@ -157,8 +157,9 @@ def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False
     data = dead_code_data(adapter, path, language=language, kind=kind, include_tests=include_tests)
     keep = ("id", "name", "kind", "file_path", "start_line", "dead_reason", "dead_detail", "dead_evidence")
     return {"path": data["path"], "confirmed": [{k: s.get(k) for k in keep} for s in data["confirmed"]],
+            "unreachable": [{k: s.get(k) for k in keep} for s in data["unreachable"]],
             "possibly": [{**{k: s.get(k) for k in keep}, "status": s["status"]} for s in data["possibly"]],
-            "counts": {"confirmed": data["counts"]["confirmed"], "possibly": data["counts"]["possibly"]}}
+            "counts": {k: data["counts"][k] for k in ("confirmed", "unreachable", "possibly")}}
 
 
 def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, Any]]:

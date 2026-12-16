@@ -29,7 +29,9 @@ from pathlib import Path
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.overrides import override_roots
 from pipeline.references import MAX_LINES_PER_NAME
+from pipeline.unused_imports import mark_dead_imports
 
 logger = logging.getLogger(__name__)
 
@@ -629,9 +631,10 @@ def _name_read_demotions(
     symbol_by_id: dict[str, Node],
     dead_candidates: set[str],
     callers_of: dict[str, set[str]],
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Dead candidates whose bare name is read outside their own definition -> reason, and for every candidate that
-    stays dead, what the name-read check found (its evidence must say why reads did not count, not "0 reads").
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """Dead candidates whose bare name is read outside their own definition -> reason; for every candidate that
+    stays dead, what the name-read check found (its evidence must say why reads did not count, not "0 reads"); and
+    the candidates that stay dead although their name is read outside them (only dead code refers to them).
 
     Uses the ``name_reads`` that pipeline/references.py stores on File nodes (no-op
     without them). A dead ``foo`` stays confirmed only if no ``foo`` / ``x.foo`` /
@@ -653,7 +656,7 @@ def _name_read_demotions(
                     capped.add((node.file_path, name))
     not_collected = "name reads not collected for this language"
     if not reads:
-        return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}
+        return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set()
 
     # A read inside dead code keeps nothing alive. The read is charged to its innermost enclosing function, method or
     # class, and that reader is dead when it is a dead candidate, or a method of a dead class: nothing can run a
@@ -758,26 +761,44 @@ def _name_read_demotions(
                 demoted[nid] = f"reached from kept-alive {symbol_by_id[via].name}"
                 changed = True
     notes: dict[str, str] = {}
+    referenced: set[str] = set()  # stays dead, yet its name is read outside it: something refers to it
     for nid in dead_candidates - demoted.keys():
         node = symbol_by_id[nid]
         cls = class_of.get(nid)
-        if cls is not None and is_dead(cls):
-            notes[nid] = f"its class {symbol_by_id[cls].name} is dead, so it cannot run"
-            continue
+        dead_class = f"its class {symbol_by_id[cls].name} is dead, so it cannot run" if cls and is_dead(cls) else ""
         if node.file_path not in files_with_reads:
-            notes[nid] = not_collected
+            notes[nid] = dead_class or not_collected
             continue
-        start, end = node.start_line or 0, node.end_line or node.start_line or 0
-        bare = node.name.rsplit(".", 1)[-1]
-        others = [(f, ln) for f, ln, _ in sites(nid, bare) if not (f == node.file_path and start <= ln <= end)]
+        others = _reads_outside(node, sites(nid, node.name.rsplit(".", 1)[-1]))
         if others:
-            f, ln = others[0]
-            reader = owner[(f, ln)]
-            where = f"{symbol_by_id[reader].name} at {f}:{ln}" if reader else f"{f}:{ln}"
-            more = f" and {len(others) - 1} more" if len(others) > 1 else ""
-            notes[nid] = f"its name is read only inside dead code ({where}{more})"
+            referenced.add(nid)
+        note = _read_note(dead_class, others, owner, symbol_by_id)
+        if note:
+            notes[nid] = note
     logger.info("Name-read rule: %d dead symbols kept alive by a read of their name", len(demoted))
-    return demoted, notes
+    return demoted, notes, referenced
+
+
+def _reads_outside(node: Node, sites: list[tuple[str, int, str]]) -> list[tuple[str, int]]:
+    """The (file, line) read sites of *node*'s name outside its own definition."""
+    start, end = node.start_line or 0, node.end_line or node.start_line or 0
+    return [(f, ln) for f, ln, _ in sites if not (f == node.file_path and start <= ln <= end)]
+
+
+def _read_note(
+    dead_class: str, others: list[tuple[str, int]], owner: dict[tuple[str, int], str | None], symbol_by_id: dict[str, Node]
+) -> str:
+    """What the name-read check found for a symbol that stays dead: why its class cannot run, and where (in code
+    that cannot run) its name is read; "" when there is nothing to say."""
+    if not others:
+        return dead_class
+    f, ln = others[0]
+    reader = owner[(f, ln)]
+    where = f"{symbol_by_id[reader].name} at {f}:{ln}" if reader else f"{f}:{ln}"
+    more = f" and {len(others) - 1} more" if len(others) > 1 else ""
+    if dead_class:
+        return f"{dead_class} (its name is read at {where}{more})"
+    return f"its name is read only inside dead code ({where}{more})"
 
 
 def _detect_suspected(
@@ -918,6 +939,21 @@ def _detect_deprecated(
 # ---------------------------------------------------------------------------
 # Evidence for a dead verdict
 # ---------------------------------------------------------------------------
+
+
+def _dead_kind(called: bool, in_dead_cycle: bool, read_in_dead_code: bool) -> tuple[str, str]:
+    """(dead_reason, dead_detail) of a dead symbol. "confirmed": nothing refers to it, so it can be deleted on its
+    own. "orphaned_chain": only dead code refers to it (calls it, or reads its name), so it goes with that code.
+
+    Why the split (docs/decisions/0072-dead-code-tiers.md): a reference from dead code is still a reference. A
+    reader who deletes a chain member alone leaves a dangling name in the code that refers to it; on a labelled
+    benchmark's DEV repositories, 104 of 106 such symbols were judged alive by labelers who search for the name.
+    """
+    if called:
+        return ("dead cycle: SCC with no external callers" if in_dead_cycle else "transitively dead: all callers dead"), "orphaned_chain"
+    if read_in_dead_code:
+        return "zero callers; only dead code refers to it", "orphaned_chain"
+    return "zero callers, no alive classification", "confirmed"
 
 
 def _dead_evidence(
@@ -1672,6 +1708,8 @@ def detect_dead_code(
         alive_reasons.setdefault(nid, reason)
     for nid, reason in _marker_decorator_roots(graph, symbol_by_id, repo_path).items():
         alive_reasons.setdefault(nid, reason)
+    for nid, reason in override_roots(graph, symbol_by_id).items():
+        alive_reasons.setdefault(nid, reason)
 
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks)
     from pipeline.frameworks.stage import framework_alive_roots
@@ -1714,7 +1752,7 @@ def detect_dead_code(
     # call the resolver missed), not evidence of death. On click 8.1.8 the old "possibly dead" tier listed 51
     # such symbols and nearly all were alive (convert/_clamp overrides, Config, the Windows console classes).
     # The read is kept as ``dead_gap`` so the gaps can be reported to the call-graph owners and counted.
-    name_read_gaps, read_notes = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
+    name_read_gaps, read_notes, read_in_dead = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
     dead_candidates -= name_read_gaps.keys()
 
     # 6. Suspected detection
@@ -1744,15 +1782,9 @@ def detect_dead_code(
             node.metadata["dead_confidence"] = 1.0
             # Determine specific reason and dead_detail
             callers = callers_of.get(nid, set())
-            if not callers:
-                node.metadata["dead_reason"] = "zero callers, no alive classification"
-                node.metadata["dead_detail"] = "confirmed"
-            elif nid in scc_dead:
-                node.metadata["dead_reason"] = "dead cycle: SCC with no external callers"
-                node.metadata["dead_detail"] = "orphaned_chain"
-            else:
-                node.metadata["dead_reason"] = "transitively dead: all callers dead"
-                node.metadata["dead_detail"] = "orphaned_chain"
+            node.metadata["dead_reason"], node.metadata["dead_detail"] = _dead_kind(
+                bool(callers), nid in scc_dead, nid in read_in_dead
+            )
             node.metadata["dead_evidence"] = _dead_evidence(
                 node, callers, symbol_by_id, nid in scc_dead, read_notes.get(nid)
             )
@@ -1819,6 +1851,10 @@ def detect_dead_code(
         len(dead_files),
         len(dead_dirs),
     )
+
+    # 9b. Imports nothing reads (Python): what the parser found unread, minus re-exports and kept-on-purpose imports
+    dead_import_count = mark_dead_imports(graph)
+    logger.info("%d dead imports", dead_import_count)
 
     # 10. Build report list (DEAD-009)
     reports: list[DeadCodeReport] = []
