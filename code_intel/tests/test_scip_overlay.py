@@ -665,3 +665,109 @@ def test_registering_twice_adds_the_option_once() -> None:
 
     register(cli)
     assert [p.name for p in cli.commands["build"].params].count("scip_indexes") == 1
+
+
+# -- a language whose indexer's nesting does not give the graph's names: the row's `local_name` --------------------
+RS = "rust-analyzer cargo shop 0.1.0 cart/"
+RSRC = textwrap.dedent("""\
+    fn helper() {
+    }
+    fn run() {
+        helper();
+    }
+    fn fmt() {
+    }
+    impl Listener {
+        fn run(&self) {
+            helper();
+        }
+        fn path(&self) {
+            helper();
+        }
+    }
+    impl fmt::Display for Listener {
+        fn fmt(&self) {
+            helper();
+        }
+    }
+    impl Colorable for Listener {
+        fn path(&self) {
+            helper();
+        }
+    }
+""")
+# what a Rust row's hook answers: the self type and trait are in the descriptor. The index was made without the
+# crate that defines Colorable, so that impl's `path` has the inherent method's symbol
+RUST_NAMES = {
+    RS + "impl#[Listener]run().": "Listener.run",
+    RS + "impl#[Listener]path().": "Listener.path",
+    RS + "impl#[Listener][Display]fmt().": "<Listener as Display>.fmt",  # the plug-in wrote `fmt.Display`
+}
+
+
+@pytest.fixture
+def named_by_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Overlaid:
+    """The file above, a `.shop` row whose hook answers from RUST_NAMES (None for the free functions), overlaid."""
+    from dataclasses import replace
+
+    from code_intel.scip import overlay
+
+    row = replace(overlay._OTHER, covers=(".shop",), local_name=lambda symbol, path: RUST_NAMES.get(symbol))
+    monkeypatch.setitem(overlay._LANGUAGES, ".shop", row)
+    p = "cart.shop"
+
+    def method(local: str, name: str, start: int) -> Node:
+        return Node(f"{p}:{local}:Method", name, NodeKind.METHOD, p, start, start + 2)
+
+    nodes = [
+        Node(f"{p}:helper:Function", "helper", NodeKind.FUNCTION, p, 1, 2),
+        Node(f"{p}:run:Function", "run", NodeKind.FUNCTION, p, 3, 5),
+        Node(f"{p}:fmt:Function", "fmt", NodeKind.FUNCTION, p, 6, 7),
+        method("Listener.run", "run", 9),
+        method("Listener.path", "path", 12),
+        method("<Listener as fmt.Display>.fmt", "fmt", 17),
+        method("<Listener as Colorable>.path", "path", 22),
+    ]
+    g = _hand_graph(tmp_path, p, RSRC, nodes, [])
+    defs = [
+        (0, "helper", "helper().", 1),
+        (2, "run", "run().", 4),
+        (5, "fmt", "fmt().", 6),
+        (8, "run", "impl#[Listener]run().", 10),
+        (11, "path", "impl#[Listener]path().", 13),
+        (16, "fmt", "impl#[Listener][Display]fmt().", 18),
+        (21, "path", "impl#[Listener]path().", 23),
+    ]
+    occs = [_hand_occ(RSRC, line, word, RS + sym, end=end) for line, word, sym, end in defs]
+    occs += [_hand_occ(RSRC, line, "helper", RS + "helper().") for line in (3, 9, 12, 17, 22)]
+    return _overlay(g, ScipIndex("rust-analyzer", "0", "", [Document(p, "rust", occs)]), tmp_path)
+
+
+def _callers_of_helper(overlaid: _Overlaid) -> set[str]:
+    return {s.split(":")[1] for (s, t), e in overlaid.after.items() if t.endswith(":helper:Function") and e.metadata["via"] == "scip"}
+
+
+def test_a_hooks_name_places_a_definition_the_nesting_would_misname(named_by_hook: _Overlaid) -> None:
+    """`impl#[Listener]run().` nests in nothing the index defines, so its nesting name is the free function's `run`."""
+    assert "Listener.run" in _callers_of_helper(named_by_hook)
+
+
+def test_after_a_hooks_name_misses_the_span_decides_never_the_nesting(named_by_hook: _Overlaid) -> None:
+    """The plug-in spells the trait `fmt.Display`: the bare nesting name `fmt` would reach the free `fn fmt`."""
+    assert "<Listener as fmt.Display>.fmt" in _callers_of_helper(named_by_hook)
+
+
+def test_a_hooks_name_counts_only_where_its_node_spans_the_definition(named_by_hook: _Overlaid) -> None:
+    """The trait impl's `path` has the inherent method's symbol: its hook name finds `Listener.path`, whose span does
+    not hold it, so the span decides."""
+    assert {"Listener.path", "<Listener as Colorable>.path"} <= _callers_of_helper(named_by_hook)
+
+
+def test_where_the_hook_has_no_answer_the_nesting_names_the_definition(named_by_hook: _Overlaid) -> None:
+    assert _callers_of_helper(named_by_hook) == {
+        "run",
+        "Listener.run",
+        "Listener.path",
+        "<Listener as fmt.Display>.fmt",
+        "<Listener as Colorable>.path",
+    }

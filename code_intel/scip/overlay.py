@@ -42,7 +42,7 @@ from __future__ import annotations
 import re
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -135,6 +135,10 @@ class _Language:
     # in a constant's initializer belongs to the constant, and one in an interface or enum body to that type. Python
     # has Constant nodes too, but its calls at module level belong to the file
     extra_callers: tuple[NodeKind, ...] = ()
+    # the graph's local name for an index symbol, from the symbol and its document's path, where the way definitions
+    # nest cannot give it: rust-analyzer's `impl#[Listener]run().` is the plug-in's `Listener.run`, and an impl block
+    # has no definition of its own. None (and a None answer): the name comes from the nesting
+    local_name: Callable[[str, str], str | None] | None = None
 
 
 _PYTHON = _Language(covers=(".py",), decorators_call=True, names_rebind=True)
@@ -324,6 +328,7 @@ class _GraphSymbols:
     by_name: dict[tuple[str, str], list[_Span]] = field(default_factory=lambda: defaultdict(list))
     by_qualified_name: dict[tuple[str, str], str] = field(default_factory=dict)  # node ids are path:qualname:Kind
     constructors: set[str] = field(default_factory=set)
+    span_of: dict[str, _Span] = field(default_factory=dict)
 
     @classmethod
     def of(cls, graph: KnowledgeGraph) -> _GraphSymbols:
@@ -348,6 +353,7 @@ class _GraphSymbols:
             return
         span = _Span(n.start_line, n.end_line, n.end_line - n.start_line, n.id)
         self.spans[n.file_path].append(span)
+        self.span_of[n.id] = span
         if is_symbol:
             self.by_name[(n.file_path, n.name)].append(span)
 
@@ -363,14 +369,27 @@ class _GraphSymbols:
         ``Cart.constructor``, by qualified name."""
         constructors = _language(path).constructors
         by_position = constructors is not None and constructors.graph_name is None and constructors.is_constructor(occ.symbol)
-        if occ.enclosing and not by_position:
-            node = self.by_qualified_name.get((path, qualified_name))
+        if not by_position:
+            node = self._named(path, occ, qualified_name)
             if node is not None:
                 return node
         candidates = self.by_name.get((path, _defined_name(occ.symbol, constructors)), [])
         if by_position:
             candidates = [s for s in candidates if s.node in self.constructors]
         return _innermost(candidates, occ.line + 1)
+
+    def _named(self, path: str, occ: Occurrence, qualified_name: str) -> str | None:
+        """The node of the name the language's ``local_name`` gives, if its span holds the definition's line: a name
+        alone cannot tell an inherent method from a same-named trait method that an index made without the trait's
+        crate writes alike. Else, when the hook has no answer, the node of the qualified name the nesting gives.
+        Never both: after a hook's name misses, the nesting's bare ``fmt`` would reach a free ``fn fmt``."""
+        hook = _language(path).local_name
+        named = hook(occ.symbol, path) if hook is not None else None
+        if named is None:
+            return self.by_qualified_name.get((path, qualified_name)) if occ.enclosing else None
+        node = self.by_qualified_name.get((path, named))
+        span = self.span_of.get(node) if node is not None else None
+        return node if span is not None and span.start <= occ.line + 1 <= span.end else None
 
 
 def _defined_name(symbol: str, constructors: _Constructors | None) -> str:
