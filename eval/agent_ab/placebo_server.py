@@ -68,9 +68,21 @@ async def _serve(specs: Path) -> None:
     async def list_tools() -> list[types.Tool]:
         return tools
 
+    by_name = {t.name: t for t in tools}
+
     @server.call_tool()
-    async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
-        return [types.TextContent(type="text", text=EMPTY_REPLIES.get(name, DEFAULT_REPLY))]
+    async def call_tool(name: str, arguments: dict):
+        text = EMPTY_REPLIES.get(name, DEFAULT_REPLY)
+        content = [types.TextContent(type="text", text=text)]
+        schema = getattr(by_name.get(name), "outputSchema", None)
+        if not schema:
+            return content
+        # A tool with an outputSchema must return structured content, or the SDK turns the reply into an error
+        # ("outputSchema defined but no structured output returned"). The real server (FastMCP) wraps a str
+        # return as {"result": text}: answer in that shape, so a placebo call reads like an empty real answer.
+        props = schema.get("properties") or {}
+        structured = {k: text for k, v in props.items() if v.get("type") == "string"} or {"result": text}
+        return content, structured
 
     async with stdio_server() as (r, w):
         await server.run(r, w, server.create_initialization_options())

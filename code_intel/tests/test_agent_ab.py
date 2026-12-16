@@ -312,3 +312,34 @@ def test_parse_stream_counts_errors_of_code_intel_calls_only():
     ]
     p = run.parse_stream(lines)
     assert p["tool_errors"] == 2 and p["ci_errors"] == 1
+
+
+def test_placebo_replies_validate_against_output_schema(tmp_path):
+    """A placebo tool copied with the real tool's outputSchema must still answer without an error (sanity1 found
+    every placebo call failing with 'outputSchema defined but no structured output returned')."""
+    import asyncio
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    out_schema = {"properties": {"result": {"title": "Result", "type": "string"}}, "required": ["result"],
+                  "title": "contextOutput", "type": "object"}
+    specs = tmp_path / "specs.json"
+    specs.write_text(json.dumps({"server_name": "code-intel", "tools": [
+        {"name": "context", "description": "d", "inputSchema": {"type": "object", "properties": {}},
+         "outputSchema": out_schema},
+        {"name": "plain", "description": "d", "inputSchema": {"type": "object", "properties": {}}}]}))
+
+    async def go():
+        params = StdioServerParameters(command=sys.executable, args=[str(AB / "placebo_server.py"), "--specs",
+                                                                     str(specs)])
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                return await s.call_tool("context", {}), await s.call_tool("plain", {})
+
+    with_schema, plain = asyncio.run(go())
+    assert not with_schema.isError, with_schema.content
+    assert with_schema.content[0].text == "Symbol not found in the graph."
+    assert with_schema.structuredContent == {"result": "Symbol not found in the graph."}
+    assert not plain.isError and plain.content[0].text == "No results." and plain.structuredContent is None
