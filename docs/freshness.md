@@ -48,6 +48,7 @@ code-intel status [--repo .] [--db .code-intel/graph.db] [--json] [--max-lag SEC
 - how many commits behind it is, and how long the oldest commit missing from the graph has waited;
 - the Layer-2 state (`complete` or `pending`);
 - whether a build is running;
-- the p50/p95 time from commit to queryable graph, and of build time, over the last 20 updates.
+- the p50/p95 time from commit to queryable graph, and of build time, over the last 20 updates. The first build of
+  a state directory is not an update: its lag is the age of the checkout, so it is logged but not counted.
 
 Exit codes: **1** when there is no graph, and **4** with `--max-lag` when the graph is behind for longer than that. CI jobs and monitors can enforce the SLO with them.

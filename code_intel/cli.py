@@ -755,6 +755,7 @@ def build(
         current = store.current()
         click.echo(f"Graph is current (revision {current.rev if current else 'legacy'}); nothing to build")
         return
+    bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock():
             # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
@@ -770,7 +771,7 @@ def build(
                 store.discard(staging)
                 raise
             record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
-                          incremental=bool(went_incremental))  # freshness SLO: commit -> queryable
+                          incremental=bool(went_incremental), update=not bootstrap)  # SLO: commit -> queryable
             store.gc()
     except BuildLocked as exc:
         click.echo(f"Error: {exc}; try again when it finishes.", err=True)

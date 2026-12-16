@@ -46,9 +46,10 @@ def test_status_tracks_revision_head_lag_and_updates(tmp_path: Path) -> None:
     cur = RevisionStore(state).current()
     assert s["revision"] == cur.rev and s["graph_sha"] == s["head"] == cur.sha
     assert s["commits_behind"] == 0 and s["lag_s"] == 0 and s["layer2"] == "complete" and s["building"] is False
-    last = s["updates"]["last"]
-    assert s["updates"]["count"] == 1 and last["rev"] == cur.rev and last["incremental"] is False
-    assert last["build_s"] > 0 and last["lag_s"] >= 0  # commit → queryable
+    # The first build is a bootstrap: its lag is the checkout's age, so it is logged but is not an update.
+    assert s["updates"]["count"] == 0 and s["updates"]["last"] is None
+    (boot,) = fs.read_updates(state)
+    assert boot["rev"] == cur.rev and boot["update"] is False and boot["incremental"] is False and boot["build_s"] > 0
 
     repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
     repo.commit("one")
@@ -64,7 +65,10 @@ def test_status_tracks_revision_head_lag_and_updates(tmp_path: Path) -> None:
     res = _cli("build", "--repo", str(repo.path), "--db", str(db), "--incremental")
     assert res.exit_code == 0, res.output
     s = fs.freshness_status(repo.path, state)
-    assert s["commits_behind"] == 0 and s["updates"]["count"] == 2 and s["updates"]["last"]["incremental"] is True
+    last = s["updates"]["last"]
+    assert s["commits_behind"] == 0 and s["updates"]["count"] == 1 and last["incremental"] is True
+    assert last["update"] is True and last["build_s"] > 0 and last["lag_s"] >= 0  # commit → queryable
+    assert s["updates"]["lag_p50_s"] == last["lag_s"]  # the bootstrap's lag does not enter the percentiles
 
 
 def test_status_reports_pending_layer2_from_current(tmp_path: Path) -> None:
@@ -84,7 +88,7 @@ def test_status_command_text_json_and_slo_exit(tmp_path: Path) -> None:
 
     assert _cli("build", "--repo", str(repo.path), "--db", str(db)).exit_code == 0
     res = _cli("status", "--repo", str(repo.path), "--db", str(db))
-    assert res.exit_code == 0 and "up to date" in res.output and "commit → queryable" in res.output
+    assert res.exit_code == 0 and "up to date" in res.output and "none since the first build" in res.output
     res = _cli("status", "--repo", str(repo.path), "--db", str(db), "--json")
     assert res.exit_code == 0 and json.loads(res.output)["commits_behind"] == 0
 
@@ -94,6 +98,12 @@ def test_status_command_text_json_and_slo_exit(tmp_path: Path) -> None:
     assert res.exit_code == 0  # behind, but within the SLO
     res = _cli("status", "--repo", str(repo.path), "--db", str(db), "--max-lag", "0")
     assert res.exit_code == 4 and "SLO" in res.output
+
+
+def test_quantile_is_nearest_rank() -> None:
+    assert fs._quantile([559108.7, 3.6], 0.5) == 3.6  # p50 of two: the lower, not the larger
+    assert fs._quantile([float(v) for v in range(1, 21)], 0.95) == 19.0  # p95 of 20: the 19th, not the maximum
+    assert fs._quantile([5.0], 0.95) == 5.0 and fs._quantile([], 0.5) is None
 
 
 def test_update_records_are_trimmed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
