@@ -654,15 +654,53 @@ def _name_read_demotions(
         return min(inside)[1] if inside else None
 
     wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
-    prefix_keys = sorted(k for k in reads if k.endswith("*"))  # getattr(x, "do_" + cmd) is stored as "do_*"
+    # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
+    prefix_keys = sorted(k for k in reads if k.endswith("*"))
     owner = {(f, ln): enclosing(f, ln) for name in (wanted & reads.keys()) | set(prefix_keys) for f, ln in reads[name]}
 
-    def sites(bare: str) -> list[tuple[str, int, str]]:
-        """Reads that may reach *bare*: of the name itself, then of every getattr prefix it starts with."""
+    # getattr on self reaches the reader's class, its bases and its subclasses, not a same-prefix method of any class:
+    # unscoped, one `getattr(self, "_get_%s_permissions" % x)` kept 29 unrelated `_get_*` methods alive on Django
+    bases: dict[str, set[str]] = defaultdict(set)
+    subs: dict[str, set[str]] = defaultdict(set)
+    for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
+        if edge.source_id in symbol_by_id and edge.target_id in symbol_by_id:
+            bases[edge.source_id].add(edge.target_id)
+            subs[edge.target_id].add(edge.source_id)
+
+    def closure(start: str, step: dict[str, set[str]]) -> set[str]:
+        seen, todo = {start}, [start]
+        while todo:
+            for nxt in step.get(todo.pop(), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    todo.append(nxt)
+        return seen
+
+    family_cache: dict[str, set[str]] = {}
+
+    def family(cls: str) -> set[str]:
+        if cls not in family_cache:
+            family_cache[cls] = closure(cls, bases) | closure(cls, subs)
+        return family_cache[cls]
+
+    def reader_class(reader: str | None) -> str | None:
+        if reader is None:
+            return None
+        return reader if symbol_by_id[reader].kind == NodeKind.CLASS else class_of.get(reader)
+
+    def sites(nid: str, bare: str) -> list[tuple[str, int, str]]:
+        """Reads that may reach *nid*: of its name, then of every getattr prefix its name starts with."""
         out = [(f, ln, bare) for f, ln in sorted(reads.get(bare, ()))]
         for key in prefix_keys:
-            if bare.startswith(key[:-1]) and bare != key[:-1]:
-                out.extend((f, ln, key) for f, ln in sorted(reads[key]))
+            scoped = key.startswith("self.")
+            prefix = key[5:-1] if scoped else key[:-1]
+            if not bare.startswith(prefix) or bare == prefix:
+                continue
+            for f, ln in sorted(reads[key]):
+                cls = reader_class(owner[(f, ln)]) if scoped else None
+                if cls is not None and class_of.get(nid) not in family(cls):
+                    continue  # self-dispatch in a class reaches only that class's family
+                out.append((f, ln, key))
         return out
 
     demoted: dict[str, str] = {}
@@ -679,7 +717,7 @@ def _name_read_demotions(
             node = symbol_by_id[nid]
             bare = node.name.rsplit(".", 1)[-1]
             start, end = node.start_line or 0, node.end_line or node.start_line or 0
-            for file_path, line, key in sites(bare):
+            for file_path, line, key in sites(nid, bare):
                 if file_path == node.file_path and start <= line <= end:
                     continue
                 reader = owner[(file_path, line)]
@@ -688,7 +726,7 @@ def _name_read_demotions(
                 demoted[nid] = (
                     f"name '{bare}' is read at {file_path}:{line} (unresolved)"
                     if key == bare
-                    else f"names starting '{key[:-1]}' are looked up by getattr at {file_path}:{line}"
+                    else f"names starting '{key.removeprefix('self.')[:-1]}' are looked up by getattr at {file_path}:{line}"
                 )
                 changed = True
                 break
@@ -709,7 +747,7 @@ def _name_read_demotions(
             continue
         start, end = node.start_line or 0, node.end_line or node.start_line or 0
         bare = node.name.rsplit(".", 1)[-1]
-        others = [(f, ln) for f, ln, _ in sites(bare) if not (f == node.file_path and start <= ln <= end)]
+        others = [(f, ln) for f, ln, _ in sites(nid, bare) if not (f == node.file_path and start <= ln <= end)]
         if others:
             f, ln = others[0]
             reader = owner[(f, ln)]

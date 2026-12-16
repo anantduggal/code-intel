@@ -58,7 +58,8 @@ Some live code is reached by no call and no plain read of its name. code-intel k
 - functions registered by an in-repo decorator that stores what it decorates (`REGISTRY[name] = fn`,
   `HOOKS.append(fn)`);
 - names read inside f-string interpolations (`f"{PREFIX}-tag"`);
-- methods reached by `getattr` with a literal prefix (`getattr(self, "_handle_" + kind)` keeps every `_handle_*`).
+- methods reached by `getattr` with a literal prefix: `getattr(self, "_handle_" + kind)` keeps the `_handle_*`
+  methods of that class, its bases and its subclasses; on any other object, every `_handle_*`.
 
 Anything else (plug-ins loaded by path, third-party hook decorators, names used from templates) can be declared in
 `.code-intel.toml`:
