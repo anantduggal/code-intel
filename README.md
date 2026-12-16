@@ -330,11 +330,53 @@ export ANTHROPIC_API_KEY=sk-ant-...
 code-intel synthesize --db .code-intel/graph.db --recent
 ```
 
+### Generate module docs (no LLM)
+
+`code-intel docs` turns the graph into a Markdown docs tree for the indexed repo: an `index.md` (module map,
+entry points, most-called symbols, third-party imports, communities) and one page per module (folder of source
+files). Each page covers:
+- purpose (the package docstring);
+- files with their summaries;
+- entry points (routes, CLI commands) and public API;
+- key types and most-called functions;
+- a Mermaid call map, and calls in and out by module;
+- tests that reach the module, plus public callables no test reaches;
+- dead code with reasons, and change coupling;
+- owners and recent commits.
+
+Every line is copied from the code or computed from the graph, with `path:line` citations, and the output is
+deterministic, so a CI job regenerates it only when the code changed.
+
+```bash
+code-intel build --repo ../click --db ../click/.code-intel/graph.db
+code-intel docs --repo ../click --out /tmp/click-docs     # 13 pages in ~1 s
+```
+
+A `docs.json` next to the pages lists every fact they state. `eval/docs_facts.py` grades those facts against
+oracles that do not come from the graph:
+- cited lines against the source;
+- quoted docstrings via `ast`;
+- file counts via `git ls-files`;
+- call-map edges via Jedi (`--jedi`);
+- the test-reach estimate via coverage.py (`--coverage`).
+
+On click 8.1.7 and code-intel itself, every checked citation, docstring, count and edge holds. The test-reach
+estimate scores recall 0.98 and precision 0.86 against click's own suite under coverage.py:
+
+```bash
+python eval/docs_facts.py --docs /tmp/click-docs --src ../click --db ../click/.code-intel/graph.db --jedi \
+    --coverage click-cov.json     # coverage json, after: coverage run --source=src/click -m pytest tests
+```
+
+Options: `--module PATH` (repeatable), `--include-tests`, `--no-git` (no owners or history), `--json` (list of
+pages written).
+
 ## CLI reference
 
 | Command | Description |
 |---------|-------------|
 | `code-intel build` | Build the knowledge graph from a repository (supports `--frontend`, `--incremental`) |
+| `code-intel docs` | Write extractive Markdown docs for the indexed repo: one page per module plus an index |
 | `code-intel serve` | Start the MCP server over HTTP |
 | `code-intel explore` | Launch the interactive graph explorer |
 | `code-intel synthesize` | Generate feature documentation from changes |

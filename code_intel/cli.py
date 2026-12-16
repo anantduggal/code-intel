@@ -1102,6 +1102,54 @@ def check(db: str, baseline: str | None, repo: str | None, tolerance: float, fro
 
 
 @cli.command()
+@click.option("--repo", default=".", show_default=True, help="Repository root the graph was built from")
+@click.option("--db", default=None, help="Graph to document (default: <repo>/.code-intel/graph.db)")
+@click.option("--out", default="docs/code-intel", show_default=True, help="Output folder, relative to --repo unless absolute")
+@click.option("--module", "modules", multiple=True, metavar="PATH", help="Only this folder and its subfolders (repeatable)")
+@click.option("--include-tests", is_flag=True, default=False, help="Also write pages for test folders")
+@click.option("--no-git", is_flag=True, default=False, help="Leave out owners and recent changes (no git log)")
+@click.option("--frontend", default="", help="Frontend repo root the graph mounted at frontend/ (for its docstrings and history)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print the list of pages written as JSON")
+def docs(
+    repo: str, db: str | None, out: str, modules: tuple[str, ...], include_tests: bool, no_git: bool, frontend: str,
+    as_json: bool,
+) -> None:
+    """Write Markdown docs for the indexed repo: one page per module plus an index. No LLM, no network.
+
+    Each module page has the module's purpose (its docstring), entry points, public API, key types, most-called
+    functions, a Mermaid call map, dependencies, tests, dead code, change coupling, owners and recent commits.
+    A docs.json next to the pages lists every fact they state, for `eval/docs_facts.py` to check.
+    """
+    from code_intel.synthesis.module_docs import DocsOptions, generate_docs, load_graph
+
+    repo_path = Path(repo).resolve()
+    db_path = Path(db) if db else repo_path / DEFAULT_DB_PATH
+    if not (db_path.parent / "graph.pickle").exists():
+        click.echo(
+            f"Error: no graph at {db_path.parent / 'graph.pickle'}.\n"
+            f"Build it first: code-intel build --repo {repo} --db {db_path}",
+            err=True,
+        )
+        sys.exit(1)
+    out_dir = Path(out) if Path(out).is_absolute() else repo_path / out
+    opts = DocsOptions(
+        include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None
+    )
+    result = generate_docs(load_graph(db_path), repo_path, out_dir, opts)
+    if as_json:
+        click.echo(json.dumps(result.to_json(), indent=2))
+        return
+    facts = sum(len(p.facts) for p in result.pages)
+    click.echo(f"Wrote {len(result.pages)} pages ({len(result.pages) - 1} modules + index) to {out_dir}")
+    click.echo(f"  Index:    {out_dir / 'index.md'}")
+    click.echo(f"  Facts:    {result.manifest_path} ({facts} checkable facts)")
+    if result.removed:
+        click.echo(f"  Removed {len(result.removed)} stale page(s)")
+    if not result.pages[1:]:
+        click.echo("  No module pages: no source files matched (check --module, or pass --include-tests).", err=True)
+
+
+@cli.command()
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
 def languages(as_json: bool) -> None:
     """List the language plug-ins: id, extensions, maturity, whether the grammar is installed, where it comes from."""

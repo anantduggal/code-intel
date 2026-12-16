@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`code-intel docs`: generated module documentation, no LLM.** One Markdown page per module (folder of source
+  files) plus an index. Pages hold the purpose (docstring), files, entry points, public API, key types, most-called
+  functions, a Mermaid call map, dependencies, test reach, dead code, change coupling, owners and recent commits,
+  all cited as `path:line`. A `docs.json` sidecar lists every stated fact. The output is deterministic, and stale
+  pages are removed. `--module`, `--include-tests`, `--no-git`, `--json`.
+- **`eval/docs_facts.py`** grades the generated pages against independent oracles: the source (cited lines),
+  `ast` (docstrings), `git ls-files` (file counts), Jedi (call-map edges) and coverage.py (test reach).
+
 ## v2 — Cross-stack intelligence
 
 This release turns code-intel from a Python-only structural graph into a
