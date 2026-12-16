@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "eval" / "tool_golden"))
 
-import goldlib  # noqa: E402
+import goldlib  # noqa: E402  # pyright: ignore[reportMissingImports]  # eval/tool_golden, on sys.path above
 
 SRC = (
     "class ParamType:\n"
