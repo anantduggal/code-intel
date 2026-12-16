@@ -10,6 +10,7 @@ code-intel setup --agents claude --remove                # takes all of it out a
 Coding agents grep. In our agent A/B runs they rarely called a code-intel MCP tool unprompted, even with
 registration and rules. The Grep hook doesn't wait for them to adopt one: it adds the graph's answers to the result
 of the tool they already use.
+Why it is built this way, and what lost: [decision 0020](decisions/0020-grep-hook.md).
 
 `--grep-hook` (opt-in, Claude Code only) writes a PostToolUse hook for `Grep` into `.claude/settings.local.json`.
 That is the personal settings file, because the command holds this machine's interpreter and install paths. Every
@@ -36,7 +37,7 @@ That command replays every Grep call in the batch's transcripts through the hook
 - **Build time:** no change. `code-intel build` is untouched. The hook reads a small SQLite index
   (`grep_hook.sqlite`, next to the graph), which `setup` builds once: 0.07 s and 0.8 MB for click, 2.6 s and 35 MB
   for Django.
-- **Latency per Grep**, from 674 real agent Grep calls (batch full1, 43 tasks):
+- **Latency per Grep**, from 674 real agent Grep calls (an earlier 43-task agent A/B batch):
   - in-process work: 2.6 ms at p50, 9.6 ms at p95;
   - wall time including interpreter start: 42 ms at p50 on a machine at load 29, of which about 35 ms is the start.
 
