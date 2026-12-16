@@ -207,6 +207,7 @@ FILES = {
         use widgets::Gizmo;
 
         mod a;
+        mod calls;
         #[path = "nested/deep.rs"]
         mod deep;
 
@@ -214,6 +215,77 @@ FILES = {
             use crate::a::in_a;
             c.add("widget");
             c.price()
+        }
+    """,
+    "crates/orders/src/calls.rs": """
+        use shop_cart::{Cart, Item, Owner, Priced};
+
+        pub enum Event {
+            Added(Item),
+            Paid { cart: Cart },
+            Nothing,
+        }
+
+        pub struct Ledger {
+            carts: Vec<Cart>,
+            last: Option<Box<Cart>>,
+        }
+
+        impl Ledger {
+            pub fn new() -> Self {
+                Self::with_capacity(4)
+            }
+
+            fn with_capacity(n: usize) -> Self {
+                Ledger { carts: Vec::with_capacity(n), last: None }
+            }
+
+            pub fn first_total(&self) -> Option<u32> {
+                self.carts.first().map(|c| c.total())
+            }
+
+            pub fn last_total(&self) -> u32 {
+                match &self.last {
+                    Some(cart) => cart.total(),
+                    None => 0,
+                }
+            }
+        }
+
+        pub fn charge<T: Priced>(thing: &T) -> u32 {
+            thing.price()
+        }
+
+        pub fn handle(e: Event, unknown: &dyn std::any::Any) -> u32 {
+            let ledger = Ledger::new();
+            let owner = Owner::from(String::new());
+            owner.greet();
+            let _ = unknown.type_id();
+            let total = |c: &Cart| c.total();
+            let out = match e {
+                Event::Added(item) => item.price(),
+                Event::Paid { cart } => total(&cart),
+                Event::Nothing => ledger.last_total(),
+            };
+            assert_eq!(charge(&Cart::new()), out);
+            shop_cart::platform();
+            out
+        }
+
+        macro_rules! table_tests {
+            ($($name:ident: $input:expr,)*) => {
+                $(
+                    #[test]
+                    fn $name() {
+                        assert!($input > 0);
+                    }
+                )*
+            };
+        }
+
+        table_tests! {
+            one: 1,
+            two: (1 + 1),
         }
     """,
     "crates/orders/src/a.rs": "mod b;\n\npub fn in_a() {}\n",
@@ -381,6 +453,71 @@ def test_impl_of_a_type_from_another_module(built) -> None:
     assert ("crates/cart/src/lib.rs:Owner:Class", "crates/cart/src/item.rs:Owner.greet:Method") in defines
 
 
+def _calls(g) -> dict[tuple[str, str], object]:
+    return {(e.source_id, e.target_id): e for e in g.iter_edges() if e.type == EdgeType.CALLS}
+
+
+def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
+    _repo_path, _db, g = built
+    calls = _calls(g)
+    lib, calls_rs, item = "crates/cart/src/lib.rs", "crates/orders/src/calls.rs", "crates/cart/src/item.rs"
+    expect = {
+        # path calls: Self::, Type::assoc, a use binding, a nested fn, across crates
+        (f"{calls_rs}:Ledger.new:Method", f"{calls_rs}:Ledger.with_capacity:Method"): "same_file",
+        (f"{lib}:tests.adds:Function", f"{lib}:Cart.new:Method"): "same_file",
+        (f"{item}:Item.price:Method", "crates/cart/src/pricing/mod.rs:discount:Function"): "import_resolved",
+        (f"{lib}:outer:Function", f"{lib}:outer.inner:Function"): "same_file",
+        ("crates/orders/src/main.rs:main:Function", "crates/orders/src/lib.rs:place:Function"): "import_resolved",
+        # receivers typed by inference: ctor return, params, fields, closure hints, Box deref, enum variant patterns
+        (f"{lib}:tests.adds:Function", f"{lib}:Cart.add:Method"): "receiver_method",
+        ("crates/orders/src/lib.rs:place:Function", f"{lib}:<Cart as Priced>.price:Method"): "receiver_method",
+        (f"{lib}:Cart.total:Method", f"{item}:Item.price:Method"): "receiver_method",
+        (f"{calls_rs}:Ledger.first_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:Ledger.last_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:handle:Function", f"{item}:Item.price:Method"): "receiver_method",
+        (f"{calls_rs}:handle:Function", f"{calls_rs}:Ledger.last_total:Method"): "receiver_method",
+        (f"{calls_rs}:handle:Function", f"{lib}:Cart.total:Method"): "receiver_method",  # inside a local closure
+        (f"{calls_rs}:handle:Function", f"{item}:Owner.greet:Method"): "receiver_method",
+        # From<String> chosen by the argument's type, not the first From impl
+        (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<String>>.from:Method"): "import_resolved",
+        # calls inside macro arguments (assert_eq!, write!) count for the enclosing function
+        (f"{calls_rs}:handle:Function", f"{calls_rs}:charge:Function"): "same_file",
+        (f"{calls_rs}:handle:Function", f"{lib}:Cart.new:Method"): "import_resolved",
+        (f"{lib}:<Cart as std.fmt.Display>.fmt:Method", f"{lib}:Cart.total:Method"): "receiver_method",
+    }
+    for pair, tier in expect.items():
+        assert pair in calls, pair
+        assert calls[pair].metadata["resolution_tier"] == tier, (pair, calls[pair].metadata)
+        assert calls[pair].metadata["language"] == "rust" and calls[pair].metadata["call_line"] > 0
+    assert calls[(f"{lib}:Cart.total:Method", f"{item}:Item.price:Method")].confidence == 0.8
+    # a generic bound or a trait's own default method reaches the trait's declaration
+    for caller in (f"{calls_rs}:charge:Function", f"{lib}:Priced.discounted:Method"):
+        edge = calls[(caller, f"{lib}:Priced.price:Method")]
+        assert edge.metadata["dispatch"] == "trait"
+    # both cfg twins of the callee
+    twins = [t for (s, t) in calls if s == f"{calls_rs}:handle:Function" and t.startswith(f"{lib}:platform")]
+    assert len(twins) == 2 and all(calls[(f"{calls_rs}:handle:Function", t)].metadata["cfg_twin"] for t in twins)
+    # no edge for an unrelated impl, a std receiver, or a closure variable
+    assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
+    assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
+                   for s, t in calls)
+
+
+def test_macro_calls_and_table_macros(built) -> None:
+    _repo_path, _db, g = built
+    calls = _calls(g)
+    lib, calls_rs = "crates/cart/src/lib.rs", "crates/orders/src/calls.rs"
+    edge = calls[(f"{lib}:tests.generated_case:Function", f"{lib}:shop_test!:Function")]
+    assert edge.metadata["macro"] is True
+    lines = textwrap.dedent(FILES[calls_rs]).lstrip().splitlines()
+    for name in ("one", "two"):  # one fn per table row, spanning its row
+        node = _node(g, f"{calls_rs}:{name}:Function")
+        assert node.is_test and node.metadata["macro_generated"] == "table_tests"
+        assert lines[node.start_line - 1].strip().startswith(f"{name}:"), node.start_line
+    assert (f"{calls_rs}:one:Function", f"{calls_rs}:table_tests!:Function") in calls  # the call belongs to row 1
+    assert (f"{calls_rs}:one:Function", f"{calls_rs}:two:Function") not in calls  # rows are data, not calls
+
+
 def test_orphan_file_keeps_a_path_module(built) -> None:
     _repo_path, _db, g = built
     n = _node(g, "crates/cart/src/stray.rs:unreachable:Function")
@@ -490,7 +627,13 @@ def _occ(rng, symbol, roles=0, enclosing=None) -> bytes:
 
 
 def test_scip_oracle_decodes_and_scores(tmp_path: Path, built) -> None:
-    from eval.scip_oracle import build_truth, descriptor_class, descriptor_name, load_index, main
+    from eval.scip_oracle import (
+        build_truth,
+        descriptor_class,
+        descriptor_name,
+        load_index,
+        main,
+    )
 
     assert descriptor_class("rust-analyzer cargo x 0.1 lib/impl#[Cart][Priced]price().") == "method"
     assert descriptor_name("rust-analyzer cargo x 0.1 lib/impl#[Cart][Priced]price().") == "price"

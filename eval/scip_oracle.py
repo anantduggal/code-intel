@@ -372,7 +372,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
         starts = _line_starts(text)
         spans = _import_spans(text, language)
 
-        def offset(line: int, col: int) -> int:
+        def offset(line: int, col: int, starts=starts, text=text) -> int:
             return starts[line] + col if line < len(starts) else len(text)
 
         # enclosing definitions of this document, innermost first by span size
@@ -380,7 +380,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
                 and d.cls in ("method", "term", "type", "macro")]
         encl.sort(key=lambda e: (e[0][2] - e[0][0], e[0][3] - e[0][1]))
 
-        def enclosing_symbol(line: int, col: int) -> str | None:
+        def enclosing_symbol(line: int, col: int, encl=encl) -> str | None:
             for (sl, sc, el, ec), sym in encl:
                 if (sl, sc) <= (line, col) <= (el, ec) and defs[sym].cls == "method":
                     return sym
@@ -521,8 +521,7 @@ def score(truth: Truth, graph, *, symbol_kinds, def_filter, language: str) -> di
     for e in graph.iter_edges():
         if e.type == EdgeType.IMPORTS:
             src, dst = graph.get_node(e.source_id), graph.get_node(e.target_id)
-            if src is not None and dst is not None and dst.kind == NodeKind.FILE and src.file_path != dst.file_path \
-                    and (src.metadata is None or True):
+            if src is not None and dst is not None and dst.kind == NodeKind.FILE and src.file_path != dst.file_path:
                 exts = PROFILES[language].extensions if language in PROFILES else _LANG_EXT.get(language, ("",))
                 if src.file_path.endswith(exts):
                     got_imports.add((src.file_path, dst.file_path))
@@ -558,9 +557,7 @@ def _rust_def_filter(d: Definition) -> bool:
     # functions, methods, macros and types; trait/impl associated types, fields and variants are not symbols here
     if d.cls not in SCORED_DEFINITION_CLASSES:
         return d.cls == "term" and d.kind in (8, 82, 77)  # SCIP Constant / StaticVariable / StaticDataMember
-    if d.cls == "type" and d.kind in (3, 12, 58):  # AssociatedType, EnumMember (variants), TypeParameter
-        return False
-    return True
+    return not (d.cls == "type" and d.kind in (3, 12, 58))  # AssociatedType, EnumMember (variants), TypeParameter
 
 
 register_profile("rust", LanguageProfile(extensions=(".rs",), def_filter=_rust_def_filter))
