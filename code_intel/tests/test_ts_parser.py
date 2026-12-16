@@ -1177,9 +1177,14 @@ class TestTolerantParseAndDefinitions:
         src = tmp_path / "src" / "store.ts"
         src.parent.mkdir()
         src.write_text(_TOLERANT_SRC)
+        (tmp_path / "src" / "ok.ts").write_text("export function fine(): number {\n  return 1;\n}\n")
         g = KnowledgeGraph()
         g.add_node(Node(id="frontend/src/store.ts:store.ts:File", name="store.ts", kind=NodeKind.FILE, file_path="frontend/src/store.ts"))
+        g.add_node(Node(id="frontend/src/ok.ts:ok.ts:File", name="ok.ts", kind=NodeKind.FILE, file_path="frontend/src/ok.ts"))
         parse_ts_repo(g, tmp_path)
+        assert g.get_node("frontend/src/store.ts:store.ts:File").metadata.get("parse_error") is True
+        assert "parse_error" not in (g.get_node("frontend/src/ok.ts:ok.ts:File").metadata or {})
+        assert g.get_node("frontend/src/ok.ts:fine:Function") is not None
         names = {n.name: n.kind for n in g.iter_nodes() if n.kind != NodeKind.FILE}
         assert names["createCart"] == NodeKind.FUNCTION  # cast-wrapped arrow
         assert names["checkout"] == NodeKind.FUNCTION  # function expression

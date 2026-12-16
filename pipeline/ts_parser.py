@@ -495,7 +495,9 @@ def parse_ts_repo(
 
         # A parse error drops only the top-level statement it sits in (an ERROR node), not the file: the grammar
         # fails on some valid TS (newline-separated call signatures in type literals), which used to hide whole
-        # modules.
+        # modules. The File node says so, for `check` and for anyone wondering why a definition is missing.
+        if tree.root_node.has_error:
+            node.metadata = {**(node.metadata or {}), "parse_error": True}
 
         # Extract symbols and DEFINES edges
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path)
