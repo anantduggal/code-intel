@@ -749,6 +749,101 @@ def _compute_rollups(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Declared entry points: console/GUI scripts and plugin entry points
+# ---------------------------------------------------------------------------
+
+
+def _declared_entry_points(repo_path: Path) -> dict[str, str]:
+    """Return {"pkg.mod:attr": script_name} from pyproject.toml and setup.cfg.
+
+    Covers [project.scripts], [project.gui-scripts], [project.entry-points.*],
+    [tool.poetry.scripts] and setup.cfg [options.entry_points]. A missing or
+    unparsable file yields no entries.
+    """
+    targets: dict[str, str] = {}
+
+    def _add(name: str, value: object) -> None:
+        if isinstance(value, dict):  # poetry: {reference = "...", type = "console"}
+            value = value.get("reference") or value.get("callable") or ""
+        if isinstance(value, str) and ":" in value:
+            ref = value.split("[", 1)[0].strip()  # drop extras: "pkg.mod:main [cli]"
+            targets[ref] = name
+
+    pyproject = repo_path / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            import tomllib
+
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not read %s: %s", pyproject, exc)
+            data = {}
+        project = data.get("project", {})
+        for table in (project.get("scripts", {}), project.get("gui-scripts", {})):
+            for name, value in table.items():
+                _add(name, value)
+        for group in project.get("entry-points", {}).values():
+            for name, value in group.items():
+                _add(name, value)
+        for name, value in data.get("tool", {}).get("poetry", {}).get("scripts", {}).items():
+            _add(name, value)
+
+    setup_cfg = repo_path / "setup.cfg"
+    if setup_cfg.is_file():
+        import configparser
+
+        cfg = configparser.ConfigParser()
+        try:
+            cfg.read(setup_cfg, encoding="utf-8")
+        except (OSError, configparser.Error) as exc:
+            logger.warning("Could not read %s: %s", setup_cfg, exc)
+        if cfg.has_section("options.entry_points"):
+            for _group, body in cfg.items("options.entry_points"):
+                for line in body.splitlines():
+                    if "=" in line:
+                        name, value = line.split("=", 1)
+                        _add(name.strip(), value.strip())
+    return targets
+
+
+def _module_names_for_file(file_path: str) -> set[str]:
+    """Dotted module names a file can be imported as ("src/pkg/a.py" -> {"src.pkg.a", "pkg.a"})."""
+    if not file_path.endswith(".py"):
+        return set()
+    dotted = file_path[: -len(".py")].replace("/", ".")
+    if dotted.endswith(".__init__"):
+        dotted = dotted[: -len(".__init__")]
+    names = {dotted}
+    for prefix in ("src.", "lib."):
+        if dotted.startswith(prefix):
+            names.add(dotted[len(prefix):])
+    return names
+
+
+def _entry_point_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
+    """Map node_id -> alive reason for symbols named by declared entry points."""
+    targets = _declared_entry_points(repo_path)
+    if not targets:
+        return {}
+    wanted: dict[tuple[str, str], str] = {}
+    for ref, script in targets.items():
+        module, _, attr = ref.partition(":")
+        attr = attr.strip()
+        if module and attr:
+            wanted[(module.strip(), attr)] = script
+            head = attr.split(".", 1)[0]  # "obj.method": keep the object alive too
+            wanted.setdefault((module.strip(), head), script)
+    roots: dict[str, str] = {}
+    for nid, node in symbol_by_id.items():
+        for module in _module_names_for_file(node.file_path):
+            script = wanted.get((module, node.name))
+            if script is not None:
+                roots[nid] = f"alive_entry: declared entry point '{script}'"
+                break
+    return roots
+
+
 def detect_dead_code(
     graph: KnowledgeGraph,
     repo_path: Path,
@@ -849,6 +944,10 @@ def detect_dead_code(
             if reason is not None:
                 alive_reasons[nid] = reason
                 break
+
+    # 3a. Declared entry points (console scripts, plugin entry points)
+    for nid, reason in _entry_point_roots(symbol_by_id, repo_path).items():
+        alive_reasons.setdefault(nid, reason)
 
     logger.info("Alive classifications: %d", len(alive_reasons))
 
