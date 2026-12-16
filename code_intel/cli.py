@@ -262,13 +262,16 @@ def _try_incremental_build(
         return False
 
     # Step 7: Collect all changed file paths
-    be_changed_paths: set[str] = set(be_changes.added + be_changes.modified + be_changes.removed)
+    # A rename is remove(old) + add(new): the old path's nodes must go too.
+    be_gone_paths: set[str] = set(be_changes.removed) | {old for old, _ in be_changes.renamed}
+    be_changed_paths: set[str] = set(be_changes.added + be_changes.modified) | be_gone_paths
     be_changed_paths.update(new for _, new in be_changes.renamed)
 
     fe_changed_paths: set[str] = set()
     for f in fe_changes.added + fe_changes.modified + fe_changes.removed:
         fe_changed_paths.add(f"frontend/{f}" if not f.startswith("frontend/") else f)
-    for _, new in fe_changes.renamed:
+    for old, new in fe_changes.renamed:
+        fe_changed_paths.add(f"frontend/{old}" if not old.startswith("frontend/") else old)
         fe_changed_paths.add(f"frontend/{new}" if not new.startswith("frontend/") else new)
 
     all_changed_paths = be_changed_paths | fe_changed_paths
@@ -312,7 +315,7 @@ def _try_incremental_build(
     symbol_table.remove_for_files(all_changed_paths | cascade_files)
 
     # Step 14: Re-parse changed Python files
-    all_py_reprocess = (be_changed_paths | {f for f in cascade_files if f.endswith(".py")}) - set(be_changes.removed)
+    all_py_reprocess = (be_changed_paths | {f for f in cascade_files if f.endswith(".py")}) - be_gone_paths
     if run_py_stages:
         _log("Re-walking and re-parsing changed Python files...")
         fresh_walk = walk_repo(repo_path)
@@ -325,7 +328,8 @@ def _try_incremental_build(
 
     # Step 15: Re-parse changed TS files
     all_ts_reprocess = (fe_changed_paths | {f for f in cascade_files if f.startswith("frontend/")}) - {
-        f"frontend/{f}" if not f.startswith("frontend/") else f for f in fe_changes.removed
+        f"frontend/{f}" if not f.startswith("frontend/") else f
+        for f in fe_changes.removed + [old for old, _ in fe_changes.renamed]
     }
     if run_ts_stages and frontend_root:
         _log("Re-walking and re-parsing changed TypeScript files...")

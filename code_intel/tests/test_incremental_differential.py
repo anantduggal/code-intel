@@ -172,7 +172,6 @@ def test_folder_structure(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "folder_structure")
 
 
-@pytest.mark.xfail(strict=True, reason="a renamed file keeps ghost nodes under its old path")
 def test_rename_ghosts(replay: list[StepResult]) -> None:
     _assert_class_clean(replay, "rename_ghosts")
 
