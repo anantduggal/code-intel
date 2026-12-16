@@ -483,6 +483,22 @@ MISC = {
 }
 
 
+def test_a_base_class_named_like_djangos_counts_only_when_it_is_djangos(tmp_path: Path) -> None:
+    # A CLI library of its own (click is one) defines BaseCommand and subclasses it; the repository also uses Django,
+    # so the Django rules run. Only a class whose base resolves to Django's BaseCommand is a management command.
+    files = {
+        "shop/cli.py": (
+            "class BaseCommand:\n    def handle(self):\n        return None\n\n\n"
+            "class Command(BaseCommand):\n    def handle(self):\n        return 1\n"
+        ),
+        "shop/management/commands/close_orders.py": DJANGO["shop/management/commands/close_orders.py"],
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "shop/cli.py:Command.handle:Method") == "dead"
+    assert dead_status(graph, "shop/cli.py:BaseCommand.handle:Method") == "dead"
+    assert dead_status(graph, "shop/management/commands/close_orders.py:Command.handle:Method") == "alive"
+
+
 def test_tasks_cli_commands_and_test_hooks_are_alive(tmp_path: Path) -> None:
     graph = build_python_graph(tmp_path, MISC)
     assert dead_status(graph, "shop/tasks.py:send_receipt:Function") == "alive"
