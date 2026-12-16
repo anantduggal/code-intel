@@ -418,3 +418,94 @@ def test_a_summary_does_not_disturb_the_checked_facts(shop, tmp_path):
     src = facts.Checkout(root)
     assert syms and all(facts.check_sym(f, src)[0] for f in syms)
     assert all("Prose that is not a fact" not in str(f) for p in manifest["pages"] for f in p["facts"])
+
+
+def _commit_change(root: Path, path: str, message: str, date: str, author: str = "Dana Shop") -> None:
+    """Append a comment to ``path`` and commit it with ``message`` at ``date``."""
+    target = root / path
+    target.write_text(target.read_text(encoding="utf-8") + f"# {date}\n", encoding="utf-8")
+    env = {**os.environ, "GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": "dev@example.com",
+           "GIT_COMMITTER_NAME": author, "GIT_COMMITTER_EMAIL": "dev@example.com",
+           "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+    subprocess.run(["git", "add", path], cwd=root, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=root, check=True, env=env)
+
+
+def test_history_says_why_each_change_was_made_and_leaves_mechanical_commits_out(shop, tmp_path):
+    root, graph = shop
+    _commit_change(root, "shop/cart.py",
+                   "fix(cart): totals round half up (#34)\n\nTotals now round half up because the old rounding "
+                   "over-charged some carts by a cent. Fixes #12.", "2026-02-01T10:00:00+00:00")
+    _commit_change(root, "shop/cart.py", "style: reformat the cart", "2026-02-02T10:00:00+00:00")
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    page = (out / "modules/shop.md").read_text()
+    row = next(line for line in page.splitlines() if "totals round half up" in line)
+    assert "PR #34" in row and "#12" in row and "over-charged some carts by a cent" in row
+    assert "reformat the cart" not in page  # folded, as `code-intel why` folds it
+    assert "Introduced in" in page and "add the shop" in page
+    facts = json.loads((out / "docs.json").read_text())
+    cited = [f for p in facts["pages"] if p["page"] == "modules/shop.md" for f in p["facts"] if f["t"] == "history"]
+    assert {f["role"] for f in cited} == {"introduced", "changed"}
+    assert all(len(f["sha"]) == 40 for f in cited)
+
+
+def test_a_commit_elsewhere_leaves_a_module_history_unchanged(shop, tmp_path):
+    """The section depends only on the commits that touched the module (decisions/0013), owners included."""
+    root, graph = shop
+    _commit_change(root, "shop/cart.py", "fix(cart): keep the cart sorted", "2026-02-01T10:00:00+00:00", "Ana Cart")
+    _commit_change(root, "shop/orders.py", "feat(orders): order notes", "2026-03-01T10:00:00+00:00", "Ben Orders")
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    before = (out / "modules/shop.md").read_bytes()
+    _commit_change(root, "payments/gateway.py", "feat(payments): retries", "2027-09-01T10:00:00+00:00", "Cy Pay")
+    generate_docs(graph, root, out)
+    assert (out / "modules/shop.md").read_bytes() == before
+
+
+def test_history_without_a_full_read_does_not_claim_an_introducing_commit(shop, tmp_path):
+    root, graph = shop
+    _commit_change(root, "shop/cart.py", "fix(cart): keep the cart sorted", "2026-02-01T10:00:00+00:00")
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out, DocsOptions(max_commits=1))  # the oldest commit read is not the first one
+    page = (out / "modules/shop.md").read_text()
+    assert "Owners and recent changes" in page and "Introduced in" not in page
+
+
+def test_a_change_merged_through_a_pull_request_shows_that_pr(shop, tmp_path):
+    """A commit that came in through a "Merge pull request #N" merge gets that PR, by the `why` tool's own rule."""
+    root, graph = shop
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Dana Shop", "GIT_AUTHOR_EMAIL": "dev@example.com",
+           "GIT_COMMITTER_NAME": "Dana Shop", "GIT_COMMITTER_EMAIL": "dev@example.com",
+           "GIT_AUTHOR_DATE": "2026-02-03T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-02-03T10:00:00+00:00"}
+    main = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=root, capture_output=True, text=True,
+                          check=True).stdout.strip()
+    subprocess.run(["git", "checkout", "-q", "-b", "order-notes"], cwd=root, check=True, env=env)
+    _commit_change(root, "shop/orders.py", "feat(orders): order notes", "2026-02-02T10:00:00+00:00")
+    subprocess.run(["git", "checkout", "-q", main], cwd=root, check=True, env=env)
+    subprocess.run(["git", "merge", "-q", "--no-ff", "-m", "Merge pull request #7 from dana/order-notes",
+                    "order-notes"], cwd=root, check=True, env=env)
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    row = next(line for line in (out / "modules/shop.md").read_text().splitlines() if "order notes" in line)
+    assert "PR #7" in row
+    facts = json.loads((out / "docs.json").read_text())
+    cited = {f["sha"][:7]: f["pr"] for p in facts["pages"] for f in p["facts"] if f["t"] == "history"}
+    assert 7 in cited.values() and None in cited.values()  # the first commit was committed directly
+
+
+def test_the_history_grader_catches_a_wrong_commit_a_misquoted_reason_and_a_false_first_commit(shop, tmp_path):
+    """eval/docs_facts.py grades history facts from git itself, so a wrong claim fails rather than passing."""
+    root, graph = shop
+    _commit_change(root, "shop/cart.py", "fix(cart): keep line order\n\nLines keep their order because receipts "
+                   "list items as they were added.", "2026-02-01T10:00:00+00:00")
+    result = generate_docs(graph, root, tmp_path / "docs")
+    facts = _facts_module()
+    folders = facts.tracked_source_files(root)
+    cited = [f for p in result.pages for f in p.facts if f["t"] == "history" and f["module"] == "shop"]
+    assert cited and all(facts.check_commit(f, root, folders)[0] for f in cited)
+    changed = next(f for f in cited if f["role"] == "changed" and f["reason"])
+    assert not facts.check_commit({**changed, "sha": "0" * 40}, root, folders)[0]
+    assert not facts.check_commit({**changed, "reason": "because totals were wrong"}, root, folders)[0]
+    assert not facts.check_commit({**changed, "role": "introduced"}, root, folders)[0]  # "add the shop" came first
+    assert not facts.check_commit({**changed, "module": "payments"}, root, folders)[0]

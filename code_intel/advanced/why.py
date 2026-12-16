@@ -409,6 +409,15 @@ def _merge_prs(repo: _Repo, facts: _Facts, shas: list[str]) -> dict[str, int]:
     return {sha: pr_of[merge] for sha, merge in via.items() if merge in pr_of}
 
 
+def merge_prs(cwd: str | Path, shas: list[str]) -> dict[str, int]:
+    """sha -> the PR whose "Merge pull request #N" first-parent merge brought it in, for many commits in one call.
+
+    The generated module pages (``code-intel docs``) attribute their history with it, so a page and ``code-intel
+    why`` give a commit the same PR. Commits that are not in ``cwd``'s history are left out of the answer."""
+    repo = _Repo(Path(cwd))
+    return _merge_prs(repo, _facts(repo), list(shas))
+
+
 def _merge_pr_walk(repo: _Repo, sha: str) -> int | None:
     """The PR merge that brought ``sha`` into HEAD's first-parent history, without a branch ref to name from.
 
