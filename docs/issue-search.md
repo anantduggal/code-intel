@@ -27,7 +27,11 @@ Results show why each one is there: `entity`, `members` and `neighbours` appear 
 ## Evidence
 
 SWE-bench Lite localization on Django. The query is the issue text; the gold is the functions the fix edits; the
-metric is LocAgent's Acc@k. Search runs at its defaults, with tests included. n=102:
+metric is LocAgent's Acc@k. Search runs at its defaults, with tests included.
+
+These numbers come from an external harness that is not in this repository yet. It uses public inputs: LocAgent's
+filtered SWE-bench Lite (`czlll/SWE-bench_Lite`, 102 Django tasks) and a 5,000-resample paired bootstrap. A second,
+independent run reproduced every rank. n=102:
 
 | | file@1 | file@5 | func@10 |
 |---|---|---|---|
