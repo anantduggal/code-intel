@@ -54,7 +54,7 @@ TS/JS differs from Python in four ways that shape the design:
 
 ## Evidence
 
-Measured with main at `aa3a1d3` (before) and this branch at `5154f11` (after). Every app is a pinned public clone
+Measured with main at `aa3a1d3` (before) and this branch at `a48869c` (after). Every app is a pinned public clone
 built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --frontend <clone> --db <out>/graph.db`.
 
 - **Routes:** scored against hand-listed routes (`eval/labels/routes/`; each file's header names the app, its tag and
@@ -78,8 +78,8 @@ built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --
   | App | Scope | Before | After |
   |---|---|---|---|
   | Express v5.1.0 examples | `frontend/examples` | 9 | 1 |
-  | Nest v11.2.14 samples | `frontend/sample` | 295 | 89 |
-  | immich v2.7.5 `server/` (sparse checkout) | `frontend/server` | 2,855 | 2,318 |
+  | Nest v11.2.14 samples | `frontend/sample` | 295 | 40 |
+  | immich v2.7.5 `server/` (sparse checkout) | `frontend/server` | 2,855 | 2,179 |
 
   What stays dead on immich comes mostly from its imports, which the build does not resolve yet (see below).
 - **next-learn and the walker fix:** its pnpm workspace lists `.` (the root is itself a package), and the build
@@ -92,12 +92,12 @@ built as a TypeScript/JavaScript repository: `code-intel build --repo <clone> --
   that the import resolver does not resolve yet have their routes marked `prefix_dynamic`, not given a wrong path.
   The `exclude` list of `setGlobalPrefix` is imported the same way, so the routes it names keep the `/api` prefix.
   `test_nest_enum_paths_prefix_exclusions_and_unreadable_paths` covers both with imports the resolver follows.
-- **Cost:** on immich, `code-intel build ... --profile <out>/profile.json`, three runs per side, alternating, on a
-  shared machine. The framework endpoint stage (`entry_points`) went from 0.018-0.026 s to 0.27-0.86 s, and the
-  alive stage (`dead_code`) from 0.030-0.059 s to 0.18-0.28 s. The whole build took 3.2-5.1 s before and 3.8-5.2 s
-  after, inside its run-to-run spread. The query engine (decision 6) was chosen because, during development, a Python
-  visit of every node was the slowest part of both stages; that version is not in the history, so no number is
-  given for it.
+- **Cost:** on immich, main against `5154f11` (the constructor rule since adds one name check per method),
+  `code-intel build ... --profile <out>/profile.json`, three runs per side, alternating, on a shared machine. The
+  framework endpoint stage (`entry_points`) went from 0.018-0.026 s to 0.27-0.86 s, and the alive stage
+  (`dead_code`) from 0.030-0.059 s to 0.18-0.28 s. The whole build took 3.2-5.1 s before and 3.8-5.2 s after, inside
+  its run-to-run spread. The query engine (decision 6) was chosen because, during development, a Python visit of
+  every node was the slowest part of both stages; that version is not in the history, so no number is given for it.
 
 ## Consequences
 
