@@ -188,8 +188,8 @@ def _try_attachments_lookup(
             issue = node.get("issue")
             if issue and issue.get("identifier"):
                 return issue
-    except Exception:
-        logger.debug("Attachments lookup failed for PR #%d", pr_number)
+    except Exception:  # noqa: BLE001 - best effort: the next lookup strategy runs
+        logger.debug("Attachments lookup failed for PR #%d", pr_number, exc_info=True)
     return None
 
 
@@ -239,8 +239,8 @@ def _fetch_issue_by_identifier(
         data = _linear_query(client, _ISSUE_BY_IDENTIFIER_QUERY, {"identifier": identifier})
         nodes = data.get("issues", {}).get("nodes", [])
         return nodes[0] if nodes else None
-    except Exception:
-        logger.debug("Failed to fetch issue by identifier: %s", identifier)
+    except Exception:  # noqa: BLE001 - best effort: the next lookup strategy runs
+        logger.debug("Failed to fetch issue by identifier: %s", identifier, exc_info=True)
         return None
 
 
@@ -260,8 +260,8 @@ def _semantic_search_linear(
         data = _linear_query(client, _ISSUE_SEARCH_QUERY, {"query": query_text[:500], "first": 3})
         nodes = data.get("issueSearch", {}).get("nodes", [])
         return nodes[0] if nodes else None
-    except Exception:
-        logger.debug("Semantic search failed for query: %s...", query_text[:60])
+    except Exception:  # noqa: BLE001 - best effort: the next lookup strategy runs
+        logger.debug("Semantic search failed for query: %s...", query_text[:60], exc_info=True)
         return None
 
 
@@ -525,7 +525,7 @@ def enrich_with_linear_issues(
                     no_match += 1
                     logger.debug("No Linear issue found for PR #%d: %s", pr_number, pr_title)
 
-            except Exception:
+            except Exception:  # noqa: BLE001 - one PR must not stop the batch; it is counted in `errors`
                 logger.warning("Error processing PR #%d for Linear enrichment", pr_number, exc_info=True)
                 errors += 1
 

@@ -130,8 +130,8 @@ def _get_python_files_from_graph(adapter: KuzuAdapter) -> list[str]:
     try:
         rows: list[list[Any]] = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path ENDS WITH '.py' RETURN n.file_path")
         return [row[0] for row in rows if row[0]]
-    except Exception:
-        logger.warning("Failed to query Python files from graph")
+    except Exception as exc:  # noqa: BLE001 - best effort: with no file list there are no comments to mine
+        logger.warning("Failed to query Python files from graph: %s", exc)
         return []
 
 
@@ -281,7 +281,8 @@ def _find_enclosing_symbol(adapter: KuzuAdapter, file_path: str, line: int) -> s
             {"path": file_path, "line": line},
         )
         return rows[0][0] if rows else None
-    except Exception:
+    except Exception:  # noqa: BLE001 - best effort: a line that cannot be placed counts as module level
+        logger.debug("Enclosing-symbol lookup failed for %s:%s", file_path, line, exc_info=True)
         return None
 
 

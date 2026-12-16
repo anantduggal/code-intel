@@ -304,11 +304,7 @@ def synthesize_parallel(
                 failed += 1
                 elapsed = time.time() - start_time
                 print(f"  [{elapsed:5.1f}s] Chunk {completed + failed}/{total} FAILED: {chunks[i].scope_description}")
-                logger.error(
-                    "Synthesis failed for chunk [%s]",
-                    chunks[i].scope_description,
-                    exc_info=True,
-                )
+                logger.exception("Synthesis failed for chunk [%s]", chunks[i].scope_description)
 
     elapsed = time.time() - start_time
     print(f"  [{elapsed:5.1f}s] Parallel synthesis complete: {completed} succeeded, {failed} failed")

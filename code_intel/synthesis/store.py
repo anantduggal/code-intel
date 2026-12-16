@@ -418,7 +418,7 @@ def write_feature_doc(
             sections = _chunk_markdown_sections(slug, body, enriched_fm)
             count = feature_store.upsert_feature(slug, sections)
             logger.info("Upserted %d sections to Pinecone for '%s'", count, slug)
-        except Exception:
+        except Exception:  # noqa: BLE001 - optional upload: the doc is already written locally
             logger.warning("Pinecone upsert failed for '%s', continuing", slug, exc_info=True)
 
     return output_path

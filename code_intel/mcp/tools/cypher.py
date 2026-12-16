@@ -168,7 +168,7 @@ def format_cypher(
 
     try:
         rows = adapter.query_read_only(query_str)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - the error goes back to the caller, with suggestions
         error_msg = str(exc)
         parts.append(f"**Query error:** {error_msg}\n")
         parts.append(

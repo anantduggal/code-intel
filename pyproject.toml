@@ -90,17 +90,30 @@ line-length = 140
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "W", "F", "I", "UP", "B", "C4", "PIE", "RUF"]
+select = ["E", "W", "F", "I", "UP", "B", "C4", "PIE", "RUF", "BLE", "S110", "S112", "G"]
 ignore = [
     "E501",                        # line length is the formatter's job
     "B905",                        # zip(strict=True) would change behaviour on unequal inputs
     "RUF001", "RUF002", "RUF003",  # typographic dashes and arrows in prose are intended
 ]
 # noqa codes for rule families that are not enabled yet: keep them, don't flag them as unused
-external = ["BLE001", "C901", "S301"]
+external = ["C901", "S301"]
 
 [tool.ruff.lint.per-file-ignores]
 "code_intel/tests/**" = ["RUF059"]  # `nodes, edges = parse(...)` with one side unused is the test idiom
+# Error-style ratchet: files with open changes elsewhere keep their old handlers until those changes land. Shrink only.
+"code_intel/agent/augmentation.py" = ["BLE001"]
+"code_intel/cli.py" = ["BLE001"]
+"code_intel/explorer/app.py" = ["BLE001"]
+"code_intel/mcp/tools/diff_impact.py" = ["G004"]
+"code_intel/synthesis/assembler.py" = ["BLE001"]
+"eval/agent_ab/run.py" = ["BLE001"]
+"eval/jedi_calls.py" = ["S110"]
+"pipeline/frameworks/__init__.py" = ["BLE001"]
+"pipeline/frameworks/context.py" = ["BLE001"]
+"pipeline/frameworks/stage.py" = ["BLE001"]
+"pipeline/languages/__init__.py" = ["BLE001"]
+"search/symbols.py" = ["BLE001"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["code_intel", "pipeline", "search", "eval"]
