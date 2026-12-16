@@ -17,6 +17,7 @@ from pathlib import Path
 import click
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET
+from code_intel.freshness.revisions import graph_dir
 
 _DEFAULT_DB = ".code-intel/graph.db"
 
@@ -82,7 +83,8 @@ def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget:
 
     db_path = Path(db)
     adapter = _open(db)
-    roots = load_source_roots(db_path.parent, repo or db_path.resolve().parent.parent)
+    # graph_dir: the published revision holds search_manifest.json (the recorded source roots), not <state>/.
+    roots = load_source_roots(graph_dir(db), repo or db_path.resolve().parent.parent)
     result = find_span(adapter, name, roots, max_sites=max_sites)
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))
@@ -115,7 +117,8 @@ def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s:
 
     db_path = Path(db)
     adapter = _open(db)
-    roots = load_source_roots(db_path.parent, repo or db_path.resolve().parent.parent)
+    # graph_dir: the published revision holds search_manifest.json (the recorded source roots), not <state>/.
+    roots = load_source_roots(graph_dir(db), repo or db_path.resolve().parent.parent)
     result = why(adapter, symbol, roots, max_commits=max_commits, timeout_s=timeout_s, history=not blame_only)
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))
