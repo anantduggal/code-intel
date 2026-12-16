@@ -64,6 +64,19 @@ FILES = {
 
         type Store interface{ Save(o *Order) error }
 
+        // loggingStore wraps any Store (embedding promotes Save); memStore implements it directly.
+        type loggingStore struct{ Store }
+
+        func (l loggingStore) Save(o *Order) error { return l.Store.Save(o) }
+
+        type memStore struct{}
+
+        func (m *memStore) Save(o *Order) error { return nil }
+
+        type unrelated struct{}
+
+        func (u unrelated) Save(n int) {}
+
         type Order struct {
             cart  *shopcart.Cart
             store Store
@@ -205,7 +218,12 @@ def test_call_matrix(built) -> None:
     for pair, tier in expect.items():
         assert calls.get(pair) == tier, (pair, calls.get(pair))
     targets = {t for (_s, t) in calls}
-    assert not any(t.endswith((":len", ":append", ":int", "Save")) for t in targets)  # builtins, conversions, interface
+    assert not any(t.endswith((":len", ":append", ":int")) for t in targets)  # builtins, conversions
+    # a call through the Store interface reaches the types that embed or implement it, not name-alikes
+    saves = {t for (s, t) in calls if s == o + "Place" and t.endswith("Save")}
+    assert saves == {o + "loggingStore.Save", o + "memStore.Save"}, saves
+    dispatch = [e for e in g.iter_edges() if e.type == EdgeType.CALLS and e.metadata.get("dispatch") == "interface"]
+    assert dispatch and all(e.confidence == 0.5 and e.metadata["resolution_tier"] == "receiver_method" for e in dispatch)
     scopes = {e.metadata.get("scope") for e in g.iter_edges() if e.type == EdgeType.CALLS and e.metadata["resolution_tier"] == "same_file"}
     assert scopes == {"file", "package"}
     file_callers = [e for e in g.iter_edges() if e.type == EdgeType.CALLS and e.source_id == "orders/orders.go:orders.go:File"]

@@ -6,8 +6,9 @@ Graph model (same id shapes as Python):
   Type      ``{path}:{Type}:Class|Interface|TypeAlias``
   IMPORTS   file -> every non-test file of an imported package of the module; file -> ExternalModule otherwise
   CALLS     same package (tier same_file; metadata scope file|package), imported package (import_resolved),
-            method on a receiver of known type (receiver_method). Calls through interfaces and function values
-            are not resolved; builtins and type conversions are not calls.
+            method on a receiver of known type (receiver_method, 0.8), and calls through an interface to the
+            module types that embed or implement it (receiver_method, 0.5, metadata dispatch=interface).
+            Function-value calls are not resolved; builtins and type conversions are not calls.
 
 Go build rules apply: directories named ``testdata`` or starting with ``_`` or ``.`` hold no packages; ``vendor/``,
 ``*.pb.go`` and files marked "Code generated ... DO NOT EDIT" are skipped; ``_test.go`` files are kept (is_test),
@@ -127,8 +128,11 @@ class GoPlugin(BaseLanguagePlugin):
     maturity = "L3"
     grammar_module = SPEC.grammar_module
 
+    dispatch = "wrappers"  # interface calls: "wrappers" (see dispatch_targets) or "off"
+
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)
+        self._sigs: dict[str, tuple] = {}  # method node id (or "iface:<pkg>.<T>.<m>") -> signature
         self._files: dict[str, GoFile] = {}
         self._packages: dict[str, GoPackage] = {}
 
@@ -222,6 +226,15 @@ class GoPlugin(BaseLanguagePlugin):
                 info.node_id, info.kind = node.id, kind
                 if tnode is not None and tnode.type == "struct_type":
                     self._struct_fields(tnode, source, gf, info)
+                elif tnode is not None and tnode.type == "interface_type":
+                    names = []
+                    for m in tnode.named_children:
+                        if m.type == "method_elem" and m.child_by_field_name("name") is not None:
+                            mname = text(m.child_by_field_name("name"), source)
+                            names.append(mname)
+                            self._sigs[f"iface:{ipath}.{name}.{mname}"] = self.signature(m, source)
+                    if names:
+                        info.fields["__methods__"] = TypeRef("", ",".join(sorted(names)))
             elif "definition.alias" in caps:
                 spec, name = caps["definition.alias"][0], text(caps["name"][0], source)
                 node = Node(id=f"{path}:{name}:{NodeKind.TYPE_ALIAS}", name=name, kind=NodeKind.TYPE_ALIAS,
@@ -243,6 +256,25 @@ class GoPlugin(BaseLanguagePlugin):
             gf.dot_imports.append(path)
         else:
             gf.imports[alias or default_alias(path)] = path
+
+    @staticmethod
+    def signature(decl, source: bytes) -> tuple:
+        """(parameter types, result types) as source text, names dropped: enough to tell `Save(o *Order) error`
+        from `Save(n int)`."""
+        def types(node) -> tuple[str, ...]:
+            if node is None:
+                return ()
+            if node.type != "parameter_list":
+                return (text(node, source),)
+            out = []
+            for pd in node.named_children:
+                if pd.type in ("parameter_declaration", "variadic_parameter_declaration"):
+                    tn = pd.child_by_field_name("type")
+                    t = ("..." if pd.type == "variadic_parameter_declaration" else "") + (text(tn, source) if tn is not None else "")
+                    out.extend([t] * max(1, len(pd.children_by_field_name("name"))))
+            return tuple(out)
+
+        return types(decl.child_by_field_name("parameters")), types(decl.child_by_field_name("result"))
 
     def _params_text(self, decl, source: bytes) -> str | None:
         p = decl.child_by_field_name("parameters")
@@ -335,6 +367,7 @@ class GoPlugin(BaseLanguagePlugin):
                     metadata={"language": "go", "exported": name[:1].isupper(), "receiver": ref.name})
         graph.add_node(node)
         symtab.add(node)
+        self._sigs[node_id] = self.signature(decl, source)
         info = pkg.types.setdefault(ref.name, TypeInfo("", NodeKind.CLASS))
         info.methods.setdefault(name, node_id)
         res = self._result_type(decl, source, gf)
@@ -426,6 +459,57 @@ class GoPlugin(BaseLanguagePlugin):
             if found:
                 return found
         return None
+
+    def dispatch_targets(self, recv: TypeRef, name: str) -> list[str]:
+        """Module methods a call through an interface-typed receiver can reach.
+
+        Only types that provably implement the interface are linked: module types that embed it (the wrapper
+        pattern, also for interfaces from other modules such as an HTTP response writer) and, for a module
+        interface, module types declaring all of its methods. Plain name matching over every type with the
+        method doubles recall on some repositories but costs a third of precision, so it is not done.
+        """
+        if self.dispatch == "off":
+            return []
+        return self._wrapper_methods(recv, name)
+
+    def _embeds(self, ref: TypeRef, target: TypeRef, depth: int = 0) -> bool:
+        pkg = self._packages.get(ref.pkg)
+        info = pkg.types.get(ref.name) if pkg else None
+        if info is None or depth > 4:
+            return False
+        return any(e == target or self._embeds(e, target, depth + 1) for e in info.embedded)
+
+    def _wrapper_methods(self, iface: TypeRef, name: str) -> list[str]:
+        """Methods named ``name`` of module types that embed ``iface`` (directly or via embedded module types).
+
+        Such a type implements the interface (embedding promotes its methods), so a call through the interface
+        can reach the type's own ``name``. A module interface also counts the module types that declare all of
+        its methods by name.
+        """
+        out = []
+        for pkg in self._packages.values():
+            if pkg.import_path.endswith("_test"):
+                continue
+            for tname, info in pkg.types.items():
+                if info.kind == NodeKind.INTERFACE or name not in info.methods:
+                    continue
+                if info.methods[name].split(":", 1)[0].endswith("_test.go"):
+                    continue
+                ref = TypeRef(pkg.import_path, tname)
+                if self._embeds(ref, iface) or self._implements(ref, iface):
+                    out.append(info.methods[name])
+        return out
+
+    def _implements(self, ref: TypeRef, iface: TypeRef) -> bool:
+        ipkg = self._packages.get(iface.pkg)
+        iinfo = ipkg.types.get(iface.name) if ipkg else None
+        if iinfo is None or iinfo.kind != NodeKind.INTERFACE or not iinfo.fields.get("__methods__"):
+            return False
+        for m in iinfo.fields["__methods__"].name.split(","):
+            mid = self.method_of(ref, m)
+            if mid is None or self._sigs.get(mid) != self._sigs.get(f"iface:{iface.pkg}.{iface.name}.{m}"):
+                return False
+        return True
 
     def is_interface(self, ref: TypeRef) -> bool:
         pkg = self._packages.get(ref.pkg)
@@ -672,13 +756,14 @@ class _CallWalker:
             if recv is None:
                 self.stats["unresolved"] += 1
                 return
-            if self.p.is_interface(recv):
-                self.stats["interface"] += 1
-                return
-            target = self.p.method_of(recv, name)
+            target = None if self.p.is_interface(recv) else self.p.method_of(recv, name)
             if target is not None:
                 return self._edge(caller, target, "receiver_method", 0.8, line)
-            self.stats["unresolved"] += 1
+            dispatch = self.p.dispatch_targets(recv, name)
+            for d in dispatch:
+                self._edge(caller, d, "receiver_method", 0.5, line, dispatch="interface", via=f"{recv.pkg}.{recv.name}")
+            if not dispatch:
+                self.stats["interface" if self.p.is_interface(recv) else "unresolved"] += 1
             return
         self.stats["unresolved"] += 1
 
