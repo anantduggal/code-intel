@@ -47,6 +47,10 @@ class BuildManifest:
     edge_count: int
     symbol_names: list[str] = field(default_factory=list)
     pickle_checksum: str | None = None
+    # Include/exclude pattern set of the build (pipeline.scan); a different set forces a full rebuild.
+    path_filter: str | None = None
+    # Files left out per pattern, by repo side ("be"/"fe").
+    excluded: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""

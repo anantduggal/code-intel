@@ -8,6 +8,7 @@ and returns a populated :class:`~code_intel.graph.KnowledgeGraph`.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
@@ -41,6 +42,9 @@ def walk_repo(
     repo_path: Path,
     extensions: frozenset[str] | None = None,
     names: frozenset[str] | None = None,
+    *,
+    files: list[str] | None = None,
+    path_filter: Callable[[str], bool] | None = None,
 ) -> KnowledgeGraph:
     """Walk a git repository and build a KnowledgeGraph of File/Folder nodes.
 
@@ -50,6 +54,8 @@ def walk_repo(
             Defaults to :data:`DEFAULT_EXTENSIONS`.
         names: Exact filenames to include regardless of extension.
             Defaults to :data:`DEFAULT_NAMES`.
+        files: Tracked files already listed by ``pipeline.scan`` (skips the ``git ls-files`` call).
+        path_filter: Predicate on repo-relative paths; files it rejects are left out.
 
     Returns:
         A :class:`KnowledgeGraph` populated with File and Folder nodes
@@ -63,15 +69,17 @@ def walk_repo(
     if names is None:
         names = DEFAULT_NAMES
 
-    # 1. Discover tracked files via git ls-files
-    result = subprocess.run(
-        ["git", "ls-files", "-z"],
-        cwd=repo_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    all_tracked = [f for f in result.stdout.split("\x00") if f]
+    # 1. Discover tracked files via git ls-files (or use the build's single scan)
+    if files is None:
+        result = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        files = [f for f in result.stdout.split("\x00") if f]
+    all_tracked = files if path_filter is None else [f for f in files if path_filter(f)]
 
     # 2. Filter by extension or exact name
     matched_files = [f for f in all_tracked if Path(f).suffix in extensions or Path(f).name in names]

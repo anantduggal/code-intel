@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
@@ -191,6 +192,8 @@ def walk_ts_repo(
     subdir: str = "packages/app/src",
     *,
     subdirs: list[str] | None | object = _UNSET,
+    files: list[str] | None = None,
+    path_filter: Callable[[str], bool] | None = None,
 ) -> KnowledgeGraph:
     """Walk the Frontend TS repository and build a KnowledgeGraph of File/Folder nodes.
 
@@ -202,6 +205,8 @@ def walk_ts_repo(
             - Not provided (default): uses ``subdir`` for backward compatibility.
             - ``None``: auto-discover all packages from ``pnpm-workspace.yaml``.
             - Explicit list: walk those specific directories.
+        files: Tracked files already listed by ``pipeline.scan`` (skips the ``git ls-files`` call).
+        path_filter: Predicate on repo-relative paths; files it rejects are left out.
 
     Returns:
         A :class:`KnowledgeGraph` populated with File and Folder nodes
@@ -223,20 +228,22 @@ def walk_ts_repo(
     else:
         dirs_to_walk = list(subdirs)  # type: ignore[arg-type]
 
-    # 1. Discover tracked files via git ls-files
-    try:
-        result = subprocess.run(
-            ["git", "ls-files", "-z"],
-            cwd=frontend_root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except subprocess.CalledProcessError:
-        logger.warning("git ls-files failed in %s, returning empty graph", frontend_root)
-        return graph
+    # 1. Discover tracked files via git ls-files (or use the build's single scan)
+    if files is None:
+        try:
+            result = subprocess.run(
+                ["git", "ls-files", "-z"],
+                cwd=frontend_root,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except subprocess.CalledProcessError:
+            logger.warning("git ls-files failed in %s, returning empty graph", frontend_root)
+            return graph
+        files = [f for f in result.stdout.split("\x00") if f]
 
-    all_tracked = [f for f in result.stdout.split("\x00") if f]
+    all_tracked = files if path_filter is None else [f for f in files if path_filter(f)]
 
     # 2. Filter to requested subdirs, TS extensions, and apply exclude patterns
     matched_files: list[str] = []

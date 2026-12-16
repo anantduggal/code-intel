@@ -64,6 +64,7 @@ from pipeline.parser import parse_repo
 from pipeline.name_cascade import changed_definition_names, files_mentioning, graph_definition_names
 from pipeline.process_detector import detect_processes
 from pipeline.structure_sync import sync_file_structure
+from pipeline.scan import ScanContext, build_scan_context
 from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_import_resolver import resolve_ts_imports
 from pipeline.ts_parser import parse_ts_repo
@@ -196,6 +197,7 @@ def _try_incremental_build(
     frontend_root: Path | None,
     verbose: bool,
     _log: Callable[[str], None],
+    scan: ScanContext | None = None,
 ) -> bool:
     """Attempt an incremental build. Returns True on success, False for fallback to full build.
 
@@ -208,6 +210,10 @@ def _try_incremental_build(
     manifest = BuildManifest.load(output_dir)
     if manifest is None:
         _log("No manifest found -- falling back to full build")
+        return False
+    scan = scan or ScanContext()
+    if manifest.path_filter != scan.fingerprint():
+        _log("Include/exclude patterns changed -- falling back to full build")
         return False
 
     # Step 2: Validate SHAs exist in git
@@ -239,13 +245,13 @@ def _try_incremental_build(
 
     # Step 4: Compute changed file sets
     be_head = _git_rev_parse(repo_path)
-    be_changes = compute_changed_files(repo_path, manifest.be_commit_sha, be_head, _is_python_source)
+    be_changes = compute_changed_files(repo_path, manifest.be_commit_sha, be_head, scan.source_predicate("be", _is_python_source))
 
     fe_changes = ChangedFileSet()
     fe_head = ""
     if frontend_root and frontend_root.exists() and manifest.fe_commit_sha:
         fe_head = _git_rev_parse(frontend_root)
-        fe_changes = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, _is_ts_source)
+        fe_changes = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, scan.source_predicate("fe", _is_ts_source))
 
     # Step 5: Check commit count (D-14)
     be_commit_count = _git_commit_count_between(repo_path, manifest.be_commit_sha, be_head)
@@ -342,7 +348,7 @@ def _try_incremental_build(
     all_py_reprocess = (be_changed_paths | {f for f in cascade_files if f.endswith(".py")}) - be_gone_paths
     if run_py_stages:
         _log("Re-walking and re-parsing changed Python files...")
-        fresh_walk = walk_repo(repo_path)
+        fresh_walk = walk_repo(repo_path, **scan.walk_kwargs("be", repo_path))
         for node in fresh_walk.iter_nodes():
             if node.file_path in be_changed_paths:
                 graph.add_node(node)
@@ -360,7 +366,7 @@ def _try_incremental_build(
     }
     if run_ts_stages and frontend_root:
         _log("Re-walking and re-parsing changed TypeScript files...")
-        ts_walk = walk_ts_repo(frontend_root, subdirs=None)
+        ts_walk = walk_ts_repo(frontend_root, subdirs=None, **scan.walk_kwargs("fe", frontend_root))
         for node in ts_walk.iter_nodes():
             if node.file_path in fe_changed_paths:
                 graph.add_node(node)
@@ -479,6 +485,8 @@ def _try_incremental_build(
         symbol_table=symbol_table,
     )
     manifest_out.pickle_checksum = new_checksum
+    manifest_out.path_filter = scan.fingerprint()
+    manifest_out.excluded = manifest.excluded
     manifest_out.save(output_dir)
 
     _log("Incremental build complete")
@@ -505,11 +513,32 @@ def cli() -> None:
     required=False,
     help="Path to a sibling frontend (TypeScript/TSX) repository. Leave empty to skip TS parsing.",
 )
-def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool, incremental: bool, frontend: str) -> None:
+@click.option("--exclude", "exclude", multiple=True, help="Path pattern to leave out (repeatable): 'vendor/', '**/migrations/**', '*_pb2.py'")
+@click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
+@click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
+def build(
+    repo: str,
+    db: str,
+    verbose: bool,
+    enrich: bool,
+    full_enrichment: bool,
+    incremental: bool,
+    frontend: str,
+    exclude: tuple[str, ...] = (),
+    exclude_file: Path | None = None,
+    config: Path | None = None,
+) -> None:
     """Build the complete code intelligence graph from a repository."""
     repo_path = Path(repo).resolve()
     if not (repo_path / ".git").exists():
         click.echo(f"Error: {repo_path} is not a git repository.", err=True)
+        sys.exit(1)
+    from code_intel.repo_config import ConfigError
+
+    try:
+        scan = build_scan_context(repo_path, exclude, exclude_file, config)
+    except ConfigError as exc:
+        click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
 
     db_path = Path(db)
@@ -539,6 +568,7 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
                 frontend_root_inc,
                 verbose,
                 _log_inc,
+                scan,
             )
         except Exception as exc:
             click.echo(f"  Incremental build failed ({exc}), falling back to full build")
@@ -566,7 +596,7 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
 
     # ── Sequential critical path (Phases 2-5) ──
     _log("Walking repository...")
-    graph = walk_repo(repo_path)
+    graph = walk_repo(repo_path, **scan.walk_kwargs("be", repo_path))
     _log(f"Found {graph.node_count} files/folders")
 
     _log("Parsing Python files...")
@@ -577,7 +607,7 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
     frontend_root = Path(frontend) if frontend else None
     if frontend_root and frontend_root.exists():
         _log("Walking Frontend repository...")
-        ts_graph = walk_ts_repo(frontend_root, subdirs=None)
+        ts_graph = walk_ts_repo(frontend_root, subdirs=None, **scan.walk_kwargs("fe", frontend_root))
         _log(f"Found {ts_graph.node_count} Frontend files/folders")
 
         # Merge TS file nodes into main graph
@@ -595,6 +625,8 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
             symbol_table.add(node)
     else:
         _log("Frontend repository not found, skipping TypeScript parsing")
+    for side, counts in scan.excluded().items():
+        click.echo(f"  Excluded {sum(counts.values())} {side} file(s) by pattern: " + ", ".join(f"{p} ({n})" for p, n in counts.items()))
 
     # -- TypeScript import resolution (v1.2 Phase 38) --
     if frontend_root and frontend_root.exists():
@@ -803,6 +835,8 @@ def build(repo: str, db: str, verbose: bool, enrich: bool, full_enrichment: bool
         symbol_table=symbol_table,
     )
     manifest_out.pickle_checksum = pickle_checksum
+    manifest_out.path_filter = scan.fingerprint()
+    manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
 
