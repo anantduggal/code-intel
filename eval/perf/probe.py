@@ -3,18 +3,13 @@
 import sys
 import time
 
-start = time.perf_counter()
-sys.path.insert(0, ".")
-import asyncio
-import json
-import statistics
-from importlib.util import find_spec
-from pathlib import Path
+async def probe(db, query, dest, start):
+    import json
+    import statistics
+    from importlib.util import find_spec
 
-from code_intel.explorer.app import create_mcp_server
+    from code_intel.explorer.app import create_mcp_server
 
-
-async def probe(db, query, dest):
     # The old benchmark checkouts predate the compact MCP surface.
     tool, args = "search", {"query": query}
     if find_spec("code_intel.mcp.surface") is None:
@@ -43,4 +38,9 @@ async def probe(db, query, dest):
 
 
 if __name__ == "__main__":
-    asyncio.run(probe(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])))
+    start = time.perf_counter()
+    sys.path.insert(0, ".")
+    import asyncio
+    from pathlib import Path
+
+    asyncio.run(probe(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), start))

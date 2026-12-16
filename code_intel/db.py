@@ -170,6 +170,7 @@ class KuzuAdapter:
                 "metadata": pa.array(metadata, pa.string()),
             })
             conn.execute("COPY CodeNode FROM node_table")
+            del node_table  # COPY resolves this local by name. Free it before the next batch.
 
     def _copy_edges(self, edges: Iterable[Edge], node_ids: set[str]) -> int:
         """Keep the highest-confidence edge per triple, first on ties."""
@@ -200,6 +201,7 @@ class KuzuAdapter:
                 "metadata": [json.dumps(e.metadata) for e in batch],
             })
             conn.execute("COPY CodeRelation FROM edge_table")
+            del edge_table
         return len(unique)
 
     def drop_and_recreate(self) -> None:
