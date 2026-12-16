@@ -45,10 +45,11 @@ class PluginInfo:
 
 def _builtins() -> list[LanguagePlugin]:
     from pipeline.languages.go import GoPlugin
+    from pipeline.languages.java import JavaPlugin
     from pipeline.languages.python import PythonPlugin
     from pipeline.languages.typescript import TypeScriptPlugin
 
-    return [PythonPlugin(), TypeScriptPlugin(), GoPlugin()]
+    return [PythonPlugin(), TypeScriptPlugin(), GoPlugin(), JavaPlugin()]
 
 
 def _validate(obj: object) -> LanguagePlugin:

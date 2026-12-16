@@ -76,7 +76,8 @@ def detect_communities(
     all_symbol_ids: set[str] = set()
     symbol_by_id: dict[str, Node] = {}
     for node in graph.iter_nodes():
-        if node.kind in _SYMBOL_KINDS:
+        # symbols of a language whose calls are not traced yet (calls_traced=False) have no call network to cluster
+        if node.kind in _SYMBOL_KINDS and not (node.metadata and node.metadata.get("calls_traced") is False):
             all_symbol_ids.add(node.id)
             symbol_by_id[node.id] = node
 

@@ -1252,7 +1252,9 @@ def detect_dead_code(
     symbol_by_id: dict[str, Node] = {}
     symbol_ids: set[str] = set()
     for node in graph.iter_nodes():
-        if node.kind in _SYMBOL_KINDS:
+        # a language plug-in below L3 marks its symbols calls_traced=False: with no CALLS edges, every one of
+        # them would look dead, so they are left out (no dead_status, reported as alive)
+        if node.kind in _SYMBOL_KINDS and not (node.metadata and node.metadata.get("calls_traced") is False):
             symbol_by_id[node.id] = node
             symbol_ids.add(node.id)
 
