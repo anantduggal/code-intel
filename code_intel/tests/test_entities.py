@@ -5,7 +5,14 @@ from __future__ import annotations
 import pytest
 
 from code_intel.tests.shop_fixture import build_shop_repo
-from search.entities import EntityLinker, is_natural_language, mentioned_names, mentioned_paths
+from search.entities import (
+    EntityLinker,
+    is_natural_language,
+    mentioned_names,
+    mentioned_paths,
+    traceback_frames,
+    without_frames,
+)
 from search.symbols import SymbolIndex
 
 
@@ -142,3 +149,30 @@ def test_a_module_path_links_its_file_and_case_must_match(tmp_path):
     # a lower-case word is not the CART constant: exact pinning is case-insensitive, linking is not
     assert "shop/settings.py:CART:Constant" not in linker.link("the code in settings.cart is not used at all")
     assert linker.link("we call load_settings twice on startup") == ["shop/settings.py:load_settings:Function"]
+
+
+_TRACEBACK = """Placing an order from the command line crashes:
+Traceback (most recent call last):
+  File "/srv/venv/lib/python3.12/site-packages/shop/checkout.py", line 3, in checkout
+    total = cart_total(cart)
+  File "/srv/venv/lib/python3.12/site-packages/shop/orders.py", line 10, in place
+    raise ValueError("cannot place an order for an empty cart")
+  File "/usr/lib/python3.12/json/__init__.py", line 231, in dumps
+    return _default_encoder.encode(obj)
+ValueError: cannot place an order for an empty cart
+"""
+
+
+def test_traceback_frames_are_innermost_first():
+    frames = traceback_frames(_TRACEBACK + "\nshop/cart.py:7: in add\n")
+    assert [name for _, _, name in frames] == ["add", "dumps", "place", "checkout"]
+    assert "cart_total" not in without_frames(_TRACEBACK)  # the frame's source line goes with it
+
+
+def test_a_traceback_links_its_frames_exactly_and_innermost_first(tmp_path):
+    root, index_dir, _ = build_shop_repo(tmp_path)
+    linker = EntityLinker(SymbolIndex.load(index_dir / "symbols.json"))
+    linked = linker.link(_TRACEBACK)
+    # place is a generic name with no link of its own; the frame's file makes it one method. json is not in the repo.
+    assert linked[:2] == ["shop/orders.py:OrderService.place:Method", "shop/checkout.py:checkout:Function"]
+    assert "shop/orders.py:OrderService.place:Method" not in linker.link(_TRACEBACK, traceback=False)
