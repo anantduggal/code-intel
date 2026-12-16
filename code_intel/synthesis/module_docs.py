@@ -903,6 +903,17 @@ def _history_section(
     every author's weight by the same factor (0.5 ** (days / 180)), so the ranking does not change with it.
     Mechanical commits are left out of the table, as `code-intel why` folds them.
     """
+    w.add("## Owners and recent changes", "", _owners_line(touching, head_date), "")
+    first, rows = _shown(touching, history.complete, top)
+    if first is not None:  # with a shallow or truncated history the oldest commit read did not add the module
+        _introduced(w, mod, first, history.prs)
+    if rows:
+        _changes_table(w, mod, rows, history.prs)
+    w.facts.append({"t": "count", "key": "commits_touching", "module": mod.path, "value": len(touching)})
+
+
+def _owners_line(touching: list[Commit], head_date: datetime | None) -> str:
+    """The three most active authors, each commit weighted by half every 180 days before HEAD."""
     weight: dict[str, float] = defaultdict(float)
     count: Counter[str] = Counter()
     last: dict[str, str] = {}
@@ -912,31 +923,28 @@ def _history_section(
         count[c.author] += 1
         last.setdefault(c.author, c.date[:10])
     owners = sorted(weight, key=lambda a: (-weight[a], a))[:3]
-    w.add("## Owners and recent changes", "")
-    w.add(
-        "Most active authors (commits, weighted toward the last six months): "
-        + ", ".join(f"{_md(a)} ({count[a]} commits, last {last[a]})" for a in owners)
-        + ".",
-        "",
-    )
-    first, rows = _shown(touching, history.complete, top)
-    if first is not None:  # with a shallow or truncated history the oldest commit read did not add the module
-        reason, refs = _commit_why(first, history.prs)
-        tail = f" ({', '.join(refs)})" if refs else ""
-        w.add(f"Introduced in {_code(first.sha[:9])} on {first.date[:10]}: {_md(_one_line(first.subject, 100))}{tail}.")
-        if reason:
-            w.add(f"> {_quoted(reason, 220)}")
-        w.add("")
-        w.facts.append(_commit_fact(mod, first, "introduced", reason, history.prs))
-    if rows:
-        w.add("| Commit | Date | Subject | Why |", "|---|---|---|---|")
-        for c in rows:
-            reason, refs = _commit_why(c, history.prs)
-            why = "; ".join(x for x in (_md(", ".join(refs)), _quoted(reason, 140) if reason else "") if x)
-            w.add(f"| {_code(c.sha[:9])} | {c.date[:10]} | {_md(_one_line(c.subject, 90))} | {why} |")
-            w.facts.append(_commit_fact(mod, c, "changed", reason, history.prs))
-        w.add("")
-    w.facts.append({"t": "count", "key": "commits_touching", "module": mod.path, "value": len(touching)})
+    named = ", ".join(f"{_md(a)} ({count[a]} commits, last {last[a]})" for a in owners)
+    return f"Most active authors (commits, weighted toward the last six months): {named}."
+
+
+def _introduced(w: _PageWriter, mod: Module, first: Commit, prs: dict[str, int]) -> None:
+    reason, refs = _commit_why(first, prs)
+    tail = f" ({', '.join(refs)})" if refs else ""
+    w.add(f"Introduced in {_code(first.sha[:9])} on {first.date[:10]}: {_md(_one_line(first.subject, 100))}{tail}.")
+    if reason:
+        w.add(f"> {_quoted(reason, 220)}")
+    w.add("")
+    w.facts.append(_commit_fact(mod, first, "introduced", reason, prs))
+
+
+def _changes_table(w: _PageWriter, mod: Module, rows: list[Commit], prs: dict[str, int]) -> None:
+    w.add("| Commit | Date | Subject | Why |", "|---|---|---|---|")
+    for c in rows:
+        reason, refs = _commit_why(c, prs)
+        why = "; ".join(x for x in (_md(", ".join(refs)), _quoted(reason, 140) if reason else "") if x)
+        w.add(f"| {_code(c.sha[:9])} | {c.date[:10]} | {_md(_one_line(c.subject, 90))} | {why} |")
+        w.facts.append(_commit_fact(mod, c, "changed", reason, prs))
+    w.add("")
 
 
 def _call_map(mod: Module, idx: _Index, size: int, w: _PageWriter) -> list[str]:
@@ -1171,6 +1179,20 @@ def select_modules(idx: _Index, opts: DocsOptions) -> list[Module]:
     return sorted(mods, key=lambda m: m.path)
 
 
+def _read_history(repo_root: Path, opts: DocsOptions) -> tuple[History, set[str]]:
+    """The commits the pages cite (a frontend repository's too, with its paths prefixed), whether that history reaches
+    each repository's first commit, and the shas of ``repo_root``'s own commits: the only ones whose PR is looked up."""
+    if not opts.git:
+        return History(), set()
+    own = read_git_history(repo_root, opts.max_commits)
+    history = History(commits=own, complete=len(own) < opts.max_commits and not _is_shallow(repo_root))
+    if opts.frontend_root is not None:
+        fe = read_git_history(opts.frontend_root, opts.max_commits, prefix="frontend/")
+        history.commits = sorted(own + fe, key=lambda c: c.date, reverse=True)
+        history.complete = history.complete and len(fe) < opts.max_commits and not _is_shallow(opts.frontend_root)
+    return history, {c.sha for c in own}
+
+
 def _merge_prs_for_pages(repo_root: Path, history: History, mods: list[Module], own: set[str]) -> dict[str, int]:
     """PR numbers for every commit the pages will show, in one batch: one ``git name-rev`` for all pages rather than
     one per page. Only ``repo_root``'s own commits are asked about (a frontend checkout has its own history)."""
@@ -1197,16 +1219,7 @@ def generate_docs(
     sources = _Sources(repo_root, opts.frontend_root)
     idx = _Index(graph, sources)
     head, head_date = _git_head(repo_root) if opts.git else ("", None)
-    history = History()
-    own: list[Commit] = []
-    if opts.git:
-        own = read_git_history(repo_root, opts.max_commits)
-        history.commits = own
-        history.complete = len(own) < opts.max_commits and not _is_shallow(repo_root)
-        if opts.frontend_root is not None:
-            fe = read_git_history(opts.frontend_root, opts.max_commits, prefix="frontend/")
-            history.commits = sorted(own + fe, key=lambda c: c.date, reverse=True)
-            history.complete = history.complete and len(fe) < opts.max_commits and not _is_shallow(opts.frontend_root)
+    history, own = _read_history(repo_root, opts)
 
     manifest_path = out_dir / MANIFEST_NAME
     old_manifest: dict[str, Any] = {}
@@ -1222,8 +1235,7 @@ def generate_docs(
 
     mods = select_modules(idx, opts)
     documented = {m.path for m in mods}
-    if history.commits:
-        history.prs = _merge_prs_for_pages(repo_root, history, mods, {c.sha for c in own})
+    history.prs = _merge_prs_for_pages(repo_root, history, mods, own)
     pages: list[PageInfo] = []
     writes: dict[str, str] = {}
     for m in mods:

@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -119,22 +120,78 @@ def _git(root: Path, *args: str) -> str | None:
 
 
 def check_commit(fact: dict, root: Path, folder_files: dict[str, list[str]]) -> tuple[bool, str]:
-    sha, module = fact["sha"], fact["module"]
-    message = _git(root, "show", "-s", "--format=%B", sha)
+    """A cited commit holds when it exists, changed a file of its folder, its message says the quoted reason and,
+    when cited as the one that introduced the folder, no earlier commit changed the folder's files."""
+    message = _git(root, "show", "-s", "--format=%B", fact["sha"])
     if message is None:
         return False, "no such commit"
-    changed = (_git(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", sha) or "")
-    if not any(posixpath.dirname(f) == module for f in changed.splitlines()):
-        return False, "the commit changed no file of this folder"
+    rules = (
+        lambda: _changed_no_file_of(fact, root),
+        lambda: _misquotes(fact, message),
+        lambda: _not_the_first(fact, root, folder_files),
+    )
+    failure = next((why for rule in rules if (why := rule())), "")
+    return not failure, failure
+
+
+def _changed_no_file_of(fact: dict, root: Path) -> str:
+    changed = _git(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", fact["sha"]) or ""
+    if any(posixpath.dirname(f) == fact["module"] for f in changed.splitlines()):
+        return ""
+    return "the commit changed no file of this folder"
+
+
+def _misquotes(fact: dict, message: str) -> str:
     reason = (fact.get("reason") or "").removesuffix("...").rstrip(". ")
-    if reason and reason not in " ".join(message.split()):
-        return False, f"its message does not say {reason[:60]!r}"
-    if fact.get("role") == "introduced":
-        parents = (_git(root, "rev-list", "--parents", "-n1", sha) or "").split()[1:]
-        files = folder_files.get(module, [])
-        if parents and files and _git(root, "rev-list", "--no-merges", "-n1", *parents, "--", *files):
-            return False, "an earlier commit changed this folder's files"
-    return True, ""
+    if not reason or reason in " ".join(message.split()):
+        return ""
+    return f"its message does not say {reason[:60]!r}"
+
+
+def _not_the_first(fact: dict, root: Path, folder_files: dict[str, list[str]]) -> str:
+    if fact.get("role") != "introduced":
+        return ""
+    parents = (_git(root, "rev-list", "--parents", "-n1", fact["sha"]) or "").split()[1:]
+    files = folder_files.get(fact["module"], [])
+    if parents and files and _git(root, "rev-list", "--no-merges", "-n1", *parents, "--", *files):
+        return "an earlier commit changed this folder's files"
+    return ""
+
+
+@dataclass
+class _Grader:
+    """Each fact type's oracle. A check returns (holds, why not), or None for a fact it does not grade."""
+
+    src: Checkout
+    root: Path
+    tracked: Counter[str]
+    folder_files: dict[str, list[str]]
+    calls: set[tuple[str, str]] | None  # None without a graph: edge facts are then collected, not graded
+    seen_sym: set[tuple[str, int | None]] = field(default_factory=set)
+
+    def sym(self, f: dict) -> tuple[bool, str] | None:
+        key = (f["id"], f.get("line"))
+        if key in self.seen_sym:  # one symbol cited on several pages is one fact
+            return None
+        self.seen_sym.add(key)
+        return check_sym(f, self.src)
+
+    def doc(self, f: dict) -> tuple[bool, str] | None:
+        return check_doc(f, self.src)
+
+    def history(self, f: dict) -> tuple[bool, str] | None:
+        return check_commit(f, self.root, self.folder_files)
+
+    def count(self, f: dict) -> tuple[bool, str] | None:
+        if f["key"] != "files" or f["module"] is None:  # only file counts have an independent oracle
+            return None
+        have = self.tracked.get(f["module"], 0)
+        return have == f["value"], f"git ls-files has {have}, page says {f['value']}"
+
+    def edge(self, f: dict) -> tuple[bool, str] | None:
+        if self.calls is None:
+            return None
+        return (f["src"], f["dst"]) in self.calls, "edge not in graph"
 
 
 def run(args: argparse.Namespace) -> dict:
@@ -142,42 +199,28 @@ def run(args: argparse.Namespace) -> dict:
     manifest = json.loads((docs / "docs.json").read_text())
     src = Checkout(Path(args.src))
     tracked = tracked_source_counts(Path(args.src))
-    folder_files = tracked_source_files(Path(args.src))
     graph = None
     if args.db:
         from code_intel.synthesis.module_docs import load_graph
 
         graph = load_graph(Path(args.db))
-    edge_set = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == "CALLS"} if graph else set()
+    calls = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == "CALLS"} if graph is not None else None
+    grader = _Grader(src, Path(args.src), tracked, tracked_source_files(Path(args.src)), calls)
+    checks = {"sym": grader.sym, "doc": grader.doc, "history": grader.history, "count": grader.count, "edge": grader.edge}
 
     tally: dict[str, Counter[str]] = defaultdict(Counter)
     failures: list[dict] = []
-    seen_sym: set[tuple[str, int | None]] = set()
     edge_facts: list[dict] = []
     for page in manifest["pages"]:
         for f in page["facts"]:
-            t = f["t"]
-            if t == "sym":
-                key = (f["id"], f.get("line"))
-                if key in seen_sym:
-                    continue
-                seen_sym.add(key)
-                ok, why = check_sym(f, src)
-            elif t == "doc":
-                ok, why = check_doc(f, src)
-            elif t == "history":
-                ok, why = check_commit(f, Path(args.src), folder_files)
-            elif t == "count" and f["key"] == "files" and f["module"] is not None:
-                have = tracked.get(f["module"], 0)
-                ok, why = have == f["value"], f"git ls-files has {have}, page says {f['value']}"
-            elif t == "edge":
-                edge_facts.append(f)
-                if graph is None:
-                    continue
-                ok, why = (f["src"], f["dst"]) in edge_set, "edge not in graph"
-            else:
+            if f["t"] == "edge":
+                edge_facts.append(f)  # Jedi grades these below, with or without a graph check here
+            check = checks.get(f["t"])
+            verdict = check(f) if check else None
+            if verdict is None:
                 continue
-            tally[t]["ok" if ok else "bad"] += 1
+            ok, why = verdict
+            tally[f["t"]]["ok" if ok else "bad"] += 1
             if not ok:
                 failures.append({"page": page["page"], **f, "why": why})
 
