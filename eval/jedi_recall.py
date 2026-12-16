@@ -60,7 +60,9 @@ def _shape(fn) -> str:
 def _load_graph(db: str):
     import kuzu
 
-    conn = kuzu.Connection(kuzu.Database(db, read_only=True))
+    from code_intel.db import open_database  # bounded address-space reservation (main 39f503e)
+
+    conn = kuzu.Connection(open_database(db, read_only=True))
     res = conn.execute(
         "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'File'] "
         "RETURN n.id, n.kind, n.name, n.file_path, n.start_line, n.end_line"
