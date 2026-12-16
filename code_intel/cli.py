@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 import click
 import uvicorn
 
+from code_intel.companions.cli import companions
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.explorer.command import register as register_explorer
 from code_intel.graph import KnowledgeGraph
@@ -1339,6 +1340,7 @@ def _register_graph_commands() -> None:
 
 
 _register_graph_commands()
+cli.add_command(companions)
 # `explore` lives in code_intel/explorer/command.py, next to the page it serves.
 register_explorer(cli)
 
