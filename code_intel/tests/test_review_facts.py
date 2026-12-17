@@ -183,3 +183,10 @@ def test_a_constructor_is_called_through_its_class(git_repo):
     report = review(repo.path, "HEAD~1..HEAD")
     assert "caller:shop/api.py:5" in _by_id(report)
     assert "__init__ has no caller" not in evidence_block(report)
+
+
+def test_a_model_without_tools_is_told_to_judge_from_the_code_shown(git_repo):
+    report = _changed(_shop(git_repo), CART.replace("sum(items)", "sum(items) * 2"))
+    agent, call = evidence_block(report).splitlines()[-1], evidence_block(report, tools=False).splitlines()[-1]
+    assert "open the file" in agent
+    assert "open the file" not in call and "from the code shown here" in call

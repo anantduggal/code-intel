@@ -157,10 +157,13 @@ def _tier(f: Fact) -> int:
     return 0 if f.proof else order.get((f.kind, near), 4)
 
 
-def evidence_block(report: Report, cap: int = BLOCK_CAP, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET) -> str:
+def evidence_block(
+    report: Report, cap: int = BLOCK_CAP, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET, *, tools: bool = True
+) -> str:
     """The report's facts as a prompt block: what the graph cannot know first, then the facts ranked and capped at *cap*
     entries, the first *code_entries* callers and callees with their code (within *budget* characters), and the
-    instruction that makes the model use them."""
+    instruction that makes the model use them. *tools*: the model can open files (an agent), or it has only this
+    prompt (one model call), and is then told to judge from the code shown."""
     shown = sorted(report.facts, key=_tier)[:cap]  # stable: within a tier, the order found (nearest first)
     unknown = [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *_unknown(report)]
     if not shown and not unknown:
@@ -175,11 +178,17 @@ def evidence_block(report: Report, cap: int = BLOCK_CAP, code_entries: int = COD
         spend = sum(len(c) for c in code)
         lines += [*as_lines([fact]), *(code if spend <= budget else [])]
         budget -= spend if spend <= budget else 0
-    rule = (
-        "For each listed caller, check it still holds under the new behaviour; open the file if needed. Cite an "
-        "entry by its [id] when an issue rests on it."
-    )
-    return "\n".join([*lines, "", rule])
+    return "\n".join([*lines, "", RULE if tools else RULE_NO_TOOLS])
+
+
+RULE = (
+    "For each listed caller, check it still holds under the new behaviour; open the file if needed. Cite an entry by "
+    "its [id] when an issue rests on it."
+)
+RULE_NO_TOOLS = (
+    "For each listed caller, check from the code shown here whether it still holds under the new behaviour. Cite an "
+    "entry by its [id] when an issue rests on it."
+)
 
 
 _NOTHING = "CODE OUTSIDE THE DIFF: code-intel finds no caller, callee or test of the changed code."
