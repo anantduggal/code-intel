@@ -47,4 +47,14 @@ declaration's symbols are then lost.
 
 ## Accuracy
 
-ACCURACY
+Graded against the Kotlin compiler's own symbols, from scip-java 0.14.2's Kotlin indexer
+([decision 0058](decisions/0058-kotlin-symbols-on-the-java-graph-model.md) has the commands):
+
+| | okio 3.18.2 | kotlinx.coroutines 1.11.0 |
+|---|---|---|
+| Definitions recall | 0.980 (1,240 / 1,266) | 0.983 (2,291 / 2,330) |
+| Precision, the second half of each `expect`/`actual` pair set apart | 0.976 | 0.989 |
+| Precision, both halves counted | 0.782 | 0.969 |
+
+The compiler names an `expect` declaration and its `actual` once, the graph twice. The misses come from the
+grammar's known gaps above.

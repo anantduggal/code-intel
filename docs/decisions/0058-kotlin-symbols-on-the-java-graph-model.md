@@ -1,6 +1,6 @@
 # 0058. Kotlin's symbols take the Java graph's shapes, and are graded against the Kotlin compiler's own symbols
 
-**Status:** Accepted (Kotlin plug-in, L1).
+**Status:** Proposed (Kotlin plug-in, L1).
 
 ## Context
 
@@ -41,10 +41,10 @@ are two nodes, one per file, sharing one qualified name (metadata `modifiers` sa
 
 **Oracle.** scip-java 0.14.2 bundles a Kotlin indexer built on the Kotlin Analysis API
 (`org.scip_code.scip_java.kotlin_analysis.MainKt`), the same one `scip-java index` runs for a Gradle Kotlin project.
-It runs offline from the coursier cache, with no build tool. `tools/scip_kotlin_local.sh` in the lane passes it a
-project's JVM source sets as one module, with the Kotlin standard library on the classpath, then aggregates the
-shards. The scorer is the shared one (`eval/scip_oracle.py`). Its Kotlin profile (`eval/oracle/kotlin_scip.py`) counts
-a definition as a symbol when the identifier at its position is its own name. That one rule leaves out everything
+It runs from the coursier cache, with no build tool: it is given a project's JVM source sets as one module, with the
+Kotlin standard library on the classpath, and `scip-java aggregate` merges its shards (the commands are under
+Evidence). The scorer is the shared one (`eval/scip_oracle.py`). Its Kotlin profile (`eval/oracle/kotlin_scip.py`)
+counts a definition as a symbol when the identifier at its position is its own name. That one rule leaves out everything
 the compiler synthesises: a data class's `copy`, `componentN` and `equals`, property getters (which display as the
 property's name), and an object's `INSTANCE`.
 
@@ -65,7 +65,39 @@ property's name), and an object's `INSTANCE`.
 
 ## Evidence
 
-EVIDENCE
+scip-java 0.14.2's Kotlin indexer on Temurin 17.0.21.1, with the Kotlin standard library 2.4.21 that scip-java's own
+classpath brings, over each project's JVM source sets. For okio:
+
+```bash
+cs fetch --classpath org.scip-code:scip-java:0.14.2 > cp.txt  # coursier
+java -cp "$(cat cp.txt)" org.scip_code.scip_java.kotlin_analysis.MainKt --sourceroot okio --targetroot shards \
+  --classpath kotlin-stdlib-2.4.21.jar --jdk-home "$JAVA_HOME" \
+  okio/okio/src/{commonMain,zlibMain,systemFileSystemMain,nonJsMain,jvmMain}
+java -cp "$(cat cp.txt)" org.scip_code.scip_java.ScipJava aggregate --output index.scip shards
+code-intel build --repo okio --db out/graph.db
+python -m eval.oracle.kotlin_scip --index index.scip --repo okio --graph out
+```
+
+kotlinx.coroutines is indexed the same way over `kotlinx-coroutines-core/{common,concurrent,jvm}/src`.
+
+| | okio 3.18.2 (9403a09) | kotlinx.coroutines 1.11.0 (8564f65) |
+|---|---|---|
+| Documents indexed | 96 | 169 |
+| Definitions recall | 0.980 (1,240 / 1,266) | 0.983 (2,291 / 2,330) |
+| Definitions precision | 0.782 (1,240 / 1,585) | 0.969 (2,291 / 2,365) |
+| Precision, the second half of each `expect`/`actual` pair set apart | 0.976 (1,240 / 1,270) | 0.989 (2,291 / 2,316) |
+
+- **The halves.** The compiler gives an `expect` declaration and its `actual` one symbol; the graph has a node for each
+  (315 on okio, 49 on kotlinx.coroutines). 30 and 25 extra nodes remain.
+- **The misses** are the grammar's (tree-sitter-kotlin 1.1.0), not the model's. A soft keyword used as a name fails
+  the parse, and the declarations around it are lost: on okio, 20 in `ByteString.kt` (a `get(..)` call on the line
+  after a local `val`) and 6 in `CipherSource.kt` (an assignment to a variable named `final`); on kotlinx.coroutines,
+  28 in `Semaphore.kt` (an argument named `suspend`). 8 in kotlinx.coroutines' `LockFreeLinkedList.kt` and 3 elsewhere
+  are not yet traced. Three other misreads are recovered or masked (`docs/kotlin.md`); together they found 4
+  definitions on okio and 57 on kotlinx.coroutines, and lost none.
+- **Calls and imports** are not produced at L1: the index's 1,018 and 2,187 calls are all unmatched.
+- **Cost**, one build on a Linux server: parsing okio's 313 Kotlin files takes 0.4 s of a 1.5 s build, and
+  kotlinx.coroutines' 1,039 files 0.7 s of 2.3 s.
 
 ## Consequences
 
