@@ -110,6 +110,18 @@ def test_a_changed_config_file_loads_the_config_skill_for_the_file(svc):
     assert _fired(change) == {"config-keys": ["svc/settings.yaml"]}
 
 
+def test_a_key_read_at_import_time_loads_the_config_skill_for_its_file(svc):
+    change = _change(svc, "svc/orders.py", "\n\n@dataclass", '\nTIMEOUT = os.getenv("ORDER_TIMEOUT", "10")\n\n\n@dataclass')
+    assert _fired(change) == {"config-keys": ["svc/orders.py"]}
+
+
+def test_a_module_level_line_that_reads_no_config_loads_nothing(svc):
+    change = _change(svc, "svc/orders.py", "\n\n@dataclass", '\nLABEL = {}.get("name", None)\n\n\n@dataclass')
+    scope = next(t for t in change.symbols if t.head_id == "svc/orders.py")
+    assert scope.tags == frozenset() and scope.lines == {"added"}
+    assert _fired(change) == {}
+
+
 # -- negative controls: the same files, kinds of change no skill is about ---------------------------------------------
 
 

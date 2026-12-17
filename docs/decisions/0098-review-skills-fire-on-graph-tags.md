@@ -25,7 +25,9 @@ Its body is at most six checks. A trigger is data from a closed set of predicate
 
 The keys of one trigger must all hold, and any trigger fires the skill. The tags form a closed, versioned
 vocabulary, read at review time for the changed symbols only. They come from the two snapshots the review already
-builds: `is_async`, decorators, bases, source lines and call edges.
+builds: `is_async`, decorators, bases, source lines and call edges. A changed file's module scope (its lines inside
+no function and no class) is one more target, named by the file's path. It has no symbol tags, so only line
+triggers fire on it: a key read at import time is still seen.
 
 Matching reads frontmatter only; a body is read when the skill fires. `review --skills` gives the model the matched
 skills, then the per-class checklists of kinds that no skill replaces, after every other part of the prompt. The

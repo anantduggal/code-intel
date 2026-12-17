@@ -114,7 +114,33 @@ def tag_change(ctx) -> list[Tagged]:
     pairs = {**{s: s for s in ctx.modified_ids}, **dict.fromkeys(ctx.removed_ids), **ctx.moved, **ctx.renamed}
     added = ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())
     rows = sorted(pairs.items()) + [(None, h) for h in sorted(added)]
-    return [_tagged(ctx, b, h, base, head) for b, h in rows]
+    return [_tagged(ctx, b, h, base, head) for b, h in rows] + _module_scopes(ctx)
+
+
+def _module_scopes(ctx) -> list[Tagged]:
+    """Each changed Python file's module scope (its lines inside no function and no class) as one more target, by its
+    path. A key read or an await at import time belongs to no symbol, so a trigger on a change's own lines would
+    never see it. The scope has no symbol tags, so only line triggers (added_any, removed_any) fire on it."""
+    out = []
+    for path in sorted({*ctx.added_by_file, *ctx.removed_by_file}):
+        added = _outside(ctx.hix, path, ctx.added_by_file.get(path, set()))
+        removed = _outside(ctx.bix, path, ctx.removed_by_file.get(path, set()))
+        lines = frozenset(side for side, own in (("removed", removed), ("added", added)) if own)
+        if path.endswith(".py") and lines:
+            empty = frozenset()
+            out.append(Tagged(path, path, path, empty, empty, lines, _shown(ctx.head, path, added), _shown(ctx.base, path, removed)))
+    return out
+
+
+def _outside(ix, path: str, changed: set[int]) -> list[int]:
+    """The *changed* lines of *path* that no function, method or class spans."""
+    spans = {
+        n
+        for c in ix.by_file.get(path, [])
+        if c.kind in _SYMBOLS and c.start_line
+        for n in range(c.start_line, (c.end_line or c.start_line) + 1)
+    }
+    return sorted(set(changed) - spans)
 
 
 def _tagged(ctx, base_id: str | None, head_id: str | None, base: Tagger, head: Tagger) -> Tagged:
