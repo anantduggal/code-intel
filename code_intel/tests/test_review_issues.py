@@ -306,3 +306,20 @@ def test_the_review_model_runs_isolated_with_no_tools_no_mcp_and_no_instructions
     argv = seen["argv"]
     assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--mcp-config") + 1] == '{"mcpServers": {}}'
     assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
+
+
+def test_a_finding_that_cites_only_the_projects_docs_stays_minor_and_says_so(shop, model, monkeypatch):
+    from code_intel.review import engine
+    from code_intel.review.facts import Fact
+
+    doc = Fact("doc:docs/cart.md:3", "doc", "total", "docs/cart.md", 3, "An empty cart totals 0.", "the project's docs on total")
+    real = engine.changed_symbol_facts
+    monkeypatch.setattr(engine, "changed_symbol_facts", lambda *a: [*real(*a), doc])
+    cites_doc = ON_CHANGE | {"evidence": [{"kind": "doc", "path": "docs/cart.md", "line": 3, "fact": "[doc:docs/cart.md:3]"}]}
+    model["issues"] = [cites_doc]
+    data = json.loads(run(shop, "--format", "json")[1])
+    (issue,) = data["issues"]
+    assert issue["severity"] == "minor" and issue["why"].startswith(
+        "cites the project's docs only (intent, not a defect): [doc:docs/cart.md:3]"
+    )
+    assert data["stats"]["model_prompt"]["docs"] == 1 and data["stats"]["model_prompt"]["facts"] >= 1  # counted apart
