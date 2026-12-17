@@ -167,14 +167,14 @@ def test_unknown_or_conflicting_types_give_no_edge(tmp_path: Path) -> None:
         tmp_path,
         (
             "from shop.models import Cart, Order\n\n\n"
-            "def make():\n"
-            "    return Cart()\n"
+            "def make(value):\n"
+            "    return value\n"
             "\n\n"
             "class Mixed:\n"
             "    def __init__(self, flag):\n"
             "        self.thing = Cart() if flag else None\n"
             "        self.item = Cart()\n"
-            "        self.mystery = make()\n"
+            "        self.mystery = make(1)\n"
             "\n"
             "    def reset(self):\n"
             "        self.item = Order()\n"

@@ -841,6 +841,37 @@ def _value_alternatives(value: Any | None) -> list[Any]:
     return [v for branch in branches for v in _value_alternatives(branch)]
 
 
+def _returned_values(func: Any) -> list[Any] | None:
+    """The values a def's own ``return`` statements give (each branch of ``a if c else b``; ``return`` and ``None``
+    aside, as ``x = None`` is). None for a generator: calling it gives no returned value."""
+    values: list[Any] = []
+    stack = [func.child_by_field_name("body")]
+    while stack:
+        node = stack.pop()
+        if node is None or node.type in _SCOPE_NODES:
+            continue
+        if node.type == "yield":
+            return None
+        if node.type == "return_statement" and node.named_children:
+            values.extend(_value_alternatives(node.named_children[0]))
+        stack.extend(node.named_children)
+    return values
+
+
+def _returned_hint(value: Any, scope: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
+    """The hint of one returned value: a name's in the def's scope (``self``: the class it is called on), else the
+    value's own (``T(...)``, ``a.f(...)``, ``a.b``)."""
+    if value.type != "identifier":
+        return _chain_value_hint(value)
+    return ("annotation", "Self") if value.text == b"self" else scope.get(value.text.decode("utf-8", errors="replace"))
+
+
+def _holds_statements(node_type: str) -> bool:
+    """A node a ``def`` statement may sit in: a block, a compound statement, a clause, a definition."""
+    return node_type in ("module", "block") or (
+        node_type != "expression_statement" and node_type.endswith(("_statement", "_clause", "_definition")))
+
+
 def _loop_bindings(loop: Any) -> list[tuple[Any, tuple[str, str] | None]]:
     """Each name a ``for`` target binds (a statement's or a comprehension clause's) with its hint, None if unknown:
     ``for x in it`` -> an element of ``it``; ``for i, x in enumerate(it)`` -> x is one; ``for a, b in zip(xs, ys)``
@@ -1425,6 +1456,8 @@ class _ClassResolver:
         self._type_cache: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
+        self._defs_cache: dict[str, dict[int, Any]] = {}
+        self._returned_cache: dict[tuple[str, str | None], tuple[str | None, frozenset[str]]] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
 
     def _note(self, path: str) -> None:
@@ -1878,7 +1911,36 @@ class _ClassResolver:
             return self.class_ref(ret, fn.file_path)
         if owner is not None and "@classmethod" in (fn.decorators or []):
             return owner
-        return None
+        return self._memo(self._returned_cache, (fn.id, owner), None, self._returned, fn, owner)
+
+    def _returned(self, fn: Node, owner: str | None) -> str | None:
+        """The class an unannotated def returns, read from its body: every value its ``return`` statements give,
+        typed in its own scope, is one class. Disagreeing or unknown values, a generator -> None. Only a module-level
+        function or a method of a module-level class: a def nested in a def also sees its owner's locals."""
+        if fn.id.rsplit(":", 2)[1].count(".") > (fn.kind == NodeKind.METHOD):
+            return None
+        func = self._defs(fn.file_path).get(fn.start_line) if fn.start_line is not None else None
+        values = _returned_values(func) if func is not None else None
+        if not values:
+            return None
+        scope = _collect_receiver_hints(func, outer=self._module_hints(fn.file_path))
+        hints = [_returned_hint(value, scope) for value in values]
+        found = {self.from_hint(h, fn.file_path, ctx_class=owner, scope=scope, depth=1) if h else None for h in hints}
+        return found.pop() if len(found) == 1 else None
+
+    def _defs(self, file_path: str) -> dict[int, Any]:
+        """``file_path``'s ``def`` statements by line, read from the module itself (the build's view)."""
+        if file_path not in self._defs_cache:
+            tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
+            found: dict[int, Any] = {}
+            stack = [] if tree.root_node.has_error else [tree.root_node]
+            while stack:
+                node = stack.pop()
+                if node.type == "function_definition":
+                    found[node.start_point[0] + 1] = node
+                stack.extend(c for c in node.named_children if _holds_statements(c.type))
+            self._defs_cache[file_path] = found
+        return self._defs_cache[file_path]
 
     def _bases(self, class_id: str) -> list[str]:
         self._note(class_id.rsplit(":", 2)[0])
