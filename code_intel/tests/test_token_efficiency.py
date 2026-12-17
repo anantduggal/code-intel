@@ -541,7 +541,7 @@ class TestScopedQuery:
         # Should NOT have snippet text
         assert "snippet for func_" not in output
         # Should NOT have process group headers
-        assert "### auth_flow" not in output
+        assert "### `auth_flow`" not in output
 
     def test_query_include_all(self):
         """include=['all'] returns full output with snippets and process groups."""
@@ -552,7 +552,7 @@ class TestScopedQuery:
         # Full output has snippets
         assert "snippet for func_0" in output
         # Full output has process group headers
-        assert "### auth_flow" in output
+        assert "### `auth_flow`" in output
 
     def test_query_include_snippets(self):
         """include=['snippets'] adds text snippets to results."""
@@ -562,7 +562,7 @@ class TestScopedQuery:
         # Should have snippet text
         assert "snippet for func_0" in output
         # Should NOT have process group headers
-        assert "### auth_flow" not in output
+        assert "### `auth_flow`" not in output
 
     def test_query_include_process_groups(self):
         """include=['process_groups'] shows process-grouped layout."""
@@ -571,7 +571,7 @@ class TestScopedQuery:
         output = format_query_results(results, process_groups, "", include=["process_groups"])
 
         # Should have process group headers
-        assert "### auth_flow" in output
+        assert "### `auth_flow`" in output
 
     def test_query_empty_results_unchanged(self):
         """Empty results message stays the same regardless of include."""
