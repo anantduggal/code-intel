@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.advanced.resolve import NodeInfo, node_infos
-from code_intel.advanced.tests_for import SelectedTest, select_tests
+from code_intel.advanced.tests_for import SelectedTest, Selector
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
@@ -65,23 +65,23 @@ def _test_files(hits: list[SelectedTest]) -> list[str]:
     return list(dict.fromkeys(h.node.file_path for h in hits))
 
 
-def tests_to_run(adapter: Any, targets: list[NodeInfo], diffs: list[FileDiff], roots: dict[str, Path]) -> list[str]:
+def tests_to_run(selector: Selector, targets: list[NodeInfo], diffs: list[FileDiff]) -> list[str]:
     """Test files to run for ``targets``: those with a direct path to them, closest first, then test files the diff
     edits.
 
     The selection is ``tests_for``'s, the same as ``code-intel tests-for``. Only direct paths are kept (no hop
     through an object of a class, no name match): on click 8.3.2 → 8.3.3 they list 16 of the 17 test files that run
-    the change, at precision 0.89. Every signal would list about half of click's suite. ``roots`` (graph path
-    prefix → directory) lets it read fixtures' source, as ``code-intel tests-for`` does.
+    the change, at precision 0.89. Every signal would list about half of click's suite. The selector reads
+    fixtures' source from the repository, as ``code-intel tests-for`` does.
     """
-    hits = select_tests(adapter, targets, roots=roots) if targets else []
+    hits = selector.select(targets) if targets else []
     listed = _test_files([h for h in hits if h.depth is not None and not h.may])
     return listed + [f for f in _edited_tests(diffs) if f not in listed]
 
 
-def tests_reaching(adapter: Any, target: NodeInfo, roots: dict[str, Path]) -> list[str]:
+def tests_reaching(selector: Selector, target: NodeInfo) -> list[str]:
     """Test files that reach ``target`` by any of tests_for's signals, closest first; empty: no test reaches it."""
-    return _test_files(select_tests(adapter, [target], roots=roots))
+    return _test_files(selector.select([target]))
 
 
 def _edited_tests(diffs: list[FileDiff]) -> list[str]:
@@ -101,81 +101,22 @@ def build_report(
     t0 = time.perf_counter()
     if diffs is None:
         diffs = read_diff(repo, spec)
-    changed = map_hunks_to_symbols(adapter, diffs)
-    changed_ids = [c["id"] for c in changed]
-    callers_n = hub_scores(adapter, changed_ids)
-    for c in changed:
-        c["callers"] = callers_n.get(c["id"], 0)
-
-    # Traverse from the most-called changed symbols first; a capped run says so.
-    seeds = sorted(changed, key=lambda c: (-c["callers"], c["file_path"], c["start_line"] or 0))[:max_seeds]
-    per_seed = {s["id"]: _batch_bfs(adapter, s["id"], depth) for s in seeds}
-    merged = merge_tiers(per_seed)
-    changed_set = set(changed_ids)
-    name_of = {c["id"]: c["name"] for c in changed}
-
-    tiers: dict[str, list[dict[str, Any]]] = {TIER_KEYS[t]: [] for t in _TIER_ORDER}
-    outside: list[dict[str, Any]] = []
-    importers: list[dict[str, Any]] = []  # files that import changed code (module-level dependents), kept apart
-    for sid, entry in merged.items():
-        if sid in changed_set:
-            continue
-        sym = entry["sym"]
-        in_diff = line_in_diff(diffs, sym["file_path"], sym["start_line"])
-        row = {**_slim(sym), "tier": TIER_KEYS[entry["tier"]], "reaches": sorted(name_of.get(r, r) for r in entry["roots"]),
-               "in_diff": in_diff}
-        if sym.get("kind") == "File":
-            importers.append(row)
-            continue
-        tiers[TIER_KEYS[entry["tier"]]].append(row)
-        if sym["depth"] == 1 and not in_diff:
-            outside.append(row)
-    order = {k: i for i, k in enumerate(TIER_KEYS.values())}
-    for key, rows in tiers.items():
-        tiers[key] = sort_affected(rows)
-    outside.sort(key=lambda r: (r["is_test"], order[r["tier"]], -r["confidence"], r["file_path"] or "", r["start_line"] or 0))
-
-    infos = node_infos(adapter, changed_ids)
-    roots = {"": Path(repo)}  # the graph's paths are relative to the repository
-    tests = tests_to_run(adapter, [infos[s["id"]] for s in seeds], diffs, roots)
-
-    # Dead code and hubs among the changed symbols.
-    meta = _meta(adapter, changed_ids)
-    dead: list[dict[str, Any]] = []
-    hubs: list[dict[str, Any]] = []
-    for c in changed:
-        m = meta.get(c["id"], {})
-        status = m.get("dead_status", "alive")
-        c["dead_status"] = status
-        if status == "dead" and not c.get("is_test") and not _is_test_path(c["file_path"]):
-            dead.append({**{k: c[k] for k in ("id", "name", "kind", "file_path", "start_line")},
-                         "new": c["change"] == "added", "reason": m.get("dead_reason", "")})
-        if c["callers"] >= HUB_MIN_CALLERS and not c.get("is_test"):
-            reached = tests_reaching(adapter, infos[c["id"]], roots)
-            hubs.append({**{k: c[k] for k in ("id", "name", "kind", "file_path", "start_line")},
-                         "callers": c["callers"], "tests": reached[:5], "untested": not reached})
-    hubs.sort(key=lambda h: (-h["callers"], h["file_path"]))
-
-    files = [
-        {"path": d.path or d.old_path, "status": d.status, "added": d.added_lines, "removed": d.removed_lines}
-        for d in diffs
-    ]
+    changed = _changed(adapter, diffs)
+    seeds = _seeds(changed, max_seeds)
+    tiers, outside, importers = _affected(adapter, changed, seeds, diffs, depth)
+    infos = node_infos(adapter, [c["id"] for c in changed])
+    # One selection for the tests to run and every hub: each source file and test fact is read once, not per hub.
+    selector = Selector(adapter, roots={"": Path(repo)})  # the graph's paths are relative to the repository
+    tests = tests_to_run(selector, [infos[s["id"]] for s in seeds], diffs)
+    dead, hubs = _dead_and_hubs(adapter, changed, infos, selector)
+    files = _files(diffs)
     removed = removed_definitions(adapter, diffs)
-    counts = {k: len(v) for k, v in tiers.items()}
     return {
         "spec": spec or "HEAD (working tree)",
         "files": files,
-        "changed": [
-            {k: c.get(k) for k in ("id", "name", "kind", "file_path", "start_line", "end_line", "change",
-                                   "lines_changed", "callers", "dead_status", "is_test")}
-            for c in changed
-        ],
+        "changed": [{k: c.get(k) for k in _CHANGED_KEYS} for c in changed],
         "tiers": tiers,
-        "counts": {**counts, "affected": sum(counts.values()), "changed": len(changed),
-                   "outside_callers": len(outside), "files": len(files), "removed": len(removed),
-                   "importing_files": len(importers),
-                   "removed_referenced": sum(1 for r in removed if r["referenced_by"]),
-                   "new_dead": sum(1 for d in dead if d["new"]), "untested_hubs": sum(1 for h in hubs if h["untested"])},
+        "counts": _counts(tiers, changed, outside, files, removed, importers, dead, hubs),
         "outside_callers": outside,
         "importers": sorted(importers, key=lambda r: r["file_path"] or ""),
         "dead_code": dead,
@@ -186,4 +127,114 @@ def build_report(
         "capped": len(changed) > len(seeds),
         "depth": depth,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+    }
+
+
+_CHANGED_KEYS = ("id", "name", "kind", "file_path", "start_line", "end_line", "change", "lines_changed", "callers", "dead_status", "is_test")
+_SYMBOL_KEYS = ("id", "name", "kind", "file_path", "start_line")
+
+
+def _seeds(changed: list[dict[str, Any]], max_seeds: int) -> list[dict[str, Any]]:
+    """The changed symbols to traverse from: the most-called first, at most max_seeds (a capped run says so)."""
+    return sorted(changed, key=lambda c: (-c["callers"], c["file_path"], c["start_line"] or 0))[:max_seeds]
+
+
+def _files(diffs: list[FileDiff]) -> list[dict[str, Any]]:
+    return [{"path": d.path or d.old_path, "status": d.status, "added": d.added_lines, "removed": d.removed_lines} for d in diffs]
+
+
+def _changed(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, Any]]:
+    """The symbols the diff touches, each with how many callers it has."""
+    changed = map_hunks_to_symbols(adapter, diffs)
+    callers_n = hub_scores(adapter, [c["id"] for c in changed])
+    for c in changed:
+        c["callers"] = callers_n.get(c["id"], 0)
+    return changed
+
+
+def _affected(
+    adapter: Any, changed: list[dict[str, Any]], seeds: list[dict[str, Any]], diffs: list[FileDiff], depth: int
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """What depends on the seeds, by tier; the direct callers outside the diff; the files that import changed code
+    (module-level dependents, kept apart)."""
+    merged = merge_tiers({s["id"]: _batch_bfs(adapter, s["id"], depth) for s in seeds})
+    name_of = {c["id"]: c["name"] for c in changed}
+    tiers: dict[str, list[dict[str, Any]]] = {TIER_KEYS[t]: [] for t in _TIER_ORDER}
+    outside: list[dict[str, Any]] = []
+    importers: list[dict[str, Any]] = []
+    for sid, entry in merged.items():
+        if sid in name_of:
+            continue
+        row = _row(entry, name_of, diffs)
+        if entry["sym"].get("kind") == "File":
+            importers.append(row)
+            continue
+        tiers[row["tier"]].append(row)
+        if entry["sym"]["depth"] == 1 and not row["in_diff"]:
+            outside.append(row)
+    outside.sort(key=_outside_order)
+    return {key: sort_affected(rows) for key, rows in tiers.items()}, outside, importers
+
+
+def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff]) -> dict[str, Any]:
+    """One dependent: the symbol, its tier, the changed symbols it reaches, and whether the diff touches it."""
+    sym = entry["sym"]
+    return {
+        **_slim(sym),
+        "tier": TIER_KEYS[entry["tier"]],
+        "reaches": sorted(name_of.get(r, r) for r in entry["roots"]),
+        "in_diff": line_in_diff(diffs, sym["file_path"], sym["start_line"]),
+    }
+
+
+_TIER_RANK = {k: i for i, k in enumerate(TIER_KEYS.values())}
+
+
+def _outside_order(r: dict[str, Any]) -> tuple[Any, ...]:
+    """Callers outside the diff: code before tests, the worst tier first, then the most confident, then by place."""
+    return (r["is_test"], _TIER_RANK[r["tier"]], -r["confidence"], r["file_path"] or "", r["start_line"] or 0)
+
+
+def _dead_and_hubs(
+    adapter: Any, changed: list[dict[str, Any]], infos: dict[str, NodeInfo], selector: Selector
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The changed symbols the graph calls dead, and the hubs (many callers) with the tests that reach them. Sets
+    each changed symbol's dead_status."""
+    meta = _meta(adapter, [c["id"] for c in changed])
+    dead: list[dict[str, Any]] = []
+    hubs: list[dict[str, Any]] = []
+    for c in changed:
+        m = meta.get(c["id"], {})
+        c["dead_status"] = m.get("dead_status", "alive")
+        if c["dead_status"] == "dead" and not c.get("is_test") and not _is_test_path(c["file_path"]):
+            dead.append({**{k: c[k] for k in _SYMBOL_KEYS}, "new": c["change"] == "added", "reason": m.get("dead_reason", "")})
+        if c["callers"] >= HUB_MIN_CALLERS and not c.get("is_test"):
+            reached = tests_reaching(selector, infos[c["id"]])
+            hubs.append({**{k: c[k] for k in _SYMBOL_KEYS}, "callers": c["callers"], "tests": reached[:5], "untested": not reached})
+    hubs.sort(key=lambda h: (-h["callers"], h["file_path"]))
+    return dead, hubs
+
+
+def _counts(
+    tiers: dict[str, list[dict[str, Any]]],
+    changed: list[dict[str, Any]],
+    outside: list[dict[str, Any]],
+    files: list[dict[str, Any]],
+    removed: list[dict[str, Any]],
+    importers: list[dict[str, Any]],
+    dead: list[dict[str, Any]],
+    hubs: list[dict[str, Any]],
+) -> dict[str, int]:
+    counts = {k: len(v) for k, v in tiers.items()}
+    return {
+        **counts,
+        "affected": sum(counts.values()),
+        "changed": len(changed),
+        "outside_callers": len(outside),
+        "files": len(files),
+        "removed": len(removed),
+        "importing_files": len(importers),
+        "removed_referenced": sum(1 for r in removed if r["referenced_by"]),
+        "new_dead": sum(1 for d in dead if d["new"]),
+        "untested_hubs": sum(1 for h in hubs if h["untested"]),
     }
