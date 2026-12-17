@@ -109,17 +109,23 @@ def verify_findings(raws: list[dict[str, Any]], report: Report, repo: Path | Non
     }
 
 
+def _third_hop_sites(report: Report) -> set[tuple[str, int]]:
+    """Only the operation on a three-call path extends normal verifier reach."""
+    sites = set()
+    for fact in report.facts:
+        route = fact.route
+        if fact.kind == "callee" and route and len(route.calls) == 3 and route.behavior:
+            sites.add((fact.path, route.behavior.line))
+    return sites
+
+
 class Verifier:
     """The checks of the module docstring, over one review's context; call it with a claim for its verdict."""
 
     def __init__(self, ctx: Context, report: Report) -> None:
         self.ctx = ctx
         self.cited = {(e.path, e.line) for f in report.findings for e in f.evidence if e.line}
-        self.callee_sites = {
-            (f.path, f.route.behavior.line)
-            for f in report.facts
-            if f.kind == "callee" and f.route and len(f.route.calls) == 3 and f.route.behavior
-        }
+        self.callee_sites = _third_hop_sites(report)
         self.changed = ctx.added_ids | ctx.modified_ids | ctx.removed_ids | set(ctx.renamed) | set(ctx.moved)
         self.changed |= set(ctx.renamed.values()) | set(ctx.moved.values())
         self.changed_names = {qual_of(i).split(".")[-1] for i in self.changed}
