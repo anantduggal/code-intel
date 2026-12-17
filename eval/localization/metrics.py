@@ -36,6 +36,8 @@ _DEF_KINDS = frozenset({"Function", "Method", "Class", "Interface", "Enum", "Hoo
 
 @dataclass
 class Gold:
+    """What a task's fix touches, per level, each list deduplicated in order."""
+
     files: list[str] = field(default_factory=list)
     modules: list[str] = field(default_factory=list)
     funcs: list[str] = field(default_factory=list)
