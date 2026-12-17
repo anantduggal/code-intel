@@ -41,7 +41,7 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--reach", "with_reach", is_flag=True, default=False,
               help="Also print the code the diff does not show: callers 1 hop up and callees 2 hops down from the "
                    "changed symbols, nearest first, with line numbers (with --llm, the model gets it too)")
-@click.option("--reach-tokens", type=int, default=16_000, show_default=True, help="Token budget for --reach")
+@click.option("--reach-tokens", type=int, default=8_000, show_default=True, help="Token budget for --reach")
 @click.option("--description", default=None, metavar="FILE",
               help="Also check this pull-request description against the diff ('-' reads stdin)")
 @click.option("--rules", "with_rules", is_flag=True, default=False,

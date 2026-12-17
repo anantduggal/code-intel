@@ -7,20 +7,25 @@ one hop up plus the callees two hops down held 44 %, at about 3,000 lines. Sinks
 needs the callers, and an undirected walk is too large for a prompt (11,000-15,000 lines at two hops).
 
 The text ranks nearest first: hop 1 before hop 2; at one hop, callees before callers (they held more of that context
-per hop), then smaller symbols first, so more of them fit. It is cut at a token budget, whole symbols only. Each
+per hop), then smaller symbols first, so more of them fit. Each symbol's code is cut after ``SYMBOL_TOKENS``, so one
+large symbol cannot crowd out the rest. The text is the longest run of that ranking that fits the token budget, so a
+larger budget never shows less. (Filling greedily, skipping what does not fit, did: on diffusers, a 10-line callee two
+hops down was shown at 16k tokens and not at 32k, where large symbols one hop away fit and filled the budget.) Each
 symbol's code carries its line numbers, so a finding about it can name ``path:line``. Tests are left out: the
 ``--context`` pack already lists the tests that reach each changed symbol.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from code_intel.advanced.budget import Budget, estimate_tokens
 from code_intel.review.checks import REF_EDGES, Context, Index, qual_of, span
 
 CALLER_HOPS, CALLEE_HOPS = 1, 2
-_LINE_CHARS = 240  # a minified line would otherwise spend the budget on one symbol
+SYMBOL_TOKENS = 1_000  # about 100 lines of code
+_LINE_CHARS = 240  # a minified line would otherwise spend a symbol's share on one line
 # direction -> (the Index's edge map to follow, the edge's far end); callees before callers at the same hop
 _WALK = {"callee": ("outgoing", "target_id"), "caller": ("incoming", "source_id")}
 
@@ -68,23 +73,17 @@ def _neighbours(ix: Index, sid: str, direction: str) -> list[str]:
 
 
 def reach_context(ctx: Context, max_tokens: int) -> str:
-    """The code of the symbols :func:`walk` reaches from the change, nearest first, cut at *max_tokens*.
-
-    A symbol inside one already shown (a method of a class shown whole), or around one, is skipped: its lines are
-    in the text once."""
+    """The code of the symbols :func:`walk` reaches from the change, nearest first: the longest run of their blocks
+    that fits *max_tokens*."""
     ix = ctx.hix
     found = walk(ix, changed_symbols(ctx))
     ranked = sorted(found, key=lambda r: (r.hop, list(_WALK).index(r.direction), _size(ix, r.sid), r.sid))
     budget = Budget(max_tokens)
-    shown: dict[str, list[tuple[int, int]]] = {}
-    for r in ranked:
-        node = ix.symbols[r.sid]
-        lines = span(node)
-        if any(a <= lines[1] and lines[0] <= b for a, b in shown.get(node.file_path, [])):
-            continue
-        if budget.add(_block(ctx, r)):
-            shown.setdefault(node.file_path, []).append(lines)
-    count = sum(len(v) for v in shown.values())
+    count = 0
+    for block in _blocks(ctx, ranked):
+        if not budget.add(block):
+            break
+        count += 1
     if not count:
         return ""
     body = budget.text()
@@ -101,9 +100,39 @@ def _size(ix: Index, sid: str) -> int:
     return b - a + 1
 
 
-def _block(ctx: Context, r: Reached) -> str:
+def _blocks(ctx: Context, ranked: list[Reached]) -> Iterator[str]:
+    """Each ranked symbol's block. A symbol overlapping lines already shown in its file (a method of a class shown
+    before it, or the class around one) is skipped, so each line is in the text once."""
+    shown: dict[str, list[tuple[int, int]]] = {}
+    for r in ranked:
+        node = ctx.hix.symbols[r.sid]
+        a, b = span(node)
+        if any(x <= b and a <= y for x, y in shown.get(node.file_path, [])):
+            continue
+        block, last = _block(ctx, r)
+        if block:
+            shown.setdefault(node.file_path, []).append((a, last))
+            yield block
+
+
+def _block(ctx: Context, r: Reached) -> tuple[str, int]:
+    """The symbol's heading and numbered code, cut after ``SYMBOL_TOKENS``, and the last line shown; ("", 0) if the
+    symbol has no code to show.
+
+    The heading names the lines shown, so ``path:a-b`` in it is exactly what the text holds."""
     node = ctx.hix.symbols[r.sid]
     a, b = span(node)
-    text = ctx.head.lines(node.file_path)[a - 1 : b]
-    code = "\n".join(f"{n:>5} | {line.rstrip()[:_LINE_CHARS]}" for n, line in enumerate(text, a))
-    return f"#### hop {r.hop}, {r.direction} of `{qual_of(r.via)}`: `{qual_of(r.sid)}` ({node.kind}) at {node.file_path}:{a}-{b}\n{code}\n"
+    rows: list[str] = []
+    used = 0
+    for n, line in enumerate(ctx.head.lines(node.file_path)[a - 1 : b], a):
+        row = f"{n:>5} | {line.rstrip()[:_LINE_CHARS]}"
+        used += estimate_tokens(row + "\n")
+        if rows and used > SYMBOL_TOKENS:
+            break
+        rows.append(row)
+    if not rows:
+        return "", 0
+    last = a + len(rows) - 1
+    more = f"\n      … {b - last} more lines, to {node.file_path}:{b}" if last < b else ""
+    head = f"#### hop {r.hop}, {r.direction} of `{qual_of(r.via)}`: `{qual_of(r.sid)}` ({node.kind}) at {node.file_path}:{a}-{last}"
+    return f"{head}\n" + "\n".join(rows) + more + "\n", last

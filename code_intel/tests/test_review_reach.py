@@ -95,14 +95,33 @@ def test_the_text_holds_each_reached_symbol_once_with_its_numbered_code(shop):
     assert "admin_checkout" not in text and "test_total" not in text and "vacuum" not in text
 
 
-def test_what_does_not_fit_the_budget_is_left_out_whole_farthest_first(shop):
-    shop.write("shop/db.py", DB.replace("    return sql\n", "    return sql\n" + "    # a long body\n" * 120, 1))
+def _with_a_long_sink(shop, lines: int):
+    """`run_query` (shop/db.py:1-2) grows to *lines* + 2 lines; then `total` changes again. Returns the context."""
+    shop.write("shop/db.py", DB.replace("    return sql\n", "    return sql\n" + "    total = 0\n" * lines, 1))
     shop.commit("a long sink")
     shop.write("shop/cart.py", CART.replace("for i in items", "for i in items if i is not None"))
     shop.commit("skip missing items")
-    text = reach_context(review(shop.path, "HEAD~1..HEAD").context, max_tokens=200)
+    return review(shop.path, "HEAD~1..HEAD").context
+
+
+def test_what_does_not_fit_the_budget_is_left_out_farthest_first(shop):
+    text = reach_context(_with_a_long_sink(shop, 120), max_tokens=200)
     assert "`price`" in text and "`checkout`" in text and "`run_query`" not in text
     assert "2 of 3 symbols" in text and text.splitlines()[0].endswith("did not fit the 200-token budget.")
+
+
+def test_a_large_symbol_is_cut_and_its_heading_names_only_the_lines_shown(shop):
+    text = reach_context(_with_a_long_sink(shop, 400), max_tokens=8000)
+    heading = next(line for line in text.splitlines() if "`run_query`" in line)
+    last = int(heading.rsplit("-", 1)[1])
+    assert heading.endswith(f"at shop/db.py:1-{last}") and 50 < last < 402
+    assert f"      … {402 - last} more lines, to shop/db.py:402" in text
+
+
+def test_a_smaller_budget_shows_a_prefix_of_what_a_larger_one_shows(shop):
+    ctx = _with_a_long_sink(shop, 120)
+    small, large = (reach_context(ctx, max_tokens=n).partition("\n\n")[2] for n in (200, 4000))
+    assert small and large.startswith(small) and "`run_query`" in large[len(small) :]
 
 
 def test_the_cli_prints_it_only_when_asked(shop):
