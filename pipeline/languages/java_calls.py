@@ -42,9 +42,12 @@ from pipeline.languages.java_jdk import (
     JDK_SUPERS,
     OBJECT_METHODS,
     UNBOX,
+    generic_return,
 )
 
 TypeKey = tuple[str, str]  # (package, "Outer.Inner")
+# a declared type's text, and the path, scope and type variables it resolves against
+_Declared = tuple[str, str, "TypeKey | None", frozenset[str]]
 
 PRIMITIVES = frozenset(["boolean", "byte", "char", "short", "int", "long", "float", "double", "void", "var"])
 _SELF = "\x00self"  # field marker: an enum constant, typed as its own enum
@@ -894,6 +897,9 @@ class JavaIndex:
             if targets:
                 text = self._return_text(targets[0], ir[1], site)
                 return erase(text) if text is not None else None
+            generic = self._generic_value(ir, site)
+            if generic is not None:
+                return erase(generic[0])
             recv, name = ir[1], ir[2]
             if recv is not None and recv[0] == "name" and (recv[1], name) in JDK_STATIC_RETURNS:
                 return JDK_STATIC_RETURNS[(recv[1], name)]
@@ -942,6 +948,52 @@ class JavaIndex:
         if (recv is None or recv[0] in ("this", "super")) and self._inside(m.owner, site.scope):
             return m.bounds.get(base, "Object") + t[len(base):]
         return None
+
+    def declared(self, ir: tuple | None, site: CallSite) -> _Declared | None:
+        """An expression's declared type with its type arguments, and where it was written, which its names resolve
+        against: (text, path, scope, type variables). None when unknown."""
+        if ir is None:
+            return None
+        kind = ir[0]
+        if kind == "typed":
+            return ir[1], site.path, site.scope, site.tparams
+        if kind == "call":
+            return self._declared_call(ir, site)
+        if kind == "name":
+            return self._declared_name(ir[1], site)
+        if kind == "field":
+            base, _ = self.eval(ir[1], site)
+            return self._declared_field(base, ir[2], site) if base is not None else None
+        return None
+
+    def _declared_call(self, call: tuple, site: CallSite) -> _Declared | None:
+        """A call's value: the repository method's declared return, else a generic JDK method's (``_generic_value``)."""
+        targets, _how = self.resolve_call(call[1], call[2], call[3], call[4], site)
+        if not targets:
+            return self._generic_value(call, site)
+        text = self._return_text(targets[0], call[1], site)
+        return (text, targets[0].path, targets[0].owner, targets[0].tparams) if text is not None else None
+
+    def _declared_name(self, name: str, site: CallSite) -> _Declared | None:
+        """A field named bare: of the call's type, or of a type around it."""
+        k = site.scope
+        while k is not None:
+            found = self._declared_field(k, name, site)
+            if found is not None:
+                return found
+            k = self.outer_of(k)
+        return None
+
+    def _declared_field(self, key: TypeKey, name: str, site: CallSite) -> _Declared | None:
+        found = self._field_decl(key, name, site)
+        return (found[0], found[1].path, found[1].key, found[1].tparams) if found is not None else None
+
+    def _generic_value(self, call: tuple, site: CallSite) -> _Declared | None:
+        """The value of a call on a generic JDK type, from the receiver's type arguments: ``carts.get(0)`` on a
+        ``List<Cart>`` is a Cart, written where ``carts`` was declared. The call itself stays unlinked."""
+        recv = self.declared(call[1], site) if call[1] not in (None, _UNKNOWN) else None
+        text = generic_return(recv[0], call[2], call[3]) if recv is not None else None
+        return (text, *recv[1:]) if text is not None and recv is not None else None
 
     def _inside(self, key: TypeKey, scope: TypeKey | None) -> bool:
         """``scope`` is ``key`` or a type nested in it."""
@@ -992,7 +1044,8 @@ class JavaIndex:
         if kind == "call":
             targets, _tier = self.resolve_call(ir[1], ir[2], ir[3], ir[4], site)
             if not targets:
-                return None, False
+                generic = self._generic_value(ir, site)
+                return (self.resolve_type(*generic) if generic is not None else None), False
             text = self._return_text(targets[0], ir[1], site)
             return (self.resolve_type(text, targets[0].path, targets[0].owner) if text is not None else None), False
         return None, False
