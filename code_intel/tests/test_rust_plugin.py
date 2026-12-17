@@ -660,7 +660,7 @@ ROOTS = {
         use super::internal::Voucher as Handle;
 
         impl super::Catalog {
-            pub fn receipt(&self) -> Option<Handle> { Some(Handle) }
+            pub fn receipt(&self) -> Option<self::Handle> { Some(Handle) }
         }
 
         pub fn listed() {}

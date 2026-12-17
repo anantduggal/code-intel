@@ -187,12 +187,22 @@ class _PublicReach:
         signature = " ".join(filter(None, _type_texts(item)))
         for name in set(_WORD.findall(signature)):
             yield from self.types[item.module.crate.root].get(name, ())
-        # A local import cannot supply a qualified name's last segment or a shadowing type parameter.
-        local_names = set(_TYPE_PATH.findall(signature)).difference(item.generics)
+        for path in set(_TYPE_PATH.findall(signature)).difference(item.generics):
+            yield from self._imported_types(item.module, tuple(map(str.strip, path.split("::"))))
+
+    def _imported_types(self, module: Module, path: tuple[str, ...]) -> Iterator[Item]:
+        """Look up the binding in the named module, so other::Handle cannot pick up a local Handle."""
+        if len(path) > 1:
+            resolver = self.st.resolver
+            assert resolver is not None
+            scope = resolver.resolve(module, path[:-1], ns="type")
+            if not scope or scope[0] != "module":
+                return
+            module = scope[1]
         # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
-        for use in item.module.uses:
+        for use in module.uses:
             target = use.target
-            if use.name in local_names and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
+            if use.name == path[-1] and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
                 yield target[1]
 
     def _seen_members(self, item: Item) -> list[Item]:
