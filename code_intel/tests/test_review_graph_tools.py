@@ -197,6 +197,35 @@ def test_the_review_side_answers_a_forwarded_call_and_keeps_the_sites_it_showed_
     assert tools.draw(8)["sites"] == []
 
 
+def test_a_site_is_a_line_or_a_range_of_lines():
+    text = "proof (shop/report.py:5); code (shop/api.py:1-6); not a site: f(x) (a:b) shop/web.py:4"
+    assert gt.sites(text) == {"shop/report.py:5", "shop/api.py:1-6"}
+
+
+def test_review_context_spends_at_most_its_cap_whatever_a_draw_asks(change, monkeypatch):
+    import types
+
+    asked = {}
+    fake = types.ModuleType("code_intel.review.review_context")
+    fake.build = lambda report, tokens, flag, page: asked.update(tokens=tokens) or "built"  # type: ignore[attr-defined]
+    fake.markdown = lambda built: built  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "code_intel.review.review_context", fake)
+    repo, report = change
+    assert gt.answer(report, repo.path, "review_context", {"tokens": 10**6}) == "built"
+    assert asked["tokens"] == gt.MAX_REVIEW_CONTEXT_TOKENS
+    gt.answer(report, repo.path, "review_context", {"tokens": 500})
+    assert asked["tokens"] == 500
+
+
+def test_the_cli_help_names_the_tools_the_model_gets():
+    import click
+
+    from code_intel.review.cli import review_command
+
+    option = next(p for p in review_command.params if isinstance(p, click.Option) and p.name == "graph_tools")
+    assert all(tool in (option.help or "") for tool in gt.TOOLS)
+
+
 def test_through_the_review_socket_the_relay_answers_as_the_review_process_does(change):
     repo, report = change
     tools = gt.GraphTools(report, repo.path)

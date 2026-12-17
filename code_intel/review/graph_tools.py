@@ -103,8 +103,11 @@ REPROMPT = (
     "claim about code outside the diff with callers, impact or context, and cite what they return; then answer as "
     "asked above."
 )
-#: A site a reply shows: ``(path:line)``, as :func:`_where` writes it.
-_SITE = re.compile(r"\(([^()\s]+):(\d+)\)")
+#: A site a reply shows: ``(path:line)``, as :func:`_where` writes it, or a range ``(path:first-last)``, as
+#: review_context writes the lines of the code it shows.
+_SITE = re.compile(r"\(([^()\s]+):(\d+)(?:-(\d+))?\)")
+#: The most tokens review_context may spend on one reply, whatever a draw asks: its code blocks are the biggest replies.
+MAX_REVIEW_CONTEXT_TOKENS = 24_000
 
 
 # -- the answers (in the review process) ------------------------------------------------------------------------------
@@ -323,12 +326,13 @@ def _review_context(report: Report, tokens: int, flag: str | None, page: int) ->
         from code_intel.review import review_context  # type: ignore[attr-defined]
     except ImportError:
         return "review_context is not in this code-intel; start from context and impact on the changed symbols."
-    return review_context.markdown(review_context.build(report, tokens=int(tokens), flag=flag, page=int(page)))
+    budget = min(int(tokens), MAX_REVIEW_CONTEXT_TOKENS)
+    return review_context.markdown(review_context.build(report, tokens=budget, flag=flag, page=int(page)))
 
 
 def sites(text: str) -> set[str]:
-    """The ``path:line`` sites a reply showed."""
-    return {f"{m.group(1)}:{m.group(2)}" for m in _SITE.finditer(text)}
+    """The sites a reply showed: ``path:line``, or ``path:first-last`` for a range of lines."""
+    return {f"{m.group(1)}:{m.group(2)}" + (f"-{m.group(3)}" if m.group(3) else "") for m in _SITE.finditer(text)}
 
 
 def serve_one(tools: GraphTools, rfile: Any, wfile: Any) -> None:
