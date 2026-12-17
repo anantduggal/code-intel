@@ -586,6 +586,22 @@ def test_dead_code_skips_c_family_until_calls_are_traced(graph) -> None:
     assert not [n.id for n in syms if n.metadata.get("dead_status") == "dead"]
 
 
+def _imports(g) -> set[tuple[str, str]]:
+    return {(e.source_id.split(":")[0], e.target_id) for e in g.get_edges(edge_type=EdgeType.IMPORTS)}
+
+
+def test_an_include_imports_the_repository_file_it_lands_on(graph) -> None:
+    assert ("src/cart.c", "src/cart.h:cart.h:File") in _imports(graph)
+    assert ("tests/cart_test.c", "src/cart.h:cart.h:File") in _imports(graph)  # "../src/cart.h"
+    assert ("src/store.cc", "src/store.h:store.h:File") in _imports(graph)
+
+
+def test_a_standard_header_is_an_external_module_imported_by_its_language(graph) -> None:
+    assert ("src/store.h", "<external>:string:ExternalModule") in _imports(graph)
+    edge = next(e for e in graph.get_edges(edge_type=EdgeType.IMPORTS) if e.target_id == "<external>:string:ExternalModule")
+    assert edge.metadata == {"language": "cpp", "path": "string", "line": _line("src/store.h", "#include <string>"), "angle": True}
+
+
 def test_the_graph_passes_check(built) -> None:
     _repo_path, db, _g = built
     res = CliRunner().invoke(cli, ["check", "--db", str(db)])
