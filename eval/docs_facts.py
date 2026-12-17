@@ -5,7 +5,8 @@ Every page lists its facts in ``docs.json``. This script grades them:
   sym      a symbol cited at ``path:line``: the checkout has that file, and a definition of that name
            (``def`` / ``class`` / assignment / TS or Go declaration) starts within the symbol's first lines
   doc      a quoted module docstring: ``ast`` reads the same text from the file
-  count    files per module: ``git ls-files`` lists the same number of source files directly in that folder
+  count    files per module: ``git ls-files`` lists the same number of source files directly in that folder, counting
+           the extensions a build of the checkout walks (TS/JS only in a ``--frontend`` repository, so not here)
   history  a commit in a module's history: it changed a file now directly in that folder, the reason quoted from
            it is in its message, and nothing before an "introduced" commit changed the folder's files. (Its PR
            number needs the forge, so it is not graded here; eval/why/ grades the `why` tool's PR numbers.)
@@ -34,9 +35,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-SOURCE_EXTENSIONS = (".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go")
-
 
 def _def_patterns(name: str) -> list[re.Pattern[str]]:
     n = re.escape(name)
@@ -95,20 +93,26 @@ def check_doc(fact: dict, src: Checkout) -> tuple[bool, str]:
     return (want in have, "" if want in have else "docstring differs")
 
 
-def tracked_source_counts(root: Path) -> Counter[str]:
-    out = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=True).stdout
-    counts: Counter[str] = Counter()
-    for rel in out.splitlines():
-        if rel.endswith(SOURCE_EXTENSIONS):
-            counts[posixpath.dirname(rel)] += 1
-    return counts
+def indexed_source_extensions(root: Path) -> frozenset[str]:
+    """The extensions of the files a page counts in the checkout at *root*: the ones the pages call source that a
+    build of *root* walks. A plain build parses TypeScript and JavaScript only in a ``--frontend`` repository and walks
+    no ``.pyi`` stubs, so a script or a stub beside Python code is not one of its page's files. (Languages switched off
+    in ``.code-intel.toml`` or by ``--no-language`` are not known here.)"""
+    from code_intel.synthesis.module_docs import SOURCE_EXTENSIONS
+    from pipeline.build import legacy_plans
+    from pipeline.languages import load_plugins
+
+    root_plan, *_ = legacy_plans(root, None, load_plugins(), disabled=set())
+    return SOURCE_EXTENSIONS & root_plan.walk_extensions
 
 
 def tracked_source_files(root: Path) -> dict[str, list[str]]:
+    """Folder -> the tracked files directly in it that a page of that folder counts."""
     out = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=True).stdout
+    extensions = indexed_source_extensions(root)
     files: dict[str, list[str]] = defaultdict(list)
     for rel in out.splitlines():
-        if rel.endswith(SOURCE_EXTENSIONS):
+        if posixpath.splitext(rel)[1] in extensions:
             files[posixpath.dirname(rel)].append(rel)
     return files
 
@@ -198,14 +202,15 @@ def run(args: argparse.Namespace) -> dict:
     docs = Path(args.docs)
     manifest = json.loads((docs / "docs.json").read_text())
     src = Checkout(Path(args.src))
-    tracked = tracked_source_counts(Path(args.src))
+    folders = tracked_source_files(Path(args.src))
     graph = None
     if args.db:
         from code_intel.synthesis.module_docs import load_graph
 
         graph = load_graph(Path(args.db))
     calls = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == "CALLS"} if graph is not None else None
-    grader = _Grader(src, Path(args.src), tracked, tracked_source_files(Path(args.src)), calls)
+    tracked = Counter({folder: len(files) for folder, files in folders.items()})
+    grader = _Grader(src, Path(args.src), tracked, folders, calls)
     checks = {"sym": grader.sym, "doc": grader.doc, "history": grader.history, "count": grader.count, "edge": grader.edge}
 
     tally: dict[str, Counter[str]] = defaultdict(Counter)

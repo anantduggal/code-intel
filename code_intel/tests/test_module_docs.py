@@ -572,6 +572,22 @@ def test_a_change_merged_through_a_pull_request_shows_that_pr(shop, tmp_path):
     assert 7 in cited.values() and None in cited.values()  # the first commit was committed directly
 
 
+def test_the_file_count_grader_counts_the_files_a_build_of_the_checkout_indexes(shop, tmp_path):
+    """A plain build parses JavaScript only in a ``--frontend`` repository and walks no ``.pyi`` stubs, so a script
+    and a stub beside the shop's Python are not files of its page, and the grader counts them out too."""
+    root, _ = shop
+    (root / "shop/replay.mjs").write_text("export const replay = () => 1;\n")
+    (root / "shop/cart.pyi").write_text("class Cart: ...\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "a replay script and a stub")
+    graph = build_python_graph(root, SHOP)
+    page = next(p for p in generate_docs(graph, root, tmp_path / "docs").pages if p.module == "shop")
+    claimed = next(f["value"] for f in page.facts if f["t"] == "count" and f["key"] == "files")
+    folders = _facts_module().tracked_source_files(root)
+    assert len(folders["shop"]) == claimed
+    assert not any(f.endswith((".mjs", ".pyi")) for f in folders["shop"])
+
+
 @pytest.fixture
 def graded_history(shop, tmp_path):
     """The grader, the shop checkout's folders, and the history facts the shop page cites after a reasoned fix."""

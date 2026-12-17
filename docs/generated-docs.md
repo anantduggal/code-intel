@@ -119,7 +119,7 @@ independent of the graph:
 |---|---|
 | a symbol at `path:line` | the checkout: the file exists and a definition of that name starts there |
 | a quoted docstring | Python's `ast` reads the same text from the file |
-| a module's file count | `git ls-files` |
+| a module's file count | `git ls-files`, counting the languages a build of the checkout parses (TypeScript and JavaScript only in a `--frontend` repository) |
 | a commit in a module's history | git: the commit changed a file now in that folder, its message holds the quoted reason, and (for "Introduced in") no earlier commit changed the folder's files |
 | a call-map edge | the graph holds it, and Jedi resolves the call site to the same callee (`--jedi`) |
 | test reach | coverage.py on the subject's own test suite (`--coverage`) |
