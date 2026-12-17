@@ -97,6 +97,8 @@ def reach_context(
     for s in sections:
         s.shown = bool(s.text) and budget.add(s.text)
     shown = [s.name for s in sections if s.shown]
+    dropped = [s.name for s in sections if s.text and not s.shown]
+    budget.cut = False  # the head's "did not fit" is about the code; a section that did not fit is named apart
     count = 0
     for block in _blocks(ctx, ranked):
         if not budget.add(block):
@@ -111,6 +113,7 @@ def reach_context(
         f"{count} of {len(found)} symbols, ~{estimate_tokens(body)} tokens"
         + (f"; the rest did not fit the {max_tokens}-token budget." if budget.cut else ".")
         + (f" Before the code: {', '.join(shown)}." if shown else "")
+        + (f" {', '.join(dropped)} did not fit." if dropped else "")
     )
     return f"{head}\n\n{body}"
 

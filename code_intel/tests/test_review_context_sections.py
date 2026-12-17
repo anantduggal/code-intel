@@ -167,12 +167,13 @@ def test_parse_orders_the_names_and_refuses_an_unknown_one():
 def test_verify_places_a_finding_in_a_file_the_sections_named_and_nowhere_else(shop):
     report = _report(*shop)
     findings = [
-        {"path": "shop/pricing.py", "line": 1, "title": "the tax rate must change with the total"},
         {"path": "shop/pricing.py", "title": "also update the pricing module"},
+        {"path": "shop/pricing.py", "line": 1, "title": "the tax rate must change with the total"},
+        {"path": "tests/test_cart.py", "line": 5, "title": "this assertion no longer holds"},
         {"path": "shop/other.py", "line": 1, "title": "unrelated"},
     ]
     before = verify_findings(findings, report)
-    assert [r["verify"]["kept"] for r in before["kept"] + before["dropped"]].count(True) == 0
+    assert {r["path"]: r["verify"]["reason"] for r in before["kept"]} == {"tests/test_cart.py": "in a test that names changed `total`"}
     _reach(report, 8_000, sections=("cochange", "tests"))
     assert report.stats["context_sections"]["files"] == {
         "CHANGES.rst": "co-change",
@@ -182,7 +183,18 @@ def test_verify_places_a_finding_in_a_file_the_sections_named_and_nowhere_else(s
     after = verify_findings(findings, report)
     kept = {(r["path"], r.get("line")): r["verify"]["reason"] for r in after["kept"]}
     assert kept == {
-        ("shop/pricing.py", 1): "in a file the review's context named (co-change)",
-        ("shop/pricing.py", None): "in a file the review's context named (co-change)",
+        ("shop/pricing.py", None): "in a file the review's context named (co-change)",  # "it should change too"
+        ("tests/test_cart.py", 5): "in a file the review's context named (tests)",
     }
-    assert [r["path"] for r in after["dropped"]] == ["shop/other.py"]
+    # a line in a partner is a guess: the sections showed its name, not its code; an unnamed file is never placed
+    assert sorted((r["path"], r.get("line")) for r in after["dropped"]) == [("shop/other.py", 1), ("shop/pricing.py", 1)]
+
+
+def test_a_section_that_does_not_fit_is_named_and_the_code_is_not_called_cut(shop):
+    ctx = _report(*shop).context
+    plain = reach_context(ctx, 8_000)
+    assert "did not fit" not in plain
+    huge = cs.Section("history", text="#### Why these lines exist\n" + "- a commit\n" * 5_000)
+    text = reach_context(ctx, 8_000, sections=[huge])
+    assert not huge.shown and text.split("\n\n", 1)[1] == plain.split("\n\n", 1)[1]  # the same code, all of it
+    assert "history did not fit." in text and "the rest did not fit" not in text
