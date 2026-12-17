@@ -414,24 +414,6 @@
                 }
             }
         ],
-        "./code_intel/mcp/tools/api_surface.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 66,
-                    "endColumn": 71,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 74,
-                    "endColumn": 79,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./code_intel/pr/commands.py": [
             {
                 "code": "reportArgumentType",
