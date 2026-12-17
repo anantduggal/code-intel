@@ -133,3 +133,28 @@ def test_a_generators_items_come_before_callers_and_a_text_item_names_no_site(gi
         review_context.build(report, generators=(lambda r: [base | {"proof": [], "context": [caller, sibling]}],))
     )
     assert "shop/tax.py:3-8" in sites(md) and sites(md) == sites(without)  # the history item adds no site
+
+
+def test_a_generator_runs_once_per_report_and_a_block_that_shows_a_site_replaces_it(git_repo):
+    report = _report(git_repo)
+    base = next(f for f in review_context.build(report, generators=())["flags"] if f["rule"] == "contract-change")
+    site = next(c for c in base["context"] if c["kind"] == "site" and c["path"] == "shop/api.py")
+    block = site | {"kind": "sibling", "line": site["line"], "end_line": site["end_line"] + 2, "why": "its whole function"}
+    alone = {**base, "id": "a" * 12, "rule": "skill:demo", "proof": [], "context": [], "rank": 0}
+    before = {k: (list(v) if isinstance(v, list) else v) for k, v in alone.items()}
+    calls: list[int] = []
+
+    def gen(_report):
+        calls.append(1)
+        return [base | {"proof": [], "context": [block]}, alone]
+
+    first = review_context.build(report, generators=(gen,))
+    again = review_context.build(report, generators=(gen,), flag=base["id"])  # a second call: a page, another flag
+    assert len(calls) == 1 and alone == before  # once per report; its flags are copied, never changed
+    merged = next(f for f in first["flags"] if f["id"] == base["id"])
+    assert block in merged["context"] and site not in merged["context"]  # the same lines are not sent twice
+    assert [c for c in again["flags"][0]["context"] if c["kind"] == "site"] == [c for c in merged["context"] if c["kind"] == "site"]
+    review_context.build(_report(git_repo), generators=(gen,))
+    assert len(calls) == 2  # another report runs it again
+    contract = next(f for f in report.findings if f.rule == "contract-change")
+    assert review_context.flag_of(report, contract, context=False)["context"] == []

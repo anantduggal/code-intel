@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import time
+import weakref
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -96,7 +97,7 @@ def build(
     failed: list[str] = []
     for gen in default_generators() if generators is None else generators:
         try:
-            extra += gen(report)
+            extra += _generated(report, gen)
         except Exception as exc:  # noqa: BLE001 -- a plug-in's bug must not hide the checks' own flags
             where = f"{getattr(gen, '__module__', '?')}.{getattr(gen, '__name__', '?')}"
             failed.append(f"CODE-INTEL COULD NOT SEE: the flag generator {where} failed ({type(exc).__name__}: {exc})"[:300])
@@ -125,8 +126,9 @@ def build(
     return out
 
 
-def flag_of(report: Report, f: Finding) -> dict[str, Any]:
-    """One finding as a flag: what it says, its proof (the sites its check found) and its context (the code)."""
+def flag_of(report: Report, f: Finding, *, context: bool = True) -> dict[str, Any]:
+    """One finding as a flag: what it says, its proof (the sites its check found) and its context (the code; a
+    generator that brings its own passes ``context=False``)."""
     in_pr = report.context.diff.changed_paths() if report.context is not None else set()
     return {
         "id": f.id,
@@ -140,7 +142,7 @@ def flag_of(report: Report, f: Finding) -> dict[str, Any]:
         "line": f.line,
         "title": f.title,
         "proof": [{"path": e.path, "line": e.line, "in_pr": e.path in in_pr, "note": e.note, "snippet": e.snippet} for e in f.evidence],
-        "context": _context(report, f, in_pr),
+        "context": _context(report, f, in_pr) if context else [],
     }
 
 
@@ -189,12 +191,36 @@ def _merged(flags: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[di
     for g in extra:
         f = by_id.get(g.get("id"))
         if f is None:
-            by_id[g["id"]] = g
+            by_id[g["id"]] = g | {"proof": list(g.get("proof", [])), "context": list(g.get("context", []))}  # a copy: kept per report
             continue
         _extend(f["proof"], g.get("proof", []), lambda p: (p["path"], p["line"], p["note"]))
         _extend(f["context"], g.get("context", []), lambda c: (c["kind"], c["path"], c["line"]))
+        added = [c for c in g.get("context", []) if c.get("line") and c["kind"] != "site"]
+        f["context"] = [c for c in f["context"] if not (c["kind"] == "site" and any(_holds(a, c) for a in added))]
         f["context"].sort(key=lambda c: _CONTEXT_ORDER.get(c["kind"], 2))  # stable: each kind keeps its order
     return list(by_id.values())
+
+
+def _holds(outer: dict[str, Any], site: dict[str, Any]) -> bool:
+    """*outer* (a generator's block of code) shows every line of *site*: the site would send the same lines twice."""
+    return outer["path"] == site["path"] and outer["line"] <= site["line"] and site["end_line"] <= outer["end_line"]
+
+
+#: each report's generator results, by generator: a model calls review_context many times in one review (a page, a
+#: flag), and a generator may read history; the report's findings do not change once it is built
+_GENERATED: dict[int, dict[Generator, list[dict[str, Any]]]] = {}
+
+
+def _generated(report: Report, gen: Generator) -> list[dict[str, Any]]:
+    """*gen*'s flags for *report*, run once per report (a failure is not kept, so the next call tries again)."""
+    key = id(report)
+    if key not in _GENERATED:
+        _GENERATED[key] = {}
+        weakref.finalize(report, _GENERATED.pop, key, None)
+    memo = _GENERATED[key]
+    if gen not in memo:
+        memo[gen] = gen(report)
+    return memo[gen]
 
 
 def _extend(items: list[dict[str, Any]], more: list[dict[str, Any]], key: Callable[[dict[str, Any]], Any]) -> None:
