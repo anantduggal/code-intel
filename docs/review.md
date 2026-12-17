@@ -38,6 +38,7 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 | `override-drift` | a method whose signature changed while its overrides or base did not; an override renamed or removed so that it silently stops overriding | EXTENDS chains, external bases |
 | `untested-hub-change` | a symbol in the top decile of fan-in changed and code-intel's [test selection](tests-for.md) finds no test for it. A note, not a warning: a test can still run code in ways no static link shows (a CLI runner, dynamic dispatch) | the test selection: call paths, fixtures, class heritage, imports, test names |
 | `logic-flip` | an inverted condition (`not`, `==`/`!=`, `<`/`>=`, `and`/`or`) in a function with callers, with no test change | diff hunks, fan-in, tests |
+| `undoes-recent-fix` | lines the change rewrites or removes were last written by a code fix (its subject says fix, bug, crash, regression...; not docs, tests, lint or typing) less than a year before the change. The comment names the fix commit, its reason and its tests | `git blame` of the base side past formatting commits (the `description-why` blame), commit dates |
 | `new-dead-code` | new code nothing reaches, or code whose last caller this change removed | dead-code analysis on both sides |
 
 Severity says what happens if the change merges as it is. **error**: it fails at import or call time. **warning**:
