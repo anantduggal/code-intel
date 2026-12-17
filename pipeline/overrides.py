@@ -177,15 +177,24 @@ def _own_keys(file_path: str) -> list[str]:
 
 @functools.cache
 def _stdlib_methods(dotted: str) -> frozenset[str] | None:
-    """Method names, dunders left out, of a stdlib or builtin class; None when *dotted* is not one."""
+    """Method names, dunders left out, of a stdlib or builtin class; None when *dotted* is not one.
+
+    The names come from the namespaces along the class's MRO, not dir(): a metaclass may narrow dir(), as Enum's does
+    to the members, which hid the hooks the base calls (``_generate_next_value_``, ``_missing_``)."""
     parts = dotted.split(".")
     if parts[0] != "builtins" and (parts[0] not in sys.stdlib_module_names or parts[0] in _NO_INTROSPECT):
         return None
     for cut in range(len(parts) - 1, 0, -1):  # the longest importable module prefix, then attributes
         obj = _import_attribute(".".join(parts[:cut]), parts[cut:])
         if obj is not None:
-            return frozenset(n for n in dir(obj) if not (n.startswith("__") and n.endswith("__"))) if isinstance(obj, type) else None
+            return _class_attributes(obj) if isinstance(obj, type) else None
     return None
+
+
+def _class_attributes(cls: type) -> frozenset[str]:
+    """The names *cls* and its bases define, dunders left out."""
+    names = {name for klass in cls.__mro__ for name in vars(klass)}
+    return frozenset(n for n in names if not (n.startswith("__") and n.endswith("__")))
 
 
 def _import_attribute(module: str, attrs: list[str]) -> Any:

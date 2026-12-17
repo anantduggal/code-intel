@@ -196,3 +196,31 @@ def test_an_in_repo_base_is_not_outside_the_repo(tmp_path: Path) -> None:
     )
     assert dead_status(graph, "app/impl.py:Echo.unused:Method") == "dead"
     assert dead_status(graph, "app/impl.py:Other.also_unused:Method") == "dead"
+
+
+ENUMS = (
+    "import enum\n"
+    "from enum import StrEnum\n\n\n"
+    "class Choices(enum.Enum):\n"
+    "    @classmethod\n"
+    "    def _missing_(cls, value):\n"
+    "        return None\n\n"
+    "    def stale_label(self):\n"
+    "        return self.name\n\n\n"
+    "class TextChoices(Choices, StrEnum):\n"
+    "    @staticmethod\n"
+    "    def _generate_next_value_(name, start, count, last_values):\n"
+    "        return name\n\n\n"
+    "def run():\n"
+    "    return TextChoices\n"
+)
+
+
+def test_overrides_of_enum_hooks_are_alive(tmp_path: Path) -> None:
+    # Enum's metaclass narrows dir() to the members, so the base's hooks (_generate_next_value_, _missing_) were not
+    # listed and their overrides were reported dead; the class hierarchy's own namespaces list them
+    graph = build_python_graph(tmp_path, {"app/enums.py": ENUMS, "main.py": "from app.enums import run\nrun()\n"})
+    assert dead_status(graph, "app/enums.py:TextChoices._generate_next_value_:Method") == "alive"
+    assert "overrides StrEnum._generate_next_value_" in _reason(graph, "app/enums.py:TextChoices._generate_next_value_:Method")
+    assert dead_status(graph, "app/enums.py:Choices._missing_:Method") == "alive"
+    assert dead_status(graph, "app/enums.py:Choices.stale_label:Method") == "dead"
