@@ -12,7 +12,7 @@ from code_intel.qa.test_runs import run_selected_tests
 from code_intel.review.checks import Context
 from code_intel.review.cli import review_command
 from code_intel.review.engine import review
-from code_intel.review.facts import as_lines, caller_facts
+from code_intel.review.facts import as_lines, caller_facts, evidence_block
 
 CART = "def total(items):\n    return sum(items)\n"
 API = "from shop.cart import total\n\n\ndef checkout(items):\n    return total(items) + 1\n"
@@ -129,3 +129,22 @@ def test_facts_read_as_one_line_each_with_the_id_first(git_repo):
     report = _changed(_shop(git_repo), "def total(items, tax):\n    return sum(items) + tax\n")
     line = next(x for x in as_lines(report.facts) if x.startswith("[caller:shop/api.py:5]"))
     assert "(PROOF)" in line and line.endswith(": return total(items) + 1")
+
+
+def test_callees_to_depth_2_are_facts_at_their_definitions(git_repo):
+    repo = _shop(git_repo)
+    repo.write("shop/api.py", API.replace("total(items) + 1", "total(items) + 2"))
+    repo.commit("checkout adds 2")
+    report = review(repo.path, "HEAD~1..HEAD")
+    callee = _by_id(report)["callee:shop/cart.py:1"]
+    assert (callee.kind, callee.fact, callee.text) == ("callee", "callee, 1 hop", "def total(items):")
+
+
+def test_the_evidence_block_ranks_proofs_then_direct_callers_and_caps_the_entries(git_repo):
+    report = _changed(_shop(git_repo), "def total(items, tax):\n    return sum(items) + tax\n")
+    block = evidence_block(report.facts, cap=1)
+    lines = block.splitlines()
+    assert lines[0].startswith("CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; 1 of ")
+    assert lines[1].startswith("[caller:shop/api.py:5]") and "(PROOF)" in lines[1]
+    assert lines[-1].startswith("For each listed caller, check it still holds under the new behaviour")
+    assert evidence_block([]).startswith("CODE OUTSIDE THE DIFF: code-intel lists none")

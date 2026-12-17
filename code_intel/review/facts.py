@@ -7,6 +7,7 @@ hands the model the places to open, and holds it to them:
 - ``caller``: a call site of a changed symbol, to depth 2 (a caller of a caller follows a wrapper that passes the
   result or exception on), nearest first: depth 1 before depth 2, then sites outside the diff (the author did not
   look at them). A site a ``broken-call`` finding binds as failing is ``proof``.
+- ``callee``: a function a changed symbol calls, to depth 2, at its definition: what the changed lines rely on.
 - ``test``: a test the selection finds for a changed symbol, and, with ``--run-tests``, what running it showed: a
   test that passed at the base and fails at the head is ``proof``; the same inputs giving a different result at the
   head is a fact, not a proof (an intended change changes results too).
@@ -22,12 +23,15 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from code_intel.constants import EdgeType
 from code_intel.review.checks import Context, Index, is_test_path, qual_of
 from code_intel.review.model import ChangedSymbol, Finding
 
-KINDS = ("caller", "test")
+KINDS = ("caller", "callee", "test")
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
 MAX_TESTS = 5  # per changed symbol, closest first
+MAX_CALLEES = 10  # per changed symbol: what the changed code relies on, for judging its own lines
+BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the model reads instead of the change
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,7 @@ def changed_symbol_facts(ctx: Context, changed: list[ChangedSymbol], findings: l
         node = ctx.hix.symbols.get(c.id)
         if node is None or ctx.hix.is_test(node):
             continue  # removed symbols: removed-still-referenced already lists what still uses them
-        for fact in [*caller_facts(ctx, c.id, broken), *test_facts(ctx.hix, c.id)]:
+        for fact in [*caller_facts(ctx, c.id, broken), *callee_facts(ctx, c.id), *test_facts(ctx.hix, c.id)]:
             out.setdefault(fact.id, fact)
     return list(out.values())
 
@@ -95,6 +99,30 @@ def _caller(ctx: Context, sid: str, path: str, line: int | None, depth: int, in_
     return Fact(f"caller:{path}:{line}", "caller", sid, path, line, text, fact, proof=broken)
 
 
+def callee_facts(ctx: Context, sid: str, limit: int = MAX_CALLEES) -> list[Fact]:
+    """The functions *sid* calls, to depth 2, outside test code, at their definitions: depth 1 first."""
+    ix, seen, out = ctx.hix, {sid}, []
+    level = [(sid, "")]
+    for depth in (1, 2):
+        nxt = []
+        for src, _via in level:
+            for e in ix.outgoing.get(src, []):
+                node = ix.symbols.get(e.target_id)
+                if e.type != EdgeType.CALLS or node is None or e.target_id in seen or ix.is_test(node):
+                    continue  # unresolved or external targets have no definition to show
+                seen.add(e.target_id)
+                nxt.append((e.target_id, src))
+                hop = "1 hop" if depth == 1 else f"2 hops, through {qual_of(src)}"
+                text = ctx.head.line(node.file_path, node.start_line).strip()[:200]
+                out.append(
+                    Fact(
+                        f"callee:{node.file_path}:{node.start_line}", "callee", sid, node.file_path, node.start_line, text, f"callee, {hop}"
+                    )
+                )
+        level = nxt
+    return out[:limit]
+
+
 def test_facts(ix: Index, sid: str, limit: int = MAX_TESTS) -> list[Fact]:
     """The tests code-intel's selection finds for *sid*, closest first: the ones that pin its current contract."""
     out = []
@@ -110,6 +138,29 @@ def merge(facts: list[Fact], more: list[Fact]) -> list[Fact]:
     """*facts* with *more* added; a fact of *more* replaces one with its id (a test that ran says more than its
     selection did)."""
     return list({f.id: f for f in [*facts, *more]}.values())
+
+
+def _tier(f: Fact) -> int:
+    """Prompt order: proofs, direct callers, direct callees, second-hop callers, tests, second-hop callees. Tests come
+    after the callers: the selection reaches some through many hops, and a caller that breaks is the likelier miss."""
+    near = ", 2 hops" not in f.fact
+    order = {("caller", True): 1, ("callee", True): 2, ("caller", False): 3, ("test", True): 4, ("callee", False): 5}
+    return 0 if f.proof else order.get((f.kind, near), 4)
+
+
+def evidence_block(facts: list[Fact], cap: int = BLOCK_CAP) -> str:
+    """The facts as a prompt block: ranked, capped at *cap* entries, and the instruction that makes them used."""
+    ranked = sorted(facts, key=_tier)  # stable: within a tier, the order the facts were found in (nearest first)
+    shown = ranked[:cap]
+    head = (
+        f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {len(shown)} of {len(facts)} entries, "
+        f"nearest first; PROOF = code-intel proved it):"
+    )
+    rule = (
+        "For each listed caller, check it still holds under the new behaviour; open the file if needed. Cite an "
+        "entry by its [id] when an issue rests on it."
+    )
+    return "\n".join([head, *as_lines(shown), "", rule]) if facts else "CODE OUTSIDE THE DIFF: code-intel lists none."
 
 
 def as_lines(facts: list[Fact]) -> list[str]:
