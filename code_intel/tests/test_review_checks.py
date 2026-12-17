@@ -245,6 +245,40 @@ def test_an_override_that_breaks_differently_keeps_its_own_finding(git_repo):
                                                                                "lib/pay.py:Visa.pay:Method"]
 
 
+TZ_LIB = "class UTC:\n    def localize(self, dt):\n        return dt\n\n    def utcoffset(self, dt):\n        return 0\n\n\n"
+TZ_KEEP = "def stamp(zone, dt):\n    return zone.localize(dt)\n"  # `zone.localize` is some other object's method
+
+
+def _tz_repo(git_repo, use: str):
+    repo = git_repo("tz")
+    repo.write("pyproject.toml", '[project]\nname = "tz"\nversion = "0"\n')
+    repo.write("tz/__init__.py", "")
+    repo.write("tz/utc.py", TZ_LIB + TZ_KEEP)
+    repo.write("tz/use.py", use)
+    repo.commit("tz")
+    repo.write("tz/utc.py", TZ_KEEP)
+    repo.commit("drop UTC")
+    return review(repo.path, "HEAD~1..HEAD")
+
+
+def test_a_removed_class_does_not_flag_its_methods_names_used_on_other_objects(git_repo):
+    report = _tz_repo(git_repo, "from tz.utc import stamp\n\n\ndef now(zone):\n    return stamp(zone, 0)\n")
+    assert not _by_rule(report, "removed-still-referenced")
+
+
+def test_a_removed_class_still_used_is_one_finding_on_the_class(git_repo):
+    report = _tz_repo(git_repo, "from tz.utc import UTC\n\n\ndef stamp(dt):\n    return UTC().localize(dt)\n")
+    assert [f.symbol for f in _by_rule(report, "removed-still-referenced")] == ["tz/utc.py:UTC:Class"]
+
+
+def test_a_new_unreached_class_is_one_dead_code_finding_with_its_methods(shop):
+    _change(shop, "shop/orders.py", "def refund(items):",
+            "class _Ledger:\n    def send(self, x):\n        return x\n\n    def receive(self):\n        return 1\n\n\n"
+            "def refund(items):")
+    [f] = _by_rule(review(shop.path, "HEAD~1..HEAD"), "new-dead-code")
+    assert f.symbol == "shop/orders.py:_Ledger:Class" and f.facts["members"] == 2
+
+
 def test_removed_override_of_an_external_base_is_not_flagged(git_repo):
     repo = git_repo("wrap")
     repo.write("wrap.py", "import textwrap\n\n\nclass Wrapper(textwrap.TextWrapper):\n"
