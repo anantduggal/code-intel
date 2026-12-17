@@ -43,7 +43,11 @@ from pathlib import Path
 from eval.dead.fixtures import FIXTURES, WORK, Fixture, git_env
 from eval.dead.symbols import Index, inventory, tracked_py_files
 
-SEED = 20261216
+DEFAULT_SEED = 20261216
+#: DEAD_PLANT_SEED re-plants with another seed for an independent rerun; its copy, truth, flags and results carry the
+#: seed in their names, so runs of two seeds can proceed side by side.
+SEED = int(os.environ.get("DEAD_PLANT_SEED", DEFAULT_SEED))
+_SEEDED = "" if SEED == DEFAULT_SEED else f"-s{SEED}"
 DEFAULT_TOOLS = ("vulture-60", "vulture-100", "code-intel-main", "code-intel-base", "code-intel-proto8")
 DEAD_SHAPES = (
     "private_helper",
@@ -865,7 +869,7 @@ def uniqueness_check(pl: Planter) -> None:
 
 
 def make_copy(fx: Fixture) -> Path:
-    path = COPIES / f"{fx.name}-planted"
+    path = COPIES / f"{fx.name}-planted{_SEEDED}"
     COPIES.mkdir(parents=True, exist_ok=True)
     if path.exists():
         _git(fx.checkout, "worktree", "remove", "--force", str(path), check=False)
@@ -885,7 +889,7 @@ def plant(fx: Fixture) -> tuple[Path, list[Plant], list[str]]:
     uniqueness_check(pl)
     _git(copy, "add", "-A")
     TRUTH.mkdir(parents=True, exist_ok=True)
-    (TRUTH / f"{fx.name}-truth.json").write_text(
+    (TRUTH / f"{fx.name}{_SEEDED}-truth.json").write_text(
         json.dumps(
             {
                 "repo": fx.name,
@@ -1013,7 +1017,7 @@ def run(repo: str, tools: tuple[str, ...]) -> dict:
     for pr in problems:
         print("   problem:", pr, flush=True)
     index = Index(inventory(copy))
-    tag = f"{repo}-planted@{fx.sha}"
+    tag = f"{repo}-planted{_SEEDED}@{fx.sha}"
     flags_by_tool, timings = {}, {}
     for tool in tools:
         if tool.startswith("ci-") and repo == "django":
@@ -1032,7 +1036,7 @@ def run(repo: str, tools: tuple[str, ...]) -> dict:
         "problems": problems,
     }
     RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / f"planted-{repo}.json").write_text(json.dumps(result, indent=1))
+    (RESULTS / f"planted-{repo}{_SEEDED}.json").write_text(json.dumps(result, indent=1))
     return result
 
 

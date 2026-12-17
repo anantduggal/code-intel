@@ -49,9 +49,10 @@ def _resolve(db_path: str) -> str:
 
 
 def main(db_path: str) -> None:
-    """Print one JSON row per symbol, and per import nothing reads, of the graph at *db_path*."""
+    """Print one JSON row per symbol, per import nothing reads and per unused nested function or private constant,
+    of the graph at *db_path*."""
     conn = kuzu.Connection(_open(_resolve(db_path)))
-    for row in [*_symbol_rows(conn), *_import_rows(conn)]:
+    for row in [*_symbol_rows(conn), *_import_rows(conn), *_local_rows(conn)]:
         print(json.dumps(row))
 
 
@@ -89,6 +90,28 @@ def _import_rows(conn: kuzu.Connection) -> Iterator[dict[str, Any]]:
         for symbol, line, bound, evidence in (json.loads(meta) if meta else {}).get("dead_imports") or []:
             row = {"id": f"{file_path}:{bound}@{line}:Import", "name": symbol, "kind": "Import", "file": file_path}
             yield row | {"qualname": bound, "start": line, "end": line, "status": "dead", "detail": "", "reason": evidence}
+
+
+def _local_rows(conn: kuzu.Connection) -> Iterator[dict[str, Any]]:
+    """Nested functions and private constants nothing reads, from their File node (``dead_locals``: kind, qualname,
+    line, end line, evidence); arms older than that have none."""
+    res = conn.execute("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.metadata CONTAINS 'dead_locals' RETURN n.file_path, n.metadata")
+    assert not isinstance(res, list)
+    while res.has_next():
+        file_path, meta = res.get_next()
+        for kind, qualname, line, end, evidence in (json.loads(meta) if meta else {}).get("dead_locals") or []:
+            node_kind = "Constant" if kind == "constant" else "Function"
+            row = {"id": f"{file_path}:{qualname}:{node_kind}", "name": qualname.rsplit(".", 1)[-1], "kind": node_kind}
+            yield row | {
+                "file": file_path,
+                "qualname": qualname,
+                "start": line,
+                "end": end,
+                "status": "dead",
+                "detail": "",
+                "reason": evidence,
+                "evidence": evidence,
+            }
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ from code_intel.db import KuzuAdapter
 from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.hints import dead_code_hints
 from pipeline.unused_imports import DeadImport
+from pipeline.unused_locals import CONSTANT, UnreadLocal
 
 logger = logging.getLogger(__name__)
 
@@ -102,23 +103,44 @@ def _query_dead_symbols(
     return results
 
 
-def _query_dead_imports(adapter: KuzuAdapter, path: str | None) -> list[dict[str, Any]]:
-    """Imports nothing reads, as symbol-shaped rows (kind ``Import``). They are stored on their File node
-    (``dead_imports``, pipeline/unused_imports.py); an import is not a graph node."""
-    where = "WHERE n.kind = 'File' AND n.metadata CONTAINS '\"dead_imports\"'"
+def _file_rows(adapter: KuzuAdapter, path: str | None, key: str) -> list[list[Any]]:
+    """(file path, metadata) of the File nodes under *path* whose metadata holds *key*."""
+    where = f"WHERE n.kind = 'File' AND n.metadata CONTAINS '\"{key}\"'"
     params: dict[str, Any] = {}
     if path:
         where += " AND starts_with(n.file_path, $path)"
         params["path"] = path
-    rows = adapter.query(f"MATCH (n:CodeNode) {where} RETURN n.file_path, n.metadata", params)
+    return adapter.query(f"MATCH (n:CodeNode) {where} RETURN n.file_path, n.metadata", params)
+
+
+def _query_dead_imports(adapter: KuzuAdapter, path: str | None) -> list[dict[str, Any]]:
+    """Imports nothing reads, as symbol-shaped rows (kind ``Import``). They are stored on their File node
+    (``dead_imports``, pipeline/unused_imports.py); an import is not a graph node."""
     results: list[dict[str, Any]] = []
-    for file_path, raw in rows:
+    for file_path, raw in _file_rows(adapter, path, "dead_imports"):
         for d in (DeadImport(*row) for row in (json.loads(raw) if raw else {}).get("dead_imports") or []):
             results.append({
                 "id": f"{file_path}:{d.bound}@{d.line}:Import", "name": d.symbol, "kind": "Import",
                 "file_path": file_path, "start_line": d.line, "end_line": d.line, "dead_status": "dead",
                 "dead_reason": "unused import", "dead_detail": "", "dead_evidence": d.evidence,
             })
+    return results
+
+
+def _query_dead_locals(adapter: KuzuAdapter, path: str | None, kinds: tuple[str, ...] | None) -> list[dict[str, Any]]:
+    """Nested functions and private constants nothing reads, as symbol-shaped rows (kind ``Function`` /
+    ``Constant``). They are stored on their File node (``dead_locals``, pipeline/unused_locals.py): neither is a graph
+    node."""
+    results: list[dict[str, Any]] = []
+    for file_path, raw in _file_rows(adapter, path, "dead_locals"):
+        for d in (UnreadLocal(*row) for row in (json.loads(raw) if raw else {}).get("dead_locals") or []):
+            kind = "Constant" if d.kind == CONSTANT else "Function"
+            if kinds is None or kind in kinds:
+                results.append({
+                    "id": f"{file_path}:{d.qualname}:{kind}", "name": d.qualname, "kind": kind, "file_path": file_path,
+                    "start_line": d.line, "end_line": d.end_line, "dead_status": "dead", "dead_reason": d.evidence,
+                    "dead_detail": "", "dead_evidence": d.evidence,
+                })
     return results
 
 
@@ -175,6 +197,7 @@ def _dead_symbols(
     syms = _query_dead_symbols(adapter, path, kinds=kinds)
     if kinds is None or "Import" in kinds:
         syms += _query_dead_imports(adapter, path)
+    syms += _query_dead_locals(adapter, path, kinds)
     return syms if langs is None else [s for s in syms if language_of(s["file_path"] or "") in langs]
 
 

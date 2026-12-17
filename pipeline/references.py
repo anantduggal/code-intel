@@ -34,6 +34,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.module_roots import foreign_roots, repo_tops
 from pipeline.unused_imports import unread_imports
+from pipeline.unused_locals import unread_locals
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +56,8 @@ def collect_name_reads(
     changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
     """Store in each Python File node's metadata its name reads (``name_reads``), its unread imports
-    (``unread_imports``, see pipeline/unused_imports.py) and its ``__all__`` entries (``dunder_all``)."""
+    (``unread_imports``, see pipeline/unused_imports.py), its unread nested functions and private constants
+    (``unread_locals``, see pipeline/unused_locals.py) and its ``__all__`` entries (``dunder_all``)."""
     parser = Parser(PY_LANGUAGE)
     files = 0
     tops = repo_tops((n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE), repo_path)
@@ -67,6 +69,7 @@ def collect_name_reads(
             node.metadata = {}
         node.metadata["name_reads"] = reads
         _set_or_drop(node.metadata, "unread_imports", [list(u) for u in unread_imports(tree, import_uses, source)])
+        _set_or_drop(node.metadata, "unread_locals", [list(u) for u in unread_locals(tree.root_node, import_uses, reads)])
         _set_or_drop(node.metadata, "dunder_all", module_dunder_all(tree.root_node))
         files += 1
     logger.info("Name reads collected for %d files", files)
