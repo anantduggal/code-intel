@@ -68,7 +68,7 @@ class World:
 
             return ask
 
-        monkeypatch.setattr(assembler, "_fetch_pr_details", fetch_pr)
+        monkeypatch.setattr(assembler, "fetch_pr_details", fetch_pr)
         monkeypatch.setattr(assembler, "_get_changed_files", changed_files)
         monkeypatch.setattr(assembler, "_map_files_to_nodes", symbols)
         monkeypatch.setattr(assembler, "_git_log_commits", git_log)
