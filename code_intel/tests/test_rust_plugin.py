@@ -581,6 +581,7 @@ ROOTS = {
 
         pub use internal::Exposed;
         pub use internal::State::{Ready, Closed as Done};
+        use internal::Hidden as Handle;
 
         pub struct Catalog {
             size: usize,
@@ -649,6 +650,15 @@ ROOTS = {
         fn logged() {}
     """,
     "crates/catalog/src/api.rs": """
+        #[cfg(unix)]
+        use super::internal::Receipt as Handle;
+        #[cfg(not(unix))]
+        use super::internal::Voucher as Handle;
+
+        impl super::Catalog {
+            pub fn receipt(&self) -> Option<Handle> { Some(Handle) }
+        }
+
         pub fn listed() {}
 
         fn hidden() {}
@@ -671,6 +681,18 @@ ROOTS = {
         }
 
         pub struct Session;
+
+        pub struct Receipt;
+
+        impl Receipt {
+            pub fn print(&self) {}
+        }
+
+        pub struct Voucher;
+
+        impl Voucher {
+            pub fn redeem(&self) {}
+        }
 
         impl Session {
             pub fn close(&self) {}
@@ -784,6 +806,15 @@ def test_reexported_variants_expose_their_enum_methods(roots_built) -> None:
     _repo, _db, graph = roots_built
     method = _node(graph, "crates/catalog/src/internal.rs:State.is_ready:Method")
     assert method.metadata["alive_reason"].startswith("alive_public_api")
+
+
+def test_signature_import_alias_uses_the_impl_module(roots_built) -> None:
+    """Only the Handle returned from the public impl is exposed, not the alias in Catalog's module."""
+    _repo, _db, graph = roots_built
+    internal = "crates/catalog/src/internal.rs"
+    assert _node(graph, f"{internal}:Receipt.print:Method").metadata["alive_reason"].startswith("alive_public_api")
+    assert _node(graph, f"{internal}:Voucher.redeem:Method").metadata["alive_reason"].startswith("alive_public_api")
+    assert _node(graph, f"{internal}:Hidden.never:Method").metadata["dead_status"] == "dead"
 
 
 def test_rustc_oracle_scores_a_graph(roots_built, tmp_path: Path) -> None:

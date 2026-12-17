@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -115,6 +116,7 @@ class _PublicReach:
     def __init__(self, st: _RepoState, graph) -> None:
         self.st, self.graph = st, graph
         self.modules = _modules(st)
+        self.types = self._lib_types()
         self.reach: set[int] = set()  # modules nameable from outside the crate
         self.items: set[int] = set()  # items re-exported one by one
 
@@ -158,13 +160,12 @@ class _PublicReach:
 
     def exposed(self) -> set[int]:
         """The nameable `pub` items, and every `pub` type named in their signatures, fields and members."""
-        types = self._lib_types()
         exposed = {id(i): i for i in self.st.items.values() if self._nameable(i)}
         work = list(exposed.values())
         while work:
             item = work.pop()
-            for name in self._type_words(item):
-                for found in types[item.module.crate.root].get(name, ()):
+            for declaration in (item, *self._seen_members(item)):
+                for found in self._signature_types(declaration):
                     if id(found) not in exposed and self.is_pub(found):
                         exposed[id(found)] = found
                         work.append(found)
@@ -181,11 +182,16 @@ class _PublicReach:
     def _nameable(self, item: Item) -> bool:
         return item.module.crate.kind == "lib" and self.is_pub(item) and (id(item) in self.items or id(item.module) in self.reach)
 
-    def _type_words(self, item: Item) -> set[str]:
-        """The words of the types in an item's signature, fields, variants and supertraits, and in the signatures of
-        the members callers outside see (a trait's, a trait impl's, and `pub` ones)."""
-        texts = _type_texts(item) + [t for m in self._seen_members(item) for t in (m.ret, *(t for _n, t in m.params))]
-        return {w for t in texts if t for w in _WORD.findall(t)}
+    def _signature_types(self, item: Item) -> Iterator[Item]:
+        """Resolve aliases where the signature is written. An impl can import different names from its owner."""
+        words = set(_WORD.findall(" ".join(filter(None, _type_texts(item)))))
+        for name in words:
+            yield from self.types[item.module.crate.root].get(name, ())
+        # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
+        for use in item.module.uses:
+            target = use.target
+            if use.name in words and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
+                yield target[1]
 
     def _seen_members(self, item: Item) -> list[Item]:
         """The members callers outside see: all of a trait's, a trait impl's, and `pub` ones."""
@@ -211,7 +217,7 @@ def _public_reach(st: _RepoState, graph) -> set[int]:
       `pub use` in such a module (a module, a glob of one, or one item);
     - a `pub` type of the crate named in the signature or fields of an exposed item, or of an exposed type's
       members. mini-redis never re-exports `BlockingSubscriber`, but `BlockingClient::subscribe` returns one, so
-      its `pub` methods are public API. Names are matched without paths: a clash only adds roots."""
+      its `pub` methods are public API. Match type names across the crate and import bindings in the declaring module."""
     reach = _PublicReach(st, graph)
     reach.nameable()
     return reach.exposed()
