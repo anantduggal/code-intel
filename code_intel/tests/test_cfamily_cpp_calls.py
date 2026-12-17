@@ -81,6 +81,22 @@ FILES = {
          public:
           Maker(int n) {}
         };
+        class Impl {
+         public:
+          int count() { return 0; }
+        };
+        class Other {  // a second class with both names: no fallback finds them
+         public:
+          Impl* impl() { return nullptr; }
+          int count() { return 1; }
+        };
+        class Registry {
+         public:
+          Impl* impl() { return impl_; }
+          static auto Instance() -> Registry* { return nullptr; }
+         private:
+          Impl* impl_;
+        };
         int Seed();
         class Child : public Maker {
          public:
@@ -95,6 +111,7 @@ FILES = {
         #include "types.h"
         namespace kv {
         int Seed() { return 1; }
+        int Total() { return Registry::Instance()->impl()->count(); }
         void Open(int* mu) {
           MutexLock l(mu);
           Slice("tmp");
@@ -179,3 +196,8 @@ def test_a_constructor_s_initializers_call_the_base_constructor_and_what_their_a
     """`Child() : Maker(Seed()), size_(0)`: the base class's constructor, and `Seed`; a member's initializer names no
     class."""
     assert callees(calls, "kv::Child::Child()") == {"kv::Maker::Maker(int n)", "kv::Seed()"}
+
+
+def test_a_call_s_result_is_typed_by_the_return_type_its_signature_writes(calls) -> None:
+    """`Registry::Instance()->impl()->count()`: a trailing `-> Registry*`, then `Impl* impl()`."""
+    assert callees(calls, "kv::Total()") == {"kv::Registry::Instance()", "kv::Registry::impl()", "kv::Impl::count()"}

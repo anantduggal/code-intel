@@ -30,6 +30,8 @@ _RECORDS = frozenset({"class_specifier", "struct_specifier", "union_specifier"})
 _TYPE_WORDS = re.compile(r"\b(?:const|volatile|struct|class|union|typename|mutable|static|constexpr)\b|[*&]")
 _SMART = re.compile(r"^(?:std::)?(?:unique_ptr|shared_ptr|weak_ptr)\s*<(.+)>$")
 _TEMPLATE_ARGS = re.compile(r"<[^<>]*>")
+# words before a return type that are not part of it, and a project's specifier macros (`FMT_CONSTEXPR20`)
+_SPECIFIERS = re.compile(r"\b(?:virtual|static|inline|constexpr|consteval|explicit|friend|extern|[A-Z][A-Z0-9_]{2,})\b")
 _OUTSIDE = ""  # the class of a value declared with a type from outside the repository (`std::string s`)
 _TWIN = re.compile(r"#\d+$")  # a second definition of one name carries its line: `kv::DB::Get#5`
 
@@ -117,6 +119,12 @@ class _Members:
             return found or []
         return next((m for b in self.layout(cls)[1] if (m := self.member(b, name, depth + 1))), [])
 
+    def returned(self, n: Node) -> str | None:
+        """The class a function returns (or a pointer to it), read from its signature: `UnitTestImpl* impl()`,
+        `auto out() const -> iterator`; looked up from the function's own scopes. _OUTSIDE when it names none."""
+        written = _return_type(n)
+        return (self.class_named(written, _scopes(_qual(n))) or _OUTSIDE) if written else None
+
     def constructors(self, cls: str) -> list[Node]:
         return self.by_qual.get(f"{cls}::{cls.rsplit('::', 1)[-1]}", [])
 
@@ -149,6 +157,31 @@ class _Members:
         kinds = ("type_identifier", "qualified_identifier", "template_type")
         names = (_text(f, c) for c in clause.named_children if c.type in kinds)
         return [q for q in (self.class_named(n, scopes) for n in names) if q is not None]
+
+
+def _return_type(n: Node) -> str | None:
+    """A function's return type as its signature writes it, without specifiers; None for `auto` with no `->`."""
+    head = (n.source or "").split("{", 1)[0]
+    name = re.search(rf"(?:\b[\w:]+::)?\b{re.escape(n.name)}\s*\(", head)
+    if name is None:
+        return None
+    trailing = head[name.end() :].rsplit("->", 1)
+    written = trailing[1] if len(trailing) == 2 else _SPECIFIERS.sub(" ", _after_template(head[: name.start()]))
+    written = written.strip()
+    return written if written and written != "auto" else None
+
+
+def _after_template(text: str) -> str:
+    """The text after a leading `template <..>` header (its brackets may nest)."""
+    start = text.find("template")
+    if start < 0 or "<" not in text[start:]:
+        return text
+    depth = 0
+    for i in range(text.index("<", start), len(text)):
+        depth += {"<": 1, ">": -1}.get(text[i], 0)
+        if depth == 0:
+            return text[i + 1 :]
+    return text
 
 
 def _record_at(f: ParsedFile, row: int):
@@ -197,8 +230,9 @@ def _made(declarator):
 class _Caller:
     """One function body being traced: where it is, its scopes, its class, and the types of its names."""
 
-    def __init__(self, node: Node, definition, f: ParsedFile, members: _Members) -> None:
+    def __init__(self, node: Node, definition, f: ParsedFile, members: _Members, resolve) -> None:
         self.node, self.f, self.path, self.members = node, f, f.path, members
+        self.resolve = resolve  # _CppResolver.resolve: a call's result is typed by what the call reaches
         self.scopes = _scopes(_qual(node))
         owner = _qual(node).rsplit("::", 1)[0]
         self.cls = owner if node.kind == NodeKind.METHOD and owner in members.classes else None
@@ -208,24 +242,44 @@ class _Caller:
         return _text(self.f, node)
 
     def type_of(self, expr) -> str | None:
-        """The class an expression's value is (or points to), when its declaration says so."""
-        if expr.type == "this":
-            return self.cls
-        if expr.type in ("parenthesized_expression", "pointer_expression") and expr.named_children:
-            return self.type_of(expr.named_children[-1])
-        if expr.type == "identifier":
-            return self._name_type(self.text(expr))
-        if expr.type == "field_expression":
-            inner, field = expr.child_by_field_name("argument"), expr.child_by_field_name("field")
-            cls = self.type_of(inner) if inner is not None else None
-            return self.members.field_type(cls, self.text(field)) if cls and field is not None else cls and None
-        return None
+        """The class an expression's value is (or points to), when its declaration says so: `this`, a name, a field
+        (`a.b`), a call's result, through parentheses and `*`. _OUTSIDE for a type from outside the repository."""
+        read = _TYPE_READERS.get(expr.type)
+        return read(self, expr) if read is not None else None
+
+    def _this(self, _expr) -> str | None:
+        return self.cls
+
+    def _name(self, expr) -> str | None:
+        return self._name_type(self.text(expr))
+
+    def _inner(self, expr) -> str | None:
+        return self.type_of(expr.named_children[-1]) if expr.named_children else None
+
+    def _field(self, expr) -> str | None:
+        inner, field = expr.child_by_field_name("argument"), expr.child_by_field_name("field")
+        cls = self.type_of(inner) if inner is not None else None
+        return self.members.field_type(cls, self.text(field)) if cls and field is not None else cls and None
+
+    def _result(self, expr) -> str | None:
+        target = self.resolve(expr, self)[0]
+        return self.members.returned(target) if target is not None else None
 
     def _name_type(self, name: str) -> str | None:
         """A parameter's or local's declared class, else a field's of the calling class."""
         if name in self.locals:
             return self.members.class_named(self.locals[name], self.scopes) or _OUTSIDE
         return self.members.field_type(self.cls, name) if self.cls else None
+
+
+_TYPE_READERS = {
+    "this": _Caller._this,
+    "identifier": _Caller._name,
+    "parenthesized_expression": _Caller._inner,
+    "pointer_expression": _Caller._inner,
+    "field_expression": _Caller._field,
+    "call_expression": _Caller._result,
+}
 
 
 class _CppResolver:
@@ -345,7 +399,7 @@ def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[s
             if node is None:
                 linker.stats["caller_not_a_node"] += 1
                 continue
-            caller = _Caller(node, definition, f, members)
+            caller = _Caller(node, definition, f, members, resolver.resolve)
             initializers = [c for c in definition.named_children if c.type == "field_initializer_list"]
             for call in (c for part in (*initializers, body) for c in _calls(part)):
                 target, rule, name = resolver.resolve(call, caller)
