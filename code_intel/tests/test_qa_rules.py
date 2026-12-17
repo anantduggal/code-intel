@@ -109,7 +109,7 @@ def test_review_rules_flag_adds_the_note_and_is_off_by_default(git_repo):
     runner = CliRunner()
 
     def rules(*flags: str) -> list[str]:
-        res = runner.invoke(review_command, ["HEAD~1..HEAD", "--repo", str(repo.path), "--format", "json", "--no-cache", *flags])
+        res = runner.invoke(review_command, ["--no-model", "HEAD~1..HEAD", "--repo", str(repo.path), "--format", "json", "--no-cache", *flags])
         assert res.exit_code == 0, res.output
         return [f["rule"] for f in json.loads(res.output)["findings"] if f["rule"] == RULE]
 

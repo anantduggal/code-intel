@@ -25,7 +25,7 @@ def shop(git_repo):
 
 
 def review(repo, spec):
-    result = CliRunner().invoke(cli, ["review", spec, "--repo", str(repo.path), "--format", "json", "--no-cache"])
+    result = CliRunner().invoke(cli, ["review", "--no-model", spec, "--repo", str(repo.path), "--format", "json", "--no-cache"])
     return result.exit_code, json.loads(result.stdout), result.stderr
 
 

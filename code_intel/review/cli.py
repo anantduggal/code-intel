@@ -7,13 +7,16 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
 from code_intel.qa.rules import check_rule_requirements
 from code_intel.review.engine import _merge
 from code_intel.review.model import SEVERITIES, Report
+
+if TYPE_CHECKING:
+    from code_intel.review.issues import Answer
 
 _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with A: what a PR shows), A (the working
 tree against A), or nothing (uncommitted changes against HEAD)."""
@@ -26,8 +29,21 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--min-severity", type=click.Choice(list(SEVERITIES)), default="info", show_default=True,
               help="Leave out findings below this severity")
 @click.option("--max-findings", type=int, default=50, show_default=True, help="Most findings to report (ranked)")
-@click.option("--fail-on", type=click.Choice(["error", "warning", "never"]), default="never", show_default=True,
-              help="Exit 1 when a finding of this severity (or worse) remains")
+@click.option("--fail-on", type=click.Choice(["blocker", "major", "minor", "error", "warning", "never"]), default="never",
+              show_default=True, help="Exit 1 when an issue of this severity (or worse) remains; error / warning: when a "
+                                      "graph finding of that severity remains")
+@click.option("--no-model", is_flag=True, default=False,
+              help="code-intel's checks alone, with no model (for CI). By default a model reviews the change over "
+                   "code-intel's facts, and every issue it raises is checked against the graph")
+@click.option("--plain", is_flag=True, default=False,
+              help="The plain-model control of an evaluation: the same model, prompt and answer, with no code-intel "
+                   "(no graph, no facts, no grounding)")
+@click.option("--backend", type=click.Choice(["auto", "api", "claude"]), default="auto", show_default=True,
+              help="The model: auto = the Anthropic API when ANTHROPIC_API_KEY is set, else the claude CLI")
+@click.option("--model", "review_model", default="claude-opus-5-5", show_default=True, help="Model for the review")
+@click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
+@click.option("--draws", type=int, default=1, show_default=True,
+              help="Ask the model this many times; every place any answer reports is kept once")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
 @click.option("--llm", is_flag=True, default=False,
@@ -59,47 +75,97 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
+                   no_model: bool, plain: bool, backend: str, review_model: str, max_issues: int, draws: int,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    description: str | None, with_rules: bool, out_path: Path | None, verbose: bool) -> None:
-    """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
-    code and untested hub changes, each with path:line evidence from the graph."""
-    from code_intel.review.engine import filter_report, review
+    """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
+    it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
+    severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
+    from code_intel.review.engine import filter_report
 
     repo_path = Path(repo).resolve()
-    if not (repo_path / ".git").exists():
-        click.echo(f"Error: {repo_path} is not a git repository.", err=True)
-        sys.exit(2)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
-    try:
-        report = review(repo_path, range_spec, cache_dir=(repo_path / ".code-intel" / "review-cache") if cache else None,
-                        log=log)
-    except (ValueError, RuntimeError) as exc:
-        click.echo(f"Error: {exc}", err=True)
-        sys.exit(2)
+    report = _review(repo_path, range_spec, cache=cache, graphs=not plain, log=log)
     if verify_path:
         _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path)
         _exit_if_incomplete(report)  # a blind review's drops mean nothing
         return
     if description:
-        from code_intel.review.describe import check_description, parse
-
-        desc = parse(click.open_file(description).read(), description)
-        report.findings = _merge(report.findings + check_description(report, desc, repo=repo_path))
+        _describe(repo_path, report, description)
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
-    reach = _reach(report, reach_tokens) if with_reach else None
+    reach = _reach(report, reach_tokens) if with_reach or not no_model else None
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
+    answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
+                     max_issues=max_issues, draws=draws, plain=plain, log=log)
     report = filter_report(report, min_severity, max_findings)
-    _emit(report, fmt, out_path, {"context": _context(report) if with_context else None, "reach": reach})
+    _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
+                                          "reach": reach if with_reach else None})
     _exit_if_incomplete(report)
-    if fail_on != "never":
-        floor = SEVERITIES.index(fail_on)
-        if any(SEVERITIES.index(f.severity) <= floor for f in report.findings):
-            sys.exit(1)
+    _exit_on(fail_on, report, answer)
+
+
+def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None]) -> Report:
+    """The graph review of *spec* (or, with ``graphs`` False, just the diff), exiting 2 with the reason on an error."""
+    from code_intel.review.engine import review
+
+    if not (repo / ".git").exists():
+        click.echo(f"Error: {repo} is not a git repository.", err=True)
+        sys.exit(2)
+    try:
+        return review(repo, spec, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
+                      graphs=graphs)
+    except (ValueError, RuntimeError) as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+
+
+def _describe(repo: Path, report: Report, description: str) -> None:
+    from code_intel.review.describe import check_description, parse
+
+    desc = parse(click.open_file(description).read(), description)
+    report.findings = _merge(report.findings + check_description(report, desc, repo=repo))
+
+
+def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
+            plain: bool, log: Callable[[str], None]) -> Answer:
+    """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
+    reason, never a quiet fall back to the checks alone."""
+    from code_intel.review.backend import NoBackend, pick
+    from code_intel.review.issues import answer
+    from code_intel.review.llm import issues_pass
+
+    if backend is None:
+        return answer(report)
+    try:
+        name, complete = pick(backend)
+        claims = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
+                             facts=not plain, log=log)
+    except NoBackend as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+    except Exception as exc:  # noqa: BLE001 -- any model or network failure stops the review, loudly
+        click.echo(f"Error: the model review failed ({type(exc).__name__}: {exc}); --no-model runs code-intel's "
+                   "checks alone", err=True)
+        sys.exit(2)
+    return answer(report, claims, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""), plain=plain)
+
+
+def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
+    """Exit 1 when an issue (blocker / major / minor) or a graph finding (error / warning) at *fail_on* remains."""
+    from code_intel.review.issues import SEVERITIES as ISSUE_SEVERITIES
+
+    if fail_on in ISSUE_SEVERITIES:
+        worst = ISSUE_SEVERITIES.index(fail_on)
+        hit = any(ISSUE_SEVERITIES.index(i.severity) <= worst for i in answer.issues if i.severity != "pre-existing")
+    else:
+        hit = fail_on != "never" and any(SEVERITIES.index(f.severity) <= SEVERITIES.index(fail_on) for f in report.findings)
+    if hit:
+        sys.exit(1)
 
 
 def _reach(report: Report, tokens: int) -> str:
@@ -152,14 +218,15 @@ _SECTIONS = {
 }
 
 
-def _emit(report: Report, fmt: str, out_path: Path | None, sections: dict[str, str | None]) -> None:
-    """Print *report* in *fmt* with the sections asked for (None: not asked), and write its JSON to *out_path*.
+def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, sections: dict[str, str | None]) -> None:
+    """Print the review in *fmt*, ISSUES first, with the sections asked for (None: not asked), and write its JSON to
+    *out_path*. The JSON leads with the answer (verdict, headline, issues) and keeps every key of the report.
 
     The JSON carries every section asked for, even empty; text and markdown print only the non-empty ones."""
-    from code_intel.review.render import render_markdown, render_text
+    from code_intel.review.render import render_answer, render_answer_markdown
 
     asked = {k: v for k, v in sections.items() if v is not None}
-    data = report.to_dict() | asked
+    data = _json(report, answer) | asked
     if out_path is not None:
         out_path.write_text(json.dumps(data, indent=2) + "\n")
     if fmt == "json":
@@ -167,7 +234,12 @@ def _emit(report: Report, fmt: str, out_path: Path | None, sections: dict[str, s
         return
     markdown = fmt == "markdown"
     tail = "".join(_SECTIONS[k][0 if markdown else 1] + f"{v}\n" for k, v in asked.items() if v)
-    click.echo((render_markdown(report) if markdown else render_text(report)) + tail, nl=markdown)
+    click.echo((render_answer_markdown if markdown else render_answer)(report, answer) + tail, nl=markdown)
+
+
+def _json(report: Report, answer: Answer) -> dict[str, Any]:
+    """The answer first (verdict, headline, issues, notes), then every key of the report (``code-intel.review/1``)."""
+    return answer.to_dict() | {k: v for k, v in report.to_dict().items() if k != "notes"}
 
 
 def _exit_if_incomplete(report: Report) -> None:

@@ -91,11 +91,13 @@ def test_review_context_flag_prints_the_graph_context(shop):
     from code_intel.cli import cli
 
     _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
-    res = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--context"])
+    res = CliRunner().invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--context"])
     assert "Graph context per changed symbol" in res.output
     assert "shop/orders.py:5 in order_total [outside diff]" in res.output
     data = json.loads(
-        CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--context", "--format", "json"]).output
+        CliRunner()
+        .invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--context", "--format", "json"])
+        .output
     )
     assert "order_total" in data["context"]
 

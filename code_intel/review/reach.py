@@ -136,3 +136,35 @@ def _block(ctx: Context, r: Reached) -> tuple[str, int]:
     more = f"\n      … {b - last} more lines, to {node.file_path}:{b}" if last < b else ""
     head = f"#### hop {r.hop}, {r.direction} of `{qual_of(r.via)}`: `{qual_of(r.sid)}` ({node.kind}) at {node.file_path}:{a}-{last}"
     return f"{head}\n" + "\n".join(rows) + more + "\n", last
+
+
+# -- the prompt's prefetched evidence: what depends on the change, one line each ---------------------------------------
+
+DEPENDENTS = 40  # entries: enough for the nearest callers of a large change, few enough that the model reads them all
+DEPENDENTS_NOTE = (
+    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel: callers and callees to depth 2, "
+    "nearest first). For each listed caller, check it still holds under the new behaviour; its code is "
+    "in the last section when it fits."
+)
+
+
+def dependents(ctx: Context, tests: dict[str, list[str]], cap: int = DEPENDENTS) -> str:
+    """One line per symbol that depends on the change: each caller with its calling line, each callee with where it is
+    defined, depth 1 first and callers before callees, at most *cap*; then the tests that reach each changed symbol
+    (*tests*: changed symbol name -> test ids). Empty when nothing depends on the change."""
+    found = sorted(walk(ctx.hix, changed_symbols(ctx), 2, 2), key=lambda r: (r.hop, r.direction != "caller", r.sid))
+    rows = [_dependent(ctx, r) for r in found[:cap]]
+    rows += [f"- tests that reach `{name}`: {', '.join(ids[:5])}" for name, ids in tests.items() if ids]
+    more = f"\n({len(found) - cap} more not listed)" if len(found) > cap else ""
+    return "\n".join(rows) + more if rows else ""
+
+
+def _dependent(ctx: Context, r: Reached) -> str:
+    node = ctx.hix.symbols[r.sid]
+    who = f"hop {r.hop} {r.direction} `{qual_of(r.sid)}`"
+    if r.direction == "callee":
+        return f"- {who}, called by `{qual_of(r.via)}`, defined at {node.file_path}:{node.start_line}"
+    site = next((e for e in ctx.hix.incoming.get(r.via, []) if e.source_id == r.sid), None)
+    line = (site.metadata or {}).get("call_line") if site else None
+    text = ctx.head.line(node.file_path, line).strip()[:160] if line else ""
+    return f"- {who} calls `{qual_of(r.via)}` at {node.file_path}:{line or node.start_line}" + (f": {text}" if text else "")

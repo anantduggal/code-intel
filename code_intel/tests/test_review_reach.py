@@ -130,8 +130,12 @@ def test_the_cli_prints_it_only_when_asked(shop):
     from code_intel.cli import cli
 
     run = CliRunner().invoke
-    asked = json.loads(run(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "json", "--reach", "--no-cache"]).output)
-    plain = json.loads(run(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "json", "--no-cache"]).output)
+    asked = json.loads(
+        run(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "json", "--reach", "--no-cache"]).output
+    )
+    plain = json.loads(
+        run(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "json", "--no-cache"]).output
+    )
     assert "shop/db.py:1-2" in asked["reach"]
     assert "reach" not in plain
 
