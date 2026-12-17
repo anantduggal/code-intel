@@ -2,7 +2,8 @@
 name: config-keys
 description: Code that reads configuration changed, or a config file did; check where each key is set, read and documented.
 triggers:
-  - {tags_any: [config-reader]}
+  - {added_any: [config-reader]}
+  - {removed_any: [config-reader]}
   - {path_kind: config}
   - {fact: config-key}
 views: [config]

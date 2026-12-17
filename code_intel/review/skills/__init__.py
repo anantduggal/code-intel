@@ -50,6 +50,8 @@ _ON_SYMBOL: dict[str, Callable[[Any, Tagged], bool]] = {
     "tags_any": lambda v, t: bool(t.tags & set(v)),
     "tags_all": lambda v, t: set(v) <= t.tags,
     "flip": lambda v, t: bool(t.flipped & set(v)),
+    "added_any": lambda v, t: bool(t.added & set(v)),  # the change's own added lines show the tag, not old code
+    "removed_any": lambda v, t: bool(t.removed & set(v)),
     "lines": lambda v, t: bool(t.lines) if v == "any" else v in t.lines,
 }
 _ON_CHANGE: dict[str, Callable[[Any, Change], list[str]]] = {
@@ -239,7 +241,7 @@ def _problems(s: Skill, path: Path, body: str) -> list[str]:
 def _bad(trigger: dict[str, Any]) -> list[str]:
     """A trigger's unknown keys or values: a typo must fail loudly, or the skill silently never fires."""
     unknown = sorted(set(trigger) - PREDICATES)
-    tags = [v for k in ("tags_any", "tags_all", "flip") for v in trigger.get(k, [])]
+    tags = [v for k in ("tags_any", "tags_all", "flip", "added_any", "removed_any") for v in trigger.get(k, [])]
     return (
         ([f"unknown predicates {unknown}"] if unknown else [])
         + ([f"unknown tags {sorted(set(tags) - TAGS)}"] if set(tags) - TAGS else [])
