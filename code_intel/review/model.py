@@ -178,12 +178,13 @@ REPORT_SCHEMA: dict[str, Any] = {
         "evidence[{path, line, note, snippet, side, fact, in_diff}], facts{...}, suggestion, tests[], tags[], "
         "source (graph|llm)}; ranked most severe first"
     ),
-    "facts[]": "{id (stable: caller:path:line, test:<test id>, result:path::name), kind (caller|test), symbol "
-               "(the changed symbol it is about), path, line, text (the code there, or what the test run showed), fact "
-               "(what code-intel established), proof (true when code-intel proved it: a call that no longer binds, a "
-               "test that passed at the base and fails at the head)}: callers to depth 2 (the 15 nearest per symbol) "
-               "and selected tests per changed symbol, plus with --run-tests the regressions and the changed "
-               "functions whose result differs on the same input",
+    "facts[]": "{id (stable: caller:path:line, callee:path:line, test:<test id>, result:path::name, fix:<sha12>, "
+               "doc:path:line), kind (caller|callee|test|history|doc), symbol (the changed symbol it is about), path, "
+               "line, text (the code there, what the test run showed, or a doc passage's mention line), fact (what "
+               "code-intel established), proof (true when code-intel proved it: a call that no longer binds, a test "
+               "that passed at the base and fails at the head), passage (doc facts only: the passage as [line, text] "
+               "pairs)}: callers and callees to depth 2 and selected tests per changed symbol, plus with "
+               "--run-tests the regressions and the changed functions whose result differs on the same input",
     "changed_symbols[]": "{id, name, kind, path, line, change, callers, caller_files, callers_outside_diff, tests (the first 5), tests_selected (how many the selection finds), public, hub}",
     "files[]": "{path, old_path, status, added, removed}",
     "tests_to_run": "test ids (pytest node ids for Python) that code-intel's test selection finds for the changed symbols, closest first; the first 40 (stats.tests_selected counts them all)",
