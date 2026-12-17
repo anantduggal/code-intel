@@ -1409,7 +1409,7 @@ def check(
     ghosts = search_ghosts(graph, resolve_graph(db).parent)
     if ghosts:
         violations.append(ghosts)
-    layer2: dict[str, tuple[object, object]] = {}
+    layer2: dict[str, tuple[int, int]] = {}
     if strict and base is not None:
         violations += strict_violations(graph, base)
         layer2 = layer2_report(graph, base)
@@ -1417,7 +1417,7 @@ def check(
 
 
 def _report_check(
-    violations: list[Any], layer2: dict[str, tuple[object, object]], strict: bool, graph: KnowledgeGraph, as_json: bool
+    violations: list[Any], layer2: dict[str, tuple[int, int]], strict: bool, graph: KnowledgeGraph, as_json: bool
 ) -> NoReturn:
     """Print check's result and exit 1 on any violation. As lines: INFO for each Layer-2 difference (reported, not
     failed), FAIL for each violation, then the count. With --json, the same facts as one object on stdout."""
