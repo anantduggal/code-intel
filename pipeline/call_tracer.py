@@ -596,8 +596,9 @@ def _trace_def_scope(
     aliases = {k: v for k, v in outer_aliases.items() if k not in local_names}
     aliases.update(_collect_local_aliases(body))
     nested: list[tuple[Any, list[Any]]] = []
+    comps: list[tuple[Any, int, int]] = []
     start = len(out)
-    _walk_scope_calls(body, out, caller_id, file_path, enclosing_class_id, aliases, nested)
+    _walk_scope_calls(body, out, caller_id, file_path, enclosing_class_id, aliases, nested, comps)
     inner_ids: dict[str, str] = {}
     for fn, decorators in nested:
         for dec in decorators:
@@ -624,6 +625,7 @@ def _trace_def_scope(
         raw.local_defs = defs or None
         if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
             raw.receiver_hint = scope.get(raw.receiver)
+    _type_comprehension_calls(comps, out)
 
     for fn, _ in nested:
         name = fn.child_by_field_name("name")
@@ -642,24 +644,34 @@ def _walk_scope_calls(
     enclosing_class_id: str | None,
     aliases: dict[str, Any] | None,
     nested: list[tuple[Any, list[Any]]],
+    comps: list[tuple[Any, int, int]],
 ) -> None:
     """Like ``_walk_for_calls``, but a nested ``def`` is collected into ``nested`` instead of walked; a class
-    inside a def is walked whole (its methods are not extracted, so their calls stay with the def)."""
-    if node.type == "function_definition":
-        nested.append((node, []))
+    inside a def is walked whole (its methods are not extracted, so their calls stay with the def). Each
+    comprehension is listed in ``comps`` with the span of ``out`` its calls take, outer ones first."""
+    if _collect_nested_def(node, nested):
         return
-    if node.type == "decorated_definition":
-        inner = node.child_by_field_name("definition")
-        if inner is not None and inner.type == "function_definition":
-            nested.append((inner, [c for c in node.children if c.type == "decorator"]))
-            return
     if node.type in ("class_definition", "decorated_definition"):
         _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases)
         return
     if node.type == "call":
         _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases, descend=False)
+    here = len(comps)
+    if node.type in _COMPREHENSIONS:
+        comps.append((node, len(out), -1))
     for child in node.children:
-        _walk_scope_calls(child, out, source_node_id, file_path, enclosing_class_id, aliases, nested)
+        _walk_scope_calls(child, out, source_node_id, file_path, enclosing_class_id, aliases, nested, comps)
+    if node.type in _COMPREHENSIONS:
+        comps[here] = (node, comps[here][1], len(out))
+
+
+def _collect_nested_def(node: Any, nested: list[tuple[Any, list[Any]]]) -> bool:
+    """A nested ``def`` (decorated or not) goes into ``nested`` with its decorators, to be traced as its own scope."""
+    inner = node.child_by_field_name("definition") if node.type == "decorated_definition" else node
+    if inner is None or inner.type != "function_definition":
+        return False
+    nested.append((inner, [c for c in node.children if c.type == "decorator"] if inner is not node else []))
+    return True
 
 
 def _existing(graph: KnowledgeGraph, *node_ids: str | None) -> str | None:
@@ -720,6 +732,64 @@ def _walk_for_calls(
 
 
 _SCOPE_NODES = frozenset({"function_definition", "class_definition", "lambda"})
+
+
+def _loop_variable_hint(loop: Any) -> tuple[str, str] | None:
+    """``for x in it`` (a statement or a comprehension's clause): x is an element of ``it``, a name, ``self.<attr>``
+    or a chain (``f(...)``, ``a.f(...)``, ``a.items``, ``a.b.f(...)``). None for a target that is not one name."""
+    left, right = loop.child_by_field_name("left"), loop.child_by_field_name("right")
+    inner = _iterable_hint(right) if left is not None and left.type == "identifier" and right is not None else None
+    return ("elem", _pack(inner)) if inner is not None else None
+
+
+def _iterable_hint(it: Any) -> tuple[str, str] | None:
+    """What a ``for`` iterates, as a hint: a name, ``self.<attr>``, or a chain."""
+    if it.type == "identifier":
+        return ("name", it.text.decode("utf-8", errors="replace"))
+    obj = it.child_by_field_name("object") if it.type == "attribute" else None
+    if obj is not None and obj.type == "identifier" and obj.text in (b"self", b"cls"):
+        return ("self_attr", (it.child_by_field_name("attribute") or it).text.decode("utf-8", errors="replace"))
+    return _chain_value_hint(it)
+
+
+def _type_comprehension_calls(comps: list[tuple[Any, int, int]], out: list[RawCall]) -> None:
+    """A comprehension binds its ``for`` variables in a scope of its own, around the calls ``out[start:end]`` made
+    in it: each is an element of its iterable (``_loop_variable_hint``), hides an enclosing hint or module name of
+    the same name, and is local, so a bare call through it is never a module function's. ``comps`` lists outer
+    comprehensions before the ones inside them, whose scope extends theirs."""
+    for comp, start, end in comps:
+        if start == end:
+            continue
+        scope, names = _comprehension_scope(comp, out[start].scope_hints or {}, out[start].local_names)
+        for raw in out[start:end]:
+            raw.scope_hints, raw.local_names = scope, names
+            if raw.call_type == "attribute" and raw.receiver in names:
+                raw.receiver_hint = scope.get(raw.receiver)
+
+
+def _comprehension_scope(
+    comp: Any, scope: dict[str, tuple[str, str]], names: frozenset[str]
+) -> tuple[dict[str, tuple[str, str]], frozenset[str]]:
+    """The hints and local names inside ``comp``: the enclosing ones, with each ``for`` clause's variables bound."""
+    scope, local = dict(scope), set(names)
+    for clause in (c for c in comp.named_children if c.type == "for_in_clause"):
+        bound = _target_names(clause.child_by_field_name("left"))
+        for name in bound:
+            scope.pop(name, None)
+        hint = _loop_variable_hint(clause)
+        if hint is not None:
+            scope[bound[0]] = hint
+        local.update(bound)
+    return scope, frozenset(local)
+
+
+def _target_names(target: Any) -> list[str]:
+    """The names a ``for`` target binds: ``x``, ``k, v``, ``(a, (b, c))``."""
+    if target is None:
+        return []
+    if target.type == "identifier":
+        return [target.text.decode("utf-8", errors="replace")]
+    return [n for c in target.named_children for n in _target_names(c)] if target.type in _TARGET_GROUPS else []
 _COMPREHENSIONS = frozenset({"list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression"})
 _TARGET_GROUPS = frozenset({
     "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
@@ -953,18 +1023,10 @@ def _collect_receiver_hints(
                 else:
                     unknown_targets(left)
             elif t == "for_statement":
-                left, right = child.child_by_field_name("left"), child.child_by_field_name("right")
-                inner = None
-                if right is not None and right.type == "identifier":
-                    inner = ("name", text(right))
-                elif right is not None and right.type == "attribute" and (
-                        (obj := right.child_by_field_name("object")) is not None and obj.type == "identifier"
-                        and obj.text in (b"self", b"cls")):
-                    inner = ("self_attr", text(right.child_by_field_name("attribute")))
-                elif right is not None:
-                    inner = _chain_value_hint(right)  # ``f(...)``, ``a.f(...)``, ``a.items``, ``a.b.f(...)``
-                if left is not None and left.type == "identifier" and inner is not None:
-                    note(left, ("elem", _pack(inner)))
+                left = child.child_by_field_name("left")
+                hint = _loop_variable_hint(child)
+                if hint is not None:
+                    note(left, hint)
                 else:
                     unknown_targets(left)
             elif t == "augmented_assignment":
