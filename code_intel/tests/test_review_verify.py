@@ -142,3 +142,86 @@ def test_the_cli_verifies_a_file_and_keeps_each_finding_whole(shop, tmp_path):
     out = json.loads(run.output)
     assert out["schema"] == "code-intel.verify/1" and out["counts"] == {"findings": 2, "kept": 1, "dropped": 1}
     assert out["kept"][0]["severity"] == "high" and out["dropped"][0]["verify"]["reason"].startswith("no file x.py")
+
+
+# -- stage 4 on another reviewer's findings: the family that did not write a finding checks it --------------------
+
+
+@pytest.fixture
+def checkers(monkeypatch):
+    """Fake checkers, keeping every prompt: Codex says no to each candidate, Claude says yes."""
+    import shutil
+    import types
+
+    from code_intel.review import backend, cli
+
+    seen: dict[str, list[str]] = {"codex": [], "claude": []}
+
+    def answering(who, verdict):
+        def complete(prompt, _model):
+            seen[who].append(prompt)
+            n = prompt.count("### candidate ")
+            return json.dumps({"verdicts": [{"id": k, "real": verdict, "proof": f"{who} says {verdict}"} for k in range(1, n + 1)]})
+
+        return complete
+
+    monkeypatch.setattr(backend, "codex_complete", answering("codex", "no"))
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", answering("claude", "yes")))
+    monkeypatch.setattr(cli, "shutil", types.SimpleNamespace(which=lambda n: "/bin/codex" if n == "codex" else shutil.which(n)))
+    return seen
+
+
+def _verify(shop, tmp_path, findings, *extra):
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    path = tmp_path / "findings.json"
+    path.write_text(json.dumps(findings))
+    argv = ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--format", "json", "--verify", str(path), *extra]
+    run = CliRunner().invoke(cli, argv)
+    assert run.exit_code == 0, run.output
+    return json.loads(run.stdout)
+
+
+BY_CLAUDE = _at("shop/cart.py", 5, "by claude") | {"reviewer": "claude-opus"}
+BY_CODEX = _at("shop/api.py", 5, "by codex: [caller:shop/api.py:5] adds 1 to None") | {"arm": "codex-prompt"}
+NO_FAMILY = _at("shop/cart.py", 4, "no family")
+
+
+def test_each_finding_is_checked_by_the_family_that_did_not_write_it_and_a_no_drops_it(shop, tmp_path, checkers):
+    out = _verify(shop, tmp_path, [BY_CLAUDE, BY_CODEX, NO_FAMILY])
+    assert [f["title"] for f in out["kept"]] == [BY_CODEX["title"]] and out["kept"][0]["check"]["by"] == "claude-opus-5-5"
+    dropped = {f["title"]: f["verify"]["reason"] for f in out["dropped"]}
+    assert dropped == {"by claude": "rejected by gpt-6.3-astra: codex says no", "no family": "rejected by gpt-6.3-astra: codex says no"}
+    assert out["counts"] == {"findings": 3, "grounded": 3, "rejected": 2, "unverified": 0, "kept": 1, "dropped": 2}
+    (codex,), (claude,) = checkers["codex"], checkers["claude"]  # one batched call per checking model
+    assert "by claude" in codex and "no family" in codex and "by codex" not in codex
+    assert "by codex" in claude and "by claude" not in claude
+
+
+def test_a_finding_that_quotes_a_code_intel_fact_shows_the_checker_that_code(shop, tmp_path, checkers):
+    _verify(shop, tmp_path, [BY_CODEX])
+    assert "code the cited facts point at" in checkers["claude"][0]
+
+
+@pytest.mark.parametrize("flag", [["--no-model"], ["--checker", "none"]])
+def test_without_a_model_or_a_checker_grounding_alone_decides(shop, tmp_path, checkers, flag):
+    out = _verify(shop, tmp_path, [BY_CLAUDE, BY_CODEX], *flag)
+    assert out["counts"] == {"findings": 2, "kept": 2, "dropped": 0} and "check" not in out["kept"][0]
+    assert checkers == {"codex": [], "claude": []}
+
+
+def test_a_named_checker_checks_every_finding_and_the_kept_keep_their_order(shop, tmp_path, checkers):
+    out = _verify(shop, tmp_path, [NO_FAMILY, BY_CLAUDE, BY_CODEX], "--checker", "claude")
+    assert [f["title"] for f in out["kept"]] == ["no family", "by claude", BY_CODEX["title"]]
+    assert {f["check"]["by"] for f in out["kept"]} == {"claude-opus-5-5"} and checkers["codex"] == []
+
+
+def test_a_review_by_claude_is_never_checked_by_claude(shop, checkers):
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    run = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--checker", "claude"])
+    assert run.exit_code == 2 and "--checker claude is for --verify" in run.stderr

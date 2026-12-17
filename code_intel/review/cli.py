@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import shutil
 import sys
 import time
 from collections.abc import Callable
@@ -45,10 +46,11 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
 @click.option("--draws", type=int, default=2, show_default=True,
               help="Ask the model this many times; every place any answer reports is kept once")
-@click.option("--checker", type=click.Choice(["auto", "codex", "none"]), default="auto", show_default=True,
+@click.option("--checker", type=click.Choice(["auto", "codex", "claude", "none"]), default="auto", show_default=True,
               help="The other model family that checks every candidate issue against the code at base and head and "
                    "the code its cited facts point at; one it rejects moves to NOTES with the reason (auto: codex when "
-                   "on PATH, else the issues say UNVERIFIED)")
+                   "on PATH, else the issues say UNVERIFIED). With --verify, auto checks each finding with the family "
+                   "that did not write it (its family / reviewer / model / arm field), and a no drops it")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
 @click.option("--llm", is_flag=True, default=False,
@@ -101,7 +103,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     report = _review(repo_path, range_spec, cache=cache, graphs=not plain, log=log)
     if verify_path:
-        _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path)
+        checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
+        _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path, checkers)
         _exit_if_incomplete(report)  # a blind review's drops mean nothing
         return
     _describe(repo_path, report, description)
@@ -198,6 +201,10 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None
     from code_intel.review.crosscheck import Checked, crosscheck
     from code_intel.review.llm import diff_text
 
+    if name == "claude":
+        click.echo("Error: a review by Claude is checked by the other family (--checker codex or auto); --checker claude "
+                   "is for --verify, to check another family's findings", err=True)
+        sys.exit(2)
     try:
         picked = checker(name)
     except NoBackend as exc:
@@ -209,6 +216,27 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None
         return
     _, complete, model = picked
     answer.checked(crosscheck(repo, report, answer.issues, complete, model, diff_text(repo, report.base_sha, report.head_sha)))
+
+
+def _checkers(name: str, model: str, backend: str) -> Any:
+    """``--verify``'s stage 4: for a finding's family, ``(complete, model)`` of the model that checks it. ``auto``: the
+    other family (Claude checks an OpenAI-family finding, Codex checks the rest); ``codex`` / ``claude``: that one for
+    all. A checker that is needed and missing stops the review with the reason (exit 2)."""
+    from code_intel.review.backend import CODEX_MODEL, NoBackend, codex_complete, pick
+
+    def get(who: str) -> tuple[Any, str]:
+        try:
+            if who == "claude":
+                return pick("claude" if backend == "auto" else backend)[1], model
+            if shutil.which("codex") is None:
+                raise NoBackend("checking a finding needs the codex CLI on PATH; --checker none skips stage 4")
+            return codex_complete, CODEX_MODEL
+        except NoBackend as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(2)
+
+    forced = name if name in ("codex", "claude") else None
+    return lambda family: get(forced or ("claude" if family == "openai" else "codex"))
 
 
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
@@ -249,18 +277,24 @@ def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: 
         click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
 
 
-def _emit_verify(report: Report, findings: str, fmt: str, out_path: Path | None, repo: Path) -> None:
-    """Print the verdict on each of another reviewer's findings (:mod:`code_intel.review.verify`)."""
+def _emit_verify(report: Report, findings: str, fmt: str, out_path: Path | None, repo: Path, checkers: Any = None) -> None:
+    """Print the verdict on each of another reviewer's findings: grounding (:mod:`code_intel.review.verify`), then,
+    with *checkers*, the other family's check (:func:`code_intel.review.crosscheck.recheck`)."""
+    from code_intel.review.crosscheck import recheck
+    from code_intel.review.llm import diff_text
     from code_intel.review.verify import claim_of, load_findings, verify_findings
 
     result = verify_findings(load_findings(findings), report, repo)
+    if checkers is not None:
+        result = recheck(result, repo, report, diff_text(repo, report.base_sha, report.head_sha), checkers)
     if out_path is not None:
         out_path.write_text(json.dumps(result, indent=2) + "\n")
     if fmt == "json":
         click.echo(json.dumps(result, indent=2))
         return
     n = result["counts"]
-    click.echo(f"Verified {n['findings']} finding(s) against the graph: {n['kept']} kept, {n['dropped']} dropped.")
+    checked = f" ({n['rejected']} rejected by the other family, {n['unverified']} unverified)" if "rejected" in n else ""
+    click.echo(f"Verified {n['findings']} finding(s): {n['kept']} kept, {n['dropped']} dropped{checked}.")
     for verdict in ("kept", "dropped"):
         for f in result[verdict]:
             c = claim_of(f, repo)
