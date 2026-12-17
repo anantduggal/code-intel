@@ -76,6 +76,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A folder's README gives its module page a purpose.** When a folder has no docstring to quote, its page quotes the
+  first prose paragraph of its README (`README.md`, `.rst`, `.txt` or plain `README`), labelled as such, after
+  skipping titles, badges, directives, code and shell lines. Examples and tool folders often explain themselves this
+  way. A docstring still comes first, so a page that had a purpose keeps it, and `eval/docs_facts.py` checks the
+  quoted paragraph against the README's text.
 
 - **CLI errors say what to do next.** The missing graph, not a git repository, an unknown language, a build already
   running, `check --strict` without a baseline, a missing API key and a missing docs folder each print an `Error:`
