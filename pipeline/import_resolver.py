@@ -18,6 +18,7 @@ from tree_sitter import Language, Parser
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.symbol_table import SymbolTable
 
@@ -93,6 +94,8 @@ def resolve_imports(
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
+        if node.metadata:
+            node.metadata.pop("unbound_imports", None)  # this resolution finds them again
         if node.metadata and "py_imports" in node.metadata:
             imports = _build_raw_imports_from_metadata(node.file_path, node.metadata["py_imports"])
             cache_hits += 1
@@ -127,6 +130,8 @@ def resolve_imports(
             source_root_packages,
         )
         for edge in edges:
+            if edge.metadata.pop("unbound", False):
+                _record_unbound(graph, edge, imp)
             pair = (edge.source_id, edge.target_id, edge.metadata.get("alias"))
             if imp.deferred:
                 if pair in module_scope_pairs:
@@ -137,6 +142,19 @@ def resolve_imports(
             graph.add_edge(edge)
 
     return graph
+
+
+def _record_unbound(graph: KnowledgeGraph, edge: Edge, imp: RawImport) -> None:
+    """Note on the importing File that the module's source does not bind the imported name: running the import raises
+    ImportError, unless another module sets the name as an attribute (astropy's py3compat sets ``util.u``). On the File,
+    not the edge: storage keeps one edge per (file, module), so the edge of ``from .core import io, any`` is ``io``'s."""
+    file_node = graph.get_node(edge.source_id)
+    if file_node is None:
+        return
+    entry = {"line": imp.line, "module": "." * imp.dot_count + imp.module_path, "name": edge.metadata["name_without_node"]}
+    if file_node.metadata is None:
+        file_node.metadata = {}
+    file_node.metadata.setdefault("unbound_imports", []).append(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -792,29 +810,20 @@ def _resolve_imported_name(
             },
         )
 
-    # Tier 3: O(1) bare-name lookup via reverse index (replaces linear scan)
-    candidates = symbol_table.get_by_name(name)
-    if candidates:
-        if len(candidates) == 1:
-            target = candidates[0]
-        else:
-            # Nearest-file disambiguation with alphabetical tiebreak (per D-15)
-            target = min(
-                candidates,
-                key=lambda n: (
-                    _directory_distance(imp.source_file, n.file_path),
-                    n.qualified_name or "",
-                ),
-            )
+    # Tier 3: how the module binds the name (pipeline.module_scope): its own import of it leads to the definition.
+    # Never a definition elsewhere found by name only: astropy's ``from .core import any``, core.py no longer binding
+    # ``any``, went to a vendored configobj's ``any``, so the ImportError looked like a resolved import.
+    bound = _module_binding(name, target_file, file_index, symbol_table, repo_path, 0) if target_file else True
+    if isinstance(bound, Node):
         return Edge(
             source_id=source_node_id,
-            target_id=target.id,
+            target_id=bound.id,
             type=EdgeType.IMPORTS,
-            confidence=0.5,
+            confidence=0.8,
             metadata={
                 "import_style": import_style,
                 "import_path": imp.module_path if imp.module_path else resolved_module,
-                "is_reexport": False,
+                "is_reexport": True,
                 "alias": alias,
             },
         )
@@ -834,6 +843,8 @@ def _resolve_imported_name(
                 "is_reexport": False,
                 "alias": alias,
                 "name_without_node": name,
+                # The module does not bind the name at all: running the import raises ImportError.
+                **({"unbound": True} if bound is False else {}),
             },
         )
 
@@ -844,6 +855,82 @@ def _resolve_imported_name(
 # ---------------------------------------------------------------------------
 # Relative import resolution
 # ---------------------------------------------------------------------------
+
+
+_MAX_BINDING_HOPS = 5
+# Names every module has without binding them.
+_MODULE_ATTRIBUTES = frozenset({
+    "__doc__", "__name__", "__file__", "__package__", "__spec__", "__loader__", "__path__", "__builtins__", "__dict__",
+    "__cached__", "__annotations__",
+})
+
+
+def _module_binding(
+    name: str, module_file: str, file_index: dict[str, str], symbol_table: SymbolTable, repo_path: Path, hops: int,
+) -> Node | bool:
+    """What ``from <module_file> import name`` binds, the name having no node there: the definition the module's own
+    imports lead to (a Node); True when the module binds it otherwise (an assignment, ``import x``) or that can't be
+    told (unparsable, a star import from outside the index, a module that binds names dynamically: ``__getattr__``,
+    ``globals()``); False when the module does not bind it."""
+    scope = read_module_scope(repo_path / module_file)
+    if scope is None or hops >= _MAX_BINDING_HOPS:
+        return True
+    if name in scope.imports:
+        dots, module, original = scope.imports[name]
+        return _imported_binding(module_file, dots, module, original, file_index, symbol_table, repo_path, hops)
+    if name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path):
+        return True
+    found = _star_binding(name, module_file, scope, file_index, symbol_table, repo_path, hops)
+    return found if found is not False else _stub_binds(name, module_file, repo_path)
+
+
+def _star_binding(
+    name: str, module_file: str, scope: ModuleScope, file_index: dict[str, str], symbol_table: SymbolTable,
+    repo_path: Path, hops: int,
+) -> Node | bool:
+    """The last star import that binds the name wins; one that may bind it, or a dynamic module, leaves it bound."""
+    maybe = scope.dynamic
+    for dots, module in reversed(scope.stars):
+        found = _imported_binding(module_file, dots, module, name, file_index, symbol_table, repo_path, hops)
+        if isinstance(found, Node):
+            return found
+        maybe = maybe or found
+    return maybe
+
+
+def _stub_binds(name: str, module_file: str, repo_path: Path) -> bool:
+    """A ``.pyi`` stub next to the module may declare what the module makes at run time (generated gRPC stubs:
+    ``AgentRpcAsyncStub`` only in ``agent_worker_pb2_grpc.pyi``), and type checkers read the stub."""
+    stub = read_module_scope((repo_path / module_file).with_suffix(".pyi"))
+    return stub is not None and (name in stub.names or name in stub.imports or bool(stub.stars) or stub.dynamic)
+
+
+def _maybe_submodule(name: str, module_file: str, repo_path: Path) -> bool:
+    """A package can import a submodule the index does not hold: a compiled extension (``_np_utils.*.so``, its
+    ``.pyx``/``.c`` source), a folder without ``__init__.py``."""
+    if not module_file.endswith("__init__.py"):
+        return False
+    try:
+        return any(p.name == name or p.name.startswith(name + ".") for p in (repo_path / module_file).parent.iterdir())
+    except OSError:
+        return True
+
+
+def _imported_binding(
+    module_file: str, dots: int, module: str, name: str, file_index: dict[str, str], symbol_table: SymbolTable,
+    repo_path: Path, hops: int,
+) -> Node | bool:
+    """What ``from <dots><module> import name`` in module_file binds."""
+    source = _resolve_relative_import(module_file, dots, module or None) if dots else module
+    source_file = file_index.get(source)
+    if source_file is None:
+        return True  # outside the index (another package, a src layout): bound to something not followed here
+    node = symbol_table.get(f"{source}:{name}")
+    if node is not None:
+        return node
+    if f"{source}.{name}" in file_index:
+        return True  # a submodule
+    return _module_binding(name, source_file, file_index, symbol_table, repo_path, hops + 1)
 
 
 def _resolve_relative_import(
