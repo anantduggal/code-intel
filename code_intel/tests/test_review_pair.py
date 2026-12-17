@@ -83,3 +83,36 @@ def test_a_caller_reading_its_code_from_stdin_still_builds_at_once(git_repo, tmp
     env = os.environ | {"PYTHONPATH": str(Path(snapshot.__file__).resolve().parents[2])}
     done = subprocess.run([sys.executable, "-"], input=code, capture_output=True, text=True, env=env, check=False)
     assert (done.returncode, done.stdout.strip()) == (0, "1"), done.stderr[-500:]
+
+
+POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 3\n"
+
+
+def _filtered(git_repo, attributes: str, filename: str):
+    """A repo whose file *filename* goes through a filter that is required and fails, as an LFS smudge does without a
+    network or a login."""
+    repo = git_repo("filtered")
+    repo.write(".gitattributes", attributes)
+    repo.write(filename, POINTER)
+    repo.write("shop/cart.py", "def total(items):\n    return sum(items)\n")
+    repo.commit("base")
+    repo.write("shop/cart.py", "def total(items):\n    return sum(items) or 0\n")
+    head = repo.commit("head")
+    driver = attributes.split("filter=")[1].split()[0]
+    repo.git("config", f"filter.{driver}.smudge", "false")
+    repo.git("config", f"filter.{driver}.required", "true")
+    return repo, head
+
+
+def test_an_lfs_file_is_read_as_its_pointer_so_the_review_still_runs(git_repo, tmp_path):
+    repo, head = _filtered(git_repo, "*.bin filter=lfs -text\n", "assets/logo.bin")
+    assert subprocess.run(["git", "archive", head], cwd=repo.path, capture_output=True).returncode != 0  # plain archive fails
+    snapshot.extract(repo.path, head, tmp_path / "out")
+    assert (tmp_path / "out/assets/logo.bin").read_text() == POINTER
+    assert [c.name for c in review(repo.path, "HEAD~1..HEAD").changed] == ["total"]
+
+
+def test_a_side_git_cannot_read_raises_with_gits_reason(git_repo, tmp_path):
+    repo, head = _filtered(git_repo, "*.key filter=crypt -text\n", "api.key")
+    with pytest.raises(RuntimeError, match=r"git archive \w+ failed: .*smudge filter crypt failed"):
+        snapshot.extract(repo.path, head, tmp_path / "out")

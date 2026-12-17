@@ -105,11 +105,17 @@ def tracked_at(repo: Path, sha: str) -> list[str]:
     return [f for f in out.split("\x00") if f]
 
 
+#: ``git archive`` applies a repository's smudge filters. Git LFS's fetches each large file, and fails without the
+#: network or a login; a review reads source, so it takes LFS pointer files as they are stored.
+LFS_AS_STORED = ("-c", "filter.lfs.required=false", "-c", "filter.lfs.smudge=cat", "-c", "filter.lfs.process=")
+
+
 def extract(repo: Path, sha: str, dest: Path) -> None:
     """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks,
-    nothing outside *dest*)."""
-    proc = subprocess.Popen(["git", "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL)
+    nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's own reason."""
+    errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
+    proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
+                            stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
     assert proc.stdout is not None
     root = dest.resolve()
     try:
@@ -130,8 +136,12 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
             pass
     finally:
         proc.stdout.close()
-        if proc.wait(timeout=300) != 0:
-            raise RuntimeError(f"git archive {sha[:12]} failed")
+        failed = proc.wait(timeout=300) != 0
+        errors.seek(0)
+        why = " ".join(errors.read().decode(errors="replace").split())[-300:]  # one line
+        errors.close()
+        if failed:
+            raise RuntimeError(f"git archive {sha[:12]} failed: {why or 'no reason given'}")
 
 
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
