@@ -44,6 +44,7 @@ from pipeline.languages.java_jdk import (
     OBJECT_METHODS,
     UNBOX,
     generic_return,
+    lambda_param,
     type_arguments,
     upper_bound,
 )
@@ -420,16 +421,30 @@ class JavaIndex:
             params = n.child_by_field_name("parameters")
             if params is None:
                 return
-            if params.type == "identifier":
-                env.setdefault(_text(params, src), _UNKNOWN)
-            elif params.type == "inferred_parameters":
-                for c in params.named_children:
-                    if c.type == "identifier":
-                        env.setdefault(_text(c, src), _UNKNOWN)
+            names = [params] if params.type == "identifier" else [c for c in params.named_children if c.type == "identifier"] if params.type == "inferred_parameters" else []
+            call = self._lambda_call(n, u, src)
+            for i, c in enumerate(names):
+                ir = ("lambda_param", call[0], call[1], i) if call is not None else _UNKNOWN
+                old = env.get(_text(c, src))
+                if old is None:
+                    env[_text(c, src)] = ir
+                elif old[0] == "lambda_param" and old != ir:  # one name, two lambdas: the flat env cannot tell them apart
+                    env[_text(c, src)] = _UNKNOWN
         elif kind == "instanceof":
             nn, right = n.child_by_field_name("name"), n.child_by_field_name("right")
             if nn is not None and right is not None:
                 env[_text(nn, src)] = self._typed(_text(right, src), u)
+
+    def _lambda_call(self, lam, u: _Unit, src: bytes) -> tuple[tuple, int] | None:
+        """(the call a lambda is an argument of, its argument index), or None when it is not a call's argument."""
+        args = lam.parent
+        if args is None or args.type != "argument_list":
+            return None
+        call = args.parent
+        if call is None or call.type != "method_invocation":
+            return None
+        index = [a.id for a in args.named_children if not a.type.endswith("comment")].index(lam.id)
+        return self._ir(call, u, src), index
 
     # -- receiver expressions ------------------------------------------------------------------------------------
     def _dotted(self, n, src: bytes) -> str | None:
@@ -928,6 +943,9 @@ class JavaIndex:
             if recv is not None and (recv == ("name", "String") or self.value_type(recv, site) == "String"):
                 return JDK_STRING_RETURNS.get(name) or JDK_ANY_RETURNS.get(name)
             return JDK_ANY_RETURNS.get(name)
+        if kind == "lambda_param":
+            value = self.declared(ir, site)
+            return erase(value[0]) if value is not None else None
         return None
 
     def _field_text(self, key: TypeKey, name: str, site: CallSite) -> str | None:
@@ -986,7 +1004,17 @@ class JavaIndex:
         if kind == "field":
             base, _ = self.eval(ir[1], site)
             return self._declared_field(base, ir[2], site) if base is not None else None
+        if kind == "lambda_param":
+            return self._lambda_value(ir, site)
         return None
+
+    def _lambda_value(self, ir: tuple, site: CallSite) -> _Declared | None:
+        """A lambda parameter's type, from the call the lambda is passed to: ``carts.forEach(c -> ..)`` on a
+        ``List<Cart>`` gives ``c`` a Cart, written where ``carts`` was declared."""
+        call = ir[1]
+        recv = self.declared(call[1], site) if call[1] not in (None, _UNKNOWN) else None
+        text = lambda_param(recv[0], call[2], ir[2], ir[3]) if recv is not None else None
+        return (text, *recv[1:]) if text is not None and recv is not None else None
 
     def _declared_call(self, call: tuple, site: CallSite) -> _Declared | None:
         """A call's value: the repository method's declared return, else a generic JDK method's (``_generic_value``)."""
@@ -1093,8 +1121,8 @@ class JavaIndex:
         if kind == "field":
             base, _ = self.eval(ir[1], site)
             return (self.field_type(base, ir[2], site) if base is not None else None), False
-        if kind == "call":
-            value = self._declared_call(ir, site)
+        if kind in ("call", "lambda_param"):
+            value = self.declared(ir, site)
             return (self.resolve_type(*value) if value is not None else None), False
         return None, False
 
