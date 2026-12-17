@@ -138,6 +138,22 @@ def test_a_committed_bundle_is_no_ts_to_build(tmp_path: Path) -> None:
     assert real_paths()
 
 
+def test_the_same_symbols_and_calls_as_the_deprecated_layout(widgets: KnowledgeGraph, tmp_path: Path) -> None:
+    """Decision 0053's comparison: ``--repo R`` builds the symbols (at the same lines) and the CALLS edges that
+    ``--repo STUB --frontend R`` built, once ``frontend/`` is dropped from the workaround's paths."""
+    repo = _git_repo(tmp_path / "widgets", _WIDGETS)
+    stub = _git_repo(tmp_path / "stub", {"keep.py": ""})
+    old = _build(stub, tmp_path / "out" / "graph.db", "--frontend", str(repo))[0]
+    kinds = (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT)
+
+    def symbols(g: KnowledgeGraph, prefix: str) -> set[tuple[str, str, int | None, int | None]]:
+        return {(n.id.removeprefix(prefix), n.kind, n.start_line, n.end_line) for n in g.iter_nodes() if n.kind in kinds}
+
+    assert symbols(old, "frontend/") == symbols(widgets, "")
+    assert {(s.removeprefix("frontend/"), t.removeprefix("frontend/")) for s, t in _calls(old)} == _calls(widgets)
+    assert ("src/app.tsx:App:Function", "src/cart.ts:addToCart:Function") in _calls(widgets)
+
+
 def test_frontend_is_deprecated_and_keeps_its_layout(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path / "widgets", _WIDGETS)
     stub = _git_repo(tmp_path / "stub", {"keep.py": ""})

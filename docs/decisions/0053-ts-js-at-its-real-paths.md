@@ -45,9 +45,15 @@ before.
 
 ## Evidence
 
-- TanStack query, zustand, jotai. `--repo R` vs the workaround with paths mapped: the same functions, components,
-  CALLS edges and attributes. The only extra nodes are the full walk's non-TS files. Community `directories` name
-  real paths.
+- TanStack query v5.62.0, zustand v5.0.3 and jotai v2.10.0, each built twice: `code-intel build --repo R`, and the
+  workaround `code-intel build --repo STUB --frontend R`, where STUB is a git repository holding one empty `keep.py`.
+  `frontend/` was dropped from the workaround's node ids, file paths, qualified names and edge ends, then node ids
+  per kind, edges per type and every attribute of the nodes both have were compared. No node or edge of the
+  workaround is missing, and the counts match: Functions 441 / 42 / 97, Methods 227 / 0 / 5, Classes 52 / 0 / 2,
+  Components 271 / 15 / 73, CALLS 2,595 / 51 / 199. The only extra nodes are R's other files, as File and Folder
+  nodes. On shared nodes only two metadata keys differ: `repo: fe`, which TS/JS at real paths does not carry, and
+  `dead_evidence`, whose text quotes a path. Community `directories` name real paths.
+  `test_the_same_symbols_and_calls_as_the_deprecated_layout` makes the same comparison on a fixture.
 - click, rich: no TS/JS, and the graphs are identical (`graph_diff --attrs`). code-intel: every node and edge of the
   earlier build is still there. What it adds sits in its explorer's TS/JS files.
 - Spec tests: `code_intel/tests/test_ts_real_paths.py`.
@@ -74,3 +80,6 @@ before.
 - TS/JS at real paths carries no `repo: fe` marker. The MCP tools' `scope` puts it with `be`, the repository's own
   side.
 - Feature flags are detected only with `--frontend`: they pair a fixed flag file in each of the two repositories.
+- **Rebuild trigger.** A `build --repo` graph from before this change is never kept: the build's inputs digest gains
+  `ts:own`. A `--frontend` graph that still holds minified bundles, which the TS walk now leaves out, is rebuilt by
+  the next `pipeline.GRAPH_FORMAT` bump: 3 (typed receivers, the same day) came after this change.
