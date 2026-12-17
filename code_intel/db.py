@@ -90,6 +90,21 @@ def open_database(path: str | Path, read_only: bool = False) -> kuzu.Database:
     )
 
 
+def _over_file_limit(graph: KnowledgeGraph, changed: int) -> bool:
+    """Reload above 5%. Finding 20 files per change proves the patch fits, even at equality."""
+    if not changed:
+        return False
+    needed = changed * 20
+    if graph.node_count < needed:
+        return True
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE:
+            needed -= 1
+            if not needed:
+                return False
+    return True
+
+
 class KuzuAdapter:
     """Persistence layer for the code knowledge graph using KuzuDB.
 
@@ -381,10 +396,8 @@ class KuzuAdapter:
         """Avoid costly broad deletes and Kuzu 0.11.3's self-loop count drift."""
         if len(remove) > max(100, graph.node_count // 20):
             return True
-        if delta.files_changed:
-            file_count = sum(n.kind == NodeKind.FILE for n in graph.iter_nodes())
-            if len(delta.files_changed) * 20 > file_count:
-                return True
+        if _over_file_limit(graph, len(delta.files_changed)):
+            return True
         return bool(remove and self.query(
             "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
             "WHERE a.id IN $ids AND a.id = b.id RETURN a.id LIMIT 1", {"ids": list(remove)}
