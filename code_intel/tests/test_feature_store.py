@@ -61,6 +61,20 @@ def test_each_section_with_text_is_a_record_carrying_the_docs_metadata() -> None
     }  # fmt: skip
 
 
+def test_sections_whose_headings_slugify_alike_get_ids_of_their_own() -> None:
+    """Pinecone keeps one record per id, so a repeated id would replace a section with the next."""
+    body = "intro\n## Introduction\nmore\n## A&B\nx\n## AB\ny\n## AB 2\nz\n## AB\nw"
+    ids = [r["_id"] for r in _chunk_markdown_sections("cart", body, {})]
+    assert ids == [
+        "feature:cart:introduction",
+        "feature:cart:introduction-2",
+        "feature:cart:ab",
+        "feature:cart:ab-2",
+        "feature:cart:ab-2-2",  # "AB 2" is itself ab-2, which the second AB took
+        "feature:cart:ab-3",
+    ]
+
+
 def test_a_heading_with_no_safe_characters_gets_the_id_section() -> None:
     (record,) = _chunk_markdown_sections("cart", "## !!!\ntext", {})
     assert (record["_id"], record["section"], record["feature_name"]) == ("feature:cart:section", "!!!", "")

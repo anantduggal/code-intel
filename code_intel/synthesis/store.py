@@ -84,13 +84,14 @@ def _chunk_markdown_sections(
     frontmatter: dict[str, Any],
 ) -> list[dict[str, object]]:
     """One Pinecone record per non-empty section of the body, each carrying the doc's metadata (so a record found
-    alone says which feature it is from). Tags and changed files are capped; a value in the front matter that is not
-    a list counts as an empty one."""
+    alone says which feature it is from). Each record's id is unique within the doc (see ``_section_ids``). Tags and
+    changed files are capped; a value in the front matter that is not a list counts as an empty one."""
     sections = _sections(markdown_body)
+    ids = _section_ids([name for name, _ in sections])
     tags, changed_files = _list(frontmatter, "tags"), _list(frontmatter, "changed_files")
     return [
         {
-            "_id": f"feature:{slug}:{slugify(name, empty='section')}",
+            "_id": f"feature:{slug}:{section_id}",
             "content": f"{name}\n\n{text}",
             "feature_slug": slug,
             "feature_name": str(frontmatter.get("title", "")),
@@ -100,8 +101,25 @@ def _chunk_markdown_sections(
             "tags": tags[:MAX_TAGS],
             "changed_files": changed_files[:MAX_CHANGED_FILES],
         }
-        for name, text in sections
+        for (name, text), section_id in zip(sections, ids, strict=True)
     ]
+
+
+def _section_ids(headings: list[str]) -> list[str]:
+    """Each heading's slug ("section" when nothing is left of it), made unique: Pinecone keeps one record per id, so a
+    repeat (``A&B`` then ``AB``, or a heading "Introduction" after the intro text) would replace the earlier section.
+    The first keeps the plain slug; a repeat takes the first free ``-2``, ``-3``, ..."""
+    taken: set[str] = set()
+    ids: list[str] = []
+    for heading in headings:
+        base = slugify(heading, empty="section")
+        candidate, n = base, 1
+        while candidate in taken:
+            n += 1
+            candidate = f"{base}-{n}"
+        taken.add(candidate)
+        ids.append(candidate)
+    return ids
 
 
 def _list(frontmatter: dict[str, Any], key: str) -> list[Any]:
