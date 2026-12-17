@@ -306,7 +306,7 @@ class PythonView:
     import_lines: set[int] = field(default_factory=set)  # every line of an import statement
     aliases: dict[tuple[int, str], str] = field(default_factory=dict)  # (line, imported name) -> the name it is bound to
     tree: ast.Module | None = None
-    locals_of: dict[str, set[tuple[int, int]]] = field(default_factory=dict)  # name -> (line, col) of its local uses
+    locals_of: dict[str, set[tuple[int, int]]] = field(default_factory=dict)  # name -> (line, byte col) of its local uses
 
     @classmethod
     def parse(cls, text: str) -> PythonView | None:
@@ -358,7 +358,8 @@ class PythonView:
     def local(self, m: Match) -> bool:
         if m.name not in self.locals_of:
             self.locals_of[m.name] = _local_uses(self.tree, m.name) if self.tree else set()
-        return (m.line, m.col) in self.locals_of[m.name]
+        byte_col = len(m.text[: m.col].encode("utf-8"))  # the parser's columns count UTF-8 bytes, a match's characters
+        return (m.line, byte_col) in self.locals_of[m.name]
 
 
 def _string_and_comment_spans(text: str) -> dict[int, list[tuple[int, int, str]]]:
@@ -422,7 +423,8 @@ class _Binding(Enum):
 
 
 def _local_uses(tree: ast.Module, name: str) -> set[tuple[int, int]]:
-    """(line, col) of every local use of ``name``: parameters, keyword labels, names a function binds for itself."""
+    """(line, UTF-8 byte column) of every local use of ``name``: parameters, keyword labels, names a function binds
+    for itself."""
     out: set[tuple[int, int]] = set()
     _visit(tree, name, (), out)
     return out

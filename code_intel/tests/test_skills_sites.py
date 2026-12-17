@@ -492,6 +492,14 @@ def test_python_scopes_decide_which_uses_are_local(needle: str, nth: int, local:
     assert view.local(Match("a.py", number, col, line, "total")) is local
 
 
+@pytest.mark.parametrize("before", ['"é"; ', '"日本"; ', "'\U0001f600'; "])
+def test_a_local_use_after_non_ascii_text_on_its_line_is_still_local(before: str) -> None:
+    # The parser counts columns in UTF-8 bytes, a match in characters: the two differ after any non-ASCII text.
+    line = f"    s = {before}total = 1"
+    view = PythonView.parse(f"def f():\n{line}\n    return total\n")
+    assert view is not None and view.local(Match("a.py", 2, line.index("total"), line, "total"))
+
+
 def test_a_call_inside_an_f_string_is_code() -> None:
     view = PythonView.parse('x = f"{total(1)}"\n')
     assert view is not None and view.text_at(match('x = f"{total(1)}"')) is None
