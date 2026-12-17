@@ -38,9 +38,19 @@ def _open(db_path: str) -> kuzu.Database:
     return open_database(db_path, read_only=True)
 
 
+def _resolve(db_path: str) -> str:
+    """The database a ``--db`` path names. A build with graph revisions publishes it as
+    ``<state>/graphs/<CURRENT>/graph.db``; an arm from before them has no resolver and writes it where the path says."""
+    try:
+        from code_intel.freshness.revisions import resolve_graph
+    except ImportError:
+        return db_path
+    return str(resolve_graph(db_path))
+
+
 def main(db_path: str) -> None:
     """Print one JSON row per symbol, and per import nothing reads, of the graph at *db_path*."""
-    conn = kuzu.Connection(_open(db_path))
+    conn = kuzu.Connection(_open(_resolve(db_path)))
     for row in [*_symbol_rows(conn), *_import_rows(conn)]:
         print(json.dumps(row))
 
