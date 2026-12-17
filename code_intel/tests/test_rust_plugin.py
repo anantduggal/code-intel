@@ -580,6 +580,7 @@ ROOTS = {
         mod internal;
 
         pub use internal::Exposed;
+        pub use internal::State::{Ready, Closed as Done};
 
         pub struct Catalog {
             size: usize,
@@ -658,6 +659,12 @@ ROOTS = {
     """,
     "crates/catalog/src/internal.rs": """
         pub struct Exposed;
+
+        pub enum State { Ready, Closed }
+
+        impl State {
+            pub fn is_ready(&self) -> bool { matches!(self, State::Ready) }
+        }
 
         impl Exposed {
             pub fn shown(&self) {}
@@ -770,6 +777,13 @@ def test_rust_dead_code_roots(roots_built) -> None:
         assert rust[nid].metadata["dead_status"] == "alive", nid  # called, passed as a value, called in a macro body
     assert rust[f"{lib}:mapped:Function"].metadata["dead_code_refs"] == [f"{lib}:as_value:Function"]
     assert not [e for e in g.iter_edges() if e.type == EdgeType.CALLS and e.target_id.endswith(":as_value:Function")]
+
+
+def test_reexported_variants_expose_their_enum_methods(roots_built) -> None:
+    """A downstream caller can use Ready.is_ready() without a public path to State."""
+    _repo, _db, graph = roots_built
+    method = _node(graph, "crates/catalog/src/internal.rs:State.is_ready:Method")
+    assert method.metadata["alive_reason"].startswith("alive_public_api")
 
 
 def test_rustc_oracle_scores_a_graph(roots_built, tmp_path: Path) -> None:
