@@ -49,3 +49,25 @@ def test_what_does_not_fit_the_budget_is_counted_and_a_flag_pages_its_context(gi
     first = review_context.build(report)["flags"][0]
     paged = review_context.build(report, flag=first["id"], page=1)["flags"]
     assert [f["id"] for f in paged] == [first["id"]] and paged[0]["context"] == first["context"][: review_context.PAGE]
+
+
+def test_the_cli_prints_the_review_context_as_json_or_markdown(git_repo):
+    import json
+
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", CART)
+    repo.write("shop/api.py", API)
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD)
+    repo.commit("an empty cart has no total")
+    res = CliRunner().invoke(cli, ["review-context", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["schema"] == review_context.SCHEMA and any(f["rule"] == "contract-change" for f in data["flags"])
+    res = CliRunner().invoke(cli, ["review-context", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--format", "markdown"])
+    assert res.exit_code == 0 and res.stdout.startswith("## CODE-INTEL FLAGS: ")
