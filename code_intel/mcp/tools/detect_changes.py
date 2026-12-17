@@ -8,6 +8,7 @@ symbols are reported as unmapped changes.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from typing import Any
 
 from code_intel.db import KuzuAdapter
@@ -26,8 +27,25 @@ _SCOPE_LANGUAGE = {"be": "python", "fe": "typescript"}
 
 
 def _scope_extensions(scope: str) -> tuple[str, ...]:
+    """The file extensions of a legacy scope's language; none when that language's plug-in is not installed."""
     plugin = next((p for p in _PLUGINS if p.id == _SCOPE_LANGUAGE[scope]), None)
     return tuple(sorted(plugin.extensions)) if plugin else ()
+
+
+def _tracks(file_path: str) -> bool:
+    """True when a change to ``file_path`` can change the graph: some language plug-in reads its extension."""
+    return any(file_path.endswith(ext) for ext in _GRAPH_EXTENSIONS)
+
+
+def _in_scope(graph_files: list[str], scope: ScopeType) -> list[str]:
+    """The changed graph files a scope keeps. "be" and "fe" keep their language's files; "cross" keeps none, because
+    no changed file is cross-repo (flags are not files); no scope keeps them all."""
+    if scope == "cross":
+        return []
+    if scope in _SCOPE_LANGUAGE:
+        extensions = _scope_extensions(scope)
+        return [f for f in graph_files if f.endswith(extensions)]
+    return graph_files
 
 
 def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
@@ -46,10 +64,7 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
     """
     if ref is not None:
         check_ref(repo_path, ref)
-    if ref is None:
-        cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD"]
-    else:
-        cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", ref]
+    cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD" if ref is None else ref]
 
     try:
         result = subprocess.run(
@@ -80,11 +95,65 @@ def _map_files_to_nodes(adapter: KuzuAdapter, file_paths: list[str]) -> list[dic
     return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4]} for r in rows]
 
 
+def _map_changes(adapter: KuzuAdapter, changed: list[str], scope: ScopeType) -> tuple[list[dict[str, Any]], list[str]]:
+    """The symbols defined in the changed files the scope keeps, and the changed files no symbol was mapped to.
+
+    Only files some language reads can map to symbols, and the scope narrows those. So a changed file no language
+    reads is always unmapped, and a graph file outside the scope is not listed at all.
+    """
+    graph_files = _in_scope([f for f in changed if _tracks(f)], scope)
+    nodes = _map_files_to_nodes(adapter, graph_files) if graph_files else []
+    mapped_files = {n["file_path"] for n in nodes}
+    return nodes, [f for f in changed if not _tracks(f)] + [f for f in graph_files if f not in mapped_files]
+
+
 def _repo_from_file(file_path: str) -> str:
     """Classify a file path into a repo key."""
     if file_path.startswith("frontend/"):
         return "fe"
     return "be"
+
+
+def _grouped(nodes: list[dict[str, Any]], key: Callable[[dict[str, Any]], str]) -> dict[str, list[dict[str, Any]]]:
+    """``nodes`` grouped by ``key``, each group in the nodes' own order."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for node in nodes:
+        groups.setdefault(key(node), []).append(node)
+    return groups
+
+
+def _file_lines(nodes: list[dict[str, Any]]) -> list[str]:
+    """A ``### file`` heading per changed file, in path order, each followed by its symbols and a blank line."""
+    lines: list[str] = []
+    for file_path, symbols in sorted(_grouped(nodes, lambda n: n["file_path"]).items()):
+        lines.append(f"### {file_path}\n")
+        lines += [f"- {format_symbol_ref(n['name'], n['file_path'], n['start_line'])} ({n['kind']})" for n in symbols]
+        lines.append("")
+    return lines
+
+
+def _symbol_lines(nodes: list[dict[str, Any]], scope: ScopeType) -> list[str]:
+    """The changed symbols by file. An unscoped diff that spans more than one repository gets a ``##`` heading per
+    repository, in the usual order, with its files under it."""
+    if not nodes:
+        return ["No symbols mapped to changed files.\n"]
+    by_repo = _grouped(nodes, lambda n: _repo_from_file(n["file_path"]))
+    if scope is not None or len(by_repo) <= 1:
+        return _file_lines(nodes)
+    lines: list[str] = []
+    for repo_key in _REPO_ORDER:
+        if group := by_repo.get(repo_key):
+            lines.append(f"## {_REPO_LABELS[repo_key]} ({len(group)} symbols)\n")
+            lines += _file_lines(group)
+    return lines
+
+
+def _unmapped_lines(files: list[str]) -> list[str]:
+    """The changed files no symbol was mapped to, in path order: files no language reads, and graph files with no
+    symbol in the graph."""
+    if not files:
+        return []
+    return [f"### Unmapped Changes: {len(files)} files\n", *(f"- {f}" for f in sorted(files)), ""]
 
 
 def format_detect_changes(
@@ -110,96 +179,22 @@ def format_detect_changes(
         Structured markdown with changed symbols grouped by file, plus
         unmapped changes footer and next-step hints.
     """
-    parts: list[str] = []
-
-    if staleness_header:
-        parts.append(staleness_header)
-
-    # Get all changed files from git
+    parts: list[str] = [staleness_header] if staleness_header else []
     try:
         all_changed = _get_changed_files(repo_path, ref)
     except BadRef as exc:
         return "\n".join([*parts, bad_ref_message(exc)])
 
     if not all_changed:
-        parts.append("# Detected Changes\n")
-        parts.append("No changes detected.\n")
+        parts += ["# Detected Changes\n", "No changes detected.\n"]
         if include_hints:
             parts.append(detect_changes_hints(0, 0))
         return "\n".join(parts)
 
-    # Separate graph-trackable files (.py and the TS/JS extensions) from others
-    graph_files = [f for f in all_changed if any(f.endswith(ext) for ext in _GRAPH_EXTENSIONS)]
-    non_graph_files = [f for f in all_changed if not any(f.endswith(ext) for ext in _GRAPH_EXTENSIONS)]
-
-    # Apply scope filter to graph_files before mapping
-    if scope == "fe":
-        graph_files = [f for f in graph_files if f.endswith(_scope_extensions("fe"))]
-    elif scope == "be":
-        graph_files = [f for f in graph_files if f.endswith(_scope_extensions("be"))]
-    elif scope == "cross":
-        graph_files = []  # No changed files are cross-repo (flags are not files)
-
-    # Map graph files to graph nodes
-    nodes = _map_files_to_nodes(adapter, graph_files) if graph_files else []
-
-    # Track which graph files have mapped symbols
-    mapped_files: set[str] = {n["file_path"] for n in nodes}
-    unmapped_graph_files = [f for f in graph_files if f not in mapped_files]
-    unmapped_files = non_graph_files + unmapped_graph_files
-
+    nodes, unmapped_files = _map_changes(adapter, all_changed, scope)
     parts.append(f"# Detected Changes ({len(nodes)} symbols in {len(all_changed)} files)\n")
-
-    if nodes:
-        # Determine if repo partitioning is needed (unscoped, multi-repo)
-        repos_present = {_repo_from_file(n["file_path"]) for n in nodes} if scope is None else set()
-        partition_by_repo = scope is None and len(repos_present) > 1
-
-        if partition_by_repo:
-            # Group nodes by repo, then by file within each repo
-            repo_nodes: dict[str, list[dict[str, Any]]] = {}
-            for node in nodes:
-                repo_nodes.setdefault(_repo_from_file(node["file_path"]), []).append(node)
-
-            for repo_key in _REPO_ORDER:
-                group = repo_nodes.get(repo_key)
-                if not group:
-                    continue
-                label = _REPO_LABELS[repo_key]
-                parts.append(f"## {label} ({len(group)} symbols)\n")
-                by_file: dict[str, list[dict[str, Any]]] = {}
-                for node in group:
-                    by_file.setdefault(node["file_path"], []).append(node)
-                for file_path in sorted(by_file):
-                    parts.append(f"### {file_path}\n")
-                    for n in by_file[file_path]:
-                        ref_str = format_symbol_ref(n["name"], n["file_path"], n["start_line"])
-                        parts.append(f"- {ref_str} ({n['kind']})")
-                    parts.append("")
-        else:
-            # Group nodes by file_path
-            by_file = {}
-            for node in nodes:
-                by_file.setdefault(node["file_path"], []).append(node)
-
-            for file_path in sorted(by_file):
-                parts.append(f"### {file_path}\n")
-                for n in by_file[file_path]:
-                    ref_str = format_symbol_ref(n["name"], n["file_path"], n["start_line"])
-                    parts.append(f"- {ref_str} ({n['kind']})")
-                parts.append("")
-    else:
-        parts.append("No symbols mapped to changed files.\n")
-
-    # Unmapped changes footer
-    if unmapped_files:
-        parts.append(f"### Unmapped Changes: {len(unmapped_files)} files\n")
-        for f in sorted(unmapped_files):
-            parts.append(f"- {f}")
-        parts.append("")
-
-    # Next-step hints
+    parts += _symbol_lines(nodes, scope)
+    parts += _unmapped_lines(unmapped_files)
     if include_hints:
         parts.append(detect_changes_hints(len(nodes), len(unmapped_files)))
-
     return "\n".join(parts)
