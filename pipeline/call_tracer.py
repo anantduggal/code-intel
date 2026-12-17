@@ -2097,7 +2097,8 @@ _NO_TYPE = ("", "")  # a guard that decides the receiver has no known type here
 def _guard_binding(node: Any, expr: bytes) -> tuple[str, str] | None:
     """The class ``expr`` (a name or ``a.b`` text) has at ``node``, from the innermost guard around it in the same
     function: ``except E as name``, or an ``isinstance(expr, C)`` that must hold for ``node`` to run (an if/elif
-    body, the true side of ``a if g else b``, the right side of ``g and b``). None when nothing guards it."""
+    body, the true side of ``a if g else b``, the right side of ``g and b``, after an ``assert`` of it in the block).
+    None when nothing guards it."""
     child, cur = node, node.parent
     while cur is not None and cur.type not in _SCOPE_NODES:
         rule = _GUARDS.get(cur.type)
@@ -2168,7 +2169,25 @@ def _and_guard(op: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
     return ("annotation", cls) if cls is not None else None
 
 
+def _assert_guard(block: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
+    """``assert isinstance(expr, C)`` earlier in ``block``: expr is a C in the statements after it, unless one of
+    them rebinds expr or the name it starts from (``result`` in ``result.exception``)."""
+    before: list[Any] = []
+    for stmt in block.named_children:
+        if _same_node(stmt, child):
+            break
+        before.append(stmt)
+    for i in range(len(before) - 1, -1, -1):
+        cls = _isinstance_class(before[i].named_children[0], expr) if before[i].type == "assert_statement" else None
+        if cls is not None:
+            names = (expr, expr.split(b".", 1)[0])
+            rebound = any(_rebinds(stmt, name) for stmt in before[i + 1 :] for name in names)
+            return _NO_TYPE if rebound else ("annotation", cls)
+    return None
+
+
 _GUARDS = {
+    "block": _assert_guard,
     "except_clause": _except_guard,
     "if_statement": _branch_guard,
     "elif_clause": _branch_guard,

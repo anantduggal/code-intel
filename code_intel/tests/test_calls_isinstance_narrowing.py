@@ -1,8 +1,9 @@
 """Inside an ``isinstance(x, C)`` guard, a method call on ``x`` is a call on ``C``.
 
 The guard narrows the receiver in the branch it protects, as a type checker does: an ``if``/``elif`` body, the true
-side of ``a if isinstance(x, C) else b``, and the right side of ``isinstance(x, C) and ...``. The receiver may be a
-name or an attribute (``self.title``). A tuple of classes, a branch that rebinds the receiver, and code outside the
+side of ``a if isinstance(x, C) else b``, the right side of ``isinstance(x, C) and ...``, and the statements after an
+``assert isinstance(x, C)`` in its block. The receiver may be a name or an attribute (``self.title``). A tuple of
+classes, a branch that rebinds the receiver (or the name an attribute receiver starts from), and code outside the
 guarded branch are not narrowed.
 """
 
@@ -36,6 +37,8 @@ def _callees(tmp_path: Path, body: str) -> set[str]:
         "    return value.copy() if isinstance(value, Text) else value\n",
         "    return isinstance(value, Text) and value.copy()\n",
         "    if isinstance(value, Text):\n        for _ in range(2):\n            value.copy()\n",
+        "    assert isinstance(value, Text)\n    return value.copy()\n",
+        "    if other:\n        assert isinstance(value.title, Text)\n        return value.title.copy()\n",
     ],
 )
 def test_a_method_call_inside_an_isinstance_guard_resolves_to_the_class(tmp_path: Path, body: str) -> None:
@@ -61,6 +64,10 @@ def test_an_attribute_receiver_is_narrowed_too(tmp_path: Path) -> None:
         "    if isinstance(value, Text):\n        value = other\n        return value.copy()\n",  # rebound in the branch
         "    if isinstance(other, Text):\n        return value.copy()\n",  # another name is guarded
         "    return value.copy() if not isinstance(value, Text) else value\n",  # a negated guard
+        "    value.copy()\n    assert isinstance(value, Text)\n",  # before the assert
+        "    if other:\n        assert isinstance(value, Text)\n    return value.copy()\n",  # the assert's block ended
+        "    assert isinstance(value, Text)\n    value = other\n    return value.copy()\n",  # rebound after it
+        "    assert isinstance(value.title, Text)\n    value = other\n    return value.title.copy()\n",  # head rebound
     ],
 )
 def test_outside_the_guarded_branch_nothing_is_narrowed(tmp_path: Path, body: str) -> None:
