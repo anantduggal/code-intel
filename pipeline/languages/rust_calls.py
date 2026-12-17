@@ -1549,23 +1549,18 @@ class CallTracer:
     def fill_collect(self, target: Ty, call, src: bytes, frame: Frame, cache) -> Ty:
         """``let v: io::Result<Vec<_>> = iter.collect();``: the ``_`` is the iterator's element type (unwrapped from
         Result/Option when the target collects into one)."""
-        fn = call.child_by_field_name("function")
-        if fn is None or fn.type != "field_expression" or _t(fn.child_by_field_name("field"), src) != "collect":
-            return target
-        it = self.infer(fn.child_by_field_name("value"), src, frame, cache)
-        elem = it.arg(0) if it is not None and it.kind == "ext" and it.last in _SEQ else None
+        elem = self._collected(call, src, frame, cache)
         if elem is None or target.kind != "ext":
             return target
-        if target.last in ("Result", "Option") and target.args and target.args[0] is not None:
-            inner = target.args[0]
-            if elem.kind == "ext" and elem.last in ("Result", "Option"):
-                elem = elem.arg(0)
-            if inner.kind == "ext" and inner.last in _SEQ and inner.arg(0) is None:
-                return Ty("ext", path=target.path, args=(Ty("ext", path=inner.path, args=(elem,)), *target.args[1:]))
-            return target
-        if target.last in _SEQ and target.arg(0) is None:
-            return Ty("ext", path=target.path, args=(elem,))
-        return target
+        return _collect_into(target, elem)
+
+    def _collected(self, call, src: bytes, frame: Frame, cache) -> Ty | None:
+        """The element type of the iterator that ``iter.collect()`` drains; None for any other call, or when unknown."""
+        fn = call.child_by_field_name("function")
+        if fn is None or fn.type != "field_expression" or _t(fn.child_by_field_name("field"), src) != "collect":
+            return None
+        it = self.infer(fn.child_by_field_name("value"), src, frame, cache)
+        return it.arg(0) if it is not None and it.kind == "ext" and it.last in _SEQ else None
 
     def turbofish(self, call, src: bytes, frame: Frame) -> Ty | None:
         fn = call.child_by_field_name("function")
@@ -1948,6 +1943,24 @@ def _bounding_traits(st: Ty) -> tuple | None:
         return st.traits
     if st.kind == "item" and st.item is not None and st.item.kind == "trait":
         return (st.item,)
+    return None
+
+
+def _collect_into(target: Ty, elem: Ty) -> Ty:
+    """A std ``target`` with its missing element filled by ``elem``: ``Vec<_>``, or ``Result<Vec<_>, E>`` and
+    ``Option<Vec<_>>``, which take the Ok / Some type of an iterator of Results or Options; else ``target``."""
+    if target.last in ("Result", "Option") and target.args and target.args[0] is not None:
+        unwrapped = elem.arg(0) if elem.kind == "ext" and elem.last in ("Result", "Option") else elem
+        filled = _fill_seq(target.args[0], unwrapped)
+        return Ty("ext", path=target.path, args=(filled, *target.args[1:])) if filled is not None else target
+    filled = _fill_seq(target, elem)
+    return filled if filled is not None else target
+
+
+def _fill_seq(seq: Ty, elem: Ty | None) -> Ty | None:
+    """``Vec<_>`` and the other sequences given ``elem`` as their element; None if ``seq`` is not one lacking it."""
+    if seq.kind == "ext" and seq.last in _SEQ and seq.arg(0) is None:
+        return Ty("ext", path=seq.path, args=(elem,))
     return None
 
 
