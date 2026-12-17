@@ -75,8 +75,9 @@ SUMMARY
 4. **The other model family.** A second model (`--checker`: codex) checks every remaining candidate. It gets the code
    the candidate's cited facts point at, 12 lines either side of its place at the base and the head, and the diff.
    - Confirmed: it stays an issue.
-   - Rejected: it becomes a NOTE with the reason.
-   - No verdict: it is kept, marked UNVERIFIED and counted.
+   - Rejected: it becomes a NOTE with the reason. A rejection must quote code the checker was shown; one that
+     cannot, because the claim rests on code that was not shown, counts as unsure.
+   - Unsure, or no verdict: it is kept, marked UNVERIFIED and counted.
 
    Without the codex CLI, every issue says UNVERIFIED.
 5. **Severity from the evidence**, never from the model's own score:
@@ -118,8 +119,8 @@ such as `findings`, `issues` or `comments`. It runs the same last two stages on 
    - the code behind any code-intel fact id the finding quotes (`[caller:path:line]`);
    - the diff.
 
-   A no drops the finding, with the checker's reason. No verdict keeps it, marked unverified. Kept findings keep the
-   reviewer's order.
+   A no that quotes code the checker was shown drops the finding, with the checker's reason. An unsure, a no with no
+   such quote, or no verdict keeps it, marked unverified. Kept findings keep the reviewer's order.
 
 `--checker codex` or `--checker claude` sends every finding to that model. `--checker none` or `--no-model` stops
 after grounding. The JSON lists `kept` and `dropped`, each finding whole with its `verify` reason and its `check`
