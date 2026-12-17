@@ -33,7 +33,7 @@ from pathlib import PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
-from pipeline.languages.cfamily_cond import DefaultBuild
+from pipeline.languages.cfamily_cond import DefaultBuild, MacroDef
 from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
 
 _HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".h++", ".inl"})
@@ -122,7 +122,7 @@ class Functions:
                 self.by_start[(n.file_path, n.start_line or 0)] = n.id
         self.includes = _Includes(graph)
         self.declared = _prototypes(files)
-        self.build = DefaultBuild(self._macro_files())
+        self.build = DefaultBuild(self._macro_files(), self._macro_definitions())
         self._conditions: dict[tuple[str, str], bool | None] = {}
         self._expansions: dict[tuple[str, str], list[tuple[Node, str]]] = {}
 
@@ -133,6 +133,17 @@ class Functions:
             for n in filter(_is_macro, nodes):
                 files[n.name].append(n.file_path)
         return files
+
+    def _macro_definitions(self) -> dict[str, list[MacroDef]]:
+        """Each macro name's definitions: file, `#if` conditions, and an object-like macro's replacement text (for
+        the values a condition reads: `#if LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE`)."""
+        defs: dict[str, list[MacroDef]] = defaultdict(list)
+        for nodes in self.by_name.values():
+            for n in filter(_is_macro, nodes):
+                head = _DEFINE_HEAD.match((n.source or "").lstrip())
+                body = _LITERALS.sub(" ", (n.source or "").lstrip()[head.end() :]).strip() if head and head.group(2) is None else None
+                defs[n.name].append(MacroDef(n.file_path, tuple((n.metadata or {}).get("cfg", ())), body))
+        return defs
 
     @staticmethod
     def body_calls(n: Node) -> list[str]:
@@ -215,9 +226,12 @@ class Functions:
         """Whether all of a definition's `#if` conditions hold when ``path`` is compiled by default (None: unknown)."""
         key = (n.id, path)
         if key not in self._conditions:
-            sees = self.includes.closure(path)
-            values = [self.build.holds(c, sees) for c in (n.metadata or {}).get("cfg", ())]
-            self._conditions[key] = False if False in values else (None if None in values else True)
+            # a macro's own name in its conditions is read at its position, not yet defined (`#else` of
+            # `#if defined(lua_assert)` defines lua_assert), and so are the definitions inside a condition's block
+            conditions = tuple((n.metadata or {}).get("cfg", ()))
+            self._conditions[key] = self.build.compiles(
+                n.name if _is_macro(n) else None, conditions, self.includes.closure(path), n.file_path
+            )
         return self._conditions[key]
 
     def _from_another_file(self, name: str, path: str, offered: list[Node]) -> tuple[Node, str] | tuple[None, str]:
