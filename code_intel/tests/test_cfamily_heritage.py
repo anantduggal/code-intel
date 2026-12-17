@@ -49,7 +49,12 @@ def edges(tmp_path_factory) -> dict[str, set[tuple[str, str]]]:
     from code_intel.graph_diff import load_graph
 
     root = tmp_path_factory.mktemp("heritage")
-    repo = write_repo(root / "repo", {"geo/shapes.h": textwrap.dedent(SHAPES).lstrip(), "geo/main.cc": '#include "shapes.h"\n'})
+    files = {
+        "geo/shapes.h": textwrap.dedent(SHAPES).lstrip(),
+        "geo/main.cc": '#include "shapes.h"\n',
+        "geo/a_shape_test.cc": "namespace geo {\nstruct Shape { int sides; };  // the test's own\n}  // namespace geo\n",
+    }
+    repo = write_repo(root / "repo", files)
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
     subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
     db = root / "out" / "graph.db"
@@ -57,10 +62,12 @@ def edges(tmp_path_factory) -> dict[str, set[tuple[str, str]]]:
     assert result.exit_code == 0, result.output
     graph = load_graph(db.parent)
     qual = {n.id: n.qualified_name or n.name for n in graph.iter_nodes()}
-    return {
+    found = {
         kind.value: {(qual[e.source_id], qual[e.target_id]) for e in graph.get_edges(edge_type=kind)}
         for kind in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS)
     }
+    found["base files"] = {(e.target_id.split(":")[0], "") for e in graph.get_edges(edge_type=EdgeType.EXTENDS)}
+    return found
 
 
 def test_a_class_extends_the_classes_it_derives_from_through_aliases_too(edges) -> None:
@@ -93,3 +100,8 @@ def test_the_oracle_reads_heritage_from_the_implementation_relationships() -> No
     classes, methods = heritage(ScipIndex(documents=[doc]))
     assert classes == {(p + "geo/Square#", p + "geo/Shape#")}
     assert methods == {(p + "geo/Square#Area(1).", p + "geo/Shape#Area(1).")}
+
+
+def test_a_base_named_like_a_source_file_s_own_class_is_the_header_s(edges) -> None:
+    """A test file's local `struct Shape` shares the name; the header's class is the one other files derive from."""
+    assert edges["base files"] == {("geo/shapes.h", "")}
