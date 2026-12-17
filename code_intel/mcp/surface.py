@@ -89,19 +89,23 @@ def compact_schema(schema: Any) -> Any:
         return [compact_schema(s) for s in schema]
     if not isinstance(schema, dict):
         return schema
-    out = {key: _compact_value(key, value) for key, value in schema.items() if key != "title"}
+    # Under a name map (a dict under "properties", ...) the names stay, "title" too; each schema in it is compacted.
+    # One call per level, inline: a nested schema costs one stack frame per level, as before.
+    out = {
+        key: {name: compact_schema(sub) for name, sub in value.items()}
+        if key in _NAME_MAPS and isinstance(value, dict)
+        else compact_schema(value)
+        for key, value in schema.items()
+        if key != "title"
+    }
     return _without_null_branch(out)
 
 
-def _compact_value(key: str, value: Any) -> Any:
-    """``value`` compacted; under a name map, each named schema is compacted but the names stay, "title" too."""
-    if key in _NAME_MAPS and isinstance(value, dict):
-        return {name: compact_schema(sub) for name, sub in value.items()}
-    return compact_schema(value)
-
-
 def _without_null_branch(out: dict[str, Any]) -> dict[str, Any]:
-    """``out`` with ``anyOf [X, null]`` replaced by X's keys and a null default dropped; any other ``out`` as is."""
+    """Fold pydantic's optional: when ``out["anyOf"]`` is a list of two entries, one of them ``{"type": "null"}``,
+    ``out`` loses its ``anyOf``, takes the other entry's keys (they win over its own) and drops a null default; it is
+    changed in place and returned. The other entry must be a schema (a dict), as pydantic writes it. Any other ``out``
+    is returned untouched."""
     any_of = out.get("anyOf")
     if not (isinstance(any_of, list) and len(any_of) == 2 and _NULL in any_of):
         return out

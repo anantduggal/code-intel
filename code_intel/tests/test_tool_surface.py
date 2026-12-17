@@ -106,8 +106,23 @@ def test_an_unknown_name_is_logged_with_the_names_known(caplog):
 def test_no_mapping_reads_the_process_environment(monkeypatch):
     monkeypatch.setenv("CODE_INTEL_TOOLS", "dead_code")
     assert enabled_tools() == {"dead_code"}
+    assert enabled_tools({}) == set(CORE_TOOLS)  # an empty mapping is a mapping: the process environment is not read
     monkeypatch.delenv("CODE_INTEL_TOOLS")
     assert enabled_tools() == set(CORE_TOOLS)
+
+
+def test_the_tools_are_a_frozenset_and_two_groups_add_up():
+    both = enabled_tools({"CODE_INTEL_TOOLS": "core,advanced"})  # neither group holds the other: none may replace one
+    assert type(both) is frozenset and both == set(CORE_TOOLS) | set(ADVANCED_TOOLS)
+
+
+def test_tool_names_are_case_sensitive_and_an_unknown_one_warns_once(caplog):
+    with caplog.at_level("DEBUG"):
+        assert enabled_tools({"CODE_INTEL_TOOLS": "Search,nope, nope"}) == frozenset()
+    assert sorted((r.name, r.levelname, r.getMessage().split(" ignored")[0]) for r in caplog.records) == [
+        ("code_intel.mcp.surface", "WARNING", "CODE_INTEL_TOOLS: unknown tool 'Search'"),
+        ("code_intel.mcp.surface", "WARNING", "CODE_INTEL_TOOLS: unknown tool 'nope'"),
+    ]
 
 
 def test_default_surface_fits_its_budget(db, monkeypatch):
@@ -209,9 +224,38 @@ def test_compact_schema_keeps_key_order():
     assert json.dumps(compact_schema(schema)) == '{"description": "d", "examples": [1], "type": "integer"}'
 
 
-def test_compact_schema_drops_only_a_null_default():
-    optional = {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": 3}
-    assert list(compact_schema(optional).items()) == [("default", 3), ("type", "integer")]
+@pytest.mark.parametrize("default", [3, 0, False, ""])
+def test_compact_schema_drops_only_a_null_default(default):
+    optional = {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": default}
+    assert list(compact_schema(optional).items()) == [("default", default), ("type", "integer")]
+
+
+def test_compact_schema_lets_the_optionals_own_keys_win_and_drops_its_null_default():
+    schema = {"description": "outer", "anyOf": [{"description": "inner", "type": "string"}, {"type": "null"}]}
+    assert list(compact_schema(schema).items()) == [("description", "inner"), ("type", "string")]
+    assert compact_schema({"anyOf": [{"type": "integer", "default": None}, {"type": "null"}]}) == {"type": "integer"}
+
+
+@pytest.mark.parametrize("name", ["properties", "$defs", "definitions"])
+def test_compact_schema_reads_a_parameter_named_like_a_name_map_as_a_schema(name):
+    schema = {"properties": {name: {"title": "P", "anyOf": [{"type": "object"}, {"type": "null"}], "default": None}}}
+    assert compact_schema(schema) == {"properties": {name: {"type": "object"}}}
+
+
+@pytest.mark.parametrize("any_of", ["ab", {"type": "null", "x": 1}, None])
+def test_compact_schema_keeps_an_any_of_that_is_not_a_list(any_of):
+    assert compact_schema({"anyOf": any_of}) == {"anyOf": any_of}
+
+
+def test_compact_schema_takes_a_schema_nested_600_deep():
+    """One stack frame per level: 600 levels stay well inside Python's default limit of 1,000."""
+    schema: object = {"type": "string"}
+    for _ in range(600):
+        schema = {"title": "t", "items": schema}
+    out = compact_schema(schema)
+    for _ in range(600):
+        out = out["items"]
+    assert out == {"type": "string"}
 
 
 @pytest.mark.parametrize(
