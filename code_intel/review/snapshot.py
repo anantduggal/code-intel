@@ -3,7 +3,8 @@
 A review compares two graphs: the code before the change and the code after it. Each side is built in memory
 from the files of one tree, with the stages a review reads (symbols, imports, calls, heritage, types, entry
 points, dead code) and without the slow, repo-global ones (communities, processes, coupling, KuzuDB, search
-indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched.
+indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched; the
+folder goes when the review ends, also when it is stopped (:mod:`code_intel.review.scratch`).
 
 Built snapshots are cached by tree id under ``<cache_dir>/<tree>.pickle``: the base side of a PR is built once.
 """
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 from code_intel.graph import KnowledgeGraph
+from code_intel.review.scratch import ScratchDir
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
@@ -134,14 +136,20 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
                     shutil.copyfileobj(src, out)
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
-    finally:
+    except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
+        read_error: Exception | None = exc
+    else:
+        read_error = None
+    finally:  # a stop (SIGTERM's SystemExit, Ctrl-C) passes through: nothing raised here may replace it
         proc.stdout.close()
         failed = proc.wait(timeout=300) != 0
         errors.seek(0)
         why = " ".join(errors.read().decode(errors="replace").split())[-300:]  # one line
         errors.close()
-        if failed:
-            raise RuntimeError(f"git archive {sha[:12]} failed: {why or 'no reason given'}")
+    if failed:
+        raise RuntimeError(f"git archive {sha[:12]} failed: {why or 'no reason given'}") from read_error
+    if read_error is not None:
+        raise read_error
 
 
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
@@ -217,11 +225,11 @@ class SnapshotBuilder:
         self.repo = repo.resolve()
         self.cache_dir = cache_dir
         self.log = log
-        self._scratch = Path(tempfile.mkdtemp(prefix="code-intel-review-"))
+        self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
         self._version = _code_version()
 
     def close(self) -> None:
-        shutil.rmtree(self._scratch, ignore_errors=True)
+        self._scratch.remove()
 
     def __enter__(self) -> Self:
         return self
@@ -234,8 +242,8 @@ class SnapshotBuilder:
             files = sorted(set(tracked_worktree(self.repo)))
             return Snapshot(ref, WORKTREE, self.repo, build_graph(self.repo, files, self.log), files)
         sha = resolve_ref(self.repo, ref)
-        graph, files, _ = commit_side(self.repo, sha, self._scratch / sha, self.cache_dir, self._version, self.log)
-        return Snapshot(ref, sha, self._scratch / sha, graph, files, repo=self.repo)
+        graph, files, _ = commit_side(self.repo, sha, self._scratch.path / sha, self.cache_dir, self._version, self.log)
+        return Snapshot(ref, sha, self._scratch.path / sha, graph, files, repo=self.repo)
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -247,10 +255,19 @@ class SnapshotBuilder:
         shas = [ref if ref == WORKTREE else resolve_ref(self.repo, ref) for ref in (base, head)]
         if WORKTREE in shas or shas[0] == shas[1] or not self._at_once(shas[1]):
             return self._in_turn(base, head)
-        procs = [self._start_side(sha) for sha in shas]
-        (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (self._finish_side(*p) for p in procs)
-        return (Snapshot(base, shas[0], self._scratch / shas[0], bgraph, bfiles, repo=self.repo),
-                Snapshot(head, shas[1], self._scratch / shas[1], hgraph, hfiles, repo=self.repo),
+        procs: list[tuple[str, subprocess.Popen[bytes], Path]] = []
+        try:
+            for sha in shas:
+                procs.append(self._start_side(sha))
+            (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (self._finish_side(*p) for p in procs)
+        except BaseException:  # stopped (SIGTERM's SystemExit) or a side failed: no side outlives the review's scratch
+            for _sha, proc, _work in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            raise
+        return (Snapshot(base, shas[0], self._scratch.path / shas[0], bgraph, bfiles, repo=self.repo),
+                Snapshot(head, shas[1], self._scratch.path / shas[1], hgraph, hfiles, repo=self.repo),
                 {"base_graph_s": bsecs, "head_graph_s": hsecs, "graphs_at_once": 1})
 
     def _at_once(self, sha: str) -> bool:
@@ -261,9 +278,9 @@ class SnapshotBuilder:
         return len(tracked_at(self.repo, sha)) <= AT_ONCE_MAX_FILES
 
     def _start_side(self, sha: str) -> tuple[str, subprocess.Popen[bytes], Path]:
-        work = self._scratch / f"side-{sha}"
+        work = self._scratch.path / f"side-{sha}"
         work.mkdir(parents=True, exist_ok=True)
-        args = {"repo": str(self.repo), "sha": sha, "root": str(self._scratch / sha),
+        args = {"repo": str(self.repo), "sha": sha, "root": str(self._scratch.path / sha),
                 "cache_dir": str(self.cache_dir) if self.cache_dir else "", "version": self._version}
         (work / "args.json").write_text(json.dumps(args))
         here = str(Path(__file__).resolve().parents[2])  # this code-intel, first on the worker's path
@@ -293,7 +310,7 @@ class SnapshotBuilder:
         return Snapshot(label, label, root, build_graph(root, files, self.log), files)
 
     def scratch(self) -> Path:
-        return self._scratch
+        return self._scratch.path
 
 
 
