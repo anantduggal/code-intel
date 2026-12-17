@@ -233,10 +233,11 @@ def load_repo_config(
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
-    """The parsed file; a syntax error becomes a ConfigError that names the file."""
+    """The parsed file, read as UTF-8 as TOML requires; bytes that are not UTF-8, or a syntax error, become a
+    ConfigError that names the file."""
     try:
-        return tomllib.loads(path.read_text())
-    except tomllib.TOMLDecodeError as exc:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
 
