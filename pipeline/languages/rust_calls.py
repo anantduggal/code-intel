@@ -525,22 +525,11 @@ class CallTracer:
     }
 
     def push(self, caller: str, end: int, parent: Frame | None) -> Frame:
+        """A function's frame: ``self`` and the parameters typed, its locals and uses added to those of ``parent``
+        (the frame a closure or a macro body is read in)."""
         item = self.st.items.get(caller)
         module = item.module
-        owner = item.owner_item
-        self_ty = None
-        if owner is None and item.self_text:  # impl<S: Sink> Sink for &mut S, impl<T: Display> Ext for T
-            self_ty = self.ty_text(item.self_text, Scope(module, item.generics))
-        if owner is not None:
-            if owner.kind == "trait":
-                self_ty = Ty("bound", traits=(owner,))
-            else:
-                self_ty = Ty("item", owner)
-                if item.self_text:
-                    ast = parse_type(item.self_text)
-                    if ast is not None and ast[0] == "path" and ast[2]:
-                        tmp = Scope(module, item.generics, None, None, None)
-                        self_ty = Ty("item", owner, args=tuple(self.resolve_ast(a, tmp) for a in ast[2]))
+        self_ty = self._self_type(item)
         locals_ = dict(parent.locals) if parent is not None else {}
         locals_.update(self.st.locals_of.get(caller, {}))
         uses = list(parent.uses) if parent is not None else []
@@ -553,6 +542,23 @@ class CallTracer:
             if name:
                 frame.env[name] = self.ty_text(text, scope) if text else None
         return frame
+
+    def _self_type(self, item) -> Ty | None:
+        """What ``self`` is in a function: its trait as a bound, its impl's type, or the type an impl for a generic
+        names (``impl<S: Sink> Sink for &mut S``); None outside an impl or trait."""
+        owner = item.owner_item
+        if owner is None:
+            return self.ty_text(item.self_text, Scope(item.module, item.generics)) if item.self_text else None
+        if owner.kind == "trait":
+            return Ty("bound", traits=(owner,))
+        return self._impl_type(owner, parse_type(item.self_text) if item.self_text else None, item)
+
+    def _impl_type(self, owner, ast, item) -> Ty:
+        """The type an impl is for, with the arguments it writes (``impl Foo<u8>``) read in the impl's generics."""
+        if ast is None or ast[0] != "path" or not ast[2]:
+            return Ty("item", owner)
+        scope = Scope(item.module, item.generics, None, None, None)
+        return Ty("item", owner, args=tuple(self.resolve_ast(a, scope) for a in ast[2]))
 
     # -- calls -------------------------------------------------------------------------------------------------------
     def on_call(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
