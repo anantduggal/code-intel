@@ -141,14 +141,20 @@ class KnowledgeGraph:
                 community_members.setdefault(edge.target_id, set()).add(edge.source_id)
         return {cid: frozenset(members) for cid, members in community_members.items()}
 
-    def canonicalize_order(self) -> None:
+    def canonicalize_order(self, *, normalize: bool = False) -> None:
         """Sort nodes by ID and edges by their full key.
 
         Order-sensitive stages (Leiden's vertex order, first-on-ties choices) then
         see the same input for the same graph content, whether the graph came from
         a full build or from an incremental one that appended re-resolved edges.
+        With normalize=True, resolve duplicates in insertion order before sorting.
         """
         self._nodes = dict(sorted(self._nodes.items()))
+        if normalize:
+            self.normalize_for_storage()
+            # Storage keeps one edge per triple. Confidence and metadata cannot break any more ties.
+            self._edges.sort(key=lambda e: (e.source_id, e.target_id, e.type))
+            return
         self._edges.sort(key=lambda e: (
             e.source_id, e.target_id, e.type.value, -float(e.confidence),
             json.dumps(e.metadata or {}, sort_keys=True, default=str),
