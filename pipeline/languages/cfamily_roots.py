@@ -213,13 +213,23 @@ class _Uses:
     def _named(self, name: str, path: str) -> list[Node]:
         """The definitions of one name a use in ``path`` may reach."""
         sees = self.functions.includes.closure(path)
-        found = [n for n in self.functions.by_name[name] if n.file_path in sees and self.functions._holds(n, path) is not False]
-        if found:
-            return found
+        seen = [n for n in self.functions.by_name[name] if n.file_path in sees]
+        if seen:
+            return self._seen_or_linked(name, path, seen, sees)
         target, rule = self.functions.resolve(name, path)
         if target is not None:
             return [target]
         return [n for n in self.functions.by_name[name] if Functions._linkable(n)] if rule in _OPEN else []
+
+    def _seen_or_linked(self, name: str, path: str, seen: list[Node], sees: frozenset[str]) -> list[Node]:
+        """Those the file sees whose `#if` may hold; and unless one surely does, another file's non-`static` function
+        of that name too, which the linker supplies: fpconv.h defines an inline `fpconv_init` under
+        `USE_INTERNAL_FPCONV` and else declares it, and fpconv.c defines it."""
+        holds = [(n, self.functions._holds(n, path)) for n in seen]
+        found = [n for n, h in holds if h is not False]
+        if any(h is True for _, h in holds):
+            return found
+        return found + [n for n in self.functions.by_name[name] if n.file_path not in sees and Functions._linkable(n)]
 
     def _expansion(self, macro: Node, path: str, args: tuple[str, ...], depth: int) -> frozenset[str]:
         key = (macro.id, path, args)
