@@ -58,11 +58,11 @@ def shop(git_repo):
 @pytest.fixture
 def model(monkeypatch):
     """A fake backend: answers with the issues set on it, and keeps every prompt it was asked."""
-    state: dict[str, Any] = {"issues": [], "design": [], "prompts": []}
+    state: dict[str, Any] = {"issues": [], "design": [], "walk": [], "prompts": []}
 
     def complete(prompt, _model):
         state["prompts"].append(prompt)
-        return json.dumps({"issues": state["issues"], "design": state["design"]})
+        return json.dumps({"walk": state["walk"], "issues": state["issues"], "design": state["design"]})
 
     def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
         state["checks"].append(prompt)
@@ -471,3 +471,39 @@ def test_a_problem_the_touched_code_already_had_is_reported_apart_as_a_bug_alrea
     assert [(i["what"], i["severity"]) for i in data["pre_existing"]] == [(old["what"], "pre-existing")]
     assert '"new": <true, or false when the base already had it>' in model["prompts"][0]
     assert "pre-existing problems are not reported" not in model["prompts"][0]
+
+
+def test_before_any_issue_the_model_walks_each_changed_functions_contract_in_both_arms(shop, model):
+    run(shop, "--draws", "1")
+    run(shop, "--plain", "--draws", "1")
+    for asked in model["prompts"]:
+        walk, issues = asked.index('{"walk": [{"symbol"'), asked.index('"issues": [{"path"')
+        assert asked.index("First, before any issue, walk the changed functions") < walk < issues  # the step, then its record
+        assert "pass it and rely on getting back" in asked and "returns, raises, mutates or requires differently" in asked
+        assert "followed two or three calls down" in asked and "which caller, invariant or stored state" in asked
+    assert "callers code-intel lists" in model["prompts"][0] and "callers you can find" in model["prompts"][1]
+
+
+STEP = {
+    "symbol": "total",
+    "path": "shop/cart.py",
+    "callers": "`checkout` adds 1 to the number it returns",
+    "now": "returns None for an empty cart",
+    "breaks": "`checkout` raises TypeError on an empty cart",
+}
+
+
+@pytest.mark.parametrize("none", ["nothing: it is unchanged", "None.", "no", "", None])
+def test_the_walk_is_recorded_per_draw_and_is_never_itself_an_issue(shop, model, none):
+    model["walk"] = [STEP, STEP | {"symbol": "checkout", "breaks": none}]
+    data = json.loads(run(shop, "--format", "json", "--draws", "2")[1])
+    walked = ["shop/cart.py:total!", "shop/cart.py:checkout"]  # "!": the walk named a break there
+    assert data["stats"]["model_walk"] == {"functions": [2, 2], "breaks": 2, "walked": [walked, walked]}
+    assert data["issues"] == [] and data["claims"] == 0  # a break the model did not report as an issue reports nothing
+
+
+def test_an_answer_without_a_walk_still_gives_its_issues(shop, model):
+    model["issues"] = [CALLER]
+    data = json.loads(run(shop, "--format", "json", "--draws", "1")[1])
+    assert data["stats"]["model_walk"] == {"functions": [0], "breaks": 0, "walked": [[]]}
+    assert [i["path"] for i in data["issues"]] == ["shop/api.py"]
