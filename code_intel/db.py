@@ -128,6 +128,12 @@ class KuzuAdapter:
         self._db: kuzu.Database | None = None
         self._conn: kuzu.Connection | None = None
 
+    @property
+    def path(self) -> Path:
+        """The database file this adapter opens: a published revision's ``graph.db``, resolved once, here. The
+        build's other files for that revision (``graph.pickle``, the manifest) sit beside it."""
+        return Path(self._db_path)
+
     def init_db(self, read_only: bool = False) -> None:
         """Open the database. Read-write (the default) also creates the schema; servers open it ``read_only``."""
         self._db = open_database(self._db_path, read_only=read_only)
