@@ -19,7 +19,7 @@ def test_review_pack_install_is_idempotent_and_safe(tmp_path):
     from code_intel.review.install import MARKER, install_review_pack, pack_files
 
     names = {rel for _, rel in pack_files()}
-    assert "skills/code-intel-review/SKILL.md" in names
+    assert {"skills/code-intel-review/SKILL.md", "skills/review-with-code-intel/SKILL.md"} <= names
     assert {
         "agents/review-area.md",
         "agents/review-lens.md",

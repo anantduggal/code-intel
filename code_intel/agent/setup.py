@@ -76,6 +76,12 @@ RULES: tuple[tuple[tuple[str, ...], str], ...] = (
      "entry points, plugin registration)."),
     (("detect_changes", "diff_impact"),
      "**Before committing**: call `{tool}` to see which symbols the diff touches and what depends on them."),
+    (("impact",),
+     "**Reviewing a change (a PR, a branch, a diff)**: never judge code outside the diff from memory. Call `{tool}` "
+     "on each changed symbol, depth 1-2, and read the lines it returns. Then, for each way the change could break "
+     "(an invariant another reader relies on, moved logic that no longer behaves the same, ordering and retries, "
+     "partial failure, caches, existing data, a past fix undone), run the query that could disprove it. Cite a "
+     "path:line the graph returned for each claim about code outside the diff: a claim without one is UNVERIFIED."),
     (("cypher",),
      "**Any other structural question** (all subclasses of X, who imports module M): use `{tool}` with a read-only "
      "Cypher query over the graph."),
