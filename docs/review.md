@@ -332,7 +332,7 @@ of a data model does not load the model's field checks.
 | `async-caller` | is called from an `async def` |
 | `data-model` | is a class with a model base (followed through the project's own bases) or a model decorator |
 | `config-reader` | reads env, settings or config keys |
-| `db`, `http-client` | calls an ORM, a session or SQL; calls requests, httpx, aiohttp or urllib3 |
+| `db`, `http-client` | calls an ORM, a session or SQL; opens an HTTP connection (`urlopen`, a `ClientSession`) |
 | `handler` | has a route, task or consumer decorator |
 | `exception-boundary`, `raises` | catches `Exception` or everything; raises |
 | `public-api`, `hub`, `test` | is public API; has the repo's top-decile fan-in; is test code |

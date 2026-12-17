@@ -25,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from code_intel.review.checklists import KINDS, checklist_section, detect
+from code_intel.review.checklists import KINDS, checklist_block, checklist_section, detect
 from code_intel.review.tags import TAGS, Tagged, tag_change
 
 HERE = Path(__file__).parent
@@ -117,33 +117,48 @@ def match(change: Change, skills: Iterable[Skill] | None = None) -> list[Match]:
     return [m for m in found if m is not None]
 
 
-def section(report, skills: Iterable[Skill] | None = None) -> tuple[str, dict[str, Any]]:
-    """The checks routed to *report*'s change, and the plan record of what was loaded and why.
+@dataclass(frozen=True)
+class Item:
+    """One block the router may load: a matched skill, or a per-class checklist no skill replaces."""
 
-    The text holds the matched skills, then the per-class checklists of the kinds no skill replaces. A kind that a
-    skill replaces is the skill's to decide, so it never loads twice.
-    """
+    name: str  # "skill:<name>" or "checklist:<kind>": the part name in the plan record and the cost ledger
+    text: str
+    targets: tuple[str, ...]
+    why: tuple[str, ...]
+
+
+def candidates(report, skills: Iterable[Skill] | None = None) -> list[Item]:
+    """What could load for *report*'s change: the matched skills, then the per-class checklists of the kinds no
+    skill replaces. A kind a skill replaces is the skill's to decide, so it never loads twice."""
     ctx = report.context
     if ctx is None:
-        return "", {"skills": [], "checklists": [], "chars": 0}
+        return []
     pool = list(catalog().values() if skills is None else skills)
     graph = [f for f in report.findings if f.source == "graph"]
     facts = {rule: [f.symbol for f in graph if f.rule == rule] for rule in {f.rule for f in graph}}
     change = Change(tag_change(ctx), sorted({*ctx.added_by_file, *ctx.removed_by_file}), facts)
-    matched = match(change, pool)
     replaced = {s.replaces for s in pool}
     left = [f for f in detect(report) if f.kind.name not in replaced]
-    blocks = [block(m) for m in matched]
-    text = checklist_section(left, extra=blocks)
-    record = {
-        "skills": [
-            {"name": m.skill.name, "targets": list(m.targets), "why": list(m.why), "chars": len(b)}
-            for m, b in zip(matched, blocks, strict=True)
-        ],
-        "checklists": [f.kind.name for f in left],
-        "chars": len(text),
-    }
-    return text, record
+    return [Item(f"skill:{m.skill.name}", block(m), m.targets, m.why) for m in match(change, pool)] + [
+        Item(f"checklist:{f.kind.name}", checklist_block(f), tuple(f.sites), ("lines show it",)) for f in left
+    ]
+
+
+def render(items: list[Item]) -> str:
+    """The prompt section for the loaded *items*, under the checklists' header; '' for none."""
+    return checklist_section([], extra=[i.text for i in items])
+
+
+def record(items: list[Item]) -> list[dict[str, Any]]:
+    """What loaded, where and why, and its size: for stats.plan and the cost ledger, never for the notes users read."""
+    return [{"name": i.name, "targets": list(i.targets), "why": list(i.why), "chars": len(i.text)} for i in items]
+
+
+def section(report, skills: Iterable[Skill] | None = None) -> tuple[str, dict[str, Any]]:
+    """Every candidate for *report*, loaded (no budget: the router decides when there is one), and its record."""
+    items = candidates(report, skills)
+    text = render(items)
+    return text, {"loaded": record(items), "chars": len(text)}
 
 
 def block(m: Match, shown: int = 3) -> str:
