@@ -15,7 +15,7 @@ repositories.
 A review skill is a short Markdown file in `code_intel/review/skills/`. Its frontmatter holds:
 - `name` and a one-line `description`;
 - `triggers`;
-- `views`;
+- `views`, each one a view this build renders (a check naming any other `[view]` fails at load);
 - `replaces`, the per-class checklist kind it supersedes.
 
 Its body is at most six checks. A trigger is data from a closed set of predicates:

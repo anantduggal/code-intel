@@ -154,6 +154,7 @@ def test_every_shipped_skill_is_well_formed_and_names_only_known_tags():
         ("name: bad\ndescription: d\ntriggers: [{lines: both}]", "lines must be one of"),
         ("name: bad\ndescription: d\ntriggers: []", "triggers must be non-empty"),
         ("name: bad\ndescription: d\ntriggers: [{fact: x}]\nviews: [everything]", "unknown views ['everything']"),
+        ("name: bad\ndescription: d\ntriggers: [{fact: x}]\nviews: [fields]", "unknown views ['fields']"),  # planned, not built
     ],
 )
 def test_a_malformed_skill_fails_at_load_not_mid_review(tmp_path: Path, frontmatter: str, problem: str):
@@ -282,9 +283,20 @@ def test_the_fields_skill_reads_where_the_model_is_constructed(svc):
     assert "[callers] [caller:svc/api.py:6] in `show`, a sync function" in text
 
 
-def test_a_view_not_in_this_build_renders_nothing_and_the_checks_still_load(svc):
+def test_a_check_that_names_a_view_the_skill_does_not_read_fails_at_load(tmp_path: Path):
+    path = tmp_path / "bad.md"
+    path.write_text(
+        "---\nname: bad\ndescription: d\ntriggers: [{fact: x}]\nviews: [callers]\n---\n"
+        '- read [contract] and [callers]; `row["key"]` is code, not a view\n'
+    )
+    with pytest.raises(ValueError, match=r"body names views it does not read \['contract'\]"):
+        load(path)
+
+
+def test_the_config_skill_points_at_the_config_key_finding_and_shows_no_view(svc):
     text = _blocks(svc, "svc/orders.py", '"ORDER_TIMEOUT", "10"', '"ORDER_TIMEOUT_S", "10"')
-    assert "### config-keys" in text and not any(line.startswith("[config] ") for line in text.splitlines())
+    assert "### config-keys" in text and "graph finding `config-key`" in text
+    assert not any(line.startswith("[") for line in text.splitlines())
 
 
 def test_one_fact_is_cited_once_in_a_run_however_many_skills_read_it(svc):

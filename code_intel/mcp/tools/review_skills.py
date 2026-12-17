@@ -41,7 +41,7 @@ def format_skill(name: str) -> str:
         skill = review_skills.get(name)
     except KeyError:
         return f"No review skill `{name}`. Known: {', '.join(sorted(review_skills.catalog()))}."
-    views = ", ".join(f"{v}{'' if v in REGISTRY else ' (not in this build)'}" for v in skill.views) or "none"
+    views = ", ".join(skill.views) or "none"
     return f"## {skill.name}\n{skill.description}\n\n{skill.body()}\n\nViews it reads: {views}"
 
 
