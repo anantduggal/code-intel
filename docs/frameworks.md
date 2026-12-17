@@ -30,7 +30,8 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
     client is a name that says client, or one bound to `TestClient(...)`, `AsyncClient(...)`, `Client(...)`,
     `APIClient(...)` or `app.test_client()`. The path may be a literal, a constant, `settings.API_PREFIX`, an
     f-string, a `+` of these or a local name; a part the test computes stands for one segment. A segment written
-    as the route has it beats a parameter, so `/orders/recent` does not reach `/orders/{id}`. When one path
+    as the route has it beats a parameter, so `/orders/recent` does not reach `/orders/{id}`. A route whose prefix
+    could not be read (`prefix_dynamic`) is reached by the end of the path, below any full fit. When one path
     belongs to several apps, the app the test file imports wins. A path built from a route name counts too:
     `reverse("orders:detail")` (a Django route's `name=`, under its URLconf's `app_name`, kept on the Endpoint as
     `url_name` / `url_namespace`), `url_for("cart.remove")` and `app.url_path_for("read_item")`, looked up by the

@@ -21,7 +21,8 @@ A request counts when, in a test file:
   ``app.url_path_for("read_item")`` (FastAPI, Starlette), with a literal or constant name, directly or through a
   local name. The full name is looked up first, then its last part (``remove``), which a handler's function name has.
 
-Matching: segments align one to one (a trailing ``/`` and the query string are ignored). A written segment equal to
+Matching: segments align one to one (a trailing ``/`` and the query string are ignored); a route whose prefix
+the plug-in could not read (``prefix_dynamic``) aligns with the request's last segments, below any full fit. A written segment equal to
 the route's scores above one in a parameter's place, which scores above a computed part on a fixed segment, so
 ``/orders/recent`` reaches ``/orders/recent`` and not ``/orders/{id}``. Routes of the request's method win over routes
 of any method. When the best match names several handlers (one path in several apps), those declared in a module the
@@ -64,6 +65,7 @@ class _Route:
     handler: str
     file: str  # the handler's module (one Endpoint may serve the same path for several apps)
     names: frozenset[str] = frozenset()  # what reverse() / url_for() / url_path_for() may call the route
+    open_prefix: bool = False  # a prefix the plug-in could not read is missing from parts (prefix_dynamic)
 
 
 def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
@@ -98,7 +100,8 @@ def _routes(graph: KnowledgeGraph) -> list[_Route]:
             continue
         method, _, path = ep.id.removeprefix("endpoint:").partition(":")
         if method != "WS":
-            out.append(_Route(method, _parts(path), handler.id, handler.file_path, _names(ep, handler)))
+            dynamic = bool((ep.metadata or {}).get("prefix_dynamic"))
+            out.append(_Route(method, _parts(path), handler.id, handler.file_path, _names(ep, handler), dynamic))
     return out
 
 
@@ -275,11 +278,13 @@ def _best(routes: list[_Route], method: str, asked: tuple[str, ...]) -> list[_Ro
 
 def _score(route: _Route, method: str, asked: tuple[str, ...]) -> int | None:
     """How well a request fits a route: per segment 4 for the route's own text, 2 for a parameter's place, 0 for a
-    computed part on fixed text; +1 for the request's own method. None when they do not fit."""
-    if route.method not in (method, "ANY") or len(route.parts) != len(asked):
+    computed part on fixed text; +1 for the request's own method. A route whose prefix could not be read fits a
+    request's last segments, 1 lower than a full fit. None when they do not fit."""
+    extra = len(asked) - len(route.parts)
+    if route.method not in (method, "ANY") or extra < 0 or (extra > 0 and not route.open_prefix):
         return None
-    total = 1 if route.method == method else 0
-    for want, got in zip(route.parts, asked):
+    total = (1 if route.method == method else 0) - (1 if extra else 0)
+    for want, got in zip(route.parts, asked[extra:]):
         fit = _segment(want, got)
         if fit is None:
             return None
