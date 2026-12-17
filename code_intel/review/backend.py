@@ -28,6 +28,10 @@ import tempfile
 from collections.abc import Callable
 from importlib.util import find_spec
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from code_intel.review.graph_tools import GraphTools
 
 Complete = Callable[[str, str], str]  # (prompt, model) -> the model's text
 
@@ -247,37 +251,43 @@ CODEX_NOTE = (
 )
 
 
-def codex_review_argv(model: str, answer: str) -> list[str]:
+def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None) -> list[str]:
     """The ``codex exec`` command of the codex reviewer: read-only sandbox (no writes, no network), no session saved,
     no user config file (so no profile or MCP server of the machine's), no exec-policy rules files, the features of
-    :data:`CODEX_REVIEW_OFF` off, and :data:`CODEX_REVIEW_CONFIG`. The answer goes to *answer*; the prompt to stdin."""
+    :data:`CODEX_REVIEW_OFF` off, and :data:`CODEX_REVIEW_CONFIG`. The answer goes to *answer*; the prompt to stdin.
+    *mcp*: ``-c`` values for the one MCP server ``--graph-tools`` gives it (:mod:`code_intel.review.graph_tools`), set
+    after ``mcp_servers={}``, so it is the only one; without them the command is as it was."""
     argv = ["codex", "exec", "-m", model, "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral"]
     argv += ["--ignore-user-config", "--ignore-rules"]
     for feature in CODEX_REVIEW_OFF:
         argv += ["--disable", feature]
-    for override in CODEX_REVIEW_CONFIG:
+    for override in (*CODEX_REVIEW_CONFIG, *(mcp or ())):
         argv += ["-c", override]
     return [*argv, "-o", answer, "-"]
 
 
-def pick_codex(tree: Path, *, note: bool = True) -> tuple[str, Complete]:
+def pick_codex(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:
     """``(backend name, complete)`` for ``codex``, reading *tree* (the change's head: :func:`export_tree`)."""
     if shutil.which("codex") is None:
         raise NoBackend("the codex backend needs the codex CLI on PATH")
-    return "codex", codex_review_complete(tree, note=note)
+    return "codex", codex_review_complete(tree, note=note, graph_tools=graph_tools)
 
 
-def codex_review_complete(tree: Path, *, note: bool = True) -> Complete:
+def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> Complete:
     """``complete`` for ``--backend codex``: the review's prompt, plus :data:`CODEX_NOTE` (*note*; a prompt of the
     user's own goes as it is), to ``codex exec`` working in *tree* with :func:`codex_review_argv`. The answer file is
-    written outside *tree*, so the model never sees it."""
+    written outside *tree*, so the model never sees it.
 
-    def complete(prompt: str, model: str) -> str:
+    With *graph_tools* (``--graph-tools``), each call is a draw with code-intel's graph as its one MCP server, and
+    :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so. A draw whose server came up but was never called is
+    asked once more (:data:`~code_intel.review.graph_tools.REPROMPT`), and every draw's calls are recorded."""
+
+    def run(prompt: str, model: str, mcp: list[str] | None) -> str:
         with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out:
             answer = os.path.join(out, "answer.txt")
             proc = subprocess.run(
-                codex_review_argv(model, answer),
-                input=prompt + (CODEX_NOTE if note else ""),
+                codex_review_argv(model, answer, mcp),
+                input=prompt,
                 cwd=tree,
                 capture_output=True,
                 text=True,
@@ -289,6 +299,21 @@ def codex_review_complete(tree: Path, *, note: bool = True) -> Complete:
             text = proc.stdout.strip()  # a sandbox that hides the answer file's folder: the final message is on stdout
         if not text:
             raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
+        return text
+
+    def complete(prompt: str, model: str) -> str:
+        prompt += CODEX_NOTE if note else ""
+        if graph_tools is None:
+            return run(prompt, model, None)
+        from code_intel.review.graph_tools import GRAPH_NOTE, REPROMPT
+
+        prompt += GRAPH_NOTE if note else ""
+        draw = graph_tools.next_draw()
+        text = run(prompt, model, graph_tools.overrides(draw))
+        reprompted = graph_tools.needs_reprompt(draw)
+        if reprompted:
+            text = run(prompt + REPROMPT, model, graph_tools.overrides(draw))
+        graph_tools.record(draw, reprompted=reprompted)
         return text
 
     return complete
