@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import textwrap
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 import click
@@ -319,19 +320,47 @@ def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
     assert pages and "> A tiny shop." in pages[0].read_text()
 
 
-def _worked_example(text: str) -> tuple[dict[str, str], list[tuple[list[str], str]]]:
+@dataclass(frozen=True)
+class _Run:
+    """A ```console fence: the words after `$ code-intel`, and what the command prints ("" when the page shows none)."""
+
+    argv: list[str]
+    printed: str
+
+
+@dataclass(frozen=True)
+class _Edit:
+    """A ```diff fence titled with a path: the text its context and `-` lines hold, and the text its context and `+`
+    lines put in its place."""
+
+    path: str
+    old: str
+    new: str
+
+
+def _diff_side(lines: list[str], sign: str) -> str:
+    """One side of a diff fence: its context lines and the lines marked ``sign``, without the marks (a blank line is a
+    blank context line)."""
+    return "".join("\n" if line == "\n" else line[1:] for line in lines if line == "\n" or line[0] in (" ", sign))
+
+
+def _worked_example(text: str) -> tuple[dict[str, str], list[_Run | _Edit]]:
     """The terminal page's worked example: its files (```python fences titled with a path, indented in a collapsed
-    block) and its runs (```console fences: one `$ code-intel ...` line, then what the command prints)."""
-    section = text.split("## What the answers look like", 1)[1].split("\n## ", 1)[0]
-    fences = re.findall(r'^( *)```python title="([^"]+)"\n(.*?)^\1```', section, re.MULTILINE | re.DOTALL)
+    block), then its steps in page order: each ```console fence runs one `$ code-intel ...` line, and each ```diff fence
+    titled with a path edits that file."""
+    fences = re.findall(r'^( *)```python title="([^"]+)"\n(.*?)^\1```', text, re.MULTILINE | re.DOTALL)
     files = {path: textwrap.dedent(body) for _, path, body in fences}
-    runs = []
-    for block in re.findall(r"^```console\n(.*?)^```", section, re.MULTILINE | re.DOTALL):
-        prompt, _, printed = block.partition("\n")
-        words = shlex.split(prompt.removeprefix("$ "))
-        assert words[:1] == ["code-intel"], prompt
-        runs.append((words[1:], printed))
-    return files, runs
+    steps: list[_Run | _Edit] = []
+    for kind, path, body in re.findall(r'^```(console|diff title="([^"]+)")\n(.*?)^```', text, re.MULTILINE | re.DOTALL):
+        if kind == "console":
+            prompt, _, printed = body.partition("\n")
+            words = shlex.split(prompt.removeprefix("$ "))
+            assert words[:1] == ["code-intel"], prompt
+            steps.append(_Run(words[1:], printed))
+        else:
+            lines = body.splitlines(keepends=True)
+            steps.append(_Edit(path, _diff_side(lines, "-"), _diff_side(lines, "+")))
+    return files, steps
 
 
 def _printed(text: str) -> list[str]:
@@ -340,31 +369,45 @@ def _printed(text: str) -> list[str]:
 
 
 def test_the_terminal_page_shows_what_its_commands_print(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The terminal page's output is real: its files are committed and built, each command it shows runs, and what the
-    command prints must equal the page."""
+    """The terminal page's output is real: its files are committed and built, then its steps run in page order. An edit
+    changes a file; a command must print what the page shows (a fence that shows no output only has to succeed)."""
     from click.testing import CliRunner
 
-    files, runs = _worked_example((DOCS / "terminal.md").read_text(encoding="utf-8"))
-    assert "shop/cart.py" in files and len(runs) >= 4, (sorted(files), runs)
-    monkeypatch.chdir(_committed_repo(tmp_path / "shop", files))
+    files, steps = _worked_example((DOCS / "terminal.md").read_text(encoding="utf-8"))
+    runs = [step for step in steps if isinstance(step, _Run)]
+    assert "shop/cart.py" in files and len(runs) >= 5, (sorted(files), steps)
+    repo = _committed_repo(tmp_path / "shop", files)
+    monkeypatch.chdir(repo)
     monkeypatch.setenv("COLUMNS", "120")  # the width the page states; piped output is 160 columns without it
     runner = CliRunner()
     assert runner.invoke(cli, ["build"]).exit_code == 0
-    for argv, printed in runs:
-        result = runner.invoke(cli, argv)
-        assert result.exit_code == 0, (argv, result.output)
-        assert _printed(result.stdout) == _printed(printed), f"code-intel {' '.join(argv)}"
+    for step in steps:
+        if isinstance(step, _Edit):
+            path = repo / step.path
+            text = path.read_text(encoding="utf-8")
+            assert step.old in text, step
+            path.write_text(text.replace(step.old, step.new, 1), encoding="utf-8")
+            continue
+        result = runner.invoke(cli, step.argv)
+        assert result.exit_code == 0, (step.argv, result.output)
+        if step.printed.strip():
+            assert _printed(result.stdout) == _printed(step.printed), f"code-intel {' '.join(step.argv)}"
 
 
-def test_the_worked_example_parser_reads_indented_files_and_console_runs() -> None:
+def test_the_worked_example_parser_reads_files_then_edits_and_runs_in_page_order() -> None:
     page = (
-        "## What the answers look like\n\n"
-        '??? example "files"\n\n    ```python title="a/b.py"\n    def f():\n        return 1\n    ```\n\n'
-        "```console\n$ code-intel where f\nprinted line\n```\n\n## Next\n\n```console\n$ code-intel dead\n```\n"
+        '??? example "files"\n\n    ```python title="a/b.py"\n    def f():\n\n        return 1\n    ```\n\n'
+        "```console\n$ code-intel where f\nprinted line\n```\n\n"
+        '```diff title="a/b.py"\n def f():\n\n-    return 1\n+    return 2\n```\n\n'
+        "```console\n$ code-intel build --incremental\n```\n"
     )
-    files, runs = _worked_example(page)
-    assert files == {"a/b.py": "def f():\n    return 1\n"}
-    assert runs == [(["where", "f"], "printed line\n")]
+    files, steps = _worked_example(page)
+    assert files == {"a/b.py": "def f():\n\n    return 1\n"}
+    assert steps == [
+        _Run(["where", "f"], "printed line\n"),
+        _Edit("a/b.py", "def f():\n\n    return 1\n", "def f():\n\n    return 2\n"),
+        _Run(["build", "--incremental"], ""),
+    ]
 
 
 DECISIONS = sorted((DOCS / "decisions").glob("[0-9][0-9][0-9][0-9]-*.md"))
