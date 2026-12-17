@@ -1,8 +1,11 @@
-"""JDK facts for Java call resolution: used only to type call arguments for overload choice, never to link a call
-(a call on a JDK type is counted, not linked). The direct supertypes of common JDK types, the boxed primitives, and
-the return types and constants of the JDK methods that arguments are most often built from."""
+"""JDK facts for Java call resolution. A call on a JDK type is counted, never linked. The facts type values: call
+arguments for overload choice, and a call chain's receivers (``carts.get(0).total()``: ``get`` on a ``List<Cart>`` is a
+Cart, so ``total`` can be linked). The direct supertypes of common JDK types, the boxed primitives, the return types and
+constants of the JDK methods that arguments are most often built from, and what generic JDK types' methods return."""
 
 from __future__ import annotations
+
+import re
 
 BOX = {
     "boolean": "Boolean",
@@ -369,3 +372,103 @@ JAVA_LANG = frozenset(
         "Record",
     }
 )
+
+
+# What generic JDK types' methods return, as templates over the receiver's type arguments ($0, $1), keyed by the type
+# that declares the method and (name, arity); an arity of None matches any. A subtype finds them through JDK_SUPERS
+# (an ArrayList is a List) or _GENERIC_SUPERS. Only calls whose value is one of the type arguments, or a type built
+# from them, are listed: `remove` is not, since List.remove(int) returns an element and remove(Object) a boolean.
+def _all(template: str, arity: int | None, *names: str) -> dict[tuple[str, int | None], str]:
+    return {(name, arity): template for name in names}
+
+
+_FIRST_LAST = _all("$0", 0, "getFirst", "getLast", "removeFirst", "removeLast")
+GENERIC_RETURNS: dict[str, dict[tuple[str, int | None], str]] = {
+    "Iterable": {("iterator", 0): "Iterator<$0>"},
+    "List": {("get", 1): "$0", ("set", 2): "$0", ("subList", 2): "List<$0>", ("listIterator", None): "ListIterator<$0>"},
+    "SequencedCollection": _FIRST_LAST,
+    "Queue": _all("$0", 0, "peek", "poll", "element", "remove"),
+    "Deque": {**_FIRST_LAST, **_all("$0", 0, "peekFirst", "peekLast", "pollFirst", "pollLast", "pop")},
+    "SortedSet": _all("$0", 0, "first", "last"),
+    "NavigableSet": {**_all("$0", 1, "floor", "ceiling", "higher", "lower"), **_all("$0", 0, "pollFirst", "pollLast")},
+    "Map": {
+        **_all("$1", 1, "get", "remove"),
+        **_all("$1", 2, "getOrDefault", "put", "putIfAbsent", "replace", "computeIfAbsent", "computeIfPresent", "compute"),
+        ("merge", 3): "$1",
+        ("values", 0): "Collection<$1>",
+        ("keySet", 0): "Set<$0>",
+        ("entrySet", 0): "Set<Entry<$0,$1>>",
+    },
+    "SortedMap": _all("$0", 0, "firstKey", "lastKey"),
+    "NavigableMap": {
+        **_all("$0", 1, "floorKey", "ceilingKey", "higherKey", "lowerKey"),
+        **_all("Entry<$0,$1>", 1, "floorEntry", "ceilingEntry", "higherEntry", "lowerEntry"),
+        **_all("Entry<$0,$1>", 0, "firstEntry", "lastEntry", "pollFirstEntry", "pollLastEntry"),
+    },
+    "Entry": {("getKey", 0): "$0", ("getValue", 0): "$1", ("setValue", 1): "$1"},
+    "Iterator": {("next", 0): "$0"},
+    "ListIterator": {("previous", 0): "$0"},
+    "Optional": {**_all("$0", 0, "get"), **_all("$0", 1, "orElse", "orElseGet"), ("orElseThrow", None): "$0"},
+    "Supplier": {("get", 0): "$0"},
+    "Callable": {("call", 0): "$0"},
+    "Future": {("get", None): "$0", ("resultNow", 0): "$0"},
+    "CompletableFuture": {("join", 0): "$0", ("getNow", 1): "$0"},
+    "AtomicReference": {**_all("$0", 0, "get", "getPlain", "getAcquire"), **_all("$0", 1, "getAndSet", "getAndUpdate", "updateAndGet")},
+    "ThreadLocal": {("get", 0): "$0"},
+    "Reference": {("get", 0): "$0"},
+}
+# generic JDK types JDK_SUPERS does not list, by the type whose templates they share
+_GENERIC_SUPERS = {
+    **dict.fromkeys(("ArrayDeque", "ConcurrentLinkedDeque", "LinkedBlockingDeque"), "Deque"),
+    **dict.fromkeys(("PriorityQueue", "BlockingQueue", "LinkedBlockingQueue", "ArrayBlockingQueue", "ConcurrentLinkedQueue"), "Queue"),
+    **dict.fromkeys(("Stack", "Vector", "CopyOnWriteArrayList"), "List"),
+    **dict.fromkeys(("EnumMap", "IdentityHashMap", "WeakHashMap", "Hashtable", "ConcurrentSkipListMap"), "Map"),
+    **dict.fromkeys(("CopyOnWriteArraySet", "ConcurrentSkipListSet", "EnumSet"), "Set"),
+    **dict.fromkeys(("WeakReference", "SoftReference", "PhantomReference"), "Reference"),
+    "CompletionStage": "CompletableFuture",
+}
+_ANNOTATION = re.compile(r"@[\w.]+(?:\([^)]*\))?\s*")
+
+
+def type_arguments(type_text: str) -> tuple[str, list[str]]:
+    """(simple name, type arguments) of a declared type: ``java.util.Map<String, List<Cart>>`` is ``("Map",
+    ["String", "List<Cart>"])``. A raw type or an array has no arguments."""
+    text = _ANNOTATION.sub("", type_text).strip()
+    head, bracket, rest = text.partition("<")
+    name = head.strip().rsplit(".", 1)[-1]
+    if not bracket or not rest.endswith(">"):
+        return name, []
+    args, depth, current = [], 0, []
+    for ch in rest[:-1]:
+        if ch == "," and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+            continue
+        depth += (ch == "<") - (ch == ">")
+        current.append(ch)
+    return name, [*args, "".join(current).strip()]
+
+
+def generic_return(type_text: str, method: str, arity: int) -> str | None:
+    """The declared type of ``method``'s value on a receiver of the generic JDK type ``type_text``, its type arguments
+    put in (``List<Cart>``, ``get``, 1 -> ``Cart``); None when the table does not say, or an argument is a wildcard
+    with no upper bound."""
+    name, args = type_arguments(type_text)
+    template = next(
+        (t for base in _generic_bases(name) for k in ((method, arity), (method, None)) if (t := GENERIC_RETURNS.get(base, {}).get(k))), None
+    )
+    if template is None or not args:
+        return None
+    out = template
+    for i, arg in enumerate(args):
+        bound = arg.removeprefix("? extends ").strip() if arg.startswith("? extends ") else None if arg.startswith("?") else arg
+        if f"${i}" in out and bound is None:
+            return None
+        out = out.replace(f"${i}", bound or "")
+    return None if "$" in out else out
+
+
+def _generic_bases(name: str) -> list[str]:
+    """``name`` and the JDK types it inherits methods from, nearest first."""
+    via = _GENERIC_SUPERS.get(name)
+    return [name, *sorted(JDK_SUPERS.get(name, ())), *([via, *sorted(JDK_SUPERS.get(via, ()))] if via else [])]

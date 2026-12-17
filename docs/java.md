@@ -26,6 +26,12 @@ file is indexed, because a call's target can live in any file.
   (inherited ones too), a type name (a static call), a field chain, the return type of a resolved call, a cast, `new`,
   or `this`/`super`. The target is the most derived declaration in the receiver's type or its supertypes. Like javac,
   this links the declared method, not the run-time override.
+- **Generic JDK types type their values.** A call on a `List<Cart>`, a `Map<String, List<Cart>>`, an `Optional<Cart>`
+  or an `Iterator<Cart>` is a JDK call and is not linked. Its value is typed from the receiver's type arguments, so the
+  next call in the chain is linked: `carts.get(0).total()` reaches `Cart.total`, through a field, a local, a nested
+  map or a repository method's declared return. A table in `java_jdk.py` (`GENERIC_RETURNS`) says which of the type
+  arguments a method returns; a JDK subtype finds its base type's entries (an `ArrayList` is a `List`). A wildcard
+  with no upper bound (`? super Cart`, `?`) and a raw type type nothing.
 - **Overloads follow Java's rules (JLS 15.12.2)**, not a string match on the method name:
   - an argument either passes to a parameter (exactly, by widening, by boxing) or rules the overload out;
   - overloads applicable without boxing or varargs beat those that need them;
@@ -80,7 +86,9 @@ edges. A full build goes from 4.9 s to 5.6 s.
 ## Not yet
 
 - **L4:** dead-code roots (`main`, JUnit/TestNG, Spring stereotypes and `@Bean`, ServiceLoader) and override links.
-- **Generics:** type arguments are not tracked. `List<Cart> carts; carts.get(0).total()` stays unlinked.
+- **Generics:** only generic JDK types carry their type arguments through a chain. A repository's own generic type
+  does not (`Box<Cart> box; box.get().total()` stays unlinked), and neither do streams, lambdas' parameters or
+  `for (var c : carts)`.
 - **Lambdas:** a call through a lambda has no target (a lambda body's own calls do). A method reference to an
   overloaded name links nothing until the target functional interface is typed.
 - **Incremental builds:** a `.java` edit falls back to a full build.
