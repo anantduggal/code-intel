@@ -47,6 +47,19 @@ def _hunk(ctx: Context, path: str, start: int | None, end: int | None, limit: in
     return out
 
 
+MAX_UNLISTED = 10  # graph findings shown whose symbol is not a listed changed symbol
+_SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
+
+
+def _unlisted_findings(report: Report, shown: set[str]) -> list[str]:
+    """The graph findings no changed-symbol block carries (their symbol is a modified class, a module, or none): a
+    check about a class's fields or a module's config would otherwise never reach the model. Most severe and most
+    confident first."""
+    loose = [f for f in report.findings if f.source == "graph" and f.symbol not in shown]
+    loose.sort(key=lambda f: (_SEVERITY_ORDER.get(f.severity, 3), -f.confidence))
+    return [f"graph finding: {f.rule} ({f.severity}, {f.confidence:.2f}): {f.title}" for f in loose[:MAX_UNLISTED]]
+
+
 def pack_context(report: Report, ctx: Context, max_chars: int = 24_000, callers_per_symbol: int = 8) -> str:
     """Markdown context for every changed symbol, ranked by callers, cut at *max_chars*."""
     by_symbol: dict[str, list[str]] = {}
@@ -97,6 +110,10 @@ def pack_context(report: Report, ctx: Context, max_chars: int = 24_000, callers_
             lines.append("change:")
             lines += hunk
         blocks.append("\n".join(x for x in lines if x))
+    shown = {c.id for c in changed}
+    loose = _unlisted_findings(report, shown)
+    if loose:
+        blocks.insert(0, "\n".join(["### graph findings on code not listed below (a changed class, a module, a caller)", *loose]))
     out: list[str] = []
     used = 0
     for b in blocks:

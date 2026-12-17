@@ -158,3 +158,30 @@ def test_llm_arms_dry_run_builds_both_prompts(tmp_path, shop):
     assert (
         arms(["--cases", str(cases), "--arms", "plain,graph+llm", "--dry-run", "--limit", "2", "--out", str(tmp_path / "arms.json")]) == 0
     )
+
+
+def test_a_graph_finding_on_a_symbol_no_block_lists_still_reaches_the_model(shop):
+    from code_intel.review.engine import review
+    from code_intel.review.model import Finding
+    from code_intel.review.pack import MAX_UNLISTED, pack_context
+
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    on_class = Finding(
+        "field-contract",
+        "warning",
+        0.7,
+        "field `Order.total` retyped; 1 reader elsewhere",
+        "",
+        "shop/orders.py",
+        3,
+        symbol="shop/orders.py:Order:class",
+    )
+    quiet = [Finding("config-key", "info", 0.4, f"key {n} read", "", "shop/settings.py", n, symbol="") for n in range(1, 13)]
+    report.findings += [*quiet, on_class]
+    text = pack_context(report, report.context)
+    assert text.startswith("### graph findings on code not listed below")
+    head = text.split("\n\n", 1)[0].splitlines()
+    assert head[1] == "graph finding: field-contract (warning, 0.70): field `Order.total` retyped; 1 reader elsewhere"
+    assert len(head) == 1 + MAX_UNLISTED  # capped, the most severe first
+    assert "### modified: `round_price`" in text  # the changed symbols' blocks follow
