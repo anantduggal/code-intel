@@ -27,9 +27,16 @@ For edits with deletions or more rows, delete incident relationships once, then 
 every relationship touching a replacement from the target graph, including relationships whose source was
 unchanged. Both paths check the final relationship count. Discard staging if the write fails.
 
-Existing databases of up to 1 GiB get a buffer pool of four times the file size with a 512 MiB minimum.
-This limits startup work when a small graph opens on a host with a lot of RAM. An empty database gives no
+Existing databases of up to 1 GiB, opened read-only, get a buffer pool of four times the file size with a 512 MiB
+minimum. This limits startup work when a small graph opens on a host with a lot of RAM. An empty database gives no
 estimate of the incoming bulk load, so new and larger databases retain Kuzu's default sizing.
+
+*Amended 2026-12-17:* the bound applies to readers only; every writer keeps Kuzu's default sizing. A writer may
+reload whole tables (a broad delta) or bulk-load the graph again (the fallback), so its working set is unknown at
+open, like a new database's. With the bound on writers, the incremental build of VS Code failed with "Buffer manager
+exception: ... buffer pool is full" at every measured step and then failed its fallback as well; on click it failed at 1
+step of 40. With writers unbounded, 20 VS Code steps matched a full build on every column. Readers keep the bound:
+they open on every revision swap, which is the startup cost this paragraph limits.
 
 ## Alternatives
 

@@ -39,16 +39,32 @@ def test_max_db_size_from_env(monkeypatch, raw, expected):
     assert max_db_size() == expected
 
 
-def test_pool_tracks_existing_graph_size(tmp_path):
+def test_a_readers_pool_tracks_the_existing_graph_size(tmp_path):
     from code_intel.db import _buffer_pool_size
 
     path = tmp_path / "graph.db"
-    assert _buffer_pool_size(path) == 0
+    assert _buffer_pool_size(path, read_only=True) == 0
     with path.open("wb") as db:
-        assert _buffer_pool_size(path) == 0
+        assert _buffer_pool_size(path, read_only=True) == 0
         db.truncate(83 << 20)
-        assert _buffer_pool_size(path) == 512 << 20
+        assert _buffer_pool_size(path, read_only=True) == 512 << 20
         db.truncate(160 << 20)
-        assert _buffer_pool_size(path) == 640 << 20
+        assert _buffer_pool_size(path, read_only=True) == 640 << 20
         db.truncate((1 << 30) + 1)
-        assert _buffer_pool_size(path) == 0
+        assert _buffer_pool_size(path, read_only=True) == 0
+
+
+def test_a_writer_of_a_small_graph_opens_with_native_sizing_and_a_reader_with_the_bound(tmp_path, monkeypatch):
+    """A writer may reload whole tables or bulk-load the graph again: a bounded pool ran out on VS Code's builds."""
+    import code_intel.db as db
+
+    path = tmp_path / "graph.db"
+    with path.open("wb") as f:
+        f.truncate(83 << 20)
+    pools: list[int] = []
+    monkeypatch.setattr(db.kuzu, "Database", lambda *args, **kwargs: pools.append(kwargs["buffer_pool_size"]))
+
+    db.open_database(path, read_only=True)
+    db.open_database(path)
+
+    assert pools == [512 << 20, 0]  # 0 is Kuzu's native sizing
