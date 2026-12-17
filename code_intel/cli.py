@@ -708,10 +708,15 @@ _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 @click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
 @click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
 @click.option("--cors-origin", "cors_origins", multiple=True, help="Browser origin allowed by CORS (repeatable; default none)")
+@click.option(
+    "--review-context", envvar="CODE_INTEL_REVIEW_CONTEXT", default=None, type=click.Path(exists=True, dir_okay=False),
+    help="A change's `code-intel review-context --format json`: every reply puts the places it flagged first "
+    "(env CODE_INTEL_REVIEW_CONTEXT)",
+)
 @click.option("--verbose", is_flag=True, default=False, help="Show full request/response logging")
 def serve(
     port: int, host: str, db: str, repo: str | None, token: str | None, allowed_hosts: tuple[str, ...],
-    cors_origins: tuple[str, ...], verbose: bool,
+    cors_origins: tuple[str, ...], review_context: str | None, verbose: bool,
 ) -> None:
     """Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise."""
     # Imported here: fastapi + mcp cost ~0.35-1 s at import, which every other command would pay.
@@ -719,6 +724,8 @@ def serve(
 
     db_path = _validate_db(db)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
+    if review_context:  # read by every revision the server loads (code_intel.mcp.flagged)
+        os.environ["CODE_INTEL_REVIEW_CONTEXT"] = str(Path(review_context).resolve())
 
     shown = "localhost" if host in _LOOPBACK_BINDS else host
     click.echo(
