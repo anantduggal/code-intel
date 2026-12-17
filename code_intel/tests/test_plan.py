@@ -116,6 +116,48 @@ def test_shell_metacharacters_do_not_become_suggested_commands():
     assert len(tests) == 1 and not commands
 
 
+@pytest.fixture
+def django_runner(tmp_path: Path) -> Path:
+    runner = tmp_path / "tests/runtests.py"
+    runner.parent.mkdir()
+    runner.write_text("from django.test.runner import DiscoverRunner\n")
+    (runner.parent / "test_sqlite.py").touch()
+    return runner
+
+
+def test_project_runner_isolates_modules_and_keeps_example_ids(tmp_path: Path, django_runner: Path):
+    path = "tests/shop/nested/test_prices.py"
+    method = NodeInfo(f"{path}:PriceTests.test_sale:Method", "test_sale", "Method", path, 2, 3, True)
+    hit = SelectedTest(method, 1, "calls")
+    roots = {"": tmp_path}
+    other = NodeInfo("other", "test_login", "Method", "tests/auth/tests.py", 3, 4, True)
+    checks, commands = _checks([hit, SelectedTest(other, 1, "calls")], roots)
+    assert checks[0].run_id == f"{path}::PriceTests::test_sale"
+    assert commands == [
+        "python tests/runtests.py --verbosity 2 --parallel 1 shop.nested.test_prices",
+        "python tests/runtests.py --verbosity 2 --parallel 1 auth.tests",
+    ]
+    django_runner.write_text("raise AssertionError('never execute the runner')\n")
+    assert _checks([hit], roots)[1] == [f"pytest {path}::PriceTests::test_sale"]
+
+
+def test_project_runner_discovers_concrete_users_of_a_shared_test_base(tmp_path: Path, django_runner: Path):
+    path = "tests/shop/base_tests.py"
+    node = NodeInfo(f"{path}:SharedChecks.test_sale:Method", "test_sale", "Method", path, 2, 3, True)
+    js = NodeInfo("js", "cart.test.ts", "File", "frontend/cart.test.ts", None, None, True)
+    hits = [SelectedTest(item, 1, "calls") for item in (node, js)]
+    _, commands = _checks(hits, {"": tmp_path, "frontend/": tmp_path / "web"})
+    assert commands[0] == "python tests/runtests.py --verbosity 2 --parallel 1 shop"
+    assert commands[1].startswith("npx vitest run cart.test.ts")
+
+
+def test_project_runner_never_receives_a_flag_or_an_empty_selection(tmp_path: Path, django_runner: Path):
+    path = "tests/--help/test_prices.py"
+    node = NodeInfo(f"{path}:PriceTests.test_sale:Method", "test_sale", "Method", path, 2, 3, True)
+    checks, commands = _checks([SelectedTest(node, 1, "calls")], {"": tmp_path})
+    assert len(checks) == 1 and not commands
+
+
 def test_mcp_is_opt_in_and_matches_cli(shop: Path):
     assert "plan" not in enabled_advanced_tools(shop, env={})
     assert enabled_advanced_tools(shop, env={"CODE_INTEL_TOOLS": "core,plan"}) == ["plan"]

@@ -34,8 +34,14 @@ index lives alongside it.
    files. In JavaScript and TypeScript, remaining slots can suggest a matching
    filename in a test directory. With no match in a single package, the plan
    checks common test entry files for a test declaration. These suggestions
-   carry a reason and add no runner commands. Review commands and adapt the
-   runner to the project. The plan executes no tests.
+   carry a reason and add no runner commands. In Django's
+   source tree, the plan suggests a separate `tests/runtests.py` command for
+   each test module. This includes newly added tests and lets you run other
+   suites independently if one needs a special database such as PostGIS.
+   For files outside `test*.py`, the runner discovers tests in the package.
+   Example IDs stay in pytest notation. Check `DJANGO_SETTINGS_MODULE` before
+   running the commands, since the runner honors the configured database.
+   The plan executes no tests.
 5. **Read the cited fixes.** Inspect the commit using `git show SHA`. The
    planner examines up to 40 recent non-merge commits touching the first three
    distinct candidate files in the leading checkout. It identifies fix subjects,

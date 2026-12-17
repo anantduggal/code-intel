@@ -119,6 +119,44 @@ def _adjacent_tests(roots: dict[str, Path], nodes: list[NodeInfo]) -> list[Selec
     return hits
 
 
+def _has_django_runner(root: Path) -> bool:
+    # A script called runtests.py alone says nothing about its accepted labels.
+    runner = root / "tests/runtests.py"
+    if not (root / "tests/test_sqlite.py").is_file() or not runner.is_file():
+        return False
+    try:
+        if not runner.resolve().is_relative_to(root.resolve()):
+            return False
+        with runner.open("rb") as script:
+            header = script.read(8192)
+        return bool(re.search(rb"(?m)^[ \t]*from django\.test\.runner import ", header))
+    except (OSError, RuntimeError):
+        return False
+
+
+def _django_label(path: str) -> str:
+    # A path becomes a command argument without its leading tests/ directory.
+    # Require Python identifiers so a filename cannot become a runner option.
+    *parts, module = path.removeprefix("tests/").removesuffix(".py").split("/")
+    # Shared test bases outside unittest's test*.py pattern may not be runnable
+    # classes. Let discovery find their concrete subclasses in the package.
+    if module.startswith("test"):
+        parts.append(module)
+    return ".".join(parts) if all(part.isidentifier() for part in parts) else ""
+
+
+def _plan_commands(hits: list[SelectedTest], roots: dict[str, Path]) -> list[str]:
+    suites = [h for h in hits if h.node.file_path.startswith("tests/") and h.node.file_path.endswith(".py")]
+    if not suites or "" not in roots or not _has_django_runner(roots[""]):
+        return run_commands(hits, roots=roots)
+
+    # An example can belong to a mixin. Let the runner collect its module,
+    # separately so a missing backend in one suite doesn't block the others.
+    labels = dict.fromkeys(label for h in suites if (label := _django_label(h.node.file_path)))
+    commands = [f"python tests/runtests.py --verbosity 2 --parallel 1 {label}" for label in labels]
+    return commands + run_commands([h for h in hits if h not in suites], roots=roots)
+
+
 def _checks(hits: list[SelectedTest], roots: dict[str, Path], files: Iterable[str] = ()) -> tuple[list[Check], list[str]]:
     # One example per file gives distinct suites a turn. Runner commands interpolate paths and identifiers.
     distinct: dict[str, SelectedTest] = {}
@@ -133,7 +171,7 @@ def _checks(hits: list[SelectedTest], roots: dict[str, Path], files: Iterable[st
     safe = [h for h in distinct.values() if _safe_id(h)]
     if "frontend/" in roots:
         safe = [replace(hit, node=replace(hit.node, file_path=hit.node.file_path.removeprefix("frontend/"))) for hit in safe]
-    return checks, run_commands(safe, roots=roots)
+    return checks, _plan_commands(safe, roots)
 
 
 def _quote(text: str) -> str:
