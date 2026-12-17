@@ -36,6 +36,10 @@ The grammar, tree-sitter-kotlin 1.1.0, misreads some Kotlin. The plug-in works a
     (`class ByteString` / `internal actual constructor(`). The constructor keeps its visibility and loses the rest;
   - an annotation alone on the line before the getter of a property with no declared type.
 
+  A file keeps the blanks only when they make it parse without an error. Where an error remains, blanking moves the
+  damage instead of removing it: the rest of a class can float out as top-level functions, which is worse than
+  missing them.
+
 Known gaps, where the grammar fails and nothing is recovered: the body of a `fun interface` (the interface is a node,
 its method is not), and a soft keyword used as a name: an assignment to a variable named `final`, an argument named
 `suspend` (`suspend = { .. }`), or a call to `get(..)` on the line after a local `val`. The rest of the enclosing
