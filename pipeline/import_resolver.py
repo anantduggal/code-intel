@@ -8,7 +8,7 @@ ExternalModule placeholder nodes for third-party/stdlib imports.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,26 @@ _MODULE_PARSER = Parser(PY_LANGUAGE)
 
 # Type alias for pre-computed re-export map: {module_path: {exported_name: resolved_qualified_name}}
 ReExportMap = dict[str, dict[str, str]]
+
+
+@dataclass
+class _ReExports:
+    """The names packages re-export, and per package the ``__init__.py`` files a lookup in it reads: its own and those
+    of the packages it imports from, transitively (a hop that resolves nothing was still read). ``read`` gathers what
+    the lookups since the last ``take`` read, and the modules ``_module_binding`` followed: the import sources of the
+    file being resolved."""
+
+    names: ReExportMap
+    reads: dict[str, frozenset[str]]
+    read: set[str] = field(default_factory=set)
+
+    def lookup(self, module: str, name: str) -> str | None:
+        self.read |= self.reads.get(module, frozenset())
+        return self.names.get(module, {}).get(name)
+
+    def take(self) -> set[str]:
+        read, self.read = self.read, set()
+        return read
 
 
 @dataclass
@@ -84,10 +104,12 @@ def resolve_imports(
         len(reexport_map),
         sum(len(v) for v in reexport_map.values()),
     )
+    reexports = _ReExports(reexport_map, _package_reads(file_index, repo_path))
 
     # Pass 1b: extract raw imports from all files
     # Prefer pre-cached metadata from parser (no file re-read); fall back to disk
     all_imports: list[RawImport] = []
+    sources: dict[str, set[str]] = {}  # file -> the __init__.py files its imports were looked up in
     cache_hits = 0
     for node in graph.iter_nodes():
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
@@ -96,6 +118,7 @@ def resolve_imports(
             continue
         if node.metadata:
             node.metadata.pop("unbound_imports", None)  # this resolution finds them again
+        sources[node.file_path] = set()
         if node.metadata and "py_imports" in node.metadata:
             imports = _build_raw_imports_from_metadata(node.file_path, node.metadata["py_imports"])
             cache_hits += 1
@@ -126,9 +149,10 @@ def resolve_imports(
             external_modules,
             graph,
             repo_path,
-            reexport_map,
+            reexports,
             source_root_packages,
         )
+        sources[imp.source_file] |= reexports.take()
         for edge in edges:
             if edge.metadata.pop("unbound", False):
                 _record_unbound(graph, edge, imp)
@@ -140,6 +164,7 @@ def resolve_imports(
             else:
                 module_scope_pairs.add(pair)
             graph.add_edge(edge)
+    _keep_import_sources(graph, sources)
 
     return graph
 
@@ -155,6 +180,12 @@ def _record_unbound(graph: KnowledgeGraph, edge: Edge, imp: RawImport) -> None:
     if file_node.metadata is None:
         file_node.metadata = {}
     file_node.metadata.setdefault("unbound_imports", []).append(entry)
+
+
+def _keep_import_sources(graph: KnowledgeGraph, sources: dict[str, set[str]]) -> None:
+    """Record each resolved file's import sources: an incremental build re-resolves the file when one changes."""
+    for path, read in sources.items():
+        graph.set_import_sources(path, read)
 
 
 # ---------------------------------------------------------------------------
@@ -317,30 +348,8 @@ def _parse_init_exports(
     Returns:
         {name: qualified_name} or None if nothing resolved.
     """
-    try:
-        source = (repo_path / file_path).read_bytes()
-    except OSError:
-        return None
-
-    tree = cached_parse(parser, source)
-    if tree.root_node.has_error:
-        return None
-
     exports: dict[str, str] = {}
-    for child in tree.root_node.children:
-        if child.type != "import_from_statement":
-            continue
-
-        raw = _parse_import_from_statement(child, file_path)
-        if raw is None:
-            continue
-
-        # Resolve the import source module
-        if raw.is_relative:
-            resolved = _resolve_relative_import(file_path, raw.dot_count, raw.module_path or None)
-        else:
-            resolved = raw.module_path
-
+    for resolved, raw in _init_from_imports(file_path, repo_path, parser):
         for name, _alias in raw.imported_names:
             # Try direct symbol table lookup
             candidate = f"{resolved}:{name}"
@@ -354,6 +363,48 @@ def _parse_init_exports(
                 exports[name] = existing_map[resolved][name]
 
     return exports if exports else None
+
+
+def _init_from_imports(file_path: str, repo_path: Path, parser: Parser) -> list[tuple[str, RawImport]]:
+    """The top-level ``from X import ...`` statements of an ``__init__.py``, each with X as an absolute module; none
+    for a file that cannot be read or parsed whole."""
+    try:
+        source = (repo_path / file_path).read_bytes()
+    except OSError:
+        return []
+    tree = cached_parse(parser, source)
+    if tree.root_node.has_error:
+        return []
+    found: list[tuple[str, RawImport]] = []
+    for child in tree.root_node.children:
+        raw = _parse_import_from_statement(child, file_path) if child.type == "import_from_statement" else None
+        if raw is not None:
+            module = raw.module_path
+            if raw.is_relative:
+                module = _resolve_relative_import(file_path, raw.dot_count, raw.module_path or None)
+            found.append((module, raw))
+    return found
+
+
+def _package_reads(file_index: dict[str, str], repo_path: Path) -> dict[str, frozenset[str]]:
+    """Per package, the ``__init__.py`` files a lookup of a name it re-exports can read: its own, and those of the
+    packages it imports from, transitively. Whether a hop resolves or not, its file decided the lookup."""
+    packages = {mod: fp for mod, fp in file_index.items() if fp.endswith("__init__.py")}
+    imports_from = {
+        mod: {resolved for resolved, _ in _init_from_imports(fp, repo_path, _MODULE_PARSER)} & packages.keys()
+        for mod, fp in packages.items()
+    }
+    reads: dict[str, frozenset[str]] = {}
+    for package in packages:
+        seen: set[str] = set()
+        todo = [package]
+        while todo:
+            mod = todo.pop()
+            if mod not in seen:
+                seen.add(mod)
+                todo.extend(imports_from[mod] - seen)
+        reads[package] = frozenset(packages[mod] for mod in seen)
+    return reads
 
 
 # ---------------------------------------------------------------------------
@@ -625,7 +676,7 @@ def _resolve_import(
     external_modules: dict[str, Node],
     graph: KnowledgeGraph,
     repo_path: Path,
-    reexport_map: ReExportMap | None = None,
+    reexports: _ReExports,
     source_root_packages: dict[str, str] | None = None,
 ) -> list[Edge]:
     """Resolve a single RawImport into IMPORTS edges."""
@@ -747,7 +798,7 @@ def _resolve_import(
             suffix_index,
             symbol_table,
             repo_path,
-            reexport_map or {},
+            reexports,
         )
         if edge:
             edges.append(edge)
@@ -766,7 +817,7 @@ def _resolve_imported_name(
     suffix_index: dict[str, list[str]],
     symbol_table: SymbolTable,
     repo_path: Path,
-    reexport_map: ReExportMap | None = None,
+    reexports: _ReExports,
 ) -> Edge | None:
     """Resolve a single imported name from a from-import to an Edge."""
     # Tier 1: exact match in symbol table
@@ -787,25 +838,23 @@ def _resolve_imported_name(
         )
 
     # Tier 2: re-export via pre-computed map (replaces per-import _follow_reexport I/O)
-    _reexport_map = reexport_map or {}
     target_file = _resolve_module_path(resolved_module, file_index)
     if target_file and target_file.endswith("__init__.py"):
-        if resolved_module in _reexport_map and name in _reexport_map[resolved_module]:
-            target_qname = _reexport_map[resolved_module][name]
-            target = symbol_table.get(target_qname)
-            if target:
-                return Edge(
-                    source_id=source_node_id,
-                    target_id=target.id,
-                    type=EdgeType.IMPORTS,
-                    confidence=0.8,
-                    metadata={
-                        "import_style": import_style,
-                        "import_path": imp.module_path if imp.module_path else resolved_module,
-                        "is_reexport": True,
-                        "alias": alias,
-                    },
-                )
+        target_qname = reexports.lookup(resolved_module, name)
+        target = symbol_table.get(target_qname) if target_qname else None
+        if target:
+            return Edge(
+                source_id=source_node_id,
+                target_id=target.id,
+                type=EdgeType.IMPORTS,
+                confidence=0.8,
+                metadata={
+                    "import_style": import_style,
+                    "import_path": imp.module_path if imp.module_path else resolved_module,
+                    "is_reexport": True,
+                    "alias": alias,
+                },
+            )
 
     # Tier 2b: check if imported name is a submodule (from pkg import submod)
     submodule_path = f"{resolved_module}.{name}"
@@ -828,7 +877,7 @@ def _resolve_imported_name(
     # Tier 3: how the module binds the name (pipeline.module_scope): its own import of it leads to the definition.
     # Never a definition elsewhere found by name only: astropy's ``from .core import any``, core.py no longer binding
     # ``any``, went to a vendored configobj's ``any``, so the ImportError looked like a resolved import.
-    bound = _module_binding(name, target_file, file_index, symbol_table, repo_path, 0) if target_file else True
+    bound = _module_binding(name, target_file, file_index, symbol_table, repo_path, 0, reexports.read) if target_file else True
     if isinstance(bound, Node):
         return Edge(
             source_id=source_node_id,
@@ -882,31 +931,34 @@ _MODULE_ATTRIBUTES = frozenset({
 
 def _module_binding(
     name: str, module_file: str, file_index: dict[str, str], symbol_table: SymbolTable, repo_path: Path, hops: int,
+    read: set[str],
 ) -> Node | bool:
     """What ``from <module_file> import name`` binds, the name having no node there: the definition the module's own
     imports lead to (a Node); True when the module binds it otherwise (an assignment, ``import x``) or that can't be
     told (unparsable, a star import from outside the index, a module that binds names dynamically: ``__getattr__``,
-    ``globals()``); False when the module does not bind it."""
+    ``globals()``); False when the module does not bind it. Every module it reads joins *read*: the importer's import
+    sources, so a refresh resolves the importer again when one of them changes where the name comes from."""
+    read.add(module_file)
     scope = read_module_scope(repo_path / module_file)
     if scope is None or hops >= _MAX_BINDING_HOPS:
         return True
     if name in scope.imports:
         dots, module, original = scope.imports[name]
-        return _imported_binding(module_file, dots, module, original, file_index, symbol_table, repo_path, hops)
+        return _imported_binding(module_file, dots, module, original, file_index, symbol_table, repo_path, hops, read)
     if name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path):
         return True
-    found = _star_binding(name, module_file, scope, file_index, symbol_table, repo_path, hops)
+    found = _star_binding(name, module_file, scope, file_index, symbol_table, repo_path, hops, read)
     return found if found is not False else _stub_binds(name, module_file, repo_path)
 
 
 def _star_binding(
     name: str, module_file: str, scope: ModuleScope, file_index: dict[str, str], symbol_table: SymbolTable,
-    repo_path: Path, hops: int,
+    repo_path: Path, hops: int, read: set[str],
 ) -> Node | bool:
     """The last star import that binds the name wins; one that may bind it, or a dynamic module, leaves it bound."""
     maybe = scope.dynamic
     for dots, module in reversed(scope.stars):
-        found = _imported_binding(module_file, dots, module, name, file_index, symbol_table, repo_path, hops)
+        found = _imported_binding(module_file, dots, module, name, file_index, symbol_table, repo_path, hops, read)
         if isinstance(found, Node):
             return found
         maybe = maybe or found
@@ -933,7 +985,7 @@ def _maybe_submodule(name: str, module_file: str, repo_path: Path) -> bool:
 
 def _imported_binding(
     module_file: str, dots: int, module: str, name: str, file_index: dict[str, str], symbol_table: SymbolTable,
-    repo_path: Path, hops: int,
+    repo_path: Path, hops: int, read: set[str],
 ) -> Node | bool:
     """What ``from <dots><module> import name`` in module_file binds."""
     source = _resolve_relative_import(module_file, dots, module or None) if dots else module
@@ -945,7 +997,7 @@ def _imported_binding(
         return node
     if f"{source}.{name}" in file_index:
         return True  # a submodule
-    return _module_binding(name, source_file, file_index, symbol_table, repo_path, hops + 1)
+    return _module_binding(name, source_file, file_index, symbol_table, repo_path, hops + 1, read)
 
 
 def _resolve_relative_import(

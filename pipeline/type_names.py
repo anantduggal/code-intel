@@ -14,7 +14,7 @@ named an ExternalModule ``click`` instead, inside click's own repository.
   edge.
 
 A class read through another file (a package's re-export) makes that file a type source of the file being resolved,
-so an incremental build re-runs these stages there when the re-export changes (``KnowledgeGraph.files_typed_by``).
+so an incremental build re-runs these stages there when the re-export changes (``KnowledgeGraph.files_reading``).
 """
 
 from __future__ import annotations

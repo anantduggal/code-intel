@@ -385,8 +385,8 @@ def _load_stored_graph(output_dir: Path, db_path: Path, manifest: BuildManifest)
         if h.hexdigest() != manifest.pickle_checksum:
             return Fallback("Pickle checksum mismatch")
     graph, symbols = KnowledgeGraph.deserialize(pickle_path)
-    if not graph.type_sources_kept:  # it cannot tell which unchanged files a changed declaration typed
-        return Fallback("The stored graph was built before type sources were kept")
+    if not graph.sources_kept:  # it cannot tell which unchanged files read a changed one
+        return Fallback("The stored graph was built before its files' sources were kept")
     # The stored rows of the base, taken before anything changes: the database in staging is a copy of exactly
     # this graph (the pickle and the DB are written from the same normalised graph), so the diff against the final
     # graph is what the database needs. About 0.3 s on Django (52k nodes, 135k edges), against ~19 s for a rewrite.
@@ -533,9 +533,10 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
     removed = set(removed_ids)
     cascade = cascade_files(graph, removed)
     cascade |= _name_cascade(changes, old_def_names, tracked_py - cascade, repo_path, log)
-    # Type-source cascade: unchanged files whose calls were typed with a declaration in a changed file they need
-    # no edge into (``make().cart.total()`` reads ``cart: Cart`` in box.py; ``pkg.Cart`` reads pkg's re-export).
-    cascade |= graph.files_typed_by(changes.paths)
+    # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
+    # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
+    # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
+    cascade |= graph.files_reading(changes.paths)
     # Reuse only when every dependent has a known Python parse. Mixed-language edits keep the old budget.
     reuse = changes.fe.is_empty and cascade <= tracked_py and all(p.endswith(".py") for p in changes.paths)
     reparse = set() if reuse else cascade
