@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 
 import pytest
 from click.testing import CliRunner
@@ -12,7 +14,7 @@ from code_intel.review.linemap import parse_unified
 from code_intel.review.model import SCHEMA
 from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
-from code_intel.review.snapshot import WORKTREE
+from code_intel.review.snapshot import WORKTREE, extract
 
 PYPROJECT = '[project]\nname = "shop"\nversion = "0.1"\n'
 
@@ -279,6 +281,34 @@ def test_review_command_json_markdown_and_fail_on(shop):
     assert "broken-call" in md.output and "`shop/orders.py:5`" in md.output
     res = runner.invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--fail-on", "error", "--no-cache"])
     assert res.exit_code == 1 and "broken-call" in res.output
+
+
+FAKE_GIT = """\
+import io, os, sys, tarfile, time
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+    info = tarfile.TarInfo("a.py")
+    info.size = 6
+    tar.addfile(info, io.BytesIO(b"x = 1\\n"))
+try:
+    os.write(1, buf.getvalue())
+    time.sleep(0.3)
+    os.write(1, bytes(10240))
+except BrokenPipeError:
+    sys.exit(141)
+"""
+
+
+def test_extract_reads_the_archive_to_its_end(tmp_path, monkeypatch):
+    # git writes another record after tar's end marker; a reader that stops at the marker breaks git's pipe.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "fake_git.py").write_text(FAKE_GIT)
+    (bin_dir / "git").write_text(f"#!/bin/sh\nexec {sys.executable} {bin_dir / 'fake_git.py'}\n")
+    (bin_dir / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    extract(tmp_path, "0" * 40, tmp_path / "out")
+    assert (tmp_path / "out" / "a.py").read_text() == "x = 1\n"
 
 
 def test_snapshot_cache_is_reused(shop, tmp_path):
