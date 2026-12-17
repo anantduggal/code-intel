@@ -170,4 +170,6 @@ def test_unseen_same_file_definition_precedes_a_definition_already_in_the_diff(g
     report = review(repo.path, "HEAD~1..HEAD", checks=())
     callees = [p.fact for p in block_layout(report) if p.fact.kind == "callee"]
     assert [f.path for f in callees] == ["shop/orders.py", "shop/api.py"]
-    assert [f.route.definition_in_diff for f in callees] == [False, True]
+    local, external = callees
+    assert local.route is not None and not local.route.definition_in_diff
+    assert external.route is not None and external.route.definition_in_diff
