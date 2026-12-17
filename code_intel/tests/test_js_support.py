@@ -124,6 +124,27 @@ def test_walker_takes_js_without_a_workspace(tmp_path: Path) -> None:
     assert test_file.is_test is True
 
 
+def test_walker_leaves_out_minified_javascript_named_like_source(tmp_path: Path) -> None:
+    """A committed bundle (`static/assets/index-<hash>.js`) and a vendored library's minified locale file are left out:
+    long lines with the whitespace taken out. A hand-written file of long SVG paths has long lines too, but a fifth of
+    it is whitespace, and stays; so does an ordinary file."""
+    body = ";".join(f"var a{i}=function(b){{return b.map(function(c){{return c+{i}}})}}" for i in range(60))
+    paths = " ".join(f"L {i}.5 {i + 1}.25 C {i} {i} {i + 2} {i + 3}" for i in range(30))
+    files = {
+        "src/cart.js": "export function addToCart(cart, item) {\n  return [...cart, item];\n}\n",
+        "src/icons.js": "".join(f'export const Icon{i} = () => <svg><path d="M 0 0 {paths} Z" /></svg>;\n' for i in range(5)),
+        "static/assets/index-Z2AbOzqN.js": f"!function(){{{body}}}();\n" * 3,
+        "vendor/select/i18n/fr.js": f"/*! Select 4.0 */\n!function(){{{body}}}();\n",
+    }
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    walked = sorted(n.file_path for n in walk_ts_repo(tmp_path, subdirs=None).iter_nodes() if str(n.kind) == "File")
+    assert walked == ["frontend/src/cart.js", "frontend/src/icons.js"]
+
+
 def test_walker_takes_a_workspace_whose_root_is_a_package(tmp_path: Path) -> None:
     site = _site(tmp_path)
     (site / "package.json").write_text('{"name": "shop"}\n', encoding="utf-8")
