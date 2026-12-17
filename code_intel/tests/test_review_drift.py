@@ -362,3 +362,19 @@ def test_an_added_method_with_a_removed_ones_name_but_new_code_is_checked(svc):
     _move_legacy(svc, "request or {}")
     [f] = _drift(svc)
     assert f.symbol == "svc/archive.py:Archived.handle:Method" and "does not do" in f.title
+
+
+def test_a_sync_method_whose_interface_siblings_are_async_is_noted(git_repo):
+    repo = git_repo("aio")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("aio/__init__.py", "")
+    impl = "\n\nclass {n}(Source):\n    async def fetch(self, key):\n        return self.cache.get(key)\n"
+    repo.write(
+        "aio/sources.py",
+        "class Source:\n    cache = {}\n\n    async def fetch(self, key):\n        raise NotImplementedError\n"
+        + "".join(impl.format(n=n) for n in ("Disk", "Net", "Memory")),
+    )
+    repo.commit("sources")
+    _append(repo, "aio/sources.py", "\n\nclass Static(Source):\n    def fetch(self, key):\n        return self.cache.get(key)\n")
+    [f] = _drift(repo)
+    assert f.symbol.endswith("Static.fetch:Method") and [x["practice"] for x in f.facts["practices"]] == ["async"]

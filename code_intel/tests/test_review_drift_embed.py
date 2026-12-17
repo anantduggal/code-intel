@@ -147,3 +147,23 @@ def test_each_text_is_embedded_once():
     neighbours.vectors(model, ["a b", "c d", "a b"])
     neighbours.vectors(model, ["a b", "e f"])
     assert calls == [2, 1]
+
+
+SEARCH = (
+    "async def {name}({q}):\n    for colour in palette_names:\n        fuzzy_score = len(colour) - len({q})\n"
+    "        if fuzzy_score > 0:\n            yield fuzzy_score, colour\n"
+)
+
+
+def test_async_is_the_callers_choice_so_embedding_neighbours_do_not_vote_on_it(git_repo):
+    repo = git_repo("palette")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("palette/__init__.py", "")
+    for mod, name, q in (("colours", "find_colours", "text"), ("fonts", "lookup_fonts", "term"), ("icons", "browse_icons", "word")):
+        repo.write(f"palette/{mod}.py", SEARCH.format(name=name, q=q))
+    repo.write("palette/maths.py", "\n\n".join(UNRELATED.format(name=f"f{i}", i=i) for i in range(30)))
+    repo.commit("palette")
+    sync = SEARCH.format(name="rank_sizes", q="needle").replace("async def", "def", 1)
+    repo.write("palette/sizes.py", sync)
+    repo.commit("sizes")
+    assert _drift(repo) == []  # three async searches read alike, but nothing says one caller awaits all four
