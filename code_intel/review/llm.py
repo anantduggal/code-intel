@@ -361,14 +361,15 @@ USE_CODE_INTEL = (
 )
 
 
-def issues_prompt(max_issues: int, facts: bool = True, design: bool = False) -> str:
+def issues_prompt(max_issues: int, facts: bool = True, design: bool = False, *, steps: bool = True) -> str:
     """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
-    in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it."""
+    in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it, unless *steps* is False (the
+    graph tools' note says the same steps)."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     text = ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **_WITH[facts], **(asked if design else _NO_DESIGN))
-    return text + USE_CODE_INTEL if facts else text
+    return text + USE_CODE_INTEL if facts and steps else text
 
 
 @dataclass
@@ -470,11 +471,14 @@ def issues_pass(
     template: str | None = None,
     description: str = "",
     log: Callable[[str], None] = lambda _m: None,
+    graph_tools: bool = False,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
     control): every draw's, each place once (the first draw's wording). ``design`` (with facts): also every draw's
     design notes. *checks*: the routed review skills (:func:`code_intel.review.skills.section`); the plain control gets
-    none. Grounding and severity come after (:mod:`code_intel.review.issues`)."""
+    none. *graph_tools*: the model has code-intel's graph as tools, and the backend's note
+    (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
+    leaves them out: one set of steps. Grounding and severity come after (:mod:`code_intel.review.issues`)."""
     from code_intel.review.design import parse_design
 
     if facts and report.context is None:
@@ -500,13 +504,13 @@ def issues_pass(
             head=report.head_sha,
             description=description,
             reach=reach if facts else "",
-        ) + (USE_CODE_INTEL if facts else "")
+        ) + (USE_CODE_INTEL if facts and not graph_tools else "")
     else:
         prompt = build_prompt(
             diff,
             context,
             reach=reach if facts else "",
-            instructions=issues_prompt(max_issues, facts, design),
+            instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools),
             depends=_depends(repo, report, diff),
             checks=checks if facts else "",
         )

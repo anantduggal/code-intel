@@ -296,7 +296,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                 name, complete = pick(backend)
             drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
                                  facts=not plain, design=design, checks=checks, template=template, description=description,
-                                 log=log)
+                                 log=log, graph_tools=tools is not None)
             if tools is not None:
                 report.stats.update(tools.stats())
     except NoBackend as exc:
