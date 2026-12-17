@@ -23,6 +23,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pipeline
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
@@ -64,6 +65,9 @@ class BuildManifest:
     # The graph holds the root repository's own TS/JS at its real paths (pipeline.ts_real_paths); an incremental
     # build that would not falls back to a full one, and one that would re-walks that TS/JS too.
     ts_at_real_paths: bool = False
+    # The GRAPH_FORMAT the graph was built in: the current one for a new manifest, None for one saved before formats
+    # were recorded. An incremental build re-does only the changed files, so a graph of another format is rebuilt.
+    graph_format: int | None = field(default_factory=lambda: pipeline.GRAPH_FORMAT)
 
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""
@@ -85,6 +89,7 @@ class BuildManifest:
         try:
             with open(path) as f:
                 data = json.load(f)
+            data.setdefault("graph_format", None)  # saved before formats were recorded: the graph may be any older shape
             # Filter to known fields for forward compatibility
             return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         except (json.JSONDecodeError, TypeError, KeyError):

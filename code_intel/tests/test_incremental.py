@@ -14,6 +14,7 @@ import pytest
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import GRAPH_FORMAT
 from pipeline.fingerprint import ChangedFileSet
 from pipeline.symbol_table import SymbolTable
 
@@ -344,6 +345,7 @@ class TestIncrementalFallbacks:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": 10,
             "edge_count": 5,
             "symbol_names": [],
@@ -389,6 +391,7 @@ class TestIncrementalFallbacks:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": 10,
             "edge_count": 0,
             "symbol_names": [],
@@ -435,6 +438,7 @@ class TestIncrementalFallbacks:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": 10,
             "edge_count": 0,
             "symbol_names": [],
@@ -477,6 +481,7 @@ class TestIncrementalFallbacks:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": 10,
             "edge_count": 0,
             "symbol_names": [],
@@ -586,6 +591,7 @@ class TestManifestWrite:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": 2,
             "edge_count": 0,
             "symbol_names": ["a:func"],
@@ -692,6 +698,7 @@ class TestCouplingStage:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": 1,
             "edge_count": 0,
             "symbol_names": [],
@@ -804,6 +811,7 @@ def _setup_incremental_env(
         "be_commit_sha": "aaa111",
         "fe_commit_sha": "ccc333",
         "build_timestamp": "2026-01-01T00:00:00Z",
+        "graph_format": GRAPH_FORMAT,
         "node_count": graph.node_count,
         "edge_count": graph.edge_count,
         "symbol_names": [],
@@ -1076,6 +1084,7 @@ class TestIncrementalCorrectness:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": original.node_count,
             "edge_count": original.edge_count,
             "symbol_names": [],
@@ -1205,6 +1214,7 @@ class TestIncrementalTextRepresentations:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": g.node_count,
             "edge_count": 0,
             "symbol_names": [],
@@ -1310,6 +1320,7 @@ class TestIncrementalTextRepresentations:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": g.node_count,
             "edge_count": 0,
             "symbol_names": [],
@@ -1425,6 +1436,7 @@ class TestIncrementalTextRepresentations:
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
             "build_timestamp": "2026-01-01T00:00:00Z",
+            "graph_format": GRAPH_FORMAT,
             "node_count": g.node_count,
             "edge_count": 0,
             "symbol_names": [],
