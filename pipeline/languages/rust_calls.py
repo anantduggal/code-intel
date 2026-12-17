@@ -1119,19 +1119,24 @@ class CallTracer:
         return {name: arg for name, arg in zip(ty.item.generics, ty.args) if arg is not None}
 
     def field(self, ty: Ty | None, name: str, depth: int = 0) -> Ty | None:
+        """The type of field ``name`` of a value of type ``ty``: a tuple's numbered element, a workspace type's field,
+        or a smart pointer's pointee's."""
         if ty is None or depth > 4:
             return None
         if ty.kind == "tuple" and name.isdigit():
             return ty.arg(int(name))
-        if ty.kind == "item":
-            text = ty.item.fields.get(name)
-            if text is not None:
-                return self.ty_text(text, Scope(ty.item.module, ty.item.generics, ty, self.subst_of(ty)))
-            if ty.item.deref is not None:
-                return self.field(self.deref_target(ty), name, depth + 1)
+        if ty.kind == "item" and ty.item is not None:
+            return self._item_field(ty, ty.item, name, depth)
         if ty.kind == "ext" and ty.last in _DEREF and ty.args:
             return self.field(ty.args[0], name, depth + 1)
         return None
+
+    def _item_field(self, ty: Ty, it, name: str, depth: int) -> Ty | None:
+        """A workspace type's field: its own, else its ``Deref`` target's."""
+        text = it.fields.get(name)
+        if text is not None:
+            return self.ty_text(text, Scope(it.module, it.generics, ty, self.subst_of(ty)))
+        return self.field(self.deref_target(ty), name, depth + 1) if it.deref is not None else None
 
     def deref_target(self, ty: Ty) -> Ty | None:
         module, text = ty.item.deref
