@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- **Always-fresh graphs.** Every build publishes a new graph revision atomically, keeps the three newest, and
+  leaves the last one current when it fails. Running servers switch to a new revision on their next request.
+  `code-intel status` reports how far the graph is behind HEAD and the commit-to-queryable times, and exits 4 when
+  the graph is behind for longer than `--max-lag` (design decision 0040).
 - **The shape of an area.** `code-intel overview TARGET` and the opt-in MCP tool `overview` describe a folder, a
   file or a community: its size, entry points, the symbols that do the work, what it depends on, what depends on
   it, and the packages it imports. Every line is counted from the graph, with no model and no network.
