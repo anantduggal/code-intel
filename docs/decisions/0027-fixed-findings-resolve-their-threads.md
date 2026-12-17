@@ -1,7 +1,7 @@
 # 0027. A fixed finding resolves its review thread; only complete checks may say "fixed"
 
-**Status:** Proposed (commit "feat(pr): resolve the review thread of a finding a later push fixed, reopen it if it
-comes back"). Extends [0025](0025-pull-request-feedback.md).
+**Status:** Accepted: resolving and reopening the threads in `4b6f3de`. Extends
+[0025](0025-pull-request-feedback.md).
 
 ## Context
 

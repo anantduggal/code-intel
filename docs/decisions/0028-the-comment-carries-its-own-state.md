@@ -1,6 +1,6 @@
 # 0028. The pull-request comment carries its own state, so each push can say what it changed
 
-**Status:** Proposed (commit "feat(pr): the sticky comment says what changed since the last report"). Extends
+**Status:** Accepted: the state block and the "since the last push" line in `932d735`. Extends
 [0025](0025-pull-request-feedback.md).
 
 ## Context
