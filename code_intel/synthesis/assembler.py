@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.db import KuzuAdapter
-from code_intel.intent.pr_enricher import _fetch_pr_details
+from code_intel.intent.pull_requests import fetch_pr_details, pr_comments, pr_file_paths
 from code_intel.intent.store import IntentStore
 from code_intel.mcp.tools.detect_changes import _get_changed_files, _map_files_to_nodes
 
@@ -167,12 +167,11 @@ def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: KuzuAdapter) -> 
     A PR ``gh`` can't show resolves to its label alone.
     """
     label = f"PR #{pr_number}"
-    pr_data = _fetch_pr_details(repo_path, pr_number)
+    pr_data = fetch_pr_details(repo_path, pr_number)
     if pr_data is None:
         return _ResolvedScope(label)
-    file_paths = _pr_file_paths(pr_data.get("files", []))
+    file_paths = pr_file_paths(pr_data)
     pr_desc = str(pr_data.get("body", "") or "")
-    pr_comments = _bodies_with_text(pr_data.get("comments", [])) + _bodies_with_text(pr_data.get("reviews", []))
     commits = _git_log_commits(repo_path, f"--grep=#{pr_number}", max_commits=20) or _title_as_commit(pr_data, pr_desc)
     return _ResolvedScope(
         label,
@@ -180,23 +179,13 @@ def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: KuzuAdapter) -> 
         symbols=_python_symbols(adapter, file_paths),
         commits=commits,
         pr_description=pr_desc,
-        pr_comments=pr_comments,
+        pr_comments=_comment_bodies(pr_data),
     )
 
 
-def _pr_file_paths(files: object) -> list[str]:
-    """The paths in ``gh pr view --json files`` output: each entry's ``path``, else its ``filename``."""
-    if not isinstance(files, list):
-        return []
-    paths = (entry.get("path", "") or entry.get("filename", "") for entry in files if isinstance(entry, dict))
-    return [str(path) for path in paths if path]
-
-
-def _bodies_with_text(items: object) -> list[str]:
-    """The bodies of ``gh pr view`` comments or reviews that hold more than whitespace."""
-    if not isinstance(items, list):
-        return []
-    bodies = (str(item.get("body", "")) for item in items if isinstance(item, dict))
+def _comment_bodies(pr_data: dict[str, object]) -> list[str]:
+    """The bodies of a PR's comments, then its reviews, that hold more than whitespace."""
+    bodies = (str(item.get("body", "")) for item in pr_comments(pr_data))
     return [body for body in bodies if body.strip()]
 
 

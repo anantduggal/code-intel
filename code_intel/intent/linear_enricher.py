@@ -24,7 +24,7 @@ import backoff
 import httpx
 
 from code_intel.intent.models import SOURCE_TYPE_LINEAR, EnrichmentResult, EnrichmentState, IntentRecord
-from code_intel.intent.pr_enricher import _build_pr_mapping
+from code_intel.intent.pull_requests import merged_pr_numbers
 from code_intel.intent.store import IntentStore
 
 logger = logging.getLogger(__name__)
@@ -474,7 +474,7 @@ def enrich_with_linear_issues(
 
     Pipeline:
     1. Load enrichment state (skip already-processed PRs unless full_enrichment)
-    2. Build PR mapping via existing pr_enricher._build_pr_mapping
+    2. Build PR mapping via pull_requests.merged_pr_numbers
     3. For each PR, run 3-tier linking to find Linear issues
     4. Create IntentRecords for matched issues
     5. Batch upsert to Pinecone
@@ -502,7 +502,7 @@ def enrich_with_linear_issues(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     state = EnrichmentState.load(output_dir)
-    mapping = _build_pr_mapping(repo_path, max_prs)  # commit sha -> PR number
+    mapping = merged_pr_numbers(repo_path, max_prs)  # commit sha -> PR number
     if not mapping:
         logger.info("No PR mapping found; skipping Linear enrichment")
         return EnrichmentResult(0, 0, 0, 0, 0)
