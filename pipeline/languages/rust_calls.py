@@ -860,22 +860,37 @@ class CallTracer:
         return None
 
     def resolve_macro(self, text: str, frame: Frame):
+        """The `macro_rules!` a macro invocation names: by its path; else in textual scope, through a `use`, from a
+        `#[macro_use]` module, or a dependency's `#[macro_export]`, in that order."""
         text = text.strip()
         if "::" in text:
             segs = tuple(s.strip() for s in text.split("::"))
             t = self.res.resolve(frame.module, segs, macro=True)
             return t[1] if t is not None and t[0] == "item" and t[1].kind == "macro" else None
+        for find in (self._macro_in_scope, self._macro_by_use, self._macro_use_mod, self._macro_of_dep):
+            found = find(text, frame)
+            if found is not None:
+                return found
+        return None
+
+    def _macro_in_scope(self, text: str, frame: Frame):
+        """Textual scope: the module, then its parents (macro_rules defined before use)."""
         m = frame.module
-        while m is not None:  # textual scope: the module, then its parents (macro_rules defined before use)
+        while m is not None:
             items = m.items.get(text + "!")
             if items:
                 return items[0]
             m = m.parent
+        return None
+
+    def _macro_by_use(self, text: str, frame: Frame):
         t = self.via_uses(text, frame, "any") or self.res.in_module(frame.module, text, set(), macro=True)
-        if t is not None and t[0] == "item" and t[1].kind == "macro":
-            return t[1]
+        return t[1] if t is not None and t[0] == "item" and t[1].kind == "macro" else None
+
+    def _macro_use_mod(self, text: str, frame: Frame):
+        """`#[macro_use] mod m;` keeps m's macros visible in the declaring module's scope."""
         for cand in self.macros_of_crate[frame.module.crate.root].get(text, []):
-            scope = cand.module  # `#[macro_use] mod m;` keeps m's macros visible in the declaring module's scope
+            scope = cand.module
             if not scope.macro_use:
                 continue
             while scope.macro_use and scope.parent is not None:
@@ -885,7 +900,11 @@ class CallTracer:
                 m = m.parent
             if m is scope:
                 return cand
-        for dep in frame.module.crate.deps.values():  # #[macro_export] of a dependency
+        return None
+
+    def _macro_of_dep(self, text: str, frame: Frame):
+        """A dependency's `#[macro_export]`."""
+        for dep in frame.module.crate.deps.values():
             lib = self.res.lib_of_package.get(dep)
             root = self.res.root_of.get(lib.root) if lib is not None else None
             if root is not None and root.items.get(text + "!"):
