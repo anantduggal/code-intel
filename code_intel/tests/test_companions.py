@@ -134,3 +134,97 @@ def test_merge_counts_as_one_change_relative_to_first_parent(shop):
     assert len(rows) == 3
     assert rows[0].paths == {"docs/orders.md"}
     assert rows[1].paths == {"src/orders.py", "data/tax table.csv"}
+
+
+def test_only_staged_hunks_and_committed_candidates_influence_identifier_matches(git_repo):
+    repo = git_repo()
+    name = "docs/tax\nrate\t✓.md"
+    repo.write(name, "calculate_rate old_price\n")
+    repo.write("distractor.py", "worktree_only\n")
+    repo.write("src/bill.py", "old_price\n")
+    repo.commit("base")
+    repo.write("src/bill.py", "calculate_rate calculate_rate\n")
+    repo.git("add", "src/bill.py")
+    repo.write("src/bill.py", "worktree_only\n")
+    repo.write(name, "unrelated\n")
+    repo.write("new.py", "calculate_rate\n")
+    before = repo.git("status", "--porcelain")
+    args = ["companions", "--repo", str(repo.path / "src"), "--identifiers"]
+    result = CliRunner().invoke(cli, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["suggestions"] == [
+        {"path": name, "identifier_matches": 2, "sources": [], "together": 0, "example": None, "same_name": []}
+    ]
+    assert "calculate_rate" not in result.output
+    assert "Shared identifiers in staged edits: 2" in CliRunner().invoke(cli, args).output
+    assert repo.git("status", "--porcelain") == before
+
+
+def test_a_promoted_fourth_choice_keeps_its_history_evidence(git_repo):
+    repo = git_repo()
+    for path in ("a", "b", "c", "d", "seed"):
+        repo.write(path, "old")
+    repo.commit("base")
+    for path in ("a", "b", "c", "d", "seed"):
+        repo.write(path, "identifier" if path == "d" else "new")
+    example = repo.commit("edit all")
+    repo.write("seed", "identifier")
+    repo.git("add", "seed")
+    args = ["companions", "--repo", str(repo.path), "--json"]
+    runner = CliRunner()
+    original = json.loads(runner.invoke(cli, args).output)["suggestions"]
+    mixed = json.loads(runner.invoke(cli, [*args, "--identifiers"]).output)["suggestions"]
+    assert [row["path"] for row in original] == ["a", "b", "c"]
+    assert [row["path"] for row in mixed] == ["a", "b", "d"]
+    assert mixed[2]["example"] == example
+    assert mixed[2]["identifier_matches"] == 1
+
+
+def test_history_third_choice_survives_agreement_and_duplicates():
+    from code_intel.companions.identifiers import combine
+
+    assert combine(["a", "b", "c"], ["d", "e", "c"]) == ["a", "b", "c"]
+    assert combine(["a", "b", "c"], ["b", "a", "d"]) == ["a", "b", "d"]
+    assert combine(["a", "b", "c"], []) == ["a", "b", "c"]
+    assert combine([], ["d", "e", "f"]) == ["d", "e", "f"]
+
+
+@pytest.mark.parametrize("options", [["src/orders.py"], ["--limit", "4"], ["--min-shared", "1"]])
+def test_identifier_mode_explains_incompatible_options(shop, options):
+    result = CliRunner().invoke(cli, ["companions", "--repo", str(shop.path), "--identifiers", *options])
+    assert result.exit_code == 2
+    assert "--identifiers requires staged edits" in result.output
+
+
+def test_identifier_scan_skips_non_text_and_oversized_blobs_and_batches_by_size(git_repo, monkeypatch):
+    from code_intel.companions import identifiers
+
+    repo = git_repo()
+    repo.write("binary", "unique_word\0")
+    repo.write("large", "unique_word " + " " * 1_000_000)
+    repo.write("aaa", "unique_word")
+    repo.write("zzz", "unique_word")
+    (repo.path / "link").symlink_to("unique_word")
+    head = repo.commit("base")
+    repo.write("new", "unique_word")
+    repo.git("add", "new")
+    monkeypatch.setattr(identifiers, "_BATCH_BYTES", 12)
+    assert identifiers.identifier_matches(repo.path, head, {"aaa", "zzz", "binary", "large", "link"}) == {"aaa": 1, "zzz": 1}
+
+
+def test_only_uncommon_words_in_visible_hunks_and_their_function_headers_count(git_repo):
+    from code_intel.companions.identifiers import identifier_matches
+
+    repo = git_repo()
+    repo.write("visible_name.py", "def function_name():\n    x = 1\n    y = 2\n")
+    repo.write("hidden", "function_name\n")
+    repo.write("other", "visible_name hidden_only tiny\n")
+    common = {f"file{i}" for i in range(33)}
+    for path in common:
+        repo.write(path, "common_word")
+    parent = repo.commit("base")
+    repo.write("visible_name.py", "def function_name():\n    x = 1\n    y = common_word + tiny\n")
+    repo.write("hidden", "hidden_only\n")
+    commit = repo.commit("two edits")
+    result = identifier_matches(repo.path, parent, common | {"hidden", "other"}, edit=(commit, ["visible_name.py"]))
+    assert result == {"hidden": 1}
