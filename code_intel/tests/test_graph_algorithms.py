@@ -108,7 +108,9 @@ def _communities(g: KnowledgeGraph) -> dict[str, tuple[str, frozenset[str]]]:
     for e in g.iter_edges():
         if e.type == EdgeType.MEMBER_OF:
             members.setdefault(e.target_id, set()).add(e.source_id)
-    return {cid: (g.get_node(cid).name, frozenset(m)) for cid, m in members.items()}
+    nodes = {cid: g.get_node(cid) for cid in members}
+    assert all(nodes.values()), "every MEMBER_OF edge ends at a stored community"
+    return {cid: (node.name, frozenset(members[cid])) for cid, node in nodes.items() if node}
 
 
 def test_adding_a_symbol_leaves_every_other_community_untouched(tmp_path) -> None:
