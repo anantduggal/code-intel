@@ -164,7 +164,9 @@ def test_lines_too_long_or_holding_nul_and_lock_files_and_binaries_are_not_searc
     assert _distinctive("total = total - total * rate_from_percent")
     assert not _distinctive("x" * (MAX_CHARS + 1)) and not _distinctive("value = compute(a)\x00 + rest_of_line")
     assert _source("shop/pricing.py") and _source("config/settings.yaml")
-    assert not any(_source(p) for p in ("package-lock.json", "go.sum", "web/pnpm-lock.yaml", "model.bin", "tests/test_x.py"))
+    assert not any(
+        _source(p) for p in ("package-lock.json", "go.sum", "web/pnpm-lock.yaml", "model.bin", "tests/test_x.py", "static/admin/forms.css")
+    )
 
 
 def test_files_that_existed_are_searched_before_new_files(shop, monkeypatch):
