@@ -158,17 +158,22 @@ class ServingGraph:
                 yield project(other), kind, None if math.isnan(confidence) else confidence
 
     def find_node(self, node_id: str):
+        """The node's row (``n.*``, as :meth:`KuzuAdapter.find_node` returns it), or None for an id the graph does not
+        have."""
         index = self.index.get(node_id)
         return self._row(index) if index is not None else None
 
     def named(self, name: str):
-        # Only legacy indexes without symbols.json need this fallback.
+        """The ids of the nodes named exactly ``name``, Files left out, sorted, at most 50. Only legacy indexes without
+        symbols.json need this fallback."""
         import pyarrow.compute as pc
 
         matches = pc.indices_nonzero(pc.equal(self.columns[_NAME], name)).to_pylist()
         return sorted(self.ids[i] for i in matches if self._row(i)[_KIND] != "File")[:50]
 
     def processes(self, ids):
+        """For each of ``ids`` that is a step of a process, the names of its processes: from the stored process-name map
+        when there is one, else from its STEP_IN_PROCESS edges."""
         if self.process_names is not None:
             return {sid: self.process_names[sid] for sid in ids if sid in self.process_names}
         result: dict[str, list[str]] = {}
@@ -178,10 +183,14 @@ class ServingGraph:
         return result
 
     def seed_info(self, sid):
+        """``(is_test, file_path, metadata)`` of a node the graph has (KeyError for any other id)."""
         row = self._row(self.index[sid])
         return row[_TEST], row[_PATH], row[_META]
 
     def calls(self, sid, *, incoming: bool, scope: ScopeType = None):
+        """The node's callers (``incoming``) or callees as ``(row, confidence)``, only those in ``scope``'s repository when
+        ``scope`` is one of SCOPE_VALUES. Edges without a confidence come first, then the rest from the highest
+        confidence down; ties by path, known lines before unknown, line, then id."""
         edges = self.incoming if incoming else self.outgoing
         matches = [
             (n, conf)
@@ -192,6 +201,9 @@ class ServingGraph:
         return matches
 
     def context_calls(self, sid, limit, scope):
+        """The context tool's call sections: ``(callers, callees, number of callers, number of callees)``, each list the
+        first ``limit`` of :meth:`calls` as entries carrying their confidence."""
+
         def select(incoming):
             rows = self.calls(sid, incoming=incoming, scope=scope)
             return [dict(_entry(n), confidence=c) for n, c in rows[:limit]], len(rows)
@@ -201,6 +213,8 @@ class ServingGraph:
         return callers, callees, n_callers, n_callees
 
     def relations(self, sid, scope):
+        """The node's outgoing edges other than CALLS, grouped by edge type, each target as an entry with its rel_type and
+        metadata; scope as in :meth:`calls`. In edge-type order, then by path, known lines before unknown, line, then id."""
         result: dict[str, list] = {}
         for n, kind, _ in sorted(self._edges(sid, self.outgoing, project=self._row), key=lambda x: (x[1], *_location(x[0]))):
             if kind != "CALLS" and (scope not in SCOPE_VALUES or n[_REPO] == scope):
@@ -210,6 +224,7 @@ class ServingGraph:
         return result
 
     def children(self, sid):
+        """The nodes that EXTEND or IMPLEMENT this one, with the edge type; in edge-type order, then by path, known lines before unknown, line, then id."""
         edges = [(n, kind) for n, kind, _ in self._edges(sid, self.incoming, {"EXTENDS", "IMPLEMENTS"}, project=self._row)]
         return [
             {"id": n[0], "name": n[1], "kind": n[2], "rel_type": kind} for n, kind in sorted(edges, key=lambda x: (x[1], *_location(x[0])))
@@ -231,10 +246,13 @@ class ServingGraph:
         return count
 
     def peers(self, community, sid, limit):
+        """The first ``limit`` members of ``community`` other than ``sid``, ordered by path, known lines before unknown, line, then id."""
         members = (n for n, _, _ in self._edges(community, self.incoming, {"MEMBER_OF"}, project=self._row) if n[0] != sid)
         return [{"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3]} for n in sorted(members, key=_location)[:limit]]
 
     def dependents(self, targets, weights):
+        """One entry per incoming edge of a type in ``weights`` into each of ``targets``, in that order. Its confidence is
+        the edge's (1.0 when it has none) times the weight of its type."""
         return [
             {
                 "id": n.id,
@@ -252,12 +270,16 @@ class ServingGraph:
         ]
 
     def defines(self, ids):
+        """``(id, kind)`` of every node that one of ``ids`` DEFINES, each of ``ids`` taken once, in order."""
+
         def identity(index: int) -> tuple[str, str]:
             return self.ids[index], self.columns[_KIND][index].as_py()
 
         return [item for sid in dict.fromkeys(ids) for item, _, _ in self._edges(sid, self.outgoing, {"DEFINES"}, project=identity)]
 
     def callees(self, seeds):
+        """``(id, name, kind, file_path, start_line, confidence)`` per CALLS edge out of each seed (each seed taken once),
+        external modules left out."""
         return [
             (*n[:5], conf)
             for sid in dict.fromkeys(seeds)
@@ -266,6 +288,7 @@ class ServingGraph:
         ]
 
     def more_callers(self, frontier, seen):
+        """True when a node in ``frontier`` has a caller that is not in ``seen``."""
         return any(
             caller not in seen
             for sid in frontier
@@ -274,7 +297,8 @@ class ServingGraph:
 
 
 def serving_graph(db: KuzuAdapter) -> ServingGraph | KuzuAdapter:
-    # Embedded users may supply a writer and mutate it between calls.
+    """A :class:`ServingGraph` over a read-only database; else ``db`` itself. Embedded users may pass a writer and change
+    it between calls, and a projection that cannot be built is logged and skipped."""
     if not isinstance(db, KuzuAdapter) or db.read_only is not True:
         return db
     try:

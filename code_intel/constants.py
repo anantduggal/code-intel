@@ -2,6 +2,8 @@ from enum import StrEnum
 
 
 class NodeKind(StrEnum):
+    """The kind of a graph node, as stored in its ``kind`` field."""
+
     FILE = "File"
     FOLDER = "Folder"
     FUNCTION = "Function"
@@ -25,6 +27,8 @@ class NodeKind(StrEnum):
 
 
 class EdgeType(StrEnum):
+    """The type of a graph edge, as stored in its ``type`` field."""
+
     CONTAINS = "CONTAINS"
     DEFINES = "DEFINES"
     IMPORTS = "IMPORTS"

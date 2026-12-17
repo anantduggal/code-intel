@@ -17,6 +17,9 @@ CONTRACT_VERSION = 1
 
 
 class Status(str, Enum):
+    """Why a tool could not answer: the ``status`` of an error reply's structured content. The values are part of the
+    reply contract (``CONTRACT_VERSION``)."""
+
     NOT_FOUND = "not_found"  # no symbol by that name or id
     AMBIGUOUS = "ambiguous_id"  # several symbols: pick one of the candidates
     NO_INDEX = "index_missing"  # the index this tool needs was not built
@@ -39,6 +42,8 @@ def ref_error(repo_path: str, ref: str | None) -> CallToolResult | None:
 
 
 def tool_error(status: Status, text: str, **data: Any) -> CallToolResult:
+    """An error reply: ``text`` as its content, ``{"status": status.value, **data}`` as its structured content, ``isError``
+    set."""
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
         structuredContent={"status": status.value, **data},
