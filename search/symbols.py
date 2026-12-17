@@ -65,7 +65,7 @@ _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|_test\.[a-z]
 
 def looks_like_test_path(file_path: str) -> bool:
     """A test file by its path alone: under a ``test``, ``tests`` or ``__tests__`` folder, named ``test_*``, or ending
-    in ``_test.<ext>``, ``.test.<ext>`` or ``.spec.<ext>`` (a lower-case extension)."""
+    in ``_test.<ext>``, ``.test.<ext>`` or ``.spec.<ext>`` (an extension of lower-case letters only). Case-sensitive."""
     return bool(_TEST_PATH.search(file_path))
 
 
@@ -105,8 +105,8 @@ def normalize_name_query(query: str) -> str:
 
 
 class SymbolIndex:
-    """Every node's entry by id, and the definitions (the kinds in ``_PIN_PRIORITY``) by lower-cased name and
-    ``Class.method`` key, for `exact`."""
+    """Every node's entry by id, and the definitions (the kinds in ``_PIN_PRIORITY``) by name and by ``Class.method``
+    key, both lower-cased, for `exact`."""
 
     def __init__(self, entries: Iterable[SymbolEntry]):
         self.entries: dict[str, SymbolEntry] = {e.id: e for e in entries}
@@ -149,8 +149,8 @@ class SymbolIndex:
 
     @classmethod
     def load(cls, path: str | Path) -> SymbolIndex:
-        """Read what `save` wrote. ValueError when the file has another format version; read and JSON errors
-        propagate."""
+        """Read what `save` wrote. ValueError when the file is not JSON or names another format version; content of
+        another shape raises what reading it hits (AttributeError, KeyError, TypeError); a read error propagates."""
         data = json.loads(Path(path).read_text())
         if data.get("format") != _FORMAT:
             raise ValueError(f"unsupported symbol index format {data.get('format')!r} in {path}")

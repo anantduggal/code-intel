@@ -245,9 +245,11 @@ class LineView:
 
     def text_at(self, m: Match) -> str | None:
         """``""`` in a comment: a comment line, or a ``//`` or unclosed ``/*`` outside strings before the match where
-        those start comments. In a string (an odd number of one unescaped quote before the match, not inside a
-        template literal's ``${...}``): the quoted literal around the match, or ``""`` when none closes on the line.
-        None otherwise: code."""
+        those start comments. In a string (the first of ``quotes``, in order, that occurs an odd number of times
+        unescaped before the match): the raw text between the nearest quotes around the match, escapes as written, or
+        ``""`` when the line has no closing quote or an escaped quote sits between the opening one and the match.
+        None otherwise: code, which includes a backtick string's ``${...}`` (after the last backtick, a ``${`` with no
+        ``}`` after it)."""
         before = m.text[: m.col]
         if _COMMENT_LINE.match(m.text) or (self.slash_comments and _comment_open(before, self.quotes)):
             return ""
@@ -357,8 +359,9 @@ class PythonView:
 
     def text_at(self, m: Match) -> str | None:
         """The value of the one-line string literal holding the match; ``""`` in a comment, a multi-line string, a
-        bytes literal or an f-string's literal text; None in code, an f-string's ``{...}`` parts included (on Python
-        3.11, the whole f-string). Lines after a tokenize error have no spans, so a match there counts as code."""
+        bytes literal or an f-string's literal text; None in code, the code in an f-string's ``{...}`` included (a
+        string or comment inside it still counts as one; on Python 3.11 the whole f-string is code). From a tokenize
+        error on there are no spans, so a match there counts as code."""
         spans = [s for s in self.text_spans.get(m.line, []) if s[0] <= m.col < s[1]]
         return spans[0][2] if spans else None
 
