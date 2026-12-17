@@ -53,7 +53,9 @@ class Checks:
 @contextmanager
 def _workspace(repo: Path) -> Iterator[Path]:
     with TemporaryDirectory(prefix="delete-") as tmp:
-        root = shutil.copytree(repo, Path(tmp) / "repo", ignore=_SKIP, symlinks=True)
+        # Resolved once, like every path checked against it: a temporary folder can sit behind a symlink (macOS's
+        # /var/folders is /private/var/folders), and an unresolved root makes every file look external.
+        root = Path(shutil.copytree(repo, Path(tmp) / "repo", ignore=_SKIP, symlinks=True)).resolve()
         # Reject external source links before editing. Installed dependencies are shared read-only inputs.
         for path in root.rglob("*"):
             if path.is_symlink() and not path.resolve().is_relative_to(root):

@@ -1,6 +1,7 @@
 """The oracle grades a real deletion, even when the detector missed the declaration."""
 
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,21 @@ def test_verdicts_depend_on_clean_build_tests_and_string_references(tmp_path: Pa
     assert path.read_text() == source
     assert not (tmp_path / "marker").exists()
     assert next(grade(tmp_path, [claims[2]], _checks(library=True))).label == "unused_export"
+
+
+def test_a_workspace_behind_a_symlinked_temp_folder_still_holds_its_own_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # macOS's temporary folder (/var/folders/...) is a symlink into /private/var: every claim there used to look
+    # external ("missing or external source"). A symlinked temp folder reproduces that on every system.
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    names = ["required", "covered", "spare"]
+    (repo / "src.ts").write_text("".join(f"export function {name}() {{}}\n" for name in names))
+    claims = [Claim("src.ts", line, name) for line, name in enumerate(names, 1)]
+    assert [row.label for row in grade(repo, claims, _checks())] == ["alive", "alive", "dead"]
 
 
 def test_failure_before_any_deletion_invalidates_the_experiment(tmp_path: Path) -> None:
