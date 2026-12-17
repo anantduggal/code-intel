@@ -47,8 +47,11 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
    repository symbol of that name, so they are not name reads. The root must be bound in the file only by plain
    `import a[.b] [as n]` statements, of modules whose top-level name is not the repository's, and never bound
    another way there. The repository's names are those its paths claim (as `pipeline/py_imports.py` matches
-   modules), those its packaging declares (`package_dir={"shop": "src"}`, the distribution name, `packages`), and
-   the root directory's name when the root is a package. A `from` import keeps its reads: `from django.conf import
+   modules) and those its packaging declares (`package_dir={"shop": "src"}`, the distribution name, `packages`,
+   Poetry, Flit and Hatch equivalents; a malformed file declares nothing and fails nothing). A repository whose root
+   is itself a package is imported by a name its paths cannot tell, so there no read is dropped. Only a module's
+   member counts as outside, at most two attributes from the name (`os.path.join`): `flask.g.store.load()` reads an
+   attribute of an object, which may be the repository's. A `from` import keeps its reads: `from django.conf import
    settings; settings.DEBUG` reads a repository setting. A read of the name of a repository function or class with a
    registering decorator (any decorator but `property`, `staticmethod`, `functools.cache` and the like) is kept too:
    `@torch.library.custom_op("ns::gelu")` makes `gelu` callable as `torch.ops.ns.gelu`. Code:

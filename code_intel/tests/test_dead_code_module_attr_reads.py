@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from code_intel.tests.graph_fixture import build_python_graph
+from pipeline.package_names import declared_import_names
 from pipeline.references import read_names_in_source
 
 TOKENIZER = (
@@ -106,8 +107,9 @@ def test_a_package_installed_under_another_name_is_the_repositorys_own(tmp_path:
     assert _meta(graph, "src/core.py:helper:Function").get("dead_status") == "alive"
 
 
-def test_a_repository_whose_root_is_a_package_is_imported_by_its_directory_name(tmp_path: Path) -> None:
-    root = tmp_path / "toolkit"
+def test_a_repository_whose_root_is_a_package_keeps_every_read(tmp_path: Path) -> None:
+    # its import name is not its directory's: checked out as toolkit-main, it is still imported as toolkit
+    root = tmp_path / "toolkit-main"
     files = {
         "__init__.py": "",
         "core.py": "def helper(x):\n    return x\n",
@@ -129,6 +131,61 @@ def test_a_registered_function_reached_through_an_outside_registry_stays_alive(t
     graph = build_python_graph(tmp_path, {"ops.py": ops, "main.py": main})
     assert _meta(graph, "ops.py:fused_gelu:Function").get("dead_status") == "alive"
     assert _meta(graph, "ops.py:join:Function").get("dead_status") == "dead"  # not registered: os.path.join is not it
+
+
+def test_packaging_names_through_constants_and_hatch_sources_are_the_repositorys(tmp_path: Path) -> None:
+    setup = "from setuptools import setup\n\nNAME = 'mypkg'\nsetup(name=NAME, package_dir={NAME: 'src'}, packages=[NAME])\n"
+    hatch = "[tool.hatch.build.targets.wheel.sources]\n'lib' = 'mytool'\n"
+    files = {
+        "a/setup.py": setup,
+        "a/src/__init__.py": "",
+        "a/src/core.py": "def helper(x):\n    return x\n",
+        "a/run_it.py": "import mypkg.core\n\nmypkg.core.helper(1)\n",
+        "b/pyproject.toml": hatch,
+        "b/lib/__init__.py": "",
+        "b/lib/core.py": "def tool_helper(x):\n    return x\n",
+        "b/run_it.py": "import mytool.core\n\nmytool.core.tool_helper(1)\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _meta(graph, "a/src/core.py:helper:Function").get("dead_status") == "alive"
+    assert _meta(graph, "b/lib/core.py:tool_helper:Function").get("dead_status") == "alive"
+
+
+def test_an_attribute_of_an_object_on_an_outside_module_may_be_the_repositorys(tmp_path: Path) -> None:
+    # flask.g.store is an object the application stored; its load_items may be a repository method. Only a module's
+    # member (os.path.join, two attributes deep) is outside
+    store = "class Store:\n    def load_items(self):\n        return []\n\n\ndef join(*parts):\n    return parts\n"
+    view = (
+        "import os\n"
+        "import flask\n\n"
+        "from shop.store import Store\n\n\n"
+        "def cart():\n"
+        "    flask.g.store = Store()\n"
+        "    return flask.g.store.load_items(), os.path.join('a')\n\n\n"
+        "cart()\n"
+    )
+    graph = build_python_graph(tmp_path, {"shop/store.py": store, "shop/view.py": view})
+    assert _meta(graph, "shop/store.py:Store.load_items:Method").get("dead_status") == "alive"
+    assert _meta(graph, "shop/store.py:join:Function").get("dead_status") == "dead"
+
+
+def test_malformed_packaging_metadata_adds_no_names_and_fails_nothing(tmp_path: Path) -> None:
+    # packaging tools ship broken pyproject.toml files as test fixtures; a FIFO or a link must not be read either
+    bad = {
+        "fixtures/a/pyproject.toml": 'project = "not-a-table"\n',
+        "fixtures/b/pyproject.toml": "[tool.poetry]\npackages = true\n",
+        "fixtures/c/pyproject.toml": '[tool.flit]\nmodule = "x"\n[tool.setuptools]\npackage-dir = ["src"]\n',
+        "fixtures/d/pyproject.toml": "[project\nname = ",
+        "fixtures/e/setup.cfg": "[metadata\nname=",
+        "fixtures/f/setup.py": "setup(name=",
+    }
+    files = {**bad, **{p.rsplit("/", 1)[0] + "/mod.py": "def f():\n    return 1\n" for p in bad}}
+    files["app.py"] = "def main():\n    return 1\n\n\nmain()\n"
+    graph = build_python_graph(tmp_path, files)
+    assert _meta(graph, "app.py:main:Function").get("dead_status") == "alive"
+    (tmp_path / "linked").mkdir()
+    (tmp_path / "linked" / "pyproject.toml").symlink_to(tmp_path / "fixtures" / "a" / "pyproject.toml")
+    assert declared_import_names(tmp_path, ["linked/mod.py", "fixtures/c/mod.py"]) == frozenset()
 
 
 def test_the_name_reads_of_a_source_are_unchanged() -> None:

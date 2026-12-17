@@ -34,6 +34,7 @@ _LAUNCHERS = frozenset({"torchrun", "deepspeed"})
 _COMMENT = re.compile(r"(?:^|\s)#.*$", re.MULTILINE)
 _SEGMENT = re.compile(r"&&|\|\||[;|`]|\$\(")
 _TOKEN = re.compile(r"[^\s\"',\[\]()]+")
+_OPTION_VALUE = re.compile(r"[\w.:,+@-]+")  # ``8``, ``localhost:29500``, ``bf16``: no ``/``, no ``$``
 
 
 def launched_modules(repo_path: Path, py_files: Iterable[str]) -> set[str]:
@@ -78,15 +79,18 @@ def _script(tokens: list[str]) -> str | None:
         name = token.rsplit("/", 1)[-1]
         if _PYTHON.fullmatch(name):
             return _python_script(tokens[i + 1 :])
-        if name in _LAUNCHERS or (name == "accelerate" and tokens[i + 1 : i + 2] == ["launch"]):
+        if name in _LAUNCHERS:
             return _launcher_script(tokens[i + 1 :])
+        if name == "accelerate" and tokens[i + 1 : i + 2] == ["launch"]:
+            return _launcher_script(tokens[i + 2 :])
     return None
 
 
 def _python_script(args: list[str]) -> str | None:
-    """``python [options] x.py``: the first argument that is not an option, if it is a script."""
+    """``python [options] x.py``: the first argument that is not an option, if it is a script. ``-m`` and ``-c``,
+    written apart or attached (``-mpytest``), run no script file."""
     for arg in args:
-        if arg in ("-m", "-c"):
+        if arg.startswith(("-m", "-c")):
             return None
         if not arg.startswith("-"):
             return arg if arg.endswith(".py") else None
@@ -94,13 +98,21 @@ def _python_script(args: list[str]) -> str | None:
 
 
 def _launcher_script(args: list[str]) -> str | None:
-    """``torchrun [options] x.py``: options may take values, so the first ``.py`` argument, unless ``-m`` comes
-    first."""
+    """``torchrun [options] x.py``: the first argument that is neither an option nor a plain option value (``8`` in
+    ``--nproc_per_node 8``), if it is a script. Arguments after it are the script's own (``--data x.py``), and
+    ``-m`` / ``--module`` / ``--no_python`` run no script file."""
+    after_option = False
     for arg in args:
-        if arg in ("-m", "--module", "--no_python"):
+        if arg in ("--module", "--no_python") or (arg.startswith("-m") and not arg.startswith("--")):
             return None
+        if arg.startswith("-"):
+            after_option = "=" not in arg
+            continue
         if arg.endswith(".py"):
             return arg
+        if not (after_option and _OPTION_VALUE.fullmatch(arg)):
+            return None
+        after_option = False
     return None
 
 

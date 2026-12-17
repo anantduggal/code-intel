@@ -305,7 +305,7 @@ ALIAS = "alias"  # the original name in ``from m import foo as bar``: a read of 
 STRING = "string"  # a name passed as a string to getattr / hasattr / setattr / delattr, or a getattr prefix
 ALL = "all"  # an ``__all__`` entry
 ANNOT = "annot"  # an identifier inside a string annotation: ``def f(x: "Order")``
-ROOTED = "rooted"  # "root attr" for an attribute read through a dotted chain: ``os.path.join`` gives "os path", "os join"
+ROOTED = "rooted"  # "root attr" for a module member read through a name: ``os.path.join`` gives "os path", "os join"
 #: ``name_reads`` keeps every kind but these, so its content is what it was before they existed.
 _NOT_NAME_READS = frozenset({CHAIN, ANNOT, ROOTED})
 #: An import is used by a read of its bound name of one of these kinds, or by a chain through it.
@@ -347,13 +347,15 @@ def _read_attribute(node: Any, store: bool) -> Iterator[Read]:
         yield from _reads(obj, store=False)
     if attr is not None and not store:
         yield Read(_text(attr), _line(attr), ATTR)
-        if (root := _chain_root(obj)) is not None:
+        if (root := _module_member_root(obj)) is not None:
             yield Read(f"{root} {_text(attr)}", _line(attr), ROOTED)
 
 
-def _chain_root(obj: Any) -> str | None:
-    """``a`` for an attribute's object ``a`` or ``a.b.c``, a dotted chain from an identifier; None for any other."""
-    while obj is not None and obj.type == "attribute":
+def _module_member_root(obj: Any) -> str | None:
+    """``a`` for an attribute's object ``a`` or ``a.b``: the attribute is then at most a module's member
+    (``os.path.join``, ``whisper.tokenizer.get_tokenizer``). Deeper (``flask.g.store.load``), it is an attribute of
+    an object, which may be the repository's; None then, and for any object that is not a dotted name."""
+    if obj is not None and obj.type == "attribute":
         obj = obj.child_by_field_name("object")
     return _text(obj) if obj is not None and obj.type == "identifier" else None
 
