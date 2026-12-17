@@ -24,27 +24,19 @@ from dataclasses import dataclass, field
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import Context, Index, qual_of
+from code_intel.review.libraries import (
+    CONTEXT_GLOBALS,
+    DEPRECATION_WARNINGS,
+    SIDE_EFFECT_CALLS,
+    TRANSACTION_METHODS,
+)
 from code_intel.review.model import Evidence, Finding
 
 _SESSION_PARAMS = frozenset({"session", "db", "conn", "connection", "cursor"})
-_DEPRECATION = frozenset({"DeprecationWarning", "PendingDeprecationWarning", "FutureWarning"})
-_FLASK_CONTEXT = frozenset({"request", "current_app", "g", "session"})
 _WEAK_COMMENT = re.compile(r"#\s*(TODO|FIXME|XXX|HACK|BUG)\b[:\s]*(.*)", re.IGNORECASE)
 _PRECONDITION = re.compile(r"[^.]*\b(must be called|caller must|callers must|must hold|requires? (?:a|an|the)\b)[^.]*\.", re.IGNORECASE)
-# (dotted call prefix, side effect): what a call does to the world outside the function
-_EFFECTS = (
-    ("requests.", "calls the network"),
-    ("httpx.", "calls the network"),
-    ("urllib.request.urlopen", "calls the network"),
-    ("subprocess.", "runs a process"),
-    ("os.remove", "changes the filesystem"),
-    ("os.unlink", "changes the filesystem"),
-    ("os.rename", "changes the filesystem"),
-    ("os.makedirs", "changes the filesystem"),
-    ("shutil.", "changes the filesystem"),
-    ("sys.exit", "exits the process"),
-)
-_TX_METHODS = {"commit": "commits a transaction", "rollback": "rolls back a transaction", "flush": "flushes a session"}
+_LINES_PER_SYMBOL = 6  # the header and five callees: callers, the stronger evidence, must stay in the prompt
+_LINE_CHARS = 320
 
 
 @dataclass(frozen=True)
@@ -194,12 +186,22 @@ def _needs(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, lines: list[
     out = ["to be awaited in a running event loop (async def)"] if isinstance(fn, ast.AsyncFunctionDef) else []
     params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
     out += [f"the caller's DB session or connection (`{p}`)" for p in params if p in _SESSION_PARAMS][:1]
-    flask = _FLASK_CONTEXT & body.names if any("from flask import" in ln for ln in lines[:80]) else set()
-    out += [f"a Flask app or request context (uses {', '.join(sorted(flask))})"] if flask else []
+    out += _context_needs(body, lines)
     doc = ast.get_docstring(fn) or ""
     m = _PRECONDITION.search(doc.replace("\n", " "))
     out += [f'"{m.group(0).strip()[:110]}" (docstring)'] if m else []
     return tuple(out)
+
+
+def _context_needs(body: _Body, lines: list[str]) -> list[str]:
+    """A context a library's globals need, when the callee's file imports them from it and the callee uses them."""
+    imports = "\n".join(lines[:120])
+    out = []
+    for module, (names, context) in CONTEXT_GLOBALS.items():
+        used = sorted(names & body.names) if f"from {module} import" in imports else []
+        if used:
+            out.append(f"{context} ({module}: uses {', '.join(used)})")
+    return out
 
 
 def _deprecated(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, off: int) -> str:
@@ -219,7 +221,7 @@ def _deprecation_warning(body: _Body, off: int) -> str:
     for call in body.calls:
         if dotted(call.func) not in ("warnings.warn", "warn"):
             continue
-        category = next((dotted(a) for a in (*call.args, *(k.value for k in call.keywords)) if dotted(a) in _DEPRECATION), "")
+        category = next((dotted(a) for a in (*call.args, *(k.value for k in call.keywords)) if dotted(a) in DEPRECATION_WARNINGS), "")
         if category:
             return f"warns {category} at line {call.lineno + off}"
     return ""
@@ -242,16 +244,17 @@ def _effects(body: _Body, off: int) -> tuple[str, ...]:
 
 
 def _effect_of(call: ast.Call) -> str:
+    """What one call does outside the function: a library call's effect, a transaction method, a file opened to write."""
     name = dotted(call.func)
-    for prefix, effect in _EFFECTS:
-        if name.startswith(prefix):
-            return effect
+    if name == "open":
+        return "writes files" if _opens_for_writing(call) else ""
+    return next((e for prefix, e in SIDE_EFFECT_CALLS.items() if name.startswith(prefix)), "") or _transaction(name, call)
+
+
+def _transaction(name: str, call: ast.Call) -> str:
+    """``x.commit()`` / ``x.rollback()`` / ``x.flush()`` with no argument: what it does to x's transaction."""
     method = name.rsplit(".", 1)[-1]
-    if method in _TX_METHODS and "." in name and call.args == [] and call.keywords == []:
-        return _TX_METHODS[method]
-    if name == "open" and _opens_for_writing(call):
-        return "writes files"
-    return ""
+    return TRANSACTION_METHODS.get(method, "") if "." in name and not call.args and not call.keywords else ""
 
 
 def _opens_for_writing(call: ast.Call) -> bool:
@@ -321,18 +324,26 @@ def _relied_on(ctx: Context, callee: Node, new: bool, path: str, line: int | Non
     return callee.file_path.endswith(".py") and (new or ctx.in_diff(path, line))
 
 
-def contract_lines(ctx: Context, sid: str, limit: int = 6) -> list[str]:
-    """The pack's lines for one changed symbol: each newly relied-on callee with a notable contract."""
-    out = []
+def contract_lines(ctx: Context, sid: str) -> list[str]:
+    """The pack's lines for one changed symbol: the newly relied-on callees whose contracts say most, at most
+    _LINES_PER_SYMBOL lines with the header, each cut at _LINE_CHARS."""
     path = ctx.hix.file_of(sid)
+    found = []
     for callee, line in new_callees(ctx, sid):
-        facts = contract_of(ctx.head.lines(callee.file_path), callee).facts()
-        if facts:
-            where = f"{callee.file_path}:{callee.start_line}"
-            out.append(f"  - `{qual_of(callee.id)}` ({where}), called at {path}:{line}: " + "; ".join(facts))
-        if len(out) >= limit:
-            break
-    return (["callees it newly relies on (their contracts):", *out]) if out else []
+        contract = contract_of(ctx.head.lines(callee.file_path), callee)
+        if contract.facts():
+            found.append((_weight(contract), callee, line, contract))
+    found.sort(key=lambda t: -t[0])
+    out = [
+        f"  - `{qual_of(callee.id)}` ({callee.file_path}:{callee.start_line}), called at {path}:{line}: " + "; ".join(contract.facts())
+        for _, callee, line, contract in found[: _LINES_PER_SYMBOL - 1]
+    ]
+    return ["callees it newly relies on (their contracts):", *(o[:_LINE_CHARS] for o in out)] if out else []
+
+
+def _weight(c: Contract) -> int:
+    """How much a contract matters to a caller: weak spots and None first, then deprecation and raises, then the rest."""
+    return 3 * (bool(c.weak) + bool(c.returns_none)) + 2 * (bool(c.deprecated) + bool(c.raises)) + len(c.needs) + len(c.effects)
 
 
 # ---------------------------------------------------------------------------
