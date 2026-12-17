@@ -1508,69 +1508,95 @@ class CallTracer:
         self.bind(pat, ty, src, frame, saved=saved)
 
     def bind(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int = 0, saved: dict | None = None) -> None:
-        t = pat.type
+        """Bind a pattern's names in ``frame`` to the parts of ``ty`` they match, by the pattern's type (`_BIND`); any
+        other pattern's names shadow outer bindings, untyped."""
         if depth > 8:
             return
-        if t == "identifier":
-            self.set(frame, _t(pat, src), ty, saved)
+        read = self._BIND.get(pat.type)
+        if read is None:
+            self._bind_untyped(pat, src, frame, saved)
+        else:
+            read(self, pat, ty, src, frame, depth, saved)
+
+    def _bind_name(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        self.set(frame, _t(pat, src), ty, saved)
+
+    def _bind_match_arm(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        kids = [c for c in pat.named_children if c != pat.child_by_field_name("condition")]
+        if kids:
+            self.bind(kids[0], ty, src, frame, depth + 1, saved)
+
+    def _bind_through(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        """`mut x`, `ref x`, `&x`: the same type."""
+        for c in pat.named_children:
+            self.bind(c, ty, src, frame, depth + 1, saved)
+
+    def _bind_tuple_struct(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        """`Some(x)`, `Ok(x)`, `Err(e)`, `Ready(x)` on a std type: its argument; `Struct(a, b)`: its fields by position."""
+        head = pat.child_by_field_name("type")
+        name = _t(head, src).rsplit("::", 1)[-1] if head is not None else ""
+        kids = [c for c in pat.named_children if c != head]
+        if ty is not None and ty.kind == "ext" and name in ("Some", "Ok", "Err", "Ready"):
+            self._bind_wrapped(kids, ty.arg(1) if name == "Err" else ty.arg(0), src, frame, depth, saved)
             return
-        if t == "match_pattern":
-            kids = [c for c in pat.named_children if c != pat.child_by_field_name("condition")]
-            if kids:
-                self.bind(kids[0], ty, src, frame, depth + 1, saved)
-            return
-        if t in ("mut_pattern", "ref_pattern", "reference_pattern"):
-            for c in pat.named_children:
-                self.bind(c, ty, src, frame, depth + 1, saved)
-            return
-        if t == "tuple_struct_pattern":
-            head = pat.child_by_field_name("type")
-            name = _t(head, src).rsplit("::", 1)[-1] if head is not None else ""
-            kids = [c for c in pat.named_children if c != head]
-            if ty is not None and ty.kind == "ext" and name in ("Some", "Ok", "Err", "Ready"):
-                inner = ty.arg(1) if name == "Err" else ty.arg(0)
-                for c in kids:
-                    self.bind(c, inner if len(kids) == 1 else None, src, frame, depth + 1, saved)
-                return
-            fields, owner = self.pattern_fields(head, ty, src, frame)
-            for i, c in enumerate(kids):
-                text = fields.get(str(i)) if fields else None
-                self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
-            return
-        if t == "tuple_pattern":
-            kids = pat.named_children
-            for i, c in enumerate(kids):
-                self.bind(c, ty.arg(i) if ty is not None and ty.kind == "tuple" else None, src, frame, depth + 1,
-                          saved)
-            return
-        if t == "captured_pattern":
-            kids = pat.named_children
-            if kids:
-                self.bind(kids[0], ty, src, frame, depth + 1, saved)
-            for c in kids[1:]:
-                self.bind(c, None, src, frame, depth + 1, saved)
-            return
-        if t == "struct_pattern":
-            head = pat.child_by_field_name("type")
-            fields, owner = self.pattern_fields(head, ty, src, frame)
-            for fp in pat.named_children:
-                if fp.type != "field_pattern":
-                    continue
-                name = fp.child_by_field_name("name")
-                sub = fp.child_by_field_name("pattern")
-                fty = self.member_ty(fields.get(_t(name, src)) if fields and name is not None else None, owner)
-                if sub is not None:
-                    self.bind(sub, fty, src, frame, depth + 1, saved)
-                elif name is not None:
-                    self.set(frame, _t(name, src), fty, saved)
-            return
-        stack = list(pat.named_children)  # anything else: its names shadow outer bindings, untyped
+        fields, owner = self.pattern_fields(head, ty, src, frame)
+        for i, c in enumerate(kids):
+            text = fields.get(str(i)) if fields else None
+            self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
+
+    def _bind_wrapped(self, kids, inner: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        """`Some(x)`: x is the wrapped type; of several sub-patterns, none is typed."""
+        for c in kids:
+            self.bind(c, inner if len(kids) == 1 else None, src, frame, depth + 1, saved)
+
+    def _bind_tuple(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        kids = pat.named_children
+        for i, c in enumerate(kids):
+            self.bind(c, ty.arg(i) if ty is not None and ty.kind == "tuple" else None, src, frame, depth + 1, saved)
+
+    def _bind_captured(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        """`x @ pattern`: x is the whole value; the pattern's names are untyped."""
+        kids = pat.named_children
+        if kids:
+            self.bind(kids[0], ty, src, frame, depth + 1, saved)
+        for c in kids[1:]:
+            self.bind(c, None, src, frame, depth + 1, saved)
+
+    def _bind_struct(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        """`S { a, b: pattern }`: each field's declared type."""
+        head = pat.child_by_field_name("type")
+        fields, owner = self.pattern_fields(head, ty, src, frame)
+        for fp in pat.named_children:
+            if fp.type != "field_pattern":
+                continue
+            name = fp.child_by_field_name("name")
+            sub = fp.child_by_field_name("pattern")
+            fty = self.member_ty(fields.get(_t(name, src)) if fields and name is not None else None, owner)
+            if sub is not None:
+                self.bind(sub, fty, src, frame, depth + 1, saved)
+            elif name is not None:
+                self.set(frame, _t(name, src), fty, saved)
+
+    def _bind_untyped(self, pat, src: bytes, frame: Frame, saved: dict | None) -> None:
+        stack = list(pat.named_children)
         while stack:
             n = stack.pop()
             if n.type == "identifier":
                 self.set(frame, _t(n, src), None, saved)
             elif n.type.endswith("_pattern") or n.type in ("or_pattern",):
                 stack.extend(n.named_children)
+
+    _BIND: ClassVar[dict[str, Callable[..., None]]] = {
+        "identifier": _bind_name,
+        "match_pattern": _bind_match_arm,
+        "mut_pattern": _bind_through,
+        "ref_pattern": _bind_through,
+        "reference_pattern": _bind_through,
+        "tuple_struct_pattern": _bind_tuple_struct,
+        "tuple_pattern": _bind_tuple,
+        "captured_pattern": _bind_captured,
+        "struct_pattern": _bind_struct,
+    }
 
     @staticmethod
     def set(frame: Frame, name: str, ty, saved: dict | None) -> None:
