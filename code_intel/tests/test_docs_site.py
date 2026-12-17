@@ -5,8 +5,10 @@ command and tool, and no number is typed by hand."""
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import shlex
+import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -563,6 +565,53 @@ def test_the_index_table_replaces_the_note_for_github_readers() -> None:
     built = hooks.fill_index(index, hooks.records(DOCS))
     assert hooks.TABLE_START not in built and "numbered files in this folder" not in built
     assert built.count("| [0") == len(DECISIONS)
+
+
+def _commit(repo: Path, files: dict[str, str]) -> str:
+    """Write ``files`` in ``repo`` and commit them as the generator's fixed author; the new commit's short sha."""
+    for rel, text in files.items():
+        (repo / rel).write_text(text, encoding="utf-8")
+    env = {**os.environ, **_docs_gen()._FIXED_AUTHOR}
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env=env)
+    subprocess.run(["git", "commit", "-q", "-m", "record"], cwd=repo, check=True, env=env)
+    return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=repo, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def test_accepted_in_names_the_commit_that_made_each_record_accepted(tmp_path: Path) -> None:
+    hooks = _docs_hooks()
+    a, b = "docs/decisions/0001-a.md", "docs/decisions/0002-b.md"
+    repo = _committed_repo(tmp_path / "repo", {a: "# 0001. A\n\n**Status:** Proposed.\n"})
+    made_accepted = _commit(repo, {a: "# 0001. A\n\n**Status:** Accepted.\n"})
+    born_accepted = _commit(repo, {b: "# 0002. B\n\n**Status:** Accepted.\n"})
+    _commit(repo, {a: "# 0001. A\n\n**Status:** Accepted. Extends [0002](0002-b.md).\n"})  # a later edit
+    assert hooks.accepted_in(str(repo / "docs")) == {"0001-a.md": made_accepted, "0002-b.md": born_accepted}
+
+
+def test_accepted_in_names_nothing_without_the_whole_history(tmp_path: Path) -> None:
+    """A shallow clone holds one commit, in which every record would seem to arrive."""
+    hooks = _docs_hooks()
+    repo = _committed_repo(tmp_path / "repo", {"docs/decisions/0001-a.md": "# 0001. A\n\n**Status:** Accepted.\n"})
+    _commit(repo, {"docs/decisions/0002-b.md": "# 0002. B\n\n**Status:** Accepted.\n"})
+    shallow = tmp_path / "shallow"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{repo}", str(shallow)], check=True)
+    assert hooks.accepted_in(str(shallow / "docs")) == {}
+
+
+def test_an_accepted_record_shows_its_commit_unless_its_status_names_one() -> None:
+    hooks = _docs_hooks()
+    accepted = {"0001-a.md": "abc1234", "0002-b.md": "abc1234", "0003-c.md": "abc1234"}
+    bare = hooks.Record("0001", "0001-a.md", "A", "Accepted.")
+    page = hooks.with_accepted_in("# 0001. A\n\n**Status:** Accepted.\n\n## Context\n", bare, accepted, "https://x.test/r")
+    assert "**Status:** Accepted.\n\n**Accepted in:** [`abc1234`](https://x.test/r/commit/abc1234)\n\n## Context" in page
+    named = hooks.Record("0002", "0002-b.md", "B", "Accepted (`0f78b5e`).")
+    proposed = hooks.Record("0003", "0003-c.md", "C", "Proposed.")
+    for record in (named, proposed):
+        text = f"# {record.number}. {record.title}\n\n**Status:** {record.status}\n"
+        assert hooks.with_accepted_in(text, record, accepted) == text, record.name
+    table = hooks.index_table([bare, named, proposed], accepted)
+    assert "| Accepted in |" in table and table.count("`abc1234`") == 2  # the proposed record has none
+    assert "Accepted in" not in hooks.index_table([bare], {})  # no history: no column
 
 
 def test_there_are_decision_records() -> None:
