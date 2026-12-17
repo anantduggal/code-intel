@@ -21,9 +21,10 @@ import textwrap
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from code_intel.constants import EdgeType
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
-from code_intel.review.checks import Context, qual_of
+from code_intel.review.checks import Context, Index, qual_of
+from code_intel.review.model import Evidence, Finding
 
 _SESSION_PARAMS = frozenset({"session", "db", "conn", "connection", "cursor"})
 _DEPRECATION = frozenset({"DeprecationWarning", "PendingDeprecationWarning", "FutureWarning"})
@@ -52,6 +53,7 @@ class Contract:
 
     callee: str  # graph id
     returns_none: str = ""  # "returns None at L (and a value elsewhere)" / "annotated Optional"
+    none_line: int = 0  # the callee's line that returns None (0: only its annotation admits None)
     raises: tuple[str, ...] = ()  # exception names it raises itself
     needs: tuple[str, ...] = ()  # what a caller must provide or be inside
     deprecated: str = ""
@@ -141,6 +143,7 @@ def contract_of(lines: list[str], node: Node) -> Contract:
     return Contract(
         node.id,
         returns_none=_returns_none(fn, body, off),
+        none_line=_none_line(body, off),
         raises=_raises(body),
         needs=_needs(fn, body, lines),
         deprecated=_deprecated(fn, body, off),
@@ -160,6 +163,11 @@ def _returns_none(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, off: 
         return f"returns None at line {none[0].lineno + off} (and a value elsewhere)"
     note = ast.unparse(fn.returns) if fn.returns is not None else ""
     return f"annotated `-> {note}`" if valued and _admits_none(note) else ""
+
+
+def _none_line(body: _Body, off: int) -> int:
+    none, valued = _split_returns(body)
+    return none[0].lineno + off if none and valued else 0
 
 
 def _split_returns(body: _Body) -> tuple[list[ast.Return], list[ast.Return]]:
@@ -299,7 +307,7 @@ def new_callees(ctx: Context, sid: str) -> Iterator[tuple[Node, int | None]]:
             yield callee, _call_line(e)
 
 
-def _calls(ix, sid: str) -> list:
+def _calls(ix: Index, sid: str) -> list:
     """The CALLS edges out of *sid* to other symbols."""
     return [e for e in ix.outgoing.get(sid, []) if e.type == EdgeType.CALLS and e.target_id != sid]
 
@@ -325,3 +333,128 @@ def contract_lines(ctx: Context, sid: str, limit: int = 6) -> list[str]:
         if len(out) >= limit:
             break
     return (["callees it newly relies on (their contracts):", *out]) if out else []
+
+
+# ---------------------------------------------------------------------------
+# A contract the change breaks: a result that may be None, used unchecked
+# ---------------------------------------------------------------------------
+
+_GUARDS = (ast.If, ast.While, ast.Assert, ast.IfExp, ast.BoolOp, ast.Compare, ast.match_case)
+
+
+def check_unchecked_none(ctx: Context) -> list[Finding]:
+    """A changed function newly calls a function that returns None on some paths, and a line the change added uses
+    the result (``x.attr`` / ``x[...]``) with no check of it between the call and the use."""
+    out: list[Finding] = []
+    contracts: dict[str, Contract] = {}
+    for sid in sorted(ctx.added_ids | ctx.modified_ids):
+        caller = ctx.hix.symbols.get(sid)
+        if caller is None or caller.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or ctx.hix.is_test(caller):
+            continue
+        for callee, line in new_callees(ctx, sid):
+            if callee.id not in contracts:
+                contracts[callee.id] = contract_of(ctx.head.lines(callee.file_path), callee)
+            found = _unchecked_use(ctx, caller, callee.name, line) if contracts[callee.id].none_line else None
+            if found is not None:
+                out.append(_none_finding(ctx, caller, callee, contracts[callee.id], line, found))
+    return out
+
+
+def _unchecked_use(ctx: Context, caller: Node, name: str, call_line: int | None) -> tuple[int, str] | None:
+    """(line, what) of the first use of the call's result on an added line with no None check before it."""
+    parsed = parse_function(ctx.head.lines(caller.file_path), caller) if call_line else None
+    if parsed is None or not call_line:
+        return None
+    fn, off = parsed
+    parents = {child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)}
+    for call in _calls_at(fn, off, call_line, name):
+        found = _use_of(ctx, caller.file_path, fn, off, call_line, name, parents.get(call))
+        if found is not None:
+            return found
+    return None
+
+
+def _calls_at(fn: ast.AST, off: int, line: int, name: str) -> list[ast.Call]:
+    """The calls of *name* on one line of the function."""
+    return [n for n in ast.walk(fn) if isinstance(n, ast.Call) and n.lineno + off == line and dotted(n.func).rsplit(".", 1)[-1] == name]
+
+
+def _use_of(ctx: Context, path: str, fn: ast.AST, off: int, call_line: int, name: str, holder: ast.AST | None) -> tuple[int, str] | None:
+    """Where the result of one call is used unchecked on an added line: the call itself (``f().x``), or the name it
+    is assigned to."""
+    if isinstance(holder, ast.Attribute | ast.Subscript):
+        return (call_line, f"`{name}(...)` is used directly") if ctx.in_diff(path, call_line) else None
+    var = _assigned_name(holder)
+    use = _first_use(fn, var, off, call_line) if var else 0
+    if not use or not ctx.in_diff(path, use) or _guarded(fn, var, off, call_line, use):
+        return None
+    return use, f"`{var}` is used"
+
+
+def _assigned_name(holder: ast.AST | None) -> str:
+    """The plain name a call's result is assigned to (``x = f()``), else ""."""
+    target = (
+        holder.targets[0]
+        if isinstance(holder, ast.Assign) and len(holder.targets) == 1
+        else (holder.target if isinstance(holder, ast.AnnAssign) else None)
+    )
+    return target.id if isinstance(target, ast.Name) else ""
+
+
+def _first_use(fn: ast.AST, var: str, off: int, after: int) -> int:
+    """The first line past *after* that reads ``var.attr`` or ``var[...]``; 0 when none does."""
+    lines = [
+        n.lineno + off
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Attribute | ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == var and n.lineno + off > after
+    ]
+    return min(lines, default=0)
+
+
+def _guarded(fn: ast.AST, var: str, off: int, start: int, end: int) -> bool:
+    """Whether a condition, assertion or ``or`` between the call and the use reads *var* (a None check)."""
+    for node in ast.walk(fn):
+        if isinstance(node, _GUARDS) and start <= getattr(node, "lineno", 0) + off <= end:
+            test = getattr(node, "test", node)
+            if any(isinstance(n, ast.Name) and n.id == var for n in ast.walk(test)):
+                return True
+    return False
+
+
+def _none_finding(ctx: Context, caller: Node, callee: Node, contract: Contract, call_line: int | None, found: tuple[int, str]) -> Finding:
+    line, what = found
+    return Finding(
+        rule="unchecked-none",
+        severity="warning",
+        confidence=0.75,
+        title=f"`{qual_of(callee.id)}` can return None, and {what} unchecked at line {line}",
+        message=(
+            f"`{qual_of(caller.id)}` newly calls `{qual_of(callee.id)}`, which {contract.returns_none}; "
+            f"{what} at line {line} with no check for None in between."
+        ),
+        path=caller.file_path,
+        line=line,
+        side="RIGHT",
+        symbol=caller.id,
+        evidence=[
+            Evidence(
+                callee.file_path,
+                contract.none_line,
+                "returns None here",
+                ctx.head.line(callee.file_path, contract.none_line).strip(),
+                "RIGHT",
+                "callee contract (ast)",
+            ),
+            Evidence(
+                caller.file_path,
+                call_line,
+                "the call",
+                ctx.head.line(caller.file_path, call_line).strip(),
+                "RIGHT",
+                "CALLS edge new at HEAD",
+                ctx.in_diff(caller.file_path, call_line),
+            ),
+        ],
+        facts={"callee": callee.id, "none_line": contract.none_line},
+        suggestion="Check the result for None before using it, or make the callee raise instead of returning None.",
+    )

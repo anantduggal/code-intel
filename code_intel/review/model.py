@@ -26,6 +26,7 @@ RULES: dict[str, str] = {
     "field-contract": "a data-model field (dataclass, pydantic, attrs, TypedDict, NamedTuple, Enum) was removed, "
                       "renamed or retyped and code in other files still uses it",
     "new-dead-code": "new or changed code that nothing reaches",
+    "unchecked-none": "a function the change newly calls can return None, and the change uses its result unchecked",
     "description-contradiction": "a claim of the description (no behaviour change, non-breaking, docs/tests only, "
                                  "does not change X) that the diff and the graph contradict",
     "description-unclaimed-change": "a change with callers outside the diff, public reach or hub fan-in that the "
