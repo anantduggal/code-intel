@@ -10,6 +10,7 @@ Only the whole repository can tell a re-export from an unused import: ruff F401 
 from __future__ import annotations
 
 import functools
+import math
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
@@ -35,6 +36,7 @@ _KEPT = frozenset({TRY, NOQA, SHADOWED, CLASS_ATTR})
 _CATCHES_IMPORT_ERROR = re.compile(r"\b(ImportError|ModuleNotFoundError|Exception|BaseException)\b")
 _NOQA_F401 = re.compile(r"#\s*noqa(?!\s*:)|#\s*noqa\s*:[^#]*\bF401\b", re.IGNORECASE)
 _EVIDENCE = "`{bound}` is never read in this file, and no module imports it from here"
+_COVERED_EVIDENCE = "`import {cover}` binds `{bound}` too, before any read of it, so this import adds nothing"
 
 
 class UnreadImport(NamedTuple):
@@ -44,11 +46,16 @@ class UnreadImport(NamedTuple):
     line: int  # the line of that name
     bound: str  # the name it binds: ``os``, ``Path``, ``np`` for ``import numpy as np``
     flags: str  # comma-joined subset of TRY, TYPE_CHECKING, NESTED, CLASS_ATTR, NOQA, SHADOWED
+    covered_by: str = ""  # a plain ``import a`` made redundant: the ``a.x`` of the ``import a.x`` that binds ``a`` too
 
     @property
     def flag_set(self) -> frozenset[str]:
         """The flags as a set: ``flags`` is stored comma-joined, so the record stays a flat row."""
         return frozenset(self.flags.split(",")) if self.flags else frozenset()
+
+    def row(self) -> list[Any]:
+        """The stored row: four fields, and the fifth only when set, so rows without it read as before."""
+        return list(self) if self.covered_by else list(self[:4])
 
 
 class DeadImport(NamedTuple):
@@ -72,6 +79,7 @@ class _Binding:
     plain: bool  # `import a` / `import a.b`, no alias
     scope: tuple[int, int] | None  # line span of the innermost enclosing function; None at module or class level
     statement_line: int  # the first line of its statement: a noqa there covers a parenthesised multi-line import
+    block: tuple[int, int]  # byte span of the block holding its statement: statements in one block run together
 
     @property
     def is_submodule(self) -> bool:
@@ -94,8 +102,10 @@ def unread_imports(tree: Any, uses: Mapping[str, list[int]], source: bytes = b""
     ``a`` and every read of ``a`` there goes through one of those submodules, each needs its own ``a.x`` chain:
     ``import urllib.parse`` is unread when only ``urllib.request.urlopen`` is. When ``a`` is read any other way
     (``logging.getLogger()`` beside ``import logging.handlers`` and ``import logging.config``), deleting all of them
-    would unbind ``a``, so none is listed. An explicit re-export (``import x as x``, ``from m import y as y``), ``*``
-    and ``__future__`` imports are never listed.
+    would unbind ``a``, so none is listed. A plain ``import a`` is listed, with ``covered_by``, when an ``import a.x``
+    in the same block binds ``a`` before any read of it and is not listed itself (``import torch`` beside ``import
+    torch.nn``). An explicit re-export (``import x as x``, ``from m import y as y``), ``*`` and ``__future__`` imports
+    are never listed.
     """
     bindings = [b for stmt in _import_statements(tree) for b in _bindings(stmt)]
     scopes = _Scopes(bindings, uses)
@@ -111,7 +121,27 @@ def unread_imports(tree: Any, uses: Mapping[str, list[int]], source: bytes = b""
         reached = scopes.reached(b.bound, b.scope)
         flags = [*b.flags, *_found_flags(b, reached, uses, lines)]
         out.append(UnreadImport(b.symbol, b.line, b.bound, ",".join(flags)))
+    out += _covered(bindings, scopes, out, lines)
     return sorted(out, key=lambda u: (u.line, u.symbol))
+
+
+def _covered(bindings: list[_Binding], scopes: _Scopes, listed: list[UnreadImport], lines: list[bytes]) -> list[UnreadImport]:
+    """Plain ``import a`` statements that another import in the same block makes redundant (see unread_imports)."""
+    gone = {(u.symbol, u.line) for u in listed}
+    kept = [b for b in bindings if (b.symbol, b.line) not in gone]
+    out: list[UnreadImport] = []
+    for b in kept:
+        if b.plain and not b.is_submodule and (cover := _cover(b, kept, scopes)) is not None:
+            flags = [*b.flags, *_found_flags(b, True, {}, lines)]
+            out.append(UnreadImport(b.symbol, b.line, b.bound, ",".join(flags), cover.symbol))
+    return out
+
+
+def _cover(b: _Binding, kept: list[_Binding], scopes: _Scopes) -> _Binding | None:
+    """A kept ``import a.x`` in *b*'s block that binds ``a`` before the first read of ``a`` there. Another block
+    (an ``if``, a ``try``, a function) may not run, and a read before it needs *b*."""
+    first = scopes.first_read(b.bound, b.scope)
+    return next((c for c in kept if c.is_submodule and c.bound == b.bound and c.block == b.block and c.line < first), None)
 
 
 def _still_needed(b: _Binding, scopes: _Scopes, siblings: set[str]) -> bool:
@@ -156,6 +186,11 @@ class _Scopes:
             return False
         return self._lines(root, scope) <= set().union(*(self._lines(k, scope) for k in chains))
 
+    def first_read(self, root: str, scope: tuple[int, int] | None) -> float:
+        """The first line that reads *root*, bare or through a chain, where it resolves to the import made in *scope*."""
+        keys = [k for k in self._uses if k == root or k.startswith(f"{root}.")]
+        return min((line for k in keys for line in self._lines(k, scope)), default=math.inf)
+
     def _lines(self, name: str, scope: tuple[int, int] | None) -> set[int]:
         """The lines that use *name* where its first part resolves to the import made in *scope*."""
         key = name.split(".", 1)[0]
@@ -185,12 +220,13 @@ def _bindings(stmt: Any) -> Iterator[_Binding]:
     scope = (_line(func), func.end_point[0] + 1) if func is not None else None
     outer = _declared_outer(func) if func is not None else set()
     plain = stmt.type == "import_statement"
+    block = (stmt.parent.start_byte, stmt.parent.end_byte) if stmt.parent is not None else (0, 0)
     for c in stmt.named_children if plain else stmt.children_by_field_name("name"):
         if (named := _imported_name(c, plain)) is None:
             continue
         symbol, line, bound, unaliased = named
         # `global np` / `nonlocal np` in the function: the import binds the outer name, which other scopes read
-        yield _Binding(symbol, line, bound, flags, unaliased, None if bound in outer else scope, _line(stmt))
+        yield _Binding(symbol, line, bound, flags, unaliased, None if bound in outer else scope, _line(stmt), block)
 
 
 def _imported_name(c: Any, plain: bool) -> tuple[str, int, str, bool] | None:
@@ -322,6 +358,8 @@ def _unread_by_file(files: Mapping[str, Node]) -> dict[str, list[UnreadImport]]:
 
 
 def _dead(u: UnreadImport) -> DeadImport:
+    if u.covered_by:
+        return DeadImport(u.symbol, u.line, u.bound, _COVERED_EVIDENCE.format(cover=u.covered_by, bound=u.bound))
     return DeadImport(u.symbol, u.line, u.bound, _EVIDENCE.format(bound=u.bound))
 
 

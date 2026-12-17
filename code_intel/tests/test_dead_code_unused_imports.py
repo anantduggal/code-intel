@@ -124,6 +124,36 @@ def test_each_dotted_import_needs_its_own_attribute_path(tmp_path: Path) -> None
     assert _dead_imports(graph, "shop/fetch.py") == {"urllib.parse": 1}
 
 
+def test_a_plain_import_that_a_submodule_import_beside_it_binds_is_redundant(tmp_path: Path) -> None:
+    # `import torch.nn` binds `torch` too, so deleting `import torch` changes nothing; the evidence names the import
+    # that binds it. Each other case keeps the plain import: a read before the submodule import, a submodule import
+    # in another block (it may not run), one bound under an alias, and one that is unread itself
+    train = "import torch\nimport torch.nn\n\n\ndef build():\n    return torch.load('m'), torch.nn.Linear(1, 1)\n"
+    early = "import torch\nDEVICE = torch.device('cpu')\nimport torch.nn\n\nLAYER = torch.nn.Linear\n"
+    probe = (
+        "import torch\n"
+        "try:\n"
+        "    import torch.nn\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "def build():\n"
+        "    return torch.load('m'), torch.nn.Linear\n"
+    )
+    alias = "import torch\nimport torch.nn as nn\n\n\ndef build():\n    return torch.load('m'), nn.Linear\n"
+    unread = "import torch\nimport torch.nn\n\n\ndef build():\n    return torch.load('m')\n"
+    files = {"m/train.py": train, "m/early.py": early, "m/probe.py": probe, "m/alias.py": alias, "m/unread.py": unread}
+    graph = build_python_graph(tmp_path, files)
+    assert _dead_imports(graph, "m/train.py") == {"torch": 1}
+    node = next(n for n in graph.iter_nodes() if n.kind == "File" and n.file_path == "m/train.py")
+    assert "`import torch.nn` binds `torch` too" in str((node.metadata or {})["dead_imports"])
+    assert _dead_imports(graph, "m/early.py") == {}
+    assert _dead_imports(graph, "m/probe.py") == {}
+    assert _dead_imports(graph, "m/alias.py") == {}
+    assert _dead_imports(graph, "m/unread.py") == {"torch.nn": 2}  # the submodule goes, the plain import stays
+
+
 def test_dotted_imports_stay_when_their_root_module_is_read_itself(tmp_path: Path) -> None:
     # logging.getLogger() needs `logging` bound: deleting both submodule imports would unbind it (ruff agrees)
     source = (
