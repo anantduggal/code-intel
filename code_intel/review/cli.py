@@ -322,7 +322,8 @@ def _emit_verify(report: Report, findings: str, fmt: str, out_path: Path | None,
         click.echo(json.dumps(result, indent=2))
         return
     n = result["counts"]
-    checked = f" ({n['rejected']} rejected by the other family, {n['unverified']} unverified)" if "rejected" in n else ""
+    checked = (f" ({n['rejected']} disputed by the other family and ranked last, {n['pre_existing']} already there, "
+               f"{n['unverified']} unverified)" if "rejected" in n else "")
     click.echo(f"Verified {n['findings']} finding(s): {n['kept']} kept, {n['dropped']} dropped{checked}.")
     for verdict in ("kept", "dropped"):
         for f in result[verdict]:
