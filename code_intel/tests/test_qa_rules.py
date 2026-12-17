@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-from code_intel.qa.rules import RULE, check_rule_requirements, requirements, rule_files
+import json
+
+from click.testing import CliRunner
+
+from code_intel.qa.rules import RULE, RuleFile, check_rule_requirements, requirements, rule_files
 from code_intel.review.checks import ALL_CHECKS
+from code_intel.review.cli import review_command
 from code_intel.review.engine import review
 from code_intel.review.snapshot import SnapshotBuilder
 
@@ -98,12 +103,6 @@ def test_rule_files_a_source_archive_leaves_out_still_count(git_repo):
 
 
 def test_review_rules_flag_adds_the_note_and_is_off_by_default(git_repo):
-    import json
-
-    from click.testing import CliRunner
-
-    from code_intel.review.cli import review_command
-
     repo = _repo(git_repo, {".github/pull_request_template.md": TEMPLATE})
     repo.write("lib/geometry.py", LIB.replace("w * h", "h * w"))
     repo.commit("edit")
@@ -119,8 +118,6 @@ def test_review_rules_flag_adds_the_note_and_is_off_by_default(git_repo):
 
 
 def test_a_requirement_wrapped_over_lines_is_quoted_whole():
-    from code_intel.qa.rules import RuleFile
-
     text = "- Add tests that demonstrate the correct behavior of the change. Tests\n  should fail without the change.\n- Next item.\n"
     [r] = requirements([RuleFile("t.md", "0" * 64, text)])
     assert r.sentence == "Add tests that demonstrate the correct behavior of the change. Tests should fail without the change."
