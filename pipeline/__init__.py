@@ -3,5 +3,6 @@
 # The shape of the graph a build writes. Bump it whenever the same source would now give different nodes or edges
 # (a new node kind, a new tier, symbols extracted that were not before): it is part of the build's inputs digest, so
 # a no-op `build --incremental` never keeps a graph of the old shape. 2: nested defs are nodes, defs under
-# module-level blocks are extracted, override_dispatch edges (2026-12-16).
-GRAPH_FORMAT = 2
+# module-level blocks are extracted, override_dispatch edges (2026-12-16). 3: receivers typed through chains,
+# re-exports, aliases, guards and unions (2026-12-17).
+GRAPH_FORMAT = 3
