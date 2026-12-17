@@ -872,6 +872,23 @@ def _holds_statements(node_type: str) -> bool:
         node_type != "expression_statement" and node_type.endswith(("_statement", "_clause", "_definition")))
 
 
+def _unpacked_bindings(target: Any, value: Any | None) -> list[tuple[Any, tuple[str, str] | None]]:
+    """Each name ``a, b = value`` binds, with its hint: item i of the ``tuple[...]`` a call returns (``call_item``)
+    or a name, ``self.<attr>`` or chain is declared (``item``). A name nested deeper in the target is unknown."""
+    value = _unparenthesized(value)
+    called = _declared_call_hint(value) if value is not None else None
+    source = None if called is not None or value is None else _iterable_hint(value)
+    out: list[tuple[Any, tuple[str, str] | None]] = []
+    for i, item in enumerate(target.named_children):
+        if item.type != "identifier":
+            out.extend(_unknown_names(item))
+        elif called is not None:
+            out.append((item, ("call_item", f"{i}|{called[0]}|{called[1]}")))
+        else:
+            out.append((item, ("item", f"{i}|{_pack(source)}") if source is not None else None))
+    return out
+
+
 def _loop_bindings(loop: Any) -> list[tuple[Any, tuple[str, str] | None]]:
     """Each name a ``for`` target binds (a statement's or a comprehension clause's) with its hint, None if unknown:
     ``for x in it`` -> an element of ``it``; ``for i, x in enumerate(it)`` -> x is one; ``for a, b in zip(xs, ys)``
@@ -1187,14 +1204,8 @@ def _collect_receiver_hints(
                     else:  # every value it may take (``a if c else b``, ``a or b``) must agree on a class
                         for value in _value_alternatives(right):
                             note(left, value_hint(value))
-                elif (left is not None and left.type in ("pattern_list", "tuple_pattern")
-                        and (inner := call_hint(right)) is not None):
-                    # ``a, b = f()``: element i of f's ``tuple[...]`` return type
-                    for i, item in enumerate(left.named_children):
-                        if item.type == "identifier":
-                            note(item, ("call_item", f"{i}|{inner[0]}|{inner[1]}"))
-                        else:
-                            unknown_targets(item)
+                elif left is not None and left.type in ("pattern_list", "tuple_pattern"):
+                    note_each(_unpacked_bindings(left, right))
                 else:
                     unknown_targets(left)
             elif t == "for_statement":
@@ -1255,6 +1266,10 @@ def _collect_receiver_hints(
         if how in ("elem", "applied"):
             inner = deref_iterable(_unpack(text), depth)
             return (how, _pack(inner)) if inner is not None else None
+        if how == "item":  # ``a, b = t``: ``t`` typed here
+            index, packed = text.split("|", 1)
+            inner = deref_iterable(_unpack(packed), depth)
+            return (how, f"{index}|{_pack(inner)}") if inner is not None else None
         if how in _CHAIN_HOWS:  # ``x = cart.first``: type ``cart`` here, where x is bound
             return bind_chain(hint, depth)
         return hint
@@ -1718,6 +1733,16 @@ class _ClassResolver:
         item = _element_type(ann) if ann else None
         return self.class_ref(item, where) if item else None
 
+    def _item_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """``a, b = t``: item ``index`` of ``t``'s declared ``tuple[...]`` (an annotation, an attribute's, a return's)."""
+        index, packed = hint[1].split("|", 1)
+        ann, where = self._declared_text(_unpack(packed), file_path, ctx_class, scope, depth)
+        item = _tuple_item(ann, int(index)) if ann else None
+        return self.class_ref(item, where) if item else None
+
     def _call_item_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
@@ -2035,6 +2060,7 @@ class _ClassResolver:
         "not_instance": _not_instance_rule,
         "one_of": _one_of_rule,
         "elem": _elem_rule,
+        "item": _item_rule,
         "applied": _applied_rule,
         "call_item": _call_item_rule,
     }
