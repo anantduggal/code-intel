@@ -1,5 +1,6 @@
-"""The docs stay true to the code: every command and flag they show exists, every link resolves, every nav page
-exists or is generated, the reference generator covers every command and tool, and no number is typed by hand."""
+"""The docs stay true to the code: every command and flag they show exists, every `.code-intel.toml` example loads
+without a warning, every link resolves, every nav page exists or is generated, the reference generator covers every
+command and tool, and no number is typed by hand."""
 
 from __future__ import annotations
 
@@ -7,12 +8,14 @@ import importlib.util
 import os
 import re
 import shlex
+import tomllib
 from pathlib import Path
 
 import click
 import pytest
 
 from code_intel.cli import cli
+from code_intel.repo_config import ConfigError, parse_config
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
@@ -92,6 +95,36 @@ def test_every_command_and_flag_in_the_docs_exists(page: Path) -> None:
             if why:
                 problems.append(f"{line!r}: {why}")
     assert not problems, f"{page.relative_to(ROOT)} shows commands the CLI does not have:\n" + "\n".join(problems)
+
+
+# A pyproject.toml snippet names its own tables; every other ```toml block in the docs is a .code-intel.toml.
+PYPROJECT_TABLE = re.compile(r"^\[(?:tool\.|project\b|build-system\b)", re.MULTILINE)
+
+
+def _config_problems(text: str) -> list[str]:
+    """What the real loader says about each `.code-intel.toml` example in *text*: its warnings and errors."""
+    problems: list[str] = []
+    for block in re.findall(r"```toml\n(.*?)```", text, re.DOTALL):
+        if PYPROJECT_TABLE.search(block):
+            continue
+        try:
+            problems += parse_config(tomllib.loads(block), ROOT, ROOT).warnings
+        except (tomllib.TOMLDecodeError, ConfigError) as exc:
+            problems.append(str(exc))
+    return problems
+
+
+@pytest.mark.parametrize("page", _hand_written(), ids=lambda p: str(p.relative_to(ROOT)))
+def test_every_config_example_in_the_docs_loads_without_a_warning(page: Path) -> None:
+    """The loader only warns about a key it does not know and then ignores it, so a misspelt key in an example would
+    be copied into users' configs and silently do nothing."""
+    problems = _config_problems(page.read_text(encoding="utf-8"))
+    assert not problems, f"{page.relative_to(ROOT)} has .code-intel.toml examples the loader warns about:\n" + "\n".join(problems)
+
+
+def test_a_misspelt_key_in_a_config_example_is_reported() -> None:
+    page = '```toml\n[dead_code]\nalive_decorator = ["@job"]\n```\n\n```toml\n[tool.code-intel]\nanything = 1\n```\n'
+    assert _config_problems(page) == ["[dead_code]: unknown key 'alive_decorator' (ignored)"]
 
 
 @pytest.mark.parametrize("page", _hand_written(), ids=lambda p: str(p.relative_to(ROOT)))
