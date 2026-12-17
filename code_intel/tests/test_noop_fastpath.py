@@ -97,13 +97,30 @@ def test_a_tool_version_bump_rebuilds(built, monkeypatch: pytest.MonkeyPatch) ->
 
 
 
-def test_a_graph_format_bump_rebuilds(built, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A parser change at the same tool version (e.g. nested defs as nodes) must not no-op onto an old-shape graph.
+def test_a_graph_format_bump_rebuilds_in_full(built, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A parser change at the same tool version (e.g. nested defs as nodes) must not no-op onto an old-shape graph,
+    nor refresh it: an incremental build re-does only the changed files, and every other file would keep the old
+    shape."""
     import pipeline
 
     repo, db = built
     monkeypatch.setattr(pipeline, "GRAPH_FORMAT", pipeline.GRAPH_FORMAT + 1)
-    _assert_rebuilds(repo, db)
+    out = _assert_rebuilds(repo, db)
+    assert f"Graph format {pipeline.GRAPH_FORMAT - 1} stored, {pipeline.GRAPH_FORMAT} built now" in out
+    assert "falling back to full build" in out
+    assert FAST in _build(repo, db, "--incremental").output  # the full build recorded the new format
+
+
+def test_a_graph_whose_manifest_has_no_format_rebuilds_in_full(built) -> None:
+    """A graph built before the format was recorded may be of any older shape."""
+    repo, db = built
+    manifest = graph_dir(db) / "manifest.json"
+    data = json.loads(manifest.read_text())
+    del data["graph_format"]
+    manifest.write_text(json.dumps(data))
+    repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+    repo.commit("add discount")
+    assert "Graph format None stored" in _assert_rebuilds(repo, db)
 
 def test_a_dirty_worktree_rebuilds(built) -> None:
     repo, db = built

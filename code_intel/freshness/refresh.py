@@ -314,11 +314,15 @@ def _usable_manifest(
     scan: ScanContext,
 ) -> BuildManifest | Fallback:
     """The stored build's manifest, if a refresh can start from it."""
+    from pipeline import GRAPH_FORMAT  # read at call time, as inputs_digest does
+
     manifest = BuildManifest.load(output_dir)
     if manifest is None:
         return Fallback("No manifest found")
     if manifest.path_filter != scan.fingerprint():
         return Fallback("Include/exclude patterns changed")
+    if manifest.graph_format != GRAPH_FORMAT:  # the files that did not change would keep the old shape
+        return Fallback(f"Graph format {manifest.graph_format} stored, {GRAPH_FORMAT} built now")
     if not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
     if frontend_root and frontend_root.exists() and manifest.fe_commit_sha:
