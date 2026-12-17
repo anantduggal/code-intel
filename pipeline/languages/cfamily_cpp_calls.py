@@ -22,12 +22,13 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from copy import copy
+from pathlib import PurePosixPath
 from typing import NamedTuple
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.languages.cfamily import SPEC_CPP
-from pipeline.languages.cfamily_calls import CallLinker, Functions, function_bodies
+from pipeline.languages.cfamily_calls import _HEADER_SUFFIXES, CallLinker, Functions, function_bodies
 from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core, _fn_declarator
 from pipeline.languages.cfamily_overloads import Hint, choose, plain, template_header
 from pipeline.languages.engine import Grammar
@@ -93,9 +94,16 @@ class Members:
         self.files = {f.path: f for f in files}
         self._layouts: dict[str, Layout] = {}
 
+    def _index_class(self, n: Node) -> None:
+        """Of two classes of one name, a header's is the one files share; a source file's (a test's local
+        `struct Comparator`) is that file's own."""
+        held = self.classes.get(_qual(n))
+        if held is None or (not _in_header(held) and _in_header(n)):
+            self.classes[_qual(n)] = n
+
     def _index(self, n: Node) -> None:
         if n.kind == NodeKind.CLASS:
-            self.classes.setdefault(_qual(n), n)
+            self._index_class(n)
         elif n.kind == NodeKind.TYPE_ALIAS and (target := _aliased(n.source or "", n.name)):
             self.aliases.setdefault(_qual(n), target)
         elif n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and not (n.metadata or {}).get("macro"):
@@ -174,6 +182,10 @@ class Members:
         kinds = ("type_identifier", "qualified_identifier", "template_type")
         names = (_text(f, c) for c in clause.named_children if c.type in kinds)
         return [q for q in (self.class_named(n, scopes) for n in names) if q is not None]
+
+
+def _in_header(n: Node) -> bool:
+    return PurePosixPath(n.file_path).suffix in _HEADER_SUFFIXES or "." not in PurePosixPath(n.file_path).name
 
 
 def _virtual_names(body, f: ParsedFile) -> frozenset[str]:
