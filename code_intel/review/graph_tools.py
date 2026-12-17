@@ -48,6 +48,8 @@ if TYPE_CHECKING:
 SERVER = "code_intel"
 #: The folder the socket and the call log go in (a fresh subfolder per review); default: the system temp folder.
 DIR_ENV = "CODE_INTEL_GRAPH_TOOLS_DIR"
+#: The longest socket path used: sun_path holds 104 bytes on macOS and 108 on Linux.
+MAX_SOCKET_PATH = 100
 #: The allowed tools, in the order the model sees them. Nothing else is served: no writes, no build, no network.
 TOOLS = ("review_context", "context", "callers", "impact", "coupling", "why")
 REF_EDGES = ("CALLS", "IMPORTS", "EXTENDS", "IMPLEMENTS", "USES_TYPE")
@@ -381,10 +383,17 @@ class GraphTools:
 
     def __enter__(self) -> GraphTools:
         # CODE_INTEL_GRAPH_TOOLS_DIR: where the private folder goes, for a jail that must expose it to codex's relay
-        self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir=os.environ.get(DIR_ENV) or None))
-        if len(str(self.socket)) > 100:  # sun_path holds 104 bytes on macOS, 108 on Linux
+        chosen = os.environ.get(DIR_ENV) or None
+        self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir=chosen))
+        if len(str(self.socket)) > MAX_SOCKET_PATH:
             shutil.rmtree(self.folder)
-            self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir="/tmp"))
+            self.folder = None
+            if chosen:  # never move out of the folder a jail exposes: the relay could not reach the socket
+                raise ValueError(
+                    f"{DIR_ENV}={chosen} is too long for the graph tools' socket path (at most {MAX_SOCKET_PATH} "
+                    "bytes in all): give a shorter folder"
+                )
+            self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir="/tmp"))  # the system's own temp folder was too long
         tools = self
 
         class Handler(socketserver.StreamRequestHandler):
