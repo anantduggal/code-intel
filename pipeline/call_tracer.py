@@ -1003,7 +1003,8 @@ def _unpack(text: str) -> tuple[str, str]:
 
 
 # Hints for a receiver expression (``_receiver_expr_hint``), resolved by ``_ClassResolver._chain_class``
-_CHAIN_HOWS = frozenset({"name", "attr_of", "item_of", "returns_of"})
+_CHAIN_HOWS = frozenset({"name", "attr_of", "item_of", "slice_of", "returns_of"})
+_STEPLESS = frozenset({"item_of", "slice_of"})  # chain steps with no attribute or method name
 
 
 def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | None:
@@ -1012,7 +1013,8 @@ def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | N
 
     ``("name", a)`` is typed later from the caller's scope (``self``/``cls``: the enclosing class); ``T(...)`` and
     ``a.f(...)`` keep their call hints (``constructor`` / ``call_attr``). Each further step wraps the hint before it:
-    ``attr_of`` ``b|<base>``, ``item_of`` ``<base>``, ``returns_of`` ``f|<base>``. Anything else -> None.
+    ``attr_of`` ``b|<base>``, ``item_of`` ``<base>``, ``slice_of`` ``<base>``, ``returns_of`` ``f|<base>``. Anything
+    else -> None.
     """
     if node is None or depth > 4:
         return None
@@ -1026,11 +1028,10 @@ def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | N
 
 
 def _subscript_hint(node: Any, depth: int) -> tuple[str, str] | None:
-    """``a[k]`` -> ``item_of`` a. A slice gives a container, not an item -> None."""
-    if any(c.type == "slice" for c in node.named_children):
-        return None
+    """``a[k]`` -> ``item_of`` a; ``a[i:j]`` -> ``slice_of`` a (a container, typed only as a's own declared list)."""
+    how = "slice_of" if any(c.type == "slice" for c in node.named_children) else "item_of"
     base = _receiver_expr_hint(node.child_by_field_name("value"), depth + 1)
-    return ("item_of", _pack(base)) if base is not None else None
+    return (how, _pack(base)) if base is not None else None
 
 
 def _attribute_step_hint(node: Any, depth: int) -> tuple[str, str] | None:
@@ -1048,8 +1049,9 @@ def _attribute_step_hint(node: Any, depth: int) -> tuple[str, str] | None:
 
 
 def _chain_parts(how: str, text: str) -> tuple[str, tuple[str, str]]:
-    """(step name, base hint) of an ``attr_of`` / ``returns_of`` / ``item_of`` hint (``item_of`` has no name)."""
-    if how == "item_of":
+    """(step name, base hint) of an ``attr_of`` / ``returns_of`` / ``item_of`` / ``slice_of`` hint (the last two have
+    no name)."""
+    if how in _STEPLESS:
         return "", _unpack(text)
     step, _, packed = text.partition("|")
     return step, _unpack(packed)
@@ -1073,7 +1075,7 @@ def _bind_chain_names(hint: tuple[str, str], bind: Any) -> tuple[str, str] | Non
     bound = _bind_chain_names(base, bind)
     if bound is None or bound[0] == "classref":  # a class object's ``first`` is the property object, not its value
         return None
-    return (how, _pack(bound) if how == "item_of" else f"{step}|{_pack(bound)}")
+    return (how, _pack(bound) if how in _STEPLESS else f"{step}|{_pack(bound)}")
 
 
 def _chain_head(hint: tuple[str, str]) -> str | None:
@@ -1413,6 +1415,16 @@ def _subscript_type(ann: str) -> str | None:
     if base in ("tuple", "Tuple") and len(args) == 2 and args[1] == "...":
         return args[0]
     return None
+
+
+def _slices_to_itself(ann: str) -> bool:
+    """Whether ``x[i:j]`` has ``ann``'s own type: a list or sequence of T, or a ``tuple[T, ...]``."""
+    m = re.match(r"^([\w.]+)\[(.*)\]$", _unwrap_optional(ann), re.DOTALL)
+    if m is None:
+        return False
+    base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
+    return (base in _INDEXED_BY_POSITION - {"deque", "Deque"} and len(args) == 1) or (
+        base in ("tuple", "Tuple") and len(args) == 2 and args[1] == "...")
 
 
 def _is_type_of(ann: str) -> bool:
@@ -1805,6 +1817,8 @@ class _ClassResolver:
             found = self._name_hint(text, scope)
             return self.from_hint(found, file_path, ctx_class, scope, depth + 1) if found else None
         step, base = _chain_parts(how, text)
+        if how == "slice_of":  # ``x[i:j]`` is the sliced list or sequence itself: a builtin, never a project class
+            return None
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
         if how == "item_of":
             return self._item_class(owner, base, file_path, ctx_class, scope, depth)
@@ -1889,15 +1903,27 @@ class _ClassResolver:
             found = self._name_hint(text, scope)
             return self._declared_text(found, file_path, ctx_class, scope, depth + 1) if found and depth < 4 else (None, file_path)
         step, base = _chain_parts(how, text)
+        if how in _STEPLESS:
+            return self._subscripted_text(how, base, file_path, ctx_class, scope, depth)
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
-        if how == "item_of":
-            return self._item_text(owner, base, file_path, ctx_class, scope, depth)
         if owner is None:
             return None, file_path
         if how == "attr_of":
             raw, where = self.attr_hint(owner, step)
             return (raw[1], where) if raw is not None and raw[0] == "annotation" else (None, file_path)
         return _return_text(self._method(owner, step), file_path)
+
+    def _subscripted_text(
+        self, how: str, base: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[str | None, str]:
+        """``x[k]``: its item type text. ``x[i:j]``: x's declared type text when slicing keeps it (``list[T]``,
+        ``Sequence[T]``, ``tuple[T, ...]``); a class's own ``__getitem__`` may return anything for a slice -> None."""
+        if how == "item_of":
+            owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
+            return self._item_text(owner, base, file_path, ctx_class, scope, depth)
+        ann, where = self._declared_text(base, file_path, ctx_class, scope, depth + 1)
+        return (ann, where) if ann and _slices_to_itself(ann) else (None, file_path)
 
     def _chain_owner(
         self, base: tuple[str, str], file_path: str, ctx_class: str | None,

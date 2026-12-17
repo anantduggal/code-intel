@@ -427,3 +427,38 @@ def test_an_attribute_s_own_annotation_is_its_type(tmp_path: Path) -> None:
         "        return self.cart.total()\n"
     )
     assert TOTAL in _targets(_graph(tmp_path, flow), "shop/flow.py:Store.run:Method")
+
+
+def test_a_slice_of_a_declared_list_or_sequence_is_that_container(tmp_path: Path) -> None:
+    """``batch = carts[0:2]`` keeps ``list[Cart]``; iterating ``orders[1:]`` of a ``Sequence[Order]`` gives orders."""
+    g = _graph(
+        tmp_path,
+        (
+            "from typing import Sequence\n\n"
+            "from shop.models import Cart, Order\n\n\n"
+            "def run(carts: list[Cart], orders: Sequence[Order]):\n"
+            "    batch = carts[0:2]\n"
+            "    totals = [c.total() for c in batch]\n"
+            "    for order in orders[1:]:\n"
+            "        order.ship()\n"
+            "    return totals\n"
+        ),
+    )
+    assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:run:Function")
+
+
+def test_a_slice_of_an_object_with_its_own_getitem_gives_no_type(tmp_path: Path) -> None:
+    """A class's ``__getitem__`` may return anything for a slice: only declared lists and sequences pass through."""
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart\n\n\n"
+            "class Shelf:\n"
+            "    def __getitem__(self, k) -> Cart:\n"
+            "        return Cart()\n\n\n"
+            "def run(shelf: Shelf):\n"
+            "    for c in shelf[1:]:\n"
+            "        c.total()\n"
+        ),
+    )
+    assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
