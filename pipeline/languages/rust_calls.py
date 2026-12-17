@@ -382,74 +382,98 @@ class CallTracer:
             self.walk(tree.root_node, src, 0, spans, None)
 
     def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None) -> None:
-        caps = self.QueryCursor(self.query).captures(root)
-        events = sorted(((n.start_byte, -n.end_byte, name, n) for name, nodes in caps.items() for n in nodes),
-                        key=lambda e: (e[0], e[1]))
-        pending: list[tuple[int, object, Frame]] = []  # let declarations bound once their initializer is walked
-        scoped: list[tuple[int, Frame, dict]] = []  # bindings of closures, arms and loops, undone at their end
-        cache: dict = {}
-        base = frame
+        """Each call, macro and reference of a file, in source order, resolved in the frame of the function holding
+        it, with the bindings in scope there: a `let` once its initializer has been walked; an `if let`, `for`, match
+        arm or closure binding until its end."""
+        w = _Walk(frame)
         on_use = {"call": self.on_call, "macro": self.on_macro, "ref": self.on_ref}  # events that bind nothing
-        for start, neg_end, name, node in events:
-            while scoped and scoped[-1][0] <= start:
-                _end, fr, saved = scoped.pop()
-                _restore(fr, saved)
-            if pending:
-                still = []
-                for end, let, fr in pending:
-                    if end <= start:
-                        self.bind_let(let, src, fr, cache)
-                    else:
-                        still.append((end, let, fr))
-                pending = still
-            while frame is not base and frame is not None and frame.end <= start:
-                frame = frame.parent
+        for start, neg_end, name, node in self._captures_in_order(root):
+            self._settle(w, start, src)
             caller = spans.get((start, -neg_end)) if spans else None
             if caller is not None and (name == "body" or name == "macro"):
-                frame = self.push(caller, -neg_end, frame)
+                w.frame = self.push(caller, -neg_end, w.frame)
             if name == "mdef":
                 self.on_macro_def(node, src, line0, spans)
-                continue
-            if frame is None:
-                continue
-            handler = on_use.get(name)
-            if handler is not None:
-                handler(node, src, line0, frame, cache)
-            elif name == "let":
-                pending.append((node.end_byte, node, frame))
-            elif name == "letc":
-                pat, val = node.child_by_field_name("pattern"), node.child_by_field_name("value")
-                if pat is not None:
-                    saved: dict = {}
-                    self.bind(pat, self.infer(val, src, frame, cache) if val is not None else None, src, frame,
-                              saved=saved)
-                    scoped.append((_scope_end(node), frame, saved))
-                    scoped.sort(key=lambda e: -e[0])
-            elif name == "for":
-                pat, val = node.child_by_field_name("pattern"), node.child_by_field_name("value")
-                if pat is not None:
-                    elem = self.elem(self.infer(val, src, frame, cache)) if val is not None else None
-                    saved = {}
-                    self.bind(pat, elem, src, frame, saved=saved)
-                    scoped.append((node.end_byte, frame, saved))
-                    scoped.sort(key=lambda e: -e[0])
-            elif name == "arm":
-                pat = node.child_by_field_name("pattern")
-                match = node.parent.parent if node.parent is not None else None
-                if pat is not None:
-                    saved = {}
-                    self.bind(pat, self.match_value(match, src, frame, cache), src, frame, saved=saved)
-                    scoped.append((node.end_byte, frame, saved))
-                    scoped.sort(key=lambda e: -e[0])
-            elif name == "closure":
-                saved = {}
-                self.bind_closure(node, cache.get(("hint", node.id)), src, frame, saved)
-                scoped.append((node.end_byte, frame, saved))
-                scoped.sort(key=lambda e: -e[0])
-        for _end, let, fr in pending:
-            self.bind_let(let, src, fr, cache)
-        for _end, fr, saved in reversed(scoped):
+            elif w.frame is not None:
+                self._on_capture(name, node, src, line0, w, w.frame, on_use)
+        for _end, let, fr in w.pending:
+            self.bind_let(let, src, fr, w.cache)
+        for _end, fr, saved in reversed(w.scoped):
             _restore(fr, saved)
+
+    def _captures_in_order(self, root) -> list:
+        """The query's captures by position, an enclosing node before the nodes inside it."""
+        caps = self.QueryCursor(self.query).captures(root)
+        return sorted(((n.start_byte, -n.end_byte, name, n) for name, nodes in caps.items() for n in nodes),
+                      key=lambda e: (e[0], e[1]))
+
+    def _settle(self, w: _Walk, start: int, src: bytes) -> None:
+        """Before the capture at ``start``: undo the scoped bindings that ended, bind the `let`s whose initializer has
+        been walked, and leave the functions that ended."""
+        while w.scoped and w.scoped[-1][0] <= start:
+            _end, fr, saved = w.scoped.pop()
+            _restore(fr, saved)
+        if w.pending:
+            still = []
+            for end, let, fr in w.pending:
+                if end <= start:
+                    self.bind_let(let, src, fr, w.cache)
+                else:
+                    still.append((end, let, fr))
+            w.pending = still
+        while w.frame is not w.base and w.frame is not None and w.frame.end <= start:
+            w.frame = w.frame.parent
+
+    def _on_capture(self, name: str, node, src: bytes, line0: int, w: _Walk, frame: Frame, on_use: dict) -> None:
+        handler = on_use.get(name)
+        if handler is not None:
+            handler(node, src, line0, frame, w.cache)
+        elif name == "let":
+            w.pending.append((node.end_byte, node, frame))
+        else:
+            binder = self._SCOPE_BINDERS.get(name)
+            scope = binder(self, node, src, frame, w.cache) if binder is not None else None
+            if scope is not None:
+                w.scoped.append((scope[0], frame, scope[1]))
+                w.scoped.sort(key=lambda e: -e[0])
+
+    def _scope_if_let(self, node, src: bytes, frame: Frame, cache) -> tuple[int, dict] | None:
+        pat, val = node.child_by_field_name("pattern"), node.child_by_field_name("value")
+        if pat is None:
+            return None
+        saved: dict = {}
+        self.bind(pat, self.infer(val, src, frame, cache) if val is not None else None, src, frame, saved=saved)
+        return _scope_end(node), saved
+
+    def _scope_for(self, node, src: bytes, frame: Frame, cache) -> tuple[int, dict] | None:
+        pat, val = node.child_by_field_name("pattern"), node.child_by_field_name("value")
+        if pat is None:
+            return None
+        elem = self.elem(self.infer(val, src, frame, cache)) if val is not None else None
+        saved: dict = {}
+        self.bind(pat, elem, src, frame, saved=saved)
+        return node.end_byte, saved
+
+    def _scope_arm(self, node, src: bytes, frame: Frame, cache) -> tuple[int, dict] | None:
+        pat = node.child_by_field_name("pattern")
+        match = node.parent.parent if node.parent is not None else None
+        if pat is None:
+            return None
+        saved: dict = {}
+        self.bind(pat, self.match_value(match, src, frame, cache), src, frame, saved=saved)
+        return node.end_byte, saved
+
+    def _scope_closure(self, node, src: bytes, frame: Frame, cache) -> tuple[int, dict] | None:
+        saved: dict = {}
+        self.bind_closure(node, cache.get(("hint", node.id)), src, frame, saved)
+        return node.end_byte, saved
+
+    _SCOPE_BINDERS: ClassVar[dict[str, Callable[..., tuple[int, dict] | None]]] = {
+        "letc": _scope_if_let,
+        "for": _scope_for,
+        "arm": _scope_arm,
+        "closure": _scope_closure,
+    }
 
     def push(self, caller: str, end: int, parent: Frame | None) -> Frame:
         item = self.st.items.get(caller)
@@ -2016,3 +2040,15 @@ _STD_RET: dict[str, Callable[[Ty, str], Ty | None]] = {
     "Receiver": _receiver_ret,
     "Entry": _entry_ret,
 }
+
+
+class _Walk:
+    """What CallTracer.walk carries from one capture to the next."""
+
+    __slots__ = ("base", "cache", "frame", "pending", "scoped")
+
+    def __init__(self, frame: Frame | None) -> None:
+        self.frame = self.base = frame
+        self.pending: list[tuple[int, object, Frame]] = []  # let declarations, bound once their initializer is walked
+        self.scoped: list[tuple[int, Frame, dict]] = []  # bindings of closures, arms and loops, undone at their end
+        self.cache: dict = {}
