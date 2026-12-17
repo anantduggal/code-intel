@@ -8,7 +8,8 @@ Callers are the bodies L1 records: functions, methods (impl and trait default), 
                 -> tier same_file / import_resolved, confidence 1.0
   method calls  ``recv.m()`` with the receiver's type inferred from ``self``, parameters, ``let`` annotations, struct
                 literals, constructor and function return types (``?``, ``.await``, ``unwrap``), fields, ``for`` /
-                ``if let`` / ``match`` bindings, through references, Box/Rc/Arc/guards and ``impl Deref``
+                ``if let`` / ``match`` bindings, the values put in an empty container (``v.push(x)`` after
+                ``vec![]``), through references, Box/Rc/Arc/guards and ``impl Deref``
                 -> receiver_method, 0.8. A receiver typed by a generic bound, ``impl Trait`` or ``dyn Trait`` resolves
                 to the trait's declaration of the method (metadata dispatch=trait), as rust-analyzer does.
   macros        ``name!(..)`` to a workspace macro (textual scope, ``#[macro_export]``, use paths, dependencies).
@@ -59,6 +60,20 @@ _UNWRAP = frozenset({"unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_
 _SEQ = frozenset({"Vec", "VecDeque", "[]", "LinkedList", "BinaryHeap", "HashSet", "BTreeSet", "IndexSet", "SmallVec",
                   "Iter", "IntoIter", "IterMut", "Peekable", "Rev", "Box<[]>"})
 _MAP = frozenset({"HashMap", "BTreeMap", "IndexMap"})
+# Calls that put the first values in an empty container (`vec![]`, `Vec::new()`, `BTreeMap::new()`) and so give its
+# type parameters, as rust-analyzer infers them: method -> (containers, the argument giving each type parameter).
+_LISTS = frozenset({"Vec", "VecDeque", "LinkedList", "BinaryHeap", "SmallVec"})
+_SETS = frozenset({"HashSet", "BTreeSet", "IndexSet"})
+_FILLS: dict[str, tuple[tuple[frozenset[str], tuple[int | None, ...]], ...]] = {
+    "push": ((_LISTS, (0,)),),
+    "push_back": ((_LISTS, (0,)),),
+    "push_front": ((_LISTS, (0,)),),
+    "insert": ((_LISTS, (1,)), (_SETS, (0,)), (_MAP, (0, 1))),  # Vec::insert(index, element)
+    "entry": ((_MAP, (0, None)),),
+}
+# std macros whose value has a known type; `vec![..]`'s element comes from what is put in it (fill_empty)
+_MACRO_TYPES = {"format": "String", "std::format": "String", "alloc::format": "String",
+                "vec": "Vec", "std::vec": "Vec", "alloc::vec": "Vec"}
 _SEQ_OPT = frozenset({"get", "first", "last", "get_mut", "first_mut", "last_mut", "pop", "pop_front", "pop_back",
                       "peek", "next", "next_back", "nth", "max", "min", "find", "front", "back", "choose"})
 _SEQ_ITER = frozenset({"iter", "iter_mut", "into_iter", "drain", "rev", "skip", "take", "peekable", "filter", "chain",
@@ -264,6 +279,38 @@ def parse_type(text: str):
 # -- scope and frames -------------------------------------------------------------------------------------------------
 
 
+def _method_call_on_name(node, src: bytes):
+    """``name.method(..)``: the binding's name, the method and the arguments node; None for any other call."""
+    fn = node.child_by_field_name("function")
+    if fn is None or fn.type != "field_expression":
+        return None
+    recv, args = fn.child_by_field_name("value"), node.child_by_field_name("arguments")
+    if recv is None or recv.type != "identifier" or args is None:
+        return None
+    return _t(recv, src), _t(fn.child_by_field_name("field"), src), args
+
+
+def _fill_slots(ty: Ty | None, method: str) -> tuple[int | None, ...] | None:
+    """Which argument gives each type parameter when ``method`` puts values in a container of type ``ty`` that still
+    lacks a parameter (_FILLS); None if ``ty`` is complete, not a container, or ``method`` puts nothing in it."""
+    if ty is None or ty.kind != "ext" or (ty.args and None not in ty.args):
+        return None
+    return next((slots for family, slots in _FILLS.get(method, ()) if ty.last in family), None)
+
+
+def _args_at(args, slots: tuple[int | None, ...]) -> list:
+    """The argument nodes at ``slots`` (None where a slot names no argument, or the call has too few)."""
+    values = [c for c in args.named_children if c.type not in ("line_comment", "block_comment")]
+    return [values[k] if k is not None and k < len(values) else None for k in slots]
+
+
+def _with_params(ty: Ty, given: list[Ty | None]) -> Ty | None:
+    """``ty`` with each missing type parameter taken from ``given``; None when ``given`` adds none."""
+    if not any(t is not None and ty.arg(i) is None for i, t in enumerate(given)):
+        return None
+    return Ty("ext", path=ty.path, args=tuple(ty.arg(i) or t for i, t in enumerate(given)))
+
+
 class Scope:
     """Where a type text is resolved: its module, the generics in scope, ``Self``, substitutions, local items."""
 
@@ -434,6 +481,7 @@ class CallTracer:
 
     # -- calls -------------------------------------------------------------------------------------------------------
     def on_call(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+        self.fill_empty(node, src, frame, cache)
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
             self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
@@ -459,6 +507,23 @@ class CallTracer:
         self.stats["macro_reparsed"] += 1
         tree = self.p._grammar.parse(synthetic)
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
+
+    def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
+        """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
+        the arguments' types fill the missing ones (a written or already filled parameter stays), so ``v.iter()`` and
+        the closures over ``v``'s elements read later in the body resolve, as rust-analyzer's inference has them."""
+        call = _method_call_on_name(node, src)
+        if call is None:
+            return
+        name, method, args = call
+        ty = frame.env.get(name)
+        slots = _fill_slots(ty, method)
+        if ty is None or slots is None:
+            return
+        given = [self.infer(arg, src, frame, cache) if arg is not None else None for arg in _args_at(args, slots)]
+        filled = _with_params(ty, given)
+        if filled is not None:
+            frame.env[name] = filled
 
     def on_ref(self, node, src: bytes, _line0: int, frame: Frame, _cache) -> None:
         """A function named as a value (`.map(Error::regex)`, `.or_else(default_fn)`): used, not called here."""
@@ -1125,9 +1190,8 @@ class CallTracer:
         if t == "macro_invocation":
             mac = node.child_by_field_name("macro")
             name = _t(mac, src) if mac is not None else ""
-            if name in ("format", "std::format", "alloc::format"):
-                return _ext("String")
-            return None
+            made = _MACRO_TYPES.get(name)
+            return _ext(made) if made is not None else None
         if t in ("block", "unsafe_block"):
             kids = [c for c in node.named_children if c.type not in ("line_comment", "block_comment")]
             last = kids[-1] if kids else None
