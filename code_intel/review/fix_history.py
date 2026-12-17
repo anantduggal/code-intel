@@ -38,9 +38,9 @@ SEARCH_TIMEOUT = 10.0
 TOTAL_SECONDS = 30.0
 
 _NOT_SOURCE = frozenset(
-    {".md", ".rst", ".txt", ".lock", ".sum", ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".bin", ".so",
-     ".dll", ".exe", ".zip", ".gz", ".tar", ".whl", ".jar", ".class", ".pyc", ".mo", ".woff", ".woff2", ".ttf",
-     ".db", ".sqlite", ".pt", ".pth", ".onnx", ".pkl", ".npy", ".npz", ".parquet"}
+    {".md", ".rst", ".txt", ".lock", ".sum", ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg",
+     ".gif", ".ico", ".pdf", ".bin", ".so", ".dll", ".exe", ".zip", ".gz", ".tar", ".whl", ".jar", ".class", ".pyc",
+     ".mo", ".woff", ".woff2", ".ttf", ".db", ".sqlite", ".pt", ".pth", ".onnx", ".pkl", ".npy", ".npz", ".parquet"}
 )  # fmt: skip
 _LOCK_FILES = frozenset(
     {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "cargo.lock", "poetry.lock",
@@ -66,7 +66,7 @@ def check_readds_fixed_code(ctx: Context) -> list[Finding]:
     """Findings for the lines this change adds that an earlier code fix removed from the same file."""
     repo = ctx.base.repo
     if repo is None:
-        return []  # a benchmark's folder snapshot: no history to read
+        return []  # a folder snapshot without git: no history to read
     fixes: dict[tuple[str, str], _Fix] = {}
     deadline = time.monotonic() + TOTAL_SECONDS
     for new_path, old_path, line, text in _candidates(ctx)[:MAX_SEARCHES]:
