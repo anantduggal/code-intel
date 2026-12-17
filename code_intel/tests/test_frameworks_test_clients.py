@@ -1,6 +1,7 @@
-"""Tests that request a route through a test client reach its handler (pipeline/frameworks/test_clients.py).
+"""Tests reach the code they run past the graph's plain calls: a route through a test client
+(pipeline/frameworks/test_clients.py), a decorated function through ``__wrapped__`` (pipeline/frameworks/wrapped_calls.py).
 
-The test gets a CALLS edge to the handler, so callers and ``tests-for`` of a route handler name the tests that run it.
+The test gets a CALLS edge to the function, so callers and ``tests-for`` of it name the tests that run it.
 Each test builds a small shop repo through the real pipeline (graph_fixture.build_python_graph).
 """
 
@@ -14,6 +15,7 @@ from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.test_clients import TIER, link_test_clients
+from pipeline.frameworks.wrapped_calls import TIER as UNWRAP
 
 SHOP = {
     "shop/__init__.py": "",
@@ -147,3 +149,58 @@ def test_linking_again_replaces_the_links_it_made(tmp_path: Path) -> None:
     before = len(graph.get_edges(EdgeType.CALLS))
     assert link_test_clients(graph, FrameworkCtx(graph, [("", tmp_path)])) == 5
     assert len(graph.get_edges(EdgeType.CALLS)) == before
+
+
+WRAPPED = {
+    "shop/__init__.py": "",
+    "shop/auth.py": (
+        "import functools\n\n\n"
+        "def require_user(f):\n"
+        "    @functools.wraps(f)\n"
+        "    def wrapper(*args, **kwargs):\n"
+        "        return f(*args, **kwargs)\n\n"
+        "    return wrapper\n"
+    ),
+    "shop/views.py": (
+        "from shop.auth import require_user\n\n\n"
+        "@require_user\n"
+        "def checkout(cart):\n    return cart\n\n\n"
+        "@require_user\n"
+        "def refund(order):\n    return order\n\n\n"
+        "class OrderView:\n"
+        "    @require_user\n"
+        "    def get(self, pk):\n        return pk\n"
+    ),
+    "tests/__init__.py": "",
+    "tests/helpers.py": ('def strip_decorators(f):\n    while hasattr(f, "__wrapped__"):\n        f = f.__wrapped__\n    return f\n'),
+    "tests/test_views.py": (
+        "import inspect\n\n"
+        "from shop import views\n"
+        "from shop.views import checkout, refund\n"
+        "from tests.helpers import strip_decorators\n\n"
+        "raw_refund = strip_decorators(refund)\n\n\n"
+        "def test_checkout():\n"
+        "    assert checkout.__wrapped__([]) == []\n\n\n"
+        "def test_refund():\n"
+        "    assert raw_refund(1) == 1\n\n\n"
+        "def test_order_view():\n"
+        "    assert strip_decorators(views.OrderView.get)(None, 3) == 3\n\n\n"
+        "def test_inspect():\n"
+        "    assert inspect.unwrap(checkout)([]) == []\n"
+    ),
+}
+
+
+def test_a_call_past_the_decorators_reaches_the_decorated_function(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, WRAPPED)
+    links = {
+        (e.source_id.split(":")[1], e.target_id.split(":")[1])
+        for e in graph.get_edges(EdgeType.CALLS)
+        if (e.metadata or {}).get("resolution_tier") == UNWRAP
+    }
+    assert links == {
+        ("test_checkout", "checkout"),  # X.__wrapped__
+        ("test_refund", "refund"),  # a module-level name bound to a helper whose body reads __wrapped__
+        ("test_order_view", "OrderView.get"),  # a dotted path to a method
+        ("test_inspect", "checkout"),  # inspect.unwrap
+    }  # the helper's own f.__wrapped__ reaches nothing: f is a parameter

@@ -23,6 +23,7 @@ from code_intel.models import Edge, Node
 from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.test_clients import link_test_clients
+from pipeline.frameworks.wrapped_calls import link_wrapped_calls
 
 logger = logging.getLogger(__name__)
 
@@ -144,9 +145,10 @@ def detect_framework_endpoints(
         added += 1
     t0 = time.perf_counter()
     linked = link_test_clients(graph, ctx)  # tests that request a route reach its handler
-    _LAST_TIMINGS["test_clients"] = time.perf_counter() - t0
+    linked += link_wrapped_calls(graph, ctx)  # and those that call it past its decorators
+    _LAST_TIMINGS["test_links"] = time.perf_counter() - t0
     _LAST_TIMINGS["endpoints"] = time.perf_counter() - t_start
-    logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client links, in %.3fs", added, len(plugins),
+    logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client and unwrap links, in %.3fs", added, len(plugins),
                 linked, _LAST_TIMINGS["endpoints"])
     return added
 

@@ -203,8 +203,7 @@ class _TestFile:
 
     def _enclosing_def(self, at: Any) -> pyast.Definition | None:
         """The innermost function or method the parser indexed that holds *at*."""
-        around = [d for d in self.defs if d.node.start_byte <= at.start_byte and at.end_byte <= d.node.end_byte]
-        return min(around, key=lambda d: d.node.end_byte - d.node.start_byte, default=None)
+        return pyast.innermost(self.defs, at)
 
     def _owner(self, at: Any) -> Node | None:
         scope = self._enclosing_def(at)
