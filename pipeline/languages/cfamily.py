@@ -102,6 +102,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
 
     def __init__(self) -> None:
         self._grammar = Grammar(self.spec)
+        self._files: dict[str, list[ParsedFile]] = {}  # per repository: the parsed files, from `parse` to `trace_calls`
 
     def owns(self, rel_path: str) -> bool:
         """Whether a path has one of this language's extensions (a `.h` is decided per file in `parse`)."""
@@ -126,6 +127,18 @@ class _CFamilyPlugin(BaseLanguagePlugin):
             count += len(emitter.seen)
         classes.link_pending(graph)
         ctx.log(f"Parsed {len(files)} {self.display_name} files: {count} definitions")
+        if self.id == "c":  # C++ calls need overloads, members and templates: not yet (decision 0062)
+            self._files[f"{ctx.name}\0{ctx.root}"] = files
+        return graph
+
+    def trace_calls(self, graph, symtab, ctx):
+        """CALLS from every C function body (cfamily_calls.py); the parsed files are released after."""
+        files = self._files.pop(f"{ctx.name}\0{ctx.root}", None)
+        if files:
+            from pipeline.languages.cfamily_calls import trace_calls
+
+            stats = trace_calls(graph, files, self.id)
+            ctx.log(f"{self.display_name} calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         return graph
 
     def resolve_imports(self, graph, symtab, ctx):

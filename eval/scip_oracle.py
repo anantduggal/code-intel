@@ -199,6 +199,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
     sep = profile.path_separator if profile is not None else "::"
     call_after = profile.call_after if profile is not None and profile.call_after is not None else _CALL_AFTER
     call_before = profile.call_before if profile is not None else None
+    macro_after = profile.macro_after if profile is not None and profile.macro_after is not None else _MACRO_AFTER
     if profile is not None and profile.rename is not None:
         for d in defs.values():
             d.name = profile.rename(d, defs)
@@ -246,7 +247,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
             target_def = defs[occ.symbol]
             if target_def.cls not in callables:
                 continue
-            if not _is_call(target_def.cls, text, start, end, call_after, call_before):
+            if not _is_call(target_def.cls, text, start, end, call_after, call_before, macro_after):
                 notes["fn_reference_not_call"] += 1
                 continue
             caller = enclosing_symbol(occ.line, occ.col)
@@ -260,11 +261,13 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
     return Truth(defs, calls, sites, imports, notes, _rust_implementations(defs, notes))
 
 
-def _is_call(cls: str, text: str, start: int, end: int, after: re.Pattern, before: re.Pattern | None) -> bool:
-    """Whether a reference to a callable at ``text[start:end]`` calls it: a macro by `name!`, anything else by what
-    follows it (`f(`) or, in a language with method references, by what precedes it (Java's `recv::m`)."""
+def _is_call(cls: str, text: str, start: int, end: int, after: re.Pattern, before: re.Pattern | None,
+             macro_after: re.Pattern = _MACRO_AFTER) -> bool:
+    """Whether a reference to a callable at ``text[start:end]`` calls it: a macro by what follows it (Rust's `name!`,
+    C's `NAME(`), anything else by what follows it (`f(`) or, in a language with method references, by what precedes
+    it (Java's `recv::m`)."""
     if cls == "macro":
-        return bool(_MACRO_AFTER.match(text[end : end + 200]))
+        return bool(macro_after.match(text[end : end + 200]))
     if after.match(text[end : end + 200]):
         return True
     return before is not None and before.search(text[max(0, start - 200) : start]) is not None
@@ -287,6 +290,8 @@ class LanguageProfile:
     call_after: re.Pattern | None = None
     # what precedes a function reference that calls it too; None: nothing. Java's method reference `recv::m`.
     call_before: re.Pattern | None = None
+    # what follows a macro reference in call position; None: Rust's `m!`. C and C++ invoke a macro as `M(`.
+    macro_after: re.Pattern | None = None
 
 
 PROFILES: dict[str, LanguageProfile] = {}

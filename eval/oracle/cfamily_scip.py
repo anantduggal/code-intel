@@ -61,6 +61,7 @@ _TOKENS = re.compile(
     re.DOTALL | re.MULTILINE,
 )
 _COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_MACRO_CALL = re.compile(r"\s*\(")  # a function-like macro is invoked as `M(..)`: a call, as `m!(..)` is in Rust
 _HEAD_STOP = re.compile(r"[;{}]")
 _HEAD_REACH = 400  # how far before a `{` its head is read
 _ATTRIBUTES = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)|__declspec\s*\([^()]*\)|alignas\s*\([^()]*\)|\[\[.*?\]\]")
@@ -102,6 +103,20 @@ class _Source:
     def offset(self, line: int, col: int) -> int:
         """The offset of a 0-based line and column; the end of the text past its last line."""
         return self.line_starts[line] + col if line < len(self.line_starts) else len(self.text)
+
+    def position(self, offset: int) -> tuple[int, int]:
+        """The 0-based line and column of an offset."""
+        line = bisect.bisect_right(self.line_starts, offset) - 1
+        return line, offset - self.line_starts[line]
+
+    def body_after(self, offset: int) -> tuple[int, int] | None:
+        """The `{..}` that follows a function's name at ``offset``, as (open, close) offsets: the next brace pair in
+        code, unless a `;` comes first (a declaration has no body)."""
+        i = bisect.bisect_left(self.intervals, (offset, -1, ""))
+        if i == len(self.intervals):
+            return None
+        start, end, _head = self.intervals[i]
+        return None if ";" in _COMMENTS.sub(" ", self.text[offset:start]) else (start, end)
 
     def line(self, line: int) -> str:
         """The text of a 0-based line, without its newline; "" past the end."""
@@ -167,6 +182,22 @@ class CFamilyProfile:
                 if occ.is_definition and occ.symbol and not so.is_local(occ.symbol):
                     self.columns.setdefault(occ.symbol, occ.col)
                     self.all_definitions.setdefault(occ.symbol, []).append((doc.path, occ.line, occ.col))
+
+    def enclose_functions(self, index: so.ScipIndex) -> int:
+        """scip-clang gives no definition an enclosing range, and the shared reader names a call's caller by the
+        innermost one around it: each function's definition gets the span from its name to its body's `}`. A
+        declaration has no body and gets none. Returns how many got one."""
+        given = 0
+        for doc in index.documents:
+            src = self.source(doc.path)
+            for occ in doc.occurrences:
+                if not occ.is_definition or occ.enclosing is not None or so.descriptor_class(occ.symbol) != "method":
+                    continue
+                body = src.body_after(src.offset(occ.end_line, occ.end_col))
+                if body is not None:
+                    occ.enclosing = (occ.line, occ.col, *src.position(body[1]))
+                    given += 1
+        return given
 
     def spelled(self, path: str, line: int, col: int, name: str) -> bool:
         """Whether ``name`` is written at that place (whitespace ignored)."""
@@ -412,9 +443,13 @@ def grade(index_path: str, repo: Path, graph_dir: Path, language: str) -> tuple[
         return files.scored(d) and profile.def_filter(d)
 
     extensions = (".c", ".h") if language == "c" else (".cc", ".cpp", ".cxx", ".hpp", ".h")
-    so.register_profile(language, so.LanguageProfile(extensions=extensions, def_filter=in_language, rename=profile.rename))
+    so.register_profile(
+        language,
+        so.LanguageProfile(extensions=extensions, def_filter=in_language, rename=profile.rename, macro_after=_MACRO_CALL),
+    )
     index = so.load_index(index_path)
     profile.remember_columns(index)
+    bodies = profile.enclose_functions(index)
     truth = so.build_truth(index, repo, language)
     moved = profile.prefer_written(truth)
     profile.remember_duplicates(truth)
@@ -435,6 +470,7 @@ def grade(index_path: str, repo: Path, graph_dir: Path, language: str) -> tuple[
         **result,
         "extra_nodes_by_cause": dict(extras),
         "definitions_moved_to_where_they_are_written": moved,
+        "functions_given_their_body_as_enclosing_range": bodies,
         "definitions_active": _active(result["definitions"], extras),
     }
     return report, detail
