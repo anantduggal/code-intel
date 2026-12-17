@@ -1,4 +1,9 @@
-"""A call through a local alias of a method (``combine = Style.combine; combine()``) resolves to that method."""
+"""A call through a local alias resolves to what the alias names.
+
+The alias may name a method (``combine = Style.combine; combine()``) or a function (``_len = cell_len; _len(w)``,
+``show = fmt; show(r)`` for a nested ``fmt``). A name bound once to a parameter or other value is not a function
+alias, and a call through it is never matched by name.
+"""
 
 from __future__ import annotations
 
@@ -99,3 +104,46 @@ def test_alias_of_an_attribute_on_an_untyped_local_creates_no_edge(tmp_path: Pat
         dead_code=False,
     )
     assert "shop/text.py:Text.append_text:Method" not in {t for _, t in call_pairs(graph)}
+
+
+def test_alias_of_an_imported_function(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/cells.py": "def cell_len(text):\n    return len(text)\n",
+            "shop/wrap.py": (
+                "from shop.cells import cell_len\n\n\n"
+                "def measure(words):\n    _len = cell_len\n    return [_len(word) for word in words]\n"
+            ),
+        },
+        dead_code=False,
+    )
+    edge = call_edge(graph, "shop/wrap.py:measure:Function", "shop/cells.py:cell_len:Function")
+    assert edge is not None
+    assert edge.metadata["via_alias"] == "_len"
+
+
+def test_alias_of_a_nested_def(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/report.py": (
+                "def render(rows):\n    def fmt(row):\n        return str(row)\n\n"
+                "    show = fmt\n    return [show(row) for row in rows]\n"
+            ),
+        },
+        dead_code=False,
+    )
+    assert call_edge(graph, "shop/report.py:render:Function", "shop/report.py:render.fmt:Function") is not None
+
+
+def test_a_name_bound_to_a_parameter_is_not_matched_by_name(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/hooks.py": "def callback(row):\n    return row\n",
+            "shop/report.py": "def apply(callback, rows):\n    f = callback\n    return [f(row) for row in rows]\n",
+        },
+        dead_code=False,
+    )
+    assert not [p for p in call_pairs(graph) if p[0] == "shop/report.py:apply:Function"]
