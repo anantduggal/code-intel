@@ -1,0 +1,82 @@
+"""The node a type written in a Python file names: one resolution for a base class (heritage: EXTENDS, IMPLEMENTS) and
+for an annotation (type analysis: USES_TYPE), on the import index and class resolver call tracing uses.
+
+So a base class and a call's receiver resolve alike. ``class AliasedGroup(click.Group)`` in a click example names the
+class ``click/core.py:Group`` through the package's re-export, the class call tracing already dispatches through;
+heritage and type analysis used to keep a copy of an older import index that binds no name for ``import click``, and
+named an ExternalModule ``click`` instead, inside click's own repository.
+
+- ``Name``: a class defined in the file, else what the file's imports bind to it (a class, function, constant or
+  external module), else an ExternalModule placeholder of that name (a builtin, or a name defined nowhere).
+- ``mod.Name`` (or deeper): the class call tracing resolves it to; else, ``mod`` being an external module, that module;
+  else, ``mod`` unbound, a placeholder named after it.
+- None when the name is first-party but no class (``pkg.missing``, a module named as a type): unknown, not a wrong
+  edge.
+
+A class read through another file (a package's re-export) makes that file a type source of the file being resolved,
+so an incremental build re-runs these stages there when the re-export changes (``KnowledgeGraph.files_typed_by``).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from code_intel.constants import NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
+from pipeline.call_tracer import class_resolver
+
+
+class TypeNames:
+    """Resolve type text in a file to a node id (see the module docstring), creating ExternalModule placeholders as
+    needed; ``record_sources`` then adds the files each resolution read to the graph's type sources."""
+
+    def __init__(self, graph: KnowledgeGraph, repo_path: Path) -> None:
+        self._graph = graph
+        self._classes = class_resolver(graph, repo_path)
+        # Every class by its simple name in its file, nested ones too (a method's ``Inner`` annotation).
+        self._same_file = {(n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CLASS}
+        self._externals = {n.id.split(":", 2)[1]: n for n in graph.iter_nodes() if n.kind == NodeKind.EXTERNAL_MODULE}
+        self._read: dict[str, set[str]] = {}
+
+    @property
+    def imports(self) -> dict[tuple[str, str], str]:
+        """(file, local name) -> node id: what each file's imports bind, as call tracing reads them."""
+        return self._classes.imports
+
+    def resolve(self, text: str, file_path: str) -> str | None:
+        """The node ``text`` names in ``file_path``, or None (first-party, but no class)."""
+        if "." in text:
+            return self._dotted(text, file_path)
+        target = self._same_file.get((file_path, text)) or self.imports.get((file_path, text))
+        if target is None:
+            return self._external(text)
+        return None if target.endswith(f":{NodeKind.FILE}") else target
+
+    def record_sources(self) -> None:
+        """Add the files the resolutions read, per resolved file, to what call tracing recorded for it."""
+        for path, read in self._read.items():
+            self._graph.add_type_sources(path, read)
+
+    def _dotted(self, text: str, file_path: str) -> str | None:
+        self._classes.reads = self._read.setdefault(file_path, set())
+        try:
+            cls = self._classes.class_ref(text, file_path)
+        finally:
+            self._classes.reads = None
+        if cls is not None:
+            return cls
+        root = text.split(".", 1)[0]
+        bound = self.imports.get((file_path, root))
+        if bound is None:
+            return self._external(root)
+        return bound if bound.endswith(f":{NodeKind.EXTERNAL_MODULE}") else None
+
+    def _external(self, name: str) -> str:
+        node = self._externals.get(name)
+        if node is None:
+            node_id = f"<external>:{name}:{NodeKind.EXTERNAL_MODULE}"
+            node = Node(id=node_id, name=name, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>")
+            self._graph.add_node(node)
+            self._externals[name] = node
+        return node.id

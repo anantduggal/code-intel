@@ -115,6 +115,13 @@ class KnowledgeGraph:
         else:
             self._type_sources.pop(file_path, None)
 
+    def add_type_sources(self, file_path: str, sources: Iterable[str]) -> None:
+        """Add to what ``set_type_sources`` recorded for ``file_path``: the files a later stage read to name its base
+        classes and annotations (pipeline.type_names), which run over the same files right after call tracing."""
+        found = frozenset(sources) - {file_path}
+        if found:
+            self._type_sources[file_path] = self._type_sources.get(file_path, frozenset()) | found
+
     @property
     def type_sources_kept(self) -> bool:
         """False for a graph unpickled from a build made before type sources were kept: ``files_typed_by`` cannot
@@ -122,7 +129,7 @@ class KnowledgeGraph:
         return self._type_sources_kept
 
     def files_typed_by(self, file_paths: set[str]) -> set[str]:
-        """Files whose calls were typed with a declaration in one of ``file_paths``."""
+        """Files whose calls, base classes or annotations were typed with a declaration in one of ``file_paths``."""
         return {f for f, sources in self._type_sources.items() if not sources.isdisjoint(file_paths)}
 
     def remove_nodes_for_files(self, file_paths: set[str]) -> list[str]:

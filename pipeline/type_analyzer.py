@@ -3,7 +3,8 @@
 Pipeline stage: takes a KnowledgeGraph enriched with IMPORTS edges (Phase 4)
 and function/method nodes (Phase 3), re-parses source files with tree-sitter
 to extract parameter and return type annotations, resolves type names to
-target nodes, and creates USES_TYPE edges.
+target nodes through pipeline.type_names (as heritage resolves base classes), and
+creates USES_TYPE edges.
 
 Edge semantics:
   - USES_TYPE with metadata {"context": "param"} for parameter annotations
@@ -24,9 +25,10 @@ from tree_sitter import Language, Parser
 
 from code_intel.constants import BUILTIN_TYPE_SKIP, TYPE_WRAPPERS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge, Node
+from code_intel.models import Edge
 from pipeline.parse_cache import cached_parse
 from pipeline.symbol_table import SymbolTable
+from pipeline.type_names import TypeNames
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +58,8 @@ def analyze_types(
     Returns:
         The same KnowledgeGraph enriched with USES_TYPE edges.
     """
-    # Build resolution indexes (always full — resolution targets can be anywhere)
-    import_name_index = _build_import_name_index(graph)
-    same_file_class_index = _build_same_file_class_index(graph)
-    external_modules = _collect_existing_externals(graph)
+    # Resolution reads the whole graph: a type can be defined anywhere
+    names = TypeNames(graph, repo_path)
 
     # Cache parsed files to avoid re-parsing the same file for multiple functions
     parsed_cache: dict[str, Any] = {}
@@ -94,7 +94,7 @@ def analyze_types(
         # Parameter types
         param_types = _extract_param_types(func_ast)
         for type_name in param_types:
-            target_id = _resolve_type_name(type_name, node.file_path, import_name_index, same_file_class_index, external_modules, graph)
+            target_id = names.resolve(type_name, node.file_path)
             if target_id is None or target_id == node.id:
                 continue
             edge_key = (target_id, "param")
@@ -115,7 +115,7 @@ def analyze_types(
         # Return type
         return_types = _extract_return_types(func_ast)
         for type_name in return_types:
-            target_id = _resolve_type_name(type_name, node.file_path, import_name_index, same_file_class_index, external_modules, graph)
+            target_id = names.resolve(type_name, node.file_path)
             if target_id is None or target_id == node.id:
                 continue
             edge_key = (target_id, "return")
@@ -133,63 +133,10 @@ def analyze_types(
             )
             uses_type_count += 1
 
+    names.record_sources()
     logger.info("Type analysis complete: %d USES_TYPE edges created", uses_type_count)
 
     return graph
-
-
-# ---------------------------------------------------------------------------
-# Index builders (duplicated from heritage.py to keep modules independent)
-# ---------------------------------------------------------------------------
-
-
-def _build_import_name_index(
-    graph: KnowledgeGraph,
-) -> dict[tuple[str, str], str]:
-    """Build (file_path, local_name) -> target_node_id from IMPORTS edges."""
-    index: dict[tuple[str, str], str] = {}
-    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
-        source_parts = edge.source_id.rsplit(":", 2)
-        if len(source_parts) < 3:
-            continue
-        file_path = source_parts[0]
-
-        alias = edge.metadata.get("alias")
-        if alias:
-            local_name = alias
-        else:
-            target_parts = edge.target_id.rsplit(":", 2)
-            if len(target_parts) < 3:
-                continue
-            local_name = target_parts[1]
-
-        index[(file_path, local_name)] = edge.target_id
-    return index
-
-
-def _build_same_file_class_index(
-    graph: KnowledgeGraph,
-) -> dict[tuple[str, str], str]:
-    """Build (file_path, class_name) -> class_node_id for same-file resolution."""
-    index: dict[tuple[str, str], str] = {}
-    for node in graph.iter_nodes():
-        if node.kind == NodeKind.CLASS:
-            index[(node.file_path, node.name)] = node.id
-    return index
-
-
-def _collect_existing_externals(
-    graph: KnowledgeGraph,
-) -> dict[str, Node]:
-    """Collect existing ExternalModule nodes keyed by root package name."""
-    externals: dict[str, Node] = {}
-    for node in graph.iter_nodes():
-        if node.kind == NodeKind.EXTERNAL_MODULE:
-            parts = node.id.split(":", 2)
-            if len(parts) >= 2:
-                pkg = parts[1]
-                externals[pkg] = node
-    return externals
 
 
 # ---------------------------------------------------------------------------
@@ -383,80 +330,3 @@ def _extract_from_type_child(node: Any) -> list[str]:
         return []  # None is in skip list
 
     return []
-
-
-# ---------------------------------------------------------------------------
-# Type name resolution
-# ---------------------------------------------------------------------------
-
-
-def _resolve_type_name(
-    type_name: str,
-    file_path: str,
-    import_name_index: dict[tuple[str, str], str],
-    same_file_class_index: dict[tuple[str, str], str],
-    external_modules: dict[str, Node],
-    graph: KnowledgeGraph,
-) -> str | None:
-    """Resolve a type name to a node ID.
-
-    Resolution cascade:
-    1. Same-file class index
-    2. Import name index
-    3. Dotted name resolution
-    4. Fallback: ExternalModule
-    """
-    # Handle dotted names
-    if "." in type_name:
-        return _resolve_dotted_type(type_name, file_path, import_name_index, external_modules, graph)
-
-    # 1. Same-file class
-    target_id = same_file_class_index.get((file_path, type_name))
-    if target_id is not None:
-        return target_id
-
-    # 2. Import-resolved
-    target_id = import_name_index.get((file_path, type_name))
-    if target_id is not None:
-        return target_id
-
-    # 3. Fallback: ExternalModule
-    return _get_or_create_external(type_name, external_modules, graph).id
-
-
-def _resolve_dotted_type(
-    type_name: str,
-    file_path: str,
-    import_name_index: dict[tuple[str, str], str],
-    external_modules: dict[str, Node],
-    graph: KnowledgeGraph,
-) -> str:
-    """Resolve a dotted type name (e.g., 'models.User')."""
-    root = type_name.split(".")[0]
-
-    target_id = import_name_index.get((file_path, root))
-    if target_id is not None:
-        if ":ExternalModule" in target_id:
-            return target_id
-        return target_id
-
-    return _get_or_create_external(root, external_modules, graph).id
-
-
-def _get_or_create_external(
-    root_package: str,
-    external_modules: dict[str, Node],
-    graph: KnowledgeGraph,
-) -> Node:
-    """Get or create an ExternalModule placeholder node."""
-    if root_package in external_modules:
-        return external_modules[root_package]
-    node = Node(
-        id=f"<external>:{root_package}:ExternalModule",
-        name=root_package,
-        kind=NodeKind.EXTERNAL_MODULE,
-        file_path="<external>",
-    )
-    graph.add_node(node)
-    external_modules[root_package] = node
-    return node
