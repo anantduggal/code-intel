@@ -817,7 +817,8 @@ def _resolve_imported_name(
             },
         )
 
-    # Fallback: if module resolves to a file, point to the File node
+    # Fallback: a name the module defines without a node (a type alias, a constant): the edge records the dependency
+    # on the module's File, and ``name_without_node`` says it binds neither the module nor the name to that File.
     if target_file:
         target_id = f"{target_file}:{Path(target_file).name}:File"
         return Edge(
@@ -830,6 +831,7 @@ def _resolve_imported_name(
                 "import_path": imp.module_path if imp.module_path else resolved_module,
                 "is_reexport": False,
                 "alias": alias,
+                "name_without_node": name,
             },
         )
 

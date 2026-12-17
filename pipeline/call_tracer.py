@@ -289,8 +289,12 @@ def _import_bindings(edge: Edge, files: dict[str, str]) -> list[tuple[str, str]]
     """The (local name, node id) pairs one IMPORTS edge binds in the importing file.
 
     An alias wins (``import a.b as w``, ``from x import y as w``). ``from x import y`` binds ``y``, and a module import
-    binds module names (see ``_module_bindings``).
+    binds module names (see ``_module_bindings``). ``from m import Y``, Y having no node, binds nothing: the edge only
+    points at m's File, and neither ``m`` (rich's ``repr(self)`` next to ``from .repr import Result`` is the builtin)
+    nor ``Y`` names that File.
     """
+    if edge.metadata.get("name_without_node"):
+        return []
     alias = edge.metadata.get("alias")
     if alias:
         return [(alias, edge.target_id)]
