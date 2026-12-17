@@ -18,6 +18,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -30,6 +31,7 @@ from code_intel.review.snapshot import git
 
 RULE = "readds-fixed-code"
 MAX_SEARCHES = 12  # pickaxe searches per review; each walks one file's history
+MAX_WORKERS = 4  # cap simultaneous git walks even on a wide machine
 MAX_FINDINGS = 3
 LINES_PER_HUNK = 2  # the most distinctive lines of each added hunk
 MIN_CHARS = 16  # shorter lines (`return None`, `else:`) recur everywhere and tell no history apart
@@ -50,7 +52,7 @@ _COMMENT = re.compile(r"^(#|//|/\*|\*|--)")
 _WORDS = re.compile(r"[A-Za-z_]\w*")
 _REF = re.compile(r"#(\d+)\b")
 _REVERT = re.compile(r"^\s*revert\b", re.IGNORECASE)
-_GIT_ERRORS = (subprocess.TimeoutExpired, OSError, ValueError)  # timeout, argument too long, an embedded NUL
+_GIT_ERRORS = (subprocess.TimeoutExpired, OSError, ValueError, RuntimeError)  # timeout, argument too long, an embedded NUL
 
 
 @dataclass
@@ -69,18 +71,17 @@ def check_readds_fixed_code(ctx: Context) -> list[Finding]:
         return []  # a folder snapshot without git: no history to read
     fixes: dict[tuple[str, str], _Fix] = {}
     deadline = time.monotonic() + TOTAL_SECONDS
-    for new_path, old_path, line, text in _candidates(ctx)[:MAX_SEARCHES]:
-        if time.monotonic() > deadline:
-            break
-        found = _fix_that_removed(repo, ctx.base.sha, old_path, text)
+    candidates = _candidates(ctx)[:MAX_SEARCHES]
+    matches = _search(repo, ctx.base.sha, candidates, deadline)
+    for (new_path, _, line, text), found in zip(candidates, matches, strict=True):
         if found is not None:
             fix = fixes.setdefault((found.sha, new_path), _Fix(found.sha, found.subject, found.time, new_path))
             fix.readded.append((line, text))
     if not fixes:
         return []
-    now = time.time() if ctx.head.repo is None else _commit_time(repo, ctx.head.sha)
+    now = time.time() if ctx.head.repo is None else _commit_time(repo, ctx.head.sha, deadline)
     ranked = sorted(fixes.values(), key=lambda f: (-len(f.readded), -f.time))
-    return [_finding(ctx, repo, f, now) for f in ranked[:MAX_FINDINGS]]
+    return [_finding(ctx, repo, f, now, deadline) for f in ranked[:MAX_FINDINGS]]
 
 
 def _candidates(ctx: Context) -> list[tuple[str, str, int, str]]:
@@ -133,17 +134,37 @@ def _distinctive(text: str) -> bool:
     return usable and not _COMMENT.match(text) and bool(_WORDS.search(text))
 
 
-def _fix_that_removed(repo: Path, base: str, path: str, text: str) -> _Fix | None:
+def _search(repo: Path, base: str, candidates: list[tuple[str, str, int, str]], deadline: float) -> list[_Fix | None]:
+    """Search independently, retaining candidate order for evidence, anchors and ties."""
+
+    def lookup(candidate: tuple[str, str, int, str]) -> _Fix | None:
+        _, path, _, text = candidate
+        until = min(deadline, time.monotonic() + SEARCH_TIMEOUT)
+        return _fix_that_removed(repo, base, path, text, until)
+
+    if len(candidates) < 2:
+        return [lookup(c) for c in candidates]
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        return list(pool.map(lookup, candidates))
+
+
+def _fix_that_removed(repo: Path, base: str, path: str, text: str, deadline: float) -> _Fix | None:
     """The last commit at *base* that changed how often *text* occurs in *path*, when it removed the text and is a
     code fix; None otherwise, and on any git error."""
-    out = _git_text(repo, "--literal-pathspecs", "log", f"-S{text}", "--format=%H%x1f%ct%x1f%s", "-n", "1", base, "--", path)
+    out = _git_text(repo, deadline, "--literal-pathspecs", "log", f"-S{text}", "--format=%H%x1f%ct%x1f%s", "-n", "1", base, "--", path)
     parts = out.strip().split("\x1f", 2)
     if len(parts) != 3:
         return None
     sha, ct, subject = parts
-    if _count(repo, f"{sha}^", path, text) <= _count(repo, sha, path, text):
-        return None  # it added the text (or moved it): not a removal
-    return _Fix(sha, subject, float(ct), path) if _is_fix(subject) else None
+    if not _is_fix(subject):
+        return None
+    before = _count(repo, f"{sha}^", path, text, deadline)
+    if not before:
+        return None
+    after = _count(repo, sha, path, text, deadline)
+    if after is None or before <= after:
+        return None
+    return _Fix(sha, subject, float(ct), path)
 
 
 def _is_fix(subject: str) -> bool:
@@ -153,42 +174,47 @@ def _is_fix(subject: str) -> bool:
     return is_code_fix(Reason("", subject, _REF.findall(subject), [], mechanical=is_mechanical(subject)))
 
 
-def _count(repo: Path, rev: str, path: str, text: str) -> int:
-    """How often *text* occurs in *path* at *rev*; 0 when the file is absent or git fails. Bytes, so a file that is
-    not UTF-8 cannot fail the review."""
+def _read(repo: Path, deadline: float, *args: str) -> bytes | None:
+    """Each git call gets only the remaining allowance. Do not start work after expiry."""
+    remaining = min(SEARCH_TIMEOUT, deadline - time.monotonic())
+    if remaining <= 0:
+        return None
     try:
-        blob = git(repo, "show", f"{rev}:{path}", check=False, binary=True, timeout=SEARCH_TIMEOUT)
+        out = git(repo, *args, binary=True, timeout=remaining)
     except _GIT_ERRORS:
-        return 0
-    return bytes(blob).count(text.encode()) if isinstance(blob, bytes) else 0
+        return None
+    return out if isinstance(out, bytes) else None
 
 
-def _git_text(repo: Path, *args: str) -> str:
-    """git's output as text, any bytes that are not UTF-8 replaced (a subject or a path may hold them); "" on a git
-    error, a timeout or an argument the system refuses."""
-    try:
-        out = git(repo, *args, check=False, binary=True, timeout=SEARCH_TIMEOUT)
-    except _GIT_ERRORS:
-        return ""
-    return bytes(out).decode("utf-8", errors="replace") if isinstance(out, bytes) else ""
+def _count(repo: Path, rev: str, path: str, text: str, deadline: float = float("inf")) -> int | None:
+    """Only a confirmed missing path counts as zero when its blob could not be read."""
+    blob = _read(repo, deadline, "show", f"{rev}:{path}")
+    if blob is not None:
+        return blob.count(text.encode())
+    entry = _read(repo, deadline, "--literal-pathspecs", "ls-tree", "-z", rev, "--", path)
+    return 0 if entry == b"" else None
 
 
-def _commit_time(repo: Path, sha: str) -> float:
+def _git_text(repo: Path, deadline: float, *args: str) -> str:
+    return (_read(repo, deadline, *args) or b"").decode("utf-8", errors="replace")
+
+
+def _commit_time(repo: Path, sha: str, deadline: float) -> float:
     """The commit's date; now, when git cannot say."""
-    out = _git_text(repo, "show", "-s", "--format=%ct", sha).strip()
+    out = _git_text(repo, deadline, "show", "-s", "--format=%ct", sha).strip()
     return float(out) if out.isdigit() else time.time()
 
 
-def _fix_tests(repo: Path, sha: str) -> list[str]:
+def _fix_tests(repo: Path, sha: str, deadline: float) -> list[str]:
     """The test files the fix commit added or changed: the tests that pin what it fixed."""
-    out = _git_text(repo, "show", "--format=", "--name-only", "--no-renames", sha)
+    out = _git_text(repo, deadline, "show", "--format=", "--name-only", "--no-renames", sha)
     return [p for p in out.splitlines() if p and is_test_path(p)]
 
 
-def _finding(ctx: Context, repo: Path, fix: _Fix, now: float) -> Finding:
+def _finding(ctx: Context, repo: Path, fix: _Fix, now: float, deadline: float) -> Finding:
     days = max(0, round((now - fix.time) / 86400))
     refs = _REF.findall(fix.subject)
-    tests = _fix_tests(repo, fix.sha)
+    tests = _fix_tests(repo, fix.sha, deadline)
     line, _text = fix.readded[0]
     pinned = f"; the fix's tests are {', '.join(tests[:3])}." if tests else "."
     return Finding(
