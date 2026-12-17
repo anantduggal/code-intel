@@ -25,12 +25,10 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
+from pipeline.parser import extract_file_symbols
 
 _DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT})
-
-# Python definitions: def/class at any indent, module-level assignments.
-_PY_DEF = re.compile(r"^[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+([A-Za-z_]\w*)", re.M)
-_PY_ASSIGN = re.compile(r"^([A-Za-z_]\w*)[ \t]*(?::[^=\n]*)?=(?!=)", re.M)
 
 
 def _is_dunder(name: str) -> bool:
@@ -41,21 +39,31 @@ def _short(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
-def python_definition_names(source: str) -> set[str]:
-    """Names a Python source defines (functions, classes, methods, module-level names)."""
-    names = set(_PY_DEF.findall(source)) | set(_PY_ASSIGN.findall(source))
-    return {n for n in names if not _is_dunder(n)}
+def _definition_names(nodes: Iterable[Node]) -> set[str]:
+    """The short, non-dunder names of the definitions among ``nodes``: what an import or a name-only call binds to."""
+    names = {_short(n.name) for n in nodes if n.kind in _DEF_KINDS}
+    return {name for name in names if not _is_dunder(name)}
+
+
+def parsed_definition_names(repo_path: Path, file_path: str) -> set[str]:
+    """Names a build would extract from the Python file as it is now: the parser's own view, the one the graph holds.
+
+    Like is compared with like, so a file whose definitions did not change has no changed names. A regex over the
+    source used to stand in here. It also saw module-level assignments (``console = Console()``) and ``def`` lines in
+    docstrings, none of which is a node, so editing such a file re-did every file that mentions those names (59 of
+    rich's 190 one-file edits; the files re-done beyond the edited one, summed over them all, 689 -> 4,091).
+    """
+    extracted = extract_file_symbols(repo_path, file_path)
+    return _definition_names(extracted[0]) if extracted is not None else set()
 
 
 def graph_definition_names(graph: KnowledgeGraph, files: set[str]) -> dict[str, set[str]]:
     """Definition names per file, read from the graph (the previous build's view)."""
-    out: dict[str, set[str]] = {f: set() for f in files}
+    by_file: dict[str, list[Node]] = {f: [] for f in files}
     for node in graph.iter_nodes():
-        if node.file_path in out and node.kind in _DEF_KINDS:
-            name = _short(node.name)
-            if not _is_dunder(name):
-                out[node.file_path].add(name)
-    return out
+        if node.file_path in by_file:
+            by_file[node.file_path].append(node)
+    return {f: _definition_names(nodes) for f, nodes in by_file.items()}
 
 
 def module_names(path: str) -> set[str]:
@@ -78,7 +86,7 @@ def changed_definition_names(
 
     Args:
         old_names_by_file: Definition names per changed file in the previous build.
-        repo_path: Repository root (current sources are read from disk).
+        repo_path: Repository root (current sources are read from disk and parsed as a build parses them).
         present_files: Changed files that exist now (added or modified, rename targets).
         added_or_gone_files: Files that were added, deleted or renamed (old and new path).
     """
@@ -86,12 +94,7 @@ def changed_definition_names(
     present = set(present_files)
     for f in set(old_names_by_file) | present:
         old = old_names_by_file.get(f, set())
-        new: set[str] = set()
-        if f in present and f.endswith(".py"):
-            try:
-                new = python_definition_names((repo_path / f).read_text(errors="replace"))
-            except OSError:
-                new = set()
+        new = parsed_definition_names(repo_path, f) if f in present and f.endswith(".py") else set()
         changed |= old ^ new
     for f in added_or_gone_files:
         changed |= module_names(f)

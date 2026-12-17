@@ -5,28 +5,36 @@ from __future__ import annotations
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.name_cascade import (
     changed_definition_names,
     files_mentioning,
     graph_definition_names,
     module_names,
-    python_definition_names,
+    parsed_definition_names,
+)
+
+CART = (
+    "TAX_RATE = 0.2\n"
+    "items: list = []\n"
+    "console = Console()\n\n\n"
+    "class Cart:\n"
+    '    """Use it as:\n\ndef helper():\n    pass\n"""\n\n'
+    "    def __init__(self):\n        self.x = 1\n\n"
+    "    async def checkout(self):\n        return 1\n\n\n"
+    "def total():\n    inner = 3\n"
 )
 
 
-def test_python_definition_names() -> None:
-    src = (
-        "TAX_RATE = 0.2\n"
-        "items: list = []\n"
-        "class Cart:\n"
-        "    def __init__(self):\n"
-        "        self.x = 1\n"
-        "    async def checkout(self):\n"
-        "        return x == 1\n"
-        "def total():\n"
-        "    inner = 3\n"
-    )
-    assert python_definition_names(src) == {"TAX_RATE", "items", "Cart", "checkout", "total"}
+def test_parsed_definition_names_are_what_a_build_puts_in_the_graph(tmp_path) -> None:
+    """The parser's own view: a module-level name that is no constant (``items``, ``console``) and a ``def`` line in a
+    docstring are no definitions, and a file the build skips (a parse error, a missing file) has none."""
+    files = {"shop/__init__.py": "", "shop/cart.py": CART, "shop/broken.py": "def total(:\n"}
+    graph = build_python_graph(tmp_path, files, dead_code=False)
+    assert parsed_definition_names(tmp_path, "shop/cart.py") == {"TAX_RATE", "Cart", "checkout", "total"}
+    for path in ("shop/cart.py", "shop/broken.py"):
+        assert graph_definition_names(graph, {path}) == {path: parsed_definition_names(tmp_path, path)}
+    assert parsed_definition_names(tmp_path, "shop/missing.py") == set()
 
 
 def test_module_names() -> None:
@@ -50,6 +58,13 @@ def test_changed_names_added_removed_and_modules(tmp_path) -> None:
 
 def test_body_only_change_has_no_changed_names(tmp_path) -> None:
     (tmp_path / "cart.py").write_text("def total():\n    return 2\n")
+    assert changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set()) == set()
+
+
+def test_an_edit_that_leaves_definitions_alone_changes_no_name(tmp_path) -> None:
+    """Though the file binds module-level names that are no symbols: a regex over the source saw ``console`` as new on
+    every edit of such a file, and re-did every file that mentions it."""
+    (tmp_path / "cart.py").write_text("console = Console()\n\n\ndef total():\n    return 2\n")
     assert changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set()) == set()
 
 

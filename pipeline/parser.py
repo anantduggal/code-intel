@@ -53,7 +53,6 @@ def parse_repo(
     Returns:
         Tuple of (enriched KnowledgeGraph, SymbolTable).
     """
-    _ast_cache: dict[str, Tree] = {}
     symbol_table = SymbolTable()
     parser = Parser(PY_LANGUAGE)
 
@@ -64,29 +63,10 @@ def parse_repo(
             continue
 
         file_path = node.file_path
-
-        if skip_reason(file_path) is not None:  # generated code
+        extracted = extract_file_symbols(repo_path, file_path, parser)
+        if extracted is None:
             continue
-
-        is_test = _is_test_file(file_path)
-
-        # Read file bytes
-        try:
-            source = (repo_path / file_path).read_bytes()
-        except OSError:
-            continue
-
-        # Parse via tree-sitter
-        tree = cached_parse(parser, source)
-        _ast_cache[file_path] = tree
-
-        if skip_reason(file_path, tree) is not None:  # a parse error anywhere: no partial entries
-            continue
-
-        module_path = _file_to_module(file_path)
-
-        # Extract symbols and DEFINES edges
-        symbol_nodes, defines_edges = _extract_symbols(tree, source, file_path, module_path, is_test)
+        symbol_nodes, defines_edges, tree = extracted
 
         for sym_node in symbol_nodes:
             graph.add_node(sym_node)
@@ -122,6 +102,25 @@ def skip_reason(file_path: str, tree: Tree | None = None) -> str | None:
 def parse_tree(source: bytes) -> Tree:
     """*source* as :func:`parse_repo` parses it (cached by content)."""
     return cached_parse(Parser(PY_LANGUAGE), source)
+
+
+def extract_file_symbols(
+    repo_path: Path, file_path: str, parser: Parser | None = None,
+) -> tuple[list[Node], list[Edge], Tree] | None:
+    """The symbol nodes and DEFINES edges a build extracts from one Python file, with its tree. None for a file the
+    build skips (:func:`skip_reason`: generated code, or a parse error anywhere, so no partial entries) or cannot
+    read."""
+    if skip_reason(file_path) is not None:
+        return None
+    try:
+        source = (repo_path / file_path).read_bytes()
+    except OSError:
+        return None
+    tree = cached_parse(parser or Parser(PY_LANGUAGE), source)
+    if skip_reason(file_path, tree) is not None:
+        return None
+    nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), _is_test_file(file_path))
+    return nodes, edges, tree
 
 
 def _should_skip(file_path: str) -> bool:
