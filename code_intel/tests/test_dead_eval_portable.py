@@ -3,6 +3,9 @@ and on the worker every code-intel checkout can share one environment."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -34,3 +37,19 @@ def test_a_shared_interpreter_runs_the_checkout_from_pythonpath(monkeypatch: pyt
     assert env["PYTHONPATH"].split(":") == ["/w/old", "/w/harness"]
     cmd, _ = tools.checkout_command(Path("/w/old"), ["python", "extract.py", "g.db"])
     assert cmd == ["/venvs/lock-1/bin/python", "extract.py", "g.db"]
+
+
+def test_a_build_and_the_extractor_agree_on_where_the_graph_is(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # `code-intel build --db <state>/graph.db` publishes the database under <state>/graphs/<revision>/; the extractor
+    # must read that one: a read-only open of the bare path finds no database, and every benchmark run errored
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def used():\n    return 1\n\n\ndef unused():\n    return 2\n\n\nused()\n")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, env=env)
+    monkeypatch.setenv("DEAD_EVAL_PYTHON", sys.executable)
+    db = tmp_path / "state" / "graph.db"
+    tools.build_code_intel("code-intel", repo, db, timeout=300)
+    rows = {r["name"]: r["status"] for r in tools.extract_code_intel("code-intel", db) if r.get("kind") == "Function"}
+    assert rows == {"used": "alive", "unused": "dead"}
