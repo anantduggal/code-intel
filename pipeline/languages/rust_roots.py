@@ -117,7 +117,7 @@ class _PublicReach:
         self.st, self.graph = st, graph
         self.modules = _modules(st)
         self.types = self._lib_types()
-        self.reach: set[int] = set()  # modules nameable from outside the crate
+        self.reach = {id(m) for m in self.modules if m.crate.kind == "lib" and m.parent is None}
         self.items: set[int] = set()  # items re-exported one by one
 
     def is_pub(self, item: Item) -> bool:
@@ -131,12 +131,11 @@ class _PublicReach:
             pass
 
     def _reach_modules(self) -> bool:
-        added = False
+        before = len(self.reach)
         for m in self.modules:
-            if id(m) not in self.reach and m.crate.kind == "lib" and (m.parent is None or (m.public and id(m.parent) in self.reach)):
-                self.reach.add(id(m))
-                added = True
-        return added
+            if id(m) in self.reach:
+                self.reach.update(id(m.children[name]) for name in m.public_children)
+        return len(self.reach) != before
 
     def _reach_uses(self) -> bool:
         added = False

@@ -92,7 +92,7 @@ class Module:
     cfg: tuple[str, ...] = ()  # cfg(...) gates on the `mod` declarations that lead here
     uses: list[Use] = field(default_factory=list)  # module-level `use` bindings (incl. `pub use` re-exports)
     macro_use: bool = False  # declared `#[macro_use] mod x`: its macros stay visible after the declaration
-    public: bool = False  # declared `pub mod x`: a library's public API goes through it (dead-code roots)
+    public_children: set[str] = field(default_factory=set)  # visibility belongs to the binding, not the file
 
     @property
     def qual(self) -> str:
@@ -412,9 +412,13 @@ class RustPlugin(BaseLanguagePlugin):
                 for name, path_attr, inline, cfg_test, cfgs, macro_use in self._mod_decls(trees[cur.path].root_node,
                                                                                           sources[cur.path]):
                     child = self._child_file(st, cur, name, path_attr, inline)
-                    if child is None or child.module is not None:
+                    if child is None:
                         continue
                     parent = self._inline_module(cur.module, inline)
+                    if child.module is not None:
+                        # A test can include a library source again with #[path]. Bind it without parsing it twice.
+                        parent.children.setdefault(name, child.module)
+                        continue
                     mod = Module(crate, (*parent.path, name), child.path, parent, cfg=(*parent.cfg, *cfgs),
                                  macro_use=macro_use)
                     parent.children[name] = mod
@@ -423,14 +427,23 @@ class RustPlugin(BaseLanguagePlugin):
                     child.is_test = cur.is_test or cfg_test
                     st.modules[child.path] = mod
                     queue.append(child)
-        for rf in st.files.values():  # orphans: nearest package, path-derived module
+        self._place_orphans(st, mount)
+
+    @staticmethod
+    def _orphan_crate(st: _RepoState, rf: RustFile, mount: str) -> Crate:
+        """Prefer the nearest package's library, falling back to a file-local crate."""
+        pkg = max((c for c in st.crates if rf.path.startswith(mount + c.manifest_dir + "/" if c.manifest_dir else mount)),
+                  key=lambda c: (len(c.manifest_dir), c.kind == "lib"), default=None)
+        return pkg or Crate(_crate_ident(PurePosixPath(rf.rel).parts[0]) if "/" in rf.rel else "crate", "", "lib",
+                            rf.path, "")
+
+    def _place_orphans(self, st: _RepoState, mount: str) -> None:
+        """Give files outside every module tree a path in the nearest package."""
+        for rf in st.files.values():
             if rf.module is not None:
                 continue
             rf.orphan = True
-            pkg = max((c for c in st.crates if rf.path.startswith(mount + c.manifest_dir + "/" if c.manifest_dir else mount)),
-                      key=lambda c: (len(c.manifest_dir), c.kind == "lib"), default=None)
-            crate = pkg or Crate(_crate_ident(PurePosixPath(rf.rel).parts[0]) if "/" in rf.rel else "crate", "", "lib",
-                                 rf.path, "")
+            crate = self._orphan_crate(st, rf, mount)
             rel = rf.rel[len(crate.manifest_dir) + 1:] if crate.manifest_dir else rf.rel
             parts = list(PurePosixPath(rel).with_suffix("").parts)
             if parts and parts[0] in ("src", "tests", "examples", "benches"):
@@ -1000,10 +1013,17 @@ class _Emitter:
         v = next((c for c in node.named_children if c.type == "visibility_modifier"), None)
         return self.t(v) if v is not None else ""
 
-    def _mark_public(self, decl, module: Module | None) -> None:
-        """`pub mod x`: a library's public API goes through the module (a dead-code root, rust_roots.py)."""
-        if module is not None and self._vis(decl) == "pub":
-            module.public = True
+    def _module(self, decl, module: Module, name: str, prefix: str, parent_id: str, is_test: bool) -> None:
+        """Emit an inline module or use an existing file binding. Only this declaration grants visibility."""
+        body = decl.child_by_field_name("body")
+        if body is not None:
+            attrs, _doc = self._leading(decl)
+            inner = self.p._inline_module(module, (name,))
+            inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, attrs)
+            test = is_test or _any(_CFG_TEST.search, attrs)
+            self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
+        if name in module.children and self._vis(decl) == "pub":
+            module.public_children.add(name)
 
     def _add(self, *, kind: NodeKind, symbol: str, name: str, qual: str, decl, parent_id: str, is_test: bool,
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
@@ -1121,17 +1141,8 @@ class _Emitter:
                     root = root.parent
                 if root is not module:
                     root.items[name + "!"].append(item)
-        elif t == "mod_item" and name_node is not None:
-            body = child.child_by_field_name("body")
-            if body is not None and not in_fn:
-                name = self.t(name_node)
-                attrs, _doc = self._leading(child)
-                inner = self.p._inline_module(module, (name,))
-                inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, attrs)
-                test = is_test or _any(_CFG_TEST.search, attrs)
-                self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
-            if not in_fn:  # `mod x;` was placed with the module tree; `mod x { .. }` just above
-                self._mark_public(child, module.children.get(self.t(name_node)))
+        elif t == "mod_item" and name_node is not None and not in_fn:
+            self._module(child, module, self.t(name_node), prefix, parent_id, is_test)
         elif t == "impl_item":
             body = child.child_by_field_name("body")
             ty = child.child_by_field_name("type")
