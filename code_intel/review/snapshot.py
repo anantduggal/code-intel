@@ -196,7 +196,7 @@ class SnapshotBuilder:
         return Snapshot(ref, sha, root, graph, files, repo=self.repo)
 
     def from_dir(self, root: Path, files: list[str], label: str = "TREE") -> Snapshot:
-        """A snapshot of a folder that is not a commit (a benchmark's mutated copy of a tree)."""
+        """A snapshot of a folder that is not a commit (a mutated copy of a tree, for tests and evaluations)."""
         return Snapshot(label, label, root, build_graph(root, files, self.log), files)
 
     def scratch(self) -> Path:

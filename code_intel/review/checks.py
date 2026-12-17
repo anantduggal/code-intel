@@ -40,9 +40,7 @@ if TYPE_CHECKING:
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
-# A hub has at least this many distinct callers AND is in the top decile of fan-in (hub_threshold). The decile keeps
-# the rule relative: on click the p90 fan-in is 5, so a fixed bar of 8 would miss most of click's real hubs, while on
-# a large repo the decile alone would call a function with 2 callers a hub.
+# A hub has at least this many distinct callers AND is in the top decile of fan-in (hub_threshold).
 HUB_MIN_CALLERS = 5
 # Names too common to search for as text: a textual match says nothing.
 _COMMON_NAMES = frozenset({"get", "set", "run", "main", "call", "init", "load", "save", "read", "write", "open",
@@ -178,10 +176,9 @@ class Index:
         """The tests code-intel's test selection (:mod:`code_intel.advanced.tests_for`) finds for *sid*, ranked: call
         paths first (``depth`` hops), then paths through an object of a class (``may``), then tests named after it.
 
-        It follows fixtures, heritage, imports and class names read in code, not only reverse calls. Against
-        per-test coverage on click and rich it finds 86.5% / 82.2% of the tests that run a function, where reverse
-        CALLS within 4 hops found 5.8% / 12.4% (ADR 0036). The view over this snapshot's graph is built once; each
-        symbol's answer is cached."""
+        It follows fixtures, heritage, imports and class names read in code, not only reverse calls, so it finds far
+        more of the tests that run a function than reverse calls do (the measurement is in ADR 0036). The view over
+        this snapshot's graph is built once; each symbol's answer is cached."""
         if sid not in self._selected:
             from code_intel.advanced.graphview import MemoryView
             from code_intel.advanced.tests_for import select_tests
@@ -526,10 +523,9 @@ def check_removed_overrides(ctx: Context) -> list[Finding]:
         renamed = sid in ctx.renamed
         new_name = ctx.hix.symbols[ctx.renamed[sid]].name if renamed else ""
         cls = qual_of(class_id_of(bn) or "")
-        # The base hierarchy renamed the hook too (click 4f776f2: Parameter.consume_value became a deprecated shim
-        # over _consume_value, and Option.consume_value became Option._consume_value): the override still
-        # overrides, under its new name. Measured on click's last 30 merged commits this was the only override
-        # warning that was not a behaviour change, so it is a note, not a warning.
+        # The base hierarchy renamed the hook too: the override still overrides, under its new name, so calls through
+        # the base type reach it as before. No override was lost, so this is a note, not a warning; only code that
+        # still calls the old name on this class needs a look (the base may keep the old name as a shim).
         retargeted = None
         if renamed and class_id_of(bn) in ctx.hix.symbols:
             retargeted = next((m for anc in ctx.hix.ancestors(class_id_of(bn))
@@ -1059,11 +1055,9 @@ def _untested_hub(ctx: Context, n: Node) -> Finding | None:
     fan = ix.fan_in(sid)
     if fan < ctx.hub_min or ix.tests_reaching(sid, limit=12):
         return None
-    # The test selection (calls, fixtures, heritage, imports, names) found nothing. Still a note, not a warning:
-    # against per-test coverage on click 8.1.7 (199 functions with a caller, 17 that no test runs), "the selection
-    # finds no test" was right for 9 of 27; reverse CALLS within 4 hops, the search used before, for 15 of 152. Every
-    # hub of click (14) and rich (34) is run by a test: the selection flagged none of them, reverse CALLS flagged 3
-    # click hubs. (eval/review/untested_truth.py)
+    # The test selection (calls, fixtures, heritage, imports, names) found nothing. Still a note, not a warning: a
+    # test can run a function through links no static analysis sees (a CLI runner, dynamic dispatch, a plug-in), so
+    # "no test found" is often wrong about a single function (eval/review/untested_truth.py measures it).
     files = ix.caller_files(sid)
     return Finding(
         rule="untested-hub-change", severity="info", confidence=0.4,

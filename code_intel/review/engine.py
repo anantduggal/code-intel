@@ -134,7 +134,7 @@ def review_snapshots(
     report: Report | None = None,
     timings: dict[str, float] | None = None,
 ) -> Report:
-    """Run the checks on two built snapshots and their diff (the engine without git: benchmarks call this)."""
+    """Run the checks on two built snapshots and their diff (the engine without git: evaluations call this)."""
     report = report or Report(bsnap.ref, hsnap.ref, bsnap.sha, hsnap.sha)
     timings = timings if timings is not None else {}
     if not report.files:

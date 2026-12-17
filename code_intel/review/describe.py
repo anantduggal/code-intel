@@ -264,8 +264,8 @@ _MAX_IGNORED = 50  # --ignore-rev arguments per blame call
 class _LineOwners:
     """Who wrote each line of one file at one commit.
 
-    A formatter pass owns every line it touched, so plain blame answers "black" for much of a formatted file (12.5%
-    of click's src lines), and a reformat says nothing about why a line exists. So blame looks again past each
+    A formatter pass owns every line it touched, so plain blame answers "black" for much of a formatted file (a large share
+    of a formatted repository's lines), and a reformat says nothing about why a line exists. So blame looks again past each
     commit that only reformats, and :attr:`past` records the ones it looked past: plain ``git blame`` names them,
     and the finding must say why it names another commit."""
 

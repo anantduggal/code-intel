@@ -111,8 +111,8 @@ def test_a_file_added_or_deleted_whole_is_changed_on_each_of_its_lines(shop):
 
 
 def test_a_hub_no_test_reaches_is_a_note_not_a_warning(git_repo):
-    # Five modules call `fmt`, and the test selection finds no test for it. On click that is right for one function
-    # in three (eval/review/untested_truth.py), so it is reported as a lead, never as a warning.
+    # Five modules call `fmt`, and the test selection finds no test for it. "No test found" is often wrong about a
+    # single function (eval/review/untested_truth.py), so it is reported as a lead, never as a warning.
     repo = git_repo("hub")
     repo.write("pyproject.toml", PYPROJECT)
     repo.write("app/__init__.py", "")
