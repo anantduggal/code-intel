@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -978,3 +979,42 @@ def test_codex_events_are_kept_per_call_only_when_asked_and_the_answer_still_com
     assert sorted(p.name for p in folder.iterdir()) == ["001-1.jsonl", "002-1.jsonl"]
     assert (folder / "001-1.jsonl").read_text() == events + reply
     assert backend.last_agent_message('{"msg": {"type": "agent_message", "message": "older form"}}\nnot json') == "older form"
+
+
+def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute_path(tmp_path, monkeypatch):
+    seen: list[dict[str, Any]] = []
+
+    def fake_run(argv, **kw):
+        env = kw.get("env")
+        zdot = (env or {}).get("ZDOTDIR")
+        seen.append({"argv": argv, "prompt": kw["input"], "env": env, "zdotdir_empty": zdot and os.listdir(zdot) == []})
+        Path(argv[argv.index("-o") + 1]).write_text('{"issues": []}')
+        return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.delenv(backend.EVENTS_ENV, raising=False)
+    monkeypatch.delenv(backend.EXEC_ENV, raising=False)
+    backend.codex_review_complete(tmp_path)("review", "m")
+    off = seen[-1]
+    assert off["argv"][off["argv"].index("--sandbox") + 1] == "read-only" and off["env"] is None  # unset: as it was
+    assert off["prompt"] == "review" + backend.CODEX_NOTE
+    bin_dir = tmp_path / "envs" / "row" / "bin"
+    bin_dir.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(backend.EXEC_ENV, "envs/row/bin/")  # relative: the shell runs in the head's folder, not here
+    with pytest.raises(backend.NoBackend, match="no executable python"):  # before any model call
+        backend.codex_review_complete(tmp_path)
+    for name in ("python", "pytest"):
+        (bin_dir / name).write_text("#!/bin/sh\n")
+        (bin_dir / name).chmod(0o755)
+    backend.codex_review_complete(tmp_path)("review", "m")
+    on = seen[-1]
+    argv = on["argv"]
+    assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+    assert "sandbox_workspace_write.network_access=false" in [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
+    assert on["env"]["PATH"].startswith(f"{bin_dir}{os.pathsep}")  # absolute, without the trailing slash
+    assert on["zdotdir_empty"]  # zsh reads no user profile
+    assert f"{bin_dir}/python" in on["prompt"] and f"{bin_dir}/pytest" in on["prompt"]  # a login shell may put
+    assert "You cannot write files" not in on["prompt"]  # another python first on PATH, so the note names the path
+    backend.codex_review_complete(tmp_path, note=False)("my own prompt", "m")  # a prompt of the user's own
+    assert seen[-1]["prompt"] == "my own prompt" + backend.CODEX_EXEC_PATHS.format(bin=str(bin_dir))

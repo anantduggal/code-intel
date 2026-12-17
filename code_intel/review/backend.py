@@ -256,14 +256,42 @@ CODEX_NOTE = (
 )
 
 
-def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, events: bool = False) -> list[str]:
+#: When set, the bin folder of an environment the change's head is installed in, with its test dependencies: the codex
+#: reviewer may RUN code there (python, pytest) to check a contract the change relies on. The sandbox becomes
+#: workspace-write with no network (writes land in the disposable export of the head, and the temp folder), the folder
+#: goes first on PATH, and the note names its interpreter by absolute path: codex runs commands in a login shell whose
+#: profile may put another python first (the shell also gets an empty ``ZDOTDIR``, so zsh reads no user profile). A
+#: folder without an executable ``python`` fails before any model call. The caller builds the environment beforehand,
+#: and its ``python`` and ``pytest`` should be wrappers that cap each run's time: a hung run otherwise holds the draw
+#: until :data:`AGENT_TIMEOUT`.
+EXEC_ENV = "CODE_INTEL_CODEX_EXEC"
+CODEX_EXEC_NOTE = (
+    "\n\nYour working folder holds the repository at the change's head, installed with its test dependencies. Read it "
+    "with read-only commands (rg, cat, sed -n) to do the walk: the callers, and the functions the changed code calls, "
+    "two or three calls down, also in files the diff does not touch. You can also RUN code to check a contract or an "
+    "invariant the change relies on: run python as {bin}/python and pytest as {bin}/pytest (a bare `python` may be "
+    "another interpreter). Keep each run short: one test file, or a few lines. What you write goes to a scratch copy, "
+    "and there is no network. Then answer as asked above, with the JSON object alone."
+)
+#: The same, for a prompt of the user's own (which gets no walk note): where the interpreter is, and the rules.
+CODEX_EXEC_PATHS = (
+    "\n\nYou can RUN code here: python as {bin}/python and pytest as {bin}/pytest (a bare `python` may be another "
+    "interpreter). What you write goes to a scratch copy, and there is no network."
+)
+
+
+def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, events: bool = False, execute: bool = False) -> list[str]:
     """The ``codex exec`` command of the codex reviewer: read-only sandbox (no writes, no network), no session saved,
     no user config file (so no profile or MCP server of the machine's), no exec-policy rules files, the features of
     :data:`CODEX_REVIEW_OFF` off, and :data:`CODEX_REVIEW_CONFIG`. The answer goes to *answer*; the prompt to stdin.
     *mcp*: ``-c`` values for the one MCP server ``--graph-tools`` gives it (:mod:`code_intel.review.graph_tools`), set
     after ``mcp_servers={}``, so it is the only one; without them the command is as it was. *events*: also print the
-    JSON event stream on stdout (``--json``; :data:`EVENTS_ENV`)."""
-    argv = ["codex", "exec", "-m", model, "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral"]
+    JSON event stream on stdout (``--json``; :data:`EVENTS_ENV`). *execute*: a workspace-write sandbox with no network
+    (:data:`EXEC_ENV`), so the model can run code."""
+    sandbox = (
+        ["--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false"] if execute else ["--sandbox", "read-only"]
+    )
+    argv = ["codex", "exec", "-m", model, *sandbox, "--skip-git-repo-check", "--ephemeral"]
     argv += ["--ignore-user-config", "--ignore-rules"]
     for feature in CODEX_REVIEW_OFF:
         argv += ["--disable", feature]
@@ -288,17 +316,24 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
     :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so, whatever the prompt. A draw whose server came up but was never called is
     asked once more (:data:`~code_intel.review.graph_tools.REPROMPT`), and every draw's calls are recorded.
 
-    With :data:`EVENTS_ENV` set, each call's event stream is kept in that folder."""
+    With :data:`EVENTS_ENV` set, each call's event stream is kept in that folder; with :data:`EXEC_ENV`, the model can
+    run code in an environment the caller installed (:data:`CODEX_EXEC_NOTE`)."""
     calls = itertools.count(1)
+    bin_dir = exec_bin()
 
     def run(prompt: str, model: str, mcp: list[str] | None, tag: str) -> str:
         events = os.environ.get(EVENTS_ENV) or ""
         with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out:
+            env = None
+            if bin_dir:  # an empty ZDOTDIR: zsh reads no user profile that could put another python first
+                os.mkdir(zdotdir := os.path.join(out, "zdotdir"))
+                env = os.environ | {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
             answer = os.path.join(out, "answer.txt")
             proc = subprocess.run(
-                codex_review_argv(model, answer, mcp, events=bool(events)),
+                codex_review_argv(model, answer, mcp, events=bool(events), execute=bool(bin_dir)),
                 input=prompt,
                 cwd=tree,
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=AGENT_TIMEOUT,
@@ -316,7 +351,10 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
         return text
 
     def complete(prompt: str, model: str) -> str:
-        prompt += CODEX_NOTE if note else ""
+        if bin_dir:  # the model is always told where the interpreter is, also with a prompt of the user's own
+            prompt += (CODEX_EXEC_NOTE if note else CODEX_EXEC_PATHS).format(bin=bin_dir)
+        else:
+            prompt += CODEX_NOTE if note else ""
         if graph_tools is None:
             return run(prompt, model, None, f"{next(calls):03d}-1")
         from code_intel.review.graph_tools import GRAPH_NOTE, REPROMPT
@@ -331,6 +369,18 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
         return text
 
     return complete
+
+
+def exec_bin() -> str:
+    """The bin folder :data:`EXEC_ENV` names, as an absolute path ("" when unset). Raises :class:`NoBackend` when it
+    holds no executable ``python``: the model would otherwise run whatever python its shell finds first."""
+    raw = os.environ.get(EXEC_ENV) or ""
+    if not raw:
+        return ""
+    bin_dir = os.path.abspath(raw)
+    if not os.access(os.path.join(bin_dir, "python"), os.X_OK):
+        raise NoBackend(f"{EXEC_ENV}={raw}: no executable python there; name the bin folder of an environment the head is installed in")
+    return bin_dir
 
 
 def last_agent_message(stdout: str) -> str:
