@@ -1,0 +1,230 @@
+"""Review skills: a skill fires on the kind of code a change touches (its tags), never on names, and only then."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from code_intel.review import skills
+from code_intel.review.engine import review
+from code_intel.review.skills import Change, catalog, load, match
+from code_intel.review.tags import TAGS, Tagger, tag_change
+
+ORDERS = '''"""A small order service."""
+import os
+from dataclasses import dataclass
+
+
+@dataclass
+class Order:
+    id: int
+    total: float
+
+    def amount(self):
+        return self.total
+
+
+class Plain:
+    label = "plain"
+
+
+def fetch(client, order_id):
+    return client.get(order_id)
+
+
+def timeout():
+    return int(os.environ.get("ORDER_TIMEOUT", "10"))
+
+
+def total_of(order):
+    return order.total * 1
+'''
+
+API = """from svc.orders import Order, fetch, total_of
+
+
+def show(client, order_id):
+    order = fetch(client, order_id)
+    return Order(id=order_id, total=total_of(order))
+"""
+
+
+@pytest.fixture
+def svc(git_repo):
+    repo = git_repo("svc")
+    repo.write("svc/__init__.py", "")
+    repo.write("svc/orders.py", ORDERS)
+    repo.write("svc/api.py", API)
+    repo.write("svc/settings.yaml", "timeout: 10\n")
+    repo.commit("base")
+    return repo
+
+
+def _change(repo, path: str, old: str, new: str) -> Change:
+    p = repo.path / path
+    text = p.read_text()
+    assert old in text, old
+    p.write_text(text.replace(old, new, 1))
+    repo.commit(f"edit {path}")
+    report = review(repo.path, "HEAD~1..HEAD")
+    return Change(tag_change(report.context), [f["path"] for f in report.files])
+
+
+def _name(target: str) -> str:
+    """`svc/orders.py:fetch:Function` -> `fetch`; a file target stays a path."""
+    return target.split(":")[-2] if target.count(":") >= 2 else target
+
+
+def _fired(change: Change) -> dict[str, list[str]]:
+    return {m.skill.name: [_name(t) for t in m.targets] for m in match(change)}
+
+
+# -- the three shipped skills, each on its planted change ------------------------------------------------------------
+
+
+def test_a_function_that_becomes_async_loads_the_async_skill_for_it(svc):
+    change = _change(
+        svc,
+        "svc/orders.py",
+        "def fetch(client, order_id):\n    return client.get(order_id)",
+        "async def fetch(client, order_id):\n    return await client.get(order_id)",
+    )
+    fetch = next(t for t in change.symbols if t.head_id and _name(t.head_id) == "fetch")
+    assert "async" in fetch.flipped and "awaits" in fetch.head
+    assert _fired(change) == {"async-contract": ["fetch"]}
+
+
+def test_a_new_field_on_a_data_model_loads_the_fields_skill(svc):
+    change = _change(svc, "svc/orders.py", "    total: float\n", "    total: float\n    currency: str\n")
+    assert _fired(change) == {"model-fields": ["Order"]}
+
+
+def test_code_that_reads_config_loads_the_config_skill(svc):
+    change = _change(svc, "svc/orders.py", '"ORDER_TIMEOUT", "10"', '"ORDER_TIMEOUT_S", "10"')
+    assert _fired(change) == {"config-keys": ["timeout"]}
+
+
+def test_a_changed_config_file_loads_the_config_skill_for_the_file(svc):
+    change = _change(svc, "svc/settings.yaml", "timeout: 10", "timeout: 30")
+    assert _fired(change) == {"config-keys": ["svc/settings.yaml"]}
+
+
+# -- negative controls: the same files, kinds of change no skill is about ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("return order.total * 1", "return order.total * 2"),  # plain logic
+        ('label = "plain"', 'label = "plainer"'),  # a class attribute of a class that is not a data model
+        ("return self.total\n", "return self.total + 0\n"),  # a METHOD of a data model: its fields did not change
+    ],
+)
+def test_a_change_no_skill_is_about_loads_none(svc, old, new):
+    assert _fired(_change(svc, "svc/orders.py", old, new)) == {}
+
+
+# -- graph facts fire skills too ---------------------------------------------------------------------------------------
+
+
+def test_a_fired_graph_rule_loads_its_skill_on_the_symbol_it_fired_on():
+    change = Change(symbols=[], files=[], facts={"async-contract": ["svc/orders.py:fetch:Function"]})
+    assert [(m.skill.name, m.targets) for m in match(change)] == [("async-contract", ("svc/orders.py:fetch:Function",))]
+
+
+# -- the catalog: frontmatter checked at load, bodies read only on demand ---------------------------------------------
+
+
+def test_every_shipped_skill_is_well_formed_and_names_only_known_tags():
+    shipped = catalog()
+    assert set(shipped) == {"async-contract", "model-fields", "config-keys"}
+    for s in shipped.values():
+        used = {v for t in s.triggers for k in ("tags_any", "tags_all", "flip") for v in t.get(k, [])}
+        assert used <= TAGS
+        assert s.body().startswith("- ") and len(s.body()) <= skills.MAX_BODY
+
+
+@pytest.mark.parametrize(
+    ("frontmatter", "problem"),
+    [
+        ("name: other\ndescription: d\ntriggers: [{tags_any: [async]}]", "file stem"),
+        ("name: bad\ndescription: d\ntriggers: [{tags_any: [asynch]}]", "unknown tags ['asynch']"),
+        ("name: bad\ndescription: d\ntriggers: [{when: always}]", "unknown predicates ['when']"),
+        ("name: bad\ndescription: d\ntriggers: [{lines: both}]", "lines must be one of"),
+        ("name: bad\ndescription: d\ntriggers: []", "triggers must be non-empty"),
+        ("name: bad\ndescription: d\ntriggers: [{fact: x}]\nviews: [everything]", "unknown views ['everything']"),
+    ],
+)
+def test_a_malformed_skill_fails_at_load_not_mid_review(tmp_path: Path, frontmatter: str, problem: str):
+    path = tmp_path / "bad.md"
+    path.write_text(f"---\n{frontmatter}\n---\n- a check\n")
+    with pytest.raises(ValueError, match=problem.replace("[", r"\[").replace("]", r"\]")):
+        load(path)
+
+
+# -- tags: each on the planted symbol that shows it, none on a plain one ----------------------------------------------
+
+PLANTED = """import os
+import requests
+from fastapi import APIRouter
+
+router = APIRouter()
+
+
+def plain(x):
+    return x + 1
+
+
+async def poll(client):
+    async with client:
+        return await client.get("/")
+
+
+async def caller(client):
+    return blocking()
+
+
+def blocking():
+    return requests.get("http://example.invalid", timeout=1)
+
+
+@router.get("/items")
+def handler():
+    try:
+        return query()
+    except Exception:
+        raise
+
+
+def query():
+    return session.execute("SELECT 1")
+
+
+def secret():
+    return os.getenv("TOKEN")
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "tags"),
+    [
+        ("plain", set()),
+        ("poll", {"async", "awaits"}),
+        ("caller", {"async"}),
+        ("blocking", {"http-client", "async-caller"}),
+        ("handler", {"handler", "exception-boundary", "raises"}),
+        ("query", {"db"}),
+        ("secret", {"config-reader"}),
+    ],
+)
+def test_each_tag_lands_on_the_code_that_shows_it(git_repo, name: str, tags: set[str]):
+    repo = git_repo("planted")
+    repo.write("app/__init__.py", "")
+    repo.write("app/main.py", PLANTED)
+    repo.commit("base")
+    repo.write("app/main.py", PLANTED + "\n\ndef added():\n    return plain(1)\n")
+    repo.commit("head")
+    ctx = review(repo.path, "HEAD~1..HEAD").context
+    got = Tagger(ctx.hix, ctx.hub_min).of(f"app/main.py:{name}:Function") - {"public-api", "hub", "test"}
+    assert got == tags

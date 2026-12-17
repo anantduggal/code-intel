@@ -62,9 +62,12 @@ def build_prompt(
     max_findings: int | None = None,
     instructions: str = "",
     depends: str = "",
+    checks: str = "",
 ) -> str:
     """The model's prompt: *instructions* (default: the findings answer), the diff, what depends on the change
-    (*depends*: a heading line, then one line per dependent), code-intel's facts, the reach."""
+    (*depends*: a heading line, then one line per dependent), code-intel's facts, the reach, then *checks*: the review
+    skills and checklists routed to this change (:mod:`code_intel.review.skills`). They come last, with the other
+    per-change parts, so the instructions stay a prefix that the provider's prompt cache can reuse."""
     if len(diff_text) > max_diff:
         diff_text = diff_text[:max_diff] + "\n… (diff truncated)"
     parts = [instructions or INSTRUCTIONS] + ([RANKED.format(n=max_findings)] if max_findings and not instructions else [])
@@ -77,6 +80,8 @@ def build_prompt(
         parts += ["", "## Code graph", context or "(no changed symbols)"]
     if reach:
         parts += ["", "## Code outside the diff", REACH_NOTE, "", reach]
+    if checks:
+        parts += ["", checks]
     return "\n".join(parts)
 
 
@@ -397,11 +402,13 @@ def issues_pass(
     draws: int = 1,
     facts: bool = True,
     design: bool = False,
+    checks: str = "",
     log: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
     control): every draw's, each place once (the first draw's wording). ``design`` (with facts): also every draw's
-    design notes. Grounding and severity come after (:mod:`code_intel.review.issues`)."""
+    design notes. *checks*: the routed review skills (:func:`code_intel.review.skills.section`); the plain control gets
+    none. Grounding and severity come after (:mod:`code_intel.review.issues`)."""
     from code_intel.review.design import parse_design
 
     if facts and report.context is None:
@@ -415,6 +422,7 @@ def issues_pass(
         reach=reach if facts else "",
         instructions=issues_prompt(max_issues, facts, design),
         depends=_depends(repo, report, diff),
+        checks=checks if facts else "",
     )
     log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
     # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
