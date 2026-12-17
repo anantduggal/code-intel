@@ -13,6 +13,7 @@ model's own order is kept, so "most likely first" survives into the report's ran
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -388,14 +389,55 @@ def _breaks(step: dict[str, Any]) -> bool:
     return bool(said) and not re.match(r"\W*(?:nothing|none)\b|\W*no\W*$", said, re.I)
 
 
+_LISTS = ("issues", "findings", "comments", "bugs")  # the key an answer's list of problems may have
+
+
 def parse_issues(text: str) -> list[dict[str, Any]]:
-    """The ``issues`` list of the first JSON object in *text* (tolerant of prose around it)."""
-    rows = _answer_object(text).get("issues", []) or []
-    return [
-        r | {"path": str(r.get("path", "")).removeprefix("b/").removeprefix("a/"), "line": _int(r.get("line"))}
-        for r in rows
-        if isinstance(r, dict)
-    ]
+    """The issues of an answer, in its order: the ``issues`` list of the first JSON object in *text* (tolerant of prose
+    around it), or, for a prompt of the user's own (``--prompt-file``), a ``findings`` list or a fenced JSON list whose
+    items give ``path``/``file``, ``line``/``start_line`` and ``title`` and ``body`` instead of ``what``."""
+    return [_issue_row(r) for r in _answer_rows(text) if isinstance(r, dict)]
+
+
+def _answer_rows(text: str) -> list[Any]:
+    obj = _answer_object(text)
+    for key in _LISTS:
+        if isinstance(obj.get(key), list):
+            return obj[key]
+    for block in re.findall(r"```(?:json)?\s*(.*?)```", text or "", re.DOTALL):
+        try:
+            data = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and (rows := next((data[k] for k in _LISTS if isinstance(data.get(k), list)), None)):
+            return rows
+    return []
+
+
+def _issue_row(r: dict[str, Any]) -> dict[str, Any]:
+    told = r.get("body") or r.get("description") or r.get("message") or r.get("explanation") or ""
+    what = r.get("what") or ". ".join(str(x).strip().rstrip(".") for x in (r.get("title"), told) if x)
+    path = r.get("path") or r.get("file") or r.get("filename") or ""
+    line = r.get("line") if r.get("line") is not None else r.get("start_line", r.get("line_start"))
+    return r | {
+        "what": what,
+        "path": str(path).removeprefix("b/").removeprefix("a/"),
+        "line": _int(line),
+        "fix": r.get("fix") or r.get("suggestion") or "",
+    }
+
+
+def fill_template(template: str, *, diff: str, evidence: str, base: str, head: str, description: str = "") -> str:
+    """A prompt of the user's own (``--prompt-file``): its ``{diff}``, ``{evidence}``, ``{base}``, ``{head}`` and
+    ``{description}`` filled in, and nothing else touched (JSON braces stay). Without ``{evidence}``, code-intel's
+    evidence block follows the text."""
+    values = {"diff": diff, "evidence": evidence, "base": base, "head": head, "description": description}
+    out = template
+    for name, value in values.items():
+        out = out.replace("{" + name + "}", value)
+    return out if "{evidence}" in template or not evidence else f"{out.rstrip()}\n\n{evidence}\n"
 
 
 def issues_pass(
@@ -410,6 +452,8 @@ def issues_pass(
     facts: bool = True,
     design: bool = False,
     checks: str = "",
+    template: str | None = None,
+    description: str = "",
     log: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
@@ -429,18 +473,27 @@ def issues_pass(
         )
     else:
         diff, context = diff_text(repo, report.base_sha, report.head_sha), None
-    prompt = build_prompt(
-        diff,
-        context,
-        reach=reach if facts else "",
-        instructions=issues_prompt(max_issues, facts, design),
-        depends=_depends(repo, report, diff),
-        checks=checks if facts else "",
-    )
+    if template is not None:  # the user's own prompt, with code-intel's evidence block (--prompt-file)
+        from code_intel.review.facts import evidence_block
+
+        evidence = evidence_block(report, tools=True) if facts else ""
+        prompt = fill_template(template, diff=diff, evidence=evidence, base=report.base_sha, head=report.head_sha, description=description)
+    else:
+        prompt = build_prompt(
+            diff,
+            context,
+            reach=reach if facts else "",
+            instructions=issues_prompt(max_issues, facts, design),
+            depends=_depends(repo, report, diff),
+            checks=checks if facts else "",
+        )
     log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
     # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
     docs = sum(f.kind == "doc" for f in report.facts) if facts else 0  # the project's docs: counted apart from code facts
-    report.stats["model_prompt"] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
+    sent: dict[str, Any] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
+    if template is not None:  # which prompt went out, so a run can be matched to another harness's prompt
+        sent["sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
+    report.stats["model_prompt"] = sent
     out = Drafts()
     walked: list[list[str]] = []
     timings["prompt_s"] = time.perf_counter() - start

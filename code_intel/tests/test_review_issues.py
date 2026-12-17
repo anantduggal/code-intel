@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -715,3 +716,43 @@ def test_the_codex_backend_without_the_codex_cli_is_an_error_with_what_to_do(sho
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
     code, out, err = run(shop, "--backend", "codex")
     assert (code, out) == (2, "") and "Error: the codex backend needs the codex CLI on PATH" in err
+
+
+TEMPLATE = 'Review {base}..{head}. Answer as ```json\n{"findings": [{"file": "", "start_line": 0, "title": ""}]}```\n{diff}'
+
+
+def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after_it(shop, monkeypatch, tmp_path):
+    from code_intel.review.llm import fill_template
+
+    filled = fill_template("{x} {base} {{json}}", diff="D", evidence="", base="b1", head="h1")
+    assert filled == "{x} b1 {{json}}"  # only code-intel's names are filled; other braces stay
+    assert fill_template("A", diff="", evidence="EV", base="", head="") == "A\n\nEV\n"  # no {evidence}: the block follows
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    real_run = backend.subprocess.run
+
+    def findings_answer(argv, **kw):  # a findings list in a fenced block, as a prompt of one's own may ask
+        if argv[0] != "codex":
+            return real_run(argv, **kw)
+        calls.append({"prompt": kw["input"]})
+        row = {"file": "shop/api.py", "start_line": 5, "title": "checkout adds 1 to None", "body": "total() can return None"}
+        Path(argv[argv.index("-o") + 1]).write_text("Found one.\n```json\n" + json.dumps([row]) + "\n```")
+        return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", findings_answer)
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text(TEMPLATE)
+    args = ("--backend", "codex", "--checker", "none", "--draws", "1", "--format", "json", "--prompt-file", str(prompt_file))
+    code, out, err = run(shop, *args)
+    assert code == 0, err
+    sent = calls[-1]["prompt"]
+    assert sent.startswith(
+        f"Review {shop.git('rev-parse', 'HEAD~1').strip()}..{shop.git('rev-parse', 'HEAD').strip()}. Answer as ```json\n"
+        + '{"findings": [{"file"'
+    )
+    assert "+        return None" in sent and "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE" in sent  # diff, then evidence
+    assert backend.CODEX_NOTE not in sent  # one's own prompt goes as it is
+    data = json.loads(out)
+    assert [(i["path"], i["line"]) for i in data["issues"]] == [("shop/api.py", 5)]
+    assert data["issues"][0]["what"].startswith("checkout adds 1 to None. total() can return None")
+    assert data["stats"]["model_prompt"]["sha256"] == hashlib.sha256(sent.encode()).hexdigest()
