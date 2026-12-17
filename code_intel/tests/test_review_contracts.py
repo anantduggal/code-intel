@@ -282,14 +282,14 @@ def test_a_library_member_its_docs_give_no_effect_has_none():
 
 
 def test_a_repositorys_own_names_include_src_layouts_at_any_depth():
-    from code_intel.review.contracts import top_level_names
+    from code_intel.review.libraries import own_names
 
     paths = [
         "shop/__init__.py", "shop/api.py", "setup.py", "src/billing/_api.py", "packages/core/src/ledger/__init__.py",
         "src/ns/pkg/mod.py", "src/single.py", "docs/conf.py", "web/src/app.ts",
     ]  # fmt: skip
     # a root folder without __init__.py (docs/) is not a package; a TypeScript src/ provides no Python name
-    assert top_level_names(paths) == {"shop", "setup", "billing", "ledger", "ns", "single"}
+    assert own_names(paths) == {"shop", "setup", "billing", "ledger", "ns", "single"}
 
 
 def test_a_library_reviewing_itself_is_not_its_own_consumer():

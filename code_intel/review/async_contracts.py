@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
-from code_intel.review.libraries import IMPLICIT_CALLS, LIBRARIES, active
+from code_intel.review.libraries import IMPLICIT_CALLS, LIBRARIES, active, own_names
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.signatures import decorator_base
 
@@ -20,20 +20,6 @@ if TYPE_CHECKING:
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp)
-
-
-def _provided(paths: Iterable[str]) -> Iterator[str]:
-    """Exclude local modules and packages, including namespace packages under nested src directories."""
-    for path in paths:
-        if not path.endswith(".py"):
-            continue
-        _, src, rel = ("/" + path).rpartition("/src/")
-        if src:
-            yield rel.partition("/")[0].removesuffix(".py")
-        elif "/" not in path:
-            yield path.removesuffix(".py")
-        elif path.endswith("/__init__.py") and path.count("/") == 1:
-            yield path.partition("/")[0]
 
 
 _BLOCKING_CALLS = frozenset(f"{lib.name}.{operation}" for lib in LIBRARIES for operation in lib.blocking)
@@ -46,7 +32,7 @@ class _BlockingCalls:
     @cached_property
     def _consumer_calls(self) -> frozenset[str]:
         files = self.index.snap.files or (n.file_path for n in self.index.nodes.values() if n.kind == NodeKind.FILE)
-        return frozenset(f"{lib.name}.{op}" for lib in active(_provided(files)) for op in lib.blocking)
+        return frozenset(f"{lib.name}.{op}" for lib in active(own_names(files)) for op in lib.blocking)
 
     def __contains__(self, name: str) -> bool:
         """Only inspect package layouts when a resolved call could block."""

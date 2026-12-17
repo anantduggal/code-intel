@@ -118,6 +118,24 @@ def active(own_packages: Iterable[str], libraries: Iterable[Library] = LIBRARIES
     return tuple(lib for lib in libraries if lib.name not in own)
 
 
+def own_names(paths: Iterable[str]) -> set[str]:
+    """The top-level import names a repository's own Python files provide, which :func:`active` leaves out: a root
+    ``mod.py`` or ``pkg/__init__.py``, and each package or module directly under a ``src`` folder at any depth
+    (``src/pkg/``, a monorepo's ``packages/x/src/pkg/``), with or without an ``__init__.py``."""
+    out = set()
+    for path in paths:
+        if not path.endswith(".py"):
+            continue
+        _, src, rel = ("/" + path).rpartition("/src/")
+        if src:
+            out.add(rel.partition("/")[0].removesuffix(".py"))
+        elif "/" not in path:
+            out.add(path.removesuffix(".py"))
+        elif path.endswith("/__init__.py") and path.count("/") == 1:
+            out.add(path.partition("/")[0])
+    return out
+
+
 def effect(libraries: Iterable[Library], resolved: str) -> str:
     """What a call does, from its fully resolved dotted name (``requests.get``, ``os.remove``); "" if no entry says."""
     head, _, rest = resolved.partition(".")
