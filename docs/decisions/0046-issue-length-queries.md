@@ -8,9 +8,10 @@ Extends [0010](0010-live-bm25-postings.md).
 Agents paste whole bug reports, tracebacks and multi-sentence questions into `search`, not just names. On SWE-bench
 Lite's Django tasks, scored as LocAgent's Acc@k (query: the issue text; gold: the functions the fix edits), default
 search ranked worse than two plain baselines. At n=102, against BM25 over whole files at file@5 it was 0.51 vs 0.64,
-and against BM25 over function bodies at func@10 it was 0.28 vs 0.37.
+and against BM25 over function bodies at func@10 it was 0.28 vs 0.37 (the external harness, at decision time; not
+rerunnable here, see Evidence).
 
-Three causes showed up on the first 20 tasks:
+Three causes showed up on the first 20 tasks (the same external harness; not rerunnable here):
 - The metadata list (name, signature, docstring) has short records, and a few of a long text's many words match them
   too easily. Alone it scored file@5 0.50 / func@10 0.20; the body list alone scored 0.75 / 0.45.
 - The names an issue mentions (`QuerySet.delete()`, `ModelAdmin`, `forms/models.py`) were only words to BM25.
@@ -38,6 +39,8 @@ a file can't contain it.
 
 ## Alternatives
 
+Measured at decision time with the external harness (see Evidence), mostly on the first 20 tasks; not rerunnable here.
+
 - **Hard pins for linked names**, placed at the top instead of fused: at n=20 tied at func@10 (0.50) and lost at
   file@5 (0.65 vs 0.80 fused).
 - **Down-weighting the metadata list** instead of leaving it out: at n=20 (tests excluded), file@5 was 0.75 with it
@@ -52,16 +55,18 @@ a file can't contain it.
 Re-measured 2026-12-17 with `eval/localization/run.py`. The numbers first recorded here came from an external harness;
 its comparison against the previous default and plain BM25 cannot be rerun here, so the rows below replace it.
 
-The inputs are public: SWE-bench Lite as filtered by LocAgent (`czlll/SWE-bench_Lite`, the 102 Django tasks), the gold
-each task's `edit_functions` at its base commit, LocAgent's Acc@k as the metric, tests included. Both arms search the
+The inputs are public: SWE-bench Lite as filtered by LocAgent (`czlll/SWE-bench_Lite`; its 102 `django/django` rows,
+listed in `eval/localization/django_102.txt`), the gold each task's `edit_functions` at its base commit, LocAgent's
+Acc@k as the metric, tests included. Both arms search the
 same indexes. "These features off" turns this decision's parts off with `SearchEngine` fields. Traceback linking
 ([0047](0047-traceback-frames.md)) came later and is off in both:
 
 ```
-python eval/localization/run.py --tasks <czlll SWE-bench_Lite parquet> --ids <102 Django ids> --repos <clones> \
-    --work <dir> --set long_query_words=1000000 --set entity_mode=off --set link_traceback=false --out off.json
-python eval/localization/run.py --tasks <...> --ids <...> --repos <...> --work <dir> --set link_traceback=false \
-    --out this.json --baseline off.json
+python eval/localization/run.py --tasks <czlll SWE-bench_Lite parquet> --ids eval/localization/django_102.txt \
+    --repos <clones> --work <dir> --set long_query_words=1000000 --set entity_mode=off --set link_traceback=false \
+    --out off.json
+python eval/localization/run.py --tasks <...> --ids eval/localization/django_102.txt --repos <...> --work <dir> \
+    --set link_traceback=false --out this.json --baseline off.json
 ```
 
 | n=102 | file@1 | file@5 | module@10 | func@5 | func@10 |
@@ -77,12 +82,15 @@ python eval/localization/run.py --tasks <...> --ids <...> --repos <...> --work <
 - The neighbour list alone was within noise in the original comparison. It is kept for the first ranks, which agents
   read.
 - The retrieval suite (exact, literal, concept, scoped and nonsense queries on code-intel, click and rich) is
-  unchanged.
-- Speed: profiled per query on a warm engine, linking, members, neighbours and fusion take about 0.4 ms of an issue
-  query. The fast paths took the 20-task p50 from 23.2 to 9.3 ms and p95 from 69.1 to 23.1 ms. On 20 snapshots,
-  200 score vectors were bit-equal to the direct computation, as were 200 matched-term maps and 160 literal result
-  lists.
-- Building `neighbours.npz` for Django (45k symbols, 30.5k call pairs) takes 74 ms and 0.6 MB, and 5 ms to load.
+  unchanged: `python eval/retrieval/run.py --retriever engine`.
+- Speed, from a one-off profile of the first 20 Django tasks on a warm engine on one arm64 Mac (no committed
+  command, so not rerunnable as stated): linking, members, neighbours and fusion take about 0.4 ms of an issue query.
+  The fast paths took the 20-task p50 from 23.2 to 9.3 ms and p95 from 69.1 to 23.1 ms.
+- The fast paths change no score: `code_intel/tests/test_search_fast_paths.py` checks it bit for bit (scores,
+  matched terms, literal hits). In the same one-off check, on 20 snapshots, 200 score vectors were bit-equal to the
+  direct computation, as were 200 matched-term maps and 160 literal result lists.
+- Building `neighbours.npz` for Django (45k symbols, 30.5k call pairs) took 74 ms and 0.6 MB, and 5 ms to load,
+  measured once on that machine (no committed command).
 
 ## Consequences
 
