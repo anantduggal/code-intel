@@ -45,11 +45,14 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--plain", is_flag=True, default=False,
               help="The plain-model control of an evaluation: the same model, prompt and answer, with no code-intel "
                    "(no graph, no facts, no grounding)")
-@click.option("--backend", type=click.Choice(["auto", "api", "claude", "claude-agent"]), default="auto", show_default=True,
+@click.option("--backend", type=click.Choice(["auto", "api", "claude", "claude-agent", "codex"]), default="auto", show_default=True,
               help="The model: auto = the Anthropic API when ANTHROPIC_API_KEY is set, else the claude CLI; "
                    "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
-                   "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show")
-@click.option("--model", "review_model", default="claude-opus-5-5", show_default=True, help="Model for the review")
+                   "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show; "
+                   "codex = the codex CLI reading the change's head in a read-only sandbox with no network and no MCP "
+                   "server (its issues are checked by Claude)")
+@click.option("--model", "review_model", default=None,
+              help="Model for the review [default: claude-opus-5-5; with --backend codex, the codex model]")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
 @click.option("--draws", type=int, default=2, show_default=True,
               help="Ask the model this many times; every place any answer reports is kept once")
@@ -114,7 +117,7 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--verbose", is_flag=True, default=False,
               help="Print progress on stderr: the graph snapshots as they build, and each model call")
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   no_model: bool, plain: bool, backend: str, review_model: str, max_issues: int, draws: int, checker: str,
+                   no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int, draws: int, checker: str,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
@@ -123,9 +126,11 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL
     from code_intel.review.engine import filter_report
 
     started = time.perf_counter()
+    review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     if time_budget is not None and not math.isfinite(time_budget):
         raise click.BadParameter("expected finite seconds", param_hint="--time-budget")
     repo_path = Path(repo).resolve()
@@ -155,7 +160,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                      checks=routed.checks if routed else "")
     if routed is None or _admit(report, answer, routed, started):
         checking = time.perf_counter()
-        _check(repo_path, report, answer, None if no_model else checker)
+        _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude")
         if not no_model and answer.checked_by:
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
     report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
@@ -248,7 +253,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes)."""
-    from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent
+    from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
     from code_intel.review.issues import answer
     from code_intel.review.linemap import git_diff
     from code_intel.review.llm import issues_pass
@@ -257,8 +262,12 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         return answer(report)
     try:
         with tempfile.TemporaryDirectory(prefix="code-intel-review-head-") as head:
-            agent = backend == "claude-agent"
-            name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head))) if agent else pick(backend)
+            if backend == "claude-agent":
+                name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head)))
+            elif backend == "codex":
+                name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)))
+            else:
+                name, complete = pick(backend)
             drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
                                  facts=not plain, design=design, checks=checks, log=log)
     except NoBackend as exc:
@@ -276,26 +285,28 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     return result
 
 
-def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None:
+def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, reviewer: str = "claude") -> None:
     """Stage 4: the other model family confirms or rejects each candidate (:mod:`code_intel.review.crosscheck`).
-    *name* None: no model ran (``--no-model``), so there is nothing to check."""
+    *name* None: no model ran (``--no-model``), so there is nothing to check. *reviewer*: the family that wrote the
+    issues (``codex`` for ``--backend codex``); the checker is the other one."""
     if name is None:
         return
-    from code_intel.review.backend import NoBackend, checker
+    from code_intel.review.backend import NoBackend, checker, claude_checker
     from code_intel.review.crosscheck import crosscheck, unchecked
     from code_intel.review.llm import diff_text
 
-    if name == "claude":
+    if name == "claude" and reviewer != "codex":
         click.echo("Error: a review by Claude is checked by the other family (--checker codex or auto); --checker claude "
                    "is for --verify, to check another family's findings", err=True)
         sys.exit(2)
     try:
-        picked = checker(name)
+        picked = (claude_checker if reviewer == "codex" else checker)(name)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
     if picked is None:
-        why = "--checker none" if name == "none" else "no second model family: the codex CLI is not on PATH"
+        missing = "neither ANTHROPIC_API_KEY nor the claude CLI" if reviewer == "codex" else "the codex CLI is not on PATH"
+        why = "--checker none" if name == "none" else f"no second model family: {missing}"
         answer.checked(unchecked(report, answer.issues, why))
         return
     _, complete, model = picked
@@ -306,12 +317,12 @@ def _checkers(name: str, model: str, backend: str) -> Any:
     """``--verify``'s stage 4: for a finding's family, ``(complete, model)`` of the model that checks it. ``auto``: the
     other family (Claude checks an OpenAI-family finding, Codex checks the rest); ``codex`` / ``claude``: that one for
     all. A checker that is needed and missing stops the review with the reason (exit 2)."""
-    from code_intel.review.backend import CODEX_MODEL, NoBackend, codex_complete, pick
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, pick
 
     def get(who: str) -> tuple[Any, str]:
         try:
-            if who == "claude":
-                return pick("claude" if backend in ("auto", "claude-agent") else backend)[1], model
+            if who == "claude":  # with --backend codex, *model* is the codex one: Claude checks with its own
+                return pick("claude" if backend in ("auto", "claude-agent", "codex") else backend)[1], CLAUDE_MODEL if backend == "codex" else model
             if shutil.which("codex") is None:
                 raise NoBackend("checking a finding needs the codex CLI on PATH; --checker none skips stage 4")
             return codex_complete, CODEX_MODEL

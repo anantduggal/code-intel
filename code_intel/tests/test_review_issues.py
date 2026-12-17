@@ -649,3 +649,69 @@ def test_the_codex_checker_runs_read_only_with_no_memories_no_project_docs_and_n
     overrides = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
     assert "project_doc_max_bytes=0" in overrides
     assert "analytics.enabled=false" in overrides  # no metrics to the vendor's analytics endpoint
+
+
+def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "yes"):
+    """Fake CLIs: codex answers the review with CALLER (written to its -o file), claude answers a check with *verdict*
+    for every candidate (or, for a one-call review, with CALLER too)."""
+    real_run = backend.subprocess.run
+
+    def fake_run(argv, **kw):
+        if argv[0] not in ("codex", "claude"):
+            return real_run(argv, **kw)  # git archive
+        cwd = Path(kw["cwd"])
+        files = sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob("*") if p.is_file())
+        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": files})
+        if argv[0] == "codex":
+            Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": [CALLER]}))
+            return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
+        n = kw["input"].count("### candidate ")
+        keys = {"real": verdict, "proof": "return total(items) + 1", "severity": "major", "new": "yes", "reachable": "unknown"}
+        result = {"verdicts": [{"id": k, **keys} for k in range(1, n + 1)]} if n else {"issues": [CALLER]}
+        return type("Proc", (), {"stdout": json.dumps({"result": json.dumps(result)}), "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude") else None)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+
+def test_the_codex_backend_reads_the_heads_files_read_only_offline_and_with_no_mcp_server(shop, monkeypatch):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    one = run(shop, "--backend", "claude", "--checker", "none", "--draws", "1", "--format", "json")
+    code, out, err = run(shop, "--backend", "codex", "--checker", "none", "--draws", "1", "--format", "json")
+    assert one[0] == 0 and code == 0, err
+    assert [i["path"] for i in json.loads(out)["issues"]] == ["shop/api.py"]
+    plain_call, review = calls
+    assert review["cli"] == "codex" and review["prompt"] == plain_call["prompt"] + backend.CODEX_NOTE  # the same review
+    argv = review["argv"]
+    assert argv[argv.index("-m") + 1] == backend.CODEX_MODEL  # the codex model by default, not the Claude one
+    assert argv[argv.index("--sandbox") + 1] == "read-only"  # no writes, and no network for its commands
+    assert {"--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check"} <= set(argv)
+    overrides = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
+    assert {"mcp_servers={}", 'web_search="disabled"', "project_doc_max_bytes=0", "analytics.enabled=false"} <= set(overrides)
+    off = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
+    assert {"memories", "hooks", "apps", "plugins", "browser_use", "computer_use", "image_generation"} <= off
+    assert review["files"] == ["shop/api.py", "shop/cart.py"]  # the head's files, no .git
+    assert not Path(argv[argv.index("-o") + 1]).is_relative_to(review["cwd"])  # its answer is written outside them
+    assert not review["cwd"].exists()  # removed once the review has its answer
+
+
+def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatch):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls, verdict="no")
+    code, out, err = run(shop, "--backend", "codex", "--draws", "1", "--format", "json")
+    assert code == 0, err
+    assert [c["cli"] for c in calls] == ["codex", "claude"]  # the review, then the other family's check
+    check = calls[1]["argv"]
+    assert check[check.index("--model") + 1] == backend.CLAUDE_MODEL and calls[1]["prompt"].count("### candidate ") == 1
+    data = json.loads(out)
+    assert (data["checked_by"], data["rejected"]) == (backend.CLAUDE_MODEL, 1)
+    code, out, err = run(shop, "--backend", "codex", "--checker", "codex", "--draws", "1")
+    assert (code, out) == (2, "") and "Error: a review by Codex is checked by the other family" in err
+
+
+def test_the_codex_backend_without_the_codex_cli_is_an_error_with_what_to_do(shop, monkeypatch):
+    monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
+    code, out, err = run(shop, "--backend", "codex")
+    assert (code, out) == (2, "") and "Error: the codex backend needs the codex CLI on PATH" in err

@@ -125,7 +125,13 @@ Choosing the model:
 - `--backend claude-agent` sends the same prompt to the `claude` CLI, which may also read the repository at the
   change's head. It works in an export of that commit, with read-only tools (Read, Grep, Glob) and up to 40 turns.
   It is slower and costs more. It is meant for following callers and callees the prompt does not show.
-- `--model` picks the model (default `claude-opus-5-5`); `--max-issues` caps the answer (default 10).
+- `--backend codex` sends the same prompt to the `codex` CLI (`codex exec`), working in an export of the change's
+  head. Its sandbox is read-only, so it writes nothing and its commands reach no network. It loads no user config
+  file and no exec-policy rules, and no MCP server. Web search, apps, plugins, the browser, computer use, image
+  generation, hooks, memories, project docs, the saved session and analytics are all off. Its issues are checked by
+  the other family, Claude (`--checker auto` or `claude`); `--checker codex` is refused for a Codex review.
+- `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, the codex model); `--max-issues` caps
+  the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - `--no-model` runs the graph checks alone, with no network; their errors and warnings are the issues.
 

@@ -158,6 +158,7 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
 # -- stage 4: the other model family checks the candidates (code_intel.review.crosscheck) ------------------------------
 
 CODEX_MODEL = "gpt-6.3-astra"
+CLAUDE_MODEL = "claude-opus-5-5"  # the model of a Claude review, and of the Claude check of a Codex review
 
 
 def checker(name: str) -> tuple[str, Complete, str] | None:
@@ -170,6 +171,22 @@ def checker(name: str) -> tuple[str, Complete, str] | None:
             raise NoBackend("the codex checker needs the codex CLI on PATH; --checker none skips stage 4")
         return None
     return "codex", codex_complete, CODEX_MODEL
+
+
+def claude_checker(name: str) -> tuple[str, Complete, str] | None:
+    """:func:`checker` for a review Codex wrote (``--backend codex``): the other family is Claude, by the API or the
+    CLI as :func:`pick` finds it. ``codex`` is the same family, so it is refused."""
+    if name == "none":
+        return None
+    if name == "codex":
+        raise NoBackend("a review by Codex is checked by the other family: --checker claude or auto")
+    try:
+        backend, complete = pick("auto")
+    except NoBackend:
+        if name == "claude":
+            raise NoBackend("the claude checker needs ANTHROPIC_API_KEY or the claude CLI; --checker none skips stage 4") from None
+        return None
+    return backend, complete, CLAUDE_MODEL
 
 
 def codex_complete(prompt: str, model: str) -> str:
@@ -202,3 +219,73 @@ def codex_complete(prompt: str, model: str) -> str:
     if not text:
         raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
     return text
+
+
+# -- the codex reviewer (``--backend codex``) -------------------------------------------------------------------------
+
+#: What the codex reviewer runs without: tools that reach past its folder or the machine (apps and plugins, the
+#: browser, computer use, image generation), hooks, and memories.
+CODEX_REVIEW_OFF = (
+    "memories",
+    "hooks",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "browser_use",
+    "browser_use_external",
+    "in_app_browser",
+    "computer_use",
+    "image_generation",
+)
+#: One-run overrides: no project docs, no analytics, no MCP server at all, no web search.
+CODEX_REVIEW_CONFIG = ("project_doc_max_bytes=0", "analytics.enabled=false", "mcp_servers={}", 'web_search="disabled"')
+CODEX_NOTE = (
+    "\n\nYour working folder holds the repository at the change's head. Read it with read-only commands (rg, cat, "
+    "sed -n) to do the walk: the callers, and the functions the changed code calls, two or three calls down, also in "
+    "files the diff does not touch. You cannot write files or reach the network. Then answer as asked above, with the "
+    "JSON object alone."
+)
+
+
+def codex_review_argv(model: str, answer: str) -> list[str]:
+    """The ``codex exec`` command of the codex reviewer: read-only sandbox (no writes, no network), no session saved,
+    no user config file (so no profile or MCP server of the machine's), no exec-policy rules files, the features of
+    :data:`CODEX_REVIEW_OFF` off, and :data:`CODEX_REVIEW_CONFIG`. The answer goes to *answer*; the prompt to stdin."""
+    argv = ["codex", "exec", "-m", model, "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral"]
+    argv += ["--ignore-user-config", "--ignore-rules"]
+    for feature in CODEX_REVIEW_OFF:
+        argv += ["--disable", feature]
+    for override in CODEX_REVIEW_CONFIG:
+        argv += ["-c", override]
+    return [*argv, "-o", answer, "-"]
+
+
+def pick_codex(tree: Path) -> tuple[str, Complete]:
+    """``(backend name, complete)`` for ``codex``, reading *tree* (the change's head: :func:`export_tree`)."""
+    if shutil.which("codex") is None:
+        raise NoBackend("the codex backend needs the codex CLI on PATH")
+    return "codex", codex_review_complete(tree)
+
+
+def codex_review_complete(tree: Path) -> Complete:
+    """``complete`` for ``--backend codex``: the review's prompt, plus :data:`CODEX_NOTE`, to ``codex exec`` working in
+    *tree* with :func:`codex_review_argv`. The answer file is written outside *tree*, so the model never sees it."""
+
+    def complete(prompt: str, model: str) -> str:
+        with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out:
+            answer = os.path.join(out, "answer.txt")
+            proc = subprocess.run(
+                codex_review_argv(model, answer),
+                input=prompt + CODEX_NOTE,
+                cwd=tree,
+                capture_output=True,
+                text=True,
+                timeout=AGENT_TIMEOUT,
+                check=False,
+            )
+            text = open(answer).read() if os.path.exists(answer) else ""
+        if not text:
+            raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
+        return text
+
+    return complete
