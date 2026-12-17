@@ -79,3 +79,14 @@ def test_a_rebinding_to_another_class_leaves_the_name_untyped(tmp_path: Path) ->
     callees = _callees(tmp_path, method)
     assert "shop/pricing.py:Coupon.apply:Method" not in callees
     assert _method("total") not in callees
+
+
+def test_a_rebinding_that_may_keep_the_old_value_keeps_its_class(tmp_path: Path) -> None:
+    # ``x = x.f() if c else x``: the ``else x`` branch adds no type, so x stays the class both other branches agree on
+    method = (
+        "    def final(self, plain):\n"
+        "        price = self.with_tax()\n"
+        "        price = price.rounded() if plain else price\n"
+        "        return price.total()\n"
+    )
+    assert {_method("rounded"), _method("total")} <= _callees(tmp_path, method)
