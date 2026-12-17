@@ -466,7 +466,8 @@ def _exit_if_incomplete(report: Report) -> None:
 @click.option("--tokens", type=int, default=12_000, show_default=True, help="Token budget for the flags and their code")
 @click.option("--flag", "flag_id", default=None, help="One flag's context alone (its id), a page at a time")
 @click.option("--page", type=int, default=1, show_default=True, help="With --flag: which page of its context")
-@click.option("--format", "fmt", type=click.Choice(["json", "markdown"]), default="json", show_default=True)
+@click.option("--format", "fmt", type=click.Choice(["json", "markdown"]), default="json", show_default=True,
+              help="json (schema code-intel.review-context/1) for a tool or a model; markdown to read")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
 def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_id: str | None, page: int, fmt: str,
