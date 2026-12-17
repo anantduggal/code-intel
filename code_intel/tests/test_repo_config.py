@@ -51,9 +51,10 @@ def test_warnings_are_logged_before_a_bad_list_raises(tmp_path, caplog):
 # -- sections ----------------------------------------------------------------------------------------------------
 
 
-def test_a_section_must_be_a_table(tmp_path):
+@pytest.mark.parametrize("value", [["x"], [], "x", 0])
+def test_a_section_must_be_a_table(tmp_path, value):
     with pytest.raises(ConfigError, match=r"^\[coupling\] must be a table$"):
-        _parse({"coupling": ["x"]}, tmp_path)
+        _parse({"coupling": value}, tmp_path)
 
 
 def test_a_section_is_a_read_only_copy(tmp_path):
@@ -63,6 +64,8 @@ def test_a_section_is_a_read_only_copy(tmp_path):
     assert cfg.section("dead_code") == {"roots": ["main"]}
     with pytest.raises(TypeError):
         cfg.section("dead_code")["roots"] = []  # type: ignore[index]
+    with pytest.raises(TypeError):
+        cfg.sections["mcp"] = {}  # type: ignore[index]
     assert cfg.section("frameworks") == {}
 
 
@@ -79,8 +82,9 @@ def test_pattern_and_language_lists_take_strings(tmp_path, section, key, field):
     assert getattr(_parse({section: {key: ["a", "b"]}}, tmp_path), field) == ("a", "b")
     assert getattr(_parse({section: {key: "a"}}, tmp_path), field) == ("a",)  # a lone string is a one-item list
     assert getattr(_parse({}, tmp_path), field) == ()
-    with pytest.raises(ConfigError, match=rf"^\[{section}\] {key} must be a list of strings$"):
-        _parse({section: {key: ["a", 1]}}, tmp_path)
+    for bad in (["a", 1], {"a": "b"}, 3):
+        with pytest.raises(ConfigError, match=rf"^\[{section}\] {key} must be a list of strings$"):
+            _parse({section: {key: bad}}, tmp_path)
 
 
 def test_sections_are_checked_before_repos(tmp_path):
@@ -147,6 +151,17 @@ def test_a_repo_spec_reads_every_field(tmp_path):
     assert (spec.role, spec.display_name, spec.include, spec.exclude) == ("7", "API", ("src/",), ("gen/",))
 
 
+def test_a_repo_path_is_resolved_against_the_base(tmp_path):
+    (spec,) = _parse({"repos": [{"path": "sub/../x"}]}, tmp_path).repos
+    assert spec.path == (tmp_path / "x").resolve()
+
+
+def test_role_and_display_name_are_text_and_default_to_empty(tmp_path):
+    plain, numbered = _parse({"repos": [{"path": "a"}, {"path": "b", "role": 1, "display_name": 2}]}, tmp_path).repos
+    assert (plain.role, plain.display_name, plain.include, plain.exclude) == ("", "", (), ())
+    assert (numbered.role, numbered.display_name) == ("1", "2")
+
+
 @pytest.mark.parametrize("languages", [None, []])
 def test_a_repo_without_languages_detects_them(tmp_path, languages):
     entry = {"path": "x"} if languages is None else {"path": "x", "languages": languages}
@@ -184,7 +199,22 @@ def test_a_loaded_config_names_its_file(tmp_path):
     assert load_repo_config(tmp_path, explicit).source == explicit
 
 
-def test_without_a_file_the_start_folder_is_the_base(tmp_path):
+def test_a_config_elsewhere_still_indexes_the_start_folder(tmp_path):
+    start = tmp_path / "shop"
+    start.mkdir()
+    config = tmp_path / "conf" / "ci.toml"
+    config.parent.mkdir()
+    config.write_text('[exclude]\npatterns = ["v/"]\n')
+    (repo,) = load_repo_config(start, config).repos
+    assert (repo.name, repo.path) == ("shop", start.resolve())
+
+
+def test_an_explicit_config_must_be_a_file(tmp_path):
+    with pytest.raises(ConfigError, match=r"^config file not found: "):
+        load_repo_config(tmp_path, tmp_path)
+
+
+def test_without_a_file_the_start_folder_is_the_only_repo(tmp_path):
     cfg = load_repo_config(tmp_path)
     assert cfg.source is None and cfg.warnings == () and cfg.repos[0].path == tmp_path.resolve()
 
@@ -196,3 +226,4 @@ def test_cli_repos_resolve_against_the_working_folder(tmp_path, monkeypatch):
     assert [(r.name, r.path) for r in cfg.repos] == [("svc", (tmp_path / "svc").resolve()), ("orders", Path("/abs/o"))]
     assert cfg.exclude == ("gen/",)
     assert cfg.warnings == ("[[repos]] #1: unknown key 'flavour' (ignored)",)  # the file's warnings stay
+    assert [r.name for r in load_repo_config(tmp_path, repos=[(None, Path("one"))]).repos] == ["one"]

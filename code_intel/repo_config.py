@@ -153,7 +153,8 @@ def _sections(data: Mapping[str, Any], warnings: list[str]) -> dict[str, Mapping
 
 
 def _repos(raw_repos: Any, base: Path, default_repo: Path, warnings: list[str]) -> tuple[RepoSpec, ...]:
-    """The ``[[repos]]`` tables as specs, or ``default_repo`` alone when there are none. Names must be unique."""
+    """The ``[[repos]]`` tables as specs, or ``default_repo`` alone when the config has no ``repos`` key. Names must be
+    unique."""
     if raw_repos is None:
         return (RepoSpec(name=_default_name(default_repo), path=default_repo.resolve()),)
     if not isinstance(raw_repos, list) or not raw_repos:
@@ -174,7 +175,8 @@ def _section_strs(sections: Mapping[str, Mapping[str, Any]], name: str, key: str
 def parse_config(data: Mapping[str, Any], base: Path, default_repo: Path, source: Path | None = None) -> RepoConfig:
     """Build a :class:`RepoConfig` from a parsed TOML mapping; relative paths resolve against *base*.
 
-    Unknown keys are logged as warnings before a bad pattern or language list raises.
+    The warnings are logged once the tables and repos are read: a bad table or repo raises before any is logged, a
+    bad pattern or language list after.
     """
     warnings = _unknown_keys(data, {*_SECTION_KEYS, "repos"}, "unknown top-level key")
     sections = _sections(data, warnings)
@@ -239,10 +241,9 @@ def _read_toml(path: Path) -> dict[str, Any]:
 
 
 def _cli_repos(repos: Sequence[tuple[str | None, Path]]) -> tuple[RepoSpec, ...]:
-    """``--repo [NAME=]PATH`` pairs as specs; a relative path resolves against the working directory."""
-    return tuple(
-        _repo_spec({"path": str(path), **({"name": name} if name else {})}, Path.cwd(), i, []) for i, (name, path) in enumerate(repos)
-    )
+    """The ``repos`` argument's (name or None, path) pairs as specs; a relative path resolves against the working
+    directory, and a missing name comes from the path, as in ``[[repos]]``."""
+    return tuple(_repo_spec({"path": str(path), "name": name}, Path.cwd(), i, []) for i, (name, path) in enumerate(repos))
 
 
 def legacy_frontend_config(repo: Path, frontend: Path) -> RepoConfig:
