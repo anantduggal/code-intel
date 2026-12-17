@@ -13,7 +13,7 @@ import click
 
 from code_intel.qa.rules import check_rule_requirements
 from code_intel.review.engine import _merge
-from code_intel.review.model import SEVERITIES
+from code_intel.review.model import SEVERITIES, Report
 
 _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with A: what a PR shows), A (the working
 tree against A), or nothing (uncommitted changes against HEAD)."""
@@ -38,6 +38,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--context", "with_context", is_flag=True, default=False,
               help="Also print the graph context per changed symbol: signature before/after, callers with their "
                    "lines (marked when outside the diff), tests, the hunk (what a reviewer or a model reads)")
+@click.option("--reach", "with_reach", is_flag=True, default=False,
+              help="Also print the code the diff does not show: callers 1 hop up and callees 2 hops down from the "
+                   "changed symbols, nearest first, with line numbers (with --llm, the model gets it too)")
+@click.option("--reach-tokens", type=int, default=16_000, show_default=True, help="Token budget for --reach")
 @click.option("--description", default=None, metavar="FILE",
               help="Also check this pull-request description against the diff ('-' reads stdin)")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
@@ -48,12 +52,11 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   cache: bool, llm: bool, llm_model: str, with_context: bool, description: str | None, with_rules: bool,
-                   out_path: Path | None, verbose: bool) -> None:
+                   cache: bool, llm: bool, llm_model: str, with_context: bool, with_reach: bool, reach_tokens: int,
+                   description: str | None, with_rules: bool, out_path: Path | None, verbose: bool) -> None:
     """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
     code and untested hub changes, each with path:line evidence from the graph."""
     from code_intel.review.engine import filter_report, review
-    from code_intel.review.render import render_markdown, render_text
 
     repo_path = Path(repo).resolve()
     if not (repo_path / ".git").exists():
@@ -74,37 +77,64 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
+    reach = _reach(report, reach_tokens) if with_reach else None
     if llm:
-        from code_intel.extras import MissingExtraError
-        from code_intel.review.llm import llm_pass
-
-        try:
-            llm_pass(repo_path, report, model=llm_model, log=log)
-        except MissingExtraError as exc:
-            click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
-        except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
-            click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
+        _llm_pass(repo_path, report, llm_model, reach or "", log)
     report = filter_report(report, min_severity, max_findings)
-    data = report.to_dict()
-    context = ""
-    if with_context and report.context is not None:
-        from code_intel.review.pack import pack_context
-
-        context = pack_context(report, report.context)
-        data["context"] = context
-    if out_path is not None:
-        out_path.write_text(json.dumps(data, indent=2) + "\n")
-    if fmt == "json":
-        click.echo(json.dumps(data, indent=2))
-    elif fmt == "markdown":
-        click.echo(render_markdown(report) + (f"\n### Graph context\n\n{context}\n" if context else ""))
-    else:
-        click.echo(render_text(report) + (f"\nGraph context per changed symbol:\n{context}\n" if context else ""),
-                   nl=False)
+    _emit(report, fmt, out_path, {"context": _context(report) if with_context else None, "reach": reach})
     if fail_on != "never":
         floor = SEVERITIES.index(fail_on)
         if any(SEVERITIES.index(f.severity) <= floor for f in report.findings):
             sys.exit(1)
+
+
+def _reach(report: Report, tokens: int) -> str:
+    from code_intel.review.reach import reach_context
+
+    return reach_context(report.context, tokens) if report.context is not None else ""
+
+
+def _context(report: Report) -> str | None:
+    from code_intel.review.pack import pack_context
+
+    return pack_context(report, report.context) if report.context is not None else None
+
+
+def _llm_pass(repo: Path, report: Report, model: str, reach: str, log: Callable[[str], None]) -> None:
+    from code_intel.extras import MissingExtraError
+    from code_intel.review.llm import llm_pass
+
+    try:
+        llm_pass(repo, report, model=model, reach=reach, log=log)
+    except MissingExtraError as exc:
+        click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
+    except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
+        click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
+
+
+# An optional text printed after the report, by its JSON key: (markdown heading, text-format heading)
+_SECTIONS = {
+    "context": ("\n### Graph context\n\n", "\nGraph context per changed symbol:\n"),
+    "reach": ("\n### Code outside the diff\n\n", "\n"),
+}
+
+
+def _emit(report: Report, fmt: str, out_path: Path | None, sections: dict[str, str | None]) -> None:
+    """Print *report* in *fmt* with the sections asked for (None: not asked), and write its JSON to *out_path*.
+
+    The JSON carries every section asked for, even empty; text and markdown print only the non-empty ones."""
+    from code_intel.review.render import render_markdown, render_text
+
+    asked = {k: v for k, v in sections.items() if v is not None}
+    data = report.to_dict() | asked
+    if out_path is not None:
+        out_path.write_text(json.dumps(data, indent=2) + "\n")
+    if fmt == "json":
+        click.echo(json.dumps(data, indent=2))
+        return
+    markdown = fmt == "markdown"
+    tail = "".join(_SECTIONS[k][0 if markdown else 1] + f"{v}\n" for k, v in asked.items() if v)
+    click.echo((render_markdown(report) if markdown else render_text(report)) + tail, nl=markdown)
 
 
 def register(cli: click.Group) -> None:
