@@ -128,7 +128,7 @@ def test_unrelated_typescript_keeps_python_receiver_dependencies_across_edits(gi
     events = []
     with SnapshotBuilder(repo.path, tmp_path / "cache", events.append) as builder:
         before, after, _ = builder.pair(base, head)
-    assert "use.py" in before.graph.files_typed_by({"box.py"})
+    assert "use.py" in before.graph.files_reading({"box.py"})
     assert f"Review graph refreshed from {base[:12]} to {head[:12]}" in events
     targets = {e.target_id for e in after.graph.get_edges(EdgeType.CALLS, "use.py:run:Function")}
     assert "second.py:Cart.total:Method" in targets and "first.py:Cart.total:Method" not in targets
@@ -321,3 +321,26 @@ def test_a_suffix_import_tie_keeps_a_full_builds_pick_when_a_module_has_two_file
 
     assert target(clean) == ("x/a/__init__.py", 0.5)
     assert target(after.graph) == target(clean)
+
+
+def test_the_head_edit_follows_a_module_that_binds_an_imported_name_elsewhere(git_repo):
+    # c.py's import of n goes straight to n's definition, through api.py's own import: c.py has no edge into api.py,
+    # so only the files its imports read (its import sources, kept from the base graph) send the edit back to it
+    repo = git_repo()
+    files = {
+        "probe/__init__.py": "",
+        "probe/sub.py": "def n():\n    return 1\n",
+        "probe/other.py": "def n():\n    return 2\n",
+        "probe/api.py": "from probe.sub import n\n",
+        "probe/c.py": "from probe.api import n\n\n\ndef go():\n    return n()\n",
+    }
+    for path, text in files.items():
+        repo.write(path, text)
+    base = repo.commit("api re-exports sub's n")
+    repo.write("probe/api.py", "from probe.other import n\n")
+    head = repo.commit("api re-exports other's n")
+    with SnapshotBuilder(repo.path) as builder:
+        after = builder.at(head, seed=builder.at(base))
+    calls = {e.target_id for e in after.graph.iter_edges() if e.type == EdgeType.CALLS and e.source_id == "probe/c.py:go:Function"}
+    assert calls == {"probe/other.py:n:Function"}
+    assert _shape(after.graph) == _clean(repo, head)

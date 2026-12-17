@@ -16,7 +16,7 @@ def test_changed_file_that_lost_its_last_call_forgets_its_type_sources(tmp_path:
     for name in ("a.py", "b.py"):
         graph.set_type_sources(name, {"types.py"})
     trace_calls(graph, SymbolTable(), tmp_path, changed_files={"a.py"})
-    assert graph.files_typed_by({"types.py"}) == {"b.py"}
+    assert graph.files_reading({"types.py"}) == {"b.py"}
 
 
 def test_early_callers_can_still_resolve_later_files(tmp_path: Path) -> None:

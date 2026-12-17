@@ -43,6 +43,20 @@ def outranks(edge: Edge, kept: Edge) -> bool:
     return "dispatch_from" in edge.metadata and "dispatch_from" not in kept.metadata
 
 
+def _record(table: dict[str, frozenset[str]], file_path: str, sources: Iterable[str]) -> None:
+    """Replace what ``table`` holds for ``file_path`` with the other files in ``sources``; none: drop the entry."""
+    found = frozenset(sources) - {file_path}
+    if found:
+        table[file_path] = found
+    else:
+        table.pop(file_path, None)
+
+
+def _readers(table: dict[str, frozenset[str]], file_paths: set[str]) -> set[str]:
+    """The files ``table`` records as having read one of ``file_paths``."""
+    return {f for f, sources in table.items() if not sources.isdisjoint(file_paths)}
+
+
 @dataclass
 class KnowledgeGraph:
     """In-memory accumulator for code knowledge graph nodes and edges.
@@ -53,14 +67,18 @@ class KnowledgeGraph:
 
     _nodes: dict[str, Node] = field(default_factory=dict)
     _edges: list[Edge] = field(default_factory=list)
-    # File -> the other files whose declarations typed its calls (an attribute's or a return's annotation, a base
-    # class, a re-export): what an incremental build must re-trace it for. Build state: pickled, never stored.
+    # What an incremental build must redo a file for. Build state: pickled, never stored. File -> the other files
+    # - its imports were looked up in: a package's ``__init__.py`` (``from stock import Cart`` follows a re-export
+    #   there), or a module whose own import binds the name (``from api import n``, api.py: ``from .sub import n``);
+    # - whose declarations or imports typed its calls (an attribute's or a return's annotation, a base class).
+    _import_sources: dict[str, frozenset[str]] = field(default_factory=dict)
     _type_sources: dict[str, frozenset[str]] = field(default_factory=dict)
-    _type_sources_kept: bool = True  # False: unpickled from a build made before type sources were kept
+    _sources_kept: bool = True  # False: unpickled from a build made before both were kept
 
     def __setstate__(self, state: dict[str, object]) -> None:
-        if "_type_sources" not in state:  # a pickle written before type sources were kept
-            state.update(_type_sources={}, _type_sources_kept=False)
+        if "_import_sources" not in state:  # a pickle written before both were kept
+            state.pop("_type_sources_kept", None)
+            state.update(_import_sources={}, _type_sources={}, _sources_kept=False)
         self.__dict__.update(state)
 
     def add_node(self, node: Node) -> None:
@@ -118,13 +136,14 @@ class KnowledgeGraph:
     # Graph mutation (Phase 46 — incremental pipeline)
     # ------------------------------------------------------------------
 
+    def set_import_sources(self, file_path: str, sources: Iterable[str]) -> None:
+        """Record the files ``file_path``'s imports were looked up in (replacing what was recorded)."""
+        _record(self._import_sources, file_path, sources)
+
     def set_type_sources(self, file_path: str, sources: Iterable[str]) -> None:
-        """Record the other files whose declarations typed ``file_path``'s calls (replacing what was recorded)."""
-        found = frozenset(sources) - {file_path}
-        if found:
-            self._type_sources[file_path] = found
-        else:
-            self._type_sources.pop(file_path, None)
+        """Record the other files whose declarations or imports typed ``file_path``'s calls (replacing what was
+        recorded)."""
+        _record(self._type_sources, file_path, sources)
 
     def add_type_sources(self, file_path: str, sources: Iterable[str]) -> None:
         """Add to what ``set_type_sources`` recorded for ``file_path``: the files a later stage read to name its base
@@ -134,19 +153,22 @@ class KnowledgeGraph:
             self._type_sources[file_path] = self._type_sources.get(file_path, frozenset()) | found
 
     @property
-    def type_sources_kept(self) -> bool:
-        """False for a graph unpickled from a build made before type sources were kept: ``files_typed_by`` cannot
-        tell, so it is no base for an incremental build."""
-        return self._type_sources_kept
+    def sources_kept(self) -> bool:
+        """False for a graph unpickled from a build made before its files' sources were kept: ``files_reading``
+        cannot tell, so it is no base for an incremental build."""
+        return self._sources_kept
 
-    def files_typed_by(self, file_paths: set[str]) -> set[str]:
-        """Files whose calls, base classes or annotations were typed with a declaration in one of ``file_paths``."""
-        return {f for f, sources in self._type_sources.items() if not sources.isdisjoint(file_paths)}
+    def files_reading(self, file_paths: set[str]) -> set[str]:
+        """Files to redo when ``file_paths`` change: those whose imports were looked up there, and those whose calls
+        were typed there or through the imports of a file redone."""
+        imports = _readers(self._import_sources, file_paths)
+        return imports | _readers(self._type_sources, file_paths | imports)
 
     def remove_nodes_for_files(self, file_paths: set[str]) -> list[str]:
         """Remove all nodes whose file_path is in file_paths, and what was recorded for those files. Returns removed
         node IDs."""
         for path in file_paths:
+            self._import_sources.pop(path, None)
             self._type_sources.pop(path, None)
         removed_ids: list[str] = []
         for nid in list(self._nodes.keys()):

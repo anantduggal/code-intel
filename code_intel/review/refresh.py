@@ -39,7 +39,7 @@ def _changed(repo: Path, before: str, after: str) -> set[str]:
 def _inputs(graph: KnowledgeGraph, paths: set[str], files: list[str], ts: TsSource, disabled: set[str]) -> ChangedFileSet | Fallback:
     if any(Path(p).name in _CONFIG for p in paths):
         return Fallback("build configuration or export rules changed")
-    if POST_CALLS.get() or not graph.type_sources_kept:
+    if POST_CALLS.get() or not graph.sources_kept:
         return Fallback("overlay or missing type dependencies")
     others = [p for p in load_plugins() if p.id != "python" and p.id not in disabled]
     unsupported = ts.scan.source_predicate("be", lambda path: any(p.owns(path) for p in others))
@@ -69,7 +69,7 @@ def _private(node: Node) -> Node:
 def _state(base: KnowledgeGraph) -> SourceState:
     # Rebuild registrations together: the same route may be declared by multiple
     # files. Storage deduplication would also erase distinct call sites in review.
-    graph = KnowledgeGraph(_type_sources=base._type_sources.copy())
+    graph = KnowledgeGraph(_import_sources=base._import_sources.copy(), _type_sources=base._type_sources.copy())
     symbols = SymbolTable()
     for node in base.iter_nodes():
         if node.kind in ROUTE_NODE_KINDS:

@@ -129,8 +129,9 @@ def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> t
     # Only TS paths move. A Python receiver can depend on declarations it
     # never imports. Dropping these reads here would leave a stale call target
     # on the next edit just because an unrelated JS file exists in the tree.
+    joined.graph._import_sources = rest._import_sources.copy()
     joined.graph._type_sources = rest._type_sources.copy()
-    joined.graph._type_sources_kept = rest.type_sources_kept
+    joined.graph._sources_kept = rest.sources_kept
     return joined.graph, joined.symtab
 
 
