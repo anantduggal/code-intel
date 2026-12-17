@@ -1051,40 +1051,59 @@ class CallTracer:
         """(method item, through a trait bound?) for ``recv.name()``, or None."""
         if ty is None or depth > 4:
             return None
-        if ty.kind == "item":
-            it = ty.item
-            if it.kind == "trait":
-                found = self.trait_member(it, name)
-                return (found, True) if found is not None else None
-            cands = [c for c in it.members.get(name, []) if c.kind in _CALLABLE]
-            if cands:
-                inherent = [c for c in cands if c.trait is None]
-                return (inherent or cands)[0], False
-            for tr in it.traits:
-                found = self.trait_member(tr, name)
-                if found is not None:
-                    return found, False
-            if it.deref is not None:
-                return self.find_method(self.deref_target(ty), name, depth + 1)
-            return None
+        if ty.kind == "item" and ty.item is not None:
+            return self._item_method(ty, ty.item, name, depth)
         if ty.kind == "bound":
-            for tr in ty.traits:
-                found = self.trait_member(tr, name)
-                if found is not None:
-                    return found, True
-            return None
-        if ty.kind == "ext" and ty.last in _DEREF and ty.args and name not in _WRAPPER_OWN:
-            found = self.find_method(ty.args[0], name, depth + 1)
-            if found is not None and found[0].trait and found[0].trait in _FORWARDS.get(ty.last, {"Display", "Debug"}):
-                owner = found[0].owner_item
-                if owner is None or all(tr.name != found[0].trait for tr in owner.traits):
-                    return None  # the wrapper's own impl of a std trait
-            return found
-        if ty.kind == "ext":  # a workspace trait implemented for a std type (`impl SinkError for io::Error`)
-            cands = getattr(self.st, "ext_impls", {}).get(ty.last, {}).get(name)
-            if cands:
-                return cands[0], False
+            found = self._trait_method(ty.traits, name)
+            return (found, True) if found is not None else None
+        if ty.kind == "ext":
+            return self._ext_method(ty, name, depth)
         return None
+
+    def _ext_method(self, ty: Ty, name: str, depth: int):
+        """A std type's method the plug-in follows: a smart pointer's pointee's, or a workspace trait's impl for it."""
+        if ty.last in _DEREF and ty.args and name not in _WRAPPER_OWN:
+            return self._pointee_method(ty, name, depth)
+        return self._ext_impl_method(ty, name)
+
+    def _ext_impl_method(self, ty: Ty, name: str):
+        """A workspace trait's method implemented for a std type (`impl SinkError for io::Error`)."""
+        cands = getattr(self.st, "ext_impls", {}).get(ty.last, {}).get(name)
+        return (cands[0], False) if cands else None
+
+    def _item_method(self, ty: Ty, it, name: str, depth: int):
+        """A workspace type's method: a trait's own; else an inherent one before a trait impl's; else one its traits
+        provide; else its `Deref` target's."""
+        if it.kind == "trait":
+            found = self.trait_member(it, name)
+            return (found, True) if found is not None else None
+        own = _own_method(it, name)
+        if own is not None:
+            return own, False
+        found = self._trait_method(it.traits, name)
+        if found is not None:
+            return found, False
+        if it.deref is not None:
+            return self.find_method(self.deref_target(ty), name, depth + 1)
+        return None
+
+    def _trait_method(self, traits, name: str):
+        """The first of ``traits`` with a member ``name``: that member."""
+        for tr in traits:
+            found = self.trait_member(tr, name)
+            if found is not None:
+                return found
+        return None
+
+    def _pointee_method(self, ty: Ty, name: str, depth: int):
+        """`Box<T>`, `Arc<T>`, a guard: T's method, unless it is a std trait's the wrapper implements itself (its own
+        `Display`, say)."""
+        found = self.find_method(ty.args[0], name, depth + 1)
+        if found is not None and found[0].trait and found[0].trait in _FORWARDS.get(ty.last, {"Display", "Debug"}):
+            owner = found[0].owner_item
+            if owner is None or all(tr.name != found[0].trait for tr in owner.traits):
+                return None  # the wrapper's own impl of a std trait
+        return found
 
     def ret(self, callee, recv: Ty | None) -> Ty | None:
         if not callee.ret:
@@ -1800,6 +1819,15 @@ class CallTracer:
                 return recv
             return None
         return self.std_ret(recv, name)
+
+
+def _own_method(it, name: str):
+    """A type's own callable member ``name``: an inherent one before a trait impl's; None if it has none."""
+    cands = [c for c in it.members.get(name, []) if c.kind in _CALLABLE]
+    if not cands:
+        return None
+    inherent = [c for c in cands if c.trait is None]
+    return (inherent or cands)[0]
 
 
 def _trait_item(ty: Ty | None):
