@@ -98,9 +98,12 @@ for django).
   Given a maximum, the checker takes the targets evenly spaced through the sorted list (every 12th on django), and
   adds the folders and files a rename touches. So there is no seed. On django the renames add 7 targets the spacing
   missed, which gives 1,507. The window ends at HEAD, so django's 875 files and 18,030 targets hold for 8d9901c only.
-- The mutant: a short script replaces `changes._add` with a copy that counts each line in the outermost symbol
-  around it (`owners[0]` in place of `owners[-1]`). It then runs the checker through `runpy` with the django
-  arguments above and a maximum of 200, plus the renames' targets (211 in all). 63 of them differ, exit status 1.
+- The mutant, `eval/changes/mutant.py`, replaces `changes._add` with a copy that counts each line in the outermost
+  symbol around it (`owners[0]` in place of `owners[-1]`), then runs the checker with the same arguments.
+  - `python eval/changes/mutant.py graphs/django/graph.db django 2024-07-01 200` compares 211 targets (200 plus the
+    renames' targets). 63 of them differ, exit status 1.
+  - On click, `python eval/changes/mutant.py graphs/click/graph.db click 8.1.6` finds 9 of 86 differ, and with
+    `8.0.0 20`, 10 of 20.
 - The time: one run of `code-intel changes Context.invoke --since 8.0.0 --db graphs/click/graph.db --repo click`.
   It was timed with `/usr/bin/time -p` (wall time, Python's start included), on an Apple M5 Pro laptop shared with
   other jobs. Indicative, not a benchmark.

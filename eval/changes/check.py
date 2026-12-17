@@ -16,7 +16,8 @@ resolves to that symbol. For each target, this recomputes from one whole-reposit
 It compares those with ``changes``' answer. The diff is read from the hunk headers alone (``@@ -a,b +c,d @@``), not
 with review's line-by-line parser. What a symbol is and what a test is are shared; the code that counts is not.
 The commits are git's own (``rev-list``, ``log -L``) and are not rechecked.
-Exit status 1 when any target differs.
+Exit status 1 when any target differs. ``mutant.py`` runs this check against a wrong ``changes``, to show
+that it catches one.
 """
 
 from __future__ import annotations
