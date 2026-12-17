@@ -105,24 +105,20 @@ def _rank_symbols_by_callers(
         symbol_ids: List of symbol IDs to rank.
 
     Returns:
-        List of (symbol_id, caller_count) tuples ordered by caller_count desc.
+        List of (symbol_id, caller_count) tuples ordered by caller_count desc, then by symbol id.
     """
     rows = adapter.query(
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
         "WHERE target.id IN $ids AND r.type = 'CALLS' "
-        "RETURN target.id, count(caller) AS caller_count "
-        "ORDER BY caller_count DESC",
+        "RETURN target.id, count(caller) AS caller_count",
         {"ids": symbol_ids},
     )
-    ranked = [(r[0], r[1]) for r in rows]
-
-    # Symbols with 0 callers don't appear in results; add them at end
-    ranked_ids = {r[0] for r in ranked}
-    for sid in symbol_ids:
-        if sid not in ranked_ids:
-            ranked.append((sid, 0))
-
-    return ranked
+    counts = {r[0]: r[1] for r in rows}
+    # Symbols with 0 callers have no row and rank last. Ties go by id: the cut at _MAX_CHANGED_SYMBOLS must not
+    # depend on the order the database returns tied rows in, which nothing defines. Before this, one click database
+    # answered ref=HEAD~3 with 851 affected symbols in 14 runs of 15 and with 846 in the other.
+    ranked = [(sid, counts.get(sid, 0)) for sid in dict.fromkeys(symbol_ids)]
+    return sorted(ranked, key=lambda r: (-r[1], r[0]))
 
 
 # ---------------------------------------------------------------------------
