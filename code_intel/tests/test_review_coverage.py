@@ -74,3 +74,26 @@ def test_a_file_a_path_rule_leaves_out_is_a_note_not_a_failure(git_repo):
         and n.endswith("(e.g. shop/generated/codes.py)")
         for n in data["notes"]
     )
+
+
+def test_a_changed_python_file_that_does_not_parse_fails_instead_of_vanishing(shop):
+    repo, _, head = shop
+    repo.write("shop/cart.py", CART_HEAD.replace("def total(items):", "def total(items:"))
+    code, data, _ = review(repo, f"{head}...{repo.commit('a typo')}")
+    assert code == 2  # without this, the file's symbols would read as removed and the review would pass
+    assert data["problems"] == [
+        "1 changed source file(s) not in the head graph, so not reviewed: the Python parser drops a file with any "
+        "syntax error (a real error in the change, or syntax newer than its grammar, such as 3.13 type-parameter "
+        "defaults) (e.g. shop/cart.py)"
+    ]
+
+
+def test_a_changed_migration_the_parser_skips_as_generated_is_a_note(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop/cart.py", CART)
+    repo.write("alembic/versions/0001_cart.py", "def upgrade():\n    pass\n")
+    base = repo.commit("cart")
+    repo.write("alembic/versions/0001_cart.py", "def upgrade():\n    return None\n")
+    code, data, _ = review(repo, f"{base}...{repo.commit('migration')}")
+    assert (code, data["problems"]) == (0, [])
+    assert any("skips generated code by path" in n and n.endswith("(e.g. alembic/versions/0001_cart.py)") for n in data["notes"])

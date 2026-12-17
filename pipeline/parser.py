@@ -65,8 +65,7 @@ def parse_repo(
 
         file_path = node.file_path
 
-        # Skip generated code silently
-        if _should_skip(file_path):
+        if skip_reason(file_path) is not None:  # generated code
             continue
 
         is_test = _is_test_file(file_path)
@@ -81,8 +80,7 @@ def parse_repo(
         tree = cached_parse(parser, source)
         _ast_cache[file_path] = tree
 
-        # Skip files with parse errors entirely (no partial entries)
-        if tree.root_node.has_error:
+        if skip_reason(file_path, tree) is not None:  # a parse error anywhere: no partial entries
             continue
 
         module_path = _file_to_module(file_path)
@@ -104,6 +102,26 @@ def parse_repo(
             node.metadata["py_imports"] = py_imports
 
     return graph, symbol_table
+
+
+GENERATED = "generated"  # by path: _SKIP_SUFFIXES, _SKIP_PREFIXES
+UNPARSABLE = "unparsable"  # tree-sitter found an error: a syntax error, or syntax newer than the grammar
+
+
+def skip_reason(file_path: str, tree: Tree | None = None) -> str | None:
+    """Why :func:`parse_repo` leaves a ``.py`` file out of the graph: ``GENERATED``, ``UNPARSABLE`` (given its
+    *tree*), or None when the file is parsed. The one rule for both, so a review can say which changed files it
+    could not read."""
+    if _should_skip(file_path):
+        return GENERATED
+    if tree is not None and tree.root_node.has_error:
+        return UNPARSABLE
+    return None
+
+
+def parse_tree(source: bytes) -> Tree:
+    """*source* as :func:`parse_repo` parses it (cached by content)."""
+    return cached_parse(Parser(PY_LANGUAGE), source)
 
 
 def _should_skip(file_path: str) -> bool:
