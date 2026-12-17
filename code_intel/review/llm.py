@@ -349,13 +349,26 @@ _NO_DESIGN = {"design_schema": "", "design_ask": ""}
 WALK_MAX = 8
 
 
+#: How the model must use code-intel, in every prompt that has it: read its flags and facts before judging, and rest any
+#: claim about code outside the diff on a code-intel result it cites. A cross-file claim that cites none is marked
+#: UNVERIFIED by grounding (:func:`code_intel.review.issues.ground`).
+USE_CODE_INTEL = (
+    "\n\nUse code-intel, in this order. 1. Before judging, read code-intel's flags and facts in this prompt: each names "
+    "code the change may break, with its proof. 2. A claim about code outside the diff (a caller, a callee, another "
+    'file) must rest on code-intel: put the [id] of the fact or flag that shows it in the evidence\'s "fact", or cite '
+    "the path and line code-intel showed. A claim about code outside the diff that cites no code-intel result is "
+    "marked UNVERIFIED."
+)
+
+
 def issues_prompt(max_issues: int, facts: bool = True, design: bool = False) -> str:
     """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
-    in the same answer."""
+    in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
-    return ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **_WITH[facts], **(asked if design else _NO_DESIGN))
+    text = ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **_WITH[facts], **(asked if design else _NO_DESIGN))
+    return text + USE_CODE_INTEL if facts else text
 
 
 @dataclass
@@ -487,7 +500,7 @@ def issues_pass(
             head=report.head_sha,
             description=description,
             reach=reach if facts else "",
-        )
+        ) + (USE_CODE_INTEL if facts else "")
     else:
         prompt = build_prompt(
             diff,
