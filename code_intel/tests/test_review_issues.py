@@ -290,3 +290,19 @@ def test_the_plain_control_moves_a_claim_away_from_the_diff_to_notes(shop, model
     model["issues"] = [CALLER]  # shop/api.py is not in the diff: only code-intel links it to the change
     data = json.loads(run(shop, "--plain", "--format", "json")[1])
     assert data["issues"] == [] and any(n.startswith("not on the change (diff only)") for n in data["notes"])
+
+
+def test_the_review_model_runs_isolated_with_no_tools_no_mcp_and_no_instructions_from_around_it(monkeypatch):
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen.update(argv=argv, env=kw["env"], cwd=kw["cwd"])
+        return type("Proc", (), {"stdout": json.dumps({"result": "ok"}), "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    assert backend.claude_complete("prompt", "m") == "ok"
+    keys = ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS")
+    assert {k: seen["env"].get(k) for k in keys} == dict.fromkeys(keys, "1")
+    argv = seen["argv"]
+    assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--mcp-config") + 1] == '{"mcpServers": {}}'
+    assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
