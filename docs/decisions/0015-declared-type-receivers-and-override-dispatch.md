@@ -1,6 +1,6 @@
 # 0015. Receivers typed from declared facts, and calls that dispatch to overrides
 
-**Status:** Accepted (`89b331a`, `ed7a912`). Extends [0003](0003-resolution-tiers-and-confidence.md).
+**Status:** Accepted (`752e54e`, `941f982`). Extends [0003](0003-resolution-tiers-and-confidence.md).
 
 ## Context
 
@@ -49,7 +49,7 @@ constructed in the same function. Two blind spots followed.
 ## Evidence
 
 - **Call-site recall against Jedi** (`python eval/jedi_recall.py --db <graph.db> --src <repo>`, lenient rule), base
-  `d5d1d2c` → declared types and dispatch (`ed7a912`):
+  `d5d1d2c` → declared types and dispatch (`941f982`):
 
   | | Base | After |
   |---|---|---|
@@ -57,11 +57,11 @@ constructed in the same function. Two blind spots followed.
   | rich | 0.487 | 0.913 |
 
 - **Jedi precision of all CALLS edges** (`python eval/jedi_calls.py edges`): 1.000 on click, 0.999 on rich.
-- **Dispatch edges by verdict** (dispatch is graded as its own DISPATCH verdict, `6a82915`):
+- **Dispatch edges by verdict** (dispatch is graded as its own DISPATCH verdict, `2139354`):
   - click: 67 edges; 53 DISPATCH, 0 DISAGREE, 14 unknown.
   - rich: 39 edges; 34 DISPATCH, 1 AGREE, 2 DISAGREE, 2 unknown. The two DISAGREE came from a subscripted generic
-    base, `PromptBase[bool]`, fixed in `cec42b7`.
-  - At `4aede55`, with nested defs: click 67 edges, 53 DISPATCH, 0 DISAGREE; rich 41 edges, 36 DISPATCH, 0 DISAGREE.
+    base, `PromptBase[bool]`, fixed in `dda2719`.
+  - At `196a2b5`, with nested defs: click 67 edges, 53 DISPATCH, 0 DISAGREE; rich 41 edges, 36 DISPATCH, 0 DISAGREE.
 - **code-intel, against the pyright oracle** (`eval/oracle`): depth-1 caller recall 0.935 → 0.985 (259 of 263), at
   precision 1.0.
 - **PyCG micro-benchmark** (`python eval/pycg_micro.py`, in-program edges, 696 cases): P 0.886 / R 0.409 → P 0.883 /
