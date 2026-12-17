@@ -957,35 +957,34 @@ def _collect_receiver_hints(
             hints[name] = ("one_of", _SEP.join(_pack(h) for h in sorted(known)))
     bound = set(declared) | set(seen) | param_names
 
+    def bind(name: str, depth: int) -> tuple[str, str] | None:
+        """``name``'s hint as this scope sees it (its own binding, else the enclosing scope's), dereferenced."""
+        found = hints.get(name) if name in bound else (outer or {}).get(name)
+        return deref(found, depth + 1) if found is not None and depth < 4 else None
+
+    def bind_chain(hint: tuple[str, str], depth: int) -> tuple[str, str] | None:
+        """A chain hint with its head name typed here (``cart`` in ``cart.first``), as ``x = cart`` would be."""
+        return _bind_chain_names(hint, lambda name: deref(("alias", name), depth + 1) if depth < 4 else None)
+
+    def deref_iterable(inner: tuple[str, str], depth: int) -> tuple[str, str] | None:
+        """``for x in it``: a name's or a chain's hint bound here; any other hint as it is."""
+        if inner[0] == "name":
+            return bind(inner[1], depth)
+        return bind_chain(inner, depth) if inner[0] in _CHAIN_HOWS else inner
+
     def deref(hint: tuple[str, str], depth: int = 0) -> tuple[str, str] | None:
         """Resolve ``x = y`` (one_of members too); unknown y -> None."""
-        if hint[0] == "alias":
-            target = hint[1]
-            if target in bound:
-                found = hints.get(target)
-            elif outer is not None and target in outer:
-                found = outer[target]
-            else:
-                return ("classref", target)  # bound nowhere here: a class alias (``_Cart = Cart``)
-            return deref(found, depth + 1) if found is not None and depth < 4 else None
-        if hint[0] == "one_of":
-            parts = [deref(_unpack(x), depth + 1) for x in hint[1].split(_SEP)]
-            known = [x for x in parts if x is not None]
-            if len(known) < len(parts):
-                return None
-            return ("one_of", _SEP.join(_pack(x) for x in known))
-        if hint[0] == "elem":
-            how, rest = _unpack(hint[1])
-            if how in _CHAIN_HOWS:  # ``for x in cart.lines``: type ``cart`` here, where x is bound
-                inner = _bind_chain_names((how, rest), lambda name: deref(("alias", name), depth + 1) if depth < 4 else None)
-                return ("elem", _pack(inner)) if inner is not None else None
-            if how != "name":
-                return hint
-            target = (hints.get(rest) if rest in bound else (outer or {}).get(rest))
-            target = deref(target, depth + 1) if target is not None and depth < 4 else None
-            return ("elem", _pack(target)) if target is not None else None
-        if hint[0] in _CHAIN_HOWS:  # ``x = cart.first``: type ``cart`` here, where x is bound
-            return _bind_chain_names(hint, lambda name: deref(("alias", name), depth + 1) if depth < 4 else None)
+        how, text = hint
+        if how == "alias":  # y bound nowhere here is a class alias (``_Cart = Cart``)
+            return bind(text, depth) if text in bound or text in (outer or {}) else ("classref", text)
+        if how == "one_of":
+            parts = [deref(_unpack(x), depth + 1) for x in text.split(_SEP)]
+            return None if None in parts else ("one_of", _SEP.join(_pack(x) for x in parts if x is not None))
+        if how == "elem":
+            inner = deref_iterable(_unpack(text), depth)
+            return ("elem", _pack(inner)) if inner is not None else None
+        if how in _CHAIN_HOWS:  # ``x = cart.first``: type ``cart`` here, where x is bound
+            return bind_chain(hint, depth)
         return hint
 
     out: dict[str, tuple[str, str]] = {}
