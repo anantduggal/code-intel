@@ -78,6 +78,8 @@ def _callees(tmp_path: Path, body: str, params: str = "cart: Cart") -> set[str]:
         ("return cart.all_lines()[0].total()", "cart: Cart", TOTAL),  # a method that returns list[Line]
         ("return lines[0].total()", "lines: list[Line]", TOTAL),  # a parameter declared list[Line]
         ("line = cart.first\n    return line.total()", "cart: Cart", TOTAL),  # a name assigned from a chain
+        ("for line in cart.lines:\n        line.total()", "cart: Cart", TOTAL),  # a loop over a declared list[Line]
+        ("for line in cart.all_lines():\n        line.total()", "cart: Cart", TOTAL),  # a loop over a list[Line] return
     ],
 )
 def test_a_method_call_on_a_declared_receiver_chain_resolves(tmp_path: Path, body: str, params: str, target: str) -> None:
