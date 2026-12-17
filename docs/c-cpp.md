@@ -82,8 +82,13 @@ every header it includes, directly or through other headers (the L2 edges).
 3. **Of several definitions the file sees**, one name in two `#if` branches, the one a default build compiles, read
    from the branches' conditions: a GCC-compatible, little-endian, C17, non-Windows host, no `-D` option passed. A
    name the repository defines only in headers the file does not include is not defined
-   (lua's `LUAI_ASSERT`, from its test build's `ltests.h`). When it depends on the platform (`__APPLE__`, `__linux__`),
-   the call gets no edge.
+   (lua's `LUAI_ASSERT`, from its test build's `ltests.h`). A condition may read the repository's own macros: a
+   name's value is that of its one definition the build compiles, followed through other macros (lua's
+   `#if LUA_FLOAT_TYPE == LUA_FLOAT_DOUBLE`, where `LUA_FLOAT_TYPE` is `LUA_FLOAT_DEFAULT`, which is 2), and
+   `defined(NAME)` holds when one of its definitions surely compiles. A condition does not see the definitions in the
+   block it opens (lua.c's `#if !defined(lua_readline)` guards lua_readline's own `#define`s). A name defined only
+   under a build option is unknown, not undefined: `make linux` passes `-DLUA_USE_LINUX`, which defines
+   `LUA_USE_POSIX`. When it depends on the platform (`__APPLE__`, `__linux__`), the call gets no edge.
 4. **Else the linker's choice** among other files' non-`static` functions: the only one of that name; of several,
    the one whose file includes a header declaring it that the caller includes too, since a file implements the
    prototypes it includes (redis's server `debug.c` and its command-line tools' `redisassert.c` both define
@@ -214,10 +219,10 @@ by `(`, inside a function's body, and the caller is that function. Pairs of (cal
 
 | Repository | Calls recall | Precision | Function calls alone: recall, precision |
 |---|---|---|---|
-| lua 5.4.7 | 0.985 (5536 / 5623) | 0.986 | 0.990, 0.997 |
-| redis 7.2.17 | 0.964 (21103 / 21899) | 0.991 | 0.965, 0.994 |
+| lua 5.4.7 | 0.993 (5581 / 5623) | 0.986 | 0.990, 0.997 |
+| redis 7.2.17 | 0.964 (21118 / 21899) | 0.991 | 0.965, 0.994 |
 | leveldb 1.23 (C++) | 0.955 (1747 / 1830) | 0.989 | |
-| fmt 12.1.0 (C++, library and tests) | 0.698 (3510 / 5026) | 0.784; 0.909 outside templates | |
+| fmt 12.1.0 (C++, library and tests) | 0.701 (3523 / 5026) | 0.784; 0.909 outside templates | |
 
 fmt is mostly templates. scip-clang indexes no reference inside an uninstantiated template, because the types there
 depend on the template's arguments. So calls the plug-in reads in template code can be right and still count as
@@ -240,13 +245,15 @@ The `override_dispatch` CALLS edges are left out of the calls score above, which
 graded on their own against the index's calls composed with its overrides (a call of `M` may reach every method
 overriding `M`): leveldb 0.957 recall (906 / 947), 0.978 precision; fmt 0.746 (91 / 122), 0.580.
 
-What is left. In lua (87 pairs): calls of macros whose definition depends on a value the default build does not
-know (`l_mathop` per `LUA_FLOAT_TYPE`, `lisdigit` per `LUA_USE_CTYPE`), and functions passed by value as a macro's
-argument (`luaH_get`). The index records a reference made inside a macro's expansion at the macro's name, and the
-`(` after that name reads as a call. In redis (796 pairs), 352 are that same effect: `module.c` registers its API by
-address through `REGISTER_API(name)`, which pastes `RM_ ## name`. The rest are mostly macros whose definition
-depends on the platform (`atomicIncr` and its family, `redis_fsync`: 73) and `_serverAssert` calls (57) made
-through macros the default build does not settle.
+What is left. In lua (42 pairs), 29 are functions passed by value as a macro's argument (`luaH_get` to
+`luaV_fastget`, the C functions given to `lua_pushcfunction`). The index records a reference made inside a macro's
+expansion at the macro's name, and the `(` after that name reads as a call. The other 13 include calls whose
+definition a build option chooses: lua.c's `setsignal` and ldo.c's `LUAI_THROW` and `LUAI_TRY`, under
+`defined(LUA_USE_POSIX)`. In redis
+(781 pairs), 352 are the by-value effect: `module.c` registers its API by address through `REGISTER_API(name)`,
+which pastes `RM_ ## name`. The rest are mostly macros whose definition depends on the platform (`atomicIncr` and its
+family, `redis_fsync`, `zmalloc_size`: 89) and `_serverAssert` calls (57) made through macros the default build does
+not settle. The index was built on macOS, so its `zmalloc_size` is the `__APPLE__` one; on Linux it is glibc's.
 
 The symbol misses are code the grammar cannot read even after the rewrites: top-level macro calls such as
 `BIT_OP(bit_band, &=)` that take the definitions after them, and a few template corners in googletest's headers.
