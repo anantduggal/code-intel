@@ -79,6 +79,7 @@ class Issue:
     why: str = ""  # why this severity
     confidence: int | None = None  # the model's own 0-10 (None: a graph finding); it orders issues, never sets severity
     side: str = ""  # "LEFT": the line is the base's (code the change deleted); "" the head's
+    fix_at: list[str] = field(default_factory=list)  # "path:line" where the fix goes, when a detector proves it
 
     input_claim: object = field(default=None, repr=False, compare=False)
 
@@ -88,6 +89,8 @@ class Issue:
             row.pop("input_claim")
         if not self.side:
             row.pop("side")  # the head's line, as every issue had before
+        if not self.fix_at:
+            row.pop("fix_at")
         return row
 
 
@@ -180,6 +183,7 @@ def answer(
         report.stats["pre_gate_issues"] = [_pre_gate(raw, verdict) for raw, verdict in zip(claims, trail, strict=True)]
         out.claims, out.notes = len(claims), out.notes + unfound
         issues = _joined(issues, _distinct(found, out))
+    issues += fix_here(issues, report)
     if design is not None and report.context is not None:
         from code_intel.review.design import ground_design
 
@@ -279,9 +283,45 @@ def _graph_issue(f: Finding) -> Issue:
     proof = PROVEN_RULES.get(f.rule)
     cites = [Cite("check", e.note, e.path, e.line, fact=e.fact or f.rule) for e in f.evidence[:4]]
     why = f"proved by code-intel: {proof}" if proof else f"code-intel rule {f.rule}; its precision is not measured yet"
-    return Issue(
+    issue = Issue(
         "blocker" if proof else "major", f.path, f.line, f.title, cites, f.suggestion, qual_of(f.symbol) if f.symbol else "", "graph", why
     )
+    issue.fix_at = [f"{e.path}:{e.line}" for e in f.evidence if e.line and not e.in_diff and e.note.startswith("ImportError")]
+    return issue
+
+
+def fix_here(issues: list[Issue], report: Report) -> list[Issue]:
+    """Where each issue's fix goes, as issues of their own: each ``fix_at`` site outside the change that no issue
+    already holds (within ``_SAME_PLACE`` lines). A review comment on the change says what breaks; this one, at the
+    importer a removal breaks or the docstring a list now validates, says where to change it."""
+    ctx = report.context
+    held = [(i.path, i.line or 0) for i in issues]
+    out: list[Issue] = []
+    for issue in issues:
+        for site in issue.fix_at:
+            path, _, number = site.rpartition(":")
+            line = int(number) if number.isdigit() else None
+            if not path or line is None or (ctx is not None and ctx.in_diff(path, line)):
+                continue
+            if any(p == path and abs(ln - line) <= _SAME_PLACE for p, ln in held):
+                continue
+            held.append((path, line))
+            where = Cite("fix", f"where the fix goes for: {issue.what[:160]}", issue.path, issue.line, issue.symbol)
+            out.append(
+                Issue(
+                    issue.severity,
+                    path,
+                    line,
+                    f"Fix here: {issue.what[:200]}",
+                    [where],
+                    issue.fix,
+                    "",
+                    issue.source,
+                    "where the fix goes, proved by code-intel",
+                    issue.confidence,
+                )
+            )
+    return out
 
 
 def _pre_gate(raw: dict[str, Any], verdict: dict[str, Any]) -> dict[str, Any]:
@@ -323,6 +363,7 @@ def ground(
             side=verdict.get("side", ""),
         )
         issue = facts.grade(issue, verdict["reason"])
+        issue.fix_at = facts.fix_sites(issue)
         if facts.unverified(issue):
             issue.why += "; UNVERIFIED: a claim outside the change that cites no code-intel result"
         if raw.get("new") is False and issue.severity != "blocker":  # the reviewer says the base already had it
@@ -353,6 +394,7 @@ class Facts:
                 if p.get("line"):
                     self.flag_sites.setdefault((p["path"], p["line"]), flag)
         self.flag_spans = flag_spans(made)
+        self.made = made  # for fix_sites: the generator flags that name where a fix goes
         self.in_change = ctx.diff.changed_paths()
 
     def cite(self, e: dict[str, Any]) -> Cite:
@@ -370,6 +412,25 @@ class Facts:
         else:
             c.fact = self._near(kind, symbol) or self._shown(c.path, line) or self._flagged(c.path, line)
         return c
+
+    def fix_sites(self, issue: Issue) -> list[str]:
+        """Where *issue*'s fix goes, as ``path:line``: for each ``fix_at`` region of a generator flag (the code a fix
+        belongs in, which the flag's detector proves) that holds a line the issue's own evidence cites, those evidence
+        lines strictly inside the region's body (at most 3), else the region's first line. Only regions the issue cites:
+        a claim near a flag that cites none of its regions gets none (that put every pointer's def on each claim)."""
+        cited = [(c.path, c.line) for c in issue.evidence if c.path and c.line]
+        sites: list[str] = []
+        for flag in self.made:
+            for r in flag.get("fix_at", []):
+                if not (r.get("path") and r.get("line")):
+                    continue
+                first, last = int(r["line"]), int(r.get("end_line") or r["line"])
+                inside = [ln for p, ln in cited if p == r["path"] and first <= ln <= last]
+                if not inside:
+                    continue
+                body = sorted({ln for ln in inside if ln > first})
+                sites += [f"{r['path']}:{ln}" for ln in (body[:3] or [first])]
+        return list(dict.fromkeys(sites))
 
     def _flagged(self, path: str, line: int | None) -> str:
         """A line inside code a review_context generator's flag showed ("" when none did)."""
