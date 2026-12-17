@@ -185,3 +185,34 @@ def test_a_graph_finding_on_a_symbol_no_block_lists_still_reaches_the_model(shop
     assert head[1] == "graph finding: field-contract (warning, 0.70): field `Order.total` retyped; 1 reader elsewhere"
     assert len(head) == 1 + MAX_UNLISTED  # capped, the most severe first
     assert "### modified: `round_price`" in text  # the changed symbols' blocks follow
+
+
+def test_a_design_rule_finding_is_never_bug_evidence_and_feeds_only_the_design_notes(shop):
+    from code_intel.review.engine import review
+    from code_intel.review.model import Finding
+    from code_intel.review.pack import pack_context
+
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    changed = report.changed[0]
+    drift = Finding(
+        "design-drift",
+        "info",
+        0.7,
+        "`round_price` leaves out the input check 3 of its 4 siblings make",
+        "",
+        changed.path,
+        changed.line,
+        symbol=changed.id,
+    )
+    loose = Finding("design-drift", "info", 0.5, "a module departs from its siblings' logging", "", "shop/orders.py", 1)
+    report.findings += [drift, loose]
+    plain = pack_context(report, report.context)
+    assert "design-drift" not in plain and "siblings" not in plain  # neither in a symbol's block nor the unlisted one
+    with_design = pack_context(report, report.context, design=True)
+    head, patterns = with_design.rsplit("\n\n", 1)
+    assert "design-drift" not in head and patterns.splitlines() == [
+        "### the repository's own patterns this change departs from (context for design notes, not bugs)",
+        f"- {changed.path}:{changed.line}: {drift.title}",  # most confident first
+        f"- shop/orders.py:1: {loose.title}",
+    ]
