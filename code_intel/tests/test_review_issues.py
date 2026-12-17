@@ -323,3 +323,46 @@ def test_a_finding_that_cites_only_the_projects_docs_stays_minor_and_says_so(sho
         "cites the project's docs only (intent, not a defect): [doc:docs/cart.md:3]"
     )
     assert data["stats"]["model_prompt"]["docs"] == 1 and data["stats"]["model_prompt"]["facts"] >= 1  # counted apart
+
+
+# -- --docs-context: the project's own docs on the change, read at the base, join what the model reads ------------------
+
+README = "# Shop\n\nAn empty cart has an order_total of 0, never None.\n"
+
+
+@pytest.fixture
+def documented(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop/cart.py", CART.replace("total", "order_total"))
+    repo.write("README.md", README)
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD.replace("total", "order_total"))
+    repo.commit("an empty cart has no total")
+    return repo
+
+
+def _doc_ids(data):
+    return [f["id"] for f in data["facts"] if f["kind"] == "doc"]
+
+
+def test_the_projects_docs_join_the_facts_only_when_asked_and_a_docs_root_implies_it(documented, tmp_path):
+    root = tmp_path / "handbook"
+    root.mkdir()
+    (root / "money.md").write_text("# Money\n\nCharge order_total as it is.\n")
+    plain = json.loads(run(documented, "--no-model", "--format", "json")[1])
+    asked = json.loads(run(documented, "--no-model", "--format", "json", "--docs-context")[1])
+    rooted = json.loads(run(documented, "--no-model", "--format", "json", "--docs-root", str(root))[1])
+    assert _doc_ids(plain) == [] and "docs_context" not in plain["stats"]
+    assert _doc_ids(asked) == ["doc:README.md:3"]
+    assert asked["stats"]["docs_context"] == {"passages": 1, "chars": len(README.splitlines()[2]), "roots": 0}
+    assert sorted(_doc_ids(rooted)) == ["doc:README.md:3", "doc:handbook/money.md:3"] and rooted["stats"]["docs_context"]["roots"] == 1
+
+
+def test_with_docs_context_the_model_reads_the_passage_and_the_rule_for_it(documented, model):
+    from code_intel.review.facts import DOC_RULE
+
+    run(documented)
+    run(documented, "--docs-context")
+    without, with_docs = model["prompts"][0], model["prompts"][-1]
+    assert "never None" not in without and DOC_RULE not in without
+    assert "never None" in with_docs and DOC_RULE in with_docs

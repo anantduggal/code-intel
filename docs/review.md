@@ -100,6 +100,13 @@ Choosing the model:
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - `--no-model` runs the graph checks alone, with no network; their errors and warnings are the issues.
 
+The project's own docs (`--docs-context`, opt-in): the model also gets the passages of the repository's docs that name
+what the change touches (README, guides, ADRs and design notes, changelogs) and the docstrings of the changed public
+functions and classes, all read at the base, in a section after the code facts. It can then judge the change against
+what the project says the code is for, its design as well as its behaviour. A doc shows intent, never a defect: an
+issue that cites only docs stays minor. `--docs-root DIR` (repeatable, implies `--docs-context`) also searches a folder
+of docs kept outside the repository. The JSON's `stats.docs_context` counts the passages found.
+
 `--plain` is the control for an evaluation: the same model, prompt and answer with no code-intel. It has no graph and
 no facts, its only grounding is "is it on the diff", and what depends on the change comes from `git grep`.
 
@@ -258,7 +265,7 @@ id the review can cite:
 - `result:path::name`: with `--run-tests`, a changed function that returned something else on an input the tests gave
   it at both sides;
 - `callee:path:line`: a function a changed symbol calls, to depth 2, at its definition;
-- `doc:path:line`, only when asked: a passage of the project's own docs that names a changed symbol, or the docstring of
+- `doc:path:line`, only with `--docs-context`: a passage of the project's own docs that names a changed symbol, or the docstring of
   a changed public function or class, read at the base (what the project said before the change). It is the intent
   a design is judged against. In a prompt, docs follow the code in a section of their own, so they never take a
   caller's place.

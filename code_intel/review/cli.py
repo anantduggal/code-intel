@@ -84,6 +84,14 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also note what the repository's own contributor rules (AGENTS.md, CONTRIBUTING, the PR template...; "
                    "read from the base side) ask for and the change does not do: tests, a changelog entry, "
                    "versionadded / versionchanged")
+@click.option("--docs-context", "docs_context", is_flag=True, default=False,
+              help="Also give the model the project's own docs on what the change touches (README, guides, ADRs, "
+                   "changelogs, the changed code's docstrings), read at the base: it can then judge the design, not "
+                   "only the behaviour. A doc shows intent, never a defect")
+@click.option("--docs-root", "docs_roots", multiple=True, metavar="DIR",
+              type=click.Path(exists=True, file_okay=False, path_type=Path),
+              help="With --docs-context: also search this folder of docs kept outside the repository (repeatable; "
+                   "implies --docs-context)")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
@@ -92,7 +100,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
-                   out_path: Path | None, verbose: bool) -> None:
+                   docs_context: bool, docs_roots: tuple[Path, ...], out_path: Path | None, verbose: bool) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -112,6 +120,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
+    _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
     reach = _reach(report, reach_tokens) if with_reach or not no_model else None
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
@@ -154,6 +163,20 @@ def _run_tests(repo: Path, report: Report, python: str | None) -> None:
     report.findings = _merge(report.findings + runs.findings)
     report.facts = merge(report.facts, runs.facts)
     report.notes += runs.notes
+
+
+def _docs(repo: Path, report: Report, roots: tuple[Path, ...] | None) -> None:
+    """With ``--docs-context`` (*roots* given, maybe empty): the project's docs on the change join the facts the model
+    reads (:mod:`code_intel.review.docs`), counted in the stats."""
+    if roots is None:
+        return
+    from code_intel.review.docs import doc_facts
+    from code_intel.review.facts import merge
+
+    found = doc_facts(repo, report, roots=roots)
+    report.facts = merge(report.facts, found)
+    report.stats["docs_context"] = {"passages": len(found), "chars": sum(len(t) for f in found for _, t in f.passage),
+                                    "roots": len(roots)}
 
 
 def _describe(repo: Path, report: Report, description: str | None) -> None:
