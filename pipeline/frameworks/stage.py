@@ -22,6 +22,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
 from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks.test_clients import link_test_clients
 
 logger = logging.getLogger(__name__)
 
@@ -141,8 +142,12 @@ def detect_framework_endpoints(
                 graph.add_edge(Edge(source_id=node.id, target_id=hit.handler_id, type=EdgeType.ROUTES_TO,
                                     metadata={"framework": hit.framework}))
         added += 1
+    t0 = time.perf_counter()
+    linked = link_test_clients(graph, ctx)  # tests that request a route reach its handler
+    _LAST_TIMINGS["test_clients"] = time.perf_counter() - t0
     _LAST_TIMINGS["endpoints"] = time.perf_counter() - t_start
-    logger.info("Framework endpoints: %d routes from %d plug-ins in %.3fs", added, len(plugins), _LAST_TIMINGS["endpoints"])
+    logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client links, in %.3fs", added, len(plugins),
+                linked, _LAST_TIMINGS["endpoints"])
     return added
 
 

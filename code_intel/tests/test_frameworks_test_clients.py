@@ -1,0 +1,149 @@
+"""Tests that request a route through a test client reach its handler (pipeline/frameworks/test_clients.py).
+
+The test gets a CALLS edge to the handler, so callers and ``tests-for`` of a route handler name the tests that run it.
+Each test builds a small shop repo through the real pipeline (graph_fixture.build_python_graph).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from code_intel.advanced.graphview import MemoryView
+from code_intel.advanced.tests_for import select_tests
+from code_intel.constants import EdgeType
+from code_intel.tests.graph_fixture import build_python_graph
+from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks.test_clients import TIER, link_test_clients
+
+SHOP = {
+    "shop/__init__.py": "",
+    "shop/config.py": 'API = "/api/v1"\n',
+    "shop/orders.py": (
+        "from fastapi import APIRouter\n\n"
+        'router = APIRouter(prefix="/orders")\n\n\n'
+        '@router.get("/recent")\n'
+        "def recent_orders():\n    return []\n\n\n"
+        '@router.get("/{order_id}")\n'
+        "def get_order(order_id: int):\n    return order_id\n\n\n"
+        '@router.post("/")\n'
+        "def create_order():\n    return 1\n"
+    ),
+    "shop/main.py": (
+        "from fastapi import FastAPI\n"
+        "from shop import orders\n"
+        "from shop.config import API\n\n"
+        "app = FastAPI()\n"
+        "app.include_router(orders.router, prefix=API)\n"
+    ),
+    "shop/sync.py": (
+        "import httpx\n\n"
+        'client = httpx.Client(base_url="https://partner.example")\n\n\n'
+        "def push():\n"
+        '    return client.get("/api/v1/orders/recent")\n'
+    ),
+    "tests/__init__.py": "",
+    "tests/conftest.py": (
+        "import pytest\n"
+        "from fastapi.testclient import TestClient\n"
+        "from shop.main import app\n\n\n"
+        "@pytest.fixture\n"
+        "def client():\n"
+        "    with TestClient(app) as c:\n"
+        "        yield c\n"
+    ),
+    "tests/test_orders.py": (
+        "from fastapi.testclient import TestClient\n"
+        "from shop.config import API\n"
+        "from shop.main import app\n\n\n"
+        "def test_get_order(client):\n"
+        '    assert client.get("/api/v1/orders/7").status_code == 200\n\n\n'
+        "def test_recent(client):\n"
+        '    assert client.get(f"{API}/orders/recent?limit=5").json() == []\n\n\n'
+        "def test_get_made_order(client, made):\n"
+        '    url = f"{API}/orders/{made.id}"\n'
+        "    assert client.get(url).status_code == 200\n\n\n"
+        "def test_create(client):\n"
+        '    assert client.post("/api/v1/orders/", json={}).status_code == 200\n\n\n'
+        "class TestOrders:\n"
+        "    def test_with_own_client(self):\n"
+        "        with TestClient(app) as tc:\n"
+        '            tc.get("http://testserver/api/v1/orders/9")\n\n\n'
+        "def test_unknown_path(client):\n"
+        '    assert client.get("/nowhere").status_code == 404\n\n\n'
+        "def test_other_host(client):\n"
+        '    client.get("https://partner.example/api/v1/orders/7")\n'
+    ),
+}
+
+STORE = {
+    "store/__init__.py": "",
+    "store/views.py": (
+        "from flask import Blueprint\n\n"
+        'bp = Blueprint("cart", __name__, url_prefix="/shop")\n\n\n'
+        '@bp.route("/cart/<int:item_id>", methods=["DELETE"])\n'
+        "def remove(item_id):\n    return ''\n"
+    ),
+    "store/app.py": ("from flask import Flask\nfrom store.views import bp\n\napp = Flask(__name__)\napp.register_blueprint(bp)\n"),
+    "tests/__init__.py": "",
+    "tests/test_cart.py": (
+        'from store.app import app\n\n\ndef test_remove():\n    item = 3\n    app.test_client().delete("/shop/cart/" + str(item))\n'
+    ),
+}
+
+
+def _links(graph) -> set[tuple[str, str]]:
+    """(test, handler) by local name, for every test-client edge."""
+    return {
+        (e.source_id.split(":")[1], e.target_id.split(":")[1])
+        for e in graph.get_edges(EdgeType.CALLS)
+        if (e.metadata or {}).get("resolution_tier") == TIER
+    }
+
+
+def test_a_request_reaches_the_handler_of_the_route_it_names(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, SHOP)
+    assert _links(graph) == {
+        ("test_get_order", "get_order"),
+        # the written segment beats the parameter; the query string does not count
+        ("test_recent", "recent_orders"),
+        # a part the test computes (made.id) stands for one segment: the parameter's place
+        ("test_get_made_order", "get_order"),
+        # a trailing slash does not count; the method does
+        ("test_create", "create_order"),
+        # a client made in the test, a full URL on the test host
+        ("TestOrders.test_with_own_client", "get_order"),
+    }  # no route at /nowhere, another host, and production code's client.get add nothing
+
+
+def test_tests_for_a_route_handler_names_the_tests_that_request_it(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, SHOP)
+    view = MemoryView(graph)
+    handler = next(n.id for n in graph.iter_nodes() if n.id.endswith(":get_order:Function"))
+    picked = {t.node.name for t in select_tests(view, [view.infos([handler])[handler]])}
+    assert {"test_get_order", "test_get_made_order", "test_with_own_client"} <= picked
+
+
+def test_a_flask_blueprint_route_and_a_concatenated_path(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, STORE)
+    assert _links(graph) == {("test_remove", "remove")}
+
+
+def test_one_path_in_two_apps_reaches_the_app_the_test_imports(tmp_path: Path) -> None:
+    app = 'from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.route("/ping")\ndef ping():\n    return "{}"\n'
+    files = {
+        "examples/__init__.py": "",
+        "examples/first.py": app.format("first"),
+        "examples/second.py": app.format("second"),
+        "tests/__init__.py": "",
+        "tests/test_first.py": ('from examples.first import app\n\n\ndef test_ping():\n    assert app.test_client().get("/ping").data\n'),
+    }
+    graph = build_python_graph(tmp_path, files)
+    links = {(e.source_id, e.target_id) for e in graph.get_edges(EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == TIER}
+    assert links == {("tests/test_first.py:test_ping:Function", "examples/first.py:ping:Function")}
+
+
+def test_linking_again_replaces_the_links_it_made(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, SHOP)
+    before = len(graph.get_edges(EdgeType.CALLS))
+    assert link_test_clients(graph, FrameworkCtx(graph, [("", tmp_path)])) == 5
+    assert len(graph.get_edges(EdgeType.CALLS)) == before
