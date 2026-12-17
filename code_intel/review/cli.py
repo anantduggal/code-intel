@@ -46,6 +46,9 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also print the code the diff does not show: callers 1 hop up and callees 2 hops down from the "
                    "changed symbols, nearest first, with line numbers (with --llm, the model gets it too)")
 @click.option("--reach-tokens", type=int, default=8_000, show_default=True, help="Token budget for --reach")
+@click.option("--verify", "verify_path", default=None, metavar="FILE",
+              help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
+                   "keep the ones it supports, drop the rest, each with a reason")
 @click.option("--description", default=None, metavar="FILE",
               help="Also check this pull-request description against the diff ('-' reads stdin)")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
@@ -57,7 +60,7 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
-                   with_context: bool, with_reach: bool, reach_tokens: int,
+                   with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    description: str | None, with_rules: bool, out_path: Path | None, verbose: bool) -> None:
     """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
     code and untested hub changes, each with path:line evidence from the graph."""
@@ -74,6 +77,9 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
+    if verify_path:
+        _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path)
+        return
     if description:
         from code_intel.review.describe import check_description, parse
 
@@ -117,6 +123,24 @@ def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: 
         click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
         click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
+
+
+def _emit_verify(report: Report, findings: str, fmt: str, out_path: Path | None, repo: Path) -> None:
+    """Print the verdict on each of another reviewer's findings (:mod:`code_intel.review.verify`)."""
+    from code_intel.review.verify import claim_of, load_findings, verify_findings
+
+    result = verify_findings(load_findings(findings), report, repo)
+    if out_path is not None:
+        out_path.write_text(json.dumps(result, indent=2) + "\n")
+    if fmt == "json":
+        click.echo(json.dumps(result, indent=2))
+        return
+    n = result["counts"]
+    click.echo(f"Verified {n['findings']} finding(s) against the graph: {n['kept']} kept, {n['dropped']} dropped.")
+    for verdict in ("kept", "dropped"):
+        for f in result[verdict]:
+            c = claim_of(f, repo)
+            click.echo(f"{verdict:<8}{c.path}:{c.line or ''}  {c.text[:90]}  ({f['verify']['reason']})")
 
 
 # An optional text printed after the report, by its JSON key: (markdown heading, text-format heading)

@@ -1,0 +1,124 @@
+"""`code-intel review --verify FINDINGS.json`: keep another reviewer's findings the graph supports, drop the rest."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from code_intel.review.engine import review
+from code_intel.review.verify import load_findings, verify_findings
+from code_intel.tests.test_review_reach import API, CART, DB, PRICING, TEST
+
+
+@pytest.fixture
+def shop(git_repo):
+    """`total` (shop/cart.py:4-5) changes. It calls `price`, which calls `run_query` (shop/db.py:1-2); `checkout`
+    (shop/api.py:4-5) calls it, and `admin_checkout` (shop/api.py:8-9) calls `checkout`. `vacuum` (shop/db.py:5-6)
+    calls only `run_query`."""
+    repo = git_repo("shop")
+    for path, text in {
+        "shop/__init__.py": "",
+        "shop/db.py": DB,
+        "shop/pricing.py": PRICING,
+        "shop/cart.py": CART,
+        "shop/api.py": API,
+        "tests/test_cart.py": TEST,
+    }.items():
+        repo.write(path, text)
+    repo.commit("shop")
+    repo.write("shop/cart.py", CART.replace("sum(price(i) for i in items)", "sum(price(i) for i in items if i)"))
+    repo.commit("skip empty items")
+    return repo
+
+
+def _verdicts(shop, findings):
+    result = verify_findings(findings, review(shop.path, "HEAD~1..HEAD"), shop.path)
+    return {f["title"]: f["verify"]["reason"] for f in result["kept"]}, {f["title"]: f["verify"]["reason"] for f in result["dropped"]}
+
+
+def _at(path, line, title):
+    return {"path": path, "line": line, "title": title}
+
+
+def test_a_finding_is_kept_where_the_change_is_or_reaches(shop):
+    kept, dropped = _verdicts(
+        shop,
+        [
+            _at("shop/cart.py", 5, "on the change"),
+            _at("shop/cart.py", 3, "two lines above it"),
+            _at("shop/api.py", 5, "in a caller"),
+            _at("shop/db.py", 2, "in a callee of a callee"),
+            _at("tests/test_cart.py", 5, "in a test of it"),
+            {"file": "shop/cart.py", "title": "about the changed file"},
+        ],
+    )
+    assert dropped == {}
+    assert kept == {
+        "on the change": "on a changed line",
+        "two lines above it": "2 line(s) from a changed line",
+        "in a caller": "in `checkout`, a caller of the change (1 hop)",
+        "in a callee of a callee": "in `run_query`, a callee of the change (2 hop)",
+        "in a test of it": "in a test that names changed `total`",
+        "about the changed file": "a file in the change",
+    }
+
+
+def test_a_finding_the_graph_cannot_support_is_dropped_with_the_reason(shop):
+    kept, dropped = _verdicts(
+        shop,
+        [
+            _at("shop/nowhere.py", 1, "no such file"),
+            _at("shop/cart.py", 99, "past the end"),
+            _at("shop/api.py", 9, "two callers up"),
+            _at("shop/cart.py", 5, "`apply_coupon` is skipped"),
+            _at("shop/cart.py", 5, "called from `vacuum` with no items"),
+            {"title": "no place at all"},
+        ],
+    )
+    assert kept == {}
+    assert dropped == {
+        "no such file": "no file shop/nowhere.py at either side",
+        "past the end": "shop/cart.py has no line 99 at either side",
+        "two callers up": "line 9 of shop/api.py is not in the change, near it, or in code it reaches (callers 1 hop up, callees 2 down)",
+        "`apply_coupon` is skipped": "names `apply_coupon`, which is not in the code at either side",
+        "called from `vacuum` with no items": "says `vacuum` calls the changed code, but `vacuum` neither calls nor names a changed symbol",
+        "no place at all": "no line, and its file is not in the change",
+    }
+
+
+def test_real_names_callers_and_literals_pass(shop):
+    kept, _ = _verdicts(
+        shop,
+        [
+            _at("shop/cart.py", 5, "`checkout` calls `total`, which now drops `None` and `0` items via `items`"),
+        ],
+    )
+    assert list(kept) == ["`checkout` calls `total`, which now drops `None` and `0` items via `items`"]
+
+
+@pytest.mark.parametrize("shape", ["list", "comments", "bot-style keys"])
+def test_any_reviewers_json_is_read(shop, shape):
+    one = {"path": "shop/cart.py", "line": 5, "title": "t"}
+    text = {
+        "list": json.dumps([one]),
+        "comments": json.dumps({"comments": [one]}),
+        "bot-style keys": json.dumps([{"file": "b/shop/cart.py", "start_line": "5", "body": "t"}]),
+    }[shape]
+    result = verify_findings(load_findings(text), review(shop.path, "HEAD~1..HEAD"), shop.path)
+    assert result["counts"] == {"findings": 1, "kept": 1, "dropped": 0}
+
+
+def test_the_cli_verifies_a_file_and_keeps_each_finding_whole(shop, tmp_path):
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    findings = tmp_path / "findings.json"
+    findings.write_text(json.dumps([_at("shop/cart.py", 5, "kept") | {"severity": "high"}, _at("x.py", 1, "gone")]))
+    run = CliRunner().invoke(
+        cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--format", "json", "--verify", str(findings)]
+    )
+    out = json.loads(run.output)
+    assert out["schema"] == "code-intel.verify/1" and out["counts"] == {"findings": 2, "kept": 1, "dropped": 1}
+    assert out["kept"][0]["severity"] == "high" and out["dropped"][0]["verify"]["reason"].startswith("no file x.py")
