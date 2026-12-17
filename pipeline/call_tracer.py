@@ -29,6 +29,7 @@ from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import module_type_aliases
+from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -2136,12 +2137,6 @@ _GUARDS = {
 
 def _same_node(a: Any, b: Any) -> bool:
     return (a.start_byte, a.end_byte, a.type) == (b.start_byte, b.end_byte, b.type)
-
-
-def _unparenthesized(node: Any | None) -> Any | None:
-    while node is not None and node.type == "parenthesized_expression" and node.named_children:
-        node = node.named_children[0]
-    return node
 
 
 def _isinstance_class(cond: Any | None, expr: bytes) -> str | None:
