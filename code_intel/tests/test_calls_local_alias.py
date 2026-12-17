@@ -2,7 +2,8 @@
 
 The alias may name a method (``combine = Style.combine; combine()``) or a function (``_len = cell_len; _len(w)``,
 ``show = fmt; show(r)`` for a nested ``fmt``). A name bound once to a parameter or other value is not a function
-alias, and a call through it is never matched by name.
+alias, and a call through it is never matched by name. A name rebound in a nested block may hold either value; one
+rebound in the same block holds the later one.
 """
 
 from __future__ import annotations
@@ -147,3 +148,41 @@ def test_a_name_bound_to_a_parameter_is_not_matched_by_name(tmp_path: Path) -> N
         dead_code=False,
     )
     assert not [p for p in call_pairs(graph) if p[0] == "shop/report.py:apply:Function"]
+
+
+def test_a_name_rebound_in_a_branch_may_call_either_value(tmp_path: Path) -> None:
+    # ``append = emit`` then ``if wrap: append = boxed``: a call through ``append`` runs one or the other
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/report.py": (
+                "def emit(row):\n    return row\n\n\n"
+                "def render(rows, wrap):\n"
+                "    append = emit\n"
+                "    if wrap:\n"
+                "        def boxed(row):\n            return [row]\n\n"
+                "        append = boxed\n"
+                "    return [append(row) for row in rows]\n"
+            ),
+        },
+        dead_code=False,
+    )
+    callees = {t for s, t in call_pairs(graph) if s == "shop/report.py:render:Function"}
+    assert {"shop/report.py:emit:Function", "shop/report.py:render.boxed:Function"} <= callees
+
+
+def test_a_later_binding_in_the_same_block_replaces_the_earlier(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/report.py": (
+                "def emit(row):\n    return row\n\n\n"
+                "def keep(row):\n    return row\n\n\n"
+                "def render(rows):\n    show = emit\n    show = keep\n    return [show(row) for row in rows]\n"
+            ),
+        },
+        dead_code=False,
+    )
+    callees = {t for s, t in call_pairs(graph) if s == "shop/report.py:render:Function"}
+    assert "shop/report.py:keep:Function" in callees
+    assert "shop/report.py:emit:Function" not in callees
