@@ -1778,9 +1778,19 @@ class _ClassResolver:
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
-        """``for x in it``: the element type of ``it``'s declared ``list[T]`` / ``Iterator[T]`` / ``tuple[T, ...]``."""
+        """``for x in it``: the class of an element of ``it``'s declared type, through ``_element_class``; for a union,
+        the one class every member's elements have (``Union[list[Text], Lines]`` with ``Lines`` iterating ``Text``)."""
         ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
-        item = _element_type(ann) if ann else None
+        found = {self._element_class(member, where) for member in _union_members(ann)} if ann else {None}
+        return found.pop() if len(found) == 1 else None
+
+    def _element_class(self, ann: str, file_path: str) -> str | None:
+        """The class of an element of one (non-union) type: T of ``list[T]`` / ``Iterator[T]`` / ``tuple[T, ...]``,
+        or of the ``Iterator[T]`` a project class's ``__iter__`` is declared to return."""
+        item, where = _element_type(ann), file_path
+        if item is None and (cls := self.class_ref(ann, file_path)) is not None:
+            ret, where = _return_text(self._method(cls, "__iter__"), file_path)
+            item = _element_type(ret) if ret else None
         return self.class_ref(item, where) if item else None
 
     def _item_rule(

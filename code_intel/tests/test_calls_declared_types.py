@@ -514,3 +514,45 @@ def test_a_method_of_an_undeclared_container_or_of_a_project_class_is_not_read_a
     found = _targets(g, "shop/flow.py:run:Function")
     assert CHARGE in found
     assert TOTAL not in found
+
+
+def test_an_element_of_a_class_that_declares_its_iterator_has_that_type(tmp_path: Path) -> None:
+    """``for c in shelf`` with ``Shelf.__iter__ -> Iterator[Cart]`` gives carts; so does a union whose members all
+    give carts (``Union[list[Cart], Shelf]``)."""
+    g = _graph(
+        tmp_path,
+        (
+            "from typing import Iterator, Union\n\n"
+            "from shop.models import Cart\n\n\n"
+            "class Shelf:\n"
+            "    def __iter__(self) -> Iterator[Cart]:\n"
+            "        return iter([])\n\n\n"
+            "def run(shelf: Shelf):\n"
+            "    for cart in shelf:\n"
+            "        cart.total()\n\n\n"
+            "def again(either: Union[list[Cart], Shelf]):\n"
+            "    for i, cart in enumerate(either):\n"
+            "        cart.total()\n"
+        ),
+    )
+    assert TOTAL in _targets(g, "shop/flow.py:run:Function")
+    assert TOTAL in _targets(g, "shop/flow.py:again:Function")
+
+
+def test_an_element_is_untyped_when_union_members_disagree_or_the_iterator_is_undeclared(tmp_path: Path) -> None:
+    g = _graph(
+        tmp_path,
+        (
+            "from typing import Union\n\n"
+            "from shop.models import Cart, Order\n\n\n"
+            "class Bag:\n"
+            "    def __iter__(self):\n"
+            "        return iter([Cart()])\n\n\n"
+            "def run(mixed: Union[list[Cart], list[Order]], bag: Bag):\n"
+            "    for x in mixed:\n"
+            "        x.total()\n"
+            "    for y in bag:\n"
+            "        y.total()\n"
+        ),
+    )
+    assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
