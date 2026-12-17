@@ -1299,10 +1299,9 @@ class CallTracer:
         """Type::CONST, module::STATIC, Enum::Unit."""
         segs, _q = self.segments(node, src)
         if len(segs) >= 2 and "" not in segs:
-            prefix = self.ty_path(segs[:-1], frame.scope)
-            if prefix is not None and prefix.kind == "item" and prefix.item is not None and prefix.item.kind == "enum" \
-                    and segs[-1] in prefix.item.variants:
-                return Ty("item", prefix.item)
+            enum = _enum_with_variant(self.ty_path(segs[:-1], frame.scope), segs[-1])
+            if enum is not None:
+                return Ty("item", enum)
         item = self.path_value(node, src, frame)
         if item is not None and item.kind in ("const", "static", "assoc_const"):
             return self.ty_text(item.ret, Scope(item.module, {}, Ty("item", item.owner_item)
@@ -1896,6 +1895,13 @@ def _own_method(it, name: str):
         return None
     inherent = [c for c in cands if c.trait is None]
     return (inherent or cands)[0]
+
+
+def _enum_with_variant(ty: Ty | None, variant: str):
+    """The workspace enum a type names, when it has ``variant``; else None."""
+    if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.kind == "enum" and variant in ty.item.variants:
+        return ty.item
+    return None
 
 
 def _trait_item(ty: Ty | None):
