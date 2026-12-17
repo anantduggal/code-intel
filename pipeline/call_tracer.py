@@ -89,12 +89,10 @@ def trace_calls(
         The same KnowledgeGraph enriched with CALLS edges.
     """
     # Pass 1: Build lookup indexes
-    same_file_index = _build_same_file_index(graph)
-    import_name_index = _build_import_name_index(graph)
-    class_method_index = _build_class_method_index(graph)
+    classes = class_resolver(graph, repo_path)
+    same_file_index, import_name_index, class_method_index = classes.same_file, classes.imports, classes.methods
     name_to_nodes = _build_name_to_nodes_index(graph)
     module_import_names = _build_module_import_names(graph)
-    classes = _ClassResolver(graph, import_name_index, same_file_index, class_method_index, repo_path)
 
     # Pass 1b: Extract raw calls from all files
     parser = Parser(PY_LANGUAGE)
@@ -234,6 +232,13 @@ class _ResolutionStats:
 # ---------------------------------------------------------------------------
 # Index builders
 # ---------------------------------------------------------------------------
+
+
+def class_resolver(graph: KnowledgeGraph, repo_path: Path | None) -> _ClassResolver:
+    """The class resolver over ``graph``'s indexes, as call tracing builds it: heritage and type analysis name base
+    classes and annotations with it too (pipeline.type_names), so all three resolve a name alike."""
+    same_file_index = _build_same_file_index(graph)
+    return _ClassResolver(graph, _build_import_name_index(graph), same_file_index, _build_class_method_index(graph), repo_path)
 
 
 def _build_same_file_index(
