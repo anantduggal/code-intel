@@ -834,14 +834,16 @@ def _assignments_hint(name: str, found: set[tuple[str, str] | None]) -> tuple[st
     seeded = _seeded_rebindings(name, known)  # ``x = self`` then ``x = x.f()``
     if None in seeded:
         return None
-    hints = sorted(h for h in seeded if h is not None)
-    return hints[0] if len(hints) == 1 else ("one_of", _SEP.join(_pack(h) for h in hints))
+    hints = sorted(h for h in seeded if h is not None)  # empty when every assignment was ``x = x``
+    return next(iter(hints), None) if len(hints) < 2 else ("one_of", _SEP.join(_pack(h) for h in hints))
 
 
 def _seeded_rebindings(name: str, hints: set[tuple[str, str]]) -> set[tuple[str, str] | None]:
     """``x = seed`` and ``x = x.f(...)``: each rebinding typed from the one other assignment (its ``x`` := seed), so
     the ``one_of`` check sees what every assignment holds; when they all agree on one class, x is that class after any
-    of them. With no rebinding, or several other assignments, the hints stay as they are."""
+    of them. ``x = x`` (``x.f() if c else x``) adds no type and is left out. With no rebinding, or several other
+    assignments, the hints stay as they are."""
+    hints = hints - {("alias", name)}
     own = {_rebinding(name, h) for h in hints} - {None}
     rest = {h for h in hints if _rebinding(name, h) is None}
     if not own or len(rest) != 1:
