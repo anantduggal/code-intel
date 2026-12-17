@@ -129,10 +129,9 @@ FILES = {
 
 
 @pytest.fixture(scope="module")
-def nodes(tmp_path_factory) -> dict[str, dict]:
-    """The C symbols' metadata, by `path:symbol` (a macro's symbol ends in `!`)."""
+def built(tmp_path_factory):
+    """The fixture repository and its graph database."""
     pytest.importorskip("tree_sitter_c")
-    from code_intel.graph_diff import load_graph
 
     root = tmp_path_factory.mktemp("roots")
     repo = write_repo(root / "repo", {rel: textwrap.dedent(text).lstrip() for rel, text in FILES.items()})
@@ -141,8 +140,16 @@ def nodes(tmp_path_factory) -> dict[str, dict]:
     db = root / "out" / "graph.db"
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
     assert result.exit_code == 0, result.output
+    return repo, db
+
+
+@pytest.fixture(scope="module")
+def nodes(built) -> dict[str, dict]:
+    """The C symbols' metadata, by `path:symbol` (a macro's symbol ends in `!`)."""
+    from code_intel.graph_diff import load_graph
+
     out: dict[str, dict] = {}
-    for n in load_graph(db.parent).iter_nodes():
+    for n in load_graph(built[1].parent).iter_nodes():
         if (n.metadata or {}).get("language") == "c":
             out[":".join(n.id.split(":")[:2])] = n.metadata or {}
     return out
@@ -231,3 +238,12 @@ def test_a_constructor_and_a_function_defined_under_an_alias_macro_are_alive(nod
 def test_macros_types_and_globals_are_not_judged(nodes) -> None:
     for name in ("app/util.h:LIMIT!", "app/util.h:MYLIB_API!", "app/main.c:REGISTER!", "app/util.c:counter", "app/util.h:struct point"):
         assert "dead_status" not in nodes[name], name
+
+
+def test_code_intel_dead_lists_c_functions_and_filters_by_language(built) -> None:
+    repo, db = built
+    shown = CliRunner().invoke(cli, ["dead", "app/", "--language", "c", "--repo", str(repo), "--db", str(db)])
+    assert shown.exit_code == 0, shown.output
+    assert "unused" in shown.output and "lib_internal" not in shown.output  # lib/ is outside app/
+    other = CliRunner().invoke(cli, ["dead", "--language", "python", "--repo", str(repo), "--db", str(db)])
+    assert other.exit_code == 0 and "unused" not in other.output
