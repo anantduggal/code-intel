@@ -3,8 +3,10 @@
 One family proposes, the other disposes: a model is a poor judge of its own claims, and two families rarely make the
 same mistake. Every candidate, blockers included, goes in one batch to the other family (Codex when Claude proposed),
 each with the code its cited facts point at (the caller's call, the callee's definition), and the code at the base
-and at the head around its place, plus the diff. The question: a real defect, introduced or exposed by this change,
-worth fixing before merge? yes or no, with one proof line quoting the code.
+and at the head around its place, plus the diff. The question is only whether the claim is TRUE: would the failure it
+describes happen? yes, no or unsure, with one proof line quoting the code. How much it matters, whether it looks
+deliberate and whether the base already had it never make a true claim false; the checker says apart whether the base
+had it, and that is recorded, not acted on.
 - yes: kept, with the proof line added to its reason.
 - no: moved to NOTES with the checker's reason (never dropped from sight). A no must quote code the checker was
   shown; missing context is not a refutation, so a no without such a quote counts as unsure.
@@ -23,7 +25,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.review.snapshot import WORKTREE, git
 
@@ -36,14 +38,18 @@ QUOTE_MIN = 8  # characters: a shorter "quote" would be found in almost any code
 MAX_DIFF = 30_000
 
 QUESTION = """You are checking another reviewer's candidate issues on a code change, before they are posted. For each \
-candidate decide: is it a REAL defect, introduced or exposed by this change, worth fixing before merge? Style, naming, \
-"consider" remarks, missing tests and problems the change did not touch are not. Answer yes only when the code below \
-shows it, and no only when the code below shows the claim is wrong or harmless; either way, quote the line that shows \
-it. When the claim rests on code that is not shown here, so the code below cannot settle it, answer unsure. A \
-citation marked "not a code-intel fact" supports nothing.
+candidate decide whether its claim is TRUE: would the failure it describes really happen with the code at the head? \
+Answer yes when the code below shows it would, and no only when the code below shows it would not (the claim misreads \
+the code, or the case it needs cannot occur); either way, quote the line that shows it. When the claim rests on code \
+that is not shown here, so the code below cannot settle it, answer unsure. How much it matters, whether it looks \
+deliberate, and whether the base already had it do not make a true claim false: a minor or an old defect is still \
+real. A style, naming or "consider" remark, or a missing test, claims no failure: answer no. Say apart, as "base", \
+whether the base already had the same defect unchanged (yes or no). A citation marked "not a code-intel fact" \
+supports nothing.
 
 Answer with one JSON object and nothing else:
-{{"verdicts": [{{"id": <candidate id>, "real": "yes|no|unsure", "proof": "<one line of the code above that shows it>"}}]}}
+{{"verdicts": [{{"id": <candidate id>, "real": "yes|no|unsure", "base": "yes|no", \
+"proof": "<one line of the code above that shows it>"}}]}}
 
 ## The change
 ```diff
@@ -52,6 +58,15 @@ Answer with one JSON object and nothing else:
 
 ## The candidates: each claim, the code its cited facts point at, and the code at the base and at the head
 {candidates}"""
+
+
+class Verdict(NamedTuple):
+    """The checker's answer on one candidate: is the claim true (yes / no / unsure), the line it quotes, and whether
+    the base already had the same defect ("yes", "no", or "" when it did not say; recorded, never acted on)."""
+
+    real: str
+    proof: str
+    base: str = ""
 
 
 @dataclass
@@ -81,8 +96,8 @@ def crosscheck(repo: Path, report: Report, issues: list[Issue], complete: Callab
 
 def verdicts_for(
     repo: Path, report: Report, issues: list[Issue], complete: Callable[[str, str], str], model: str, diff: str
-) -> tuple[list[tuple[str, str] | None], str]:
-    """The checker's ``(real, proof)`` for each issue, in order (None: no verdict for it), from one batched call, and
+) -> tuple[list[Verdict | None], str]:
+    """The checker's :class:`Verdict` for each issue, in order (None: no verdict for it), from one batched call, and
     the error when the call failed (then every verdict is None). A no counts only with its proof quoted from the code
     that candidate was shown; a no without one is unsure: missing context is not a refutation."""
     blocks = [_candidate(n, i, repo, report) for n, i in enumerate(issues, 1)]
@@ -91,7 +106,9 @@ def verdicts_for(
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, keep the candidates unverified
         return [None] * len(issues), f"{type(exc).__name__}: {exc}"[:300]
     out = [got.get(n) for n in range(1, len(issues) + 1)]
-    return [("unsure", v[1]) if v and v[0] == "no" and not _shown(v[1], b, diff) else v for v, b in zip(out, blocks, strict=True)], ""
+    return [
+        v._replace(real="unsure") if v and v.real == "no" and not _shown(v.proof, b, diff) else v for v, b in zip(out, blocks, strict=True)
+    ], ""
 
 
 def _shown(proof: str, block: str, diff: str) -> bool:
@@ -122,7 +139,8 @@ def recheck(
 
     Each finding goes to ``checker_for(its family)``: ``(complete, model)`` of the other family, or None for no check;
     a checking model gets its findings in one batch. A no moves the finding to ``dropped`` with the checker's reason; no verdict keeps it, marked
-    unverified. Every finding gets a ``check`` (verdict yes / no / none, by, proof), and kept findings keep their order:
+    unverified. Every finding gets a ``check`` (verdict yes / no / none, by, proof, and base: whether the checker says
+    the base already had it, recorded only), and kept findings keep their order:
     a scorer's top five stay the reviewer's own ranking."""
     rows = result["kept"]
     plan = {family: checker_for(family) for family in dict.fromkeys(map(family_of, rows))}
@@ -132,10 +150,10 @@ def recheck(
         group = [r for r in rows if (plan[family_of(r)] or ("", ""))[1] == model]
         verdicts, error = verdicts_for(repo, report, [_as_issue(r, repo) for r in group], complete, model, diff)
         for r, v in zip(group, verdicts, strict=True):
-            real = v[0] if v and v[0] in ("yes", "no") else "none"
-            checks[id(r)] = {"verdict": real, "by": model, "proof": (v[1] if v else "") or error}
+            real = v.real if v and v.real in ("yes", "no") else "none"
+            checks[id(r)] = {"verdict": real, "by": model, "proof": (v.proof if v else "") or error, "base": v.base if v else ""}
     for r in rows:
-        r["check"] = checks.get(id(r), {"verdict": "none", "by": "", "proof": "no checker"})
+        r["check"] = checks.get(id(r), {"verdict": "none", "by": "", "proof": "no checker", "base": ""})
     kept = [r for r in rows if r["check"]["verdict"] != "no"]
     rejected = [
         r | {"verify": r["verify"] | {"kept": False, "reason": f"rejected by {r['check']['by']}: {r['check']['proof']}"}}
@@ -163,18 +181,19 @@ def _as_issue(raw: dict[str, Any], repo: Path) -> Issue:
     return Issue("minor", c.path, c.line, c.text, cites, "", c.symbol)
 
 
-def _sort(out: Checked, issue: Issue, verdict: tuple[str, str] | None, model: str) -> None:
-    if verdict is None or verdict[0] not in ("yes", "no"):
+def _sort(out: Checked, issue: Issue, verdict: Verdict | None, model: str) -> None:
+    if verdict is None or verdict.real not in ("yes", "no"):
         issue.why += f"; UNVERIFIED: {model} gave no verdict"
         out.kept.append(issue)
         out.unverified += 1
-    elif verdict[0] == "yes":
-        issue.why += f"; confirmed by {model}" + (f": {verdict[1]}" if verdict[1] else "")
+    elif verdict.real == "yes":
+        issue.why += f"; confirmed by {model}" + (f": {verdict.proof}" if verdict.proof else "")
+        issue.why += "; the checker says the base already had it" if verdict.base == "yes" else ""
         out.kept.append(issue)
     else:
         out.rejected += 1
         out.notes.append(
-            f"rejected by {model} ({verdict[1] or 'not a real defect of this change'}): {issue.what} "
+            f"rejected by {model} ({verdict.proof or 'not a real defect of this change'}): {issue.what} "
             f"({issue.path}{f':{issue.line}' if issue.line else ''})"
         )
 
@@ -207,7 +226,7 @@ def _excerpt(repo: Path, sha: str, path: str, line: int | None) -> str:
     return "\n".join(f"{k:>5} | {lines[k - 1]}" for k in range(lo, hi + 1))
 
 
-def _verdicts(answer: str) -> dict[int, tuple[str, str]]:
+def _verdicts(answer: str) -> dict[int, Verdict]:
     m = re.search(r"\{.*\}", answer or "", re.DOTALL)
     try:
         rows = json.loads(m.group(0)).get("verdicts", []) if m else []
@@ -216,5 +235,8 @@ def _verdicts(answer: str) -> dict[int, tuple[str, str]]:
     out = {}
     for r in rows if isinstance(rows, list) else []:
         if isinstance(r, dict) and isinstance(r.get("id"), int):
-            out[r["id"]] = (str(r.get("real", "")).strip().lower(), str(r.get("proof", ""))[:300])
+            base = str(r.get("base", "")).strip().lower()
+            out[r["id"]] = Verdict(
+                str(r.get("real", "")).strip().lower(), str(r.get("proof", ""))[:300], base if base in ("yes", "no") else ""
+            )
     return out

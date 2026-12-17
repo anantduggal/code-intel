@@ -67,9 +67,15 @@ def model(monkeypatch):
     def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
         state["checks"].append(prompt)
         n = prompt.count("### candidate ")
-        return json.dumps({"verdicts": [{"id": k, "real": state["real"](k), "proof": state["proof"](k)} for k in range(1, n + 1)]})
+        return json.dumps(
+            {
+                "verdicts": [
+                    {"id": k, "real": state["real"](k), "proof": state["proof"](k), "base": state["base"](k)} for k in range(1, n + 1)
+                ]
+            }
+        )
 
-    state |= {"checks": [], "real": lambda _k: "yes", "proof": lambda _k: "shown"}
+    state |= {"checks": [], "real": lambda _k: "yes", "proof": lambda _k: "shown", "base": lambda _k: "no"}
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
     monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
     return state
@@ -225,6 +231,16 @@ def test_a_no_without_code_it_was_shown_or_an_unsure_keeps_the_issue_unverified(
     data = json.loads(run(shop, "--format", "json")[1])
     assert [i["path"] for i in data["issues"]] == ["shop/cart.py"]  # missing context is not a refutation
     assert (data["rejected"], data["unverified"]) == (0, 1) and "UNVERIFIED" in data["issues"][0]["why"]
+
+
+def test_the_checker_is_asked_only_whether_a_claim_is_true_and_an_old_defect_stays_an_issue(shop, model):
+    model["issues"] = [ON_CHANGE]
+    model["real"], model["proof"], model["base"] = (lambda _k: "yes"), (lambda _k: "return None"), (lambda _k: "yes")
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert [i["path"] for i in data["issues"]] == ["shop/cart.py"] and data["rejected"] == 0  # the base having it is no refutation
+    assert data["issues"][0]["why"].endswith("; confirmed by checker-x: return None; the checker says the base already had it")
+    asked = model["checks"][0]
+    assert "whether its claim is TRUE" in asked and "worth fixing" not in asked
 
 
 def test_a_check_that_cannot_run_keeps_the_issues_and_says_they_are_unverified(shop, model, monkeypatch):
