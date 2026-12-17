@@ -138,21 +138,23 @@ def format_query_results(
 
     parts: list[str] = [staleness_header] if staleness_header else []
     if not results:
-        return "\n".join(parts + _no_results_lines(query, include_hints))
+        return "\n".join(parts + _when_empty(query, include_hints))
 
-    parts.append(_results_header(len(results), mode, fallback))
-    parts += _result_lines(results, process_groups, scope, _View.of(include))
+    view = _View.of(include)
+    parts.append(_title_line(len(results), mode, fallback))
+    has_groups = _has_groups(process_groups)
+    parts += _body_lines(results, process_groups, has_groups, view, unscoped=scope is None)
     if include_hints:
-        parts.append(query_hints(len(results), _has_groups(process_groups), results[0].node_id))
+        parts.append(query_hints(len(results), has_groups, results[0].node_id))
     return "\n".join(parts)
 
 
 @dataclass(frozen=True)
 class _View:
-    """Which optional parts of a result list are shown (the ``include`` tags)."""
+    """Which optional parts of a result list are shown: one field per ``include`` tag."""
 
     snippets: bool
-    groups: bool
+    process_groups: bool
     rank_detail: bool
 
     @classmethod
@@ -160,7 +162,11 @@ class _View:
         """The view ``include`` asks for: "all" turns on every part."""
         expand_all = include is not None and "all" in include
         expand = set(include or [])
-        return cls(expand_all or "snippets" in expand, expand_all or "process_groups" in expand, expand_all or "rank_detail" in expand)
+        return cls(
+            snippets=expand_all or "snippets" in expand,
+            process_groups=expand_all or "process_groups" in expand,
+            rank_detail=expand_all or "rank_detail" in expand,
+        )
 
     def line(self, result: SearchResult, rank: int) -> str:
         """One result: with its snippet, or as a numbered one-liner (``rank`` is ignored with snippets)."""
@@ -169,26 +175,19 @@ class _View:
         return _format_compact_result(result, rank, show_rank_detail=self.rank_detail)
 
 
-def _result_lines(
-    results: list[SearchResult], process_groups: dict[str, list[SearchResult]] | None, scope: ScopeType, view: _View
-) -> list[str]:
-    """The results: a section per repository when an unscoped list spans more than one; else a section per process,
-    when asked for and there are named processes; else one numbered list."""
-    if scope is None and len({_repo_from_node_id(r.node_id) for r in results}) > 1:
-        return _repo_sections(results, view)
-    if view.groups and process_groups is not None and _has_groups(process_groups):
-        return _process_sections(results, process_groups, view)
-    return [*(view.line(r, rank) for rank, r in enumerate(results, 1)), ""]
-
-
-def _no_results_lines(query: str | None, include_hints: bool) -> list[str]:
+def _when_empty(query: str | None, include_hints: bool) -> list[str]:
     """Nothing matched: concrete next steps for the query when there is one, else a plain note and the hints."""
+    lines = ["## Query Results\n"]
     if query:
-        return ["## Query Results\n", _no_results(query)]
-    return ["## Query Results\n", "No results found.\n", *([query_hints(0, False, None)] if include_hints else [])]
+        lines.append(_no_results(query))
+        return lines
+    lines.append("No results found.\n")
+    if include_hints:
+        lines.append(query_hints(0, False, None))
+    return lines
 
 
-def _results_header(count: int, mode: str | None, fallback: bool) -> str:
+def _title_line(count: int, mode: str | None, fallback: bool) -> str:
     """The heading, naming the search mode when it is known, and the fallback when hybrid search was unavailable."""
     if fallback:
         return f"{_FALLBACK_HEADER} ({count})\n"
@@ -198,14 +197,31 @@ def _results_header(count: int, mode: str | None, fallback: bool) -> str:
 
 
 def _has_groups(process_groups: dict[str, list[SearchResult]] | None) -> bool:
-    """True when the results fall into at least one named process, not only "_ungrouped"."""
+    """True when ``process_groups`` has a key besides "_ungrouped". An empty named group counts."""
     if not process_groups:
         return False
     return not (len(process_groups) == 1 and "_ungrouped" in process_groups)
 
 
+def _body_lines(
+    results: list[SearchResult],
+    process_groups: dict[str, list[SearchResult]] | None,
+    has_groups: bool,
+    view: _View,
+    unscoped: bool,
+) -> list[str]:
+    """The results: a section per repository when an unscoped list spans more than one; else a section per process,
+    when asked for and there are named processes; else one numbered list."""
+    if unscoped and len({_repo_from_node_id(r.node_id) for r in results}) > 1:
+        return _repo_sections(results, view)
+    # has_groups implies process_groups is not None; the check tells the type checker so.
+    if view.process_groups and has_groups and process_groups is not None:
+        return _process_sections(results, process_groups, view)
+    return [view.line(r, rank) for rank, r in enumerate(results, 1)] + [""]
+
+
 def _repo_sections(results: list[SearchResult], view: _View) -> list[str]:
-    """A ``##`` section per repository, in the usual order. Ranks run on across the sections."""
+    """A ``##`` section per repository, in ``_REPO_ORDER``. Ranks run on across the sections."""
     by_repo: dict[str, list[SearchResult]] = {}
     for r in results:
         by_repo.setdefault(_repo_from_node_id(r.node_id), []).append(r)
@@ -224,14 +240,22 @@ def _repo_sections(results: list[SearchResult], view: _View) -> list[str]:
 
 
 def _process_sections(results: list[SearchResult], process_groups: dict[str, list[SearchResult]], view: _View) -> list[str]:
-    """A ``###`` section per named process, alphabetically, then "Other Results" for the rest. Each result keeps its
-    rank in the full list (0 when it is not in it)."""
+    """A ``###`` section per named process, in ``sorted()`` order of the names, then "Other Results" for the
+    ungrouped ones. A numbered line shows the result's rank in the full list (``_rank_in``)."""
     sections = [(name, process_groups[name]) for name in sorted(k for k in process_groups if k != "_ungrouped")]
     if ungrouped := process_groups.get("_ungrouped", []):
         sections.append(("Other Results", ungrouped))
     lines: list[str] = []
     for title, group in sections:
         lines.append(f"### {title}\n")
-        lines += [view.line(r, results.index(r) + 1 if r in results else 0) for r in group]
+        for r in group:
+            # Only a numbered line shows the rank, and finding it is a linear search: skip it for snippets.
+            lines.append(view.line(r, 0 if view.snippets else _rank_in(results, r)))
         lines.append("")
     return lines
+
+
+def _rank_in(results: list[SearchResult], result: SearchResult) -> int:
+    """``result``'s 1-based position in ``results``, comparing by value (so equal results share the first one's
+    rank), or 0 when it is not in the list (a process can hold results the scope filtered out)."""
+    return results.index(result) + 1 if result in results else 0
