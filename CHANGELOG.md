@@ -40,6 +40,9 @@
 
 ### Fixed
 
+- The generated-docs grader (`eval/docs_facts.py`) counts a folder's files in the languages a build of the checkout
+  parses. It counted a JavaScript file in a Python folder, which a plain build does not index, so the docs check
+  failed on a page whose file count was right.
 - `code-intel docs` no longer rewrites `docs.json` when no page changed. Its `commit` used to move on every run,
   so a CI job that commits on a diff would have committed on every merge.
 - Generated module pages make no call-based claims about symbols whose language is not call-traced yet
