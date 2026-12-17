@@ -11,7 +11,9 @@ An out-of-line definition ``void Cart::size() {}`` is a method of ``Cart`` when 
 name, else a function in namespace ``Cart``: the syntax alone cannot tell, so `collect_classes` reads every C++ file
 before any symbol is emitted.
 
-Calls are not traced yet (L1): every symbol carries ``calls_traced: False``, so dead code and communities skip them.
+C calls are traced (cfamily_calls.py), C++ calls not yet. Every symbol still carries ``calls_traced: False``, so dead
+code and communities skip them: dead code also needs the functions a program uses by address (a callback in a table),
+which are not traced.
 """
 
 from __future__ import annotations

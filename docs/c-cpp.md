@@ -10,13 +10,15 @@ headers. `code-intel languages` shows their maturity. Turn either off with `--no
 |---|---|
 | L1 symbols | One File node per source file and header. Functions; C++ methods, constructors, destructors, operators and conversion operators, in the class body or out of line (`void DBImpl::Get()` is a method of `DBImpl`, with its DEFINES edge from the class); pure virtual methods (`abstract`); classes, structs, unions and enums (scoped enums marked); typedefs and `using` aliases; variables at file or namespace scope and `static` data members (`Constant`, marked `variable`, `const`, `static`); macros (`NAME!`, function-like ones as `Function` with their parameters); test cases a macro defines (`TEST(Suite, Name) { }` → `Suite.Name`, marked `macro_made`). Each has line spans, the comment above it as its docstring, `access` for class members, `template` for templates, `cfg` for the `#if` branches around it, and `is_test`. |
 | L2 imports | Each `#include` with a literal path, in every `#if` branch, as an IMPORTS edge from the including file: to the repository file it lands on, or to one ExternalModule per header from outside the repository (`<external>:stdio.h`). The edge keeps the path as written, its line, and `angle` for `<...>`. |
+| L3 calls (C) | Each `name(args)` in a C function body, as a CALLS edge to the function or macro it reaches, at the line of the call (`call_line`). A macro invocation is a call of the macro, and the functions its body calls are calls of the invoking function too, marked `via_macro`. |
 
 Names: C symbols are their plain names; a struct, union or enum tag's node id says which (`struct line`). C++
 symbols are qualified (`leveldb::DBImpl::Get`); an inline namespace adds no segment, and an anonymous one adds none
 either. `typedef struct X {..} X;` is one symbol, the struct, marked `typedef`.
 
-Not indexed yet: calls (L3), and the uses dead code needs. C and C++ symbols are marked
-`calls_traced: false`, so `code-intel dead` and the communities skip them rather than call them all unused.
+Not indexed yet: C++ calls, and the uses dead code needs (a function a program passes by address, such as a
+callback in a table). C and C++ symbols are marked `calls_traced: false`, so `code-intel dead` and the communities
+skip them rather than call such functions unused.
 
 ## How a file is read
 
@@ -64,6 +66,34 @@ most builds set them up:
    hiredis's.
 4. An include that matches no repository file is external. So is `#include MACRO`, which has no literal path.
 
+## How a C call is resolved
+
+C has one namespace for functions and macros, and a call names its callee, so a call resolves by name, as the
+preprocessor and then the linker would from the calling file. What the file sees comes first: the file itself and
+every header it includes, directly or through other headers (the L2 edges).
+
+1. **A macro the file sees.** The preprocessor replaces the name before the compiler sees it, so a macro wins over a
+   function of the same name: in a file including hiredis's `sdscompat.h` (`#define sdsfree hi_sdsfree`),
+   `sdsfree(s)` calls `hi_sdsfree`. A macro in a header the file does not include is never called.
+2. **A function the file sees**: its own (a `static` one is visible nowhere else), or a `static inline` one in a
+   header it includes.
+3. **Of several definitions the file sees**, one name in two `#if` branches, the one a default build compiles, read
+   from the branches' conditions: a GCC-compatible, little-endian, C17, non-Windows host, no `-D` option passed. A
+   name the repository defines only in headers the file does not include is not defined
+   (lua's `LUAI_ASSERT`, from its test build's `ltests.h`). When it depends on the platform (`__APPLE__`, `__linux__`),
+   the call gets no edge.
+4. **Else the linker's choice** among other files' non-`static` functions: the only one of that name; of several,
+   the one whose file includes a header declaring it that the caller includes too, since a file implements the
+   prototypes it includes (redis's server `debug.c` and its command-line tools' `redisassert.c` both define
+   `_serverAssert`, and only `debug.c` includes `server.h`); else the one in the caller's directory. Otherwise there
+   is no edge: two programs of one repository may each define the name, and a guess would link the wrong one.
+
+A macro's expansion runs in the calling function, so the calls its body makes are the caller's calls too, resolved
+from the calling file and marked `via_macro`. Macros invoked inside the body are followed but get no edge from the
+caller: they are the body's own calls (`luaC_barrierback(L, p, v)` calls `luaC_barrierback_` through
+`luaC_objbarrierback`). A call through a pointer (`L->f(x)`, `(*fp)(x)`) or to a function outside the repository
+gets no edge.
+
 ## What to expect
 
 
@@ -98,12 +128,29 @@ branch is read: the edges from the branches it skipped are extra by design.
 redis's misses are an include through a macro (`#include RAX_MALLOC_INCLUDE`) and three targets the graph has no file
 for: `commands.def`, and a `release.h` the build generates.
 
+C calls, graded against the same scip-clang indexes: a call is a reference to a function, or to a macro, followed by
+`(`, inside a function's body, and the caller is that function. Pairs of (caller, callee) are counted once.
+
+| Repository | Calls recall | Precision | Function calls alone: recall, precision |
+|---|---|---|---|
+| lua 5.4.7 | 0.985 (5536 / 5623) | 0.986 | 0.990, 0.997 |
+| redis 7.2.17 | 0.964 (21103 / 21899) | 0.991 | 0.965, 0.994 |
+
+What is left. In lua (87 pairs): calls of macros whose definition depends on a value the default build does not
+know (`l_mathop` per `LUA_FLOAT_TYPE`, `lisdigit` per `LUA_USE_CTYPE`), and functions passed by value as a macro's
+argument (`luaH_get`). The index records a reference made inside a macro's expansion at the macro's name, and the
+`(` after that name reads as a call. In redis (796 pairs), 352 are that same effect: `module.c` registers its API by
+address through `REGISTER_API(name)`, which pastes `RM_ ## name`. The rest are mostly macros whose definition
+depends on the platform (`atomicIncr` and its family, `redis_fsync`: 73) and `_serverAssert` calls (57) made
+through macros the default build does not settle.
+
 The symbol misses are code the grammar cannot read even after the rewrites: top-level macro calls such as
 `BIT_OP(bit_band, &=)` that take the definitions after them, and a few template corners in googletest's headers.
 
 To score a build of your own: write a compile database (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, or
 `bear -- make`), index it with `scip-clang --compdb-path compile_commands.json`, build the graph, then run
 `python -m eval.oracle.cfamily_scip --index index.scip --repo <repo> --graph <graph dir> --language c` (or `cpp`).
+Its report has `definitions` and `calls`; `--detail out.json` lists the missed and extra ones.
 
 Imports: `python -m eval.oracle.clang_includes collect --compdb compile_commands.json --repo <repo> --out truth.json`
 records what clang opens for each include (clang 17 or later, Apple clang 15 or later). Then
