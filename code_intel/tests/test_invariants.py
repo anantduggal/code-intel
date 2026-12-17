@@ -242,3 +242,14 @@ def test_check_strict_command(tmp_path) -> None:
     assert same.exit_code == 0, same.output
     alone = CliRunner().invoke(cli, ["check", "--db", str(base / "graph.db"), "--strict"])
     assert alone.exit_code == 2
+
+
+def test_every_call_tier_a_build_step_makes_is_known() -> None:
+    """The dogfood job failed for a day: framework steps added test_client and unwrap CALLS edges, and
+    calls_have_known_tier did not know either tier, so `code-intel check` failed on code-intel's own graph."""
+    from code_intel.scip.overlay import TIER as SCIP
+    from pipeline.frameworks.test_clients import TIER as TEST_CLIENT
+    from pipeline.frameworks.wrapped_calls import TIER as UNWRAP
+    from pipeline.invariants import CALL_RESOLUTION_TIERS
+
+    assert {SCIP, TEST_CLIENT, UNWRAP} <= CALL_RESOLUTION_TIERS
