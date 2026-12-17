@@ -25,7 +25,7 @@ from copy import copy
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
-from code_intel.constants import NodeKind
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
 from pipeline.languages.cfamily import SPEC_CPP
 from pipeline.languages.cfamily_calls import _HEADER_SUFFIXES, CallLinker, Functions, function_bodies
@@ -520,7 +520,8 @@ def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[s
     """Add a CALLS edge for each C++ call that resolves; return how many calls each rule linked or left out."""
     members = Members(graph, files)
     functions = Functions(graph, files, language)
-    tracer = _Tracer(members, CallLinker(graph, functions, language), _CppResolver(members, functions))
+    linker = CallLinker(graph, functions, language)
+    tracer = _Tracer(members, linker, _CppResolver(members, functions), _Overrides(graph))
     for f in files:
         for definition, body in function_bodies(f.tree.root_node):
             tracer.trace(f, definition, body)
@@ -530,8 +531,8 @@ def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[s
 class _Tracer:
     """Links the calls of one function definition after another: its initializers' and its body's."""
 
-    def __init__(self, members: Members, linker: CallLinker, resolver: _CppResolver) -> None:
-        self.members, self.linker, self.resolver = members, linker, resolver
+    def __init__(self, members: Members, linker: CallLinker, resolver: _CppResolver, overrides: _Overrides) -> None:
+        self.members, self.linker, self.resolver, self.overrides = members, linker, resolver, overrides
         self.expansions = _Expansions(resolver)
 
     def trace(self, f: ParsedFile, definition, body) -> None:
@@ -543,13 +544,48 @@ class _Tracer:
         initializers = [c for c in definition.named_children if c.type == "field_initializer_list"]
         for call in (c for part in (*initializers, body) for c in _calls(part)):
             target, rule, name = self.resolver.resolve(call, caller)
-            self.linker.link(node.id, target, rule, f.path, call.start_point[0] + 1, name, self._expanded(target, caller))
+            line = call.start_point[0] + 1
+            self.linker.link(node.id, target, rule, f.path, line, name, self._expanded(target, caller))
+            if target is not None and _dispatches(call):
+                for override in self.overrides.of(target.id):
+                    self.linker.dispatch(node.id, override, line, target.id)
 
     def _expanded(self, target: Node | None, caller: _Caller) -> list[tuple[Node, str]] | None:
         """The calls a macro's body makes where it is expanded; None for a call that is not of a macro."""
         if target is None or not (target.metadata or {}).get("macro"):
             return None
         return self.expansions.calls(target, caller)
+
+
+class _Overrides:
+    """The methods overriding each method, from the IMPLEMENTS edges heritage added: an override's overrides too."""
+
+    def __init__(self, graph) -> None:
+        self.graph = graph
+        self.direct: dict[str, list[str]] = defaultdict(list)
+        for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS):
+            if (e.metadata or {}).get("language") == "cpp":
+                self.direct[e.target_id].append(e.source_id)
+        self._all: dict[str, list[Node]] = {}
+
+    def of(self, method_id: str) -> list[Node]:
+        if method_id not in self._all:
+            found, seen, stack = [], {method_id}, list(self.direct.get(method_id, ()))
+            while stack:
+                m = stack.pop()
+                if m not in seen and (n := self.graph.get_node(m)) is not None:
+                    seen.add(m)
+                    found.append(n)
+                    stack.extend(self.direct.get(m, ()))
+            self._all[method_id] = found
+        return self._all[method_id]
+
+
+def _dispatches(call) -> bool:
+    """Whether a call is virtual if its target is: through a receiver (`x.f()`, `x->f()`) or `this` (`f()` in a
+    method). `Base::f()` names its class, and calls that very method."""
+    callee = call.child_by_field_name("function") if call.type == "call_expression" else None
+    return callee is not None and callee.type in ("field_expression", "identifier")
 
 
 def _calls(body):

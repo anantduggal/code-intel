@@ -317,11 +317,12 @@ class _Scoped:
         """The nodes in the files in scope."""
         return (n for n in self.graph.iter_nodes() if n.file_path in self.files)
 
-    def iter_edges(self):
-        """The edges from a node in the files in scope."""
+    def iter_edges(self, dispatch: bool = False):
+        """The edges from a node in the files in scope. The CALLS edges to overrides a virtual call may reach
+        (`override_dispatch`) are not what the index records as calls: only with ``dispatch``, and then only they."""
         for e in self.graph.iter_edges():
             src = self.graph.get_node(e.source_id)
-            if src is not None and src.file_path in self.files:
+            if src is not None and src.file_path in self.files and _dispatched(e) == dispatch:
                 yield e
 
     def get_node(self, node_id):
@@ -452,13 +453,17 @@ def grade(index_path: str, repo: Path, graph_dir: Path, language: str) -> tuple[
     bodies = profile.enclose_functions(index)
     truth = so.build_truth(index, repo, language)
     extends, truth.implementations = heritage(index)  # overrides are graded as IMPLEMENTS by the shared scorer
+    calls = set(truth.calls)  # before the scorer narrows anything: the dispatch truth composes them with overrides
     moved = profile.prefer_written(truth)
     profile.remember_duplicates(truth)
     documents = {d.path for d in index.documents}
     scoped = _Scoped(graph_all, files.mine & documents)
     result = so.score(truth, scoped, symbol_kinds=SYMBOL_KINDS, def_filter=in_language, language=language)
     detail = result.pop("_detail")
-    result["extends"], detail["missed_extends"], detail["extra_extends"] = _extends(truth, scoped, extends, in_language, language)
+    nodes = [n for n in scoped.iter_nodes() if n.kind in SYMBOL_KINDS and (n.metadata or {}).get("language") == language]
+    sym2node, node2sym, _missed, _extra = so.match_definitions(truth, nodes, def_filter=in_language)
+    result["extends"], detail["missed_extends"], detail["extra_extends"] = _extends(scoped, extends, sym2node, node2sym)
+    result["calls_by_override_dispatch"] = _dispatch(scoped, calls, truth.implementations, sym2node, node2sym)
     judge = ExtraJudge(other_definitions(index, truth, in_language), definition_lines(index), renamed_lines(truth, profile), profile)
     extras, detail["wrong_extra_nodes"] = classify_extras(graph_all, detail["extra_nodes"], judge)
     not_indexed = files.mine - documents
@@ -495,10 +500,39 @@ def heritage(index: so.ScipIndex) -> tuple[set[tuple[str, str]], set[tuple[str, 
     return classes, methods
 
 
-def _extends(truth: so.Truth, scoped, pairs: set[tuple[str, str]], in_language, language: str) -> tuple[dict, list, list]:
+def _dispatched(edge) -> bool:
+    return (edge.metadata or {}).get("resolution_tier") == "override_dispatch"
+
+
+def _dispatch(scoped, calls: set[tuple[str, str]], overrides: set[tuple[str, str]], sym2node, node2sym) -> dict:
+    """The graph's `override_dispatch` CALLS edges graded against the index's calls composed with its overrides: a
+    call of `M` may reach every method that overrides `M`, directly or through another override."""
+    reach = _overriders(overrides)
+    want = {(c, o) for c, m in calls if c in sym2node for o in reach.get(m, ()) if o in sym2node}
+    edges = (e for e in scoped.iter_edges(dispatch=True) if e.source_id in node2sym and e.target_id in node2sym)
+    got = {(node2sym[e.source_id], node2sym[e.target_id]) for e in edges}
+    return so.Score(len(want & got), len(want), len(got)).as_dict()
+
+
+def _overriders(overrides: set[tuple[str, str]]) -> dict[str, set[str]]:
+    """Each overridden method's overrides, directly or through another override."""
+    direct: dict[str, set[str]] = defaultdict(set)
+    for override, method in overrides:
+        direct[method].add(override)
+    reach: dict[str, set[str]] = {}
+    for method in direct:
+        seen, stack = set(), list(direct[method])
+        while stack:
+            o = stack.pop()
+            if o not in seen:
+                seen.add(o)
+                stack.extend(direct.get(o, ()))
+        reach[method] = seen
+    return reach
+
+
+def _extends(scoped, pairs: set[tuple[str, str]], sym2node, node2sym) -> tuple[dict, list, list]:
     """(class, base class) pairs graded against the graph's EXTENDS edges, and the missed and extra lists."""
-    nodes = [n for n in scoped.iter_nodes() if n.kind in SYMBOL_KINDS and (n.metadata or {}).get("language") == language]
-    sym2node, node2sym, _missed, _extra = so.match_definitions(truth, nodes, def_filter=in_language)
     want = {(s, t) for s, t in pairs if s in sym2node and t in sym2node}
     got = _extends_edges(scoped, node2sym)
     score = so.Score(len(want & got), len(want), len(got)).as_dict()
