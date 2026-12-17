@@ -248,6 +248,8 @@ def test_every_library_entry_names_its_public_source():
     from code_intel.review.libraries import LIBRARIES
 
     assert LIBRARIES and all(lib.name and lib.source.startswith("https://") for lib in LIBRARIES)
+    # an entry names documented functions, never a whole module
+    assert all(path for lib in LIBRARIES for path in lib.effects)
 
 
 def test_a_library_call_is_known_through_the_files_imports_aliases_included():
@@ -277,6 +279,17 @@ def test_a_library_member_its_docs_give_no_effect_has_none():
         "    err = subprocess.CalledProcessError(1, cmd)\n    return s, tool, err\n"
     )
     assert _contract(src, "setup").effects == ()
+
+
+def test_a_repositorys_own_names_include_src_layouts_at_any_depth():
+    from code_intel.review.contracts import top_level_names
+
+    paths = [
+        "shop/__init__.py", "shop/api.py", "setup.py", "src/billing/_api.py", "packages/core/src/ledger/__init__.py",
+        "src/ns/pkg/mod.py", "src/single.py", "docs/conf.py", "web/src/app.ts",
+    ]  # fmt: skip
+    # a root folder without __init__.py (docs/) is not a package; a TypeScript src/ provides no Python name
+    assert top_level_names(paths) == {"shop", "setup", "billing", "ledger", "ns", "single"}
 
 
 def test_a_library_reviewing_itself_is_not_its_own_consumer():
