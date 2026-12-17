@@ -299,13 +299,14 @@ class CallLinker:
         target, rule = self.functions.resolve(name, path)
         self.link(caller, target, rule, path, line, name)
 
-    def link(self, caller: str, target: Node | None, rule: str, path: str, line: int, name: str) -> None:
-        """The edge to what a call of ``name`` resolved to, and, when that is a macro, to the calls its body makes."""
+    def link(self, caller: str, target: Node | None, rule: str, path: str, line: int, name: str, expansion=None) -> None:
+        """The edge to what a call of ``name`` resolved to, and, when that is a macro, to the calls its body makes:
+        ``expansion`` when the caller's language resolved them (C++), else by C's rules."""
         self.stats[rule] += 1
         if target is None:
             return
         self._edge(caller, target, rule, line, {})
-        for inner, inner_rule in self.functions.expansion(target, path):
+        for inner, inner_rule in self.functions.expansion(target, path) if expansion is None else expansion:
             if not (inner.metadata or {}).get("macro"):  # a macro a body invokes is invoked there, not by the caller
                 self.stats["in_a_macro_body"] += 1
                 self._edge(caller, inner, inner_rule, line, {"via_macro": name})
