@@ -24,12 +24,19 @@ from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.languages.cfamily_calls import CallLinker, Functions, function_bodies
 from pipeline.languages.cfamily_emit import ParsedFile, _core
+from pipeline.languages.cfamily_overloads import Hint, choose, plain, template_header
 
+_LITERAL_TYPES = {
+    "string_literal": "char*",
+    "raw_string_literal": "char*",
+    "concatenated_string": "char*",
+    "char_literal": "char",
+    "true": "bool",
+    "false": "bool",
+    "null": "nullptr_t",
+}
 _SCOPED = frozenset({"identifier", "qualified_identifier", "template_function"})
 _RECORDS = frozenset({"class_specifier", "struct_specifier", "union_specifier"})
-_TYPE_WORDS = re.compile(r"\b(?:const|volatile|struct|class|union|typename|mutable|static|constexpr)\b|[*&]")
-_SMART = re.compile(r"^(?:std::)?(?:unique_ptr|shared_ptr|weak_ptr)\s*<(.+)>$")
-_TEMPLATE_ARGS = re.compile(r"<[^<>]*>")
 # words before a return type that are not part of it, and a project's specifier macros (`FMT_CONSTEXPR20`)
 _SPECIFIERS = re.compile(r"\b(?:virtual|static|inline|constexpr|consteval|explicit|friend|extern|[A-Z][A-Z0-9_]{2,})\b")
 _OUTSIDE = ""  # the class of a value declared with a type from outside the repository (`std::string s`)
@@ -49,31 +56,6 @@ def _scopes(qual: str) -> list[tuple[str, ...]]:
     """The scopes a name written in ``qual`` is looked up in, innermost first: `a::B::f` gives a::B, a, and ::."""
     parts = tuple(qual.split("::")[:-1])
     return [parts[:i] for i in range(len(parts), -1, -1)]
-
-
-def _bare(text: str) -> str:
-    """A written name or type without template arguments, qualifiers, `*` or `&`, a smart pointer as what it holds."""
-    text = _TYPE_WORDS.sub(" ", text).strip()
-    smart = _SMART.match(text.replace(" ", ""))
-    if smart:
-        text = smart.group(1)
-    while "<" in text and _TEMPLATE_ARGS.search(text):
-        text = _TEMPLATE_ARGS.sub("", text)
-    return "".join(text.split()).lstrip(":")
-
-
-def _arity(parameters: str | None) -> tuple[int, int]:
-    """How many arguments a parameter list takes: at least, at most (`(int a, int b = 2)` is 1, 2)."""
-    inner = (parameters or "()").strip()[1:-1].strip()
-    if inner in ("", "void"):
-        return 0, 0
-    depth, params, defaults = 0, 1, 0
-    for ch in inner:
-        depth += ch in "(<[{"
-        depth -= ch in ")>]}"
-        params += ch == "," and depth == 0
-        defaults += ch == "=" and depth == 0
-    return (params - defaults, 1 << 30) if inner.endswith("...") else (params - defaults, params)
 
 
 class _Members:
@@ -109,7 +91,7 @@ class _Members:
 
     def class_named(self, written: str, scopes: list[tuple[str, ...]]) -> str | None:
         """The class a type written in these scopes names (its qualified name)."""
-        name = _bare(written)
+        name = plain(written)
         return next(("::".join((*s, name)) for s in scopes if "::".join((*s, name)) in self.classes), None)
 
     def member(self, cls: str, name: str, depth: int = 0) -> list[Node]:
@@ -166,22 +148,12 @@ def _return_type(n: Node) -> str | None:
     if name is None:
         return None
     trailing = head[name.end() :].rsplit("->", 1)
-    written = trailing[1] if len(trailing) == 2 else _SPECIFIERS.sub(" ", _after_template(head[: name.start()]))
+    before = head[: name.start()]
+    header = template_header(before)
+    before = before[before.index(header) + len(header) :] if header else before
+    written = trailing[1] if len(trailing) == 2 else _SPECIFIERS.sub(" ", before)
     written = written.strip()
     return written if written and written != "auto" else None
-
-
-def _after_template(text: str) -> str:
-    """The text after a leading `template <..>` header (its brackets may nest)."""
-    start = text.find("template")
-    if start < 0 or "<" not in text[start:]:
-        return text
-    depth = 0
-    for i in range(text.index("<", start), len(text)):
-        depth += {"<": 1, ">": -1}.get(text[i], 0)
-        if depth == 0:
-            return text[i + 1 :]
-    return text
 
 
 def _record_at(f: ParsedFile, row: int):
@@ -265,6 +237,12 @@ class _Caller:
         target = self.resolve(expr, self)[0]
         return self.members.returned(target) if target is not None else None
 
+    def declared(self, name: str) -> str | None:
+        """A name's type as its declaration writes it: a parameter's or local's, else a field's of the calling class."""
+        if name in self.locals:
+            return self.locals[name]
+        return self.members.layout(self.cls)[0].get(name) if self.cls else None
+
     def _name_type(self, name: str) -> str | None:
         """A parameter's or local's declared class, else a field's of the calling class."""
         if name in self.locals:
@@ -293,25 +271,51 @@ class _CppResolver:
         if call.type != "call_expression":
             return self._construction(call, caller)
         callee = call.child_by_field_name("function")
-        argc = _argc(call.child_by_field_name("arguments"))
+        args = self._hints(call.child_by_field_name("arguments"), caller)
         if callee is None:
             return None, "unread", ""
         if callee.type in _SCOPED:
-            return self._scoped(callee, caller, argc)
+            return self._scoped(callee, caller, args)
         if callee.type == "field_expression":
-            return self._on_receiver(callee, caller, argc)
+            return self._on_receiver(callee, caller, args)
         return None, "through_a_pointer", ""
 
-    def _scoped(self, callee, caller: _Caller, argc: int) -> tuple[Node | None, str, str]:
-        written = _bare(caller.text(callee.child_by_field_name("name") if callee.type == "template_function" else callee))
+    def _scoped(self, callee, caller: _Caller, args: list[Hint]) -> tuple[Node | None, str, str]:
+        written = plain(caller.text(callee.child_by_field_name("name") if callee.type == "template_function" else callee))
         macro, rule = self._macro(written, caller) if callee.type == "identifier" else (None, "")
         if macro is not None:
             return macro, rule, written
         found = self.members.member(caller.cls, written) if caller.cls and "::" not in written else []
         found = found or self.members.lookup(written, caller.scopes)
         if not found and (cls := self.members.class_named(written, caller.scopes)):  # `Slice(x)`: a temporary
-            return (*_fitting(self.members.constructors(cls), argc, "constructor"), written)
-        return (*_fitting(found, argc, "scope"), written)
+            return (*choose(self.members.constructors(cls), args, "constructor"), written)
+        return (*choose(found, args, "scope"), written)
+
+    def _hints(self, arguments, caller: _Caller) -> list[Hint]:
+        """What is known of each argument (cfamily_overloads.py): a literal's type, a name's declared type and the name,
+        a cast's type. In the vexing parse `T x(a)`, the arguments are parameters typed by their names."""
+        if arguments is None:
+            return []
+        out = []
+        for arg in (a for a in arguments.named_children if a.type != "comment"):
+            if arg.type == "parameter_declaration":  # `T x(a)` read as a function: `a` is its parameter's type
+                arg = arg.child_by_field_name("type") or arg
+            out.append(self._hint(arg, caller))
+        return out
+
+    def _hint(self, arg, caller: _Caller) -> Hint:
+        if arg.type in _LITERAL_TYPES:
+            return _LITERAL_TYPES[arg.type], None
+        if arg.type == "number_literal":
+            text = caller.text(arg)
+            return ("double" if re.search(r"[.eEpP]", text) and not text.startswith(("0x", "0X")) else "int"), None
+        if arg.type in ("identifier", "type_identifier"):
+            name = caller.text(arg)
+            return caller.declared(name), name
+        callee = arg.child_by_field_name("function") if arg.type == "call_expression" else None
+        if callee is not None and self.members.class_named(caller.text(callee), caller.scopes):  # `Slice(x)`
+            return caller.text(callee), None
+        return None, None
 
     def _macro(self, written: str, caller: _Caller) -> tuple[Node | None, str]:
         """The macro a bare name calls, when the file sees one: the preprocessor replaces it before lookup."""
@@ -327,21 +331,21 @@ class _CppResolver:
         cls = self.members.class_named(caller.text(kind), caller.scopes)
         if cls is None:
             return None, "not_a_repository_class", ""
-        return (*_fitting(self.members.constructors(cls), _argc(arguments), "constructor"), cls)
+        return (*choose(self.members.constructors(cls), self._hints(arguments, caller), "constructor"), cls)
 
-    def _on_receiver(self, callee, caller: _Caller, argc: int) -> tuple[Node | None, str, str]:
+    def _on_receiver(self, callee, caller: _Caller, args: list[Hint]) -> tuple[Node | None, str, str]:
         receiver, field = callee.child_by_field_name("argument"), callee.child_by_field_name("field")
         if field is None or field.type not in ("field_identifier", "template_method"):
             return None, "unread", ""
-        name = _bare(caller.text(field.child_by_field_name("name") if field.type == "template_method" else field))
+        name = plain(caller.text(field.child_by_field_name("name") if field.type == "template_method" else field))
         cls = caller.type_of(receiver) if receiver is not None else None
         if cls:
-            return (*_fitting(self.members.member(cls, name), argc, "receiver"), name)
+            return (*choose(self.members.member(cls, name), args, "receiver"), name)
         if cls == _OUTSIDE:  # `s.clear()` on a std::string is not the one repository class with a `clear`
             return None, "receiver_outside_the_repository", name
         owners = {_qual(m).rsplit("::", 1)[0] for m in self.members.methods_named.get(name, [])}
         if len(owners) == 1:
-            return (*_fitting(self.members.methods_named[name], argc, "unique_method"), name)
+            return (*choose(self.members.methods_named[name], args, "unique_method"), name)
         return None, "receiver_unknown", name
 
 
@@ -355,27 +359,6 @@ def _constructed(node):
         return (named[0], named[-1]) if len(named) >= 2 else (None, None)
     field = "value" if node.type == "init_declarator" else "parameters"
     return node.parent.child_by_field_name("type"), node.child_by_field_name(field)
-
-
-def _argc(arguments) -> int:
-    return len([a for a in arguments.named_children if a.type != "comment"]) if arguments is not None else 0
-
-
-def _fitting(found: list[Node], argc: int, rule: str) -> tuple[Node | None, str]:
-    """Of the definitions under one name, the one whose parameters take ``argc`` arguments (overloads), or the only one.
-    A copy or move constructor comes last: `FilePath(name)` written out converts a name, it does not copy a path."""
-    if not found:
-        return None, "not_a_repository_function"
-    if len(found) == 1:
-        return found[0], rule
-    fit = [n for n in found if _arity(n.parameters)[0] <= argc <= _arity(n.parameters)[1]] or found
-    return sorted(fit, key=_copies)[0], "overload"
-
-
-def _copies(n: Node) -> bool:
-    """Whether a method is a copy or move constructor: its one parameter is its own class, by reference."""
-    params = (n.parameters or "").strip()[1:-1]
-    return bool(re.fullmatch(rf"\s*(?:const\s+)?{re.escape(n.name)}\s*&{{1,2}}\s*\w*\s*", params))
 
 
 def _caller_node(members: _Members, f: ParsedFile, definition) -> Node | None:
