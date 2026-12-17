@@ -8,6 +8,9 @@ hands the model the places to open, and holds it to them:
   result or exception on), nearest first: depth 1 before depth 2, then sites outside the diff (the author did not
   look at them). A site a ``broken-call`` finding binds as failing is ``proof``.
 - ``callee``: a function a changed symbol calls, to depth 2, at its definition: what the changed lines rely on.
+- ``history`` (only when asked, :func:`history_facts`): a recent fix commit whose lines this change deletes; on 60
+  click bug-introducing commits its findings were right 4 times in 36. Peers (a guard most sibling functions have)
+  were right 0 times in 7 there, so they are not facts.
 - ``test``: a test the selection finds for a changed symbol, and, with ``--run-tests``, what running it showed: a
   test that passed at the base and fails at the head is ``proof``; the same inputs giving a different result at the
   head is a fact, not a proof (an intended change changes results too).
@@ -21,13 +24,15 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.review.checks import Context, Index, class_id_of, is_test_path, qual_of
 from code_intel.review.model import ChangedSymbol, Finding, Report
+from code_intel.review.snapshot import git
 
-KINDS = ("caller", "callee", "test")
+KINDS = ("caller", "callee", "test", "history")
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
 MAX_TESTS = 5  # per changed symbol, closest first
 MAX_CALLEES = 10  # per changed symbol: what the changed code relies on, for judging its own lines
@@ -153,7 +158,7 @@ def _tier(f: Fact) -> int:
     """Prompt order: proofs, direct callers, direct callees, second-hop callers, tests, second-hop callees. Tests come
     after the callers: the selection reaches some through many hops, and a caller that breaks is the likelier miss."""
     near = ", 2 hops" not in f.fact
-    order = {("caller", True): 1, ("callee", True): 2, ("caller", False): 3, ("test", True): 4, ("callee", False): 5}
+    order = {("caller", True): 1, ("history", True): 1, ("callee", True): 2, ("caller", False): 3, ("test", True): 4, ("callee", False): 5}
     return 0 if f.proof else order.get((f.kind, near), 4)
 
 
@@ -247,6 +252,50 @@ def _unknown(report: Report, limit: int = 10) -> list[str]:
                 f"tests the graph cannot see: treat them as unknown, not as none."
             )
     return out[:limit] + ([f"UNKNOWN FROM THE GRAPH: {len(out) - limit} more changed function(s) like these."] if len(out) > limit else [])
+
+
+RECENT_DAYS = 365  # a fix older than this before the base is settled code, not a fix the change may undo
+MAX_HISTORY = 5
+
+
+def history_facts(repo: Path, report: Report, days: int = RECENT_DAYS) -> list[Fact]:
+    """Recent fix commits whose lines this change deletes, most lines first: a deleted guard or special case is often
+    the fix coming undone. Blame runs on the base and looks past formatting commits (``why_of_lines``); a commit
+    counts as a fix by its subject (fix words, an issue reference) and when it is at most *days* older than the base."""
+    ctx = report.context
+    if ctx is None:
+        return []
+    from code_intel.review.describe import _REASON, _REF, why_of_lines
+
+    base_time = int(str(git(repo, "show", "-s", "--format=%ct", report.base_sha)).strip() or 0)
+    found: dict[str, tuple[int, Fact]] = {}
+    for path, lines in ctx.removed_by_file.items():
+        for r in why_of_lines(repo, report.base_sha, path, sorted(lines)):
+            age = (base_time - int(str(git(repo, "show", "-s", "--format=%ct", r.sha)).strip() or 0)) // 86400
+            if r.mechanical or not (_REASON.search(r.subject) or _REF.search(r.subject)) or not 0 <= age <= days:
+                continue
+            at_path, at_line = _head_anchor(ctx, path, min(r.lines))
+            fact = Fact(
+                f"fix:{r.sha[:12]}",
+                "history",
+                "",
+                at_path,
+                at_line,
+                r.subject[:200],
+                f"a fix commit {age} day(s) before the base; this change deletes {len(r.lines)} of its lines",
+            )
+            if len(r.lines) > found.get(fact.id, (0, fact))[0]:
+                found[fact.id] = (len(r.lines), fact)
+    return [f for _, f in sorted(found.values(), key=lambda x: -x[0])][:MAX_HISTORY]
+
+
+def _head_anchor(ctx: Context, path: str, base_line: int) -> tuple[str, int | None]:
+    """Where a deleted base line was, at the head: the start of its hunk (the line after a pure deletion)."""
+    fd = ctx.diff.by_old().get(path)
+    hunk = fd.hunk_for_old(base_line) if fd is not None else None
+    if fd is None or hunk is None or fd.new_path is None:
+        return path, None
+    return fd.new_path, hunk.new_start + (hunk.new_len == 0)
 
 
 def as_lines(facts: list[Fact]) -> list[str]:
