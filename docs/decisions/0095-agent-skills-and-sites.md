@@ -23,7 +23,7 @@ Ship a skill pack and the command it relies on.
   graph or the source settles it: a resolved edge, a string or comment, or, in Python, the scope rules (a parameter,
   a keyword label, a name its function assigns for itself). Anything else stays open, because a wrong close hides a
   caller while a wrong open costs one read.
-- Six skills in the Agent Skills format: call sites, impact, localize, change, safe delete and why. Each is a
+- Five skills in the Agent Skills format: call sites, impact, change, safe delete and why. Each is a
   procedure with exact commands, the signals of a graph gap and their fallback, and a gate at the end.
 - `code-intel setup --skills` installs the pack: `.claude/skills` with an index block in `CLAUDE.md` for Claude Code,
   and `.agents/skills` with an index block in `AGENTS.md` for Codex and Cursor. The ~340-token index is always loaded.
@@ -53,6 +53,8 @@ Ship a skill pack and the command it relies on.
   alone, every interval includes 0, and in Python and Rust every setup scored exactly the same. The pack used 24-42 %
   more input tokens. Agents read the localize procedure in 93-100 % of runs, then made 0.6 code-intel calls each: the
   procedure did not change what they did.
+- So the pack has no localize procedure: the index gives issue questions a one-line method (Grep the quoted
+  messages and names, read around the hits, `where` for a name Grep cannot place). An upgrade removes the old file.
 - A separate measurement is planned for exhaustive-site tasks (every function a real rename had to change), the work
   `sites` was built for. Until it reports, there is no measured gain for the pack on any task class.
 

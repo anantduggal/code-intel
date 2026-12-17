@@ -80,7 +80,7 @@ def _add_skills_option(setup: click.Command, inner: Callable[..., Any]) -> None:
             ["--skills"],
             is_flag=True,
             default=False,
-            help="Also install the code-intel skill pack (call sites, impact, localize, change, safe delete, why) and its "
+            help="Also install the code-intel skill pack (call sites, impact, change, safe delete, why) and its "
             "always-loaded index: .claude/skills + CLAUDE.md for Claude Code, .agents/skills + AGENTS.md for Codex, "
             "Cursor and others",
         )

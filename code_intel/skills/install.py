@@ -135,14 +135,16 @@ def _prune_empty_dirs(dest_root: Path, *, also_root: bool) -> None:
 INDEX: dict[str, tuple[str, str]] = {
     "code-intel-call-sites": ("who calls X, every use of X", "`code-intel sites X`"),
     "code-intel-impact": ("what breaks if X changes, which tests to run", "`code-intel impact X --depth 2` + `code-intel sites X`"),
-    "code-intel-localize": (
-        "an issue, bug or stack trace: which code to change",
-        "`code-intel where` each name it gives + Grep each quoted message",
-    ),
     "code-intel-change": ("remove a flag, drop/rename/migrate an API, change a config key", "`code-intel sites <symbol> --tests`"),
     "code-intel-safe-delete": ("is X dead, can it be deleted", "`code-intel where X` + `code-intel sites X --tests`"),
     "code-intel-why": ("why is X this way, is a workaround still needed", "`code-intel why X`"),
 }
+#: Issue questions get a method, not a procedure: on 50 localization tasks a procedure file cost tokens and changed
+#: nothing the agent did (docs/decisions/0095).
+ISSUE_LINE = (
+    "- an issue, bug or stack trace (which code to change): Grep each quoted message and each name it gives, read the "
+    "code around the hits, and run `code-intel where <name>` for a name Grep cannot place. No procedure file."
+)
 
 
 def index_block(skills: list[Skill], skills_dir: str) -> str:
@@ -159,6 +161,7 @@ def index_block(skills: list[Skill], skills_dir: str) -> str:
         when, start = INDEX.get(s.name, (s.description, ""))
         lines.append(f"- {when}: {start} · `{skills_dir}/{s.name}/SKILL.md`")
     lines += [
+        ISSUE_LINE,
         "",
         "Rules: (1) Call a caller list complete only on `Open: 0` from `code-intel sites`, or once every open line is "
         "decided. (2) Credit a call inside a nested function to that function. (3) Find literal text (messages, keys) "
