@@ -1057,79 +1057,26 @@ class CallTracer:
         return self.ty_text(callee.ret, Scope(callee.module, callee.generics, self_ty, subst))
 
     def std_ret(self, recv: Ty, name: str, depth: int = 0) -> Ty | None:
-        """Return types of the std methods that type inference follows."""
+        """Return types of the std methods that type inference follows: through a smart pointer, the pointee's; else
+        by the receiver's std family (`_STD_RET`)."""
         if depth > 3 or recv.kind != "ext":
             return None
-        last, a0 = recv.last, recv.arg(0)
+        last = recv.last
         if last in ("MutexGuard", "RwLockReadGuard", "RwLockWriteGuard") and name in _UNWRAP:
             return recv  # LockResult<Guard>.unwrap(): the guard
         if last in _DEREF and name not in _WRAPPER_OWN and recv.args:
-            inner = recv.args[0]
-            if inner is not None and inner.kind == "item":
-                found = self.find_method(inner, name)
-                return self.ret(found[0], inner) if found else None
-            return self.std_ret(inner, name, depth + 1) if inner is not None else None
+            return self._through_pointer(recv.args[0], name, depth)
         if name in _SAME:
             return recv
-        if last in ("Option", "Result"):
-            if name in _UNWRAP:
-                return a0
-            if name == "ok":
-                return _ext("Option", a0)
-            if name == "err":
-                return _ext("Option", recv.arg(1))
-            if name in ("unwrap_err", "expect_err"):
-                return recv.arg(1)
-            if name in ("take", "replace", "cloned", "copied", "or", "or_else", "filter", "as_deref"):
-                return recv
-            if name in ("iter", "into_iter"):
-                return _ext("Iter", a0)
-            return None
-        if last in ("Mutex", "RwLock"):
-            if name in ("lock", "read", "write", "try_lock", "try_read", "try_write", "blocking_lock"):
-                return _ext("MutexGuard", a0)
-            if name in ("get_mut", "into_inner"):
-                return _ext("Result", a0)  # LockResult<T>
-        if last == "RefCell" and name in ("borrow", "borrow_mut", "try_borrow", "try_borrow_mut"):
-            return _ext("Ref", a0)
-        if last in ("RefCell", "Cell", "UnsafeCell", "OnceCell") and name in ("get_mut", "into_inner"):
-            return a0
-        if last == "Cell" and name in ("get", "take", "replace"):
-            return a0
-        if last in _SEQ:
-            if name in _SEQ_OPT:
-                return _ext("Option", a0)
-            if name in _SEQ_ITER or name in ("copied", "cloned"):
-                return _ext("Iter", a0)
-            if name == "enumerate":
-                return _ext("Iter", Ty("tuple", args=(_ext("usize"), a0)))
-            if name == "zip":
-                return _ext("Iter", Ty("tuple", args=(a0, None)))
-            if name in ("remove", "swap_remove"):
-                return a0
-            if name in ("windows", "chunks", "chunks_exact"):
-                return _ext("Iter", _ext("[]", a0))
-            return None
-        if last in _MAP:
-            if name in ("get", "get_mut", "remove"):
-                return _ext("Option", recv.arg(1))
-            if name in ("values", "values_mut", "into_values"):
-                return _ext("Iter", recv.arg(1))
-            if name in ("keys", "into_keys"):
-                return _ext("Iter", a0)
-            if name in ("iter", "iter_mut", "into_iter", "drain"):
-                return _ext("Iter", Ty("tuple", args=(a0, recv.arg(1))))
-            if name == "entry":
-                return _ext("Entry", recv.arg(1))
-            return None
-        if last == "Receiver":
-            if name in ("iter", "try_iter", "into_iter"):
-                return _ext("Iter", a0)
-            if name in ("recv", "try_recv", "recv_timeout"):
-                return _ext("Result", a0)
-        if last == "Entry" and name in ("or_insert", "or_insert_with", "or_default", "or_insert_with_key"):
-            return a0
-        return None
+        family = _STD_RET.get(last)
+        return family(recv, name) if family is not None else None
+
+    def _through_pointer(self, inner: Ty | None, name: str, depth: int) -> Ty | None:
+        """`Box<T>`, `Arc<T>`, a lock guard: the method is the pointee's."""
+        if inner is not None and inner.kind == "item":
+            found = self.find_method(inner, name)
+            return self.ret(found[0], inner) if found else None
+        return self.std_ret(inner, name, depth + 1) if inner is not None else None
 
     # -- expressions -------------------------------------------------------------------------------------------------
     def infer(self, node, src: bytes, frame: Frame, cache, depth: int = 0) -> Ty | None:
@@ -1908,3 +1855,101 @@ def trace_calls(plugin, graph, st, ctx) -> dict[str, int]:
             node.metadata["dead_code_refs"] = sorted(targets)
             tracer.stats["value_refs"] += len(targets)
     return dict(tracer.stats)
+
+
+# -- std method return types, by the receiver's family (CallTracer.std_ret) --------------------------------------------
+def _option_ret(recv: Ty, name: str) -> Ty | None:
+    """Option and Result."""
+    if name in _UNWRAP:
+        return recv.arg(0)
+    if name == "ok":
+        return _ext("Option", recv.arg(0))
+    if name == "err":
+        return _ext("Option", recv.arg(1))
+    if name in ("unwrap_err", "expect_err"):
+        return recv.arg(1)
+    if name in ("take", "replace", "cloned", "copied", "or", "or_else", "filter", "as_deref"):
+        return recv
+    if name in ("iter", "into_iter"):
+        return _ext("Iter", recv.arg(0))
+    return None
+
+
+def _lock_ret(recv: Ty, name: str) -> Ty | None:
+    """Mutex and RwLock."""
+    if name in ("lock", "read", "write", "try_lock", "try_read", "try_write", "blocking_lock"):
+        return _ext("MutexGuard", recv.arg(0))
+    if name in ("get_mut", "into_inner"):
+        return _ext("Result", recv.arg(0))  # LockResult<T>
+    return None
+
+
+def _cell_ret(recv: Ty, name: str) -> Ty | None:
+    """RefCell, Cell, UnsafeCell and OnceCell."""
+    if recv.last == "RefCell" and name in ("borrow", "borrow_mut", "try_borrow", "try_borrow_mut"):
+        return _ext("Ref", recv.arg(0))
+    if name in ("get_mut", "into_inner"):
+        return recv.arg(0)
+    if recv.last == "Cell" and name in ("get", "take", "replace"):
+        return recv.arg(0)
+    return None
+
+
+def _seq_ret(recv: Ty, name: str) -> Ty | None:
+    """Sequences, sets and iterators (`_SEQ`)."""
+    a0 = recv.arg(0)
+    if name in _SEQ_OPT:
+        return _ext("Option", a0)
+    if name in _SEQ_ITER or name in ("copied", "cloned"):
+        return _ext("Iter", a0)
+    if name == "enumerate":
+        return _ext("Iter", Ty("tuple", args=(_ext("usize"), a0)))
+    if name == "zip":
+        return _ext("Iter", Ty("tuple", args=(a0, None)))
+    if name in ("remove", "swap_remove"):
+        return a0
+    if name in ("windows", "chunks", "chunks_exact"):
+        return _ext("Iter", _ext("[]", a0))
+    return None
+
+
+def _map_ret(recv: Ty, name: str) -> Ty | None:
+    """Maps (`_MAP`): keys are argument 0, values argument 1."""
+    if name in ("get", "get_mut", "remove"):
+        return _ext("Option", recv.arg(1))
+    if name in ("values", "values_mut", "into_values"):
+        return _ext("Iter", recv.arg(1))
+    if name in ("keys", "into_keys"):
+        return _ext("Iter", recv.arg(0))
+    if name in ("iter", "iter_mut", "into_iter", "drain"):
+        return _ext("Iter", Ty("tuple", args=(recv.arg(0), recv.arg(1))))
+    if name == "entry":
+        return _ext("Entry", recv.arg(1))
+    return None
+
+
+def _receiver_ret(recv: Ty, name: str) -> Ty | None:
+    """A channel's receiving end."""
+    if name in ("iter", "try_iter", "into_iter"):
+        return _ext("Iter", recv.arg(0))
+    if name in ("recv", "try_recv", "recv_timeout"):
+        return _ext("Result", recv.arg(0))
+    return None
+
+
+def _entry_ret(recv: Ty, name: str) -> Ty | None:
+    """A map's entry."""
+    return recv.arg(0) if name in ("or_insert", "or_insert_with", "or_default", "or_insert_with_key") else None
+
+
+_STD_RET: dict[str, Callable[[Ty, str], Ty | None]] = {
+    "Option": _option_ret,
+    "Result": _option_ret,
+    "Mutex": _lock_ret,
+    "RwLock": _lock_ret,
+    **dict.fromkeys(("RefCell", "Cell", "UnsafeCell", "OnceCell"), _cell_ret),
+    **dict.fromkeys(_SEQ, _seq_ret),
+    **dict.fromkeys(_MAP, _map_ret),
+    "Receiver": _receiver_ret,
+    "Entry": _entry_ret,
+}
