@@ -755,3 +755,32 @@ def test_the_snapshot_cache_key_follows_the_graph_code_not_the_review_logic_nor_
     monkeypatch.setattr(snapshot, "__file__", str(copy / "code_intel/review/snapshot.py"))
     (copy / "code_intel/graph.py").write_text((copy / "code_intel/graph.py").read_text() + "\n# changed\n")
     assert snapshot._code_version() != key  # the graph's own code: a new key
+
+
+SHIM = "import io\n\ntry:\n    any = any\nexcept NameError:\n    def any(vals):\n        return bool([v for v in vals if v])\n\n\ndef reader(rows):\n    return any(rows)\n"
+VENDORED = "def any(seq):\n    return bool(seq)\n\n\ndef parse(text):\n    return any(text)\n"
+
+
+def _shim_repo(git_repo, basic: str):
+    """A package's ``any`` shim is removed; an unrelated vendored module defines its own ``any``."""
+    repo = git_repo("shim")
+    for path, text in {"pkg/__init__.py": "", "ext/__init__.py": "", "ext/configobj.py": VENDORED, "pkg/core.py": SHIM, "pkg/basic.py": basic}.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write("pkg/core.py", "import io\n\n\ndef reader(rows):\n    return any(rows)\n")
+    repo.commit("drop the any shim")
+    return review(repo.path, "HEAD~1..HEAD")
+
+
+def test_a_removed_name_still_imported_is_reported_though_another_module_has_one_of_that_name(git_repo):
+    basic = "from .core import io, any\n\n\ndef ok(rows):\n    return any(rows)\n"
+    [f] = _by_rule(_shim_repo(git_repo, basic), "removed-still-referenced")
+    assert {("pkg/basic.py", 1), ("pkg/basic.py", 5)} <= {(e.path, e.line) for e in f.evidence}  # the import and the call
+    [imp] = [e for e in f.evidence if e.line == 1]
+    assert imp.note == "ImportError: `.core` no longer defines `any`" and f.confidence >= 0.95  # a definite break
+
+
+def test_a_file_that_imports_the_other_module_has_its_name_from_there(git_repo):
+    basic = "from ext.configobj import any\n\n\ndef ok(rows):\n    return any(rows)\n"
+    found = _by_rule(_shim_repo(git_repo, basic), "removed-still-referenced")
+    assert not any(e.path == "pkg/basic.py" for f in found for e in f.evidence)  # its `any` comes from ext.configobj

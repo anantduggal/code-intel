@@ -516,8 +516,16 @@ def changed_symbols(ctx: Context) -> list[ChangedSymbol]:
 # ---------------------------------------------------------------------------
 
 
-def _resolves_in_head(ctx: Context, src_id: str, name: str, etype: EdgeType, line: int | None) -> bool:
-    """The head graph resolves a reference of *name* from *src_id* (to a moved, re-exported or inherited symbol)."""
+def _resolves_in_head(
+    ctx: Context, src_id: str, name: str, etype: EdgeType, line: int | None, home: Node | None = None
+) -> bool:
+    """The head graph resolves a reference of *name* from *src_id* (to a moved, re-exported or inherited symbol).
+
+    *home*: the removed base symbol. When it and the head target are module-level, a head symbol of the same name
+    resolves the reference only from where the referencing file can reach it: *home*'s own module, the referencing
+    file itself, or a module that file imports. A graph that falls back by name to an unrelated module's symbol of
+    that name (a vendored ``any``, say) leaves the reference broken, and it is reported."""
+    src_path = ctx.hix.file_of(src_id) if src_id in ctx.hix.nodes else ""
     for e in ctx.hix.outgoing.get(src_id, []):
         if e.type != etype:
             continue
@@ -530,8 +538,71 @@ def _resolves_in_head(ctx: Context, src_id: str, name: str, etype: EdgeType, lin
             # ``from pkg import name`` resolved to pkg's file: fine only if pkg's head file still binds name
             if etype == EdgeType.IMPORTS and tgt.kind == NodeKind.FILE and not _file_binds(ctx, tgt.file_path, name):
                 continue
+            if tgt.kind != NodeKind.FILE and not _reachable_from(ctx, src_path, tgt, home):
+                continue
             return True
     return False
+
+
+def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -> bool:
+    """*tgt* (a head symbol named like the removed *home*) is one the file *src_path* can mean.
+
+    A method always is: a call on an object may reach any class's method of that name. Otherwise, when the file
+    imports the name (``from M import name``), only M's own file is, unless M still binds the name (a re-export);
+    else *tgt* in *home*'s module, in the file itself, or in a module the file imports."""
+    if home is None or NodeKind.METHOD in (home.kind, tgt.kind):
+        return True
+    source = import_source(ctx, src_path, home.name)
+    if source is not None:
+        return tgt.file_path == source or _file_binds(ctx, source, home.name)
+    if tgt.file_path in (home.file_path, src_path):
+        return True
+    path = PurePosixPath(tgt.file_path)
+    module = path.parent.name if path.stem == "__init__" else path.stem
+    word = re.compile(rf"(?<![\w]){re.escape(module)}(?![\w])")
+    return any(_IMPORT_LINE.match(ln) and word.search(ln) for ln in ctx.head.lines(src_path))
+
+
+_IMPORT_LINE = re.compile(r"^\s*(?:from\s+\S+\s+import\b|import\b)")
+_FROM_IMPORT = re.compile(r"^\s*from\s+(\.*[\w.]*)\s+import\s+(.*)$")
+
+
+def import_source(ctx: Context, path: str, name: str) -> str | None:
+    """The head file that the file *path* imports *name* from (``from M import name``, relative or absolute, a
+    parenthesised list too), or None: no such import, or M is not a file of this repository."""
+    lines = ctx.head.lines(path)
+    for i, ln in enumerate(lines):
+        m = _FROM_IMPORT.match(ln)
+        if not m:
+            continue
+        names = m.group(2)
+        if names.lstrip().startswith("("):
+            j = i
+            while ")" not in names and j + 1 < len(lines):
+                j += 1
+                names += " " + lines[j]
+        local = {part.split(" as ")[-1].strip(" ()\\") for part in names.split("#")[0].split(",")}
+        if name in local:
+            return _module_file(ctx, path, m.group(1))
+    return None
+
+
+def _module_file(ctx: Context, path: str, module: str) -> str | None:
+    """The head file of *module* as imported from *path* (``.core``, ``..pkg.mod``, ``pkg.mod``), or None."""
+    dots = len(module) - len(module.lstrip("."))
+    parts = [p for p in module.lstrip(".").split(".") if p]
+    if dots:
+        base = PurePosixPath(path).parent
+        for _ in range(dots - 1):
+            base = base.parent
+        stems = [str(base.joinpath(*parts))] if parts else [str(base)]
+    else:
+        stems = ["/".join(parts), *(f"{root}/{'/'.join(parts)}" for root in ("src", "lib"))]
+    for stem in stems:
+        for candidate in (f"{stem}.py", f"{stem}/__init__.py"):
+            if ctx.head.lines(candidate.removeprefix("./")):
+                return candidate.removeprefix("./")
+    return None
 
 
 def _file_binds(ctx: Context, path: str, name: str) -> bool:
@@ -691,7 +762,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             if not _word(bn.name).search(text):
                 continue
             hline_owner = src_h_id
-            if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None):
+            if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
                 continue
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
@@ -703,7 +774,9 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 continue
             seen_sites.add(key)
             site_conf.append(conf)
-            sites.append(Evidence(hpath, hline, f"still references `{bn.name}`", text.strip()[:160], "RIGHT",
+            imported = _FROM_IMPORT.match(text) if e.type == EdgeType.IMPORTS else None
+            note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
+            sites.append(Evidence(hpath, hline, note, text.strip()[:160], "RIGHT",
                                   f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline)))
         sites.extend(_text_references(ctx, bn, seen_sites))
         if not sites:
