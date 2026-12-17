@@ -5,5 +5,6 @@
 # a no-op `build --incremental` never keeps a graph of the old shape. 2: nested defs are nodes, defs under
 # module-level blocks are extracted, override_dispatch edges (2026-12-16). 3: receivers typed through chains,
 # re-exports, aliases, guards and unions (2026-12-17). 4: classes nested in defs are nodes; an import of a name
-# without a node binds nothing to its module's File (2026-12-17).
+# without a node binds nothing to its module's File; receivers typed through unannotated returns and unpacked
+# declared tuples; a function-local import alias binds next to a module-level import (2026-12-17).
 GRAPH_FORMAT = 4
