@@ -12,7 +12,7 @@ from code_intel.qa.test_runs import run_selected_tests
 from code_intel.review.checks import Context
 from code_intel.review.cli import review_command
 from code_intel.review.engine import review
-from code_intel.review.facts import as_lines, caller_facts, evidence_block
+from code_intel.review.facts import as_lines, caller_facts, cited_code, evidence_block
 from code_intel.review.model import Report
 
 CART = "def total(items):\n    return sum(items)\n"
@@ -190,3 +190,10 @@ def test_a_model_without_tools_is_told_to_judge_from_the_code_shown(git_repo):
     agent, call = evidence_block(report).splitlines()[-1], evidence_block(report, tools=False).splitlines()[-1]
     assert "open the file" in agent
     assert "open the file" not in call and "from the code shown here" in call
+
+
+def test_a_verifier_gets_the_code_behind_the_cited_ids_and_unknown_ids_are_said_to_be_unknown(git_repo):
+    report = _changed(_shop(git_repo), CART.replace("sum(items)", "sum(items) * 2"))
+    text = cited_code(report, ["caller:shop/api.py:5", "caller:shop/api.py:5", "caller:nowhere.py:1"])
+    assert text.count("[caller:shop/api.py:5]") == 1 and "    >     5 |     return total(items) + 1" in text
+    assert text.endswith("[caller:nowhere.py:1] not a code-intel fact of this change")

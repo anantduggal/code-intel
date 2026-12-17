@@ -198,6 +198,18 @@ _NO_SYMBOLS = (
 )
 
 
+def cited_code(report: Report, ids: list[str]) -> str:
+    """The code behind the fact ids a finding cites, for a verifier that must judge the finding on what it rests on:
+    each cited caller or callee with its code, each cited test or result as its line. An id the report does not have
+    is said to be unknown, so the verifier does not read a missing citation as support."""
+    by_id = {f.id: f for f in report.facts}
+    out: list[str] = []
+    for i in dict.fromkeys(ids):
+        fact = by_id.get(i)
+        out += [*as_lines([fact]), *_code(report.context, fact)] if fact else [f"[{i}] not a code-intel fact of this change"]
+    return "\n".join(out)
+
+
 def _code(ctx: Context | None, f: Fact) -> list[str]:
     """A caller's code SNIPPET_LINES either side of the call, or a callee's definition and the lines after it."""
     if ctx is None or not f.line or f.kind == "test":
