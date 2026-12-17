@@ -1623,17 +1623,16 @@ class CallTracer:
             return None
         if ast[0] == "bound":
             return next((b for b in ast[1] if b[1][-1] in _FN_TRAITS), None)
-        if ast[0] != "path":
-            return None
-        if ast[1][-1] in _FN_TRAITS:
+        return self._fn_path(ast, generics, depth) if ast[0] == "path" else None
+
+    def _fn_path(self, ast, generics, depth: int):
+        """A path type's ``Fn`` signature: the path itself, a generic's ``Fn`` bound, or the one a Box/Arc/Rc holds."""
+        segs = ast[1]
+        if segs[-1] in _FN_TRAITS:
             return ast
-        if len(ast[1]) == 1 and ast[1][0] in generics:
-            for text in generics[ast[1][0]]:
-                b = parse_type(text)
-                if b is not None and b[0] == "path" and b[1][-1] in _FN_TRAITS:
-                    return b
-            return None
-        if ast[1][-1] in ("Box", "Arc", "Rc") and ast[2]:
+        if len(segs) == 1 and segs[0] in generics:
+            return next((b for b in map(parse_type, generics[segs[0]]) if _is_fn_path(b)), None)
+        if segs[-1] in ("Box", "Arc", "Rc") and ast[2]:
             return self.fn_sig(ast[2][0], generics, depth + 1)
         return None
 
@@ -2000,6 +1999,11 @@ def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
 def _is_path(ast) -> bool:
     """Whether a parsed type is a path (``("path", segs, args, assoc)``)."""
     return ast is not None and ast[0] == "path"
+
+
+def _is_fn_path(ast) -> bool:
+    """Whether a parsed type is an ``Fn(..)``, ``FnMut(..)`` or ``FnOnce(..)`` path."""
+    return _is_path(ast) and ast[1][-1] in _FN_TRAITS
 
 
 def _param_name(ast) -> str | None:
