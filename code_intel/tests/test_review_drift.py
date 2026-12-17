@@ -339,3 +339,26 @@ def test_a_call_on_a_local_object_is_no_practice(git_repo):
         "\n\nclass D(Base):\n    def save(self, rows, dest):\n        out = open(dest, 'w')\n        out.write(str(rows))\n",
     )
     assert _drift(repo) == []  # fh.write vs out.write: the receiver is each function's own local name
+
+
+LEAN = "from svc.handlers import Handler\n\n\nclass {n}(Handler):\n    def handle(self, request):\n        return self.db.run({arg})\n"
+
+
+def _move_legacy(svc, arg: str) -> None:
+    """A lean handler that predates the change, then one commit that moves its class to another module and renames it."""
+    svc.write("svc/legacy.py", LEAN.format(n="Legacy", arg="request"))
+    svc.commit("legacy handler")
+    (svc.path / "svc/legacy.py").unlink()
+    svc.write("svc/archive.py", LEAN.format(n="Archived", arg=arg))
+    svc.commit("move the legacy handler")
+
+
+def test_a_method_moved_whole_into_another_class_is_not_new_code(svc):
+    _move_legacy(svc, "request")
+    assert _drift(svc) == []  # the same code, now Archived.handle: the repository's, not this change's
+
+
+def test_an_added_method_with_a_removed_ones_name_but_new_code_is_checked(svc):
+    _move_legacy(svc, "request or {}")
+    [f] = _drift(svc)
+    assert f.symbol == "svc/archive.py:Archived.handle:Method" and "does not do" in f.title
