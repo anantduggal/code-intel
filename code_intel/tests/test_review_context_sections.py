@@ -68,8 +68,17 @@ def shop(git_repo):
         shop__pricing_DOT_py=PRICING.format(tax="0.21", note="# VAT"),
     )
     commit("style: format with black", "2024-04-10", shop__cart_DOT_py=_cart(empty="0.0", start="out = 0", ret="return round(out, 2)"))
-    commit("Tidy the other module", "2024-05-10", shop__other_DOT_py="X = 1\n")
-    base = commit("Tidy the other module again", "2024-06-10", shop__other_DOT_py="X = 2\n")
+    # the docs change together twice, apart from the code
+    commit(
+        "Tidy the other module",
+        "2024-05-10",
+        shop__other_DOT_py="X = 1\n",
+        README_DOT_md="Totals, documented.\n",
+        docs__index_DOT_md="Index.\n",
+    )
+    base = commit(
+        "Tidy the other module again", "2024-06-10", shop__other_DOT_py="X = 2\n", README_DOT_md="Totals!\n", docs__index_DOT_md="Index!\n"
+    )
     head = commit(
         "Count in cents in total",
         "2024-07-10",
@@ -111,6 +120,7 @@ def test_cochange_ranks_the_true_partner_above_the_file_that_changes_with_everyt
     assert "changed together 3 times" in rows[0] and "most with `shop/cart.py`" in rows[0] and "last 2024-03-10" in rows[0]
     assert s.files == {"shop/pricing.py", "CHANGES.rst"}
     assert "late.py" not in s.text and "tests/" not in s.text  # nothing after the base; tests are not partners
+    assert "docs/index.md" not in s.text  # it changes with README.md (in the change), but README.md is not code
 
 
 def test_a_file_in_the_change_is_never_a_partner(shop):

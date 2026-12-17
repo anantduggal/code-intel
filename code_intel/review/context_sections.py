@@ -7,8 +7,8 @@ Three sections of the reach context (:func:`code_intel.review.reach.reach_contex
 - ``history``: for each changed hunk of code (a file the review's graph indexes; docs and changelogs are not code), the
   newest commits that wrote its base lines, with date and subject. It is ``git blame`` past formatting commits (:func:`code_intel.review.describe.why_of_lines`); a pure insertion blames the
   base line it follows.
-- ``cochange``: files the change does not touch that usually change with the ones it does, ranked by Jaccard over the
-  commits that touched them (the measure :mod:`pipeline.coupling` uses), each with its count and last date. A commit
+- ``cochange``: files the change does not touch that usually change with the code files it does (a changelog or docs
+  edit in the change would pull in release files), ranked by Jaccard over the commits that touched them (the measure :mod:`pipeline.coupling` uses), each with its count and last date. A commit
   that touches more than ``BULK_FILES`` files (a rename or formatting sweep) says nothing about coupling and is left
   out; tests are left to the ``tests`` section.
 - ``tests``: the tests that reach each changed function or method, by name (the graph's test selection).
@@ -167,13 +167,15 @@ class _Partner:
 
 
 def cochange(ctx: Context) -> Section:
-    """The files outside the change that changed most with its files in the base's recent history."""
+    """The files outside the change that changed most with its code files in the base's recent history."""
     section = Section("cochange")
     repo = _base_repo(ctx)
-    if repo is None:
+    changed = set(ctx.diff.changed_paths())
+    code = changed & (set(ctx.bix.by_file) | set(ctx.hix.by_file))  # files a graph holds symbols of
+    if repo is None or not code:
         return section
     commits = _log(repo, ctx.base.sha)
-    partners = _partners(commits, set(ctx.diff.changed_paths()))
+    partners = _partners(commits, changed, code)
     present = _present(repo, ctx.base.sha, [p.path for p in partners[: TOP_PARTNERS * 4]])
     top = [p for p in partners if p.path in present][:TOP_PARTNERS]
     if top:
@@ -218,10 +220,10 @@ def _log(repo: Path, base: str) -> list[tuple[str, set[str]]]:
     return commits
 
 
-def _partners(commits: list[tuple[str, set[str]]], changed: set[str]) -> list[_Partner]:
-    """Files outside *changed* and outside tests that share at least MIN_CO_CHANGES commits with it, by Jaccard
-    (shared commits over the commits that touched either side), then by count."""
-    mine = [(date, files) for date, files in commits if files & changed]
+def _partners(commits: list[tuple[str, set[str]]], changed: set[str], code: set[str]) -> list[_Partner]:
+    """Files outside *changed* and outside tests that share at least MIN_CO_CHANGES commits with its *code* files, by
+    Jaccard (shared commits over the commits that touched either side), then by count."""
+    mine = [(date, files) for date, files in commits if files & code]
     total = Counter(f for _, files in commits for f in files)
     together: Counter[str] = Counter()
     pairs: defaultdict[str, Counter[str]] = defaultdict(Counter)
@@ -230,7 +232,7 @@ def _partners(commits: list[tuple[str, set[str]]], changed: set[str]) -> list[_P
         for f in files - changed:
             if not is_test_path(f):
                 together[f] += 1
-                pairs[f].update(files & changed)
+                pairs[f].update(files & code)
                 last.setdefault(f, date)  # newest first
     out = [
         _Partner(f, n, n / (len(mine) + total[f] - n), pairs[f].most_common(1)[0][0], last[f])
