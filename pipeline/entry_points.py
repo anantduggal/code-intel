@@ -31,6 +31,11 @@ PY_LANGUAGE = Language(tree_sitter_python.language())
 # Sentinel returned by _extract_keyword_arg when value is dynamic (e.g. function call)
 _DYNAMIC_VALUE = "__DYNAMIC__"
 
+# The nodes this stage makes, each with a ROUTES_TO edge to its handler: framework endpoints, workflows, activities and
+# deployments. Each is a node of the file it is declared in, so a refresh re-detects a file holding one when it drops
+# that file's outgoing edges.
+ROUTE_NODE_KINDS = frozenset({NodeKind.ENDPOINT, NodeKind.WORKFLOW, NodeKind.ACTIVITY, NodeKind.RAYSERVE_DEPLOYMENT})
+
 
 # ---------------------------------------------------------------------------
 # Public API

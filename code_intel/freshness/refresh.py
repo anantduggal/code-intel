@@ -32,7 +32,7 @@ from pipeline.call_tracer import trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
-from pipeline.entry_points import detect_entry_points
+from pipeline.entry_points import ROUTE_NODE_KINDS, detect_entry_points
 from pipeline.feature_flag_detector import detect_feature_flags
 from pipeline.file_walker import walk_repo
 from pipeline.fingerprint import (
@@ -676,13 +676,16 @@ def _reanalyze_changed(
         work.graph = detect_feature_flags(work.graph, frontend_root, repo_path)
         stage("api_clients")
         work.graph = map_api_clients(work.graph, frontend_root)
+    # Cascade files lost all their outgoing edges in _invalidate, so what these stages derive from a file is rebuilt
+    # for them too, not only for changed files. A route (an endpoint, a workflow, ...) is a node of the file that
+    # declares it, so its ROUTES_TO edge went with that file's edges: the cascade files holding one are read again
+    # for routes, and only they (dify: 4 of 303).
+    reanalyze = changes.paths | cascade
+    routed = {n.file_path for n in work.graph.iter_nodes() if n.kind in ROUTE_NODE_KINDS and n.file_path in cascade}
     log("Re-detecting entry points...")
     stage("entry_points")
-    work.graph = detect_entry_points(work.graph, repo_path, changed_files=changes.paths, frontend_root=frontend_root)
+    work.graph = detect_entry_points(work.graph, repo_path, changed_files=changes.paths | routed, frontend_root=frontend_root)
     log("Running scoped analysis stages...")
-    # Cascade files lost all their outgoing edges in _invalidate, so heritage and type edges must be rebuilt for
-    # them too, not only for changed files.
-    reanalyze = changes.paths | cascade
     stage("heritage")
     work.graph = analyze_heritage(work.graph, work.symbols, repo_path, changed_files=reanalyze)
     stage("types")
