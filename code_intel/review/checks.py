@@ -436,6 +436,24 @@ def build_context(base: Snapshot, head: Snapshot, diff: Diff) -> Context:
 # ---------------------------------------------------------------------------
 
 
+def _class_level_change(ctx: Context, cls: Node) -> bool:
+    """A changed line of *cls* lies outside all its members (an attribute, a base, a decorator): the class itself
+    changed, not only its methods. Checked on both sides, so a removed attribute counts too; blank and comment-only
+    lines (the gap before a new method) change nothing."""
+    sides = ((ctx.hix, ctx.head, ctx.added_by_file, cls), (ctx.bix, ctx.base, ctx.removed_by_file, ctx.bix.symbols.get(cls.id)))
+    for ix, snap, by_file, n in sides:
+        if n is None:
+            continue
+        a, b = span(n)
+        members = [span(m) for m in ix.by_file.get(n.file_path, []) if m is not n and a <= span(m)[0] and span(m)[1] <= b]
+        changed = by_file.get(n.file_path, set())
+        for ln in range(a, b + 1):
+            text = snap.line(n.file_path, ln).strip() if ln in changed else ""
+            if text and not text.startswith("#") and not any(ma <= ln <= mb for ma, mb in members):
+                return True
+    return False
+
+
 def changed_symbols(ctx: Context) -> list[ChangedSymbol]:
     out: list[ChangedSymbol] = []
     diff_files = ctx.diff.changed_paths()
@@ -453,8 +471,8 @@ def changed_symbols(ctx: Context) -> list[ChangedSymbol]:
 
     for sid in sorted(ctx.modified_ids):
         n = ctx.hix.symbols[sid]
-        if n.kind == NodeKind.CLASS:
-            continue  # a class "changes" whenever a method does; its methods are listed instead
+        if n.kind == NodeKind.CLASS and not _class_level_change(ctx, n):
+            continue  # only its members changed: they are listed instead
         out.append(summarize(n, ctx.hix, "modified", None))
     for sid in sorted(ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())):
         out.append(summarize(ctx.hix.symbols[sid], ctx.hix, "added", None))
