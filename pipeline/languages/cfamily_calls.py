@@ -85,19 +85,27 @@ def _is_macro(n: Node) -> bool:
 
 
 class _Includes:
-    """What a file sees: itself and each header it includes, directly or through other headers (the include edges)."""
+    """What a file sees: itself and each header it includes, directly or through other headers (the include edges). A
+    source file compiled only inside the file including it also sees what that file sees: a fragment, which another
+    file includes and whose functions are all `static`, so that nothing links to it (redis's ae.c includes
+    ae_epoll.c). An amalgamation's parts (lua's onelua.c includes lapi.c) define functions other files link to, so a
+    build compiles them on their own too, and they keep their own view."""
 
     def __init__(self, graph) -> None:
         files = {n.id: n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
         self._direct: dict[str, list[str]] = defaultdict(list)
+        self._includers: dict[str, list[str]] = defaultdict(list)
         for e in graph.get_edges(edge_type=EdgeType.IMPORTS):
             if e.source_id in files and e.target_id in files:
                 self._direct[files[e.source_id]].append(files[e.target_id])
+                self._includers[files[e.target_id]].append(files[e.source_id])
+        self._fragments = _fragments(graph, frozenset(self._includers))
         self._closures: dict[str, frozenset[str]] = {}
 
     def closure(self, path: str) -> frozenset[str]:
         if path not in self._closures:
-            seen, stack = {path}, [path]
+            starts = self._compiled_within(path)
+            seen, stack = set(starts), list(starts)
             while stack:
                 for header in self._direct.get(stack.pop(), ()):
                     if header not in seen:
@@ -105,6 +113,32 @@ class _Includes:
                         stack.append(header)
             self._closures[path] = frozenset(seen)
         return self._closures[path]
+
+    def _compiled_within(self, path: str) -> list[str]:
+        """``path``, and for a fragment the files it is compiled inside (up through an includer that is one too)."""
+        out, stack = [path], [path]
+        while stack:
+            current = stack.pop()
+            if current not in self._fragments:
+                continue
+            for includer in self._includers[current]:
+                if includer not in out:
+                    out.append(includer)
+                    stack.append(includer)
+        return out
+
+
+def _fragments(graph, included: frozenset[str]) -> frozenset[str]:
+    """The source files another file includes whose functions are all `static`. Only C's linkage is read: C++
+    functions and methods count as linked (fmt's os.cc, which fmt.cc and a test both include, is a library file)."""
+    linked: dict[str, list[bool]] = defaultdict(list)
+    for n in graph.iter_nodes():
+        if n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or n.file_path not in included or _is_macro(n):
+            continue
+        if PurePosixPath(n.file_path).suffix not in _HEADER_SUFFIXES:
+            meta = n.metadata or {}
+            linked[n.file_path].append(meta.get("language") != "c" or bool(meta.get("exported")))
+    return frozenset(path for path, flags in linked.items() if not any(flags))
 
 
 class Functions:

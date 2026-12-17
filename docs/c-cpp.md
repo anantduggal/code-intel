@@ -72,7 +72,12 @@ most builds set them up:
 
 C has one namespace for functions and macros, and a call names its callee, so a call resolves by name, as the
 preprocessor and then the linker would from the calling file. What the file sees comes first: the file itself and
-every header it includes, directly or through other headers (the L2 edges).
+every header it includes, directly or through other headers (the L2 edges). A source file that another one includes,
+and whose functions are all `static`, is compiled only inside that file, so it also sees what its includer sees:
+redis's `ae.c` includes `ae_epoll.c`, whose `panic()` is the macro of `redisassert.h`, which `ae.c` includes. An
+amalgamation's parts (lua's `onelua.c` includes every source file) define functions other files link to, so they are
+compiled on their own too and keep their own view. This is read for C only: an included C++ file (fmt's `os.cc`,
+which `fmt.cc` and a test include) has methods and functions other files link to, and keeps its own view.
 
 1. **A macro the file sees.** The preprocessor replaces the name before the compiler sees it, so a macro wins over a
    function of the same name: in a file including hiredis's `sdscompat.h` (`#define sdsfree hi_sdsfree`),
