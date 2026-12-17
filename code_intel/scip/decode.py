@@ -77,7 +77,8 @@ DEFINITION, IMPORT = 0x1, 0x2
 @dataclass
 class Occurrence:
     """One occurrence of a symbol in a document: its range (0-based lines and columns; a one-line range has
-    ``end_line == line``), the symbol, and its role bits (``DEFINITION``, ``IMPORT``, ...)."""
+    ``end_line == line``), the symbol, its role bits (``DEFINITION``, ``IMPORT``, ...) and, when the indexer gives
+    it, its enclosing range."""
 
     line: int  # 0-based
     col: int
@@ -119,7 +120,7 @@ class Document:
 @dataclass
 class ScipIndex:
     """A whole index: the indexer's name and version, the project root as the index gives it, the documents, and the
-    external symbols (symbols the documents use that are defined in other packages)."""
+    external symbols, as far as the indexer lists them."""
 
     tool: str = ""
     version: str = ""
@@ -209,8 +210,11 @@ def _document(buf: bytes) -> Document:
 def load_index(path: str | Path) -> ScipIndex:
     """Decode the SCIP file at ``path``, reading only the fields the classes above hold and skipping the rest.
 
-    Raises ValueError on a wire type SCIP does not use, an occurrence whose range is not 3 or 4 numbers, or a tool
-    name, version or project root that is not UTF-8; a file cut short inside a number raises IndexError."""
+    Raises ValueError on a wire type SCIP does not use, an occurrence whose range (required) or enclosing range
+    (optional) is not 3 or 4 numbers, or a tool name, version or project root that is not UTF-8; IndexError when the
+    data ends inside a varint. A file cut short inside a string or submessage is not detected: it decodes to a partial
+    index or fails with one of those errors. A field with an unexpected wire type can raise TypeError or
+    AttributeError."""
     data = Path(path).read_bytes()
     index = ScipIndex()
     for num, _wt, v in _fields(data):
