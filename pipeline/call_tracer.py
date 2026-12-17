@@ -27,6 +27,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
+from pipeline.py_declared_types import module_type_aliases
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -91,7 +92,7 @@ def trace_calls(
     class_method_index = _build_class_method_index(graph)
     name_to_nodes = _build_name_to_nodes_index(graph)
     module_import_names = _build_module_import_names(graph)
-    classes = _ClassResolver(graph, import_name_index, same_file_index, class_method_index)
+    classes = _ClassResolver(graph, import_name_index, same_file_index, class_method_index, repo_path)
 
     # Pass 1b: Extract raw calls from all files
     parser = Parser(PY_LANGUAGE)
@@ -888,7 +889,7 @@ def _collect_receiver_hints(
             if t == "assignment":
                 left = child.child_by_field_name("left")
                 ann = child.child_by_field_name("type")
-                right = child.child_by_field_name("right")
+                right = _unparenthesized(child.child_by_field_name("right"))  # ``x = (a if c else b)``
                 if left is not None and left.type == "identifier":
                     if ann is not None:
                         declared[text(left)] = ("annotation", text(ann))
@@ -999,15 +1000,15 @@ _TYPE_WRAPPERS = frozenset({"Optional", "Union", "ClassVar", "Final", "Type", "t
 _SELF_TYPES = frozenset({"Self", "typing.Self", "typing_extensions.Self", "t.Self"})
 
 
-def _split_top_level(text: str) -> list[str]:
-    """Split ``A, B[C, D], E`` at commas outside brackets."""
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split ``A, B[C, D], E`` at commas (or ``sep``) outside brackets."""
     parts, depth, cur = [], 0, []
     for ch in text:
         if ch in "[(":
             depth += 1
         elif ch in "])":
             depth -= 1
-        if ch == "," and depth == 0:
+        if ch == sep and depth == 0:
             parts.append("".join(cur).strip())
             cur = []
         else:
@@ -1044,6 +1045,28 @@ def _normalize_annotation(ann: str) -> str | None:
     if not ann or not all(part.isidentifier() for part in ann.split(".")):
         return None
     return ann
+
+
+_UNION_HEADS = frozenset({"Union", "Optional"})
+
+
+def _imported_name(imp: dict[str, Any], name: str) -> str | None:
+    """The name in the imported module that a ``py_imports`` entry binds to ``name`` here (``x as name``), or None."""
+    return next((n for n, alias in imp.get("names") or () if (alias or n) == name), None)
+
+
+def _union_members(ann: str, depth: int = 0) -> list[str]:
+    """The member type texts of a union, ``None`` left out: ``Union[A, B]``, ``Optional[A]``, ``A | B``, nested or
+    quoted. Any other type text is its own one member."""
+    ann = ann.strip().strip("'\"").strip()
+    m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.DOTALL)
+    if m is not None and m.group(1).rsplit(".", 1)[-1] in _UNION_HEADS:
+        parts = _split_top_level(m.group(2))
+    else:
+        parts = _split_top_level(ann, "|")
+    if (len(parts) == 1 and parts[0] == ann) or depth > 4:
+        return [] if ann == "None" else [ann]
+    return [x for p in parts for x in _union_members(p, depth + 1)]
 
 
 _ELEMENT_CONTAINERS = frozenset({
@@ -1135,16 +1158,92 @@ class _ClassResolver:
         import_name_index: dict[tuple[str, str], str],
         same_file_index: dict[tuple[str, str], str],
         class_method_index: dict[tuple[str, str], str],
+        repo_path: Path | None = None,
     ) -> None:
         self.graph = graph
         self.imports = import_name_index
         self.same_file = same_file_index
         self.methods = class_method_index
+        self.repo_path = repo_path  # module type aliases are read from source: None, none are expanded
         self._method_cache: dict[tuple[str, str], str | None] = {}
         self._attr_cache: dict[tuple[str, str], str | None] = {}
         self._attr_nesting = 0  # attr_type calls in progress (see _ATTR_NESTING)
+        self._type_cache: dict[tuple[str, str], frozenset[str]] = {}
+        self._alias_cache: dict[str, dict[str, str]] = {}
+        self._imports_by_file: dict[str, list[Edge]] | None = None
 
     def class_ref(self, ann: str, file_path: str) -> str | None:
+        """The one project class type text ``ann`` names in ``file_path``'s scope: a class, or a union's only
+        project class (``Union[str, Text]``, ``Optional[TextType]``); None for none or several."""
+        found = self.type_classes(ann, file_path)
+        return next(iter(found)) if len(found) == 1 else None
+
+    def type_classes(self, ann: str, file_path: str) -> frozenset[str]:
+        """Every project class a value of type ``ann`` may be: the class it names, or each union member's, a module
+        type alias expanded (``str`` and other classes outside the repository add none). Cached as a whole: a
+        member's answer cut short at the depth limit is never cached as its own."""
+        key = (ann, file_path)
+        if key not in self._type_cache:
+            self._type_cache[key] = self._type_classes(ann, file_path, 0)
+        return self._type_cache[key]
+
+    def _type_classes(self, ann: str, file_path: str, depth: int) -> frozenset[str]:
+        members = _union_members(ann)
+        if depth > 4:
+            return frozenset()
+        if len(members) != 1:
+            return frozenset(c for m in members for c in self._type_classes(m, file_path, depth + 1))
+        cls = self._named_class(members[0], file_path)
+        if cls is not None:
+            return frozenset({cls})
+        alias = self._type_alias(members[0], file_path)
+        return self._type_classes(alias[0], alias[1], depth + 1) if alias is not None else frozenset()
+
+    def _type_alias(self, name: str, file_path: str, depth: int = 0) -> tuple[str, str] | None:
+        """(type text, defining file) of the module type alias ``name`` in ``file_path``'s scope: defined there, or
+        imported from the module that defines it or re-exports it."""
+        if not name.isidentifier() or self.repo_path is None or depth > 3:
+            return None
+        text = self._file_aliases(file_path).get(name)
+        if text is not None:
+            return text, file_path
+        origin = self._imported_from(file_path, name)
+        return self._type_alias(origin[1], origin[0], depth + 1) if origin is not None else None
+
+    def _file_aliases(self, file_path: str) -> dict[str, str]:
+        if file_path not in self._alias_cache:
+            try:
+                source = (self.repo_path / file_path).read_bytes() if self.repo_path is not None else b""
+            except OSError:  # an alias in an unreadable module stays unknown, as an unresolved import does
+                logger.debug("type aliases: cannot read %s", file_path, exc_info=True)
+                source = b""
+            tree = cached_parse(Parser(PY_LANGUAGE), source) if b"Union" in source or b"|" in source else None
+            self._alias_cache[file_path] = module_type_aliases(tree.root_node) if tree is not None else {}
+        return self._alias_cache[file_path]
+
+    def _imported_from(self, file_path: str, name: str) -> tuple[str, str] | None:
+        """(module file, name there) of ``from m import x`` binding ``name`` in ``file_path``, else None."""
+        node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
+        imports = ((node.metadata or {}).get("py_imports") if node is not None else None) or ()
+        for imp, original in ((imp, _imported_name(imp, name)) for imp in imports):
+            module = self._import_target(file_path, imp.get("module_path")) if original is not None else None
+            if module is not None and original is not None:
+                return module, original
+        return None
+
+    def _import_target(self, file_path: str, module_path: str | None) -> str | None:
+        """The repository file an import of ``module_path`` in ``file_path`` resolved to (its module File edge)."""
+        if self._imports_by_file is None:
+            self._imports_by_file = {}
+            for edge in self.graph.get_edges(edge_type=EdgeType.IMPORTS):
+                self._imports_by_file.setdefault(edge.source_id.rsplit(":", 2)[0], []).append(edge)
+        for edge in self._imports_by_file.get(file_path, ()):
+            if (edge.metadata or {}).get("import_path") == module_path and edge.target_id.endswith(f":{NodeKind.FILE}"):
+                return edge.target_id.rsplit(":", 2)[0]
+        return None
+
+    def _named_class(self, ann: str, file_path: str) -> str | None:
+        """The class one (non-union) type text names: ``C``, ``mod.C``, ``Optional[C]``, ``C[X]``."""
         name = _normalize_annotation(ann)
         if name is None:
             return None
@@ -1187,6 +1286,8 @@ class _ClassResolver:
             how, text = "attr_of", f"{text}|{_pack(('name', 'self'))}"
         if how in _CHAIN_HOWS:
             return self._chain_class(how, text, file_path, ctx_class, scope, depth)
+        if how == "not_instance":
+            return self._remaining_class(text, file_path, ctx_class, scope, depth)
         if how == "one_of":
             found = {self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in text.split(_SEP)}
             return found.pop() if len(found) == 1 else None
@@ -1206,6 +1307,37 @@ class _ClassResolver:
                 return owner
             return self.class_ref(item, fn.file_path)
         return None
+
+    def _remaining_class(
+        self, text: str, file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """``not_instance`` ``C1,C2|<receiver>``: the one class the receiver may be that is none of the Ci (nor a
+        subclass of one): of its declared type's classes (``type_classes``), else of the class its hint names."""
+        excluded, packed = text.split("|", 1)
+        gone = [c for c in (self.class_ref(x, file_path) for x in excluded.split(",")) if c is not None]
+        left = {c for c in self._hint_classes(_unpack(packed), file_path, ctx_class, scope, depth)
+                if not any(self._is_subclass(c, g) for g in gone)}
+        return left.pop() if len(left) == 1 else None
+
+    def _hint_classes(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> frozenset[str]:
+        """Every class a hinted value may be: its declared type's (``type_classes``), else the one its hint names."""
+        ann, where = self._declared_text(hint, file_path, ctx_class, scope, depth + 1)
+        declared = self.type_classes(ann, where) if ann else frozenset()
+        found = self.from_hint(hint, file_path, ctx_class, scope, depth + 1) if not declared else None
+        return declared or (frozenset({found}) if found is not None else frozenset())
+
+    def _is_subclass(self, class_id: str, base_id: str) -> bool:
+        order, i = [class_id], 0
+        while i < len(order) and i < 32:
+            if order[i] == base_id:
+                return True
+            order.extend(b for b in self._bases(order[i]) if b not in order)
+            i += 1
+        return False
 
     def _chain_class(
         self, how: str, text: str, file_path: str, ctx_class: str | None,
@@ -1650,23 +1782,44 @@ def _except_guard(clause: Any, child: Any, expr: bytes) -> tuple[str, str] | Non
 
 
 def _branch_guard(stmt: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
-    """``if``/``elif isinstance(expr, C):``: expr is a C in the body, unless the body rebinds it."""
+    """``if``/``elif isinstance(expr, C):``: expr is a C in the body, unless the body rebinds it. In a later
+    ``elif`` or the ``else``, expr is none of the classes the conditions before it tested (``_without``)."""
     body = stmt.child_by_field_name("consequence")
-    if body is None or not _same_node(child, body):
-        return None
-    cls = _isinstance_class(stmt.child_by_field_name("condition"), expr)
-    if cls is None:
-        return None
-    return _NO_TYPE if _rebinds(body, expr) else ("annotation", cls)
+    if body is not None and _same_node(child, body):
+        cls = _isinstance_class(stmt.child_by_field_name("condition"), expr)
+        return None if cls is None else _NO_TYPE if _rebinds(body, expr) else ("annotation", cls)
+    if stmt.type == "if_statement" and child.type in ("elif_clause", "else_clause"):
+        return _alternative_guard(stmt, child, expr)
+    return None
+
+
+def _alternative_guard(stmt: Any, clause: Any, expr: bytes) -> tuple[str, str] | None:
+    """In an ``elif``/``else`` clause, expr is none of the classes the conditions before it tested."""
+    excluded = [c for c in (_isinstance_class(cond, expr) for cond in _conditions_before(stmt, clause)) if c is not None]
+    return None if not excluded else _NO_TYPE if _rebinds(clause, expr) else _without(excluded)
+
+
+def _conditions_before(stmt: Any, clause: Any) -> list[Any]:
+    """The conditions an ``if`` statement tests, and found false, before it runs its ``elif``/``else`` ``clause``."""
+    tested = [stmt.child_by_field_name("condition")]
+    for alternative in stmt.children_by_field_name("alternative"):
+        if _same_node(alternative, clause):
+            break
+        tested.append(alternative.child_by_field_name("condition"))
+    return tested
+
+
+def _without(classes: list[str]) -> tuple[str, str]:
+    """A guard that rules ``classes`` out: ``_narrowed_call`` adds the receiver (``not_instance``)."""
+    return ("not_instance", ",".join(classes))
 
 
 def _ternary_guard(cond: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
-    """``a if isinstance(expr, C) else b``: expr is a C in ``a``."""
+    """``a if isinstance(expr, C) else b``: expr is a C in ``a``, and not a C in ``b``."""
     parts = cond.named_children
-    if len(parts) != 3 or not _same_node(child, parts[0]):
-        return None
-    cls = _isinstance_class(parts[1], expr)
-    return ("annotation", cls) if cls is not None else None
+    side = 0 if len(parts) == 3 and _same_node(child, parts[0]) else 2 if len(parts) == 3 and _same_node(child, parts[2]) else None
+    cls = _isinstance_class(parts[1], expr) if side is not None else None
+    return None if cls is None else ("annotation", cls) if side == 0 else _without([cls])
 
 
 def _and_guard(op: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
@@ -1848,8 +2001,12 @@ def _narrowed_call(
     func_node: Any, obj: Any, method_name: str, call_line: int, arg_count: int,
     source_node_id: str, file_path: str, enclosing_class_id: str | None,
 ) -> RawCall | None:
-    """``x.m()`` / ``a.b.m()`` where a guard around the call names the receiver's class (``_guard_binding``)."""
+    """``x.m()`` / ``a.b.m()`` where a guard around the call names the receiver's class or rules classes out
+    (``_guard_binding``)."""
     hint = _guard_binding(func_node, obj.text) if obj.type in ("identifier", "attribute") else None
+    if hint is not None and hint[0] == "not_instance":
+        base = _receiver_expr_hint(obj)
+        hint = ("not_instance", f"{hint[1]}|{_pack(base)}") if base is not None else None
     if hint is None:
         return None
     receiver = obj.text.decode("utf-8", errors="replace") if obj.type == "identifier" else "<expr>"
