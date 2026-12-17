@@ -60,7 +60,7 @@ and the visible caller evidence.
 ## Measure plans against real patches
 
 From the source tree, supply one JSON object per line as described in
-[the scorer](../eval/contextpack/plans.py). Keep the patch-derived labels
+[the scorer](https://github.com/anantduggal/code-intel/blob/main/eval/contextpack/plans.py). Keep the patch-derived labels
 separate from the inputs. Each graph must match the task's base commit.
 
 ```sh
