@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -49,6 +50,18 @@ def _git_sha(path: Path) -> str:
 
 def _code_intel() -> list[str]:
     return [PY, "-m", "code_intel.cli"]
+
+
+def _machine() -> str:
+    """Where the wall times come from: the OS, the architecture and the cores this process may use (a job's slot can
+    have fewer than its host)."""
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    return f"{platform.system()} {platform.machine()}, {cores} cores"
+
+
+def _on(meta: dict) -> str:
+    """" on <machine>" for a result that names its machine; results saved before they did name none."""
+    return f" on {meta['machine']}" if meta.get("machine") else ""
 
 
 def measure(name: str, src: Path, work: Path, label_set: str | None, jedi: bool) -> dict:
@@ -152,7 +165,7 @@ def render_readme_table(results: list[dict], meta: dict) -> str:
     # README-relative link stays outside it.
     return (
         "<!-- --8<-- [start:numbers] -->\n" + "\n".join(rows) + "\n<!-- --8<-- [end:numbers] -->\n\n"
-        f"Measured by `python eval/doc_numbers.py` at code-intel `{meta['code_intel']}`; commands and details in "
+        f"Measured by `python eval/doc_numbers.py` at code-intel `{meta['code_intel']}`{_on(meta)}; commands and details in "
         "[docs/benchmarks.md](docs/benchmarks.md)."
     )
 
@@ -183,7 +196,8 @@ def render_benchmarks(results: list[dict], meta: dict) -> str:
         "|---|---:|---:|---:|",
         *[f"| {r['subject']} | {r['build_s']} s | {r['nodes']:,} | {r['edges']:,} |" for r in results],
         "",
-        f"Command: `{results[0]['commands']['build']}`. One run on a shared machine; treat it as a rough size, not a benchmark.",
+        f"Command: `{results[0]['commands']['build']}`. One run{_on(meta) or ' on a shared machine'}, shared with other jobs; "
+        "treat it as a rough size, not a benchmark.",
         "",
     ]
     if any("calls" in r for r in results):
@@ -297,7 +311,7 @@ def main() -> None:
         if args.self_repo:
             # the label sheet for code-intel is pinned to its d5d1d2c tree, not the working tree: no label score here
             results.append(measure("code-intel", Path(args.self_repo).resolve(), work, None, not args.no_jedi))
-        meta = {"code_intel": _git_sha(ROOT)}
+        meta = {"code_intel": _git_sha(ROOT), "machine": _machine()}
     if args.json:
         print(json.dumps({"meta": meta, "results": results}, indent=2))
     if args.write:
