@@ -387,12 +387,18 @@ def test_check_tasks_catches_bad_evidence(tmp_path):
 
 def test_mcp_server_never_imports_the_subject_repos_packages(tmp_path):
     """B/C start the server in the subject checkout. full1: on the code-intel subject `python -m` imported the
-    subject's own (old) code_intel/ and every B/C run there had no server."""
+    subject's own (old) code_intel/ and every B/C run there had no server.
+
+    The server comes from the tree under test, an absolute path first on PYTHONPATH, as an installed code-intel would
+    be. Otherwise the result depends on the test's environment: a venv without code-intel installed finds no server,
+    one whose code-intel is another checkout tests that checkout, and a relative entry such as "." resolves in the
+    subject checkout and imports the subject's package even with -P."""
     (tmp_path / "code_intel").mkdir()
     (tmp_path / "code_intel" / "__init__.py").write_text('raise SystemExit("shadowed by the subject repo")\n')
     args = run.mcp_config("B", sys.executable, Path("/x/graph.db"))["mcpServers"]["codeintel"]["args"]
     assert args[:3] == ["-P", "-m", "code_intel.mcp.server"]
-    r = subprocess.run([sys.executable, *args[:3], "--help"], cwd=tmp_path, capture_output=True, text=True)
+    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), *filter(None, [os.environ.get("PYTHONPATH")])])}
+    r = subprocess.run([sys.executable, *args[:3], "--help"], cwd=tmp_path, capture_output=True, text=True, env=env)
     assert r.returncode == 0 and "Usage" in r.stdout, r.stderr[-300:]
 
 
