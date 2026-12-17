@@ -4,7 +4,9 @@ path."""
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -475,6 +477,37 @@ def test_an_attribute_only_macro_call_is_blanked(graph) -> None:
 def test_specifier_macros_before_a_return_type_become_their_specifiers(graph) -> None:
     # `SHOP_CONSTEXPR SHOP_EXPORT Store make_store()`: `constexpr` and spaces, so the name is right
     assert _node(graph, "src/api.hpp:shop::make_store:Function").start_line == _line("src/api.hpp", "make_store")
+
+
+# One repository's storage-class macro defined three ways, as Lua's `LUAI_FUNC` is: `static` for the one-file build,
+# a hidden-visibility `extern` for GCC, `extern` otherwise. Rewritten in a fresh process under the hash seed it is run with.
+_REWRITE_IN_A_FRESH_PROCESS = """
+import sys
+from pipeline.languages.cfamily_macros import macro_rewriter
+headers = [b"#define LIB_FUNC static\\n", b'#define LIB_FUNC __attribute__((visibility("hidden"))) extern\\n',
+           b"#define LIB_FUNC extern\\n"]
+sys.stdout.write(macro_rewriter(headers)(b"LIB_FUNC int f(void) { return 0; }").decode())
+"""
+
+
+def test_a_specifier_macro_defined_several_ways_reads_the_same_in_every_process() -> None:
+    """Only the specifiers that fit in the macro name's width are written back, so with `static` and `extern` both
+    defined, which one is kept depends on the order the definitions are read in. That order must not be a set's, which
+    Python randomizes per process: the same repository would build a function as `static` in one run and exported
+    in the next."""
+    runs = {
+        seed: subprocess.run(
+            [sys.executable, "-c", _REWRITE_IN_A_FRESH_PROCESS],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("0", "1", "2", "3", "4", "5")
+    }
+    assert len(set(runs.values())) == 1, runs
+    assert runs["0"].startswith(("static   int f", "extern   int f"))
 
 
 def test_text_namespaces_survive_what_the_grammar_cannot_read() -> None:
