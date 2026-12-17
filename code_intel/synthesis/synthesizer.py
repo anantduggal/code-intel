@@ -46,22 +46,6 @@ DEFAULT_MODEL = "claude-sonnet-4-6"
 # Token budget threshold -- if input exceeds this, context is prioritized.
 TOKEN_BUDGET = 100_000
 
-# Refinement prompt for large features (draft-then-refine).
-_REFINE_PROMPT = """\
-You previously generated a draft feature document. Please refine it:
-
-1. Ensure the architecture section fully describes the data flow between components.
-2. Verify all key files from the code context are represented in the key_files section.
-3. Strengthen design_decisions with concrete tradeoffs where possible.
-4. Keep the same JSON schema.
-
-Previous draft:
-{draft_json}
-
-Original context:
-{context_text}
-"""
-
 
 @dataclass
 class SynthesisResult:
