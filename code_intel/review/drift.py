@@ -222,11 +222,27 @@ def _body_practices(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[Pr
     return [(p, getattr(n, "lineno", fn.lineno)) for n in nodes if id(n) not in owned for p in _stmt_practices(n)]
 
 
+def local_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The function's parameters and the names its own body assigns (``self`` and ``cls`` aside)."""
+    a = fn.args
+    params = [*a.posonlyargs, *a.args, *a.kwonlyargs, *([a.vararg] if a.vararg else []), *([a.kwarg] if a.kwarg else [])]
+    stored = {n.id for n in own_nodes(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    return ({p.arg for p in params} | stored) - {"self", "cls"}
+
+
+def _on_a_local(p: Practice, local: set[str]) -> bool:
+    """A call on a local object (``fh.write(...)``, a parameter's method): its name says nothing about the repository."""
+    return p.family == "calls" and "." in p.key and p.key[len("call:") :].split(".", 1)[0] in local
+
+
 def practices(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, tuple[Practice, int]]:
-    """Every practice of one function (key -> the practice and the first line that shows it)."""
+    """Every practice of one function (key -> the practice and the first line that shows it); a call on a local object
+    is none (its receiver's name is the function's own choice)."""
+    local = local_names(fn)
     found: dict[str, tuple[Practice, int]] = {}
     for p, line in _header_practices(fn) + _body_practices(fn):
-        found.setdefault(p.key, (p, line))
+        if not _on_a_local(p, local):
+            found.setdefault(p.key, (p, line))
     return found
 
 

@@ -16,6 +16,7 @@ from code_intel.review.engine import review
 
 PYPROJECT = '[project]\nname = "svc"\nversion = "0.1"\n'
 
+
 DB = """\
 class DatabaseError(Exception):
     pass
@@ -311,3 +312,22 @@ def test_a_self_call_the_class_does_not_have_is_no_practice(git_repo):
     repo.commit("registry")
     _append(repo, "reg/core.py", "\n\nclass Direct2:\n    @setup\n    def add_d(self, f):\n        return f\n")
     assert _drift(repo) == []  # Direct2 has no record(): the siblings' self.record(...) step is not its practice
+
+
+def test_a_call_on_a_local_object_is_no_practice(git_repo):
+    repo = git_repo("writers")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("w/__init__.py", "")
+    body = "\n\nclass {n}(Base):\n    def save(self, rows, dest):\n        fh = open(dest, 'w')\n        fh.write(str(rows))\n"
+    repo.write(
+        "w/writers.py",
+        "class Base:\n    def save(self, rows, dest):\n        raise NotImplementedError\n"
+        + "".join(body.format(n=n) for n in ("A", "B", "C")),
+    )
+    repo.commit("writers")
+    _append(
+        repo,
+        "w/writers.py",
+        "\n\nclass D(Base):\n    def save(self, rows, dest):\n        out = open(dest, 'w')\n        out.write(str(rows))\n",
+    )
+    assert _drift(repo) == []  # fh.write vs out.write: the receiver is each function's own local name
