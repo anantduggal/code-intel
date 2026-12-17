@@ -240,6 +240,40 @@ def register_advanced_tools(
         mcp.add_tool(overview, name="overview")  # type: ignore[attr-defined]
         registered.append("overview")
 
+    if "changes" in names:
+        from code_intel.advanced.changes import DEFAULT_MAX_COMMITS, DEFAULT_SINCE, format_changes
+        from code_intel.advanced.changes import changes as run_changes
+
+        async def changes(
+            target: str = "",
+            since: str = DEFAULT_SINCE,
+            max_commits: int = DEFAULT_MAX_COMMITS,
+            token_budget: int = DEFAULT_TOKEN_BUDGET,
+        ) -> str:
+            """What changed in and around this code lately? The commits and changed symbols since a date or a ref.
+
+            For a symbol, the commits that changed its current lines and the callers and callees that changed too
+            (a regression next door is the usual suspect); for a file or folder, its commits and the symbols they
+            changed, ranked by lines. PR and issue numbers come from the commit messages. Read from local git.
+
+            Args:
+                target: A symbol ("checkout", "Cart.total", "path/file.py:name"), a file, a folder, or "" for the
+                    whole repository.
+                since: Where the window starts: a ref ("v2.1.0", "main~20", a sha) or a date ("30 days ago",
+                    "2026-11-01"; the last commit before it). Default "30 days ago".
+                max_commits: Most commits listed (default 8); mechanical ones (formatters, typing passes) are folded.
+                token_budget: Answer size cap in tokens (default 1500).
+
+            Related: why (a symbol's whole history) | tests_for (the tests to run for a diff) | impact (what depends on it)
+            """
+            if not repo_path:
+                return staleness_header + "changes: needs the repository root (the server's --repo)"
+            result = run_changes(adapter, target, since, repo=repo_path, max_commits=max_commits)
+            return staleness_header + format_changes(result, token_budget=token_budget, max_commits=max_commits)
+
+        mcp.add_tool(changes, name="changes")  # type: ignore[attr-defined]
+        registered.append("changes")
+
     if registered:
         logger.info("Advanced tools served: %s", ", ".join(registered))
     return registered

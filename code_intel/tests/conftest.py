@@ -66,9 +66,12 @@ class GitRepo:
         (self.path / dst).parent.mkdir(parents=True, exist_ok=True)
         self.git("mv", src, dst)
 
-    def commit(self, message: str) -> str:
+    def commit(self, message: str, date: str | None = None) -> str:
+        """Commit every change; ``date`` (ISO 8601) sets the author and committer dates, for history tests."""
         self.git("add", "-A")
-        self.git("commit", "-q", "--allow-empty", "-m", message)
+        dated = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date} if date else {}
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", message], cwd=self.path, check=True,
+                       capture_output=True, env={**os.environ, **dated})
         return self.head()
 
     def head(self) -> str:
