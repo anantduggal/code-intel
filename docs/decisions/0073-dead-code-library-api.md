@@ -33,8 +33,10 @@ scripts make it an application, which is what Django's git-history oracle needs)
    and the public names a public package's `__init__` imports.
 3. **A module the repository's own launchers run is a program, not API.** A tracked shell script, Makefile,
    Dockerfile, Procfile, justfile or YAML file whose command runs a script makes that module an entry point. Only
-   the script a runner starts counts: the first `.py` argument of `python` (before any `-m` or `-c`), `torchrun`,
-   `deepspeed` or `accelerate launch`, with continuation lines joined and comments dropped. Matching errs toward
+   the script a runner starts counts: the first argument of `python`, `torchrun`, `deepspeed` or `accelerate launch`
+   that is neither an option nor an option's plain value (`8` in `--nproc_per_node 8`), when it is a `.py` path,
+   with continuation lines joined and comments dropped. A later `.py` argument is the script's own, and `-m` / `-c`,
+   apart or attached (`-mpytest`), run no script file. Matching errs toward
    keeping API status:
    - a path a command only mentions is not a launch: a linter's argument, a coverage setting, a `COPY` line;
    - `python -m pkg.mod` is not a launch: it is how a library module with a `__main__` block runs, and a dotted name

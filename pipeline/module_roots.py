@@ -10,6 +10,8 @@ A name is such a root only when all of these hold, so a doubtful case keeps its 
 - the top-level name of each of those modules is no repository module's, matched as inclusively as
   pipeline/py_imports.py matches modules (``src/shop/cart.py`` claims ``src``, ``shop`` and ``cart``), and is no
   name the repository's packaging declares (pipeline/package_names.py: ``package_dir={"shop": "src"}``);
+- the repository's root is not itself a package: one whose root holds ``__init__.py`` is imported by a name its
+  paths cannot tell (its directory may be checked out as ``toolkit-main``), so no root counts as outside there;
 - the file never binds the name another way: every identifier with that text outside import statements is a load
   (no assignment, parameter, ``def``, loop target, ``global`` or ``from`` import).
 """
@@ -28,28 +30,39 @@ from pipeline.py_imports import module_keys
 _IMPORTS = ("import_statement", "import_from_statement", "future_import_statement")
 
 
+#: In repo_tops: every top-level name may be the repository's (its root is a package), so none is outside.
+ANY_NAME = "*"
+
+
 def repo_tops(file_paths: Iterable[str], repo_path: Path | None = None) -> frozenset[str]:
     """Every top-level name a repository module can be imported by: from its path, and (given *repo_path*) from the
-    repository's packaging metadata and its root directory's name when the root is a package."""
+    repository's packaging metadata. Holds ANY_NAME when the root is a package."""
     paths = [p for p in file_paths if p.endswith((".py", ".pyi"))]
     tops = {key.split(".", 1)[0] for path in paths for key in module_keys(path)}
+    if "__init__.py" in paths or "__init__.pyi" in paths:
+        tops.add(ANY_NAME)
     return frozenset(tops | (declared_import_names(repo_path, paths) if repo_path is not None else frozenset()))
 
 
 def foreign_roots(tree: Any, tops: frozenset[str], loads: Mapping[str, int]) -> frozenset[str]:
     """The names of the parsed file *tree* that stand only for outside modules. *loads*: how many times the file
     reads each name as a value or as an attribute's object."""
+    names = set() if ANY_NAME in tops else _imported_only_from_outside(tree, tops)
+    if not names:
+        return frozenset()
+    seen = _identifier_counts(tree, names)
+    return frozenset(name for name in names if seen[name] == loads.get(name, 0))
+
+
+def _imported_only_from_outside(tree: Any, tops: frozenset[str]) -> set[str]:
+    """Names every import statement of the file binds by a plain ``import`` of a module outside the repository."""
     external: dict[str, bool] = {}
     for stmt in _import_statements(tree):
         plain = stmt.type == "import_statement"
         for bound, module in _bound_names(stmt):
             outside = plain and module.split(".", 1)[0] not in tops
             external[bound] = external.get(bound, True) and outside
-    names = {name for name, outside in external.items() if outside}
-    if not names:
-        return frozenset()
-    seen = _identifier_counts(tree, names)
-    return frozenset(name for name in names if seen[name] == loads.get(name, 0))
+    return {name for name, outside in external.items() if outside}
 
 
 def _bound_names(stmt: Any) -> Iterator[tuple[str, str]]:

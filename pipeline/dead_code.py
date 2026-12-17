@@ -31,6 +31,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
+from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.unused_imports import mark_dead_imports
 
@@ -1513,27 +1514,15 @@ def _library_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
 
 
 def _public_api_setting(repo_path: Path) -> bool | str:
-    setting = _pyproject(repo_path).get("tool", {}).get("code-intel", {}).get("dead-code", {}).get("public-api", "auto")
+    setting = table(pyproject(repo_path), "tool", "code-intel", "dead-code").get("public-api", "auto")
     return setting if isinstance(setting, bool) else "auto"
-
-
-def _pyproject(project_dir: Path) -> dict:
-    path = project_dir / "pyproject.toml"
-    if not path.is_file():
-        return {}
-    try:
-        import tomllib
-
-        return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
 
 
 def _is_library(project_dir: Path) -> bool:
     """A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg) and declares no console or
     GUI scripts in any of them."""
-    data = _pyproject(project_dir)
-    project, poetry = data.get("project", {}), data.get("tool", {}).get("poetry", {})
+    data = pyproject(project_dir)
+    project, poetry = table(data, "project"), table(data, "tool", "poetry")
     packaged = bool(project or poetry) or (project_dir / "setup.py").is_file() or (project_dir / "setup.cfg").is_file()
     if not packaged or project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
         return False
@@ -1543,14 +1532,8 @@ def _is_library(project_dir: Path) -> bool:
 def _setup_declares_scripts(project_dir: Path) -> bool:
     # setup.py too: Django declared django-admin there until 2019, then in setup.cfg; checking only setup.cfg
     # made the same project a library at some commits and an app at others (git-history oracle, 3 Django parents)
-    for name in ("setup.cfg", "setup.py"):
-        try:
-            text = (project_dir / name).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if "console_scripts" in text or "gui_scripts" in text:
-            return True
-    return False
+    texts = (read_small(project_dir / name) for name in ("setup.cfg", "setup.py"))
+    return any("console_scripts" in text or "gui_scripts" in text for text in texts)
 
 
 _VENDORED_DIRS = frozenset({"vendor", "vendored", "third_party", "thirdparty", "site-packages"})

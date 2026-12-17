@@ -170,11 +170,20 @@ def test_a_module_the_repository_launches_is_a_program_not_api(tmp_path: Path) -
         "Dockerfile": 'CMD ["python", "-u", "src/vision/src/vision/serve.py"]\n',
         # a one-part path names only a module beside its launcher
         "scripts/demo.sh": "python core.py\n",
+        # options with values written apart; the script's own arguments after it are not launches
+        "src/vision/src/vision/score.py": TRAIN,
+        "src/vision/src/vision/data.py": TRAIN,
+        "run_scripts/eval.sh": (
+            "accelerate launch --num_processes 2 --mixed_precision bf16 src/vision/src/vision/score.py"
+            " --data src/vision/src/vision/data.py\n"
+        ),
     }
     graph = build_python_graph(tmp_path, files)
     assert dead_status(graph, "src/vision/src/vision/train.py:reward:Function") == "dead"
     assert dead_status(graph, "src/vision/src/vision/serve.py:reward:Function") == "dead"
+    assert dead_status(graph, "src/vision/src/vision/score.py:reward:Function") == "dead"
     assert dead_status(graph, "src/vision/src/vision/evaluate.py:reward:Function") == "alive"
+    assert dead_status(graph, "src/vision/src/vision/data.py:reward:Function") == "alive"
     assert dead_status(graph, "src/vision/src/vision/core.py:make_order:Function") == "alive"
 
 
@@ -188,7 +197,14 @@ def test_a_path_a_launcher_only_mentions_is_not_a_launch(tmp_path: Path) -> None
         "shop/plots.py": "def plot_curve():\n    return 1\n",
         "shop/http/__init__.py": "",
         "shop/http/server.py": "def make_server():\n    return 1\n",
-        "Makefile": "lint:\n\truff check shop/core.py\ndocs:\n\tcd docs && python -m http.server 8000\n",
+        "Makefile": (
+            "lint:\n\truff check shop/core.py\ndocs:\n\tcd docs && python -m http.server 8000\n"
+            "test:\n\tpython -mpytest --doctest-modules shop/core.py\n"
+        ),
+        "shop/data/__init__.py": "",
+        "shop/data/loader.py": "def load_split():\n    return 1\n",
+        # the script is a variable: a path among its own arguments is not what runs
+        "scripts/train.sh": "torchrun --nproc_per_node 8 $SCRIPT --dataset_script shop/data/loader.py\n",
         "codecov.yml": 'ignore:\n  - "shop/plots.py"\n',
         "Dockerfile": "COPY shop/core.py /app/shop/core.py\n",
         "scripts/old.sh": "# python shop/plots.py\nuv run ruff format shop/plots.py\n",
@@ -197,6 +213,7 @@ def test_a_path_a_launcher_only_mentions_is_not_a_launch(tmp_path: Path) -> None
     assert dead_status(graph, "shop/core.py:make_order:Function") == "alive"
     assert dead_status(graph, "shop/plots.py:plot_curve:Function") == "alive"
     assert dead_status(graph, "shop/http/server.py:make_server:Function") == "alive"
+    assert dead_status(graph, "shop/data/loader.py:load_split:Function") == "alive"
 
 
 def test_a_vendored_or_private_subproject_is_not_api(tmp_path: Path) -> None:
