@@ -148,7 +148,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if (with_skills or time_budget is not None) and not plain and not no_model:
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
-                     max_issues=max_issues, draws=routed.draws if routed else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
+                     max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
                      checks=routed.checks if routed else "")
     if routed is None or _admit(report, answer, routed, started):
         checking = time.perf_counter()
@@ -222,7 +222,8 @@ def _admit(report: Report, answer: Answer, routed: Plan, started: float) -> bool
     from code_intel.review.crosscheck import Checked
     from code_intel.review.router import admit_checker, loaded
 
-    run = admit_checker(routed, elapsed_s=time.perf_counter() - started, findings=len(answer.issues))
+    # Untimed --skills loads checklists only. Keep the requested checker and draws.
+    run = routed.budget.seconds is None or admit_checker(routed, elapsed_s=time.perf_counter() - started, findings=len(answer.issues))
     report.stats.setdefault("plan", {}).update(routed.to_dict(), loaded=loaded(routed))
     if not run and answer.issues:
         reason = next(step.why for step in routed.steps if step.part == "checker")

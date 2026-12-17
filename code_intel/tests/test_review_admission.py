@@ -10,15 +10,15 @@ from code_intel.review import router
 from code_intel.review.model import ChangedSymbol, Report
 
 
-def _plan(monkeypatch, *, elapsed=0.0, seconds=60.0, high_risk=False):
+def _plan(monkeypatch, *, elapsed=0.0, seconds=60.0, dollars=None, high_risk=False):
     report = Report("base", "head", "a", "b")
     report.stats["elapsed_s"] = elapsed
     report.context = SimpleNamespace(added_by_file={"prices.py": {2}}, removed_by_file={})
     if high_risk:
         report.changed = [ChangedSymbol("price", "price", "function", "prices.py", 1, "modified", public=True, callers_outside_diff=2)]
     monkeypatch.setattr(router, "candidates", lambda _: [])
-    cost = router.CostModel(latency_s=0, in_tokens_per_s=750, out_tokens=600, out_tokens_per_s=60, checker_s=25)
-    return router.plan(report, 0, budget=router.Budget(seconds=seconds), cost=cost)
+    cost = router.CostModel(latency_s=0, in_tokens_per_s=750, out_tokens=600, out_tokens_per_s=60, checker_s=25, price=(1, 10))
+    return router.plan(report, 0, budget=router.Budget(seconds=seconds, dollars=dollars), cost=cost)
 
 
 def test_graph_time_counts_and_a_free_parallel_draw_cannot_save_wall(monkeypatch):
@@ -26,6 +26,13 @@ def test_graph_time_counts_and_a_free_parallel_draw_cannot_save_wall(monkeypatch
     plan = _plan(monkeypatch, elapsed=16)
     assert plan.runs("review") and plan.runs("draw-2")
     assert not plan.runs("checker")
+
+
+def test_overspent_time_still_honors_the_dollar_budget(monkeypatch):
+    plan = _plan(monkeypatch, high_risk=True, elapsed=61, dollars=0.02)
+    assert plan.runs("review") and plan.runs("checker")
+    assert plan.notes and not plan.runs("draw-2")
+    assert plan.to_dict()["est"]["dollars"] <= 0.02
 
 
 def test_actual_model_latency_displaces_only_the_unstarted_checker(monkeypatch):
@@ -60,7 +67,8 @@ def test_invalid_time_cannot_disable_the_budget(monkeypatch, seconds):
         _plan(monkeypatch, seconds=seconds)
 
 
-def test_cli_one_timed_draw_and_no_empty_checker(git_repo, monkeypatch, tmp_path):
+@pytest.mark.parametrize(("extra", "draws"), [([], 1), (["--draws", "3"], 3)])
+def test_cli_timed_draws_and_no_empty_checker(git_repo, monkeypatch, tmp_path, extra, draws):
     import json
 
     from click.testing import CliRunner
@@ -77,11 +85,13 @@ def test_cli_one_timed_draw_and_no_empty_checker(git_repo, monkeypatch, tmp_path
     monkeypatch.setattr(backend, "pick", lambda _: ("fake", lambda prompt, _: prompts.append(prompt) or '{"issues": []}'))
     monkeypatch.setattr(backend, "checker", lambda _: pytest.fail("no findings to check"))
     out = tmp_path / "answer.json"
-    result = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--time-budget", "120", "--out", str(out)])
+    result = CliRunner().invoke(
+        cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--time-budget", "120", "--out", str(out), *extra]
+    )
     assert result.exit_code == 0, result.output
     stats = json.loads(out.read_text())["stats"]
     plan = stats["plan"]
-    assert plan["draws"] == len(prompts) == 1
+    assert plan["draws"] == len(prompts) == draws
     assert not plan["checker"] and plan["budget"]["seconds"] == 120
     assert plan["elapsed_before_plan_s"] > 0
     assert {"model_s", "prompt_s", "ground_s"} <= stats["timings"].keys()
