@@ -1,0 +1,156 @@
+"""Public, two-commit examples of async contracts in the default graph review."""
+
+from __future__ import annotations
+
+import pytest
+
+from code_intel.review.engine import review
+from code_intel.review.pack import pack_context
+
+_SYNC = "def price():\n    return 12\n"
+_ASYNC = "async " + _SYNC
+_IMPORT = "from shop.catalog import price\n"
+
+
+def _review(git_repo, before: str, after: str, client: str, *, old_client: str | None = None):
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/catalog.py", before)
+    repo.write("shop/cart.py", old_client if old_client is not None else client)
+    repo.commit("before")
+    repo.write("shop/catalog.py", after)
+    repo.write("shop/cart.py", client)
+    repo.commit("after")
+    return review(repo.path, "HEAD~1..HEAD")
+
+
+def _async_findings(report):
+    return [f for f in report.findings if f.rule in {"async-contract", "blocking-in-async"}]
+
+
+def test_async_change_cites_sync_and_async_users_outside_the_diff(git_repo):
+    client = _IMPORT + "\ndef total():\n    return price() + 1\n\nasync def update():\n    price()\n"
+    report = _review(git_repo, _SYNC, _ASYNC, client)
+    [finding] = _async_findings(report)
+    assert finding.rule == "async-contract"
+    assert (finding.path, finding.line) == ("shop/catalog.py", 1)
+    assert finding.facts["sites_outside_diff"] == 2
+    assert [(s.path, s.line, s.in_diff) for s in finding.evidence] == [("shop/cart.py", 4, False), ("shop/cart.py", 7, False)]
+    assert finding.evidence[0].snippet == "return price() + 1"
+    assert finding.evidence[1].note.startswith("async caller")
+    assert "shop/cart.py:4" in finding.title
+    assert finding.title in pack_context(report, report.context)
+
+
+def test_sync_change_flags_only_the_awaited_call(git_repo):
+    client = _IMPORT + "async def total():\n    return await price()\ndef now():\n    return price()\n"
+    [finding] = _async_findings(_review(git_repo, _ASYNC, _SYNC, client))
+    assert finding.rule == "async-contract"
+    assert "TypeError" in finding.message
+    assert [e.line for e in finding.evidence] == [3]
+
+
+def test_import_alias_and_multiline_call(git_repo):
+    client = "from shop.catalog import price as quote\nasync def total():\n    value = quote(\n    )\n    return value + 1\n"
+    [finding] = _async_findings(_review(git_repo, _SYNC, _ASYNC, client))
+    assert finding.evidence[0].snippet == "value = quote("
+
+
+def test_awaiting_attribute_result_does_not_await_the_receiver(git_repo):
+    client = _IMPORT + "async def total():\n    return await price().convert()\n"
+    [finding] = _async_findings(_review(git_repo, _SYNC, _ASYNC, client))
+    assert finding.rule == "async-contract"
+
+
+def test_method_change_tracks_the_resolved_receiver(git_repo):
+    before = "class Catalog:\n    def price(self):\n        return 12\n"
+    client = "from shop.catalog import Catalog\ndef total():\n    catalog = Catalog()\n    return catalog.price() + 1\n"
+    [finding] = _async_findings(_review(git_repo, before, before.replace("def price", "async def price"), client))
+    assert finding.evidence[0].line == 4
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "return await price()",
+        "return await asyncio.gather(price())",
+        "asyncio.create_task(price())",
+        "pending = price()\n    return await pending",
+        "pending = price()\n    asyncio.create_task(pending)",
+        "return await (\n        price()\n    )",
+        "await asyncio.to_thread(lambda: asyncio.run(price()))",
+    ],
+)
+def test_consumed_coroutines_are_silent(git_repo, use):
+    client = _IMPORT + f"import asyncio\nasync def total():\n    {use}\n"
+    assert not _async_findings(_review(git_repo, _SYNC, _ASYNC, client))
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        (_SYNC, _ASYNC, "def total() -> Awaitable[int]:\n    return price()"),
+        (_SYNC, _ASYNC, "def total():\n    return asyncio.run(price())"),
+        (_ASYNC, "def price() -> Awaitable[int]:\n    return pending()\n", "async def total():\n    return await price()"),
+        (_ASYNC, "def price():\n    return pending()\n", "async def total():\n    return await price()"),
+        (_SYNC, _SYNC.replace("12", "13"), "def total():\n    return price()"),
+        (_SYNC, "async def price():\n    yield 1\n", "async def total():\n    async for x in price():\n        print(x)"),
+        (_SYNC, "@wrapper\n" + _ASYNC, "def total():\n    return price()"),
+        (_SYNC, _ASYNC, "def total(price):\n    return price()"),
+    ],
+)
+def test_other_contracts_are_silent(git_repo, before, after, use):
+    client = _IMPORT + "import asyncio\nfrom typing import Awaitable\n" + use + "\n"
+    assert not _async_findings(_review(git_repo, before, after, client))
+
+
+@pytest.mark.parametrize(
+    ("imports", "operation", "name"),
+    [
+        ("from time import sleep as pause", "pause(1)", "time.sleep"),
+        ("import requests as http", "http.get(url)", "requests.get"),
+        ("from urllib.request import urlopen", "urlopen(url)", "urllib.request.urlopen"),
+        ("import subprocess", "subprocess.run(args)", "subprocess.run"),
+        ("from pathlib import Path", "Path('data').read_text()", "pathlib.Path.read_text"),
+        ("", "open('data').read()", "builtins.open"),
+    ],
+)
+def test_new_io_in_sync_helper_cites_unchanged_async_caller(git_repo, imports, operation, name):
+    after = f"{imports}\ndef price():\n    return {operation}\n"
+    client = _IMPORT + "async def total():\n    return price()\n"
+    [finding] = _async_findings(_review(git_repo, _SYNC, after, client))
+    assert finding.rule == "blocking-in-async"
+    assert (finding.path, finding.line) == ("shop/catalog.py", 3)
+    assert name in finding.title
+    assert [(e.path, e.line) for e in finding.evidence] == [("shop/catalog.py", 3), ("shop/cart.py", 3)]
+
+
+def test_new_call_to_existing_blocking_helper(git_repo):
+    helper = "import time\ndef price():\n    time.sleep(1)\n    return 12\n"
+    before = _IMPORT + "async def total():\n    return 12\n"
+    [finding] = _async_findings(_review(git_repo, helper, helper, before.replace("12", "price()"), old_client=before))
+    assert finding.path == "shop/cart.py" and finding.line == 3
+    assert finding.evidence[0].path == "shop/catalog.py"
+
+
+def test_direct_blocking_operation_in_async_code(git_repo):
+    after = "import time\nasync def price():\n    time.sleep(1)\n    return 12\n"
+    [finding] = _async_findings(_review(git_repo, _ASYNC, after, ""))
+    assert finding.rule == "blocking-in-async" and finding.line == 3
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        (_SYNC, "import time\ndef price():\n    time.sleep(1)\n", "def total():\n    price()"),
+        (_SYNC, "import time\ndef price():\n    time.sleep(1)\n", "async def total():\n    await asyncio.to_thread(price)"),
+        (_ASYNC, "import time\nasync def price():\n    await asyncio.to_thread(time.sleep, 1)\n", ""),
+        (_ASYNC, "import time\nasync def price():\n    await asyncio.to_thread(lambda: time.sleep(1))\n", ""),
+        (_ASYNC, "import asyncio\nasync def price():\n    await asyncio.sleep(1)\n", ""),
+        (_ASYNC, "import requests\nasync def price(requests):\n    return requests.get('k')\n", ""),
+        (_ASYNC, "async def price():\n    def inner():\n        open('data')\n    return inner\n", ""),
+        ("import time\nasync def price():\n    time.sleep(1)\n", "import time\nasync def price():\n    time.sleep(2)\n", ""),
+    ],
+)
+def test_no_new_blocking_path(git_repo, before, after, use):
+    assert not _async_findings(_review(git_repo, before, after, _IMPORT + "import asyncio\n" + use + "\n"))

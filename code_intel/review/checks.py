@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.models import Edge, Node
+from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
 from code_intel.review.signatures import (
@@ -1156,7 +1157,7 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
     return out
 
 
-ALL_CHECKS = (check_call_bindings, check_removed_references, check_removed_overrides, check_public_api,
+ALL_CHECKS = (check_call_bindings, check_async_contracts, check_removed_references, check_removed_overrides, check_public_api,
               check_override_drift, check_hub_changes, check_new_dead_code)
 
 
