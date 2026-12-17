@@ -10,10 +10,11 @@ Tools:
                 "main before this change" when main has moved since 81a8c9a; cached by its commit
     ci-lane     code-intel in this working tree (the change under test)
     vulture-60 / vulture-100   vulture 2.x at --min-confidence 60 / 100
+    skylos      Skylos at the release the groundtruth harness pins and installs (groundtruth.SKYLOS_VERSION)
 
 Every tool's output becomes ``Flag`` rows keyed by the stdlib-ast inventory (symbols.py), so the oracles compare
-like with like. code-intel tiers: ``confirmed`` (dead_status "dead") and ``possibly`` ("suspected"); vulture has one
-tier, ``confirmed``. A flag whose symbol the inventory cannot place keeps ``key=None`` and is reported, not dropped.
+like with like. code-intel tiers: ``confirmed`` (dead_status "dead") and ``possibly`` ("suspected"); vulture and Skylos
+have one tier, ``confirmed``. A flag whose symbol the inventory cannot place keeps ``key=None`` and is reported, not dropped.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from eval.dead.fixtures import HOME, ORACLE_PYTHON, WORK, background, git_env
-from eval.dead.symbols import Index, inventory
+from eval.dead.symbols import Index, Symbol, inventory
 
 LANE_CLONE = Path(__file__).resolve().parents[2]
 CODE_INTEL_TOOLS = {
@@ -40,7 +41,8 @@ CODE_INTEL_TOOLS = {
     "ci-lane": LANE_CLONE,
 }
 VULTURE_TOOLS = {"vulture-60": 60, "vulture-100": 100}
-ALL_TOOLS = (*CODE_INTEL_TOOLS, *VULTURE_TOOLS)
+SKYLOS_TOOLS = ("skylos",)
+ALL_TOOLS = (*CODE_INTEL_TOOLS, *VULTURE_TOOLS, *SKYLOS_TOOLS)
 EXTRACT = Path(__file__).resolve().parent / "_ci_extract.py"
 
 _ENV_CAPS = {
@@ -205,17 +207,7 @@ def vulture_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
     """vulture's findings as flags in the oracles' key space."""
     out: list[Flag] = []
     for r in rows:
-        what: str = _VULTURE_KIND.get(r["what"]) or r["what"]
-        sym = None
-        if what in ("function", "method", "class", "variable", "import"):
-            sym = index.at(r["file"], r["line"], r["name"])
-            if sym is not None and sym.name != r["name"]:
-                sym = None
-            # a vulture "variable" that is not module-level is a function local; not a symbol this eval grades
-            if what == "variable" and sym is not None and sym.kind not in ("variable", "constant"):
-                sym = None
-            if what == "variable" and sym is None:
-                what = "local"
+        what, sym = _place(_VULTURE_KIND.get(r["what"]) or r["what"], r, index)
         out.append(
             Flag(
                 tool,
@@ -227,6 +219,70 @@ def vulture_flags(tool: str, rows: list[dict], index: Index) -> list[Flag]:
                 "confirmed",
                 f"{r['msg']} ({r['conf']}% confidence)",
             )
+        )
+    return out
+
+
+def _place(what: str, r: dict, index: Index) -> tuple[str, Symbol | None]:
+    """The inventory symbol a finding names, and the finding's kind ("local" for a function-local variable)."""
+    if what not in ("function", "method", "class", "variable", "import"):
+        return what, None
+    sym = index.at(r["file"], r["line"], r["name"])
+    if sym is not None and sym.name != r["name"]:
+        sym = None
+    # a "variable" that is not module-level is a function local; not a symbol this eval grades
+    if what == "variable" and sym is not None and sym.kind not in ("variable", "constant"):
+        sym = None
+    return ("local" if what == "variable" and sym is None else what), sym
+
+
+def run_skylos(repo: Path) -> list[dict]:
+    """Skylos's findings on *repo*: the pinned release the groundtruth harness installs, run as it runs it."""
+    from eval.dead.groundtruth import ensure_skylos, parse_json_output  # groundtruth imports this module
+
+    meta = ensure_skylos()
+    proc = subprocess.run(
+        [meta["bin"], str(repo), "--format", "json"], cwd=repo, capture_output=True, text=True, env={**tool_env(), **meta["env"]}
+    )
+    payload = parse_json_output(proc.stdout)
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"skylos gave no JSON ({proc.returncode}): {proc.stderr[-2000:]}")
+    return skylos_rows(payload, repo)
+
+
+def skylos_rows(payload: dict, repo: Path) -> list[dict]:
+    """One row per entry of Skylos's ``unused_*`` lists, its kind read as the groundtruth harness reads it."""
+    from eval.dead.groundtruth import SKYLOS_LISTS
+
+    rows = []
+    for key, default_rule in SKYLOS_LISTS:
+        entries = payload.get(key)
+        for e in entries if isinstance(entries, list) else []:
+            row = _skylos_row(e, key, default_rule, repo) if isinstance(e, dict) else None
+            if row is not None:
+                rows.append(row)
+    return rows
+
+
+def _skylos_row(e: dict, key: str, default_rule: str, repo: Path) -> dict | None:
+    from eval.dead.groundtruth import finding_kind, repo_relative
+
+    file = repo_relative(str(e.get("file") or ""), repo)
+    if not file:
+        return None
+    name = str(e.get("simple_name") or e.get("name") or "").strip()
+    msg = str(e.get("message") or f"{key}: {name}").strip()
+    what = finding_kind(str(e.get("rule_id") or default_rule), msg)
+    return {"file": file, "line": int(e.get("line") or 0), "name": name, "what": what, "msg": msg}
+
+
+def skylos_flags(rows: list[dict], index: Index) -> list[Flag]:
+    """Skylos's findings as flags in the oracles' key space (one tier, ``confirmed``)."""
+    out: list[Flag] = []
+    for r in rows:
+        what, sym = _place(r["what"], r, index)
+        out.append(
+            Flag("skylos", sym.key if sym else None, r["file"], r["line"], r["name"], sym.kind if sym else what, "confirmed", r["msg"])
         )
     return out
 
@@ -275,6 +331,8 @@ def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache:
         log.parent.mkdir(parents=True, exist_ok=True)
         build_code_intel(tool, repo, db, log)
         flags = code_intel_flags(tool, extract_code_intel(tool, db), index)
+    elif tool in SKYLOS_TOOLS:
+        flags = skylos_flags(run_skylos(repo), index)
     else:
         flags = vulture_flags(tool, run_vulture(repo, VULTURE_TOOLS[tool]), index)
     cache_file.parent.mkdir(parents=True, exist_ok=True)
