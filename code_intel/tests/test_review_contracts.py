@@ -107,11 +107,47 @@ def test_each_new_callee_brings_its_contract_from_its_own_code(git_repo):
     assert "`find_user`" not in text and "`plain`" not in text
 
 
-def test_an_async_callee_needs_awaiting_and_names_what_it_raises(git_repo):
+def test_an_async_callee_the_change_awaits_names_what_it_raises(git_repo):
     report = review(_repo(git_repo).path, "HEAD~1..HEAD")
     text = "\n".join(_lines(report, "convert"))
-    assert "`fetch_rate`" in text
-    assert "raises ValueError" in text and "needs to be awaited in a running event loop (async def)" in text
+    assert "`fetch_rate`" in text and "raises ValueError" in text
+    # convert already awaits it, so the await is no longer a need at this call
+    assert "needs to be awaited" not in text
+
+
+JOBS = """import asyncio
+
+from shop.db import fetch_rate
+
+
+async def awaited(code):
+    return await fetch_rate(code)
+
+
+async def scheduled(code):
+    return await asyncio.gather(fetch_rate(code))
+
+
+def forgotten(code):
+    return fetch_rate(code)
+"""
+
+
+def test_an_await_is_a_need_only_where_the_call_lacks_one(git_repo):
+    repo = git_repo("awaits")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/db.py", DB)
+    repo.write("shop/jobs.py", "")
+    repo.commit("base")
+    repo.write("shop/jobs.py", JOBS)
+    repo.commit("jobs")
+    report = review(repo.path, "HEAD~1..HEAD")
+    need = "needs to be awaited in a running event loop (async def)"
+    # awaited, or handed on to code that schedules it: satisfied; a bare call: the coroutine never runs
+    assert need not in "\n".join(_lines(report, "awaited"))
+    assert need not in "\n".join(_lines(report, "scheduled"))
+    assert need in "\n".join(_lines(report, "forgotten"))
 
 
 def test_the_review_context_carries_the_contracts(git_repo):

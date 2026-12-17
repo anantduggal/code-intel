@@ -19,7 +19,7 @@ import ast
 import re
 import textwrap
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
@@ -41,6 +41,7 @@ _WEAK_COMMENT = re.compile(r"#\s*(TODO|FIXME|XXX|HACK|BUG)\b[:\s]*(.*)", re.IGNO
 _PRECONDITION = re.compile(r"[^.]*\b(must be called|caller must|callers must|must hold|requires? (?:a|an|the)\b)[^.]*\.", re.IGNORECASE)
 _LINES_PER_SYMBOL = 6  # the header and five callees: callers, the stronger evidence, must stay in the prompt
 _LINE_CHARS = 320
+_AWAIT_NEED = "to be awaited in a running event loop (async def)"
 
 
 @dataclass(frozen=True)
@@ -240,7 +241,7 @@ def _params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
 
 
 def _needs(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, scope: _Scope) -> tuple[str, ...]:
-    out = ["to be awaited in a running event loop (async def)"] if isinstance(fn, ast.AsyncFunctionDef) else []
+    out = [_AWAIT_NEED] if isinstance(fn, ast.AsyncFunctionDef) else []
     out += [f"the caller's DB session or connection (`{p}`)" for p in _params(fn) if p in _SESSION_PARAMS][:1]
     out += _context_needs(body, scope)
     doc = ast.get_docstring(fn) or ""
@@ -387,9 +388,10 @@ def contract_lines(ctx: Context, sid: str) -> list[str]:
     _LINES_PER_SYMBOL lines with the header, each cut at _LINE_CHARS."""
     path = ctx.hix.file_of(sid)
     libraries = consumer_libraries(ctx)
+    caller = _parsed(ctx, sid)
     found = []
     for callee, line in new_callees(ctx, sid):
-        contract = contract_of(ctx.head.lines(callee.file_path), callee, libraries)
+        contract = _at_site(contract_of(ctx.head.lines(callee.file_path), callee, libraries), caller, callee.name, line)
         if contract.facts():
             found.append((_weight(contract), callee, line, contract))
     found.sort(key=lambda t: -t[0])
@@ -398,6 +400,38 @@ def contract_lines(ctx: Context, sid: str) -> list[str]:
         for _, callee, line, contract in found[: _LINES_PER_SYMBOL - 1]
     ]
     return ["callees it newly relies on (their contracts):", *(o[:_LINE_CHARS] for o in out)] if out else []
+
+
+def _parsed(ctx: Context, sid: str) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, int] | None:
+    """The changed function's own code at HEAD (its def and its line offset), or None."""
+    node = ctx.hix.symbols.get(sid)
+    return parse_function(ctx.head.lines(node.file_path), node) if node is not None and node.file_path.endswith(".py") else None
+
+
+def _at_site(contract: Contract, caller: tuple[ast.AST, int] | None, name: str, line: int | None) -> Contract:
+    """The contract as this call site leaves it: an `await` the call already has is no longer a need."""
+    if _AWAIT_NEED in contract.needs and _all_awaited(caller, name, line):
+        return replace(contract, needs=tuple(n for n in contract.needs if n != _AWAIT_NEED))
+    return contract
+
+
+def _all_awaited(caller: tuple[ast.AST, int] | None, name: str, line: int | None) -> bool:
+    """Every call of *name* on *line* of the caller is awaited or handed on."""
+    if caller is None or not line:
+        return False
+    fn, off = caller
+    parents = {child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)}
+    calls = _calls_at(fn, off, line, name)
+    return bool(calls) and all(_awaited(call, parents) for call in calls)
+
+
+def _awaited(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    """The coroutine is awaited (``await f()``) or handed on to code that schedules it (``create_task(f())``,
+    ``gather(f(), g())``); a bare ``f()`` is neither."""
+    parent = parents.get(call)
+    if isinstance(parent, ast.keyword):
+        parent = parents.get(parent)
+    return isinstance(parent, ast.Await) or (isinstance(parent, ast.Call) and call is not parent.func)
 
 
 def consumer_libraries(ctx: Context) -> tuple[Library, ...]:
