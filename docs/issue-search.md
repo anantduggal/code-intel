@@ -36,7 +36,8 @@ SWE-bench Lite localization on Django. The query is the issue text; the gold is 
 metric is LocAgent's Acc@k. Search runs at its defaults, with tests included.
 
 Measured with `eval/localization/run.py` on public inputs: LocAgent's filtered SWE-bench Lite
-(`czlll/SWE-bench_Lite`, 102 Django tasks), every arm on the same indexes. n=102:
+(`czlll/SWE-bench_Lite`; its 102 `django/django` rows, listed in `eval/localization/django_102.txt`), every arm on the
+same indexes. n=102:
 
 | | file@1 | file@5 | func@10 |
 |---|---|---|---|
@@ -48,14 +49,14 @@ Command, for the middle row (47, 74 and 55 of 102). The first row adds
 `--set long_query_words=1000000 --set entity_mode=off`; the last drops `--set link_traceback=false`:
 
 ```
-python eval/localization/run.py --tasks <czlll SWE-bench_Lite parquet> --ids <102 Django ids> --repos <clones> \
-    --work <dir> --set link_traceback=false --out this.json --baseline off.json
+python eval/localization/run.py --tasks <czlll SWE-bench_Lite parquet> --ids eval/localization/django_102.txt \
+    --repos <clones> --work <dir> --set link_traceback=false --out this.json --baseline off.json
 ```
 
 Issue-length search against its features off (bootstrap, 5,000 resamples, seed 7): file@5 +0.13 [+0.06, +0.21]
 (15 tasks won, 2 lost) and func@10 +0.17 [+0.09, +0.25] (20 won, 3 lost). With func@5 (+0.23, 24 won, 1 lost) it
 is significant on the primary metrics (Holm, p = 0.0008). The usual retrieval suite (names, literal text,
-concepts, scoped and nonsense queries) is unchanged.
+concepts, scoped and nonsense queries) is unchanged: `python eval/retrieval/run.py --retriever engine`.
 
 Linking traceback frames came later, measured with `eval/localization/run.py` on the same 102 tasks: func@10 55 → 58
 (3 tasks won, none lost), file@5 74 → 75, func@5 50 → 51 (2 won, 1 lost), file@1 47 → 48, func@1 25 → 24. Only 18
@@ -64,7 +65,8 @@ sign test, p = 0.25 at func@10). Details: [decision 0047](decisions/0047-traceba
 
 The added work costs about 0.4 ms per issue query. The same change made long queries faster: each distinct word is
 scored once, and the literal scan skips files that can't contain the text. The warm p50 for a Django issue fell
-from 23 to 9 ms, with identical scores. Details and alternatives:
+from 23 to 9 ms in a one-off profile (20 tasks, one arm64 Mac; no committed command), with identical scores, which
+`code_intel/tests/test_search_fast_paths.py` checks bit for bit. Details and alternatives:
 [decision 0046](decisions/0046-issue-length-queries.md).
 
 ## Turning parts off
