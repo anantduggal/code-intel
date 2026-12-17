@@ -526,6 +526,10 @@ def _resolves_in_head(
     file itself, or a module that file imports. A graph that falls back by name to an unrelated module's symbol of
     that name (a vendored ``any``, say) leaves the reference broken, and it is reported."""
     src_path = ctx.hix.file_of(src_id) if src_id in ctx.hix.nodes else ""
+    module_level = home is not None and home.kind != NodeKind.METHOD and bool(src_path)
+    source = import_source(ctx, src_path, name) if module_level else None
+    if source is not None and _file_binds(ctx, source, name):
+        return True  # the module the file imports it from still binds it (or re-exports it)
     for e in ctx.hix.outgoing.get(src_id, []):
         if e.type != etype:
             continue
@@ -535,6 +539,8 @@ def _resolves_in_head(
         if tgt.name == name or (etype == EdgeType.IMPORTS and tgt.kind == NodeKind.FILE):
             if etype == EdgeType.CALLS and line is not None and (e.metadata or {}).get("call_line") not in (line, None):
                 continue
+            if source is not None and tgt.file_path != source:
+                continue  # the file says where it gets the name: another module's (a sibling's stale import too) is not it
             # ``from pkg import name`` resolved to pkg's file: fine only if pkg's head file still binds name
             if etype == EdgeType.IMPORTS and tgt.kind == NodeKind.FILE and not _file_binds(ctx, tgt.file_path, name):
                 continue

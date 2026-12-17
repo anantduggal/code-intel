@@ -764,7 +764,9 @@ VENDORED = "def any(seq):\n    return bool(seq)\n\n\ndef parse(text):\n    retur
 def _shim_repo(git_repo, basic: str):
     """A package's ``any`` shim is removed; an unrelated vendored module defines its own ``any``."""
     repo = git_repo("shim")
-    for path, text in {"pkg/__init__.py": "", "ext/__init__.py": "", "ext/configobj.py": VENDORED, "pkg/core.py": SHIM, "pkg/basic.py": basic}.items():
+    ui = "from . import basic\nfrom .core import io, any\n\n\ndef guess(rows):\n    return any(rows)\n"
+    files = {"pkg/__init__.py": "", "ext/__init__.py": "", "ext/configobj.py": VENDORED, "pkg/core.py": SHIM, "pkg/basic.py": basic, "pkg/ui.py": ui}
+    for path, text in files.items():
         repo.write(path, text)
     repo.commit("base")
     repo.write("pkg/core.py", "import io\n\n\ndef reader(rows):\n    return any(rows)\n")
@@ -776,7 +778,8 @@ def test_a_removed_name_still_imported_is_reported_though_another_module_has_one
     basic = "from .core import io, any\n\n\ndef ok(rows):\n    return any(rows)\n"
     [f] = _by_rule(_shim_repo(git_repo, basic), "removed-still-referenced")
     assert {("pkg/basic.py", 1), ("pkg/basic.py", 5)} <= {(e.path, e.line) for e in f.evidence}  # the import and the call
-    [imp] = [e for e in f.evidence if e.line == 1]
+    assert ("pkg/ui.py", 2) in {(e.path, e.line) for e in f.evidence}  # though it imports basic, whose stale import binds `any`
+    [imp] = [e for e in f.evidence if e.path == "pkg/basic.py" and e.line == 1]
     assert imp.note == "ImportError: `.core` no longer defines `any`" and f.confidence >= 0.95  # a definite break
 
 
