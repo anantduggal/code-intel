@@ -52,6 +52,13 @@ def test_every_command_a_skill_names_exists(skill: Skill) -> None:
         assert command in cli.commands, f"{skill.name} names `code-intel {command}`, which does not exist"
 
 
+def test_issue_questions_get_a_method_line_not_a_procedure_file() -> None:
+    block = index_block(SKILLS, ".claude/skills")
+    issue = next(line for line in block.splitlines() if "stack trace" in line)
+    assert "Grep" in issue and "code-intel where" in issue and "SKILL.md" not in issue
+    assert all("localize" not in s.name for s in SKILLS)
+
+
 def test_index_is_small_and_points_at_every_skill() -> None:
     block = index_block(SKILLS, ".claude/skills")
     assert len(block) < 1600  # about 400 tokens, loaded on every request

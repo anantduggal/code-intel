@@ -29,8 +29,10 @@ real rename had to change) is planned; until then, no gain is shown for any task
 | Claude Code | `.claude/skills/code-intel-*/SKILL.md` | a managed block in `CLAUDE.md` |
 | Codex, Cursor and others | `.agents/skills/code-intel-*/SKILL.md` | a managed block in `AGENTS.md` |
 
-The index is about 365 tokens. For each kind of question it names the commands that start it and the file with
-its procedure. The agent runs both in its first message: reading the procedure then costs no request of its own,
+The index is about 380 tokens. For each kind of question it names the commands that start it and the file with
+its procedure. An issue or stack trace gets a one-line method instead (Grep the quoted messages and names, read
+around the hits, `code-intel where` for a name Grep cannot place): a localize procedure cost tokens and changed
+nothing on 50 localization tasks, so the pack no longer has one. The agent runs both in its first message: reading the procedure then costs no request of its own,
 and every request re-sends the whole prompt. It then states five rules:
 
 1. A caller list is complete only when `code-intel sites` prints `Open: 0`, or when every open line has been read
@@ -47,7 +49,6 @@ skill was never invoked in 56 % of cases, while an always-loaded index was alway
 |---|---|
 | `code-intel-call-sites` | who calls X, every use of X, before renaming X or changing its signature |
 | `code-intel-impact` | what breaks if X changes, its callers two levels up, which tests to run |
-| `code-intel-localize` | an issue, bug report or stack trace: which functions the fix must change |
 | `code-intel-change` | removing a flag, dropping, renaming or migrating an API, changing a config key: every site |
 | `code-intel-safe-delete` | whether X is dead and can be deleted |
 | `code-intel-why` | why X is written this way, whether a workaround is still needed |
