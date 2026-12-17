@@ -72,7 +72,12 @@ jobs:
         run: uv sync --locked --extra dev --python ${{ matrix.python }}
 
       - name: Run tests
-        # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml)
+        # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml).
+        # UV_NO_SYNC: no `uv run`, here or inside a test, re-syncs the environment installed above. A test that ran
+        # `uv sync --python 3.12` in the repository rebuilt .venv under the 3.11 and 3.13 jobs mid-run; conftest's
+        # guard fails any test that changes the environment, by name.
+        env:
+          UV_NO_SYNC: "1"
         run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto code_intel/tests
 
   dogfood:
