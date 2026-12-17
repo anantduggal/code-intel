@@ -195,4 +195,46 @@ code-intel diff-impact --json                # the same report as JSON (the `tes
 ```
 
 Build the graph at the diff's new side (check it out, then `code-intel build --incremental`).
+
+On the shop from [What the answers look like](#what-the-answers-look-like), give `format_price` a thousands
+separator:
+
+```diff title="shop/pricing.py"
+ def format_price(cents):
+-    return f"${cents / 100:.2f}"
++    return f"${cents / 100:,.2f}"
+```
+
+```console
+$ code-intel build --incremental
+```
+
+```console
+$ code-intel diff-impact
+Diff impact HEAD (working tree): 1 changed symbols in 1 files; 3 dependents (3 will break, 0 likely, 0 may need
+testing); 1 callers outside the diff
+
+Changed symbols (1)
+symbol       ┃ kind     ┃ where             ┃ change   ┃ lines ┃ callers
+━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━╇━━━━━━━━
+format_price │ Function │ shop/pricing.py:1 │ modified │ 1     │ 1
+
+Callers outside the diff (1): check these
+caller       ┃ where           ┃ tier       ┃ calls        ┃ via
+━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━
+Cart.receipt │ shop/cart.py:14 │ WILL BREAK │ format_price │ CALLS
+
+WILL BREAK, indirect (2)
+symbol       ┃ where                ┃ depth ┃ reaches
+━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━
+quick_buy    │ shop/checkout.py:4   │ 2     │ format_price
+test_receipt │ tests/test_cart.py:4 │ 2     │ format_price
+
+Tests to run: tests/test_cart.py
+  python -m pytest tests/test_cart.py
+```
+
+The hunk falls inside `format_price`, so it is the one changed symbol, not every function in `shop/pricing.py`.
+`Cart.receipt` calls it from outside the diff. `quick_buy` and the test reach it through `receipt`, two hops away,
+and `tests/test_cart.py` is the test to run.
 [Pull requests](pull-requests.md) covers the same report posted on GitHub and checked before a push.
