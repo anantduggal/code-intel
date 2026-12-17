@@ -12,14 +12,15 @@ headers. `code-intel languages` shows their maturity. Turn either off with `--no
 | L2 imports | Each `#include` with a literal path, in every `#if` branch, as an IMPORTS edge from the including file: to the repository file it lands on, or to one ExternalModule per header from outside the repository (`<external>:stdio.h`). The edge keeps the path as written, its line, and `angle` for `<...>`. |
 | L3 calls | Each call in a function body, as a CALLS edge to the function, method or macro it reaches, at the line of the call (`call_line`). A macro invocation is a call of the macro, and the functions its body calls are calls of the invoking function too, marked `via_macro`. C++ adds methods through a receiver's declared type, constructors (`T x(..)`, `new T(..)`, `: Base(..)`), and overloads. |
 | L4 heritage (C++) | EXTENDS from each class to the classes it derives from (looked up from its scopes and through aliases), and IMPLEMENTS from each method to the base-class method it overrides: the same name in the nearest base that has it, virtual there or above (`virtual`, `= 0`) or declared `override`/`final`. A non-virtual method of the same name only hides the base's and gets no edge. Destructors pair with destructors. A call through a receiver or `this` also reaches every override of its target: CALLS edges at the `override_dispatch` tier (confidence 0.6, marked `dispatch_of`); `Base::f()` never dispatches. |
+| L4 dead code | `code-intel dead` judges each C function, and each C++ function and method, that a default build compiles, from the roots a linker keeps (`dead_code_root`) and the uses that are not calls (`dead_code_refs`): see [How dead code is decided](#how-dead-code-is-decided). |
 
 Names: C symbols are their plain names; a struct, union or enum tag's node id says which (`struct line`). C++
 symbols are qualified (`leveldb::DBImpl::Get`); an inline namespace adds no segment, and an anonymous one adds none
 either. `typedef struct X {..} X;` is one symbol, the struct, marked `typedef`.
 
-Not indexed yet: the uses dead code needs (a function a program passes by address, such as a callback in a
-table). C and C++ symbols are marked `calls_traced: false`, so `code-intel dead` and the communities
-skip them rather than call such functions unused.
+Dead code does not judge macros, types and globals: a macro use, a type's use and a global's read are not CALLS
+edges. Nor does it judge what C++ calls where no name is written (constructors, destructors, operators) or
+instantiates where it is used (templates).
 
 ## How a file is read
 
@@ -120,6 +121,59 @@ A C++ name is looked up from where it is written, by the qualified names the gra
 
 Operators, implicit conversions, calls through a function pointer, and calls whose receiver is typed by a template
 parameter (`ctx.out()` in `template <typename Context>`) get no edge, unless one class alone has the method.
+
+## How dead code is decided
+
+A C program keeps what its linker keeps. Built with each function in a section of its own and linked with
+`--gc-sections`, the linker starts from the program's entry and the symbols it must export, and keeps whatever they
+reference, by call or by address; the rest is removed. Dead code follows it ([decision 0060](decisions/0060-plugin-dead-code-roots.md)).
+
+The roots, each with its reason in `dead_code_root`:
+
+- **entries**: `main`, and the functions something outside the program calls by name (`WinMain`, `DllMain`,
+  `LLVMFuzzerTestOneInput`); a function an attribute hands to the C runtime (`__attribute__((constructor))`, or a
+  macro that writes it, as jemalloc's `JEMALLOC_ATTR(constructor)`);
+- **a library's API**, read three ways:
+  - a prototype written with an export macro, one that expands to `extern`, `dllexport` or default visibility
+    (lua's `LUA_API`, `LUALIB_API`). A macro that hides the function (`LUAI_FUNC`, `visibility("internal")` on
+    ELF) does the opposite;
+  - a header a build file installs: `$(INSTALL) hiredis.h async.h ...` in a Makefile, `install(FILES ...)` in CMake
+    or meson, with the file's variables expanded (lua's `$(TO_INC)`);
+  - every function of a shared object (`-shared`, `add_library(x SHARED|MODULE ..)`) built in a folder with no
+    `main`: redis's example modules export `RedisModule_OnLoad`, which the server looks up by name;
+  a non-`static` function with none of these is not API: a program exports nothing;
+- **names at file scope**: a function named in a global's initializer (lua's `luaL_Reg` tables), in a macro used at
+  file scope, or in a non-C file a source file includes (redis's command table, `#include "commands.def"`).
+
+The uses that are not calls are recorded on the function that makes them (`dead_code_refs`), so a dead function
+keeps nothing alive:
+
+- a function used as a value: `signal(SIGINT, handler)`, `{"assert", luaB_assert}` in a local table;
+- the names a macro's body writes where the macro is used, pasted ones included: `REGISTER_API(Alloc)` in redis's
+  `module.c` expands to `RM_Alloc`;
+- each definition a call may reach when C's rules leave the choice to the build: one name in two `#if` branches (lua's
+  POSIX `setsignal` and the `#define setsignal signal` of the other branch), or in several files (`ae.c` includes
+  `ae_epoll.c` or `ae_select.c` by platform). A CALLS edge says "calls this", so these are not CALLS edges;
+- `#define PrintFunction luaU_print` before `void PrintFunction(..)` defines `luaU_print`: its callers reach it.
+
+A function under an `#if` that a default build may not take (lmathlib's 32-bit fallback, loadlib's Windows branch) is
+not judged: some other build compiles it, and nothing here can tell which.
+
+C++ adds to these roots:
+
+- **a virtual method**: its class's vtable holds it, and the vtable is kept with any constructor. An override
+  implements its base's method (IMPLEMENTS), which dead code keeps alive by itself;
+- **a library's API**: a public or protected method of a class written with an export macro (`class LEVELDB_EXPORT
+  DB`) or defined in a public header, and a function a public header names. A public header is one a build installs,
+  or one under an `include/` folder outside its `internal`, `detail` and `impl` folders. Headers are read as text
+  whatever language parses them, so a C++ library's C API counts: leveldb's `include/leveldb/c.h` names the
+  functions `db/c.cc` defines. An out-of-line method's access is read from its class body.
+
+A C++ use is any name a body writes: an identifier, a member's name (`x->Flush()`), or a type's name, since the
+grammar reads `std::thread t(PosixEnv::BackgroundThreadEntryPoint, this)` as a declaration whose parameter has that
+type. The method a call on a receiver reaches cannot always be told (`auto`, a smart pointer, a template's argument),
+so a name keeps every function and method it may stand for. That costs recall where names repeat (`Get`, `size`),
+never precision.
 
 ## What to expect
 

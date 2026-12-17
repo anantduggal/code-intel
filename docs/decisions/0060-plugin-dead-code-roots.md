@@ -126,3 +126,18 @@ python -m eval.rustc_dead_code plant --repo <repo> --dest <copy>     # then coll
 - A function used only through a path rustc resolves and code-intel does not (a proc macro's output, a build
   script's generated code) has no user in the graph. The planted and real runs find none on these three
   repositories, and rustc stays the check.
+
+## Amendment (2026-12-17): C and C++
+
+The C and C++ plug-ins set the same two keys (`pipeline/languages/cfamily_roots.py`, `cfamily_cpp_roots.py`;
+[the C and C++ guide](../c-cpp.md#how-dead-code-is-decided) lists each root). Their roots are what a linker that
+puts each function in its own section and removes the unused ones (`--gc-sections`) keeps: `main` and other entries
+called by name, a library's API (export macros, installed or public headers, a shared object's functions), and names
+at file scope; C++ adds virtual methods. Their uses that are not calls are values, names a macro body writes (pasted
+ones too), and each `#if` twin a call may reach.
+
+That linker is also the grader (`eval/linker_dead_code.py`), as rustc is for Rust: the pinned fixtures are compiled
+with `-ffunction-sections` and linked with `--print-gc-sections`, a function is dead when every link holding it
+removed it, and planted dead code counts only when the linker removes it too. C++ uses are by name, because a
+receiver's type is often unknown: that keeps precision at the cost of recall where names repeat.
+
