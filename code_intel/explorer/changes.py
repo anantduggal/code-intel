@@ -19,11 +19,7 @@ from code_intel.mcp.tools.detect_changes import (
     _is_graph_file,
     _map_files_to_nodes,
 )
-from code_intel.mcp.tools.diff_impact import (
-    _MAX_CHANGED_SYMBOLS,
-    _merge_bfs_results,
-    _rank_symbols_by_callers,
-)
+from code_intel.mcp.tools.diff_impact import _cap_changed, _merge_bfs_results
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
 
 # The page draws at most this many of each list; counts stay complete. Same cap as the impact overlay.
@@ -45,7 +41,7 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
     except BadRef as exc:
         return {"status": "bad_ref", "error": bad_ref_message(exc).strip().replace("**", "")}
     changed = _map_files_to_nodes(adapter, graph_files) if graph_files else []
-    roots = _analysed_roots(adapter, changed)
+    roots, _capped = _cap_changed(adapter, changed)  # the tool's most-called few when there are more
     merged, root_map = _merge_bfs_results({s["id"]: _batch_bfs(adapter, s["id"], depth) for s in roots})
     affected = _affected_rows(merged, root_map, {s["id"] for s in changed})
     return {
@@ -69,15 +65,6 @@ def _changed_graph_files(repo_path: str, ref: str | None) -> tuple[list[str], in
     files = _get_changed_files(repo_path, ref)
     graph_files = sorted(f for f in files if _is_graph_file(f))
     return graph_files, len(files) - len(graph_files)
-
-
-def _analysed_roots(adapter: KuzuAdapter, changed: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The changed symbols the BFS starts from: all of them, or the tool's most-called few when there are more."""
-    if len(changed) <= _MAX_CHANGED_SYMBOLS:
-        return changed
-    ranked = _rank_symbols_by_callers(adapter, [s["id"] for s in changed])
-    keep = {sid for sid, _ in ranked[:_MAX_CHANGED_SYMBOLS]}
-    return [s for s in changed if s["id"] in keep]
 
 
 def _affected_rows(merged: dict[str, list[dict[str, Any]]], root_map: dict[str, set[str]], changed_ids: set[str]) -> list[dict[str, Any]]:
