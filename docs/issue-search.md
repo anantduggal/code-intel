@@ -11,6 +11,12 @@ a question of a few sentences gets the treatment below, so that the code to chan
   own. A name counts only when it names 1–3 non-test definitions spelled exactly that way, so `Model` or `save`
   are never linked. A dotted path that is a module (`django.db.models.deletion`) links its file. The
   linked definitions are fused into the ranking as one more list (`search/entities.py`).
+- **Traceback frames first, exactly.** A pasted Python traceback (`File ".../django/db/models/query.py", line 12, in
+  filter`, or pytest's `django/db/models/query.py:12: in filter`) names a function in a file at each frame. Each frame
+  links the function of that name in that file, the one spanning the frame's line first, innermost frame first: the
+  frame that failed is usually the code to change. Frames outside the repository link nothing. The frames are then
+  taken out of the text, so their names are not linked again by name alone, where the outer frames
+  (`execute_from_command_line`, `run_from_argv`) used up the links and a frame's `handle` linked a namesake elsewhere.
 - **Then their neighbours.** The methods of a linked class, the definitions of a linked file, and the callers and
   callees of a linked function are each fused as one more list. Each list keeps the order of the body ranking. The
   callers and callees come from `neighbours.npz`, which the build writes next to the search indexes.
@@ -29,9 +35,10 @@ Results show why each one is there: `entity`, `members` and `neighbours` appear 
 SWE-bench Lite localization on Django. The query is the issue text; the gold is the functions the fix edits; the
 metric is LocAgent's Acc@k. Search runs at its defaults, with tests included.
 
-These numbers come from an external harness that is not in this repository yet. It uses public inputs: LocAgent's
-filtered SWE-bench Lite (`czlll/SWE-bench_Lite`, 102 Django tasks) and a 5,000-resample paired bootstrap. A second,
-independent run reproduced every rank. n=102:
+These numbers come from an external harness on public inputs: LocAgent's filtered SWE-bench Lite
+(`czlll/SWE-bench_Lite`, 102 Django tasks) and a 5,000-resample paired bootstrap. A second, independent run reproduced
+every rank, and so does this repository's harness (`eval/localization/run.py`: 47, 74 and 55 of 102 for "now").
+n=102:
 
 | | file@1 | file@5 | func@10 |
 |---|---|---|---|
@@ -47,6 +54,11 @@ Paired against the better baseline:
 The 98 tasks outside the harness's design set give 0.72 and 0.55. The usual retrieval suite (names, literal text,
 concepts, scoped and nonsense queries) is unchanged.
 
+Linking traceback frames came later, measured with `eval/localization/run.py` on the same 102 tasks: func@10 55 → 58
+(3 tasks won, none lost), file@5 74 → 75, func@5 50 → 51 (2 won, 1 lost), file@1 47 → 48, func@1 25 → 24. Only 18 of
+the issues paste traceback frames, so this is a change that loses nothing rather than a significant gain (exact sign test,
+p = 0.25 at func@10). Details: [decision 0047](decisions/0047-traceback-frames.md).
+
 The added work costs about 0.4 ms per issue query. The same change made long queries faster: each distinct word is
 scored once, and the literal scan skips files that can't contain the text. The warm p50 for a Django issue fell
 from 23 to 9 ms, with identical scores. Details and alternatives:
@@ -56,6 +68,7 @@ from 23 to 9 ms, with identical scores. Details and alternatives:
 
 These are `SearchEngine` fields with module defaults in `search/engine.py`:
 - `entity_mode` (`"rrf"`, `"pin"`, `"off"`);
+- `link_traceback` (True);
 - `expand_members`;
 - `neighbours` (None disables it);
 - `long_query_words` (20) and `long_meta_weight` (0.0);
