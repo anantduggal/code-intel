@@ -636,6 +636,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             continue
         if _inherited_in_head(ctx, bn):
             continue
+        if class_id_of(bn) in ctx.removed_ids:
+            continue  # its class is gone too: a use of the class has its own finding, and its bare name is someone else's
         new_id = ctx.moved.get(sid) or ctx.renamed.get(sid)
         new_name = ctx.hix.symbols[new_id].name if new_id else None
         sites: list[Evidence] = []
@@ -1189,6 +1191,9 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
     ix, bix = ctx.hix, ctx.bix
     out: list[Finding] = []
     renamed_or_moved = set(ctx.renamed.values()) | set(ctx.moved.values())
+    dead_classes = {sid for sid in ctx.added_ids - renamed_or_moved if (c := ix.symbols.get(sid)) is not None
+                    and c.kind == NodeKind.CLASS and (c.metadata or {}).get("dead_status") == "dead" and not ix.is_test(c)}
+    members: dict[str, int] = defaultdict(int)
     for sid, n in sorted(ix.symbols.items()):
         if ix.is_test(n) or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
             continue
@@ -1211,6 +1216,9 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
             continue
         if n.kind == NodeKind.METHOD and sid not in ctx.added_ids and not newly_dead:
             continue
+        if (cid := class_id_of(n)) is not None and cid in dead_classes and is_new:
+            members[cid] += 1
+            continue  # its new class is dead too: that finding carries it
         if newly_dead:
             ev = [Evidence(bix.file_of(e.source_id), (e.metadata or {}).get("call_line"), "former caller", "", "LEFT",
                            f"base {_ev_fact(e)} from {qual_of(e.source_id)}") for e in lost[:6]]
@@ -1225,6 +1233,10 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
             suggestion="Call it from where it is needed, or delete it." if not newly_dead
             else "Delete it too, or keep it on purpose (and say why).",
         ))
+    for f in out:
+        if members.get(f.symbol or ""):
+            f.facts["members"] = members[f.symbol or ""]
+            f.message += f" Its {members[f.symbol or '']} new member(s) are unreached with it."
     return out
 
 
