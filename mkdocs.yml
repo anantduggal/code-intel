@@ -82,6 +82,7 @@ nav:
       - Languages: reference/languages.md
       - Java: java.md
       - Rust: rust.md
+      - TypeScript and JavaScript: typescript.md
   - Benchmarks:
       - Accuracy and build: benchmarks.md
       - Indexing speed (end to end): perf.md
