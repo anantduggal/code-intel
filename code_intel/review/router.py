@@ -22,6 +22,7 @@ and why. The ledger fits values and costs from it.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
@@ -144,7 +145,7 @@ class Plan:
 
     @property
     def draws(self) -> int:
-        return 2 if self.runs("draw-2") else 1
+        return 1 + sum(s.detail["count"] for s in self.steps if s.part == "draw-2" and s.decision == "run")
 
     @property
     def checks(self) -> str:
@@ -224,9 +225,19 @@ def _review(tokens: int, cost: CostModel) -> Step:
 
 
 def _draw2(tier: str, draws: int, tokens: int, cost: CostModel, ledger: dict[str, float]) -> Step:
-    """A second draw runs in parallel with the first: money, and almost no time."""
+    """Additional draws run in parallel with the first. Price them as a group."""
+    count = max(1, draws - 1)
     step = _valued(
-        Step("draw-2", "run", "a second parallel draw", tokens_in=tokens, dollars=cost.dollars(tokens, cost.out_tokens)), "draw-2", ledger
+        Step(
+            "draw-2",
+            "run",
+            "additional parallel draws",
+            tokens_in=tokens * count,
+            dollars=cost.dollars(tokens * count, cost.out_tokens * count),
+            detail={"count": count},
+        ),
+        "draw-2",
+        ledger,
     )
     if tier == "T0" or draws < 2:
         step.decision, step.why = "skipped", "tier T0 runs one draw" if tier == "T0" else "one draw asked"
@@ -302,32 +313,22 @@ def _fit(p: Plan, cost: CostModel) -> None:
             s.decision, s.why = "dropped", f"the ledger's value {s.value} is at or below the floor {LEDGER_FLOOR}"
     if p.budget.dollars is not None and cost.price is None:
         p.notes.append("no price for the review model: the dollar budget is not enforced")
-    available = Budget(dollars=p.budget.dollars, seconds=_remaining(p.budget, p.elapsed_s))
-    optional = sorted(
-        (s for s in p.steps if s.decision == "run" and not s.required), key=lambda s: s.value / max(1e-9, _share(s, available))
-    )
-    while over := _over(p):
-        # A parallel draw saves money only. Reconsider it if time fits but price no longer does.
-        unit = "seconds" if over == "time" else "dollars"
-        cut = next((s for s in optional if getattr(s, unit)), None)
-        if cut is None:
-            p.notes.append(f"over the {over} budget with the required parts alone")
-            break
-        cut.decision, cut.why = "dropped", f"over the {over} budget: least value per cost"
-        optional.remove(cut)
+    # Enforce both limits even if the required work alone exceeds one of them.
+    _fit_limit(p, "time", _remaining(p.budget, p.elapsed_s), lambda step: step.seconds)
+    if p.budget.dollars is not None and cost.price is not None:
+        _fit_limit(p, "dollar", p.budget.dollars, lambda step: step.dollars or 0.0)
 
 
-def _share(s: Step, b: Budget) -> float:
-    """A part's cost as its share of each budget, summed: so seconds and dollars rank on one scale."""
-    return (s.seconds / b.seconds if b.seconds else 0.0) + ((s.dollars or 0.0) / b.dollars if b.dollars else 0.0)
-
-
-def _over(p: Plan) -> str:
-    run = [s for s in p.steps if s.decision == "run"]
-    if sum(s.seconds for s in run) > _remaining(p.budget, p.elapsed_s):
-        return "time"
-    dollars = sum(s.dollars or 0.0 for s in run)
-    return "dollar" if p.budget.dollars is not None and dollars > p.budget.dollars else ""
+def _fit_limit(p: Plan, unit: str, limit: float, charge: Callable[[Step], float]) -> None:
+    """Drop only work which saves the resource in short supply. A parallel draw saves money only."""
+    active = [s for s in p.steps if s.decision == "run" and charge(s) > 0]
+    optional = sorted((s for s in active if not s.required), key=lambda s: s.value / charge(s))
+    for step in optional:
+        if sum(charge(s) for s in active if s.decision == "run") <= limit:
+            return
+        step.decision, step.why = "dropped", f"over the {unit} budget: least value per cost"
+    if sum(charge(s) for s in active if s.required) > limit:
+        p.notes.append(f"over the {unit} budget with the required parts alone")
 
 
 def loaded(p: Plan) -> list[dict[str, Any]]:
