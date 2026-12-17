@@ -1,6 +1,6 @@
 ---
 name: code-intel-safe-delete
-description: Decides whether a function, method, class or module is dead (unused) and safe to delete, or which of a set of candidates are. Use it before deleting code and whenever asked if something is unused. Combines the graph's dead-code verdict with a reconciled search for every use, including dynamic ones (getattr, registries, entry points, templates, config), and the tests that reach it.
+description: Decides whether a function, method, class or module is dead and safe to delete, including dynamic uses (getattr, registries, entry points). Use before deleting code.
 ---
 
 # Is X dead? Three checks must agree before "safe to delete"

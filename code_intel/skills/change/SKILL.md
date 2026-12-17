@@ -1,6 +1,6 @@
 ---
 name: code-intel-change
-description: Finds everything a cross-cutting change must touch - removing a feature flag, dropping a deprecated function, class or parameter, renaming or migrating an API, removing a dead feature or endpoint, a breaking dependency bump, or changing a config key or env var. Use it before making such a change or when asked to list its sites. Lists every code, test, config and doc site, plus the code the change leaves dead, so no call site is left behind.
+description: Finds every site a cross-cutting change must touch - removing a feature flag, dropping, renaming or migrating an API, changing a config key or env var. Use before such a change.
 ---
 
 # A change that must reach every site: enumerate, decide each, repeat until nothing new

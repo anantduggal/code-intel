@@ -1,6 +1,6 @@
 ---
 name: code-intel-impact
-description: Finds what breaks if a function, method or class changes - its callers one, two or three levels up (the blast radius) and the tests that reach it. Use it before editing a function, and whenever asked what a change could affect, what depends on X, or which tests to run for X. Takes the graph's levels, then checks each level against a word search so nothing the graph cannot resolve is lost.
+description: Finds what breaks if a function, method or class changes - its callers one to three levels up and the tests that reach it. Use before editing X, or when asked what depends on X.
 ---
 
 # Impact of changing X: who is affected, level by level, and which tests to run
