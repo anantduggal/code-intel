@@ -1,4 +1,4 @@
-"""Invoke method classification explicitly. Normal Java builds retain the decision 0012 safeguard."""
+"""Invoke the evaluation provider explicitly, independently of the production Java rules."""
 
 from pathlib import Path
 
@@ -8,10 +8,10 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from code_intel.tests.test_java_plugin import needs_grammar
+from eval.dead.polyglot.java_roots import apply_roots
 from pipeline.dead_code import detect_dead_code
 from pipeline.languages.base import RepoCtx
 from pipeline.languages.java import JavaPlugin
-from pipeline.languages.java_roots import apply_roots
 from pipeline.symbol_table import SymbolTable
 
 pytestmark = needs_grammar
@@ -106,11 +106,11 @@ def test_a_root_mount_does_not_enable_method_grading_in_another_repo(tmp_path: P
     other, _ = _parse(tmp_path / "other", files, "other/")
     for node in other.iter_nodes():
         graph.add_node(node)
-    apply_roots(graph, tmp_path, files, index=plugin._index)
     outsider = graph.get_node("other/shop/Store.java:Store.onEvent:Method")
     assert outsider is not None
-    assert (outsider.metadata or {}).get("dead_code_roots") is False
-    assert "dead_code_root" not in (outsider.metadata or {})
+    before = dict(outsider.metadata or {})
+    apply_roots(graph, tmp_path, files, index=plugin._index)
+    assert outsider.metadata == before
 
 
 def test_refreshing_after_a_lookup_is_removed_drops_the_old_root(tmp_path: Path) -> None:
