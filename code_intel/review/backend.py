@@ -21,7 +21,8 @@ from importlib.util import find_spec
 
 Complete = Callable[[str, str], str]  # (prompt, model) -> the model's text
 
-ISOLATION_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+#: no CLAUDE.md, no auto-memory, and no git status of a repository the work folder may sit in (it reached prompts)
+ISOLATION_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1"}
 CLI_TIMEOUT = 900  # seconds for one answer
 
 
