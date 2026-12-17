@@ -57,7 +57,7 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
 @click.option("--graph-tools", "graph_tools", is_flag=True, default=False,
               help="With --backend codex: give the model code-intel's graph of the change's head as read-only tools it "
-                   "calls while it reviews (lookup, callers, callees, references, impact, co-change, line history), "
+                   "calls while it reviews (review_context first, then context, callers, impact, coupling, why), "
                    "served from the review's own graph. The JSON report's stats record each draw's calls")
 @click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
               help="Ask the model with this prompt instead of the review's own: its {diff}, {evidence}, {base}, {head} "
