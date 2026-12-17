@@ -67,8 +67,20 @@ def test_a_flat_hit_and_missing_names_read_as_question_marks():
         "### ?",
         "**source:** pr_review | **score:** 0.000",
     ]
-    assert query_intent._format_hit({"fields": {"_id": "inner"}}).startswith("### inner\n")
+    assert query_intent._format_hit({"fields": {"_id": "inner"}}).startswith("### inner\n**source:** ? | ")
     assert query_intent._format_hit({"_id": "outer", "fields": {"_id": "inner"}}).startswith("### outer\n")
+
+
+def test_long_values_are_shown_whole_and_only_a_sha_is_cut():
+    long = "x" * 30
+    block = intent_block(commit_sha=SHA, pr_number="0042", author=long, date=long, linear_issue_id=long, notion_page_id=long)
+    assert f"commit: `0123456789` | PR: #0042 | author: {long} | date: {long}" in block
+    assert f"**provenance:** commit `0123456789` -> PR #0042 -> Linear {long} -> Notion doc" in block
+
+
+def test_a_falsy_match_confidence_is_left_out_and_any_snippet_is_shown_as_text():
+    assert "match confidence" not in intent_block(match_confidence=0)
+    assert intent_block(raw_text=12345).endswith("\n> 12345")
 
 
 # -- query_feature ------------------------------------------------------------------------------------------------
@@ -96,6 +108,12 @@ def test_a_feature_hit_falls_back_to_its_slug_and_leaves_out_what_it_lacks():
     assert feature_block(feature_slug="checkout") == "### checkout -- ?\n**slug:** checkout | **score:** 0.500"
     assert feature_block(date="2026-01-02", scope_type="").endswith("**score:** 0.500\ndate: 2026-01-02")
     assert feature_block(content="y" * 600).endswith("\n> " + "y" * 500)
+
+
+def test_a_flat_feature_hit_without_a_score_and_long_meta():
+    long = "z" * 30
+    block = query_feature._format_hit({"feature_slug": "s", "section": "Use", "date": long, "scope_type": long})
+    assert block == f"### s -- Use\n**slug:** s | **score:** 0.000\ndate: {long} | scope: {long}"
 
 
 # -- the shared helper ---------------------------------------------------------------------------------------------

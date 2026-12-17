@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 _SNIPPET_MAX = 500
 
-#: The meta line: each of these fields a hit has.
+#: The meta line: each of these fields whose value is truthy, in this order.
 _META: tuple[ShownField, ...] = (
     ("date", lambda date: f"date: {date}"),
     ("scope_type", lambda scope: f"scope: {scope}"),

@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 _SNIPPET_MAX = 500
 
-#: The meta line: each of these fields a hit has.
+#: The meta line: each of these fields whose value is truthy, in this order.
 _META: tuple[ShownField, ...] = (
     ("commit_sha", lambda sha: f"commit: `{sha[:10]}`"),
     ("pr_number", lambda number: f"PR: #{number}"),
@@ -27,7 +27,7 @@ _META: tuple[ShownField, ...] = (
     ("date", lambda date: f"date: {date}"),
 )
 
-#: The provenance chain (code -> commit -> PR -> Linear -> Notion), shown when it has two links or more.
+#: The provenance chain (commit -> PR -> Linear issue -> Notion doc), shown when two links or more are truthy.
 _PROVENANCE: tuple[ShownField, ...] = (
     ("commit_sha", lambda sha: f"commit `{sha[:10]}`"),
     ("pr_number", lambda number: f"PR #{number}"),
