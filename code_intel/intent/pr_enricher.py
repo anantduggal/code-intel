@@ -12,7 +12,13 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from code_intel.intent.models import IntentRecord
-from code_intel.intent.pull_requests import author_login, fetch_pr_details, merged_pr_numbers, pr_comments, pr_file_paths
+from code_intel.intent.pull_requests import (
+    author_login,
+    comments_and_reviews,
+    fetch_pr_details,
+    pr_file_paths,
+    pr_numbers_by_merge_commit,
+)
 from code_intel.intent.store import IntentStore
 
 logger = logging.getLogger(__name__)
@@ -62,7 +68,7 @@ def enrich_with_pr_data(
     Returns:
         Number of intent records upserted.
     """
-    mapping = merged_pr_numbers(repo_path, max_prs)
+    mapping = pr_numbers_by_merge_commit(repo_path, max_prs)
     if not mapping:
         logger.info("No PR mapping found; skipping PR enrichment")
         return 0
@@ -191,7 +197,7 @@ def _build_pr_review_records(
 
 def _review_texts(pr: dict[str, object]) -> Iterator[tuple[str, str]]:
     """Yield (body, author login) for each non-trivial issue comment, then each non-trivial review."""
-    for item in pr_comments(pr):
+    for item in comments_and_reviews(pr):
         body = str(item.get("body", ""))
         if not _is_trivial_pr_comment(body):  # blank bodies too: they are under its minimum length
             yield body, author_login(item)

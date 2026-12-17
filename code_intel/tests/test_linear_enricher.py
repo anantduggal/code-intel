@@ -137,7 +137,7 @@ def enrich(
         fetched.append(number)
         return prs[number]
 
-    monkeypatch.setattr(linear_enricher, "merged_pr_numbers", build_mapping)
+    monkeypatch.setattr(linear_enricher, "pr_numbers_by_merge_commit", build_mapping)
     monkeypatch.setattr(linear_enricher, "_fetch_pr_details_for_enrichment", fetch)
     monkeypatch.setattr(linear_enricher, "_get_repo_url", lambda _repo: REPO_URL)
     monkeypatch.setattr(linear_enricher, "_linear_query", linear.query)

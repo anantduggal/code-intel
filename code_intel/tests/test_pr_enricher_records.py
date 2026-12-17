@@ -148,6 +148,11 @@ def test_review_texts_keep_their_start_when_capped():
     assert (record.content, record.raw_text) == (body[:8000], body[:2048])
 
 
+def test_a_body_that_is_not_text_is_read_as_text():
+    (record,) = _build_pr_review_records({"comments": [{"body": 123456789012345678901}]}, 4, "s")
+    assert record.content == "123456789012345678901"
+
+
 def test_a_comment_or_review_field_that_is_not_a_list_is_skipped():
     pr = {"comments": {"body": LONG}, "reviews": [{"body": LONG}]}
 

@@ -14,7 +14,13 @@ from types import SimpleNamespace
 import pytest
 
 from code_intel.intent import pull_requests
-from code_intel.intent.pull_requests import author_login, fetch_pr_details, merged_pr_numbers, pr_comments, pr_file_paths
+from code_intel.intent.pull_requests import (
+    author_login,
+    comments_and_reviews,
+    fetch_pr_details,
+    pr_file_paths,
+    pr_numbers_by_merge_commit,
+)
 
 REPO = Path("/repo")
 
@@ -47,9 +53,10 @@ def test_merged_prs_are_keyed_by_merge_commit(gh):
             {"number": 10, "mergeCommit": {"oid": ""}},
             {"number": 11, "mergeCommit": "ccc"},
             {"number": 12},
+            {"number": 13, "mergeCommit": {"oid": "bbb"}},
         ]
     )
-    assert merged_pr_numbers(REPO, 50) == {"aaa": 7, "bbb": 8}
+    assert pr_numbers_by_merge_commit(REPO, 50) == {"aaa": 7, "bbb": 13}  # a repeated sha: the later PR wins
     ((cmd, options),) = gh.calls
     assert cmd == ["gh", "pr", "list", "--state", "merged", "--limit", "50", "--json", "number,mergeCommit"]
     assert options == {"cwd": REPO, "capture_output": True, "text": True, "check": True}
@@ -66,19 +73,26 @@ def test_merged_prs_are_keyed_by_merge_commit(gh):
 def test_merged_prs_are_empty_with_a_warning_when_gh_cannot_answer(gh, caplog, error, stdout, warning):
     gh.error, gh.stdout = error, stdout
     with caplog.at_level(logging.WARNING, logger="code_intel.intent.pull_requests"):
-        assert merged_pr_numbers(REPO, 5) == {}
-    assert [r.getMessage() for r in caplog.records] == [warning]
+        assert pr_numbers_by_merge_commit(REPO, 5) == {}
+    assert [(r.name, r.levelname, r.getMessage()) for r in caplog.records] == [("code_intel.intent.pull_requests", "WARNING", warning)]
 
 
 # -- gh pr view --------------------------------------------------------------------------------------------------
 
 
-def test_pr_details_ask_for_every_field_the_readers_use(gh):
+def test_pr_details_ask_gh_for_a_fixed_set_of_fields(gh):
     gh.stdout = json.dumps({"title": "Fix cache", "files": []})
     assert fetch_pr_details(REPO, 42) == {"title": "Fix cache", "files": []}
     ((cmd, options),) = gh.calls
     assert cmd == ["gh", "pr", "view", "42", "--json", "body,comments,reviews,labels,title,author,mergedAt,files"]
-    assert options["cwd"] == REPO and options["check"] is True
+    assert options == {"cwd": REPO, "capture_output": True, "text": True, "check": True}
+
+
+@pytest.mark.parametrize("fetch", [lambda: pr_numbers_by_merge_commit(REPO, 5), lambda: fetch_pr_details(REPO, 42)], ids=["list", "view"])
+def test_an_os_error_other_than_a_missing_gh_is_not_swallowed(gh, fetch):
+    gh.error = PermissionError(13, "Permission denied")
+    with pytest.raises(PermissionError):
+        fetch()
 
 
 @pytest.mark.parametrize(
@@ -93,7 +107,7 @@ def test_pr_details_are_none_with_a_warning_when_gh_cannot_answer(gh, caplog, er
     gh.error, gh.stdout = error, stdout
     with caplog.at_level(logging.WARNING, logger="code_intel.intent.pull_requests"):
         assert fetch_pr_details(REPO, 42) is None
-    assert [r.getMessage() for r in caplog.records] == [warning]
+    assert [(r.name, r.levelname, r.getMessage()) for r in caplog.records] == [("code_intel.intent.pull_requests", "WARNING", warning)]
 
 
 # -- reading the JSON --------------------------------------------------------------------------------------------
@@ -113,8 +127,8 @@ def test_files_without_a_name_or_not_objects_are_left_out():
 
 def test_comments_come_before_reviews_and_non_objects_are_left_out():
     pr = {"reviews": [{"body": "r1"}, "x"], "comments": [{"body": "c1"}, None, {"body": "c2"}]}
-    assert [item["body"] for item in pr_comments(pr)] == ["c1", "c2", "r1"]
-    assert list(pr_comments({"comments": "hi", "reviews": None})) == []
+    assert [item["body"] for item in comments_and_reviews(pr)] == ["c1", "c2", "r1"]
+    assert list(comments_and_reviews({"comments": "hi", "reviews": None})) == []
 
 
 @pytest.mark.parametrize(

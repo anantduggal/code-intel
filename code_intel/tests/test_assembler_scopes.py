@@ -109,13 +109,13 @@ def test_only_a_scopes_python_files_are_looked_up_as_symbols(monkeypatch, tmp_pa
 def test_a_pr_scope_carries_its_body_and_the_comments_and_reviews_that_hold_text(monkeypatch, tmp_path):
     pr = {
         "body": "Cart totals were off by one.",
-        "comments": [{"body": "LGTM"}, {"body": "  \n"}, {}],
+        "comments": [{"body": "LGTM"}, {"body": "  \n"}, {}, {"body": 42}],
         "reviews": [{"body": "Approved with nits"}],
     }
     ctx = assemble(monkeypatch, tmp_path, "12", World(pr=pr))
 
     assert ctx.pr_description == "Cart totals were off by one."
-    assert ctx.pr_comments == ["LGTM", "Approved with nits"]
+    assert ctx.pr_comments == ["LGTM", "42", "Approved with nits"]
 
 
 def test_a_pr_with_a_null_body_has_an_empty_description(monkeypatch, tmp_path):
