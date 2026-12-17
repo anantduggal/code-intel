@@ -15,6 +15,12 @@
   by default): the commits that touched it (PRs and stated reasons by the `why` tool's rules, mechanical commits
   folded), the symbols changed with lines added and removed, counted on today's lines, and a symbol's callers and
   callees that changed too. It reads local git history only (design decision 0125).
+- **TypeScript and JavaScript routes.** In a `--frontend` repository, three framework plug-ins turn each route into
+  an `Endpoint` node linked to its handler, and mark the code the framework calls as alive: `express` (Express, Hono,
+  Koa Router and Fastify, with mounts across files), `nestjs` (controllers, with the global prefix) and `nextjs` (the
+  pages and app routers). On Express v5.1.0's examples, Nest v11.2.14's samples and next-learn, the plug-ins find all
+  148 hand-listed routes and no others (`eval/score_routes.py`; the Frameworks page, `docs/frameworks.md`, and
+  decision 0066).
 - **Module pages say why each change was made.** The history on a `code-intel docs` page gives each change its PR,
   issues and the reason its message states, by the `why` tool's rules. Mechanical commits are left out, and the
   commit that added the module is named when the full history was read. Each cited commit is a `history` fact
