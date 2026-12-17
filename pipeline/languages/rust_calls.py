@@ -1767,47 +1767,17 @@ class CallTracer:
         return r
 
     def combinator_ret(self, recv: Ty, name: str, closure, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """What a std combinator given a closure returns (`map`, `filter_map`, `and_then`, ...), from the closure's own
+        return type (`_COMBINATORS`, by the receiver's family); any other method by `std_ret`."""
         if recv.last in _DEREF and recv.args and recv.args[0] is not None and name not in _WRAPPER_OWN:
             return self.combinator_ret(recv.args[0], name, closure, src, frame, cache, depth)
         params = self.closure_params(recv, name)
         if params is not None:
             cache.setdefault(("hint", closure.id), params)
-        last = recv.last
-        if last in _SEQ:
-            if name == "map":
-                return _ext("Iter", self.closure_ret(closure, params, src, frame, cache, depth))
-            if name in ("filter_map", "find_map", "map_while"):
-                r = self.closure_ret(closure, params, src, frame, cache, depth)
-                return _ext("Iter" if name != "find_map" else "Option",
-                            r.arg(0) if r is not None and r.kind == "ext" and r.last == "Option" else None)
-            if name in ("filter", "inspect", "take_while", "skip_while"):
-                return recv
-            if name in ("find", "max_by_key", "min_by_key", "max_by", "min_by"):
-                return _ext("Option", recv.arg(0))
-            return None
-        if last == "Option":
-            if name == "map":
-                return _ext("Option", self.closure_ret(closure, params, src, frame, cache, depth))
-            if name in ("and_then", "map_or", "map_or_else"):
-                return self.closure_ret(closure, params, src, frame, cache, depth)
-            if name in ("filter", "inspect", "or_else", "take_if"):
-                return recv
-            if name in ("unwrap_or_else",):
-                return recv.arg(0)
-            return None
-        if last == "Result":
-            if name == "map":
-                return _ext("Result", self.closure_ret(closure, params, src, frame, cache, depth), recv.arg(1))
-            if name == "and_then":
-                return self.closure_ret(closure, params, src, frame, cache, depth)
-            if name == "map_err":
-                return _ext("Result", recv.arg(0), self.closure_ret(closure, params, src, frame, cache, depth))
-            if name in ("unwrap_or_else",):
-                return recv.arg(0)
-            if name in ("inspect", "inspect_err", "or_else"):
-                return recv
-            return None
-        return self.std_ret(recv, name)
+        family = _COMBINATORS.get(recv.last)
+        if family is None:
+            return self.std_ret(recv, name)
+        return family(recv, name, lambda: self.closure_ret(closure, params, src, frame, cache, depth))
 
 
 def _fields_of_known(ty: Ty | None, name: str) -> tuple[dict | None, Ty | None] | None:
@@ -2089,6 +2059,57 @@ _STD_RET: dict[str, Callable[[Ty, str], Ty | None]] = {
     **dict.fromkeys(_MAP, _map_ret),
     "Receiver": _receiver_ret,
     "Entry": _entry_ret,
+}
+
+
+
+# -- std combinators given a closure, by the receiver's family (CallTracer.combinator_ret); ``ret`` is the closure's
+# return type, read only where it is needed
+def _seq_combinator(recv: Ty, name: str, ret: Callable[[], Ty | None]) -> Ty | None:
+    """An iterator or a sequence."""
+    if name == "map":
+        return _ext("Iter", ret())
+    if name in ("filter_map", "find_map", "map_while"):
+        r = ret()
+        return _ext("Iter" if name != "find_map" else "Option",
+                    r.arg(0) if r is not None and r.kind == "ext" and r.last == "Option" else None)
+    if name in ("filter", "inspect", "take_while", "skip_while"):
+        return recv
+    if name in ("find", "max_by_key", "min_by_key", "max_by", "min_by"):
+        return _ext("Option", recv.arg(0))
+    return None
+
+
+def _option_combinator(recv: Ty, name: str, ret: Callable[[], Ty | None]) -> Ty | None:
+    if name == "map":
+        return _ext("Option", ret())
+    if name in ("and_then", "map_or", "map_or_else"):
+        return ret()
+    if name in ("filter", "inspect", "or_else", "take_if"):
+        return recv
+    if name in ("unwrap_or_else",):
+        return recv.arg(0)
+    return None
+
+
+def _result_combinator(recv: Ty, name: str, ret: Callable[[], Ty | None]) -> Ty | None:
+    if name == "map":
+        return _ext("Result", ret(), recv.arg(1))
+    if name == "and_then":
+        return ret()
+    if name == "map_err":
+        return _ext("Result", recv.arg(0), ret())
+    if name in ("unwrap_or_else",):
+        return recv.arg(0)
+    if name in ("inspect", "inspect_err", "or_else"):
+        return recv
+    return None
+
+
+_COMBINATORS: dict[str, Callable[[Ty, str, Callable[[], Ty | None]], Ty | None]] = {
+    **dict.fromkeys(_SEQ, _seq_combinator),
+    "Option": _option_combinator,
+    "Result": _result_combinator,
 }
 
 
