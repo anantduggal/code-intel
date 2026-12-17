@@ -99,15 +99,26 @@ class KotlinProfile:
 
 
 def expect_actual_halves(result: dict, graph) -> list[str]:
-    """Unmatched graph nodes whose expect/actual counterpart matched the shared symbol (same qualified name)."""
+    """Unmatched graph nodes whose expect/actual counterpart matched the shared symbol (same qualified name). The
+    compiler gives both halves one symbol. A member of an ``expect`` or ``actual`` type is a half too: an expect
+    class's members are expect without the modifier."""
     extras = set(result["_detail"]["extra_nodes"])
     nodes = {n.id: n for n in graph.iter_nodes()}
     matched = {nodes[i].qualified_name for i in nodes if i not in extras and nodes[i].qualified_name}
-    return sorted(
-        i
-        for i in extras
-        if i in nodes and nodes[i].qualified_name in matched and {"expect", "actual"} & set((nodes[i].metadata or {}).get("modifiers", []))
-    )
+    in_file = {(n.file_path, n.qualified_name): n for n in nodes.values() if n.qualified_name}
+    return sorted(i for i in extras if i in nodes and nodes[i].qualified_name in matched and _is_half(nodes[i], in_file))
+
+
+def _is_half(node, in_file: dict) -> bool:
+    """``node`` or a type around it in its file is marked ``expect`` or ``actual``."""
+    qname = node.qualified_name
+    while qname:
+        around = in_file.get((node.file_path, qname))
+        if around is not None and {"expect", "actual"} & set((around.metadata or {}).get("modifiers", [])):
+            return True
+        package, _, local = qname.rpartition(":")
+        qname = f"{package}:{local.rsplit('.', 1)[0]}" if "." in local else ""
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:

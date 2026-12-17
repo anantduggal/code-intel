@@ -145,3 +145,31 @@ def test_the_other_half_of_an_expect_actual_pair_is_set_apart() -> None:
     graph = SimpleNamespace(iter_nodes=lambda: iter(nodes))
     extras = ["jvm/Clock.kt:stamp:Function", "jvm/Clock.kt:helper:Function"]
     assert expect_actual_halves({"_detail": {"extra_nodes": extras}}, graph) == ["jvm/Clock.kt:stamp:Function"]
+
+
+def test_a_member_of_an_expect_type_is_a_half_without_its_own_modifier() -> None:
+    """An expect class's members are expect implicitly: the common half of `Sink.flush` carries no modifier."""
+
+    def node(path: str, local: str, kind: NodeKind, modifiers: list[str]) -> Node:
+        return Node(
+            f"{path}:{local}:{kind}",
+            local.rsplit(".", 1)[-1],
+            kind,
+            path,
+            1,
+            1,
+            qualified_name=f"shop:{local}",
+            metadata={"modifiers": modifiers},
+        )
+
+    nodes = [
+        node("common/Sink.kt", "Sink", NodeKind.INTERFACE, ["expect"]),
+        node("common/Sink.kt", "Sink.flush", NodeKind.METHOD, []),
+        node("jvm/Sink.kt", "Sink", NodeKind.INTERFACE, ["actual"]),
+        node("jvm/Sink.kt", "Sink.flush", NodeKind.METHOD, ["actual"]),
+        node("jvm/Pipe.kt", "Pipe.flush", NodeKind.METHOD, []),  # no expect/actual around it: a real extra
+        node("common/Pipe.kt", "Pipe.flush", NodeKind.METHOD, []),
+    ]
+    graph = SimpleNamespace(iter_nodes=lambda: iter(nodes))
+    extras = ["common/Sink.kt:Sink.flush:Method", "jvm/Pipe.kt:Pipe.flush:Method"]
+    assert expect_actual_halves({"_detail": {"extra_nodes": extras}}, graph) == ["common/Sink.kt:Sink.flush:Method"]
