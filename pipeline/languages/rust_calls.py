@@ -1272,89 +1272,143 @@ class CallTracer:
     }
 
     def call_type(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """The type a call returns: a resolved function's; else a std method's on its receiver's type, a constructor's
+        (`Some(x)`, a tuple struct, `Enum::Variant(..)`, `T::new(x)`) or a channel pair's."""
         callee, _tier, _extra = self.resolve_call(node, src, frame, cache)
-        fn = node.child_by_field_name("function")
-        if fn is not None and fn.type == "generic_function":
-            fn = fn.child_by_field_name("function")
+        fn = _callee_of(node)
         if fn is None:
             return None
         recv = None
         if fn.type == "field_expression":
             recv = self.infer(fn.child_by_field_name("value"), src, frame, cache, depth + 1)
         if callee is not None and callee.kind in ("fn", "method"):
-            if recv is None and fn.type == "scoped_identifier":
-                segs, _q = self.segments(fn, src)
-                if segs and segs[0] == "Self":
-                    recv = frame.scope.self_ty
-                elif len(segs) >= 2:
-                    recv = self.ty_path(segs[:-1], frame.scope)
-                    recv = recv if recv is not None and recv.kind == "item" else None
+            if fn.type == "scoped_identifier":
+                recv = self._path_receiver(fn, src, frame)
             return self.ret(callee, recv)
         args = node.child_by_field_name("arguments")
         if fn.type == "field_expression":
-            fld = fn.child_by_field_name("field")
-            if recv is None or fld is None:
-                return None
-            name = _t(fld, src)
-            turbofish = self.turbofish(node, src, frame)
-            if turbofish is not None and name in ("collect", "into", "sum", "product"):
-                return turbofish
-            if turbofish is not None and name in ("parse", "try_into"):
-                return _ext("Result", turbofish)
-            if name in ("clone", "to_owned", "clone_from") and recv.kind in ("item", "tuple"):
-                return recv
-            if recv.kind == "bound" and recv.path and name in ("as_ref", "borrow", "into"):
-                return recv.arg(0)
-            recv = self.as_iter(recv, name)
-            if name == "zip" and recv.kind == "ext" and recv.last in _SEQ and args is not None and args.named_children:
-                other = self.infer(args.named_children[0], src, frame, cache, depth + 1)
-                other_elem = self.elem(other) if other is not None and other.last not in ("Iter",) else (
-                    other.arg(0) if other is not None else None)
-                return _ext("Iter", Ty("tuple", args=(recv.arg(0), other_elem)))
-            closure = next((c for c in (args.named_children if args is not None else [])
-                            if c.type == "closure_expression"), None)
-            if closure is not None and recv.kind == "ext":
-                return self.combinator_ret(recv, name, closure, src, frame, cache, depth)
-            return self.std_ret(recv, name)
-        first = args.named_children[0] if args is not None and args.named_children else None
+            return self._method_type(node, fn, recv, args, src, frame, cache, depth)
+        first = _first_arg(args)
         if fn.type == "identifier":
-            name = _t(fn, src)
-            local = frame.env.get(name)
-            if local is not None and local.kind == "closure":
-                closure, csrc = local.item
-                return self.closure_ret(closure, None, csrc, frame, cache, depth)
-            if name == "Some":
-                return _ext("Option", self.infer(first, src, frame, cache, depth + 1))
-            if name == "Ok":
-                return _ext("Result", self.infer(first, src, frame, cache, depth + 1))
-            item = frame.locals.get(name) or (callee if callee is not None else None)
-            if item is None:
-                t = self.res.in_module(frame.module, name, set(), ns="value")
-                item = t[1] if t is not None and t[0] == "item" else None
-            if item is not None and item.kind in ("struct", "union"):  # tuple struct constructor
-                return Ty("item", item)
-            return None
+            return self._named_call_type(fn, callee, first, src, frame, cache, depth)
         if fn.type == "scoped_identifier":
-            segs, _q = self.segments(fn, src)
-            if segs and segs[-1] in ("channel", "sync_channel", "unbounded", "bounded", "unbounded_channel"):
-                tf = self.turbofish(node, src, frame)
-                return Ty("tuple", args=(_ext("Sender", tf), _ext("Receiver", tf)))
-            if len(segs) >= 2:
-                prefix = self.ty_path(segs[:-1], frame.scope)
-                if prefix is not None and prefix.kind == "item" and prefix.item.kind == "enum":
-                    return Ty("item", prefix.item)  # Enum::Variant(..)
-                if prefix is not None and prefix.kind == "ext" and segs[-1] in ("new", "from", "pin"):
-                    if prefix.last in _DEREF or prefix.last in ("Mutex", "RwLock", "RefCell", "Cell"):
-                        return _ext(prefix.last, self.infer(first, src, frame, cache, depth + 1))
-                    return prefix
-                if prefix is not None and prefix.kind == "ext" and segs[-1] in ("default", "with_capacity"):
-                    return prefix
-                if prefix is not None and prefix.kind == "item" and segs[-1] in ("default", "parse", "parse_from",
-                                                                                  "from_args"):
-                    return prefix  # derived (`#[derive(Default)]`, clap's `#[derive(Parser)]`): no impl in the source
-                if prefix is not None and prefix.kind == "item" and segs[-1] in ("try_parse", "try_parse_from"):
-                    return _ext("Result", prefix)
+            return self._path_call_type(node, fn, first, src, frame, cache, depth)
+        return None
+
+    def _path_receiver(self, fn, src: bytes, frame: Frame) -> Ty | None:
+        """The type a path call names before its function: `Self::f()`, `Type::f()`; None for a module's function."""
+        segs, _q = self.segments(fn, src)
+        if segs and segs[0] == "Self":
+            return frame.scope.self_ty
+        if len(segs) >= 2:
+            recv = self.ty_path(segs[:-1], frame.scope)
+            return recv if recv is not None and recv.kind == "item" else None
+        return None
+
+    def _method_type(self, node, fn, recv: Ty | None, args, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """A method the plug-in did not resolve, on a receiver whose type it knows: std's conversions, iterators and
+        containers."""
+        fld = fn.child_by_field_name("field")
+        if recv is None or fld is None:
             return None
+        name = _t(fld, src)
+        converted = self._converted(node, recv, name, src, frame)
+        if converted is not None:
+            return converted
+        if recv.kind == "bound" and recv.path and name in ("as_ref", "borrow", "into"):
+            return recv.arg(0)
+        return self._iterator_method(self._as_iter(recv, name), name, args, src, frame, cache, depth)
+
+    def _iterator_method(self, recv: Ty, name: str, args, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """`zip`, a combinator given a closure (`map(|x| ..)`), or another std method, on a receiver seen as an
+        iterator where it is one."""
+        zipped = self._zipped(recv, name, args, src, frame, cache, depth)
+        if zipped is not None:
+            return zipped
+        closure = next((c for c in (args.named_children if args is not None else [])
+                        if c.type == "closure_expression"), None)
+        if closure is not None and recv.kind == "ext":
+            return self.combinator_ret(recv, name, closure, src, frame, cache, depth)
+        return self.std_ret(recv, name)
+
+    def _converted(self, node, recv: Ty, name: str, src: bytes, frame: Frame) -> Ty | None:
+        """`collect::<T>()`, `parse::<T>()` and their kin from their turbofish; `clone()` of a known type."""
+        turbofish = self.turbofish(node, src, frame)
+        if turbofish is not None and name in ("collect", "into", "sum", "product"):
+            return turbofish
+        if turbofish is not None and name in ("parse", "try_into"):
+            return _ext("Result", turbofish)
+        if name in ("clone", "to_owned", "clone_from") and recv.kind in ("item", "tuple"):
+            return recv
+        return None
+
+    def _zipped(self, recv: Ty, name: str, args, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """`a.zip(b)` on a sequence: an iterator of pairs; None for any other call."""
+        first = _first_arg(args)
+        if name != "zip" or recv.kind != "ext" or recv.last not in _SEQ or first is None:
+            return None
+        return self._zip_type(recv, first, src, frame, cache, depth)
+
+    def _zip_type(self, recv: Ty, arg, src: bytes, frame: Frame, cache, depth: int) -> Ty:
+        other = self.infer(arg, src, frame, cache, depth + 1)
+        other_elem = self.elem(other) if other is not None and other.last not in ("Iter",) else (
+            other.arg(0) if other is not None else None)
+        return _ext("Iter", Ty("tuple", args=(recv.arg(0), other_elem)))
+
+    def _named_call_type(self, fn, callee, first, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """A call of a plain name: a local closure, `Some(x)`, `Ok(x)`, or a tuple struct's constructor."""
+        name = _t(fn, src)
+        local = frame.env.get(name)
+        if local is not None and local.kind == "closure" and local.item is not None:
+            closure, csrc = local.item
+            return self.closure_ret(closure, None, csrc, frame, cache, depth)
+        if name == "Some":
+            return _ext("Option", self.infer(first, src, frame, cache, depth + 1))
+        if name == "Ok":
+            return _ext("Result", self.infer(first, src, frame, cache, depth + 1))
+        return self._tuple_struct(name, callee, frame)
+
+    def _tuple_struct(self, name: str, callee, frame: Frame) -> Ty | None:
+        """The struct a call of ``name`` constructs, when ``name`` is a tuple struct's."""
+        item = frame.locals.get(name) or (callee if callee is not None else None)
+        if item is None:
+            t = self.res.in_module(frame.module, name, set(), ns="value")
+            item = t[1] if t is not None and t[0] == "item" else None
+        if item is not None and item.kind in ("struct", "union"):  # tuple struct constructor
+            return Ty("item", item)
+        return None
+
+    def _path_call_type(self, node, fn, first, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """A call of a path the plug-in did not resolve: a channel's constructor, or what a type's `new`, `default`,
+        variant or derived `parse` makes."""
+        segs, _q = self.segments(fn, src)
+        if segs and segs[-1] in ("channel", "sync_channel", "unbounded", "bounded", "unbounded_channel"):
+            tf = self.turbofish(node, src, frame)
+            return Ty("tuple", args=(_ext("Sender", tf), _ext("Receiver", tf)))
+        prefix = self.ty_path(segs[:-1], frame.scope) if len(segs) >= 2 else None
+        return self._made_by(prefix, segs[-1], first, src, frame, cache, depth) if prefix is not None else None
+
+    def _made_by(self, prefix: Ty, last: str, first, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """What `prefix::last(first)` makes, for the constructors the plug-in knows."""
+        if prefix.kind == "item" and prefix.item is not None and prefix.item.kind == "enum":
+            return Ty("item", prefix.item)  # Enum::Variant(..)
+        if prefix.kind == "ext":
+            return self._std_made_by(prefix, last, first, src, frame, cache, depth)
+        if prefix.kind == "item" and last in ("default", "parse", "parse_from", "from_args"):
+            return prefix  # derived (`#[derive(Default)]`, clap's `#[derive(Parser)]`): no impl in the source
+        if prefix.kind == "item" and last in ("try_parse", "try_parse_from"):
+            return _ext("Result", prefix)
+        return None
+
+    def _std_made_by(self, prefix: Ty, last: str, first, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """`Box::new(x)`, `Arc::from(x)`, `Mutex::new(x)` wrap their argument's type; a std type's other `new`,
+        `from`, `pin`, `default` and `with_capacity` make that type."""
+        if last in ("new", "from", "pin"):
+            if prefix.last in _DEREF or prefix.last in ("Mutex", "RwLock", "RefCell", "Cell"):
+                return _ext(prefix.last, self.infer(first, src, frame, cache, depth + 1))
+            return prefix
+        if last in ("default", "with_capacity"):
+            return prefix
         return None
 
     def fill_collect(self, target: Ty, call, src: bytes, frame: Frame, cache) -> Ty:
@@ -1617,7 +1671,10 @@ class CallTracer:
 
     def as_iter(self, ty: Ty | None, name: str) -> Ty | None:
         """A workspace type implementing Iterator, seen as ``Iter<Item>`` for std adapters it does not define."""
-        if ty is not None and ty.kind == "item" and "Item" in ty.item.assoc and name not in ty.item.members:
+        return None if ty is None else self._as_iter(ty, name)
+
+    def _as_iter(self, ty: Ty, name: str) -> Ty:
+        if ty.kind == "item" and ty.item is not None and "Item" in ty.item.assoc and name not in ty.item.members:
             return _ext("Iter", self.elem(ty))
         return ty
 
@@ -1698,6 +1755,19 @@ class CallTracer:
                 return recv
             return None
         return self.std_ret(recv, name)
+
+
+def _first_arg(args):
+    """A call's first argument, or None."""
+    return args.named_children[0] if args is not None and args.named_children else None
+
+
+def _callee_of(call):
+    """The node a call names: `f` in `f(..)` and in `f::<T>(..)`."""
+    fn = call.child_by_field_name("function")
+    if fn is not None and fn.type == "generic_function":
+        fn = fn.child_by_field_name("function")
+    return fn
 
 
 def _restore(frame: Frame, saved: dict) -> None:
