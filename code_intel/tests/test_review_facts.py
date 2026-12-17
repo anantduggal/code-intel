@@ -12,7 +12,7 @@ from code_intel.qa.test_runs import run_selected_tests
 from code_intel.review.checks import Context
 from code_intel.review.cli import review_command
 from code_intel.review.engine import review
-from code_intel.review.facts import as_lines, caller_facts, cited_code, evidence_block
+from code_intel.review.facts import as_lines, caller_facts, cited_code, evidence_block, history_facts
 from code_intel.review.model import Report
 
 CART = "def total(items):\n    return sum(items)\n"
@@ -197,3 +197,29 @@ def test_a_verifier_gets_the_code_behind_the_cited_ids_and_unknown_ids_are_said_
     text = cited_code(report, ["caller:shop/api.py:5", "caller:shop/api.py:5", "caller:nowhere.py:1"])
     assert text.count("[caller:shop/api.py:5]") == 1 and "    >     5 |     return total(items) + 1" in text
     assert text.endswith("[caller:nowhere.py:1] not a code-intel fact of this change")
+
+
+def _fix_then_undo(git_repo, fix_subject: str, date: str | None = None):
+    repo = _shop(git_repo)
+    repo.write("shop/cart.py", "def total(items):\n    if items is None:\n        return 0\n    return sum(items)\n")
+    repo.commit(fix_subject, date=date)
+    repo.write("README.md", "shop\n")
+    repo.commit("readme")  # the base: dated now, so the fix's age is its age before the base
+    repo.write("shop/cart.py", CART)
+    repo.commit("simplify total")
+    return repo, review(repo.path, "HEAD~1..HEAD")
+
+
+def test_a_recent_fix_this_change_deletes_is_a_history_fact(git_repo):
+    repo, report = _fix_then_undo(git_repo, "fix: total crashed on None (#12)")
+    [fact] = history_facts(repo.path, report)
+    assert (fact.kind, fact.path, fact.line, fact.text) == ("history", "shop/cart.py", 2, "fix: total crashed on None (#12)")
+    assert fact.id.startswith("fix:") and "this change deletes 2 of its lines" in fact.fact
+    assert fact.id not in {f.id for f in report.facts}  # only when asked: the default block is unchanged
+
+
+def test_a_deleted_line_that_was_not_a_fix_or_is_old_is_not_history(git_repo):
+    repo, report = _fix_then_undo(git_repo, "add a None default")
+    assert history_facts(repo.path, report) == []
+    repo, report = _fix_then_undo(git_repo, "fix: None", date="2001-01-01T00:00:00")
+    assert history_facts(repo.path, report, days=30) == []
