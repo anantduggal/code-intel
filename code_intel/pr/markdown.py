@@ -8,6 +8,7 @@ character limit: lists are cut at a display limit and the details section is the
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 MARKER = "<!-- code-intel:pr-report -->"
@@ -79,94 +80,174 @@ def render_markdown(
 
 
 def _render(r: dict[str, Any], links: _Links, top: list[str], footer: str, limit: int, details: bool) -> str:
-    c = r["counts"]
-    lines: list[str] = list(top)
-    if not r["changed"] and not r.get("removed"):
-        lines += [("No changed functions, methods or classes found in the graph for this diff "
-                   f"({c['files']} files changed)."), ""]
-        if footer:
-            lines += [f"<sub>{footer}</sub>"]
-        return "\n".join(lines) + "\n"
+    lines = list(top)
+    if r["changed"] or r.get("removed"):
+        for section in _SECTIONS:
+            lines += section(r, links, limit)
+        if details and r["counts"]["affected"]:
+            lines += _every_dependent(r, links)
+    else:
+        lines += [
+            (f"No changed functions, methods or classes found in the graph for this diff ({r['counts']['files']} files changed)."),
+            "",
+        ]
+    if footer:
+        lines.append(f"<sub>{footer}</sub>")
+    return "\n".join(lines) + "\n"
 
+
+def _list(intro: list[str], headers: list[str], rows: list[list[Any]], hidden: int) -> list[str]:
+    """A section's heading and intro, its table, a "…and N more" line when rows were cut, then a blank line."""
+    return [*intro, *_table(headers, rows), *_more(hidden), ""]
+
+
+# the warnings under the headline that need a look first: count key, text
+_FLAGS = (
+    ("removed_referenced", "⚠️ {} removed symbol(s) still referenced"),
+    ("new_dead", "🪦 {} new dead symbol(s)"),
+    ("untested_hubs", "🕸️ {} hub(s) changed with no test reaching them"),
+)
+
+
+def _headline(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    c = r["counts"]
     tiers = " · ".join(f"{TIER_ICON[k]} {c[k]} {TIER_LABEL[k]}" for k in TIER_LABEL)
-    lines.append(f"**{_n(c['changed'], 'changed symbol')}** in {_n(c['files'], 'file')} → **{_n(c['affected'], 'dependent')}** "
-                 f"({tiers}) · **{_n(c['outside_callers'], 'caller')} outside the diff**")
-    flags = []
-    if c.get("removed_referenced"):
-        flags.append(f"⚠️ {c['removed_referenced']} removed symbol(s) still referenced")
-    if c.get("new_dead"):
-        flags.append(f"🪦 {c['new_dead']} new dead symbol(s)")
-    if c.get("untested_hubs"):
-        flags.append(f"🕸️ {c['untested_hubs']} hub(s) changed with no test reaching them")
+    lines = [
+        f"**{_n(c['changed'], 'changed symbol')}** in {_n(c['files'], 'file')} → **{_n(c['affected'], 'dependent')}** "
+        f"({tiers}) · **{_n(c['outside_callers'], 'caller')} outside the diff**"
+    ]
+    flags = [text.format(c[key]) for key, text in _FLAGS if c.get(key)]
     if r.get("capped"):
         flags.append(f"traversed the {r['traversed']} most-called changed symbols")
     if flags:
         lines += ["", " · ".join(flags)]
-    lines.append("")
+    return [*lines, ""]
 
+
+def _checks(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     # graph checks first: they say what will fail; the sections below say who depends on what changed
     from code_intel.review.findings import markdown_lines
 
-    lines += markdown_lines(r, links.loc, limit)
+    return markdown_lines(r, links.loc, limit)
+
+
+def _removed(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     # a removed definition the checks already report (with exact lines) is not listed twice
     removed = [x for x in r.get("removed", []) if x["referenced_by"] and not x.get("covered_by_checks")]
-    if removed:
-        lines += ["#### ⚠️ Removed, but still referenced", ""]
-        rows = [[f"`{x['name']}`", f"`{x['file_path']}:{x['old_line']}` (old)",
-                 ", ".join(links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None)
-                           for ref in x["referenced_by"][:3]) + (f" +{len(x['referenced_by']) - 3}" if len(x["referenced_by"]) > 3 else "")]
-                for x in removed[:limit]]
-        lines += _table(["symbol", "was defined", "still named in"], rows) + _more(len(removed) - limit) + [""]
+    if not removed:
+        return []
+    rows = [
+        [f"`{x['name']}`", f"`{x['file_path']}:{x['old_line']}` (old)", _still_named_in(x["referenced_by"], links)] for x in removed[:limit]
+    ]
+    return _list(["#### ⚠️ Removed, but still referenced", ""], ["symbol", "was defined", "still named in"], rows, len(removed) - limit)
 
+
+def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
+    """The first three places that still name a removed symbol, then how many more."""
+    shown = ", ".join(links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None) for ref in refs[:3])
+    return shown + (f" +{len(refs) - 3}" if len(refs) > 3 else "")
+
+
+def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     oc = r["outside_callers"]
-    if oc:
-        lines += ["#### Callers outside the diff", "",
-                  "Code that depends on what changed but that this pull request does not touch:", ""]
-        rows = [[f"`{_label(x)}`", links.loc(x["file_path"], x["start_line"]), f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']]}",
-                 ", ".join(f"`{n}`" for n in x["reaches"][:3]), x.get("via", "")]
-                for x in oc[:limit]]
-        lines += _table(["caller", "where", "tier", "depends on", "via"], rows) + _more(len(oc) - limit) + [""]
+    if not oc:
+        return []
+    rows = [
+        [
+            f"`{_label(x)}`",
+            links.loc(x["file_path"], x["start_line"]),
+            f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']]}",
+            ", ".join(f"`{n}`" for n in x["reaches"][:3]),
+            x.get("via", ""),
+        ]
+        for x in oc[:limit]
+    ]
+    intro = ["#### Callers outside the diff", "", "Code that depends on what changed but that this pull request does not touch:", ""]
+    return _list(intro, ["caller", "where", "tier", "depends on", "via"], rows, len(oc) - limit)
 
+
+def _changed_symbols(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     changed = sorted(r["changed"], key=lambda s: (-(s.get("callers") or 0), s["file_path"], s["start_line"] or 0))
-    lines += ["#### Changed symbols", ""]
-    rows = [[f"`{_label(s)}`", s["kind"], links.loc(s["file_path"], s["start_line"]), s["change"], s.get("callers", 0)]
-            for s in changed[:limit]]
-    lines += _table(["symbol", "kind", "where", "change", "callers"], rows) + _more(len(changed) - limit) + [""]
+    rows = [
+        [f"`{_label(s)}`", s["kind"], links.loc(s["file_path"], s["start_line"]), s["change"], s.get("callers", 0)] for s in changed[:limit]
+    ]
+    return _list(["#### Changed symbols", ""], ["symbol", "kind", "where", "change", "callers"], rows, len(changed) - limit)
 
-    if r["dead_code"]:
-        lines += ["#### Dead code in this diff", "",
-                  "No caller, import or reference reaches these in the graph:", ""]
-        rows = [[f"`{_label(x)}`", links.loc(x["file_path"], x["start_line"]), "new" if x["new"] else "existing"]
-                for x in r["dead_code"][:limit]]
-        lines += _table(["symbol", "where", "status"], rows) + _more(len(r["dead_code"]) - limit) + [""]
 
-    if r["hubs"]:
-        lines += ["#### Hubs touched", ""]
-        rows = [[f"`{_label(x)}`", links.loc(x["file_path"], x["start_line"]), x["callers"],
-                 "⚠️ none" if x["untested"] else ", ".join(f"`{t}`" for t in x["tests"][:3])]
-                for x in r["hubs"][:limit]]
-        lines += [*_table(["symbol", "where", "callers", "tests that reach it"], rows), ""]
+def _dead_code(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    dead = r["dead_code"]
+    if not dead:
+        return []
+    rows = [[f"`{_label(x)}`", links.loc(x["file_path"], x["start_line"]), "new" if x["new"] else "existing"] for x in dead[:limit]]
+    intro = ["#### Dead code in this diff", "", "No caller, import or reference reaches these in the graph:", ""]
+    return _list(intro, ["symbol", "where", "status"], rows, len(dead) - limit)
 
-    lines += ["#### Suggested tests", ""]
-    if r["tests"]:
-        shown = r["tests"][:25]
-        lines += ["```bash", "python -m pytest " + " ".join(shown), "```", *_more(len(r["tests"]) - len(shown), "more test files")]
-    else:
-        lines.append("No test has a direct path to the changed symbols.")
-    lines.append("")
 
-    if details and c["affected"]:
-        lines += ["<details><summary>Every dependent, by tier</summary>", ""]
-        for key, tier_label in TIER_LABEL.items():
-            rows_all = r["tiers"][key]
-            if not rows_all:
-                continue
-            lines += [f"**{TIER_ICON[key]} {tier_label} ({len(rows_all)})**", ""]
-            rows = [[f"`{_label(x)}`", links.loc(x["file_path"], x["start_line"]), x["depth"],
-                     f"{x['confidence']:.2f}", ", ".join(f"`{n}`" for n in x["reaches"][:2])] for x in rows_all[:50]]
-            lines += _table(["symbol", "where", "depth", "confidence", "via changed"], rows) + _more(len(rows_all) - 50) + [""]
-        lines += ["</details>", ""]
+def _hubs(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    hubs = r["hubs"]
+    if not hubs:
+        return []
+    rows = [
+        [
+            f"`{_label(x)}`",
+            links.loc(x["file_path"], x["start_line"]),
+            x["callers"],
+            "⚠️ none" if x["untested"] else ", ".join(f"`{t}`" for t in x["tests"][:3]),
+        ]
+        for x in hubs[:limit]
+    ]
+    return ["#### Hubs touched", "", *_table(["symbol", "where", "callers", "tests that reach it"], rows), ""]
 
-    if footer:
-        lines.append(f"<sub>{footer}</sub>")
-    return "\n".join(lines) + "\n"
+
+def _tests(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    tests = r["tests"]
+    if not tests:
+        return ["#### Suggested tests", "", "No test has a direct path to the changed symbols.", ""]
+    shown = tests[:25]
+    return [
+        "#### Suggested tests",
+        "",
+        "```bash",
+        "python -m pytest " + " ".join(shown),
+        "```",
+        *_more(len(tests) - len(shown), "more test files"),
+        "",
+    ]
+
+
+# the comment's sections, in order (the details block is added after them when asked for and there is room)
+_SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
+    _headline,
+    _checks,
+    _removed,
+    _outside_callers,
+    _changed_symbols,
+    _dead_code,
+    _hubs,
+    _tests,
+)
+
+
+def _every_dependent(r: dict[str, Any], links: _Links) -> list[str]:
+    """Every dependent by tier, 50 a tier: the details block, the first thing dropped when the comment is too long."""
+    lines = ["<details><summary>Every dependent, by tier</summary>", ""]
+    for key, tier_label in TIER_LABEL.items():
+        tier = r["tiers"][key]
+        if tier:
+            rows = [
+                [
+                    f"`{_label(x)}`",
+                    links.loc(x["file_path"], x["start_line"]),
+                    x["depth"],
+                    f"{x['confidence']:.2f}",
+                    ", ".join(f"`{n}`" for n in x["reaches"][:2]),
+                ]
+                for x in tier[:50]
+            ]
+            lines += _list(
+                [f"**{TIER_ICON[key]} {tier_label} ({len(tier)})**", ""],
+                ["symbol", "where", "depth", "confidence", "via changed"],
+                rows,
+                len(tier) - 50,
+            )
+    return [*lines, "</details>", ""]
