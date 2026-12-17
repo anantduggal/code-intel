@@ -133,6 +133,11 @@ class Verifier:
         # files the reach context's sections named (co-change partners, the tests that reach the change): path -> section
         self.context_files: dict[str, str] = dict(report.stats.get("context_sections", {}).get("files", {}))
         self.callee_sites = _third_hop_sites(report)
+        from code_intel.review.review_context import flag_spans, generator_flags  # a plug-in may import this module
+
+        made = generator_flags(report)  # the review_context generators' flags (skills, text links): code-intel's too
+        self.cited |= {(p["path"], p["line"]) for g in made for p in g.get("proof", []) if p.get("line")}
+        self.flag_spans = flag_spans(made)
         self.changed = ctx.added_ids | ctx.modified_ids | ctx.removed_ids | set(ctx.renamed) | set(ctx.moved)
         self.changed |= set(ctx.renamed.values()) | set(ctx.moved.values())
         self.changed_names = {qual_of(i).split(".")[-1] for i in self.changed}
@@ -224,6 +229,10 @@ class Verifier:
             return "on the cited behavior of a callee of the change (3 hop)"
         if (c.path, c.line) in self.cited:
             return "on a site the graph's checks cited"
+        line = c.line or 0
+        rule = next((r for a, b, r in self.flag_spans.get(c.path, ()) if a <= line <= b), None)
+        if rule is not None:
+            return f"in code a code-intel flag showed ({rule})"
         if self.context_files.get(c.path) == "tests":  # with a line: only a test file; a partner's code was not shown
             return self._context_file(c.path)
         named = sorted(self.changed_names & self._words(c.path)) if is_test_path(c.path) else []

@@ -80,6 +80,29 @@ def default_generators() -> list[Generator]:
     return found
 
 
+def generator_flags(report: Report) -> list[dict[str, Any]]:
+    """The :func:`default_generators`' flags for *report*, each run once per report; one that fails adds none (the
+    review's grounding reads them: a claim on code a flag showed, or citing a flag's id, rests on code-intel)."""
+    out: list[dict[str, Any]] = []
+    for gen in default_generators():
+        try:
+            out += _generated(report, gen)
+        except Exception:  # noqa: BLE001,S112 -- a plug-in's bug must not stop the review; build() names it in its notes
+            continue
+    return out
+
+
+def flag_spans(flags: list[dict[str, Any]]) -> dict[str, list[tuple[int, int, str]]]:
+    """The blocks of code *flags* show, by path: ``(first, last, rule)`` per context item that has lines."""
+    spans: dict[str, list[tuple[int, int, str]]] = {}
+    for f in flags:
+        for item in f.get("context", []):
+            if item.get("path") and item.get("line"):
+                first = int(item["line"])
+                spans.setdefault(item["path"], []).append((first, int(item.get("end_line") or first), str(f.get("rule", ""))))
+    return spans
+
+
 def build(
     report: Report,
     *,

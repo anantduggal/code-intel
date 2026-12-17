@@ -872,3 +872,39 @@ def test_a_word_of_a_deleted_comment_or_docstring_does_not_place_a_claim():
     assert code_names(deleted) == {"any", "msg"}  # not "compat", "function", "column": prose names ordinary words
     doc = ["class Table(dict):", '    """A table: one list per column."""', "    def __init__(self):", "        self.rows = []  # rows"]
     assert code_names(doc) == {"Table", "dict", "__init__", "rows"}
+
+
+def test_a_claim_on_code_a_generators_flag_showed_is_placed_and_its_id_cites_code_intel(git_repo, monkeypatch):
+    from code_intel.review import review_context
+    from code_intel.review.engine import review
+    from code_intel.review.issues import ground
+
+    repo = git_repo("gen")
+    far = "def far_away():\n    x = 1\n    y = 2\n    return x + y\n"
+    for path, text in {"pkg/__init__.py": "", "pkg/core.py": "def f():\n    return 1\n", "pkg/far.py": far}.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write("pkg/core.py", "def f():\n    return 2\n")
+    repo.commit("change f")
+    flag = {
+        "id": "a" * 12,
+        "rule": "text:demo",
+        "title": "a list the change edits names far_away",
+        "proof": [],
+        "context": [{"kind": "definition", "path": "pkg/far.py", "line": 1, "end_line": 4, "code": far}],
+    }
+    claim = {
+        "path": "pkg/far.py",
+        "line": 3,
+        "what": "far_away's body is now checked and fails.",
+        "evidence": [{"kind": "callee", "path": "pkg/far.py", "line": 3, "fact": "a" * 12}],
+    }
+    report = review(repo.path, "HEAD~1..HEAD")
+    monkeypatch.setattr(review_context, "default_generators", list)
+    assert ground([claim], report)[0] == []  # no flag shows pkg/far.py: away from the change, dropped
+    report = review(repo.path, "HEAD~1..HEAD")
+    monkeypatch.setattr(review_context, "default_generators", lambda: [lambda _r: [flag]])
+    trail: list[dict[str, Any]] = []
+    [issue] = ground([claim], report, trail)[0]
+    assert "in code a code-intel flag showed (text:demo)" in trail[0]["reason"]
+    assert issue.evidence[0].fact.startswith("[" + "a" * 12 + "] code-intel flag text:demo")  # its id is a citation
