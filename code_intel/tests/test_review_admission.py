@@ -95,3 +95,26 @@ def test_cli_timed_draws_and_no_empty_checker(git_repo, monkeypatch, tmp_path, e
     assert not plan["checker"] and plan["budget"]["seconds"] == 120
     assert plan["elapsed_before_plan_s"] > 0
     assert {"model_s", "prompt_s", "ground_s"} <= stats["timings"].keys()
+
+
+def test_routing_off_the_checker_preserves_caller_evidence(git_repo, monkeypatch):
+    from time import perf_counter
+
+    from code_intel.review.cli import _admit
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Answer, Issue
+
+    repo = git_repo("parser")
+    repo.write("reader.py", "def _parse(value):\n    return value\n\ndef read():\n    return _parse('ok')\n")
+    repo.commit("base")
+    repo.write("reader.py", "def _parse(value):\n    return value.strip()\n\ndef read():\n    return _parse('ok')\n")
+    repo.commit("strip input")
+    report = review(repo.path, "HEAD~1..HEAD")
+    claim = {"parameter": "value", "condition": "none"}
+    issue = Issue("major", "reader.py", 2, "Null input fails", symbol="_parse", input_claim=claim)
+    answer = Answer(issues=[issue])
+    plan = _plan(monkeypatch, elapsed=16)
+    assert not _admit(report, answer, plan, perf_counter())
+    assert answer.unreachable == answer.unverified == 1
+    assert answer.issues == [issue] and issue.severity == "minor"
+    assert "UNREACHABLE INPUT" in issue.why and issue.evidence[0].line == 5
