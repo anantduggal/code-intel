@@ -44,6 +44,8 @@ reuses.
 
 ## Consequences
 
+- `build --json` reports such a build with mode `reuse` and the revision published again, next to `full`,
+  `incremental` and `current` (the same name `--profile` gives it), so a script can tell a switch back from a build.
 - CURRENT can name an older revision than the newest one in `graphs/`. GC already never removes CURRENT and keeps the
   newest three by name, so a reused revision stays until it is neither current nor among the three newest.
 - A reuse relies on the same assumption as the no-op: equal commits, inputs and a clean tree mean an equal graph

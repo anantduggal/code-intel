@@ -7,7 +7,6 @@ import shutil
 from pathlib import Path
 
 import pytest
-from click.testing import CliRunner
 
 from code_intel.db import KuzuAdapter
 from code_intel.freshness.revisions import (
@@ -19,6 +18,7 @@ from code_intel.freshness.revisions import (
 )
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo
+from code_intel.tests.test_cli_touches import _runner  # keeps stderr apart from stdout on every supported click
 
 
 def _publish(store: RevisionStore, sha: str, marker: str) -> Path:
@@ -114,7 +114,7 @@ def _shop(tmp_path: Path) -> Repo:
 def _build(repo: Repo, db: Path, *extra: str):
     from code_intel.cli import cli
 
-    return CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *extra])
+    return _runner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *extra])
 
 
 def _symbols(db_file: Path) -> set[str]:
@@ -243,8 +243,11 @@ def test_switching_back_to_a_built_commit_publishes_its_revision_again(tmp_path:
     assert _build(repo, fresh).exit_code == 0
     assert diff_graphs(load_graph(db.parent), load_graph(fresh.parent), all_columns=True).identical
 
-    repo.git("checkout", "-q", "-")  # and back again
-    assert "again; nothing to build" in _build(repo, db, "--incremental").output and _rev(db) == second_rev
+    repo.git("checkout", "-q", "-")  # and back again; --json names the path taken
+    res = _build(repo, db, "--incremental", "--json")
+    assert res.exit_code == 0, res.output
+    reported = json.loads(res.stdout)
+    assert reported["mode"] == "reuse" and reported["revision"] == second_rev == _rev(db), reported
 
 
 def test_a_kept_revision_is_not_reused_for_other_inputs_or_a_dirty_tree(tmp_path: Path) -> None:
