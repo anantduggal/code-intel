@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Mapping, Set
-from typing import Any, NamedTuple
+from typing import NamedTuple
+
+from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -52,7 +54,7 @@ class UnreadLocal(NamedTuple):
 # ---------------------------------------------------------------------------------------------- per file
 
 
-def unread_locals(root: Any, uses: Mapping[str, list[int]], reads: Mapping[str, list[int]]) -> list[UnreadLocal]:
+def unread_locals(root: SyntaxNode, uses: Mapping[str, list[int]], reads: Mapping[str, list[int]]) -> list[UnreadLocal]:
     """The nested functions and private module constants of one file that its own code never reads.
 
     *uses*: every line of each bare-name read (pipeline/references.py's ``import_uses``); *reads*: the file's
@@ -61,7 +63,7 @@ def unread_locals(root: Any, uses: Mapping[str, list[int]], reads: Mapping[str, 
     return [*_unread_constants(root, uses.keys() | reads.keys()), *_unread_nested(root, uses)]
 
 
-def _unread_constants(root: Any, read: Set[str]) -> Iterator[UnreadLocal]:
+def _unread_constants(root: SyntaxNode, read: Set[str]) -> Iterator[UnreadLocal]:
     """Module-level ``_UPPER = ...`` assignments whose name no line of the file reads. A ``global`` declaration of
     the name keeps it: a function rebinds it."""
     declared_global = _declared(root, ("global_statement",))
@@ -76,7 +78,7 @@ def _unread_constants(root: Any, read: Set[str]) -> Iterator[UnreadLocal]:
             yield UnreadLocal(CONSTANT, target, stmt.start_point[0] + 1, stmt.end_point[0] + 1, evidence)
 
 
-def _assigned_name(stmt: Any) -> str | None:
+def _assigned_name(stmt: SyntaxNode) -> str | None:
     """``X`` for a statement ``X = ...`` or ``X: T = ...``; None for anything else."""
     if stmt.type != "expression_statement" or not stmt.named_children:
         return None
@@ -87,7 +89,7 @@ def _assigned_name(stmt: Any) -> str | None:
     return _text(left)
 
 
-def _unread_nested(root: Any, lines_by_name: Mapping[str, list[int]]) -> Iterator[UnreadLocal]:
+def _unread_nested(root: SyntaxNode, lines_by_name: Mapping[str, list[int]]) -> Iterator[UnreadLocal]:
     """Undecorated defs in a function body whose name no line of that function reads, apart from their own body."""
     for fn, scope in _functions(root, ""):
         if any(_read_in(lines_by_name, call, fn) for call in _DYNAMIC_SCOPE):
@@ -101,7 +103,7 @@ def _unread_nested(root: Any, lines_by_name: Mapping[str, list[int]]) -> Iterato
             yield UnreadLocal(NESTED, f"{scope}.<locals>.{name}", inner.start_point[0] + 1, inner.end_point[0] + 1, evidence)
 
 
-def _functions(parent: Any, prefix: str) -> Iterator[tuple[Any, str]]:
+def _functions(parent: SyntaxNode, prefix: str) -> Iterator[tuple[SyntaxNode, str]]:
     """Every function definition under *parent* with its qualified name (``Cls.meth``, ``outer.<locals>.inner``)."""
     for child in parent.children:
         node = child.child_by_field_name("definition") if child.type == "decorated_definition" else child
@@ -116,7 +118,7 @@ def _functions(parent: Any, prefix: str) -> Iterator[tuple[Any, str]]:
             yield from _functions(body, f"{qual}.<locals>." if node.type == "function_definition" else f"{qual}.")
 
 
-def _local_defs(fn: Any) -> Iterator[Any]:
+def _local_defs(fn: SyntaxNode) -> Iterator[SyntaxNode]:
     """The undecorated defs bound in *fn*'s own scope: in its body or a block of it, not in a nested def or class."""
     body = fn.child_by_field_name("body")
     stack = list(body.children) if body is not None else []
@@ -128,7 +130,7 @@ def _local_defs(fn: Any) -> Iterator[Any]:
             stack.extend(node.children)
 
 
-def _declared(scope: Any, statements: tuple[str, ...]) -> set[str]:
+def _declared(scope: SyntaxNode, statements: tuple[str, ...]) -> set[str]:
     """Names declared by the *statements* (``global_statement`` / ``nonlocal_statement``) anywhere under *scope*."""
     out: set[str] = set()
     stack = [scope]
@@ -140,15 +142,15 @@ def _declared(scope: Any, statements: tuple[str, ...]) -> set[str]:
     return out
 
 
-def _read_in(lines_by_name: Mapping[str, list[int]], name: str, scope: Any, outside: Any = None) -> bool:
+def _read_in(lines_by_name: Mapping[str, list[int]], name: str, scope: SyntaxNode, outside: SyntaxNode | None = None) -> bool:
     """Whether *name* is read on a line of *scope*, not counting the lines of *outside* (a def's own body)."""
     first, last = scope.start_point[0] + 1, scope.end_point[0] + 1
     skip = (outside.start_point[0] + 1, outside.end_point[0] + 1) if outside is not None else (0, -1)
     return any(first <= ln <= last and not skip[0] <= ln <= skip[1] for ln in lines_by_name.get(name, ()))
 
 
-def _text(node: Any) -> str:
-    return node.text.decode("utf-8", errors="replace") if node is not None else ""
+def _text(node: SyntaxNode | None) -> str:
+    return (node.text or b"").decode("utf-8", errors="replace") if node is not None else ""
 
 
 # ---------------------------------------------------------------------------------------------- repository
