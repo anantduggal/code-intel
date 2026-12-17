@@ -1,7 +1,9 @@
-"""Pull requests read through the GitHub CLI (``gh``): the calls that fetch PR data, and the readers of its JSON.
+"""Pull requests read through the GitHub CLI (``gh``): the PR list and PR details that enrichment and synthesis
+share, and the readers of their JSON.
 
-The fetches degrade instead of raising: when ``gh`` is missing or fails, or prints something other than JSON, they
-log a warning and return an empty answer, so enrichment and synthesis still run without GitHub.
+When ``gh`` is missing, exits non-zero or prints something that is not JSON, a fetch logs a warning and returns an
+empty answer, so enrichment and synthesis still run without GitHub. Any other OSError propagates, and the shape of
+valid JSON is not checked here.
 """
 
 from __future__ import annotations
@@ -18,10 +20,11 @@ logger = logging.getLogger(__name__)
 _PR_FIELDS = "body,comments,reviews,labels,title,author,mergedAt,files"
 
 
-def merged_pr_numbers(repo_path: Path, max_prs: int) -> dict[str, int]:
+def pr_numbers_by_merge_commit(repo_path: Path, max_prs: int) -> dict[str, int]:
     """The numbers of the last ``max_prs`` merged PRs, keyed by their merge commit's sha (``gh pr list``).
 
-    A PR with no merge commit is left out. Empty, with a warning, when ``gh`` is unavailable.
+    A PR with no merge commit is left out; for a repeated sha the later PR wins. Empty, with a warning, when ``gh``
+    cannot answer (see the module docstring).
     """
     cmd = ["gh", "pr", "list", "--state", "merged", "--limit", str(max_prs), "--json", "number,mergeCommit"]
     try:
@@ -46,9 +49,9 @@ def merged_pr_numbers(repo_path: Path, max_prs: int) -> dict[str, int]:
 
 
 def fetch_pr_details(repo_path: Path, pr_number: int) -> dict[str, object] | None:
-    """One PR's body, comments, reviews, labels, title, author, merge time and files (``gh pr view``).
+    """One PR's body, comments, reviews, labels, title, author, merge time and files (``gh pr view``), as parsed.
 
-    None, with a warning, when ``gh`` is unavailable.
+    None, with a warning, when ``gh`` cannot answer (see the module docstring).
     """
     cmd = ["gh", "pr", "view", str(pr_number), "--json", _PR_FIELDS]
     try:
@@ -72,7 +75,7 @@ def pr_file_paths(pr: Mapping[str, object]) -> list[str]:
     return [str(path) for path in paths if path]
 
 
-def pr_comments(pr: Mapping[str, object]) -> Iterator[dict[str, object]]:
+def comments_and_reviews(pr: Mapping[str, object]) -> Iterator[dict[str, object]]:
     """A PR's issue-level comments, then its review submissions; an entry that is not an object is left out."""
     for kind in ("comments", "reviews"):
         items = pr.get(kind, [])

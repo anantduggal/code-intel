@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.db import KuzuAdapter
-from code_intel.intent.pull_requests import fetch_pr_details, pr_comments, pr_file_paths
+from code_intel.intent.pull_requests import comments_and_reviews, fetch_pr_details, pr_file_paths
 from code_intel.intent.store import IntentStore
 from code_intel.mcp.tools.detect_changes import _get_changed_files, _map_files_to_nodes
 
@@ -172,6 +172,7 @@ def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: KuzuAdapter) -> 
         return _ResolvedScope(label)
     file_paths = pr_file_paths(pr_data)
     pr_desc = str(pr_data.get("body", "") or "")
+    comments = _comment_bodies(pr_data)
     commits = _git_log_commits(repo_path, f"--grep=#{pr_number}", max_commits=20) or _title_as_commit(pr_data, pr_desc)
     return _ResolvedScope(
         label,
@@ -179,13 +180,13 @@ def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: KuzuAdapter) -> 
         symbols=_python_symbols(adapter, file_paths),
         commits=commits,
         pr_description=pr_desc,
-        pr_comments=_comment_bodies(pr_data),
+        pr_comments=comments,
     )
 
 
 def _comment_bodies(pr_data: dict[str, object]) -> list[str]:
     """The bodies of a PR's comments, then its reviews, that hold more than whitespace."""
-    bodies = (str(item.get("body", "")) for item in pr_comments(pr_data))
+    bodies = (str(item.get("body", "")) for item in comments_and_reviews(pr_data))
     return [body for body in bodies if body.strip()]
 
 
