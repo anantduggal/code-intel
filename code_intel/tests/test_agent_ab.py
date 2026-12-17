@@ -250,7 +250,9 @@ def test_arm_s_runs_code_intel_setup_in_the_work_dir(tmp_path):
     (repo / "src" / "shop").mkdir(parents=True)
     (repo / "src" / "shop" / "cart.py").write_text(
         "class Cart:\n    def total(self):\n        return self.subtotal()\n\n    def subtotal(self):\n        return 0\n")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    # The server starts in the fixture checkout. Use this tree and pytest's
+    # interpreter even when the environment is shared and has no editable install.
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com", "FAKE_ANSWER": '["src/shop/cart.py:Cart.total"]'}
     for cmd in (["git", "init", "-q", str(repo)], ["git", "add", "-A"], ["git", "commit", "-q", "-m", "init"]):
@@ -265,7 +267,7 @@ def test_arm_s_runs_code_intel_setup_in_the_work_dir(tmp_path):
         "truth": {"items": ["src/shop/cart.py:Cart.total"], "source": "hand", "evidence": ["x"]}}))
     out = tmp_path / "out"
     cmd = [sys.executable, str(AB / "run.py"), "--tasks", str(tmp_path / "tasks" / "*.yaml"), "--fixtures", str(fx),
-           "--arms", "A,S", "--seeds", "1", "--out", str(out), "--cache", str(tmp_path / "cache"),
+           "--arms", "A,S", "--ci-python", sys.executable, "--seeds", "1", "--out", str(out), "--cache", str(tmp_path / "cache"),
            "--claude-bin", str(AB / "testdata" / "fake_claude.py")]
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stderr[-2000:] + r.stdout[-2000:]
