@@ -5,6 +5,10 @@ and is asked for the problems the graph cannot see (logic, semantics, wrong valu
 against the graph before they are kept: the cited ``path:line`` must exist on the side it names, and it must sit in
 changed code or on a site the graph itself cited (a caller, an importer). A finding that points elsewhere is dropped
 as unverifiable. Kept findings carry ``source: "llm"`` and a confidence below the graph's.
+
+Two switches trade cost for recall. ``max_findings`` asks for at most that many findings, most likely real first.
+``draws`` asks the model several times and keeps the union: a place more draws report ranks higher. Within that, the
+model's own order is kept, so "most likely first" survives into the report's ranking.
 """
 
 from __future__ import annotations
@@ -12,10 +16,12 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code_intel.review.model import Evidence, Finding, Report
+from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
 from code_intel.review.snapshot import WORKTREE, git
 
@@ -42,10 +48,16 @@ REACH_NOTE = """Last is code the diff does not show: the changed symbols' caller
 down, with line numbers. Use it to follow what the changed code passes values to and what passes values in."""
 
 
-def build_prompt(diff_text: str, context: str | None, max_diff: int = 60_000, reach: str = "") -> str:
+RANKED = "Report at most {n} findings, the one most likely to be a real problem first."
+NEAR_LINES = 2  # draws that cite lines this close in one file report the same place
+_VOTE_BONUS = 0.15  # confidence a place gains when every draw reports it (still below the graph's checks)
+_RANK_STEP = 0.01  # confidence a finding loses per place before it in its draw, so the model's order is kept
+
+
+def build_prompt(diff_text: str, context: str | None, max_diff: int = 60_000, reach: str = "", max_findings: int | None = None) -> str:
     if len(diff_text) > max_diff:
         diff_text = diff_text[:max_diff] + "\n… (diff truncated)"
-    parts = [INSTRUCTIONS]
+    parts = [INSTRUCTIONS] + ([RANKED.format(n=max_findings)] if max_findings else [])
     if context is not None:
         parts += ["", GRAPH_NOTE]
     parts += ["", "## Diff", "```diff", diff_text, "```"]
@@ -145,27 +157,93 @@ def llm_pass(
     *,
     model: str = DEFAULT_MODEL,
     reach: str = "",
+    max_findings: int | None = None,
+    draws: int = 1,
     complete: Callable[[str, str], str] | None = None,
     log: Callable[[str], None] = lambda _m: None,
 ) -> list[Finding]:
     """Run the LLM over the change with the graph context; append the verified findings to *report*.
 
-    *reach* (:mod:`code_intel.review.reach`) is added after the graph context when given.
-    ``complete(prompt, model) -> text`` is the model call (default: the Anthropic SDK); tests pass a fake.
+    *reach* (:mod:`code_intel.review.reach`) is added after the graph context when given. *max_findings* and *draws*
+    are the module's two switches. ``complete(prompt, model) -> text`` is the model call (default: the Anthropic SDK);
+    tests pass a fake.
     """
     from code_intel.review.engine import _merge
 
     if report.context is None:
         return []
-    prompt = build_prompt(diff_text(repo, report.base_sha, report.head_sha), pack_context(report, report.context), reach=reach)
-    if complete is None:
-        complete = _anthropic_complete
-    log(f"LLM pass: {len(prompt)} chars to {model}")
-    raw = parse_findings(complete(prompt, model))
-    kept = verify(raw, report)
-    report.notes.append(f"LLM pass ({model}): {len(raw)} finding(s), {len(kept)} kept after the graph check")
+    prompt = build_prompt(
+        diff_text(repo, report.base_sha, report.head_sha),
+        pack_context(report, report.context),
+        reach=reach,
+        max_findings=max_findings,
+    )
+    log(f"LLM pass: {len(prompt)} chars to {model}, {draws} draw(s)")
+    answers = _ask(complete or _anthropic_complete, prompt, model, draws)
+    raw = [parse_findings(a) for a in answers]
+    kept = union([verify(r, report) for r in raw])
+    asked = f"{model}, {len(answers)} of {draws} draws" if draws > 1 else model
+    report.notes.append(
+        f"LLM pass ({asked}): {sum(map(len, raw))} finding(s), {len(kept)} kept after the graph check"
+        + (" and the union" if draws > 1 else "")
+    )
     report.findings = _merge(report.findings + kept)
     return kept
+
+
+def _ask(complete: Callable[[str, str], str], prompt: str, model: str, draws: int) -> list[str]:
+    """The answers of *draws* parallel calls. A failed call is left out; if every call fails, the first error is raised."""
+    with ThreadPoolExecutor(max_workers=max(1, draws)) as pool:
+        futures = [pool.submit(complete, prompt, model) for _ in range(max(1, draws))]
+    errors = [e for f in futures if (e := f.exception()) is not None]
+    answers = [f.result() for f in futures if f.exception() is None]
+    if not answers:
+        raise errors[0]
+    return answers
+
+
+@dataclass
+class _Place:
+    """One place the draws reported: its first finding, the draws that reported it, its best rank in any of them."""
+
+    finding: Finding
+    draws: set[int] = field(default_factory=set)
+    rank: int = 0
+
+
+def union(draws: list[list[Finding]]) -> list[Finding]:
+    """One finding per place the draws report, best first: by how many draws report it, then by its best rank.
+
+    Two findings are one place when they cite the same side of a file within ``NEAR_LINES`` lines. The place keeps its
+    first finding, raised to the worst severity any draw gave it, with every draw's evidence. Its confidence rises
+    with the share of draws that report it and falls with its rank, so ``Report.ranked`` keeps this order within a
+    severity."""
+    places: list[_Place] = []
+    for d, found in enumerate(draws):
+        for rank, f in enumerate(found):
+            place = next((p for p in places if _same_place(p.finding, f)), None)
+            if place is None:
+                places.append(_Place(f, {d}, rank))
+                continue
+            place.draws.add(d)
+            place.rank = min(place.rank, rank)
+            _absorb(place.finding, f)
+    places.sort(key=lambda p: (-len(p.draws), p.rank))
+    share = max(1, len(draws) - 1)
+    for p in places:
+        p.finding.confidence += _VOTE_BONUS * (len(p.draws) - 1) / share - _RANK_STEP * min(p.rank, 10)
+    return [p.finding for p in places]
+
+
+def _same_place(a: Finding, b: Finding) -> bool:
+    return a.path == b.path and a.side == b.side and abs((a.line or 0) - (b.line or 0)) <= NEAR_LINES
+
+
+def _absorb(into: Finding, other: Finding) -> None:
+    if SEVERITIES.index(other.severity) < SEVERITIES.index(into.severity):  # SEVERITIES runs worst first
+        into.severity = other.severity
+    seen = {(e.path, e.line) for e in into.evidence}
+    into.evidence.extend(e for e in other.evidence if (e.path, e.line) not in seen)
 
 
 def _anthropic_complete(prompt: str, model: str) -> str:
