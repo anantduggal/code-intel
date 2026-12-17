@@ -174,6 +174,17 @@ def _backfill_cross_references(store: IntentStore, enrichment_state: EnrichmentS
     return updated
 
 
+def _refresh_root_walk(repo_path: Path, scan: ScanContext, no_language: tuple[str, ...]) -> KnowledgeGraph:
+    """Keep files from unchanged plug-ins when rebuilding the root skeleton after a Python edit."""
+    from pipeline.build import legacy_plans
+    from pipeline.languages import load_plugins
+
+    plugins = load_plugins()
+    disabled = _disabled_languages(plugins, no_language, scan)
+    plan = legacy_plans(repo_path, None, plugins, disabled=disabled, scan=scan)[0]
+    return walk_repo(repo_path, extensions=plan.walk_extensions, **scan.walk_kwargs("be", repo_path))
+
+
 def _changed_by_full_build_languages(
     repo_path: Path, old_sha: str, new_sha: str, scan: ScanContext, dirty: AbstractSet[str] = frozenset()
 ) -> list[str]:
@@ -385,6 +396,7 @@ def _try_incremental_build(
     _log: Callable[[str], None],
     scan: ScanContext | None = None,
     inputs_digest: str | None = None,
+    no_language: tuple[str, ...] = (),
 ) -> bool:
     """Attempt an incremental build. Returns True on success, False for fallback to full build.
 
@@ -565,7 +577,7 @@ def _try_incremental_build(
     if run_py_stages or be_head != manifest.be_commit_sha or be_dirty:  # sizes of non-source files too
         _log("Refreshing tracked files and folders...")
         stage("walk")
-        fresh_walk = walk_repo(repo_path, **scan.walk_kwargs("be", repo_path))
+        fresh_walk = _refresh_root_walk(repo_path, scan, no_language)
         for node in fresh_walk.iter_nodes():
             if node.file_path in be_changed_paths:
                 graph.add_node(node)
@@ -915,6 +927,7 @@ def _build_into(
                 _log_inc,
                 scan,
                 inputs_digest,
+                no_language=no_language,
             )
         except Exception as exc:
             click.echo(f"  Incremental build failed ({exc}), falling back to full build")
