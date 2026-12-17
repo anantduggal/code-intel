@@ -87,6 +87,7 @@ nav:
       - Languages: reference/languages.md
       - C and C++: c-cpp.md
       - Java: java.md
+      - Kotlin: kotlin.md
       - Rust: rust.md
       - TypeScript and JavaScript: typescript.md
   - Benchmarks:
