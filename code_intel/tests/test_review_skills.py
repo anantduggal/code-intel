@@ -410,3 +410,27 @@ def test_a_new_await_in_an_async_function_loads_the_async_skill(git_repo):
 
 def test_removing_only_a_field_of_a_data_model_loads_the_fields_skill(svc):
     assert _fired(_change(svc, "svc/orders.py", "    id: int\n    total: float\n", "    id: int\n")) == {"model-fields": ["Order"]}
+
+
+def test_review_context_shows_the_skills_flags_by_default_each_proof_site_once(svc):
+    from collections import Counter
+
+    from code_intel.review import review_context
+
+    report, _ = _flags(svc, "svc/orders.py", "    total: float\n", "    total: float\n    currency: str\n")
+    flag = next(f for f in review_context.build(report)["flags"] if f["rule"] == "required-field")
+    assert any(c["kind"] == "caller" or c["kind"] == "definition" for c in flag["context"])
+    sites = Counter((p["path"], p["line"], p["note"]) for p in flag["proof"])
+    assert sites and max(sites.values()) == 1  # the wrapped finding's proof is not repeated
+    async_report, _ = _flags(
+        svc,
+        "svc/orders.py",
+        "def fetch(client, order_id):\n    return client.get(order_id)",
+        "async def fetch(client, order_id):\n    return await client.get(order_id)",
+    )
+
+    def sync_callers(generators=None):  # the skill's caller context: only the skills' generator writes this why
+        out = review_context.build(async_report, generators=generators)["flags"]
+        return [c for f in out if f["kind"] == "async" for c in f["context"] if "from a sync function" in c["why"]]
+
+    assert sync_callers() and not sync_callers(())  # the defaults run the skills' generator; () runs none

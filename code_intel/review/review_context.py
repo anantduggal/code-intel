@@ -13,6 +13,7 @@ schema is :data:`SCHEMA`; :func:`markdown` renders the same content for a prompt
 
 from __future__ import annotations
 
+import importlib
 import time
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -55,18 +56,50 @@ KINDS = {
 }
 _SEVERITY = {"error": 0, "warning": 1, "info": 2}
 
-#: a plug-in that adds flags: rv-sec's source → sink paths, the review skills' matches. Each flag is a dict in the
-#: schema's flag shape; one whose id is already a flag adds its proof and context to it.
+#: a plug-in that adds flags: a security check's source → sink paths, the review skills' matches. Each flag is a dict in
+#: the schema's flag shape; one whose id is already a flag adds its proof and context to it.
 Generator = Callable[[Report], list[dict[str, Any]]]
+#: the generators :func:`build` runs when its caller names none, as ``module:function``: each loaded on first use, so a
+#: code-intel without that module still builds the checks' flags
+DEFAULT_GENERATORS = ("code_intel.review.skills.flags:flags",)
+
+
+def default_generators() -> list[Generator]:
+    """The :data:`DEFAULT_GENERATORS` this code-intel has. Only the module itself being absent skips one: an import
+    that fails inside it is an error."""
+    found: list[Generator] = []
+    for spec in DEFAULT_GENERATORS:
+        module, _, name = spec.partition(":")
+        try:
+            found.append(getattr(importlib.import_module(module), name))
+        except ModuleNotFoundError as e:
+            if not e.name or not (module == e.name or module.startswith(e.name + ".")):
+                raise
+    return found
 
 
 def build(
-    report: Report, *, tokens: int = DEFAULT_TOKENS, flag: str | None = None, page: int = 1, generators: Iterable[Generator] = ()
+    report: Report,
+    *,
+    tokens: int = DEFAULT_TOKENS,
+    flag: str | None = None,
+    page: int = 1,
+    generators: Iterable[Generator] | None = None,
 ) -> dict[str, Any]:
     """The review context of *report* (see :data:`SCHEMA`): every flag, ranked, with its proof and context, within
-    *tokens*. *flag* with *page*: that flag's context alone, the given page of :data:`PAGE` items."""
+    *tokens*. *flag* with *page*: that flag's context alone, the given page of :data:`PAGE` items. *generators*: the
+    plug-ins that add flags; None runs :func:`default_generators`, ``()`` none. One that fails is named in the notes;
+    the other flags are still built."""
     started = time.perf_counter()
-    flags = _merged([flag_of(report, f) for f in report.findings], [g for gen in generators for g in gen(report)])
+    extra: list[dict[str, Any]] = []
+    failed: list[str] = []
+    for gen in default_generators() if generators is None else generators:
+        try:
+            extra += gen(report)
+        except Exception as exc:  # noqa: BLE001 -- a plug-in's bug must not hide the checks' own flags
+            where = f"{getattr(gen, '__module__', '?')}.{getattr(gen, '__name__', '?')}"
+            failed.append(f"CODE-INTEL COULD NOT SEE: the flag generator {where} failed ({type(exc).__name__}: {exc})"[:300])
+    flags = _merged([flag_of(report, f) for f in report.findings], extra)
     flags.sort(key=_rank)
     for n, f in enumerate(flags, 1):
         f["rank"] = n
@@ -85,7 +118,7 @@ def build(
         "flags": flags,
         "context": {"tests": [{"symbol": c.id, "tests": c.tests} for c in report.changed if c.tests]},
         "omitted": omitted,
-        "notes": [f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems],
+        "notes": [f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems] + failed,
     }
     out["timings"]["context_s"] = round(time.perf_counter() - started, 3)
     return out
@@ -147,15 +180,25 @@ def _item(kind: str, snap: Any, path: str, start: int, end: int, symbol: str, in
 
 
 def _merged(flags: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The checks' flags, then each generator's: one with a flag's id adds its proof and context to that flag."""
+    """The checks' flags, then each generator's: one with a flag's id adds the proof and context that flag lacks (a
+    generator that wraps a finding sends the finding's own proof too, so it can stand alone)."""
     by_id = {f["id"]: f for f in flags}
     for g in extra:
-        if g.get("id") in by_id:
-            by_id[g["id"]]["proof"] += g.get("proof", [])
-            by_id[g["id"]]["context"] += g.get("context", [])
-        else:
+        f = by_id.get(g.get("id"))
+        if f is None:
             by_id[g["id"]] = g
+            continue
+        _extend(f["proof"], g.get("proof", []), lambda p: (p["path"], p["line"], p["note"]))
+        _extend(f["context"], g.get("context", []), lambda c: (c["kind"], c["path"], c["line"]))
     return list(by_id.values())
+
+
+def _extend(items: list[dict[str, Any]], more: list[dict[str, Any]], key: Callable[[dict[str, Any]], Any]) -> None:
+    seen = {key(i) for i in items}
+    for i in more:
+        if key(i) not in seen:
+            seen.add(key(i))
+            items.append(i)
 
 
 def _rank(f: dict[str, Any]) -> tuple[Any, ...]:
