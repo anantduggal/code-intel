@@ -83,19 +83,23 @@ kotlinx.coroutines is indexed the same way over `kotlinx-coroutines-core/{common
 | | okio 3.18.2 (9403a09) | kotlinx.coroutines 1.11.0 (8564f65) |
 |---|---|---|
 | Documents indexed | 96 | 169 |
-| Definitions recall | 0.980 (1,240 / 1,266) | 0.983 (2,291 / 2,330) |
-| Definitions precision | 0.782 (1,240 / 1,585) | 0.969 (2,291 / 2,365) |
-| Precision, the second half of each `expect`/`actual` pair set apart | 0.976 (1,240 / 1,270) | 0.989 (2,291 / 2,316) |
+| Definitions recall | 0.980 (1,249 / 1,275) | 0.983 (2,297 / 2,337) |
+| Definitions precision | 0.788 (1,249 / 1,585) | 0.971 (2,297 / 2,365) |
+| Precision, the second half of each `expect`/`actual` pair set apart | 0.983 (1,249 / 1,270) | 0.992 (2,297 / 2,316) |
 
 - **The halves.** The compiler gives an `expect` declaration and its `actual` one symbol; the graph has a node for each
-  (315 on okio, 49 on kotlinx.coroutines). 30 and 25 extra nodes remain.
+  (315 on okio, 49 on kotlinx.coroutines). 21 and 19 extra nodes remain. Which half the indexer records first varies
+  from run to run, and the shared scorer keeps a symbol's first definition: scored at that half, two runs of the same
+  job read okio's recall as 0.980 and 0.945. So the Kotlin scorer counts a symbol found when the graph has either
+  half.
 - **The misses** are the grammar's (tree-sitter-kotlin 1.1.0), not the model's. A soft keyword used as a name fails
   the parse, and the declarations around it are lost: on okio, 20 in `ByteString.kt` (a `get(..)` call on the line
   after a local `val`) and 6 in `CipherSource.kt` (an assignment to a variable named `final`); on kotlinx.coroutines,
-  28 in `Semaphore.kt` (an argument named `suspend`). 8 in kotlinx.coroutines' `LockFreeLinkedList.kt` and 3 elsewhere
+  28 in `Semaphore.kt` (an argument named `suspend`). 8 in kotlinx.coroutines' `LockFreeLinkedList.kt` and 4 elsewhere
   are not yet traced. Three other misreads are recovered or masked (`docs/kotlin.md`); together they found 4
   definitions on okio and 57 on kotlinx.coroutines, and lost none.
-- **Calls and imports** are not produced at L1: the index's 1,018 and 2,187 calls are all unmatched.
+- **Calls and imports** are not produced at L1, so every call in the index is unmatched. Its call count moves between
+  runs (okio 1,016 and 1,109), since a call is read from whichever half the indexer records first.
 - **Cost**, one build on a Linux server: parsing okio's 313 Kotlin files takes 0.4 s of a 1.5 s build, and
   kotlinx.coroutines' 1,039 files 0.7 s of 2.3 s.
 

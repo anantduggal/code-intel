@@ -30,7 +30,7 @@
 - **Kotlin, at L1.** Classes, objects and companions, interfaces, enums, functions, extension functions, methods,
   constructors and constants become graph symbols on Java's model, so one query serves both JVM languages. Graded
   against scip-java 0.14.2's Kotlin indexer (`python -m eval.oracle.kotlin_scip`), definitions recall is 0.980 on okio
-  3.18.2 and 0.983 on kotlinx.coroutines 1.11.0, at precision 0.976 and 0.989 (an `expect`/`actual` pair counted once).
+  3.18.2 and 0.983 on kotlinx.coroutines 1.11.0, at precision 0.983 and 0.992 (an `expect`/`actual` pair counted once).
   Calls are not traced yet. See `docs/kotlin.md` and design decision 0058.
 - **Module pages say why each change was made.** The history on a `code-intel docs` page gives each change its PR,
   issues and the reason its message states, by the `why` tool's rules. Mechanical commits are left out, and the

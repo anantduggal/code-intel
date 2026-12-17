@@ -52,9 +52,10 @@ Graded against the Kotlin compiler's own symbols, from scip-java 0.14.2's Kotlin
 
 | | okio 3.18.2 | kotlinx.coroutines 1.11.0 |
 |---|---|---|
-| Definitions recall | 0.980 (1,240 / 1,266) | 0.983 (2,291 / 2,330) |
-| Precision, the second half of each `expect`/`actual` pair set apart | 0.976 | 0.989 |
-| Precision, both halves counted | 0.782 | 0.969 |
+| Definitions recall | 0.980 (1,249 / 1,275) | 0.983 (2,297 / 2,337) |
+| Precision, the second half of each `expect`/`actual` pair set apart | 0.983 | 0.992 |
+| Precision, both halves counted | 0.788 | 0.971 |
 
-The compiler names an `expect` declaration and its `actual` once, the graph twice. The misses come from the
-grammar's known gaps above.
+The compiler names an `expect` declaration and its `actual` once, the graph twice. The symbol counts as found when
+the graph has either half, since which half the indexer records first varies from run to run. The misses come from
+the grammar's known gaps above.
