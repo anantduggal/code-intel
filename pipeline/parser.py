@@ -402,9 +402,8 @@ def _build_class_node(
 
             if actual.type == "function_definition":
                 method = _build_method_node(actual, source, file_path, module_path, full_cls_name, child_decorators, is_test)
-                methods.append(method)
-                method_edges.append(Edge(source_id=cls_node_obj.id, target_id=method.id, type=EdgeType.DEFINES))
-                _add_nested_functions(actual, method, source, file_path, module_path, is_test, methods, method_edges)
+                owner = _add_method(cls_node_obj, method, child_decorators, methods, method_edges)
+                _add_nested_functions(actual, owner, source, file_path, module_path, is_test, methods, method_edges)
 
             elif actual.type == "class_definition":
                 nested_cls, nested_methods, nested_edges = _build_class_node(
@@ -422,6 +421,20 @@ def _build_class_node(
                 method_edges.extend(nested_edges)
 
     return cls_node_obj, methods, method_edges
+
+
+def _add_method(cls_node: Node, method: Node, decorators: list[str], methods: list[Node], edges: list[Edge]) -> Node:
+    """Add ``method`` to its class, and return the node its body's calls belong to.
+
+    A property is one symbol, declared and typed by its getter: its ``@<name>.setter`` and ``@<name>.deleter``
+    share the getter's id, so they add no node and their calls are the getter's node's (the property's)."""
+    accessors = (f"@{method.name}.setter", f"@{method.name}.deleter")
+    getter = next((m for m in methods if m.id == method.id), None) if any(d.strip() in accessors for d in decorators) else None
+    if getter is not None:
+        return getter
+    methods.append(method)
+    edges.append(Edge(source_id=cls_node.id, target_id=method.id, type=EdgeType.DEFINES))
+    return method
 
 
 def _build_method_node(
