@@ -73,10 +73,10 @@ def _outcome(hidden: str | None, suggestions: list[str], counts: Counter[str]) -
     return "co-edit outranked" if hidden in counts else "no eligible co-edit"
 
 
-def replay(project: str, repo: Path) -> list[Trial]:
+def replay(project: str, repo: Path, *, offset: int = 0) -> list[Trial]:
     """Mask one edit per qualifying multi-file commit and keep singles as a noise control."""
     rng = random.Random(SEED)
-    pin = PINS[project]
+    pin = PINS[project] + (f"~{offset}" if offset else "")
     changes = history(repo, pin, POSITIONS + WINDOW)
     trials: list[Trial] = []
     for index, sha, parent, paths in _targets(repo, pin):
@@ -96,11 +96,11 @@ def replay(project: str, repo: Path) -> list[Trial]:
     return trials
 
 
-def _interval(rows: list[Trial], control: str) -> tuple[float, float]:
+def _interval(rows: list[Trial], control: str, arm: str = "suggestions") -> tuple[float, float]:
     # Sample ten-position blocks within each repo so adjacent release edits tend to travel together.
     groups: dict[str, list[list[int]]] = defaultdict(lambda: [[] for _ in range(POSITIONS // 10)])
     for row in rows:
-        groups[row.project][row.position // 10].append(int(row.hidden in row.suggestions) - int(row.hidden in getattr(row, control)))
+        groups[row.project][row.position // 10].append(int(row.hidden in getattr(row, arm)) - int(row.hidden in getattr(row, control)))
     rng = random.Random(SEED)
     draws: list[float] = []
     for _ in range(10000):

@@ -51,3 +51,31 @@ uv run python -m eval.companions.replay --rich ../rich --django ../django --outp
 The script pins each history. Click is the development set. For each of the latest 300 first-parent positions, keep single-parent commits that only modify 2–10 existing paths. Hide one uniformly from the sorted paths with seed 105 per repository. The visible files simulate staged changes. Candidates come from the parent tree and all three rankings use only the preceding 500 positions. Count a hit when the hidden file is among the first three suggestions. Abstentions count as misses. Count suggestions on pure single-file edits separately.
 
 Compare with global edit frequency and unweighted counts of changes touching any visible file. Both controls use the same bulk filter and path exclusions. Paired 95% percentile intervals resample blocks of ten adjacent positions within each repository, with 10,000 draws and seed 105. This measures recovery of files people actually changed. It cannot establish how many omissions would have caused bugs.
+
+## Look for identifiers in staged edits
+
+Use this option when a change introduces a connection that past commits may have missed.
+
+```sh
+code-intel companions --identifiers
+code-intel companions --identifiers --json
+```
+
+Stage the lines you want checked first. This mode takes no named paths, requires the default `--min-shared 0` and accepts `--limit` from 1 to 3. A smaller limit truncates the final list. JSON adds `identifier_matches` to each suggestion. This counts distinct shared words. The command does not print the words or changed lines.
+
+The extra scan reads regular files from HEAD, ignoring unstaged contents, symlinks, files containing a zero byte and files larger than 1,000,000 bytes. It can be expensive on a large tree. Use a full local checkout. Partial clones may need missing Git objects.
+
+1. Take words from added and removed lines and hunk headings in the staged diff. Use case-sensitive ASCII names of at least five characters, starting with a letter or underscore. Comments, strings and prose count too.
+2. Keep words appearing in 1 to 32 candidate files. Each contributes one point divided by the number of those files. Rank by total score, breaking ties by path.
+3. Keep the first two history and filename suggestions when available. Keep the third too if it appears in the first three word matches. Otherwise fill open slots from those word matches, skipping duplicates, then fall back to the remaining history suggestion.
+
+### Reproduce the identifier comparison
+
+```sh
+uv run python -m eval.companions.identifiers --click ../click --output dev-words.jsonl
+uv run python -m eval.companions.identifiers --rich ../rich --django ../django --output heldout-words.jsonl
+```
+
+Use the same masks on Click for development. For Rich and Django, start 800 first-parent positions before each original pin so the new sample precedes the original evaluation windows. Use the same masking and interval rules as above. Only the visible paths contribute changed lines. Scan the parent tree for matches. The replay scans each parent separately, which can take longer than the original experiment's incremental index.
+
+In the [identifier experiment](decisions/0106-staged-identifiers.md#evidence), the combined list recovered 63 of 202 hidden files, up from 41. It also suggested files on 184 of 188 single-file edits, up from 166. Use this as an optional checklist when extra reading is worthwhile.
