@@ -3,7 +3,7 @@
 
 // Python's Unicode regex \w accepts alphanumerics plus underscore.
 static inline int is_word(Py_UCS4 ch) {
-    return ch == '_' || (ch < 128 ? Py_ISALNUM(ch) : Py_UNICODE_ISALNUM(ch));
+    return ch == '_' || (ch < 128 ? Py_ISALNUM(ch) != 0 : Py_UNICODE_ISALNUM(ch));
 }
 
 static int append_word(PyObject *tokens, PyObject *text, Py_ssize_t start,
