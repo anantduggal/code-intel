@@ -11,10 +11,18 @@ import ast
 
 import pytest
 
+from code_intel.review import neighbours
 from code_intel.review.drift import practices
 from code_intel.review.engine import review
 
 PYPROJECT = '[project]\nname = "svc"\nversion = "0.1"\n'
+
+
+@pytest.fixture(autouse=True)
+def structural_only():
+    """These specs pin the structural siblings: no embedding model, even where one is installed."""
+    neighbours.use_embedder(None)
+    yield
 
 
 DB = """\
