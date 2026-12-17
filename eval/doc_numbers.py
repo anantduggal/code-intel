@@ -222,7 +222,9 @@ def render_benchmarks(results: list[dict], meta: dict) -> str:
             "",
             ("For every non-test class and function, Jedi's project-wide references give the files that use it. `impact` "
             "is graded on its first 5 files (F1@5). `dependents` is the shipped impact (every dependent edge); "
-            "`calls_only` is the old reverse-CALLS-only impact, for comparison."),
+            "`calls_only` is the old reverse-CALLS-only impact, for comparison. The references list only the files that "
+            "name the symbol, while `impact` follows dependents to depth 3, so a correct dependent two or three hops away "
+            "counts against P@5: a graph that finds more true edges can lower P@5 while R@5 rises."),
             "",
             "| Subject | Symbols graded | Arm | Blind | Recall (all) | P@5 | R@5 | F1@5 |",
             "|---|---:|---|---:|---:|---:|---:|---:|",
