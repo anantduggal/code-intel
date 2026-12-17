@@ -10,7 +10,7 @@ import pytest
 
 from code_intel.constants import NodeKind
 from code_intel.review.engine import review
-from code_intel.review.fields import _Side
+from code_intel.review.fields import _canonical, _Side
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Index
@@ -21,7 +21,7 @@ PYPROJECT = '[project]\nname = "shop"\nversion = "0"\n'
 MODELS = """\
 from dataclasses import dataclass
 from enum import Enum
-from typing import ClassVar, List, NamedTuple, Optional, TypedDict
+from typing import Any, ClassVar, Dict, List, NamedTuple, Optional, TypedDict
 
 import attr
 from pydantic import BaseModel
@@ -44,6 +44,7 @@ class LineItem(TypedDict):
     sku: str
     quantity: int
     tags: List[str]
+    extras: dict
 
 
 class Parcel(NamedTuple):
@@ -113,6 +114,10 @@ def referred(c: Customer):
 
 def tagged(item: LineItem):
     return item["tags"]
+
+
+def extra(item: LineItem):
+    return item["extras"]
 """
 
 # Reads `.subtotal` on its own objects: it never references the Order class, so its uses are not the field's.
@@ -247,11 +252,36 @@ def test_a_retyped_field_lists_only_the_uses_the_change_left_as_they_were(shop):
         ("shop/models.py", [("    referrer: Optional[str] = None\n", "    referrer: Union[None, str] = None\n")]),
         ("shop/models.py", [("    tags: List[str]\n", "    tags: list[str]\n")]),
         ("shop/models.py", [("    subtotal: int\n", '    subtotal: "int"\n')]),
+        ("shop/models.py", [("    extras: dict\n", "    extras: dict[Any, Any]\n")]),  # a bare generic is all Any
+        ("shop/models.py", [("    extras: dict\n", "    extras: Dict[Any, Any]\n")]),
     ],
 )
 def test_changes_no_other_file_depends_on_stay_silent(shop, path, edits):
     _edit(shop, path, *edits)
     assert _fields(shop) == []
+
+
+def test_a_bare_generic_given_real_parameters_is_a_retype(shop):
+    _edit(shop, "shop/models.py", ("    extras: dict\n", "    extras: dict[str, int]\n"))
+    [f] = _fields(shop)
+    assert "retyped `dict` → `dict[str, int]`" in f.title and [u[2] for u in _uses(f)] == ['item["extras"]']
+
+
+@pytest.mark.parametrize(
+    ("bare", "spelled", "same"),
+    [
+        ("list", "list[Any]", True),
+        ("set", "typing.Set[typing.Any]", True),
+        ("type", "Type[Any]", True),
+        ("tuple", "tuple[Any, ...]", True),
+        ("Callable", "Callable[..., Any]", True),
+        ("tuple", "tuple[Any]", False),  # one element, not any number
+        ("Callable", "Callable[[Any], Any]", False),  # one argument
+        ("list", "list[str]", False),
+    ],
+)
+def test_parameters_that_are_all_any_say_no_more_than_the_bare_generic(bare, spelled, same):
+    assert (_canonical(bare) == _canonical(spelled)) is same
 
 
 def test_an_optional_whose_inner_type_changes_is_a_retype(shop):
