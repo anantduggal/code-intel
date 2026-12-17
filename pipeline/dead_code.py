@@ -646,6 +646,16 @@ def _framework_roots(
     return roots, claimed
 
 
+def _read_reason(key: str, bare: str, where: str) -> str:
+    """Why a read at *where* keeps a symbol named *bare* alive: its name, a getattr prefix, or a computed dispatch."""
+    if key == bare:
+        return f"name '{bare}' is read at {where} (unresolved)"
+    prefix = key.removeprefix("self.")[:-1]
+    if not prefix:
+        return f"a method of its class family is called by a computed getattr on self at {where}"
+    return f"names starting '{prefix}' are looked up by getattr at {where}"
+
+
 def _self_reaches(reader_cls: str | None, target_cls: str | None, family: Callable[[str], set[str]]) -> bool:
     """Whether getattr on self, read in *reader_cls* (None: outside any class, such as a property factory), can
     reach a symbol of *target_cls*. Self is an instance, so only a method; in a class, only one of its family."""
@@ -775,11 +785,7 @@ def _name_read_demotions(
                 reader = owner[(file_path, line)]
                 if (file_path, key) not in capped and (is_dead(reader) or is_dead(class_of.get(reader or ""))):
                     continue
-                demoted[nid] = (
-                    f"name '{bare}' is read at {file_path}:{line} (unresolved)"
-                    if key == bare
-                    else f"names starting '{key.removeprefix('self.')[:-1]}' are looked up by getattr at {file_path}:{line}"
-                )
+                demoted[nid] = _read_reason(key, bare, f"{file_path}:{line}")
                 changed = True
                 break
         for nid in sorted(dead_candidates - demoted.keys()):

@@ -149,6 +149,58 @@ def test_getattr_on_self_outside_a_class_reaches_methods_not_functions(tmp_path:
     assert _status(graph, "shop/props.py:_never_called:Function") == "dead"
 
 
+DISPATCH = """\
+class Formatter:
+    def format(self, pieces):
+        return [getattr(self, piece)() for piece in pieces]
+
+
+class DateFormat(Formatter):
+    def I(self):
+        return 1
+
+    def _unused_helper(self):
+        return 2
+
+
+class Cache:
+    def get(self, name):
+        return getattr(self, name)
+
+    def compute(self):
+        return 3
+
+
+class Unrelated:
+    def I(self):
+        return 4
+
+
+def make_getter(name):
+    return lambda self: getattr(self, name)()
+
+
+def stray():
+    return 5
+
+
+def run():
+    return DateFormat().format("I"), Cache().get("x"), make_getter("x")
+"""
+
+
+def test_a_computed_getattr_on_self_that_is_called_reaches_the_class_family(tmp_path: Path) -> None:
+    # Django's dateformat: Formatter.format calls getattr(self, piece)() for each format character, so every method
+    # of the formatter's family may run; on any class outside that family, or from outside a class, it reaches nothing
+    graph = build_python_graph(tmp_path, {"shop/fmt.py": DISPATCH, "main.py": "from shop.fmt import run\nrun()\n"})
+    assert _status(graph, "shop/fmt.py:DateFormat.I:Method") == "alive"
+    assert _status(graph, "shop/fmt.py:DateFormat._unused_helper:Method") == "alive"  # any name: the family's methods
+    assert "computed getattr on self" in _reason(graph, "shop/fmt.py:DateFormat.I:Method")
+    assert _status(graph, "shop/fmt.py:Unrelated.I:Method") == "dead"
+    assert _status(graph, "shop/fmt.py:Cache.compute:Method") == "dead"  # getattr(self, name) not called: data
+    assert _status(graph, "shop/fmt.py:stray:Function") == "dead"
+
+
 def test_setattr_with_a_prefix_keeps_nothing_alive(tmp_path: Path) -> None:
     # setattr(cls, "get_%s_display" % name, ...) creates attributes; it reads no existing method
     source = (

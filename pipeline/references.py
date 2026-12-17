@@ -459,8 +459,30 @@ def _read_call(node: Any, _store: bool) -> Iterator[Read]:
         yield from _reads(fn, store=False)
         if args is not None:
             yield from _string_arg_reads(fn, args)
+        if _computed_dispatch_on_self(fn):
+            yield Read("self.*", _line(fn), STRING)
     if args is not None:
         yield from _call_args(args) if args.type == "argument_list" else _reads(args, store=False)
+
+
+def _computed_dispatch_on_self(fn: Any) -> bool:
+    """``getattr(self, piece)`` called at once, inside a class, with a name that is neither a literal nor a literal
+    prefix: a method dispatch by computed name (Django's ``Formatter.format``), which may reach any method of the
+    reader's class family (stored as the empty prefix ``self.*``). Uncalled, it reads data, not a method."""
+    if fn.type != "call" or _text(fn.child_by_field_name("function")) != "getattr":
+        return False
+    args = fn.child_by_field_name("arguments")
+    positional = _positional(args) if args is not None and args.type == "argument_list" else []
+    if len(positional) < 2 or not _is_self(positional[0]) or _string_value(positional[1]):
+        return False
+    return not _string_prefix(positional[1]) and _in_class(fn)
+
+
+def _in_class(node: Any) -> bool:
+    while (node := node.parent) is not None:
+        if node.type == "class_definition":
+            return True
+    return False
 
 
 def _string_arg_reads(fn: Any, args: Any) -> Iterator[Read]:
