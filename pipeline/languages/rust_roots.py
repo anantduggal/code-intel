@@ -146,11 +146,12 @@ class _PublicReach:
     def _reach_use(self, use) -> bool:
         if not use.public or use.target is None:
             return False
-        kind, target = use.target
+        # A variant carries its enum and a third field, the variant name. Its users can call the enum's methods.
+        kind, target = use.target[:2]
         if kind == "module" and id(target) not in self.reach:
             self.reach.add(id(target))
             return True
-        if kind == "item" and id(target) not in self.items and self.is_pub(target):
+        if kind in ("item", "variant") and id(target) not in self.items and self.is_pub(target):
             self.items.add(id(target))
             return True
         return False
