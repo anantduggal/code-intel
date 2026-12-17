@@ -38,6 +38,7 @@ from code_intel.review.snapshot import Snapshot
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
+    from code_intel.review.drift import SiblingIndex
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
@@ -109,6 +110,7 @@ class Index:
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
+    siblings: SiblingIndex | None = None
     walked: set[str] = field(default_factory=set)
     _hub_min: int | None = None
     _calls_ast: dict[str, object] = field(default_factory=dict)

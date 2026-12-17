@@ -26,7 +26,7 @@ from __future__ import annotations
 import ast
 import builtins
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from code_intel.constants import EdgeType, NodeKind
@@ -320,23 +320,26 @@ def _rare_callees(ix: Index, n: Node, hub_min: int) -> set[str]:
     }
 
 
-def _class_family(ix: Index, cid: str, cls: Node) -> set[str]:
-    """Classes that share a base with cls: its ancestors' descendants, and classes naming one of its bases."""
-    family = set(ix.ancestors(cid)) | {d for a in ix.ancestors(cid) for d in ix.descendants(a)} | set(ix.descendants(cid))
-    bases = set(class_bases(cls))
-    if bases:
-        family |= {c.id for c in ix.symbols.values() if c.kind == NodeKind.CLASS and bases & set(class_bases(c))}
+def _class_family(ix: Index, cid: str, cls: Node, siblings: SiblingIndex) -> set[str]:
+    """Classes that share an ancestor or name the same base, including an external one."""
+    ancestors = ix.ancestors(cid)
+    family = set(ancestors) | set(ix.descendants(cid))
+    for ancestor in ancestors:
+        family.update(ix.descendants(ancestor))
+    for base in class_bases(cls):
+        family.update(siblings.classes.get(base, ()))
     family.discard(cid)
     return family
 
 
-def _interface_siblings(ix: Index, n: Node) -> list[Node]:
+def _interface_siblings(ix: Index, n: Node, siblings: SiblingIndex) -> list[Node]:
     """The same method in other classes that share a base class with n's class (in the repository or outside it)."""
     cid = class_id_of(n)
     cls = ix.nodes.get(cid) if cid else None
     if cid is None or cls is None:
         return []
-    return [m for c in _class_family(ix, cid, cls) for m in [ix.methods_of(c).get(n.name)] if m is not None]
+    family = _class_family(ix, cid, cls, siblings)
+    return [m for c in family if (m := ix.methods_of(c).get(n.name)) is not None]
 
 
 @dataclass
@@ -368,9 +371,51 @@ def pair_reasons(a: Profile, b: Profile, qual: dict[str, str]) -> list[tuple[flo
     return out
 
 
-def _candidates(ix: Index, n: Node, changed: set[str]) -> list[Node]:
-    """Functions that may be n's siblings: unchanged, outside tests, not n."""
-    return [m for m in ix.symbols.values() if m.kind in _FUNCS and m.id != n.id and m.id not in changed and not ix.is_test(m)]
+class SiblingIndex:
+    """Look up possible structural siblings before computing a function's full profile."""
+
+    def __init__(self, ix: Index):
+        self.functions: dict[str, Node] = {}
+        self.classes: dict[str, list[str]] = defaultdict(list)
+        self.decorators: dict[str, list[str]] = defaultdict(list)
+        self.leading: dict[str, list[str]] = defaultdict(list)
+        for node in ix.symbols.values():
+            if node.kind == NodeKind.CLASS:
+                for base in class_bases(node):
+                    self.classes[base].append(node.id)
+            elif node.kind in _FUNCS and not ix.is_test(node):
+                self.functions[node.id] = node
+                for key in _decorators(node):
+                    self.decorators[key].append(node.id)
+                for word in words(node.name)[:1]:
+                    self.leading[word].append(node.id)
+
+    @classmethod
+    def of(cls, index: Index) -> SiblingIndex:
+        """Lazily index one-shot reviews on the first target. A resident side is already indexed."""
+        if index.siblings is None:
+            index.siblings = cls(index)
+        return index.siblings
+
+    def related(self, ix: Index, profile: Profile) -> set[str]:
+        """Every positive pair_reasons score needs a shared decorator, leading word or two distinct callees."""
+        ids: set[str] = set()
+        for decorator in profile.decorators:
+            ids.update(self.decorators.get(decorator, ()))
+        if profile.word and profile.params:
+            ids.update(self.leading.get(profile.word[0], ()))
+        if len(profile.callees) >= 2:
+            # Use incoming edges directly. A recursive call also contributes to _rare_callees.
+            for callee in profile.callees:
+                ids.update(e.source_id for e in ix.incoming.get(callee, ()) if e.type == EdgeType.CALLS)
+        return {sid for sid in ids if sid in self.functions}
+
+    def embeddings(self, ctx: Context, n: Node, excluded: set[str]) -> list[tuple[Node, float]]:
+        """The cosine cutoff and tie breaks depend on the entire original population in graph order."""
+        if neighbours.embedder() is None:
+            return []
+        candidates = [m for sid, m in self.functions.items() if sid not in excluded]
+        return neighbours.nearest(ctx.head, n, candidates)
 
 
 def _profile(cache: dict[str, Profile], ix: Index, m: Node, hub_min: int) -> Profile:
@@ -383,8 +428,7 @@ def _profile(cache: dict[str, Profile], ix: Index, m: Node, hub_min: int) -> Pro
 def find_siblings(ctx: Context, n: Node, changed: set[str], profiles: dict[str, Profile] | None = None) -> list[Sibling]:
     """Up to MAX_SIBLINGS unchanged, non-test functions doing n's kind of job, strongest first.
 
-    ``profiles`` caches each function's :class:`Profile` across the changed functions of one review (a repository's
-    every function is a candidate for each of them)."""
+    ``profiles`` caches each candidate's :class:`Profile` across the changed functions of one review."""
     cache = profiles if profiles is not None else {}
     ix = ctx.hix
     found: dict[str, Sibling] = {}
@@ -395,15 +439,18 @@ def find_siblings(ctx: Context, n: Node, changed: set[str], profiles: dict[str, 
         s.why.append(why)
         s.shares_caller |= caller
 
-    candidates = _candidates(ix, n, changed)
-    for m in _interface_siblings(ix, n):
-        if m in candidates:
+    siblings = SiblingIndex.of(ix)
+    excluded = changed | {n.id}
+    for m in _interface_siblings(ix, n, siblings):
+        if m.id in siblings.functions and m.id not in excluded:
             add(m, 3.0, f"same method `{m.name}` of a class with a shared base", caller=True)
-    me, qual = Profile.of(ix, n, ctx.hub_min), {sid: qual_of(sid) for sid in _rare_callees(ix, n, ctx.hub_min)}
-    for m in candidates:
+    me = Profile.of(ix, n, ctx.hub_min)
+    qual = {sid: qual_of(sid) for sid in me.callees}
+    for sid in siblings.related(ix, me) - excluded:
+        m = siblings.functions[sid]
         for score, why, caller in pair_reasons(me, _profile(cache, ix, m, ctx.hub_min), qual):
             add(m, score, why, caller)
-    for m, cos in neighbours.nearest(ctx.head, n, candidates):
+    for m, cos in siblings.embeddings(ctx, n, excluded):
         add(m, 2.0, f"code close to it (embedding cosine {cos:.2f})")
     return sorted(found.values(), key=lambda s: (-s.score, s.node.id))[:MAX_SIBLINGS]
 

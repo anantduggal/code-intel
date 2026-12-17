@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from code_intel.advanced.graphview import MemoryView
 from code_intel.review.checks import Index
+from code_intel.review.drift import SiblingIndex
 from code_intel.review.snapshot import WORKTREE, Snapshot
 
 
@@ -19,6 +20,7 @@ class PreparedSide:
         # The review uses every call site. Test selection needs the GraphView's distinct, best edges.
         index._view = MemoryView(snapshot.graph)
         index.hub_threshold()
+        SiblingIndex.of(index)
         self._index = index
 
     def for_revision(self, sha: str) -> Index:
