@@ -40,11 +40,16 @@ class RepoCtx:
     log: Callable[[str], None] = field(default=lambda _msg: None)
 
     def walk_kwargs(self) -> dict:
+        """``files=`` / ``path_filter=`` for this repository's walker, from the build's single scan of its side; ``{}``
+        when there is no scan (the walker lists the files itself)."""
         return self.scan.walk_kwargs(self.side, self.root) if self.scan is not None else {}
 
 
 @runtime_checkable
 class LanguagePlugin(Protocol):
+    """What the build needs from a language plug-in: its identity, whether it can run here, the paths it owns, how far
+    its analysis goes (``maturity``), and the build phases. :class:`BaseLanguagePlugin` provides a default for each."""
+
     id: str
     display_name: str
     extensions: frozenset[str]
@@ -82,6 +87,7 @@ class BaseLanguagePlugin:
     grammar_module: str | None = None
 
     def available(self) -> bool:
+        """True when there is no ``grammar_module``, or it can be found for import."""
         if not self.grammar_module:
             return True
         import importlib.util
@@ -89,18 +95,23 @@ class BaseLanguagePlugin:
         return importlib.util.find_spec(self.grammar_module) is not None
 
     def owns(self, rel_path: str) -> bool:
+        """True when the path's extension is one of ``extensions``."""
         return Path(rel_path).suffix in self.extensions
 
     def walk(self, ctx: RepoCtx):
+        """None: no skeleton of its own (the repository's walk covers this language's files)."""
         return None
 
     def parse(self, graph, symtab, ctx):
+        """No symbols: ``graph`` unchanged."""
         return graph
 
     def resolve_imports(self, graph, symtab, ctx):
+        """No import edges: ``graph`` unchanged."""
         return graph
 
     def trace_calls(self, graph, symtab, ctx):
+        """No call edges: ``graph`` unchanged."""
         return graph
 
     def __repr__(self) -> str:
