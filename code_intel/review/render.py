@@ -204,7 +204,8 @@ def _summary(report: Report, answer: Answer) -> str:
     if answer.model:
         drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())
         parts.append(f"the model made {answer.claims} claim(s); {sum(answer.dropped.values())} moved to NOTES as not grounded"
-                     + (f" ({drops})" if drops else ""))
+                     + (f" ({drops})" if drops else "")
+                     + (f", {answer.repeats} folded into the issue they repeat" if answer.repeats else ""))
         parts.append(f"{answer.checked_by} rejected {answer.rejected}, left {answer.unverified} unverified" if answer.checked_by
                      else "UNVERIFIED by a second model family")
     el = report.stats.get("total_s", report.stats.get("elapsed_s"))  # the whole review, model and checker included
