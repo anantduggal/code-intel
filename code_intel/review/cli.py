@@ -83,6 +83,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also print the code the diff does not show: callers 1 hop up and callees 2 hops down from the "
                    "changed symbols, nearest first, with line numbers (with --llm, the model gets it too)")
 @click.option("--reach-tokens", type=int, default=8_000, show_default=True, help="Token budget for --reach")
+@click.option("--reach-order", type=click.Choice(["nearest", "facts"]), default="nearest", show_default=True,
+              help="The order of the code outside the diff (--reach, and the model's prompt): nearest = the hop, callees "
+                   "first; facts = the symbols code-intel's graph findings point at first (callers a contract change puts "
+                   "at risk, sites missing a required field, exception flow, config keys), then nearest")
 @click.option("--verify", "verify_path", default=None, metavar="FILE",
               help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
                    "keep the ones it supports, drop the rest, each with a reason")
@@ -123,7 +127,7 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
                    no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int, draws: int, checker: str,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
-                   with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
+                   with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None) -> None:
@@ -137,6 +141,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     if time_budget is not None and not math.isfinite(time_budget):
         raise click.BadParameter("expected finite seconds", param_hint="--time-budget")
+    if reach_order == "facts" and no_model and not with_reach:
+        raise click.BadParameter("needs --reach or a model", param_hint="--reach-order")
     repo_path = Path(repo).resolve()
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     report = _review(repo_path, range_spec, cache=cache, graphs=not plain, log=log)
@@ -152,7 +158,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
-    reach = _reach(report, reach_tokens) if with_reach or not no_model else None
+    reach = _reach(report, reach_tokens, order=reach_order) if with_reach or not no_model else None
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
@@ -355,10 +361,18 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
         sys.exit(1)
 
 
-def _reach(report: Report, tokens: int) -> str:
+def _reach(report: Report, tokens: int, *, order: str = "nearest") -> str:
     from code_intel.review.reach import reach_context
 
-    return reach_context(report.context, tokens) if report.context is not None else ""
+    if report.context is None:
+        return ""
+    if order != "facts":
+        return reach_context(report.context, tokens)
+    from code_intel.review.slices import describe, fact_rank
+
+    rank = fact_rank(report)
+    report.stats["reach_order"] = describe(report, rank)  # its own key: stats.evidence is the facts block's
+    return reach_context(report.context, tokens, rank=rank)
 
 
 def _context(report: Report) -> str | None:
