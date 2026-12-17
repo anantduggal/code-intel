@@ -56,6 +56,10 @@ FILES = {
     "src/limits.h": "#define lock(l) ((void)(l))\n",
     "src/ltests.h": "#define lock(l) check(l)\nint check(int l);\n",
     "src/state.c": '#include "limits.h"\nvoid enter(int l) { lock(l); }\n',
+    "srv/server.h": "void panic_(const char *m);\n",
+    "srv/debug.c": '#include "server.h"\nvoid panic_(const char *m) { (void)m; }\n',
+    "srv/cliassert.c": "void panic_(const char *m) { (void)m; }\n",
+    "srv/cmd.c": '#include "server.h"\nvoid run_cmd(void) { panic_("x"); }\n',
     "tools/a/main.c": "int start(void) { return 1; }\nint main(void) { return start(); }\n",
     "tools/a/extra.c": "int start(void);\nint more(void) { return start(); }\n",
     "tools/b/main.c": "int start(void) { return 2; }\nint go(void) { return start(); }\n",
@@ -137,3 +141,10 @@ def test_a_macro_the_calling_file_includes_comes_before_a_function_of_that_name(
 def test_a_macro_in_a_header_the_caller_does_not_include_is_not_called(edges) -> None:
     """Two headers of one folder define `lock`; state.c includes limits.h only, so its `lock` is that one."""
     assert {callee for caller, callee in edges if caller == "src/state.c:enter"} == {"src/limits.h:lock!"}
+
+
+def test_of_two_definitions_beside_the_caller_the_one_implementing_the_prototype_it_includes_wins(edges) -> None:
+    """The server and a command-line tool each define `panic_` in one folder. The caller includes server.h, which
+    declares it, and debug.c includes server.h too: a file implements the prototypes it includes."""
+    assert ("srv/cmd.c:run_cmd", "srv/debug.c:panic_") in edges
+    assert ("srv/cmd.c:run_cmd", "srv/cliassert.c:panic_") not in edges
