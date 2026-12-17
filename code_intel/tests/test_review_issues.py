@@ -83,7 +83,7 @@ def test_each_issue_shows_severity_place_sentence_evidence_and_fix_in_that_order
     assert lines[2] == "1 issue: 0 blocker, 1 major, 0 minor"
     assert lines[4].split() == ["1", "MAJOR", "shop/api.py:5", "`checkout`"]
     assert lines[5].strip() == CALLER["what"]
-    assert "caller" in lines[6] and "(code-intel: caller of `total`, 1 hop)" in lines[6]
+    assert "caller" in lines[6] and "(code-intel: [caller:shop/api.py:5] caller, 1 hop, outside the diff)" in lines[6]
     assert lines[7].split()[:2] == ["fix", "Return"]
 
 
@@ -155,6 +155,6 @@ def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_cont
     run(shop, "--plain")
     ours, plain = (p.split("## Code graph")[0] for p in model["prompts"])
     assert "## CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel" in ours
-    assert "- hop 1 caller `checkout` calls `total` at shop/api.py:5: return total(items) + 1" in ours
+    assert "- [caller:shop/api.py:5] caller, 1 hop" in ours and ": return total(items) + 1" in ours
     assert "## CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep" in plain
     assert "- shop/api.py:5: return total(items) + 1" in plain and "code-intel" not in plain

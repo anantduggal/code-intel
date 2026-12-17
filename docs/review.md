@@ -148,6 +148,21 @@ The model gets the diff, the graph findings and the graph context. Each model fi
 and a lower confidence than firm graph evidence. Without the extra or the key, the review still runs and prints a
 warning that says why the model pass did not run.
 
+### Facts a model review cites
+
+The JSON report's `facts[]` lists, for each changed symbol, the places a reviewer should open, and gives each one an
+id the review can cite:
+- `caller:path:line`: a call site, to depth 2, outside test code. Depth 1 comes before depth 2, and sites outside the
+  diff come first; the 15 nearest are listed per symbol;
+- `test:<test id>`: a test code-intel's selection finds (the 5 closest);
+- `result:path::name`: with `--run-tests`, a changed function that returned something else on an input the tests gave
+  it at both sides.
+
+`proof` is true only where code-intel proved it: a call that no longer binds, or a test that passed at the base and
+fails (or cannot import) at the head. With `--run-tests` the head runs first. On a repository of more than 5,000
+tracked files where no selected test runs at the head, the base is skipped, and a note starting `TESTS DID NOT RUN`
+quotes the error. See [ADR 0097](decisions/0097-review-facts-a-model-cites.md).
+
 ## How well it works
 
 `eval/review/` measures the checks on public repositories in two ways:

@@ -117,6 +117,7 @@ class Report:
     units: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)  # why the review is incomplete (code it could not see)
+    facts: list[Any] = field(default_factory=list)  # review.facts.Fact: what a model review can cite, by id
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
 
     def ranked(self) -> list[Finding]:
@@ -150,6 +151,7 @@ class Report:
             "stats": self.stats,
             "notes": self.notes,
             "problems": self.problems,
+            "facts": [f.to_dict() for f in self.facts],
         }
 
     def verdict(self) -> str:
@@ -176,6 +178,12 @@ REPORT_SCHEMA: dict[str, Any] = {
         "evidence[{path, line, note, snippet, side, fact, in_diff}], facts{...}, suggestion, tests[], tags[], "
         "source (graph|llm)}; ranked most severe first"
     ),
+    "facts[]": "{id (stable: caller:path:line, test:<test id>, result:path::name), kind (caller|test), symbol "
+               "(the changed symbol it is about), path, line, text (the code there, or what the test run showed), fact "
+               "(what code-intel established), proof (true when code-intel proved it: a call that no longer binds, a "
+               "test that passed at the base and fails at the head)}: callers to depth 2 (the 15 nearest per symbol) "
+               "and selected tests per changed symbol, plus with --run-tests the regressions and the changed "
+               "functions whose result differs on the same input",
     "changed_symbols[]": "{id, name, kind, path, line, change, callers, caller_files, callers_outside_diff, tests (the first 5), tests_selected (how many the selection finds), public, hub}",
     "files[]": "{path, old_path, status, added, removed}",
     "tests_to_run": "test ids (pytest node ids for Python) that code-intel's test selection finds for the changed symbols, closest first; the first 40 (stats.tests_selected counts them all)",

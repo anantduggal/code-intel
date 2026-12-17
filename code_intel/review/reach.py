@@ -19,9 +19,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import Budget, estimate_tokens
 from code_intel.review.checks import REF_EDGES, Context, Index, qual_of, span
+
+if TYPE_CHECKING:
+    from code_intel.review.model import Report
 
 CALLER_HOPS, CALLEE_HOPS = 1, 2
 SYMBOL_TOKENS = 1_000  # about 100 lines of code
@@ -148,15 +152,19 @@ DEPENDENTS_NOTE = (
 )
 
 
-def dependents(ctx: Context, tests: dict[str, list[str]], cap: int = DEPENDENTS) -> str:
-    """One line per symbol that depends on the change: each caller with its calling line, each callee with where it is
-    defined, depth 1 first and callers before callees, at most *cap*; then the tests that reach each changed symbol
-    (*tests*: changed symbol name -> test ids). Empty when nothing depends on the change."""
-    found = sorted(walk(ctx.hix, changed_symbols(ctx), 2, 2), key=lambda r: (r.hop, r.direction != "caller", r.sid))
-    rows = [_dependent(ctx, r) for r in found[:cap]]
-    rows += [f"- tests that reach `{name}`: {', '.join(ids[:5])}" for name, ids in tests.items() if ids]
-    more = f"\n({len(found) - cap} more not listed)" if len(found) > cap else ""
-    return "\n".join(rows) + more if rows else ""
+def dependents(report: Report, cap: int = DEPENDENTS) -> str:
+    """One line per piece of code that depends on the change, at most *cap*: code-intel's facts first (each caller to
+    depth 2 with its calling line, then the tests that reach each changed symbol; ``[id]`` first, ``(PROOF)`` when a
+    test run or a binding check proved it), then the callees to depth 2, filling what is left. Empty when nothing
+    depends on the change."""
+    from code_intel.review.facts import as_lines
+
+    ctx = report.context
+    rows = [f"- {line}" for line in as_lines(report.facts)][:cap]
+    if ctx is not None:
+        found = sorted((r for r in walk(ctx.hix, changed_symbols(ctx), 0, 2)), key=lambda r: (r.hop, r.sid))
+        rows += [_dependent(ctx, r) for r in found[: max(0, cap - len(rows))]]
+    return "\n".join(rows)
 
 
 def _dependent(ctx: Context, r: Reached) -> str:
