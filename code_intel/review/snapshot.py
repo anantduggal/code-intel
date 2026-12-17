@@ -118,6 +118,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with open(target, "wb") as out:
                     shutil.copyfileobj(src, out)
+        while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
+            pass
     finally:
         proc.stdout.close()
         if proc.wait(timeout=300) != 0:
