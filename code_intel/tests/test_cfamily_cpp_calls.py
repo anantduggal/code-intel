@@ -97,6 +97,16 @@ FILES = {
          private:
           Impl* impl_;
         };
+        template <typename Char> class BasicView {
+         public:
+          int width() const { return 0; }
+        };
+        using View = BasicView<char>;
+        typedef View ShortView;
+        class Other2 {  // a second class with `width`: no fallback finds it
+         public:
+          int width() const { return 1; }
+        };
         int Seed();
         class Child : public Maker {
          public:
@@ -111,6 +121,7 @@ FILES = {
         #include "types.h"
         namespace kv {
         int Seed() { return 1; }
+        int Measure(ShortView v) { return v.width(); }
         int Total() { return Registry::Instance()->impl()->count(); }
         void Open(int* mu) {
           MutexLock l(mu);
@@ -201,3 +212,8 @@ def test_a_constructor_s_initializers_call_the_base_constructor_and_what_their_a
 def test_a_call_s_result_is_typed_by_the_return_type_its_signature_writes(calls) -> None:
     """`Registry::Instance()->impl()->count()`: a trailing `-> Registry*`, then `Impl* impl()`."""
     assert callees(calls, "kv::Total()") == {"kv::Registry::Instance()", "kv::Registry::impl()", "kv::Impl::count()"}
+
+
+def test_a_receiver_declared_through_an_alias_is_the_class_the_alias_names(calls) -> None:
+    """`typedef View ShortView;` and `using View = BasicView<char>;`: `v.width()` is BasicView's."""
+    assert callees(calls, "kv::Measure(ShortView v)") == {"kv::BasicView::width()"}

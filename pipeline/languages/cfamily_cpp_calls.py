@@ -65,6 +65,7 @@ class _Members:
         self.by_qual: dict[str, list[Node]] = defaultdict(list)
         self.methods_named: dict[str, list[Node]] = defaultdict(list)
         self.classes: dict[str, Node] = {}
+        self.aliases: dict[str, str] = {}  # `using string_view = basic_string_view<char>;`: what each alias names
         self.by_start: dict[tuple[str, int], Node] = {}
         for n in graph.iter_nodes():
             if (n.metadata or {}).get("language") == "cpp" and n.qualified_name:
@@ -75,6 +76,8 @@ class _Members:
     def _index(self, n: Node) -> None:
         if n.kind == NodeKind.CLASS:
             self.classes.setdefault(_qual(n), n)
+        elif n.kind == NodeKind.TYPE_ALIAS and (target := _aliased(n.source or "", n.name)):
+            self.aliases.setdefault(_qual(n), target)
         elif n.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and not (n.metadata or {}).get("macro"):
             self.by_qual[_qual(n)].append(n)
             self.by_start[(n.file_path, n.start_line or 0)] = n
@@ -89,10 +92,16 @@ class _Members:
                 return found
         return []
 
-    def class_named(self, written: str, scopes: list[tuple[str, ...]]) -> str | None:
-        """The class a type written in these scopes names (its qualified name)."""
+    def class_named(self, written: str, scopes: list[tuple[str, ...]], depth: int = 0) -> str | None:
+        """The class a type written in these scopes names (its qualified name), through aliases, which are looked
+        up from their own scopes (`fmt::string_view` names `fmt::basic_string_view`)."""
         name = plain(written)
-        return next(("::".join((*s, name)) for s in scopes if "::".join((*s, name)) in self.classes), None)
+        for q in ("::".join((*s, name)) for s in scopes):
+            if q in self.classes:
+                return q
+            if q in self.aliases and depth < 8:
+                return self.class_named(self.aliases[q], _scopes(q), depth + 1)
+        return None
 
     def member(self, cls: str, name: str, depth: int = 0) -> list[Node]:
         """The methods named ``name`` of class ``cls``, or of the nearest base class that has them."""
@@ -139,6 +148,15 @@ class _Members:
         kinds = ("type_identifier", "qualified_identifier", "template_type")
         names = (_text(f, c) for c in clause.named_children if c.type in kinds)
         return [q for q in (self.class_named(n, scopes) for n in names) if q is not None]
+
+
+def _aliased(source: str, name: str) -> str | None:
+    """The type an alias declaration names: `using X = T;`, `typedef T X;`."""
+    using = re.match(rf"\s*using\s+{re.escape(name)}\s*=\s*(.+?)\s*;", source, re.DOTALL)
+    if using:
+        return using.group(1)
+    typedef = re.match(rf"\s*typedef\s+(.+?)\b{re.escape(name)}\s*;", source, re.DOTALL)
+    return typedef.group(1) if typedef else None
 
 
 def _return_type(n: Node) -> str | None:
