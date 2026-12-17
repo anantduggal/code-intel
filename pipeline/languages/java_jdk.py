@@ -455,6 +455,13 @@ def _all(template: str, arity: int | None, *names: str) -> dict[tuple[str, int |
 _FIRST_LAST = _all("$0", 0, "getFirst", "getLast", "removeFirst", "removeLast")
 GENERIC_RETURNS: dict[str, dict[tuple[str, int | None], str]] = {
     "Iterable": {("iterator", 0): "Iterator<$0>"},
+    "Collection": _all("Stream<$0>", 0, "stream", "parallelStream"),
+    "Stream": {
+        **_all("Stream<$0>", 1, "filter", "limit", "skip", "peek", "takeWhile", "dropWhile"),
+        **_all("Stream<$0>", None, "sorted", "distinct"),
+        **_all("Optional<$0>", 0, "findFirst", "findAny"),
+        **_all("Optional<$0>", 1, "min", "max"),
+    },
     "List": {("get", 1): "$0", ("set", 2): "$0", ("subList", 2): "List<$0>", ("listIterator", None): "ListIterator<$0>"},
     "SequencedCollection": _FIRST_LAST,
     "Queue": _all("$0", 0, "peek", "poll", "element", "remove"),
@@ -519,6 +526,48 @@ def type_arguments(type_text: str) -> tuple[str, list[str]]:
     return name, [*args, "".join(current).strip()]
 
 
+# What the lambda passed as argument N of a generic JDK method receives, by its parameters' types, written with the
+# receiver's type arguments: `carts.forEach(c -> ..)` on a `List<Cart>` gives `c` a Cart
+_EACH = ("$0",)
+LAMBDA_PARAMS: dict[str, dict[tuple[str, int], tuple[str, ...]]] = {
+    "Iterable": {("forEach", 0): _EACH},
+    "Collection": {("removeIf", 0): _EACH},
+    "List": {("replaceAll", 0): _EACH, ("sort", 0): ("$0", "$0")},
+    "Iterator": {("forEachRemaining", 0): _EACH},
+    "Map": {
+        ("forEach", 0): ("$0", "$1"),
+        ("replaceAll", 0): ("$0", "$1"),
+        ("computeIfAbsent", 1): ("$0",),
+        ("computeIfPresent", 1): ("$0", "$1"),
+        ("compute", 1): ("$0", "$1"),
+        ("merge", 2): ("$1", "$1"),
+    },
+    "Stream": {
+        **{
+            (m, 0): _EACH
+            for m in (
+                "filter",
+                "map",
+                "flatMap",
+                "mapToInt",
+                "mapToLong",
+                "mapToDouble",
+                "forEach",
+                "forEachOrdered",
+                "anyMatch",
+                "allMatch",
+                "noneMatch",
+                "peek",
+                "takeWhile",
+                "dropWhile",
+            )
+        },
+        **{(m, 0): ("$0", "$0") for m in ("sorted", "min", "max")},
+    },
+    "Optional": {(m, 0): _EACH for m in ("ifPresent", "ifPresentOrElse", "map", "flatMap", "filter")},
+}
+
+
 def generic_return(type_text: str, method: str, arity: int) -> str | None:
     """The declared type of ``method``'s value on a receiver of the generic JDK type ``type_text``, its type arguments
     put in (``List<Cart>``, ``get``, 1 -> ``Cart``); None when the table does not say, or an argument is a wildcard
@@ -527,7 +576,21 @@ def generic_return(type_text: str, method: str, arity: int) -> str | None:
     template = next(
         (t for base in _generic_bases(name) for k in ((method, arity), (method, None)) if (t := GENERIC_RETURNS.get(base, {}).get(k))), None
     )
-    if template is None or not args:
+    return _fill(template, args) if template is not None else None
+
+
+def lambda_param(type_text: str, method: str, arg: int, param: int) -> str | None:
+    """The type of parameter ``param`` of the lambda passed as argument ``arg`` of ``method`` on a receiver of the
+    generic JDK type ``type_text``, its type arguments put in (``List<Cart>``, ``forEach``, 0, 0 -> ``Cart``); None
+    when the table does not say, or the argument is a wildcard with no upper bound."""
+    name, args = type_arguments(type_text)
+    params = next((p for base in _generic_bases(name) if (p := LAMBDA_PARAMS.get(base, {}).get((method, arg)))), None)
+    return _fill(params[param], args) if params is not None and param < len(params) else None
+
+
+def _fill(template: str, args: list[str]) -> str | None:
+    """``template`` with ``$i`` replaced by the upper bound of type argument ``i``; None when one has none."""
+    if not args:
         return None
     out = template
     for i, arg in enumerate(args):
