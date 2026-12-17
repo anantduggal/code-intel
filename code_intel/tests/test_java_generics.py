@@ -1,6 +1,7 @@
-"""Java call chains through generic JDK types: a call on a `List<Cart>`, a `Map<String, List<Cart>>` or an
-`Optional<Cart>` is not linked (the JDK is not in the graph), but its value is typed from the receiver's type
-arguments, so the next call in the chain is (`carts.get(0).total()` reaches `Cart.total`)."""
+"""Java call chains through generic types. A call on a `List<Cart>`, a `Map<String, List<Cart>>` or an `Optional<Cart>`
+is not linked (the JDK is not in the graph), but its value is typed from the receiver's type arguments, so the next
+call in the chain is (`carts.get(0).total()` reaches `Cart.total`). A repository's own generic type works the same
+way: `get()` returning `T` on a `Box<Cart>` is a Cart."""
 
 from __future__ import annotations
 
@@ -33,6 +34,60 @@ FILES = {
             public int total() {
                 return 1;
             }
+        }
+        """,
+    f"{SHOP}/Box.java": """
+        package com.example.shop;
+
+        import com.example.shop.tags.Label;
+        import java.util.List;
+
+        public class Box<T> {
+            private T item;
+
+            public Label label() {
+                return null;
+            }
+
+            public T get() {
+                return item;
+            }
+
+            public List<T> all() {
+                return null;
+            }
+
+            public <R> R convert() {
+                return null;
+            }
+        }
+        """,
+    f"{SHOP}/tags/Label.java": """
+        package com.example.shop.tags;
+
+        public class Label {
+            public String text() {
+                return "";
+            }
+        }
+        """,
+    f"{SHOP}/Pair.java": """
+        package com.example.shop;
+
+        public class Pair<L, R> {
+            public L getLeft() {
+                return null;
+            }
+
+            public R getRight() {
+                return null;
+            }
+        }
+        """,
+    f"{SHOP}/CartBox.java": """
+        package com.example.shop;
+
+        public class CartBox extends Box<Cart> {
         }
         """,
     f"{SHOP}/Shelf.java": """
@@ -91,6 +146,30 @@ FILES = {
                 return raw.get(0).hashCode();
             }
 
+            int fromBox(Box<Cart> box) {
+                return box.get().total();
+            }
+
+            int fromPair(Pair<Cart, Receipt> pair) {
+                return pair.getRight().total();
+            }
+
+            int fromBoxList(Box<Cart> box) {
+                return box.all().get(0).total();
+            }
+
+            String fromBoxLabel(Box<Cart> box) {
+                return box.label().text();
+            }
+
+            int fromSubclass(CartBox box) {
+                return box.get().total();
+            }
+
+            int fromOwnTypeVariable(Box<Cart> box) {
+                return box.<Cart>convert().total();
+            }
+
             Map<String, Cart> index() {
                 return new HashMap<>();
             }
@@ -131,6 +210,27 @@ def test_a_chain_through_a_generic_jdk_type_reaches_the_element_types_method(cal
 def test_the_type_argument_decides_between_same_named_methods(calls: dict) -> None:
     assert (f"{Q}Shelf.fromOtherList", f"{Q}Receipt.total") in calls
     assert (f"{Q}Shelf.fromOtherList", f"{Q}Cart.total") not in calls
+    assert (f"{Q}Shelf.fromPair", f"{Q}Receipt.total") in calls  # Pair<Cart, Receipt>.getRight() is the second
+    assert (f"{Q}Shelf.fromPair", f"{Q}Cart.total") not in calls
+
+
+@needs_grammar
+@pytest.mark.parametrize("caller", ["fromBox", "fromBoxList"])
+def test_a_repository_generic_types_variable_is_its_receivers_type_argument(calls: dict, caller: str) -> None:
+    """`T get()` on a `Box<Cart>` is a Cart; `List<T> all()` is a `List<Cart>`, which the JDK table then reads."""
+    assert (f"{Q}Shelf.{caller}", f"{Q}Cart.total") in calls
+
+
+@needs_grammar
+def test_a_return_with_no_type_variable_resolves_where_the_method_was_written(calls: dict) -> None:
+    """`Label` is imported by Box.java, not by the caller's file."""
+    assert (f"{Q}Shelf.fromBoxLabel", "com.example.shop.tags:Label.text") in calls
+
+
+@needs_grammar
+def test_a_subclass_that_fixes_the_argument_and_a_methods_own_variable_type_nothing(calls: dict) -> None:
+    assert (f"{Q}Shelf.fromSubclass", f"{Q}Cart.total") not in calls
+    assert (f"{Q}Shelf.fromOwnTypeVariable", f"{Q}Cart.total") not in calls
 
 
 @needs_grammar

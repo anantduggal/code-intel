@@ -32,6 +32,10 @@ file is indexed, because a call's target can live in any file.
   map or a repository method's declared return. A table in `java_jdk.py` (`GENERIC_RETURNS`) says which of the type
   arguments a method returns; a JDK subtype finds its base type's entries (an `ArrayList` is a `List`). A wildcard
   with no upper bound (`? super Cart`, `?`) and a raw type type nothing.
+- **So do the repository's own generic types.** `get()` returning `T` on a `Box<Cart>` is a Cart, and `List<T> all()`
+  is a `List<Cart>`. The receiver must be declared as the method's own class: a subclass that fixes the argument
+  (`class CartBox extends Box<Cart>`) is not followed, and a method's own type variable (`<R> R convert()`) types
+  nothing.
 - **Overloads follow Java's rules (JLS 15.12.2)**, not a string match on the method name:
   - an argument either passes to a parameter (exactly, by widening, by boxing) or rules the overload out;
   - overloads applicable without boxing or varargs beat those that need them;
@@ -65,8 +69,8 @@ plug-in links 21, all right, and leaves out 4 overloaded names. gson's have none
 
 | Repository (pinned) | CALLS recall | CALLS precision | Definitions R / P | Imports R / P |
 |---|---|---|---|---|
-| commons-lang 3.20.0, 259 main files, 4,712 oracle calls | 0.974 | 0.996 | 0.997 / 0.993 | 1.000 / 0.996 |
-| gson 2.13.2, 84 main files, 1,330 oracle calls | 0.989 | 0.970 (0.999 with the 40 `anonymous_subclass` edges set apart) | 1.000 / 1.000 | 1.000 / 0.993 |
+| commons-lang 3.20.0, 259 main files, 4,712 oracle calls | 0.975 | 0.996 | 0.997 / 0.993 | 1.000 / 0.996 |
+| gson 2.13.2, 84 main files, 1,330 oracle calls | 0.991 | 0.970 (0.999 with the 40 `anonymous_subclass` edges set apart) | 1.000 / 1.000 | 1.000 / 0.993 |
 
 With a scip-java index, precise mode (`code-intel build --scip`) lays javac's answers over these edges: CALLS recall
 is 0.999 on commons-lang and 1.000 on gson, and the calls fixed are checked by reading the source
@@ -74,8 +78,9 @@ is 0.999 on commons-lang and 1.000 on gson, and the calls fixed are checked by r
 a reference as a call.
 
 The oracle has no `anonymous_subclass` edges, so it counts all 40 of gson's as wrong. They are true at run time,
-which is why they are kept and reported apart. The calls left out are mostly arguments whose type only generics
-would give: a lambda's parameters, the element type of `List<T>.get`.
+which is why they are kept and reported apart. Most calls left out are calls of an overloaded
+method where the plug-in did not pick javac's overload: 98 of commons-lang's 117, 30 of them passing a
+lambda or a method reference.
 
 ## Cost
 
@@ -86,9 +91,8 @@ edges. A full build goes from 4.9 s to 5.6 s.
 ## Not yet
 
 - **L4:** dead-code roots (`main`, JUnit/TestNG, Spring stereotypes and `@Bean`, ServiceLoader) and override links.
-- **Generics:** only generic JDK types carry their type arguments through a chain. A repository's own generic type
-  does not (`Box<Cart> box; box.get().total()` stays unlinked), and neither do streams, lambdas' parameters or
-  `for (var c : carts)`.
+- **Generics:** type arguments are not followed through a subclass that fixes them (`class CartBox extends
+  Box<Cart>`), through streams or lambdas' parameters, or into `for (var c : carts)`.
 - **Lambdas:** a call through a lambda has no target (a lambda body's own calls do). A method reference to an
   overloaded name links nothing until the target functional interface is typed.
 - **Incremental builds:** a `.java` edit falls back to a full build.
