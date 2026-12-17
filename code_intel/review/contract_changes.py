@@ -77,7 +77,7 @@ def check_contracts(ctx: Context) -> list[Finding]:
         head, base = ctx.hix.symbols.get(sid), ctx.bix.symbols.get(sid)
         if head is None or base is None or head.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or ctx.hix.is_test(head):
             continue
-        new, old = _contract(ctx.head, head), _contract(ctx.base, base)
+        new, old = contract_of(ctx.head, head), contract_of(ctx.base, base)
         if new is None or old is None:
             continue
         for change in _changes(new, old):
@@ -90,7 +90,8 @@ def check_contracts(ctx: Context) -> list[Finding]:
 # -- a function's contract -------------------------------------------------------------------------------------------
 
 
-def _contract(snap: Snapshot, n: Node) -> Contract | None:
+def contract_of(snap: Snapshot, n: Node) -> Contract | None:
+    """What *n* (a Python function or method) returns and raises at *snap*; None when its def cannot be read."""
     fn = _function(snap, n)
     if fn is None:
         return None

@@ -63,16 +63,23 @@ SUMMARY
    ([below](#facts-a-model-review-cites)). Proofs come first, then direct callers with the code around the call. There
    are at most 40 facts, and anything the graph cannot know is stated: a route handler or other entry point reads
    "callers: unknown from the graph, not none".
-2. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is kept once. One
+2. **The question.** The model reports a problem only when the change introduced it or made it reachable, it can
+   name the trigger (an input, a caller or a state) and the wrong result, a behaviour change callers can see names who
+   sees it, and the author would fix it. Style, naming, comments, type hints, missing tests, logging and "consider"
+   remarks without a failing input are not issues. It reports every problem that passes, one defect each, then the
+   next most likely up to 5, each with a 0-10 confidence (9-10 traced with a trigger, below 5 a suspicion). The
+   confidence only orders issues within a severity. A problem the touched code already had is reported too, marked,
+   and listed under BUGS ALREADY THERE.
+3. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is kept once. One
    problem worded twice is one issue: same file and symbol, and mostly the same evidence (two places or more, and
    three quarters of the shorter list). The repeat becomes a NOTE and is counted, in the plain control too.
-3. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
+4. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
    contradicts moves to NOTES as "not grounded (reason)". Only positive claims are checked:
    - a name from outside the repository, or one in a cut-off sentence, is unknown, not wrong;
    - a claimed caller holds when it reaches a changed symbol within 3 calls.
 
    A claim away from the change that names no changed symbol is pre-existing, and goes to BUGS ALREADY THERE.
-4. **The other model family.** A second model (`--checker`: codex) checks every remaining candidate. It gets what
+5. **The other model family.** A second model (`--checker`: codex) checks every remaining candidate. It gets what
    the reviewer was shown (code-intel's facts about the change), the code the candidate's cited facts point at, every
    call site of the function it is about, 12 lines either side of its place at the base and the head, and the diff.
    For each candidate it answers, quoting the code: is the claim true (yes / no / unsure), how bad (major / minor), is
@@ -89,13 +96,16 @@ SUMMARY
    - Unsure, or no verdict: it stays, marked UNVERIFIED and counted.
 
    Without the codex CLI, every issue says UNVERIFIED. Only evidence removes a candidate, and that happens in
-   grounding (step 3).
-5. **Severity from the evidence**, never from the model's own score:
+   grounding (step 4).
+6. **Severity from the evidence**, never from the model's own score:
    - **blocker:** code-intel proved it (a test that reaches the change passes at the base and fails at the head);
    - **major:** the issue cites a code-intel fact (a caller, callee or test of the change);
    - **minor:** any other issue that survived.
 
-The count line comes first, whatever the review found ("No issues found" when there is nothing).
+The answer has three sections: the ISSUES (bugs in this change), BUGS ALREADY THERE (real defects the change did not
+introduce, from grounding or the checker: worth fixing, never dropped), and, with `--docs-context`, DESIGN NOTES. The
+count line comes first, whatever the review found ("No issues found" when there is nothing); it counts the change's
+issues only.
 
 `--format markdown`, the pull-request body, has:
 - a table of the issues, then each issue with its evidence;
