@@ -1146,11 +1146,8 @@ class _ClassResolver:
             head, _, tail = name.rpartition(".")
             if "." in head:
                 return None
-            module_id = self.imports.get((file_path, head))
-            if module_id is None or not module_id.endswith(f":{NodeKind.FILE}"):
-                return None
-            cid = f"{module_id.rsplit(':', 2)[0]}:{tail}:{NodeKind.CLASS}"
-            return cid if self.graph.get_node(cid) is not None else None
+            member = self._module_member(self.imports.get((file_path, head)), tail)
+            return member if member is not None and member.endswith(f":{NodeKind.CLASS}") else None
         target = self.imports.get((file_path, name)) or self.same_file.get((file_path, name))
         if target is not None and target.endswith(f":{NodeKind.CLASS}"):
             return target
@@ -1237,6 +1234,9 @@ class _ClassResolver:
         ann, where = self._declared_text(base, file_path, ctx_class, scope, depth + 1)
         item = _subscript_type(ann) if ann else None
         return self.class_ref(item, where) if item else None
+
+    def _module_member(self, module_id: str | None, name: str) -> str | None:
+        return _module_member(module_id, name, self.same_file, self.imports) if module_id is not None else None
 
     def _method(self, owner: str, name: str) -> Node | None:
         return self.graph.get_node(self.lookup(owner, name) or "")
@@ -1326,11 +1326,9 @@ class _ClassResolver:
                 if raw is not None and raw[0] == "annotation" and _is_type_of(raw[1]):
                     return self.class_ref(raw[1], where), None, None
             return None, method, owner
-        module_id = self.imports.get((file_path, head)) if "." not in head else None
-        if module_id is not None and module_id.endswith(f":{NodeKind.FILE}"):
-            node = self.graph.get_node(f"{module_id.rsplit(':', 2)[0]}:{attr}:{NodeKind.FUNCTION}")
-            return None, node, None
-        return None, None, None
+        member = self._module_member(self.imports.get((file_path, head)), attr) if "." not in head else None
+        node = self.graph.get_node(member) if member is not None and member.endswith(f":{NodeKind.FUNCTION}") else None
+        return None, node, None
 
     def _returns(self, fn: Node | None, owner: str | None) -> str | None:
         """The class ``fn(...)`` returns: its return annotation; ``Self``/the owner; an unannotated classmethod."""
@@ -1909,13 +1907,8 @@ def _resolve_tier2(
             # The import resolves to a class -- look up the method on it -- or to a
             # module: a name it defines at top level, else one it imports (re-export).
             method_id = class_method_index.get((target_id, call.call_name))
-            if method_id is None and target_id.endswith(f":{NodeKind.FILE}") and same_file_index is not None:
-                module_file = target_id.rsplit(":", 2)[0]
-                method_id = same_file_index.get((module_file, call.call_name)) or import_name_index.get(
-                    (module_file, call.call_name)
-                )
-                if method_id is not None and method_id.endswith(f":{NodeKind.FILE}"):
-                    method_id = None  # a submodule, not a callable
+            if method_id is None and same_file_index is not None:
+                method_id = _module_member(target_id, call.call_name, same_file_index, import_name_index)
             if method_id is not None:
                 return Edge(
                     source_id=call.caller_node_id,
@@ -1926,6 +1919,19 @@ def _resolve_tier2(
                 )
 
     return None
+
+
+def _module_member(
+    module_id: str, name: str, same_file_index: dict[tuple[str, str], str], import_name_index: dict[tuple[str, str], str],
+) -> str | None:
+    """What ``m.<name>`` is, ``module_id`` being module m's File node: a top-level def or class of m, else a name m
+    imports (a re-export: ``from .core import Option`` in a package's ``__init__.py``). A submodule, or a
+    ``module_id`` that is not a module, -> None."""
+    if not module_id.endswith(f":{NodeKind.FILE}"):
+        return None
+    module_file = module_id.rsplit(":", 2)[0]
+    member = same_file_index.get((module_file, name)) or import_name_index.get((module_file, name))
+    return member if member is not None and not member.endswith(f":{NodeKind.FILE}") else None
 
 
 def _resolve_tier3(
