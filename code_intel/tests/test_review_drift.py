@@ -253,3 +253,29 @@ async def f(x, settings):
         "call:g",
     } <= keys
     assert "config:environ" not in keys  # nested functions are their own bodies
+
+
+def test_a_call_inside_a_chain_is_kept():
+    fn = ast.parse("""
+def __init__(self, x):
+    super().__init__(x)
+    logging.getLogger(__name__).info("made")
+""").body[0]
+    assert isinstance(fn, ast.FunctionDef)
+    keys = set(practices(fn))
+    assert {"call:super().__init__", "log:info"} <= keys
+
+
+def test_a_new_subclass_init_without_the_base_init_is_noted(git_repo):
+    repo = git_repo("plugins")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("plug/__init__.py", "")
+    sub = "\n\nclass {n}(Plugin):\n    def __init__(self, name):\n        super().__init__(name)\n        self.ready = True\n"
+    base = "class Plugin:\n    def __init__(self, name):\n        self.name = name\n"
+    repo.write("plug/plugins.py", base + "".join(sub.format(n=n) for n in ("Csv", "Json", "Xml")))
+    repo.commit("plugins")
+    _append(repo, "plug/plugins.py", "\n\nclass Yaml(Plugin):\n    def __init__(self, name):\n        self.ready = True\n")
+    [f] = _drift(repo)
+    assert f.symbol.endswith("Yaml.__init__:Method")
+    assert [x["practice"] for x in f.facts["practices"]] == ["call:super().__init__"]
+    assert len(f.evidence) == 2 and all("super().__init__(name)" in e.snippet for e in f.evidence)
