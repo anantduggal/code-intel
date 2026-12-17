@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -60,23 +61,33 @@ def _where(path: str, line: int | None) -> str:
 
 def comment_body(f: dict[str, Any]) -> str:
     """The inline comment for one finding: what is wrong, the evidence a reviewer cannot see in the diff, the fix."""
-    lines = [f"{_ICON.get(f.get('severity', ''), '⚪')} **{f.get('title') or f.get('rule', 'finding')}**", ""]
+    lines = [f"{_icon(f)} **{f.get('title') or f.get('rule', 'finding')}**", ""]
     if f.get("message"):
         lines += [f["message"], ""]
-    ev = f.get("evidence") or []
-    if ev:
-        for e in ev[:_EVIDENCE_LIMIT]:
-            outside = "" if e.get("in_diff") else " (not in this pull request)"
-            lines.append(f"- {_where(e.get('path', ''), e.get('line'))}{outside}: {e.get('note', '')}".rstrip(": "))
-        if len(ev) > _EVIDENCE_LIMIT:
-            lines.append(f"- …and {len(ev) - _EVIDENCE_LIMIT} more")
-        lines.append("")
+    lines += _evidence(f.get("evidence") or [])
     if f.get("suggestion"):
         lines += [f"**Fix:** {f['suggestion']}", ""]
     if f.get("tests"):
         lines += ["Tests that reach it: " + ", ".join(f"`{t}`" for t in f["tests"][:5]), ""]
     lines.append(_KEY.format(f["id"]))
     return "\n".join(lines)
+
+
+def _icon(f: dict[str, Any]) -> str:
+    return _ICON.get(f.get("severity", ""), "⚪")
+
+
+def _evidence(ev: list[dict[str, Any]]) -> list[str]:
+    """One line per place the evidence points at, marked when it is outside the pull request; the rest counted."""
+    if not ev:
+        return []
+    lines = []
+    for e in ev[:_EVIDENCE_LIMIT]:
+        outside = "" if e.get("in_diff") else " (not in this pull request)"
+        lines.append(f"- {_where(e.get('path', ''), e.get('line'))}{outside}: {e.get('note', '')}".rstrip(": "))
+    if len(ev) > _EVIDENCE_LIMIT:
+        lines.append(f"- …and {len(ev) - _EVIDENCE_LIMIT} more")
+    return [*lines, ""]
 
 
 @dataclass
@@ -102,8 +113,7 @@ def plan_review(findings: list[dict[str, Any]], diffs: list[FileDiff], posted: s
             continue
         side = "LEFT" if f.get("side") == "LEFT" else "RIGHT"
         if anchorable(diffs, f.get("path", ""), f.get("line"), side):
-            plan.inline.append({"path": f["path"], "line": f["line"], "side": side, "body": comment_body(f),
-                                "_finding": f})
+            plan.inline.append({"path": f["path"], "line": f["line"], "side": side, "body": comment_body(f), "_finding": f})
         else:
             plan.in_body.append(f)
     return plan
@@ -114,26 +124,37 @@ def posted_keys(texts: list[str]) -> set[str]:
     return {m for t in texts for m in _KEY_RE.findall(t or "")}
 
 
-def review_body(plan: ReviewPlan, findings: list[dict[str, Any]], all_in_body: bool = False) -> str:
+def review_body(plan: ReviewPlan, all_in_body: bool = False) -> str:
     """The review's own text: a one-line tally, then every finding that has no inline comment."""
-    listed = [p["_finding"] for p in plan.inline] + plan.in_body if all_in_body else plan.in_body
-    by_sev: dict[str, int] = {}
-    for f in [p["_finding"] for p in plan.inline] + plan.in_body:
-        by_sev[f.get("severity", "info")] = by_sev.get(f.get("severity", "info"), 0) + 1
-    tally = " · ".join(f"{_ICON.get(s, '')} {n} {s}" for s, n in sorted(by_sev.items(), key=lambda kv: _rank(kv[0])))
-    lines = [REVIEW_MARKER, f"**code-intel review**: {tally}" if tally else "**code-intel review**", ""]
+    posting = [p["_finding"] for p in plan.inline] + plan.in_body
+    lines = [REVIEW_MARKER, _tally(posting), ""]
     if plan.inline and not all_in_body:
         lines.append(f"{len(plan.inline)} on the changed lines below.")
     if plan.already_posted:
         lines.append(f"{plan.already_posted} posted on an earlier push and not repeated.")
-    if listed:
-        lines += ["", "Not on a line of this diff:" if not all_in_body else "Findings:", ""]
-        for f in listed[:_BODY_LIMIT]:
-            lines.append(f"- {_ICON.get(f.get('severity', ''), '⚪')} {_where(f.get('path', ''), f.get('line'))}: "
-                         f"**{f.get('title') or f.get('rule')}** {_KEY.format(f['id'])}")
-        if len(listed) > _BODY_LIMIT:
-            lines.append(f"- …and {len(listed) - _BODY_LIMIT} more (`code-intel pr --json` lists every finding)")
+    lines += _listed(posting if all_in_body else plan.in_body, "Findings:" if all_in_body else "Not on a line of this diff:")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _tally(findings: list[dict[str, Any]]) -> str:
+    """The review's first line: how many findings of each severity this push posts, worst first."""
+    counts = Counter(f.get("severity", "info") for f in findings)
+    tally = " · ".join(f"{_ICON.get(s, '')} {n} {s}" for s, n in sorted(counts.items(), key=lambda kv: _rank(kv[0])))
+    return f"**code-intel review**: {tally}" if tally else "**code-intel review**"
+
+
+def _listed(findings: list[dict[str, Any]], heading: str) -> list[str]:
+    """The findings the review's text lists, at most _BODY_LIMIT, each with its key so a later push finds it."""
+    if not findings:
+        return []
+    lines = ["", heading, ""]
+    lines += [
+        f"- {_icon(f)} {_where(f.get('path', ''), f.get('line'))}: **{f.get('title') or f.get('rule')}** {_KEY.format(f['id'])}"
+        for f in findings[:_BODY_LIMIT]
+    ]
+    if len(findings) > _BODY_LIMIT:
+        lines.append(f"- …and {len(findings) - _BODY_LIMIT} more (`code-intel pr --json` lists every finding)")
+    return lines
 
 
 def _rank(sev: str) -> int:
@@ -147,8 +168,9 @@ def review_event(findings: list[dict[str, Any]], mode: str) -> str:
     return "COMMENT"
 
 
-def post_review(client: Any, number: int, head_sha: str, findings: list[dict[str, Any]], diffs: list[FileDiff],
-                mode: str = "comment") -> str:
+def post_review(
+    client: Any, number: int, head_sha: str, findings: list[dict[str, Any]], diffs: list[FileDiff], mode: str = "comment"
+) -> str:
     """Post the findings not posted before as one review. Returns a one-line summary of what happened."""
     from code_intel.pr.github import GitHubError
 
@@ -161,13 +183,13 @@ def post_review(client: Any, number: int, head_sha: str, findings: list[dict[str
     event = review_event(fresh, mode)
     comments = [{k: p[k] for k in ("path", "line", "side", "body")} for p in plan.inline]
     try:
-        client.create_review(number, head_sha, review_body(plan, findings), comments, event=event)
+        client.create_review(number, head_sha, review_body(plan), comments, event=event)
         return f"review: {len(plan.inline)} inline, {len(plan.in_body)} in the body ({event})"
     except GitHubError as exc:
         if exc.status != 422 or not comments:
             raise
         # GitHub's diff did not show one of the anchors (it computes hunks itself): keep the review, lose the anchors.
-        client.create_review(number, head_sha, review_body(plan, findings, all_in_body=True), [], event=event)
+        client.create_review(number, head_sha, review_body(plan, all_in_body=True), [], event=event)
         return f"review: {len(fresh)} in the body (GitHub rejected an inline anchor) ({event})"
 
 
