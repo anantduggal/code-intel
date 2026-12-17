@@ -183,3 +183,80 @@ def test_files_that_existed_are_searched_before_new_files(shop, monkeypatch):
     monkeypatch.setattr(fix_history, "MAX_SEARCHES", 1)
     [f] = _found(shop)
     assert f.path == "shop/pricing.py"
+
+
+def test_independent_searches_overlap_but_evidence_follows_candidate_order(shop, monkeypatch):
+    from threading import Barrier, Event
+
+    from code_intel.review import fix_history
+
+    _history(shop, "Fix double discount on carts (#7)")
+    _commit(shop, "shop/pricing.py", ANCHOR, BUGGY + ANCHOR, "Simplify the discount")
+    [expected] = _found(shop)
+    gate = Barrier(2, timeout=5)
+    done = Event()
+    search = fix_history._fix_that_removed
+
+    def reverse(repo, base, path, text, deadline):
+        gate.wait()
+        if text == expected.evidence[0].snippet:
+            assert done.wait(5)
+        result = search(repo, base, path, text, deadline)
+        done.set()
+        return result
+
+    monkeypatch.setattr(fix_history, "_fix_that_removed", reverse)
+    assert _found(shop) == [expected]
+
+
+def test_a_timeout_reading_the_post_fix_blob_is_not_a_removal(shop, monkeypatch):
+    from code_intel.review import fix_history
+
+    fix = _history(shop, "Fix double discount on carts (#7)")
+    _commit(shop, "shop/pricing.py", ANCHOR, BUGGY + ANCHOR, "Simplify the discount")
+    read = fix_history.git
+
+    def timeout(repo, *args, **kwargs):
+        if args == ("show", f"{fix}:shop/pricing.py"):
+            raise subprocess.TimeoutExpired("git", 10)
+        return read(repo, *args, **kwargs)
+
+    monkeypatch.setattr(fix_history, "git", timeout)
+    assert _found(shop) == []
+
+
+def test_an_actual_file_deletion_is_still_a_removal(shop):
+    path = "shop/fees.py"
+    content = "def fee(total, percent):\n" + BUGGY
+    shop.write(path, content)
+    shop.commit("Apply fees")
+    shop.remove(path)
+    fix = shop.commit("Fix double fees")
+    shop.write(path, content)
+    shop.commit("Bring back fees")
+    [finding] = _found(shop)
+    assert finding.facts["commit"] == fix and finding.path == path
+
+
+@pytest.mark.parametrize(("budget", "allowed"), [(0, []), (3, [3, 1]), (30, [10, 8, 6])])
+def test_search_and_shared_deadlines_cover_every_git_call(tmp_path, monkeypatch, budget, allowed):
+    from types import SimpleNamespace
+
+    from code_intel.review import fix_history
+
+    now = 0
+    timeouts = []
+
+    def read(repo, *args, timeout, **kwargs):
+        nonlocal now
+        timeouts.append(timeout)
+        now += 2
+        if "log" in args:
+            return b"abc\x1f123\x1fFix fee"
+        return b"fee" if "^:" in args[-1] else b""
+
+    monkeypatch.setattr(fix_history, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(fix_history, "git", read)
+    [found] = fix_history._search(tmp_path, "base", [("fees.py", "fees.py", 1, "fee")], budget)
+    assert timeouts == allowed
+    assert (found is not None) == (budget == 30)
