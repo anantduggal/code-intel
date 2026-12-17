@@ -163,18 +163,23 @@ class _Side:
         self._models[key] = _model(c, kind) if kind else None
         return self._models[key]
 
-    def parents(self, c: _ClassDef, depth: int = 0) -> Iterator[Model]:
-        """The data models of this repository that *c*'s bases name: in its own file first, then elsewhere."""
+    def bases_of(self, c: _ClassDef) -> Iterator[tuple[str, str]]:
+        """(path, qual) of each class of this repository that one of *c*'s bases may name: in its own file first,
+        then the classes of that name elsewhere."""
         for base in c.bases:
             last = base.rsplit(".", 1)[-1]
             here = [(c.path, last)] if last != c.qual and last in self.classes(c.path) else []
             elsewhere = (
                 (n.file_path, qual_of(n.id)) for n in self.ix.by_name.get(last, []) if n.kind == NodeKind.CLASS and n.file_path != c.path
             )
-            for path, qual in chain(here, elsewhere):
-                m = self.model(path, qual, depth + 1)
-                if m is not None:
-                    yield m
+            yield from chain(here, elsewhere)
+
+    def parents(self, c: _ClassDef, depth: int = 0) -> Iterator[Model]:
+        """The data models of this repository that *c*'s bases name: in its own file first, then elsewhere."""
+        for path, qual in self.bases_of(c):
+            m = self.model(path, qual, depth + 1)
+            if m is not None:
+                yield m
 
     def _inherited_kind(self, c: _ClassDef, depth: int) -> str | None:
         return next((m.kind for m in self.parents(c, depth) if m.kind in _INHERITED), None)
