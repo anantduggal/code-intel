@@ -23,15 +23,18 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from code_intel.constants import EdgeType
-from code_intel.review.checks import Context, Index, is_test_path, qual_of
-from code_intel.review.model import ChangedSymbol, Finding
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.review.checks import Context, Index, class_id_of, is_test_path, qual_of
+from code_intel.review.model import ChangedSymbol, Finding, Report
 
 KINDS = ("caller", "callee", "test")
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
 MAX_TESTS = 5  # per changed symbol, closest first
 MAX_CALLEES = 10  # per changed symbol: what the changed code relies on, for judging its own lines
 BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the model reads instead of the change
+CODE_ENTRIES = 12  # of those, the ones shown with their code; the rest are one line each
+CODE_BUDGET = 12_000  # characters of code in the block, so the diff stays the bulk of what the model reads
+SNIPPET_LINES = 8  # either side of a call: enough to see what the caller does with the result
 
 
 @dataclass(frozen=True)
@@ -66,12 +69,18 @@ def changed_symbol_facts(ctx: Context, changed: list[ChangedSymbol], findings: l
 def caller_facts(ctx: Context, sid: str, broken: set[tuple[str, int | None]], limit: int = MAX_CALLERS) -> list[Fact]:
     """The *limit* nearest call sites of *sid* to depth 2: depth 1 first, then outside the diff, then by place."""
     sites = {}
-    for depth, via, path, line in _call_sites(ctx.hix, sid):
+    for depth, via, path, line in _call_sites(ctx.hix, called_as(ctx.hix, sid)):
         sites.setdefault((path, line), (depth, ctx.in_diff(path, line), via))
     ranked = sorted(sites.items(), key=lambda s: (s[1][0], s[1][1], s[0][0], s[0][1] or 0))
     return [
         _caller(ctx, sid, path, line, depth, in_diff, via, (path, line) in broken) for (path, line), (depth, in_diff, via) in ranked[:limit]
     ]
+
+
+def called_as(ix: Index, sid: str) -> str:
+    """The node calls of *sid* land on: a constructor is called through its class (``Cart(...)``), not by name."""
+    node = ix.symbols.get(sid)
+    return (class_id_of(node) or sid) if node is not None and node.name == "__init__" else sid
 
 
 def _call_sites(ix: Index, sid: str) -> Iterator[tuple[int, str, str, int | None]]:
@@ -148,19 +157,75 @@ def _tier(f: Fact) -> int:
     return 0 if f.proof else order.get((f.kind, near), 4)
 
 
-def evidence_block(facts: list[Fact], cap: int = BLOCK_CAP) -> str:
-    """The facts as a prompt block: ranked, capped at *cap* entries, and the instruction that makes them used."""
-    ranked = sorted(facts, key=_tier)  # stable: within a tier, the order the facts were found in (nearest first)
-    shown = ranked[:cap]
-    head = (
-        f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {len(shown)} of {len(facts)} entries, "
-        f"nearest first; PROOF = code-intel proved it):"
-    )
+def evidence_block(report: Report, cap: int = BLOCK_CAP, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET) -> str:
+    """The report's facts as a prompt block: what the graph cannot know first, then the facts ranked and capped at *cap*
+    entries, the first *code_entries* callers and callees with their code (within *budget* characters), and the
+    instruction that makes the model use them."""
+    shown = sorted(report.facts, key=_tier)[:cap]  # stable: within a tier, the order found (nearest first)
+    unknown = [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *_unknown(report)]
+    if not shown and not unknown:
+        return _NOTHING if report.changed else _NO_SYMBOLS
+    lines = [
+        f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {len(shown)} of {len(report.facts)} entries, "
+        f"nearest first; PROOF = code-intel proved it):",
+        *unknown,
+    ]
+    for n, fact in enumerate(shown):
+        code = _code(report.context, fact) if n < code_entries else []
+        spend = sum(len(c) for c in code)
+        lines += [*as_lines([fact]), *(code if spend <= budget else [])]
+        budget -= spend if spend <= budget else 0
     rule = (
         "For each listed caller, check it still holds under the new behaviour; open the file if needed. Cite an "
         "entry by its [id] when an issue rests on it."
     )
-    return "\n".join([head, *as_lines(shown), "", rule]) if facts else "CODE OUTSIDE THE DIFF: code-intel lists none."
+    return "\n".join([*lines, "", rule])
+
+
+_NOTHING = "CODE OUTSIDE THE DIFF: code-intel finds no caller, callee or test of the changed code."
+_NO_SYMBOLS = (
+    "CODE OUTSIDE THE DIFF: the change touches no function or class code-intel indexes (text, docs, config or tests "
+    "only), so the graph has nothing to say about it; review the diff on its own."
+)
+
+
+def _code(ctx: Context | None, f: Fact) -> list[str]:
+    """A caller's code SNIPPET_LINES either side of the call, or a callee's definition and the lines after it."""
+    if ctx is None or not f.line or f.kind == "test":
+        return []
+    src = ctx.head.lines(f.path)
+    lo = f.line - SNIPPET_LINES if f.kind == "caller" else f.line
+    return [
+        f"    {'>' if n == f.line else ' '}{n:>6} | {src[n - 1]}"[:240]
+        for n in range(max(1, lo), min(len(src), f.line + SNIPPET_LINES) + 1)
+    ]
+
+
+def _unknown(report: Report, limit: int = 10) -> list[str]:
+    """A changed function with no caller or no test in the graph: say the graph cannot tell, never "none". Route
+    handlers, CLI commands, tasks and callbacks are called by a framework, by name or through a wrapper the graph may
+    not resolve, and a model told "no caller, no test" treats a covered entry point as dead and untested."""
+    ctx = report.context
+    out = []
+    for c in report.changed:
+        node = ctx.hix.symbols.get(c.id) if ctx is not None else None
+        if ctx is None or node is None or ctx.hix.is_test(node) or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+            continue
+        missing = [
+            w
+            for w, gone in (
+                ("no caller", not _code_callers(ctx.hix, called_as(ctx.hix, c.id))),
+                ("no selected test", not ctx.hix.selected_tests(c.id)),
+            )
+            if gone
+        ]
+        if missing:
+            out.append(
+                f"UNKNOWN FROM THE GRAPH: {c.path}:{c.line} {c.name} has {' and '.join(missing)} in the graph. An "
+                f"entry point (route handler, CLI command, task, callback) or code called by name has callers and "
+                f"tests the graph cannot see: treat them as unknown, not as none."
+            )
+    return out[:limit] + ([f"UNKNOWN FROM THE GRAPH: {len(out) - limit} more changed function(s) like these."] if len(out) > limit else [])
 
 
 def as_lines(facts: list[Fact]) -> list[str]:

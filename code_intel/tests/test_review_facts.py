@@ -13,6 +13,7 @@ from code_intel.review.checks import Context
 from code_intel.review.cli import review_command
 from code_intel.review.engine import review
 from code_intel.review.facts import as_lines, caller_facts, evidence_block
+from code_intel.review.model import Report
 
 CART = "def total(items):\n    return sum(items)\n"
 API = "from shop.cart import total\n\n\ndef checkout(items):\n    return total(items) + 1\n"
@@ -142,9 +143,43 @@ def test_callees_to_depth_2_are_facts_at_their_definitions(git_repo):
 
 def test_the_evidence_block_ranks_proofs_then_direct_callers_and_caps_the_entries(git_repo):
     report = _changed(_shop(git_repo), "def total(items, tax):\n    return sum(items) + tax\n")
-    block = evidence_block(report.facts, cap=1)
-    lines = block.splitlines()
+    lines = evidence_block(report, cap=1).splitlines()
     assert lines[0].startswith("CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; 1 of ")
     assert lines[1].startswith("[caller:shop/api.py:5]") and "(PROOF)" in lines[1]
     assert lines[-1].startswith("For each listed caller, check it still holds under the new behaviour")
-    assert evidence_block([]).startswith("CODE OUTSIDE THE DIFF: code-intel lists none")
+    assert not any(x.startswith("[") for x in lines[2:])
+
+
+def test_callers_come_with_their_code_around_the_call_within_a_budget(git_repo):
+    report = _changed(_shop(git_repo), CART.replace("sum(items)", "sum(items) * 2"))
+    block = evidence_block(report)
+    assert "    >     5 |     return total(items) + 1" in block  # the call, marked
+    assert "          1 | from shop.cart import total" in block  # up to 8 lines before it
+    assert "    >     1 | def total(items):" not in block  # tests and the changed symbol itself carry no code
+    assert evidence_block(report, budget=0).count(" | ") == 0
+
+
+def test_a_changed_function_with_no_caller_or_test_in_the_graph_is_unknown_not_none(git_repo):
+    repo = _shop(git_repo)
+    repo.write("shop/web.py", WEB.replace("checkout(req)", "checkout(req or [])"))
+    repo.commit("handle an empty request")
+    block = evidence_block(review(repo.path, "HEAD~1..HEAD"))
+    assert "UNKNOWN FROM THE GRAPH: shop/web.py:4 handle has no caller and no selected test in the graph." in block
+    assert "treat them as unknown, not as none" in block
+
+
+def test_a_change_with_no_code_symbol_says_the_graph_has_nothing_to_say():
+    assert "touches no function or class code-intel indexes" in evidence_block(Report("a", "b", "a", "b"))
+
+
+def test_a_constructor_is_called_through_its_class(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", "class Cart:\n    def __init__(self, items):\n        self.items = items\n")
+    repo.write("shop/api.py", "from shop.cart import Cart\n\n\ndef make(items):\n    return Cart(items)\n")
+    repo.commit("base")
+    repo.write("shop/cart.py", "class Cart:\n    def __init__(self, items):\n        self.items = list(items)\n")
+    repo.commit("copy the items")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert "caller:shop/api.py:5" in _by_id(report)
+    assert "__init__ has no caller" not in evidence_block(report)
