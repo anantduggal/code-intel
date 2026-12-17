@@ -13,9 +13,10 @@ from typing import Any
 import pytest
 
 from code_intel.synthesis.assembler import AssembledContext
+from code_intel.synthesis.frontmatter import parse_frontmatter
 from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import render_markdown
-from code_intel.synthesis.store import MAX_CHANGED_FILES, MAX_TAGS, _chunk_markdown_sections, _parse_frontmatter, write_feature_doc
+from code_intel.synthesis.store import MAX_CHANGED_FILES, MAX_TAGS, _chunk_markdown_sections, write_feature_doc
 from code_intel.synthesis.synthesizer import SynthesisResult
 
 # -- reading front matter back --------------------------------------------------------------------------------------
@@ -23,7 +24,7 @@ from code_intel.synthesis.synthesizer import SynthesisResult
 
 def test_front_matter_holds_values_and_lists_without_their_quotes() -> None:
     doc = "---\ntitle: \"Cart\"\nslug: cart\ntags:\n  - 'auth'\n  - billing\nempty: []\n---\n\n# Cart\nBody\n"
-    assert _parse_frontmatter(doc) == (
+    assert parse_frontmatter(doc) == (
         {"title": "Cart", "slug": "cart", "tags": ["auth", "billing"], "empty": "[]"},
         "# Cart\nBody\n",
     )
@@ -31,16 +32,16 @@ def test_front_matter_holds_values_and_lists_without_their_quotes() -> None:
 
 @pytest.mark.parametrize("doc", ["# Cart\n---\nx: y\n---\n", "---\ntitle: Cart\n", "", " ---\nx: y\n---\n"])
 def test_a_doc_without_front_matter_is_all_body(doc: str) -> None:
-    assert _parse_frontmatter(doc) == ({}, doc)
+    assert parse_frontmatter(doc) == ({}, doc)
 
 
 def test_a_list_ends_at_the_first_line_that_is_not_an_item_and_blank_lines_are_skipped() -> None:
     doc = "---\ntags:\n  - a\n\n  - b\n-\n  - c\nnote: x: y\nno colon here\nlast:\n---\n"
-    assert _parse_frontmatter(doc)[0] == {"tags": ["a", "b"], "note": "x: y", "last": []}
+    assert parse_frontmatter(doc)[0] == {"tags": ["a", "b"], "note": "x: y", "last": []}
 
 
 def test_a_later_key_replaces_an_earlier_one_in_place() -> None:
-    assert list(_parse_frontmatter("---\na: 1\nb: 2\na:\n- x\n---\n")[0].items()) == [("a", ["x"]), ("b", "2")]
+    assert list(parse_frontmatter("---\na: 1\nb: 2\na:\n- x\n---\n")[0].items()) == [("a", ["x"]), ("b", "2")]
 
 
 # -- Pinecone records -----------------------------------------------------------------------------------------------

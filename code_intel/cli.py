@@ -43,9 +43,10 @@ from code_intel.profiling import full_fallback, no_op, profile_build, reused, st
 from code_intel.repo_config import find_config
 from code_intel.scip.cli import register as register_scip
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
+from code_intel.synthesis.frontmatter import parse_frontmatter
 from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
-from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, _parse_frontmatter, write_feature_doc
+from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
@@ -866,7 +867,7 @@ def backfill_features(docs_dir: str) -> None:
                 if md_file.name == "_index.md":
                     continue
                 content = md_file.read_text()
-                fm, body = _parse_frontmatter(content)
+                fm, body = parse_frontmatter(content)
                 if not fm:
                     continue
                 slug = fm.get("slug", md_file.stem)
