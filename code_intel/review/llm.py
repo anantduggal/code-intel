@@ -328,7 +328,10 @@ _WITH = {
         "checks' findings, and the code of callers and callees outside the diff.",
         "callers": "code-intel lists",
         "source": "code-intel's facts and the diff above",
-        "graph": " Treat the graph checks' findings as verified facts; report one only to say what it breaks, in a clearer sentence.",
+        "graph": " Treat the graph checks' findings as verified facts; report one only to say what it breaks, in a clearer sentence."
+        " If failure requires a specific argument value at function entry, include an optional issue field "
+        '"input_claim": {"parameter": "<exact name>", "condition": "none|empty|negative|zero|malformed"}. '
+        "Choose one necessary condition. Omit it when uncertain.",
     },
     False: {"intro": ".", "callers": "you can find", "source": "the diff above", "graph": ""},
 }

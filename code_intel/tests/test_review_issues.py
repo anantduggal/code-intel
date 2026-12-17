@@ -221,7 +221,7 @@ def test_a_checkers_no_never_removes_an_issue_it_marks_it_disputed_and_ranks_it_
     asked = model["checks"][0]
     assert "### candidate 1: shop/api.py:5" in asked and "base:" in asked and "head:" in asked and "return None" in asked
     assert "What the reviewer was shown" in asked  # the reviewer's code-intel facts, so nothing is unproven for want of them
-    assert "call sites of `total` (every one the graph knows):\n  shop/api.py:5: return total(items) + 1" in asked
+    assert "call sites of `total` (public or unknown, external input possible):\n  shop/api.py:5: return total(items) + 1" in asked
 
 
 def test_the_checker_can_lower_a_severity_but_never_raise_one(shop, model):
@@ -447,10 +447,50 @@ def test_without_docs_context_no_design_is_asked_or_shown(documented, model):
 def test_no_listed_caller_passing_the_input_is_evidence_only_where_the_graph_knows_every_caller(shop, model):
     model["issues"] = [CALLER, ON_CHANGE]  # candidate 1 sits in `checkout` (no caller in the graph), 2 in `total` (one)
     model["reachable"] = lambda _k: "no"
+    model["proof"] = lambda _k: "return total(items) + 1"
     data = json.loads(run(shop, "--format", "json")[1])
-    assert [i["path"] for i in data["issues"]] == ["shop/api.py", "shop/cart.py"] and data["unreachable"] == 1
-    assert "UNREACHABLE INPUT" not in data["issues"][0]["why"]  # nothing calls `checkout` here: unknown, not none
-    assert "UNREACHABLE INPUT" in data["issues"][1]["why"] and data["issues"][1]["severity"] == "minor"
+    assert [i["path"] for i in data["issues"]] == ["shop/api.py", "shop/cart.py"] and data["unreachable"] == 0
+    assert all("UNREACHABLE INPUT" not in i["why"] for i in data["issues"])  # both functions accept external calls
+
+
+@pytest.mark.parametrize("proof, expected", [("items = [1]", 1), ("return None", 0)])
+def test_a_private_input_demotion_needs_a_quote_from_the_callers(git_repo, model, proof, expected):
+    repo = git_repo("shop")
+    repo.write("shop/cart.py", CART.replace("total", "_total"))
+    repo.write("shop/api.py", "from shop.cart import _total\n\ndef checkout():\n    items = [1]\n    return _total(items)\n")
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD.replace("total", "_total"))
+    repo.commit("an empty cart has no total")
+    model["issues"] = [ON_CHANGE | {"symbol": "_total"}]
+    model["reachable"] = lambda _k: "no"
+    model["proof"] = lambda _k: proof
+    data = json.loads(run(repo, "--format", "json")[1])
+    assert "shop/api.py:4: items = [1]\n  shop/api.py:5: return _total(items)" in model["checks"][0]
+    assert data["unreachable"] == expected and len(data["issues"]) == 1
+    assert ("UNREACHABLE INPUT" in data["issues"][0]["why"]) == bool(expected)
+
+
+def test_the_default_review_grounds_the_input_claim_without_a_checker(git_repo, model, monkeypatch, tmp_path):
+    repo = git_repo("shop")
+    repo.write("shop/cart.py", CART.replace("total", "_total"))
+    repo.write("shop/api.py", "from shop.cart import _total\n\ndef checkout():\n    items = [1]\n    return _total(items)\n")
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD.replace("total", "_total"))
+    repo.commit("an empty cart has no total")
+    model["issues"] = [ON_CHANGE | {"symbol": "_total", "input_claim": {"parameter": "items", "condition": "empty"}}]
+    monkeypatch.setattr(backend, "checker", lambda _: None)
+    data = json.loads(run(repo, "--checker", "none", "--format", "json")[1])
+    assert data["unreachable"] == 1 and data["unverified"] == 1 and not model["checks"]
+    (issue,) = data["issues"]
+    assert "UNREACHABLE INPUT" in issue["why"] and issue["severity"] == "minor"
+    assert [(e["path"], e["line"]) for e in issue["evidence"]] == [("shop/api.py", 4), ("shop/api.py", 5)]
+    assert issue["input_claim"] == {"parameter": "items", "condition": "empty"}
+    saved = tmp_path / "report.json"
+    saved.write_text(json.dumps(data))
+    verified = json.loads(run(repo, "--verify", str(saved), "--checker", "none", "--format", "json")[1])
+    assert verified["counts"]["unreachable"] == 1 and not model["checks"]
+    (kept,) = verified["kept"]
+    assert kept["what"] == issue["what"] and kept["input_evidence"]["lines"][0] == ["shop/api.py", 4, "items = [1]"]
 
 
 def test_the_review_asks_for_every_problem_with_a_calibrated_confidence_and_ranks_by_it_within_a_severity(shop, model):

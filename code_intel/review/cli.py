@@ -251,7 +251,7 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None
     if name is None:
         return
     from code_intel.review.backend import NoBackend, checker
-    from code_intel.review.crosscheck import Checked, crosscheck
+    from code_intel.review.crosscheck import crosscheck, unchecked
     from code_intel.review.llm import diff_text
 
     if name == "claude":
@@ -265,7 +265,7 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None
         sys.exit(2)
     if picked is None:
         why = "--checker none" if name == "none" else "no second model family: the codex CLI is not on PATH"
-        answer.checked(Checked(kept=answer.issues, unverified=len(answer.issues), error=why))
+        answer.checked(unchecked(report, answer.issues, why))
         return
     _, complete, model = picked
     answer.checked(crosscheck(repo, report, answer.issues, complete, model, diff_text(repo, report.base_sha, report.head_sha)))
@@ -340,6 +340,8 @@ def _emit_verify(report: Report, findings: str, fmt: str, out_path: Path | None,
     result = verify_findings(load_findings(findings), report, repo)
     if checkers is not None:
         result = recheck(result, repo, report, diff_text(repo, report.base_sha, report.head_sha), checkers)
+    elif any(row.get("input_claim") for row in result["kept"]):
+        result = recheck(result, repo, report, "", lambda _: None)
     if out_path is not None:
         out_path.write_text(json.dumps(result, indent=2) + "\n")
     if fmt == "json":
