@@ -6,7 +6,11 @@ count headers used across all three tools (query, context, impact).
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
+
+#: A field's key, and how a reply shows its value.
+ShownField = tuple[str, Callable[[Any], str]]
 
 
 def format_symbol_ref(name: str, file_path: str, start_line: int | None) -> str:
@@ -55,6 +59,11 @@ def format_symbol_table(rows: list[list[Any]], headers: list[str]) -> str:
         lines.append(_fmt_row(row))
 
     return "\n".join(lines)
+
+
+def present_fields(fields: Mapping[str, Any], shown: Iterable[ShownField]) -> list[str]:
+    """``show(value)`` for each ``(key, show)`` in ``shown``, in that order, whose value in ``fields`` is truthy."""
+    return [show(value) for key, show in shown if (value := fields.get(key, ""))]
 
 
 def qualified_name_of(node_id: str, fallback: str = "") -> str:

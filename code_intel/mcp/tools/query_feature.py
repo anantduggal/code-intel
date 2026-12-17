@@ -11,11 +11,18 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from code_intel.mcp.formatting import ShownField, present_fields
 from code_intel.synthesis.store import FeatureStore
 
 logger = logging.getLogger(__name__)
 
 _SNIPPET_MAX = 500
+
+#: The meta line: each of these fields a hit has.
+_META: tuple[ShownField, ...] = (
+    ("date", lambda date: f"date: {date}"),
+    ("scope_type", lambda scope: f"scope: {scope}"),
+)
 
 
 def _format_hit(hit: dict[str, Any]) -> str:
@@ -25,20 +32,12 @@ def _format_hit(hit: dict[str, Any]) -> str:
     feature_name = fields.get("feature_name", feature_slug)
     section = fields.get("section", "?")
     score = hit.get("_score", 0.0)
-    date = fields.get("date", "")
-    scope_type = fields.get("scope_type", "")
     content = str(fields.get("content", ""))[:_SNIPPET_MAX]
 
-    lines = [f"### {feature_name} -- {section}"]
-    lines.append(f"**slug:** {feature_slug} | **score:** {score:.3f}")
-
-    meta_parts: list[str] = []
-    if date:
-        meta_parts.append(f"date: {date}")
-    if scope_type:
-        meta_parts.append(f"scope: {scope_type}")
-    if meta_parts:
-        lines.append(" | ".join(meta_parts))
+    lines = [f"### {feature_name} -- {section}", f"**slug:** {feature_slug} | **score:** {score:.3f}"]
+    meta = present_fields(fields, _META)
+    if meta:
+        lines.append(" | ".join(meta))
 
     if content:
         lines.append(f"\n> {content}")

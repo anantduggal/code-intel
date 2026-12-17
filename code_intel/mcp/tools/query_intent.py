@@ -13,10 +13,27 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from code_intel.intent.store import IntentStore
+from code_intel.mcp.formatting import ShownField, present_fields
 
 logger = logging.getLogger(__name__)
 
 _SNIPPET_MAX = 500
+
+#: The meta line: each of these fields a hit has.
+_META: tuple[ShownField, ...] = (
+    ("commit_sha", lambda sha: f"commit: `{sha[:10]}`"),
+    ("pr_number", lambda number: f"PR: #{number}"),
+    ("author", lambda author: f"author: {author}"),
+    ("date", lambda date: f"date: {date}"),
+)
+
+#: The provenance chain (code -> commit -> PR -> Linear -> Notion), shown when it has two links or more.
+_PROVENANCE: tuple[ShownField, ...] = (
+    ("commit_sha", lambda sha: f"commit `{sha[:10]}`"),
+    ("pr_number", lambda number: f"PR #{number}"),
+    ("linear_issue_id", lambda issue: f"Linear {issue}"),
+    ("notion_page_id", lambda _page: "Notion doc"),
+)
 
 
 def _format_hit(hit: dict[str, Any]) -> str:
@@ -26,41 +43,15 @@ def _format_hit(hit: dict[str, Any]) -> str:
     source_type = fields.get("source_type", "?")
     score = hit.get("_score", 0.0)
     raw_text = str(fields.get("raw_text", ""))[:_SNIPPET_MAX]
-    commit_sha = fields.get("commit_sha", "")
-    pr_number = fields.get("pr_number", "")
-    author = fields.get("author", "")
-    date = fields.get("date", "")
-    linear_issue_id = fields.get("linear_issue_id", "")
-    notion_page_id = fields.get("notion_page_id", "")
     match_confidence = fields.get("match_confidence", "")
 
-    lines = [f"### {_id}"]
-    lines.append(f"**source:** {source_type} | **score:** {score:.3f}")
-
-    meta_parts: list[str] = []
-    if commit_sha:
-        meta_parts.append(f"commit: `{commit_sha[:10]}`")
-    if pr_number:
-        meta_parts.append(f"PR: #{pr_number}")
-    if author:
-        meta_parts.append(f"author: {author}")
-    if date:
-        meta_parts.append(f"date: {date}")
-    if meta_parts:
-        lines.append(" | ".join(meta_parts))
-
-    # Provenance chain (code -> commit -> PR -> Linear -> Notion)
-    provenance_parts: list[str] = []
-    if commit_sha:
-        provenance_parts.append(f"commit `{commit_sha[:10]}`")
-    if pr_number:
-        provenance_parts.append(f"PR #{pr_number}")
-    if linear_issue_id:
-        provenance_parts.append(f"Linear {linear_issue_id}")
-    if notion_page_id:
-        provenance_parts.append("Notion doc")
-    if len(provenance_parts) > 1:
-        lines.append(f"**provenance:** {' -> '.join(provenance_parts)}")
+    lines = [f"### {_id}", f"**source:** {source_type} | **score:** {score:.3f}"]
+    meta = present_fields(fields, _META)
+    if meta:
+        lines.append(" | ".join(meta))
+    provenance = present_fields(fields, _PROVENANCE)
+    if len(provenance) > 1:
+        lines.append(f"**provenance:** {' -> '.join(provenance)}")
     if match_confidence:
         lines.append(f"**match confidence:** {match_confidence}")
 
