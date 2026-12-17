@@ -8,6 +8,7 @@ for synthesis output.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -288,7 +289,7 @@ def render_markdown(result: dict[str, Any], ctx: AssembledContext) -> str:
     a ``capabilities`` key, even an empty one, is a full one. Empty sections are left out.
     """
     feature_name = result.get("feature_name", "Untitled Feature")
-    parts = _frontmatter(feature_name, ctx)
+    parts = [*FeatureMeta.of(feature_name, ctx).yaml(), ""]
     parts += [f"# {feature_name}", "", result.get("summary", ""), ""]
     sections = _FULL_SECTIONS if "capabilities" in result else _SMALL_SECTIONS
     for section in sections:
@@ -297,33 +298,54 @@ def render_markdown(result: dict[str, Any], ctx: AssembledContext) -> str:
     return "\n".join(parts)
 
 
-def _frontmatter(feature_name: str, ctx: AssembledContext) -> list[str]:
-    """The YAML front matter, then a blank line. Tags are the communities, without repeats; key symbols are the
-    first 10 changed symbols."""
-    slug = _slug(feature_name)
-    date_str = datetime.now(tz=UTC).strftime("%Y-%m-%d")
-    scope_type = _scope_type(ctx.scope_description)
-    tags = list(dict.fromkeys(ctx.communities))
-    key_symbols = [s["name"] for s in ctx.changed_symbols[:10]]
-    lines = [
-        "---",
-        f'title: "{feature_name}"',
-        f"date: {date_str}",
-        f'scope: "{ctx.scope_description}"',
-        f"scope_type: {scope_type}",
-        f"slug: {slug}",
-    ]
-    _add_yaml_list(lines, "tags", tags)
-    _add_yaml_list(lines, "changed_files", ctx.changed_files)
-    _add_yaml_list(lines, "key_symbols", key_symbols)
-    lines += ["---", ""]
-    return lines
+@dataclass(frozen=True)
+class FeatureMeta:
+    """What a feature doc's front matter records. The store writes it again when it saves the doc, and it is what the
+    JSON index and the Pinecone records carry."""
+
+    title: str
+    date: str  # today, UTC, ``YYYY-MM-DD``
+    scope: str
+    scope_type: str
+    slug: str
+    tags: list[str]
+    changed_files: list[str]
+    key_symbols: list[str]
+
+    @classmethod
+    def of(cls, feature_name: str, ctx: AssembledContext) -> FeatureMeta:
+        """Tags are the communities, without repeats; key symbols are the first 10 changed symbols."""
+        return cls(
+            title=feature_name,
+            date=datetime.now(tz=UTC).strftime("%Y-%m-%d"),
+            scope=ctx.scope_description,
+            scope_type=_scope_type(ctx.scope_description),
+            slug=slugify(feature_name),
+            tags=list(dict.fromkeys(ctx.communities)),
+            changed_files=ctx.changed_files,
+            key_symbols=[s["name"] for s in ctx.changed_symbols[:10]],
+        )
+
+    def yaml(self) -> list[str]:
+        """The front matter's lines, ``---`` to ``---``. Title and scope are quoted; an empty list is written ``[]``."""
+        lines = [
+            "---",
+            f'title: "{self.title}"',
+            f"date: {self.date}",
+            f'scope: "{self.scope}"',
+            f"scope_type: {self.scope_type}",
+            f"slug: {self.slug}",
+        ]
+        for key, items in (("tags", self.tags), ("changed_files", self.changed_files), ("key_symbols", self.key_symbols)):
+            lines += [f"{key}:", *(f"  - {item}" for item in items)] if items else [f"{key}: []"]
+        return [*lines, "---"]
 
 
-def _slug(name: str) -> str:
+def slugify(text: str, empty: str = "feature") -> str:
     """Lowercase; each space becomes a dash; every other character outside ``a-z0-9-`` is dropped; leading and
-    trailing dashes are stripped. "feature" when nothing is left."""
-    return re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-")).strip("-") or "feature"
+    trailing dashes are stripped. ``empty`` when nothing is left. Names a feature's doc, and its sections' Pinecone
+    ids."""
+    return re.sub(r"[^a-z0-9-]", "", text.lower().replace(" ", "-")).strip("-") or empty
 
 
 def _scope_type(scope_description: str) -> str:
@@ -332,14 +354,6 @@ def _scope_type(scope_description: str) -> str:
     if scope_description.startswith("PR"):
         return "pr"
     return "recent" if "recent" in scope_description.lower() else "range"
-
-
-def _add_yaml_list(lines: list[str], key: str, items: list[str]) -> None:
-    if not items:
-        lines.append(f"{key}: []")
-        return
-    lines.append(f"{key}:")
-    lines += [f"  - {item}" for item in items]
 
 
 def _add_section(lines: list[str], value: Any, section: _Section) -> None:
@@ -395,7 +409,7 @@ def insert_wikilinks(
     Returns:
         Markdown with appended Related Features section (or unchanged).
     """
-    # Parse this feature's changed_files from the markdown frontmatter
+    # Imported here: the store imports this module (through the synthesizer) when it loads.
     from code_intel.synthesis.store import _parse_frontmatter
 
     fm, _ = _parse_frontmatter(markdown)
