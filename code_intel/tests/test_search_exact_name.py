@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
+from code_intel.constants import NodeKind
+from code_intel.mcp.tools.query import format_query_results
 from code_intel.tests.shop_fixture import build_shop_repo
+from pipeline.community import detect_communities
+from search.build import write_search_indexes
 from search.engine import load_search_engine
+from search.hybrid import SearchResult
 from search.symbols import SYMBOLS_FILE, SymbolEntry, SymbolIndex, load_symbol_index, normalize_name_query
+from search.text_repr import generate_text_representations
 
 
 @pytest.fixture()
@@ -123,3 +130,25 @@ def test_index_without_symbols_json_falls_back_to_the_graph_pickle(shop):
     (index_dir / SYMBOLS_FILE).unlink()
     assert load_symbol_index(index_dir) is not None
     assert load_search_engine(index_dir, repo).search("checkout")[0].node_id == "shop/checkout.py:checkout:Function"
+
+
+def test_a_community_hit_is_shown_by_its_name_and_kind_not_by_the_key_in_its_id(shop):
+    repo, index_dir, graph = shop
+    detect_communities(graph, repo)  # the fixture has none; its names hold spaces ("shop (cancel)")
+    write_search_indexes(graph, index_dir, generate_text_representations(graph), source_roots={"": repo})
+    for community in (n for n in graph.iter_nodes() if n.kind == NodeKind.COMMUNITY):
+        results = load_search_engine(index_dir, repo).search(community.name, top_k=100)
+        hit = next(r for r in results if r.node_id == community.id)
+        assert (hit.name, hit.kind) == (community.name, "Community")  # from the symbol index
+        answer = format_query_results([hit], None, "", query=community.name)
+        assert f"{community.name} (Community)" in answer
+        key = community.id.split(":")[1]  # a position, or a 16-hex hash: never the name shown
+        assert f"{key} [community]" not in answer and not re.search(r"[0-9a-f]{16}", answer)
+
+
+def test_a_process_is_shown_by_its_name_and_kind_and_code_by_name_file_and_line():
+    process = SearchResult("process:endpoint:ANY:/i18n/setlang/", 0.5, 1, None, "", name="ANY /i18n/setlang/", kind="Process")
+    code = SearchResult("shop/pricing.py:format_price:Function", 0.4, 2, None, "", start_line=3, name="format_price", kind="Function")
+    answer = format_query_results([process, code], None, "", query="set language")
+    assert "ANY /i18n/setlang/ (Process)" in answer
+    assert "format_price [shop/pricing.py:3] (Function)" in answer

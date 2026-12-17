@@ -256,6 +256,8 @@ class SearchEngine:
             text_snippet=self.text_reprs.get(doc_id, "")[:_SNIPPET_CHARS],
             sources=(*pin, *(n for n, r in rank_of.items() if r is not None)),
             start_line=entry.start_line if entry is not None else None,
+            name=entry.name if entry is not None else None,
+            kind=entry.kind if entry is not None else None,
         )
 
     def _lexical_lists(

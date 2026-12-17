@@ -33,6 +33,10 @@ class SearchResult:
     matched_terms: tuple[str, ...] = ()
     #: First line of the definition, when the symbol index knows it (for file:line references).
     start_line: int | None = None
+    #: The node's own name and kind, when the symbol index knows them. A community's or a process's id does not hold
+    #: them: ``community:<hash>:Community``, ``process:endpoint:ANY:/path/``.
+    name: str | None = None
+    kind: str | None = None
 
 
 # ---------------------------------------------------------------------------
