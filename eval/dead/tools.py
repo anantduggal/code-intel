@@ -82,6 +82,21 @@ class Flag:
 # ---------------------------------------------------------------- code-intel
 
 
+def checkout_command(checkout: Path, argv: list[str]) -> tuple[list[str], dict[str, str]]:
+    """The command that runs *argv* (``code-intel ...`` or ``python ...``) with *checkout*'s code, and its environment.
+
+    By default uv runs the checkout's own environment. ``$DEAD_EVAL_PYTHON`` names a shared interpreter instead, one
+    that has the dependencies but not the project (a worker's environment per uv.lock); the checkout then comes first
+    on PYTHONPATH, so several checkouts with the same lock file share one environment."""
+    env = tool_env()
+    shared = os.environ.get("DEAD_EVAL_PYTHON")
+    if not shared:
+        return ["uv", "run", "-q", "--project", str(checkout), "--python", "3.12", *argv], env
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(checkout), env.get("PYTHONPATH", "")) if p)
+    entry = ["-m", "code_intel.cli"] if argv[0] == "code-intel" else []
+    return [shared, *entry, *argv[1:]], env
+
+
 def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None, timeout: float | None = None) -> float:
     """Build a graph of *repo* with code-intel version *tool*; returns seconds. Raises on a failed build, and
     subprocess.TimeoutExpired after *timeout* seconds (None: no limit)."""
@@ -92,24 +107,8 @@ def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None, t
     for side in (Path(str(db) + ".wal"), Path(str(db) + ".lock")):
         side.unlink(missing_ok=True)
     t0 = time.monotonic()
-    cmd = background(
-        [
-            "uv",
-            "run",
-            "-q",
-            "--project",
-            str(checkout),
-            "--python",
-            "3.12",
-            "code-intel",
-            "build",
-            "--repo",
-            str(repo),
-            "--db",
-            str(db),
-        ]
-    )
-    proc = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, env=tool_env(), timeout=timeout)
+    cmd, env = checkout_command(checkout, ["code-intel", "build", "--repo", str(repo), "--db", str(db)])
+    proc = subprocess.run(background(cmd), cwd=checkout, capture_output=True, text=True, env=env, timeout=timeout)
     if log is not None:
         log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr)
     if proc.returncode != 0:
@@ -120,14 +119,8 @@ def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None, t
 def extract_code_intel(tool: str, db: Path) -> list[dict]:
     """The extractor's rows for graph *db*, run in *tool*'s own checkout, so each arm reads its graph with its own code."""
     checkout = CODE_INTEL_TOOLS[tool]
-    proc = subprocess.run(
-        ["uv", "run", "-q", "--project", str(checkout), "--python", "3.12", "python", str(EXTRACT), str(db)],
-        cwd=checkout,
-        capture_output=True,
-        text=True,
-        env=tool_env(),
-        check=True,
-    )
+    cmd, env = checkout_command(checkout, ["python", str(EXTRACT), str(db)])
+    proc = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, env=env, check=True)
     return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
 
 
