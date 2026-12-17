@@ -52,6 +52,7 @@ def test_possible_reflection_is_evidence(tmp_path: Path, suffix: str, source: st
 def _checks(*, library: bool = False) -> Checks:
     # A compiler and a test stand-in with distinct failure modes. A reused workspace fails on the marker.
     compile_step = "from pathlib import Path; Path('marker').touch(exist_ok=False); assert 'required' in Path('src.ts').read_text()"
+    compile_step += "\nif Path('src.ts').read_text().endswith('\\n}\\n'): raise SystemExit('src.ts: unexpected brace')"
     test_step = "from pathlib import Path; assert 'covered' in Path('src.ts').read_text()"
     return Checks(((sys.executable, "-c", compile_step),), (sys.executable, "-c", test_step), library=library)
 
@@ -128,3 +129,29 @@ def test_typescript_export_reports_preserve_siblings(source: str, name: str, exp
 def test_dependent_bindings_cannot_be_removed_independently() -> None:
     for pattern in ("{ a, ...rest }", "{ a, b = a }", "[a, b]"):
         assert locate(Claim("entry.ts", 1, "a"), f"export const {pattern} = cart".encode()) is None
+
+
+@pytest.mark.parametrize(
+    ("file", "source", "line"),
+    [
+        ("command_win.go", "//go:build windows\n\npackage shop\nfunc spare() {}\n", 4),
+        ("excluded.ts", "export function spare() {}\n", 1),
+        ("Other.java", "class Other { void spare() {} }\n", 1),
+    ],
+)
+def test_passing_checks_on_an_ignored_source_do_not_confirm_deletion(tmp_path: Path, file: str, source: str, line: int) -> None:
+    (tmp_path / "src.ts").write_text("const required=1; const covered=1;")
+    (tmp_path / file).write_text(source)
+    result = next(grade(tmp_path, [Claim(file, line, "spare")], _checks(library=True)))
+    assert result.label == "unsure"
+    assert "coverage" in result.reason
+    assert (tmp_path / file).read_text() == source
+
+
+def test_unrelated_compiler_failure_does_not_establish_coverage(tmp_path: Path) -> None:
+    (tmp_path / "src.ts").write_text("function spare() {}")
+    compiler = "from pathlib import Path\nif Path('src.ts').read_text().endswith('\\n'): raise SystemExit('other/src.ts: failed')"
+    checks = Checks(((sys.executable, "-c", compiler),), (sys.executable, "-c", "pass"))
+    result = next(grade(tmp_path, [Claim("src.ts", 1, "spare")], checks))
+    assert result.label == "unsure"
+    assert "coverage" in result.reason
