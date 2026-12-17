@@ -1,0 +1,117 @@
+"""C calls (L3, pipeline/languages/cfamily_calls.py): which function a `name(args)` in a C body is linked to, by the
+rules a linker follows from the calling file, and which calls get no edge."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import textwrap
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.constants import EdgeType
+from code_intel.tests.graph_fixture import write_repo
+
+FILES = {
+    "src/util.h": """
+        #ifndef UTIL_H
+        #define UTIL_H
+        #define TWICE(x) ((x) * 2)
+        static inline int clamp(int v) { return v < 0 ? 0 : v; }
+        int scale(int v);
+        #endif
+    """,
+    "src/util.c": """
+        #include "util.h"
+        static int helper(int v) { return v + 1; }
+        int scale(int v) { return helper(clamp(v)) * 2; }
+    """,
+    "src/main.c": """
+        #include <stdio.h>
+        #include "util.h"
+        typedef int (*op)(int);
+        int run(op f, int v) {
+            printf("%d\\n", v);
+            return f(v) + scale(TWICE(v));
+        }
+    """,
+    "src/gc.h": """
+        #define marked(p) ((p) != 0)
+        #define objbarrier(p) barrier_(p)  /* barrier(p) calls barrier_ through objbarrier */
+        #define barrier(p) (marked(p) ? objbarrier(p) : (void)0)
+        void barrier_(int *p);
+    """,
+    "src/gc.c": """
+        #include "gc.h"
+        void barrier_(int *p) { (void)p; }
+        void touch(int *p) { barrier(p); }
+    """,
+    "tools/a/main.c": "int start(void) { return 1; }\nint main(void) { return start(); }\n",
+    "tools/a/extra.c": "int start(void);\nint more(void) { return start(); }\n",
+    "tools/b/main.c": "int start(void) { return 2; }\nint go(void) { return start(); }\n",
+    "apps/use.c": "int start(void);\nint use(void) { return start(); }\n",
+}
+
+
+@pytest.fixture(scope="module")
+def edges(tmp_path_factory) -> dict[tuple[str, str], dict]:
+    """Each CALLS edge as (caller, callee) written `path:name`, with its metadata."""
+    pytest.importorskip("tree_sitter_c")
+    from code_intel.graph_diff import load_graph
+
+    root = tmp_path_factory.mktemp("calls")
+    repo = write_repo(root / "repo", {rel: textwrap.dedent(text).lstrip() for rel, text in FILES.items()})
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
+    db = root / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+
+    def where(node_id: str) -> str:
+        path, name = node_id.split(":")[:2]
+        return f"{path}:{name}"
+
+    found = load_graph(db.parent).get_edges(edge_type=EdgeType.CALLS)
+    return {(where(e.source_id), where(e.target_id)): e.metadata or {} for e in found}
+
+
+@pytest.fixture(scope="module")
+def calls(edges) -> set[tuple[str, str]]:
+    return set(edges)
+
+
+def test_a_function_of_the_calling_file_comes_first(calls) -> None:
+    assert ("src/util.c:scale", "src/util.c:helper") in calls
+    assert ("tools/a/main.c:main", "tools/a/main.c:start") in calls
+    assert ("tools/b/main.c:go", "tools/b/main.c:start") in calls
+
+
+def test_the_one_function_another_file_offers_is_linked_a_static_inline_header_helper_too(calls) -> None:
+    assert ("src/main.c:run", "src/util.c:scale") in calls
+    assert ("src/util.c:scale", "src/util.h:clamp") in calls
+
+
+def test_a_function_like_macro_call_is_a_call_of_the_macro(calls) -> None:
+    assert ("src/main.c:run", "src/util.h:TWICE!") in calls
+
+
+def test_of_two_programs_definitions_the_one_beside_the_caller_wins_and_elsewhere_none(calls) -> None:
+    """Two folders each define `start`: a caller beside one of them gets that one; a caller in a third folder gets
+    neither, since a guess would link the wrong program's function."""
+    assert ("tools/a/extra.c:more", "tools/a/main.c:start") in calls
+    assert not any(caller == "apps/use.c:use" for caller, _ in calls)
+
+
+def test_libc_and_calls_through_a_pointer_get_no_edge(calls) -> None:
+    assert {callee for caller, callee in calls if caller == "src/main.c:run"} == {"src/util.c:scale", "src/util.h:TWICE!"}
+
+
+def test_the_functions_a_macro_s_body_calls_are_called_by_the_function_invoking_it(edges) -> None:
+    """The expansion runs in the caller: `barrier(p)` calls `barrier_` through the macro `objbarrier` within it. The
+    macros invoked inside the body are that body's own calls, so the caller is linked to the one it wrote only."""
+    assert edges[("src/gc.c:touch", "src/gc.c:barrier_")]["via_macro"] == "barrier"
+    assert ("src/gc.c:touch", "src/gc.h:barrier!") in edges
+    assert ("src/gc.c:touch", "src/gc.h:marked!") not in edges
+    assert ("src/gc.c:touch", "src/gc.h:objbarrier!") not in edges
