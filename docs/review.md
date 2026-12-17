@@ -281,9 +281,19 @@ It is a note on process, not a bug finding, so it is off by default.
 
 ## Review with agents
 
-`code-intel setup --review` installs a review skill and five read-only reviewer agents into the repository's
-`.claude/` folder, next to what `code-intel setup` writes. Every reviewer starts from the graph facts instead of
-grepping:
+`code-intel setup --review` installs two review skills and five read-only reviewer agents into the repository's
+`.claude/` folder, next to what `code-intel setup` writes. The skills are:
+- `code-intel-review` runs the reviewers below over `code-intel review`'s report;
+- `review-with-code-intel` is one agent reviewing in a loop over code-intel's MCP tools. It starts from the change and
+  the code a level or two around it, then tries to break the change: invariants and every reader and writer of the
+  state, moved logic that no longer behaves the same, ordering and retries, partial failure, caches, existing data, a
+  past fix undone. Each hypothesis is decided by the query that could disprove it, and each claim cites a `path:line`
+  the graph returned.
+
+`code-intel setup` itself writes the same loop as a short rule into CLAUDE.md, AGENTS.md and the Cursor rules, whenever
+`impact` is served.
+
+Every reviewer starts from the graph facts instead of grepping:
 - `review-area` reviews one group of changed symbols that call each other, in depth;
 - `review-lens` looks across the whole change through one lens: consumers, contracts, state, failure or tests;
 - `review-owner` reviews as the maintainers would, and reads `code-intel why` for the reasons a changed hub or

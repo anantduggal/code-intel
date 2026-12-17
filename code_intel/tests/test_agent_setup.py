@@ -74,6 +74,12 @@ def test_rules_name_only_served_tools_and_stay_short():
         assert block.count("\n") <= st.MAX_BLOCK_LINES and "MUST" in block
 
 
+def test_the_review_rule_starts_from_the_graph_and_asks_for_citations_when_impact_is_served():
+    review = st.rules_block(["search", "callers", "impact", "context", "cypher"], "g.db")
+    assert "**Reviewing a change" in review and "`impact` on each changed symbol" in review and "UNVERIFIED" in review
+    assert "**Reviewing a change" not in st.rules_block(["search", "callers", "context"], "g.db")
+
+
 def test_db_inside_the_repo_is_written_relative(tmp_path):
     changes, _ = st.run_setup(tmp_path, str(tmp_path / ".code-intel" / "graph.db"), ["claude"], python="/p")
     args = json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["args"]

@@ -1,8 +1,9 @@
 """Install the review skill pack into a repository: ``code-intel setup --review``.
 
-Copies the Claude Code skill ``code-intel-review`` and its reviewer agents (``review-area``, ``review-lens``,
-``review-premortem``, ``review-crosscheck``, ``review-owner``) from ``integrations/claude-code/`` into the
-repository's ``.claude/skills/`` and ``.claude/agents/``. Each installed file ends with a marker line; a file without
+Copies the Claude Code review skills (``code-intel-review``, the multi-reviewer playbook, and
+``review-with-code-intel``, the review loop over code-intel's tools) and the reviewer agents (``review-area``,
+``review-lens``, ``review-premortem``, ``review-crosscheck``, ``review-owner``) from ``integrations/claude-code/`` into
+the repository's ``.claude/skills/`` and ``.claude/agents/``. Each installed file ends with a marker line; a file without
 it was written by someone else and is never overwritten or removed. Idempotent: unchanged files are left alone.
 """
 
@@ -39,11 +40,7 @@ def pack_root() -> Path:
 def pack_files() -> list[tuple[Path, str]]:
     """(source file, path under .claude/) for every file of the pack."""
     root = pack_root()
-    out = [
-        (p, f"skills/code-intel-review/{p.relative_to(root / 'skills' / 'code-intel-review')}")
-        for p in sorted((root / "skills" / "code-intel-review").rglob("*"))
-        if p.is_file()
-    ]
+    out = [(p, f"skills/{p.relative_to(root / 'skills')}") for p in sorted((root / "skills").rglob("*")) if p.is_file()]
     out += [(p, f"agents/{p.name}") for p in sorted((root / "agents").glob("review-*.md"))]
     return out
 
