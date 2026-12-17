@@ -210,6 +210,10 @@ def test_review_context_spends_at_most_its_cap_whatever_a_draw_asks(change, monk
     fake.build = lambda report, tokens, flag, page: asked.update(tokens=tokens) or "built"  # type: ignore[attr-defined]
     fake.markdown = lambda built: built  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "code_intel.review.review_context", fake)
+    import code_intel.review
+
+    # as when the real module was imported earlier in this process: the stand-in must still be the one used
+    monkeypatch.setattr(code_intel.review, "review_context", types.ModuleType("imported earlier"), raising=False)
     repo, report = change
     assert gt.answer(report, repo.path, "review_context", {"tokens": 10**6}) == "built"
     assert asked["tokens"] == gt.MAX_REVIEW_CONTEXT_TOKENS

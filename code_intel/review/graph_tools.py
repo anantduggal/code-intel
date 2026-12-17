@@ -24,6 +24,7 @@ cannot fill the model's context.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -322,9 +323,14 @@ def answer(report: Report, repo: Path, tool: str, args: dict[str, Any]) -> str:
 
 
 def _review_context(report: Report, tokens: int, flag: str | None, page: int) -> str:
+    # By module name, not ``from code_intel.review import``: that reads the package's attribute first, so a module
+    # put in sys.modules (a test's stand-in) is bypassed once the real one has been imported.
+    name = "code_intel.review.review_context"
     try:
-        from code_intel.review import review_context  # type: ignore[attr-defined]
-    except ImportError:
+        review_context = importlib.import_module(name)
+    except ModuleNotFoundError as e:
+        if e.name != name:
+            raise  # review_context is here but cannot import what it needs: a real error, not a missing module
         return "review_context is not in this code-intel; start from context and impact on the changed symbols."
     budget = min(int(tokens), MAX_REVIEW_CONTEXT_TOKENS)
     return review_context.markdown(review_context.build(report, tokens=budget, flag=flag, page=int(page)))
