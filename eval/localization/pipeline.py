@@ -47,9 +47,10 @@ def issue_text(prompt: str) -> str:
 def candidates(repo: Path, issue: str, depth: int = TOP_K) -> list:
     """The search results for ``issue`` in ``repo``'s own index, best first (``search.engine.SearchResult``): as deep
     as the localization eval reads, since files, classes and repeats fold away before the answer is full."""
+    from code_intel.freshness.revisions import graph_dir
     from search.engine import load_search_engine
 
-    engine = load_search_engine(repo / ".code-intel", repo)
+    engine = load_search_engine(graph_dir(repo / ".code-intel" / "graph.db"), repo)  # the published revision
     return engine.search(issue, top_k=depth)
 
 
