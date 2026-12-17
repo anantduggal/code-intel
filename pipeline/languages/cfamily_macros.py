@@ -72,6 +72,12 @@ def macro_rewriter(sources: Iterable[bytes]) -> Callable[[bytes], bytes]:
     return _Rewriter(_line_macros(defs), _export_macros(defs), specifiers, annotations)
 
 
+def object_macros(sources: Iterable[bytes]) -> Definitions:
+    """Each object-like macro the sources define, with every body it is defined with (`LUA_API` -> `extern`,
+    `__declspec(dllexport)`, ...)."""
+    return _definitions(sources)[0]
+
+
 def _definitions(sources: Iterable[bytes]) -> tuple[Definitions, Definitions]:
     """Object-like and function-like macros, each with its bodies, comments and line continuations removed."""
     defs: Definitions = {}
