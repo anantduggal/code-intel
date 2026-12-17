@@ -23,6 +23,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from code_intel.freshness.revisions import graph_dir
+
 FORMAT = "1"
 INDEX_NAME = "grep_hook.sqlite"
 DEF_KINDS = {"Function", "Method", "Class", "Interface", "Enum", "TypeAlias"}
@@ -47,10 +49,15 @@ def default_index(db: Path) -> Path:
     return Path(db).parent / INDEX_NAME
 
 
+def graph_pickle(db: Path) -> Path:
+    """The graph's pickle for a ``--db`` argument: in ``graphs/<CURRENT rev>/`` once builds publish revisions
+    (grep_hook.graph_pickle finds the same file without importing code_intel)."""
+    return graph_dir(db) / "graph.pickle"
+
+
 def graph_stamp(db: Path) -> str:
-    """Changes whenever the graph is rebuilt (the pickle is rewritten by every build)."""
-    p = Path(db).parent / "graph.pickle"
-    st = p.stat()
+    """Changes whenever the graph is rebuilt (every build writes a new pickle, in a new revision)."""
+    st = graph_pickle(db).stat()
     return f"{st.st_size}:{st.st_mtime_ns}"
 
 
@@ -60,17 +67,18 @@ def _qual(sid: str, path: str) -> str:
 
 
 def build_index(db: Path, repo: Path, out: Path | None = None, python: str | None = None) -> dict:
-    """Write the index for the graph at ``db`` (its ``graph.pickle``) and the checkout at ``repo``."""
-    from code_intel.graph import KnowledgeGraph
+    """Write the index for the graph at ``db`` (its published revision's ``graph.pickle``) and the checkout at
+    ``repo``."""
+    from code_intel.graph_diff import load_graph
 
     t0 = time.perf_counter()
     db, repo = Path(db).resolve(), Path(repo).resolve()
     out = Path(out) if out else default_index(db)
-    pickle_path = db.parent / "graph.pickle"
+    pickle_path = graph_pickle(db)
     if not pickle_path.exists():
-        raise FileNotFoundError(f"no graph.pickle next to {db}: build the graph first (code-intel build)")
+        raise FileNotFoundError(f"no graph.pickle for {db} in {pickle_path.parent}: build the graph first (code-intel build)")
     stamp = graph_stamp(db)
-    graph, _ = KnowledgeGraph.deserialize(pickle_path)
+    graph = load_graph(pickle_path)
     nodes = {n.id: n for n in graph.iter_nodes()}
 
     defs, files = [], set()

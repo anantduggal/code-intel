@@ -256,11 +256,26 @@ def ident_lines(idx: Index, pattern: str) -> list[str]:
     return out
 
 
+def graph_pickle(db: str) -> str:
+    """The graph's pickle for the index's ``db``, found as code_intel.freshness.revisions.graph_dir finds it but
+    without importing code_intel: in ``graphs/<rev>/`` when ``CURRENT`` names a revision that exists, else beside
+    ``db`` (a legacy state directory, or a ``db`` inside a revision)."""
+    folder = os.path.dirname(db)
+    try:
+        with open(os.path.join(folder, "CURRENT"), encoding="utf-8") as fh:
+            rev = os.path.join(folder, "graphs", str(json.load(fh)["rev"]))
+        if os.path.isdir(rev):
+            folder = rev
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return os.path.join(folder, "graph.pickle")
+
+
 def maybe_refresh(idx: Index, index_path: str) -> bool:
     """Start a background refresh if the graph was rebuilt after the index was made."""
     m = idx.meta
     try:
-        st = os.stat(os.path.join(os.path.dirname(m["db"]), "graph.pickle"))
+        st = os.stat(graph_pickle(m["db"]))
     except (OSError, KeyError):
         return False
     if f"{st.st_size}:{st.st_mtime_ns}" == m.get("graph_stamp"):
