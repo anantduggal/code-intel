@@ -2,12 +2,13 @@
 
 A review that missed one is incomplete, and must say so: it must never pass as a clean change with no findings.
 A file can be walked (it has a File node) and still never be parsed, so what decides is which language plug-ins
-parsed the snapshot. There are three ways a changed source file goes unread:
+parsed the snapshot, and whether the parser read the file. The ways a changed source file goes unread:
 
 - its language's grammar is not installed (the plug-in is unavailable): the review is INCOMPLETE;
 - its language is not parsed in this repository (not run at the root, or disabled in .code-intel.toml): INCOMPLETE;
-- its language is parsed, but a path rule (an exclude pattern, a dist/ or vendor/ folder) leaves this file out:
-  a deliberate choice, so a note, not a failure.
+- Python: the parser drops a file with any syntax error (a real error, or syntax newer than the grammar): INCOMPLETE;
+- a path rule (an exclude pattern, a build/ or vendor/ folder, the Python parser's generated-code paths) leaves the
+  file out: a deliberate choice, so a note, not a failure.
 
 An explicit range with no changes is INCOMPLETE too: base and head are the same tree, which in a replay or CI job
 means a wrong base or head (for example the base branch after the change was merged into it), not a clean change.
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import NodeKind
 from code_intel.review.snapshot import parsed_languages
+from pipeline.parser import GENERATED, UNPARSABLE, parse_tree, skip_reason
 
 if TYPE_CHECKING:
     from code_intel.review.linemap import Diff
@@ -47,9 +49,33 @@ def _unread(snap: Snapshot, paths: list[str], languages: dict[str, LanguagePlugi
     out = []
     for path in paths:
         plugin = languages.get(PurePosixPath(path).suffix.lower())
-        if plugin is not None and path in present and (plugin.id not in parsed or path not in walked):
-            out.append((path, *_why(plugin, parsed)))
+        if plugin is None or path not in present:
+            continue  # not source code, or not on this side
+        unread = _why(plugin, parsed) if plugin.id not in parsed or path not in walked else _file_unread(snap, path, plugin)
+        if unread is not None:
+            out.append((path, *unread))
     return out
+
+
+def _file_unread(snap: Snapshot, path: str, plugin: LanguagePlugin) -> tuple[str, bool] | None:
+    """Why the parser of *plugin*'s language, which ran, still left *path* out (None: it read the file)."""
+    if plugin.id != "python":
+        return None  # only the Python parser drops single files today
+    try:
+        reason = skip_reason(path, parse_tree((snap.root / path).read_bytes()))
+    except OSError:
+        return None
+    return None if reason is None else _PYTHON_SKIPS[reason]
+
+
+_PYTHON_SKIPS = {  # the Python parser's skip_reason -> (why, fatal)
+    UNPARSABLE: (
+        "the Python parser drops a file with any syntax error (a real error in the change, or syntax newer "
+        "than its grammar, such as 3.13 type-parameter defaults)",
+        True,
+    ),
+    GENERATED: ("the Python parser skips generated code by path (alembic/versions/, *_pb2.py)", False),
+}
 
 
 def empty_range(spec: str) -> str:
