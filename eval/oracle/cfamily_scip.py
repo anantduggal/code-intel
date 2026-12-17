@@ -298,12 +298,13 @@ class _Scoped:
         return self.graph.get_node(node_id)
 
 
-class _FileLanguages:
+class FileLanguages:
     """Which language each document is scored in, and which files the repository holds."""
 
-    def __init__(self, graph, language: str) -> None:
+    def __init__(self, graph, language: str, also: dict[str, str] | None = None) -> None:
+        """``also``: languages for files with no symbols (the import grader passes what each file's edges say)."""
         self.language = language
-        self.read_as = file_languages(graph)
+        self.read_as = {**(also or {}), **file_languages(graph)}
         self.mine = {p for p, lang in self.read_as.items() if lang == language}
         self.majority = Counter(self.read_as.values()).most_common(1)[0][0] if self.read_as else language
         self.tracked = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
@@ -403,7 +404,7 @@ def file_languages(graph, languages: tuple[str, ...] = ("c", "cpp")) -> dict[str
 def grade(index_path: str, repo: Path, graph_dir: Path, language: str) -> tuple[dict, dict]:
     """The report for one language of one graph against one index, and the missed/extra lists."""
     graph_all = load_graph(graph_dir)
-    files = _FileLanguages(graph_all, language)
+    files = FileLanguages(graph_all, language)
     profile = CFamilyProfile(repo)
 
     def in_language(d: so.Definition) -> bool:
@@ -439,7 +440,7 @@ def grade(index_path: str, repo: Path, graph_dir: Path, language: str) -> tuple[
     return report, detail
 
 
-def _by_rule(truth: so.Truth, files: _FileLanguages, profile: CFamilyProfile) -> Counter:
+def _by_rule(truth: so.Truth, files: FileLanguages, profile: CFamilyProfile) -> Counter:
     """This language's definitions by the rule that set them apart, or "counted"."""
     return Counter(
         profile.exclusion(d) or ("counted" if d.path in files.tracked else "file_not_in_repository")
