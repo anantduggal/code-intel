@@ -15,7 +15,11 @@ A request counts when, in a test file:
 - the path is a string this pass can read: a literal, a constant (here or imported, ``settings.API_PREFIX`` too), an
   f-string or ``+`` of them, or a local name assigned one earlier in the same function. A part it cannot read
   (``{order.id}``) stands for any text within one segment. A full URL counts only for a test host
-  (``http://testserver/orders``).
+  (``http://testserver/orders``);
+- or the path is built from a route name: ``reverse("orders:detail")`` / ``reverse_lazy`` (Django: the ``name=`` of
+  a ``path()``, under its URLconf's ``app_name``), ``url_for("cart.remove")`` (Flask) or
+  ``app.url_path_for("read_item")`` (FastAPI, Starlette), with a literal or constant name, directly or through a
+  local name. The full name is looked up first, then its last part (``remove``), which a handler's function name has.
 
 Matching: segments align one to one (a trailing ``/`` and the query string are ignored). A written segment equal to
 the route's scores above one in a parameter's place, which scores above a computed part on a fixed segment, so
@@ -46,6 +50,7 @@ from pipeline.frameworks.pyindex import PyIndex, py_index
 TIER = "test_client"
 _VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
 _CLIENT_MAKERS = frozenset({"TestClient", "AsyncClient", "Client", "APIClient", "test_client"})
+_BY_NAME = frozenset({"reverse", "reverse_lazy", "url_for", "url_path_for"})  # a path built from a route name
 _TEST_HOSTS = frozenset({"testserver", "test", "localhost", "127.0.0.1"})
 _REQUEST = re.compile(rb"\.(?:get|post|put|patch|delete|head|options)\(")
 _ANY = "\0"  # a part of the requested path the test computes
@@ -58,6 +63,7 @@ class _Route:
     parts: tuple[str, ...]  # the canonical path's segments; "{name}" is a parameter
     handler: str
     file: str  # the handler's module (one Endpoint may serve the same path for several apps)
+    names: frozenset[str] = frozenset()  # what reverse() / url_for() / url_path_for() may call the route
 
 
 def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
@@ -91,8 +97,16 @@ def _routes(graph: KnowledgeGraph) -> list[_Route]:
             continue
         method, _, path = ep.id.removeprefix("endpoint:").partition(":")
         if method != "WS":
-            out.append(_Route(method, _parts(path), handler.id, handler.file_path))
+            out.append(_Route(method, _parts(path), handler.id, handler.file_path, _names(ep, handler)))
     return out
+
+
+def _names(ep: Node, handler: Node) -> frozenset[str]:
+    """The handler's function name, and a Django route's ``name=`` alone and under its namespace."""
+    meta = ep.metadata or {}
+    name, namespace = meta.get("url_name"), meta.get("url_namespace")
+    found = {handler.name, name, f"{namespace}:{name}" if name and namespace else None}
+    return frozenset(str(n) for n in found if n)
 
 
 def _parts(path: str) -> tuple[str, ...]:
@@ -116,15 +130,16 @@ class _TestFile:
             owner = self._owner(node) if request is not None else None
             if request is None or owner is None:
                 continue
-            method, path = request
-            handlers = self._handlers(method, path)
+            method, path, name = request
+            handlers = self._handlers(method, path, name)
+            asked = path.replace(_ANY, "{}") if path is not None else f"name {name}"
             for handler in handlers:
                 if (owner.id, handler) not in seen:
                     seen.add((owner.id, handler))
-                    yield _edge(owner.id, handler, node, f"{method} {path.replace(_ANY, '{}')}", len(handlers))
+                    yield _edge(owner.id, handler, node, f"{method} {asked}", len(handlers))
 
-    def _request(self, node: Any) -> tuple[str, str] | None:
-        """(METHOD, path) of a test-client request; None for any other call."""
+    def _request(self, node: Any) -> tuple[str, str | None, str | None] | None:
+        """(METHOD, path, route name) of a test-client request, one of the two known; None for any other call."""
         fn = node.child_by_field_name("function")
         call = pyast.as_call(node)
         if call is None or fn is None or fn.type != "attribute":
@@ -132,8 +147,22 @@ class _TestFile:
         verb = pyast.txt(fn.child_by_field_name("attribute"))
         if verb not in _VERBS or not self._is_client(fn.child_by_field_name("object"), node):
             return None
-        path = self._path(call.arg(0, "url") or call.kwargs.get("path"), node)
-        return (verb.upper(), path) if path is not None else None
+        arg = call.arg(0, "url") or call.kwargs.get("path")
+        path = self._path(arg, node)
+        name = self._route_name(arg, node, 3) if path is None else None
+        return (verb.upper(), path, name) if path is not None or name is not None else None
+
+    def _route_name(self, node: Any, at: Any, depth: int) -> str | None:
+        """The route name a request's path is built from (``reverse("orders:detail")``), directly or through a
+        local name."""
+        if node is None or depth < 0:
+            return None
+        if node.type == "identifier":
+            return self._route_name(self._local_value(pyast.txt(node), at), at, depth - 1)
+        call = pyast.as_call(node)
+        if call is None or (call.func or "").rsplit(".", 1)[-1] not in _BY_NAME:
+            return None
+        return self.idx.const_str(self.fp, call.arg(0, "viewname"))
 
     def _is_client(self, receiver: Any, at: Any) -> bool:
         if receiver is None:
@@ -209,9 +238,9 @@ class _TestFile:
         scope = self._enclosing_def(at)
         return self.ctx.symbol(self.fp, scope.local) if scope is not None else None
 
-    def _handlers(self, method: str, path: str) -> list[str]:
+    def _handlers(self, method: str, path: str | None, name: str | None) -> list[str]:
         """The handlers the best-fitting routes name (see the module doc)."""
-        found = _best(self.routes, method, _parts(path))
+        found = _best(self.routes, method, _parts(path)) if path is not None else _by_name(self.routes, method, name or "")
         if len({r.handler for r in found}) > 1:
             found = [r for r in found if r.file in self._imported_files()] or found
         handlers = sorted({r.handler for r in found})
@@ -225,6 +254,16 @@ class _TestFile:
             found |= {self.ctx.py_module_file(f"{r.module}.{r.attr}", self.fp) for r in refs if r.attr}
             self._imported = {f for f in found if f is not None}
         return self._imported
+
+
+def _by_name(routes: list[_Route], method: str, name: str) -> list[_Route]:
+    """The routes a route name names: by the full name (``orders:detail``), else by its last part (``remove`` of
+    ``cart.remove``); routes of the request's method before routes of any method."""
+    for want in dict.fromkeys((name, re.split(r"[.:]", name)[-1])):
+        fits = [r for r in routes if want in r.names and r.method in (method, "ANY")]
+        if fits:
+            return [r for r in fits if r.method == method] or fits
+    return []
 
 
 def _best(routes: list[_Route], method: str, asked: tuple[str, ...]) -> list[_Route]:

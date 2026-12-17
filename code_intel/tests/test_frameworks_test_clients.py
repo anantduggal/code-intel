@@ -204,3 +204,66 @@ def test_a_call_past_the_decorators_reaches_the_decorated_function(tmp_path: Pat
         ("test_order_view", "OrderView.get"),  # a dotted path to a method
         ("test_inspect", "checkout"),  # inspect.unwrap
     }  # the helper's own f.__wrapped__ reaches nothing: f is a parameter
+
+
+ORDERS_DJANGO = {
+    "orders/__init__.py": "",
+    "orders/views.py": "def order_detail(request, pk):\n    return pk\n\n\ndef order_list(request):\n    return []\n",
+    "orders/urls.py": (
+        "from django.urls import path\n\n"
+        "from orders import views\n\n"
+        'app_name = "orders"\n\n'
+        "urlpatterns = [\n"
+        '    path("<int:pk>/", views.order_detail, name="detail"),\n'
+        '    path("", views.order_list, name="list"),\n'
+        "]\n"
+    ),
+    "shop/__init__.py": "",
+    "shop/urls.py": 'from django.urls import include, path\n\nurlpatterns = [path("orders/", include("orders.urls"))]\n',
+    "tests/__init__.py": "",
+    "tests/test_orders.py": (
+        "from django.test import TestCase\n"
+        "from django.urls import reverse\n\n\n"
+        "class OrderTests(TestCase):\n"
+        "    def test_detail(self):\n"
+        '        self.client.get(reverse("orders:detail", args=[1]))\n\n'
+        "    def test_list(self):\n"
+        '        url = reverse("orders:list")\n'
+        "        self.client.get(url)\n"
+    ),
+}
+
+
+def test_a_path_built_from_a_django_route_name_reaches_its_view(tmp_path: Path) -> None:
+    graph = build_python_graph(tmp_path, ORDERS_DJANGO)
+    assert _links(graph) == {("OrderTests.test_detail", "order_detail"), ("OrderTests.test_list", "order_list")}
+
+
+def test_a_path_built_by_url_for_or_url_path_for_reaches_its_handler(tmp_path: Path) -> None:
+    files = {
+        **STORE,
+        "tests/test_cart.py": (
+            "from flask import url_for\n\n"
+            "from store.app import app\n\n\n"
+            "def test_remove_by_name():\n"
+            "    with app.test_request_context():\n"
+            '        url = url_for("cart.remove", item_id=3)\n'
+            "    app.test_client().delete(url)\n"
+        ),
+        "api/__init__.py": "",
+        "api/main.py": (
+            "from fastapi import FastAPI\n\n"
+            "app = FastAPI()\n\n\n"
+            '@app.get("/items/{item_id}")\n'
+            "def read_item(item_id: int):\n    return item_id\n"
+        ),
+        "tests/test_api.py": (
+            "from fastapi.testclient import TestClient\n\n"
+            "from api.main import app\n\n\n"
+            "def test_read_by_name():\n"
+            '    TestClient(app).get(app.url_path_for("read_item", item_id=1))\n'
+        ),
+    }
+    graph = build_python_graph(tmp_path, files)
+    # url_for's "cart.remove" is found by its last part, the handler's function name
+    assert _links(graph) == {("test_remove_by_name", "remove"), ("test_read_by_name", "read_item")}

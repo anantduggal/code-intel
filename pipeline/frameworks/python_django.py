@@ -75,6 +75,7 @@ class _Entry:
     line: int
     route: Pieces  # the route pieces from this file: inline include([...]) prefixes, then the route itself
     view: Any  # the view expression node
+    name: str | None = None  # path(..., name="order-detail"), what reverse() looks routes up by
 
 
 @dataclass
@@ -244,7 +245,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
             if mf is not None:
                 conf.includes.append((joined, mf))
             return
-        conf.entries.append(_Entry(fp, call.node.start_point[0] + 1, joined, view))
+        conf.entries.append(_Entry(fp, call.node.start_point[0] + 1, joined, view, pyast.string_value(call.kwargs.get("name"))))
 
     def _prefixes(self, ctx: FrameworkCtx) -> dict[str, list[Pieces]]:
         """URLconf file -> the prefixes it is served under; a URLconf nobody includes is a root (prefix ())."""
@@ -386,11 +387,13 @@ class DjangoPlugin(BaseFrameworkPlugin):
         for fp, conf in confs.items():
             if ctx.scan_files is not None and fp not in ctx.scan_files:
                 continue
+            namespace = _app_name(ctx, fp)
             for pre in prefixes.get(fp, [()]):
                 for e in conf.entries:
                     pieces = pre + e.route
                     paths, meta = _paths(pieces)
-                    info = {"raw_path": "/" + _raw(pieces).lstrip("^/"), "view": pyast.txt(e.view)[:120], **meta}
+                    info = {"raw_path": "/" + _raw(pieces).lstrip("^/"), "view": pyast.txt(e.view)[:120], **meta,
+                            **_url_name(e.name, namespace)}
                     for method, handler in self._view_methods(ctx, fp, e.view):
                         for path in paths:
                             yield EndpointHit(method, path, handler.id if handler else None, fp, e.line, self.id,
@@ -465,6 +468,20 @@ class DjangoPlugin(BaseFrameworkPlugin):
                             if not m.name.rsplit(".", 1)[-1].startswith("_") or m.name.endswith("__"):
                                 roots.setdefault(m.id, f"alive_framework: django: method of {value} (named in settings)")
         return roots
+
+
+def _app_name(ctx: FrameworkCtx, fp: str) -> str | None:
+    """A URLconf's ``app_name``, the namespace ``reverse("orders:detail")`` names its routes under."""
+    root = py_index(ctx).tree(fp)
+    found = [v for n, v, _ in pyast.module_assignments(root) if n == "app_name"] if root is not None else []
+    return pyast.string_value(found[-1]) if found else None
+
+
+def _url_name(name: str | None, namespace: str | None) -> dict[str, str]:
+    """The ``url_name`` (and ``url_namespace``) an Endpoint carries for a route with ``name=``."""
+    if name is None:
+        return {}
+    return {"url_name": name, **({"url_namespace": namespace} if namespace else {})}
 
 
 def _concat(prefix: str, route: str) -> str:
