@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import math
@@ -54,6 +55,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--model", "review_model", default=None,
               help="Model for the review [default: claude-opus-5-5; with --backend codex, the codex model]")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
+@click.option("--graph-tools", "graph_tools", is_flag=True, default=False,
+              help="With --backend codex: give the model code-intel's graph of the change's head as read-only tools it "
+                   "calls while it reviews (lookup, callers, callees, references, impact, co-change, line history), "
+                   "served from the review's own graph. The JSON report's stats record each draw's calls")
 @click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
               help="Ask the model with this prompt instead of the review's own: its {diff}, {evidence}, {base}, {head} "
                    "and {description} are filled in (code-intel's evidence block follows the text when it has no "
@@ -130,7 +135,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
-                   out_path: Path | None, verbose: bool, prompt_file: Path | None = None) -> None:
+                   out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -141,6 +146,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     if time_budget is not None and not math.isfinite(time_budget):
         raise click.BadParameter("expected finite seconds", param_hint="--time-budget")
+    if graph_tools and (backend != "codex" or plain or no_model):
+        raise click.BadParameter("needs --backend codex and the graph (not --plain or --no-model)", param_hint="--graph-tools")
     if reach_order == "facts" and no_model and not with_reach:
         raise click.BadParameter("needs --reach or a model", param_hint="--reach-order")
     repo_path = Path(repo).resolve()
@@ -168,7 +175,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                      max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
                      checks=routed.checks if routed else "",
-                     template=prompt_file.read_text() if prompt_file else None,
+                     template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
                      description=Path(description).read_text() if description and description != "-" else "")
     if routed is None or _admit(report, answer, routed, started):
         checking = time.perf_counter()
@@ -262,11 +269,13 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
-            description: str = "") -> Answer:
+            description: str = "", graph_tools: bool = False) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
-    decisions (the Design notes)."""
+    decisions (the Design notes). ``graph_tools``: the codex model can call code-intel's graph while it reviews
+    (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats."""
     from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
+    from code_intel.review.graph_tools import GraphTools
     from code_intel.review.issues import answer
     from code_intel.review.linemap import git_diff
     from code_intel.review.llm import issues_pass
@@ -274,16 +283,22 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     if backend is None:
         return answer(report)
     try:
-        with tempfile.TemporaryDirectory(prefix="code-intel-review-head-") as head:
+        with tempfile.TemporaryDirectory(prefix="code-intel-review-head-") as head, contextlib.ExitStack() as stack:
+            tools = None
+            if graph_tools and report.context is not None:
+                tools = stack.enter_context(GraphTools(report.context.hix, repo, report.base_sha))
             if backend == "claude-agent":
                 name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head)))
             elif backend == "codex":
-                name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=template is None)
+                name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=template is None,
+                                            graph_tools=tools)
             else:
                 name, complete = pick(backend)
             drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
                                  facts=not plain, design=design, checks=checks, template=template, description=description,
                                  log=log)
+            if tools is not None:
+                report.stats.update(tools.stats())
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
