@@ -1,0 +1,255 @@
+"""Design drift (``code_intel.review.drift``): a changed function that does a common job differently from its siblings.
+
+A small synthetic service package: three request handlers that share a base class all validate, run in a transaction,
+catch the database error and log it; three routes registered with one decorator all check auth first. Planted drifts
+must be noted with two or more sibling sites cited; the negative controls must stay silent.
+"""
+
+from __future__ import annotations
+
+import ast
+
+import pytest
+
+from code_intel.review.drift import practices
+from code_intel.review.engine import review
+
+PYPROJECT = '[project]\nname = "svc"\nversion = "0.1"\n'
+
+DB = """\
+class DatabaseError(Exception):
+    pass
+
+
+class Database:
+    def transaction(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def run(self, request):
+        return request
+"""
+
+HANDLER = """\
+import logging
+
+from svc.db import Database, DatabaseError
+
+log = logging.getLogger(__name__)
+
+
+class Handler:
+    db = Database()
+
+    def handle(self, request):
+        raise NotImplementedError
+"""
+
+
+def handler_class(name: str, body_extra: str = "") -> str:
+    """One handler that follows the package's practice."""
+    return f'''
+
+class {name}(Handler):
+    def handle(self, request):
+        if not request:
+            raise ValueError("empty request")
+        try:
+            with self.db.transaction():
+                return self.db.run(request){body_extra}
+        except DatabaseError:
+            log.exception("{name} failed")
+            raise
+'''
+
+
+ROUTES = """\
+from svc.auth import require_auth
+from svc.web import router
+
+
+@router.get("/users")
+def list_users(request):
+    require_auth(request)
+    return []
+
+
+@router.get("/teams")
+def list_teams(request):
+    require_auth(request)
+    return []
+
+
+@router.get("/projects")
+def list_projects(request):
+    require_auth(request)
+    return []
+"""
+
+AUTH = "def require_auth(request):\n    return True\n"
+WEB = "class Router:\n    def get(self, path):\n        return lambda f: f\n\n\nrouter = Router()\n"
+
+
+@pytest.fixture
+def svc(git_repo):
+    repo = git_repo("svc")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("svc/__init__.py", "")
+    repo.write("svc/db.py", DB)
+    repo.write("svc/auth.py", AUTH)
+    repo.write("svc/web.py", WEB)
+    repo.write("svc/routes.py", ROUTES)
+    repo.write("svc/handlers.py", HANDLER + handler_class("CreateUser") + handler_class("DeleteUser") + handler_class("ListUsers"))
+    repo.commit("service")
+    return repo
+
+
+def _append(repo, path: str, text: str) -> None:
+    p = repo.path / path
+    p.write_text(p.read_text() + text)
+    repo.commit(f"edit {path}")
+
+
+def _drift(repo):
+    return [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.rule == "design-drift"]
+
+
+def test_a_new_handler_without_the_usual_practice_is_noted_with_sibling_sites(svc):
+    _append(
+        svc,
+        "svc/handlers.py",
+        """
+
+class UpdateUser(Handler):
+    def handle(self, request):
+        return self.db.run(request)
+""",
+    )
+    [f] = _drift(svc)
+    assert f.symbol.endswith("UpdateUser.handle:Method") and f.severity == "info" and "design" in f.tags
+    assert [x["family"] for x in f.facts["practices"]] == ["errors", "context", "validation"]  # one per family, at most 3
+    assert f.facts["siblings"] == 3  # the three handlers; the abstract base method is no example
+    assert all(x["support"] == 3 for x in f.facts["practices"])
+    assert len(f.evidence) == 6  # two sibling sites cited per practice
+    assert all(e.path == "svc/handlers.py" and e.line and "UpdateUser" not in e.note for e in f.evidence)
+    assert "does not do" in f.title and "with .db.transaction" in f.title
+
+
+def test_a_new_handler_that_follows_the_practice_is_silent(svc):
+    _append(svc, "svc/handlers.py", handler_class("UpdateUser"))
+    assert _drift(svc) == []
+
+
+def test_a_modified_handler_that_drops_its_transaction_is_noted_as_no_longer(svc):
+    p = svc.path / "svc/handlers.py"
+    text = p.read_text()
+    old = 'class DeleteUser(Handler):\n    def handle(self, request):\n        if not request:\n            raise ValueError("empty request")\n        try:\n            with self.db.transaction():\n                return self.db.run(request)\n'
+    new = 'class DeleteUser(Handler):\n    def handle(self, request):\n        if not request:\n            raise ValueError("empty request")\n        try:\n            return self.db.run(request)\n'
+    assert old in text
+    p.write_text(text.replace(old, new, 1))
+    svc.commit("delete without a transaction")
+    [f] = _drift(svc)
+    assert [x["practice"] for x in f.facts["practices"]] == ["with:.db.transaction"]
+    assert "no longer does" in f.title and len(f.evidence) == 2
+    assert all("DeleteUser" not in e.note for e in f.evidence)  # the changed function never cites itself
+
+
+def test_a_modified_handler_keeps_silent_about_what_it_never_did(git_repo):
+    repo = git_repo("svc2")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("svc/__init__.py", "")
+    repo.write("svc/db.py", DB)
+    lean = """
+
+class ListUsers(Handler):
+    def handle(self, request):
+        return self.db.run(request)
+"""
+    repo.write("svc/handlers.py", HANDLER + handler_class("CreateUser") + handler_class("DeleteUser") + lean)
+    repo.commit("service")
+    p = repo.path / "svc/handlers.py"
+    p.write_text(p.read_text().replace("        return self.db.run(request)\n", "        return list(self.db.run(request))\n"))
+    repo.commit("list returns a list")
+    assert _drift(repo) == []  # the lean handler never followed the practice: not this change's drift
+
+
+def test_a_new_route_without_the_shared_step_is_noted(svc):
+    _append(
+        svc,
+        "svc/routes.py",
+        """
+
+@router.get("/admins")
+def list_admins(request):
+    return []
+""",
+    )
+    [f] = _drift(svc)
+    assert [(x["practice"], x["family"], x["support"]) for x in f.facts["practices"]] == [("call:require_auth", "calls", 3)]
+    assert len(f.evidence) == 2 and {e.line for e in f.evidence} <= {7, 13, 19}  # the siblings' require_auth(...) lines
+    assert all("same decorator `@router.get`" in e.fact for e in f.evidence)
+
+
+def test_one_sibling_is_not_a_practice(git_repo):
+    repo = git_repo("svc3")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("svc/__init__.py", "")
+    repo.write("svc/db.py", DB)
+    repo.write("svc/handlers.py", HANDLER + handler_class("CreateUser"))
+    repo.commit("service")
+    _append(
+        repo, "svc/handlers.py", "\n\nclass UpdateUser(Handler):\n    def handle(self, request):\n        return self.db.run(request)\n"
+    )
+    assert _drift(repo) == []
+
+
+def test_siblings_that_disagree_set_no_practice(git_repo):
+    repo = git_repo("svc4")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("svc/__init__.py", "")
+    repo.write("svc/db.py", DB)
+    plain = "\n\nclass {n}(Handler):\n    def handle(self, request):\n        return self.db.run(request)\n"
+    repo.write("svc/handlers.py", HANDLER + handler_class("CreateUser") + plain.format(n="DeleteUser") + plain.format(n="ListUsers"))
+    repo.commit("service")
+    _append(repo, "svc/handlers.py", plain.format(n="UpdateUser"))
+    assert _drift(repo) == []  # 1 of 3 siblings uses a transaction: not the usual way
+
+
+def test_test_functions_are_neither_targets_nor_siblings(svc):
+    svc.write("tests/test_routes.py", "from svc.routes import list_users\n\n\ndef test_list_users():\n    assert list_users(None) == []\n")
+    svc.commit("a test")
+    assert _drift(svc) == []
+
+
+def test_practices_read_from_a_body():
+    fn = ast.parse("""
+async def f(x, settings):
+    if x is None:
+        raise ValueError("x")
+    try:
+        async with session.begin():
+            await g(settings.TIMEOUT)
+    except (KeyError, store.Missing):
+        logger.warning("no")
+    def inner():
+        os.environ["NOT_MINE"]
+""").body[0]
+    assert isinstance(fn, ast.AsyncFunctionDef)
+    keys = set(practices(fn))
+    assert {
+        "async",
+        "validate-early",
+        "raise:ValueError",
+        "with:session.begin",
+        "config:settings",
+        "catch:KeyError",
+        "catch:Missing",
+        "log:warning",
+        "call:g",
+    } <= keys
+    assert "config:environ" not in keys  # nested functions are their own bodies
