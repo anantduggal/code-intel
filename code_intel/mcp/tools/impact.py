@@ -337,6 +337,43 @@ def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[s
     return members
 
 
+def _callee_rows(adapter: KuzuAdapter | ServingGraph, seeds: list[str]) -> list[Any]:
+    """Every direct call out of *seeds*, in one batch: ``(callee id, name, kind, file, line, confidence)``. Callees
+    outside the repo are left out."""
+    if isinstance(adapter, ServingGraph):
+        return adapter.callees(seeds)
+    return adapter.query(
+        "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) "
+        "WHERE s.id IN $ids AND r.type = 'CALLS' AND t.kind <> 'ExternalModule' "
+        "RETURN t.id, t.name, t.kind, t.file_path, t.start_line, r.confidence",
+        {"ids": seeds},
+    )
+
+
+def callees_by_depth(adapter: KuzuAdapter | ServingGraph, symbol_id: str, max_depth: int) -> list[dict[str, Any]]:
+    """What the symbol calls, and what those call, up to *max_depth* calls away: each callee once, at its nearest
+    depth, with the best confidence of the calls that reach it there. One batch query per depth. As for its direct
+    callees, a class's or file's members seed the first level; callees outside the repo are left out.
+
+    Within a depth, callees are in file and line order (the order a reader walks them)."""
+    seeds = [symbol_id, *_seed_members(adapter, symbol_id)]
+    seen, frontier, found = set(seeds), seeds, []
+    for depth in range(1, max_depth + 1):
+        level: dict[str, dict[str, Any]] = {}
+        for tid, name, kind, file_path, start_line, conf in _callee_rows(adapter, frontier):
+            if tid in seen:
+                continue
+            entry = level.setdefault(tid, {"id": tid, "name": name, "kind": kind, "file_path": file_path,
+                                           "start_line": start_line, "depth": depth, "confidence": 0.0})
+            entry["confidence"] = max(entry["confidence"], 1.0 if conf is None else conf)
+        if not level:
+            break
+        found += sorted(level.values(), key=lambda c: (c["file_path"] or "", c["start_line"] or 0, c["id"]))
+        seen.update(level)
+        frontier = list(level)
+    return found
+
+
 def _batch_callees(adapter: KuzuAdapter | ServingGraph, symbol_id: str, limit: int = _MAX_CALLEES) -> list[dict[str, Any]]:
     """What the symbol (and, for a class or file, its members) calls directly, ranked.
 
@@ -344,15 +381,7 @@ def _batch_callees(adapter: KuzuAdapter | ServingGraph, symbol_id: str, limit: i
     outside the repo and the seed's own members are left out.
     """
     seeds = [symbol_id, *_seed_members(adapter, symbol_id)]
-    if isinstance(adapter, ServingGraph):
-        rows = adapter.callees(seeds)
-    else:
-        rows = adapter.query(
-            "MATCH (s:CodeNode)-[r:CodeRelation]->(t:CodeNode) "
-            "WHERE s.id IN $ids AND r.type = 'CALLS' AND t.kind <> 'ExternalModule' "
-            "RETURN t.id, t.name, t.kind, t.file_path, t.start_line, r.confidence",
-            {"ids": seeds},
-        )
+    rows = _callee_rows(adapter, seeds)
     seed_set = set(seeds)
     best: dict[str, dict[str, Any]] = {}
     for tid, name, kind, file_path, start_line, conf in rows:
