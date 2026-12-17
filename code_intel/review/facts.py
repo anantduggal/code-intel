@@ -169,7 +169,7 @@ def evidence_block(
     entries, the first *code_entries* callers and callees with their code (within *budget* characters), and the
     instruction that makes the model use them. *tools*: the model can open files (an agent), or it has only this
     prompt (one model call), and is then told to judge from the code shown."""
-    shown = sorted(report.facts, key=_tier)[:cap]  # stable: within a tier, the order found (nearest first)
+    shown = [p for p in block_layout(report, code_entries, budget) if p.rank < cap]
     unknown = [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *_unknown(report)]
     if not shown and not unknown:
         return _NOTHING if report.changed else _NO_SYMBOLS
@@ -178,12 +178,31 @@ def evidence_block(
         f"nearest first; PROOF = code-intel proved it):",
         *unknown,
     ]
-    for n, fact in enumerate(shown):
-        code = _code(report.context, fact) if n < code_entries else []
-        spend = sum(len(c) for c in code)
-        lines += [*as_lines([fact]), *(code if spend <= budget else [])]
-        budget -= spend if spend <= budget else 0
+    for placed in shown:
+        lines += [*as_lines([placed.fact]), *placed.code]
     return "\n".join([*lines, "", RULE if tools else RULE_NO_TOOLS])
+
+
+@dataclass(frozen=True)
+class Placed:
+    """Where a fact sits in the evidence block: its rank (0 first; the block shows ranks below its cap) and the code
+    shown with it (none past the code entries or the code budget)."""
+
+    fact: Fact
+    rank: int
+    code: tuple[str, ...] = ()
+
+
+def block_layout(report: Report, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET) -> list[Placed]:
+    """Every fact of *report* in block order, with the code the block shows for it: the one place that decides what
+    the model sees, for the block and for an analysis of what a missed bug needed."""
+    out = []
+    for rank, fact in enumerate(sorted(report.facts, key=_tier)):  # stable: within a tier, the order found
+        code = _code(report.context, fact) if rank < code_entries else []
+        spend = sum(len(c) for c in code)
+        out.append(Placed(fact, rank, tuple(code) if spend <= budget else ()))
+        budget -= spend if spend <= budget else 0
+    return out
 
 
 RULE = (
