@@ -60,6 +60,7 @@ nav:
   - Companion files (companions): companions.md
   - Call paths (trace): trace.md
   - A caller map for an agent (pack): contextpack.md
+  - Plan a fix from an issue (plan): plan.md
   - Span names (span): span.md
   - Why code is the way it is (why): why.md
   - Tests for a symbol (tests_for): tests-for.md

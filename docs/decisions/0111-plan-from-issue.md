@@ -26,10 +26,10 @@ makes the evidence available to any downstream agent.
 
 ## Evidence
 
-The [plan tests](../../code_intel/tests/test_plan.py) use an on-disk graph,
+The [plan tests](https://github.com/anantduggal/code-intel/blob/main/code_intel/tests/test_plan.py) use an on-disk graph,
 search index and Git commits. They check exact lines, a caller shared by two
 candidates, suggested tests, history at the indexed base, error replies and
-agreement between CLI and MCP. The [patch scorer](../../eval/contextpack/plans.py)
+agreement between CLI and MCP. The [patch scorer](https://github.com/anantduggal/code-intel/blob/main/eval/contextpack/plans.py)
 separates the issue from the gold and counts a hunk only once for recall.
 These checks establish behavior. Measuring repair success needs an agent
 comparison and independently executed gold tests.
