@@ -138,8 +138,9 @@ def matching_nodes(adapter: KuzuAdapter, match: str, params: dict[str, Any], ali
 
 
 def _rank(info: NodeInfo) -> tuple[Any, ...]:
-    kind = _KIND_RANK[NodeKind.METHOD.value] + 0.5 if is_nested_def(info.id, info.kind) else _KIND_RANK.get(
-        info.kind, len(_KIND_RANK))
+    kind = _KIND_RANK.get(info.kind, len(_KIND_RANK))
+    if is_nested_def(info.id, info.kind):  # after methods and after its own kind at module level (Class ranks 2)
+        kind = max(kind, _KIND_RANK[NodeKind.METHOD.value]) + 0.5
     return (info.is_test, kind, len(info.file_path), info.file_path, info.start_line or 0)
 
 

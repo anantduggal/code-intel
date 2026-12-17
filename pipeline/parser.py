@@ -188,7 +188,7 @@ def _extract_symbols(
             func_node = _build_function_node(actual, source, file_path, module_path, decorators, is_test)
             nodes.append(func_node)
             edges.append(Edge(source_id=file_node_id, target_id=func_node.id, type=EdgeType.DEFINES))
-            _add_nested_functions(actual, func_node, source, file_path, module_path, is_test, nodes, edges)
+            _add_nested_symbols(actual, func_node, source, file_path, module_path, is_test, nodes, edges)
 
         elif actual.type == "class_definition":
             cls_node, methods, method_edges = _build_class_node(actual, source, file_path, module_path, decorators, is_test)
@@ -239,18 +239,20 @@ def _module_scope_statements(root: Any) -> list[tuple[Any, bool]]:
     return out
 
 
-def _add_nested_functions(
+def _add_nested_symbols(
     func_ts: Any, owner: Node, source: bytes, file_path: str, module_path: str, is_test: bool,
     nodes: list[Node], edges: list[Edge],
 ) -> None:
-    """Defs inside ``func_ts``'s body become Function nodes ``<owner qual>.<name>``, defined by the owner.
+    """Defs inside ``func_ts``'s body become Function nodes ``<owner qual>.<name>``, defined by the owner, and
+    classes Class nodes the same way, with their methods.
 
     Why: their calls used to be credited to the outer def, so impact on a callee named the outer function
     (agent A/B: impact(format_context_for_llm) answered register_synthesize_tool, not its nested tool function;
     the impact-task F1 fell 0.94 -> 0.84 vs grep). 4-8 % of defs are nested (click 39, rich 54, django 354,
     code-intel 80, eval/count_nested.py). ``nested_in`` marks them: they are not module-scope names, so name
     indexes skip them, and the owner's DEFINES edge is what keeps a returned or registered closure alive.
-    Classes inside a def are not extracted (their calls stay with the def).
+    A class's methods used to lose their calls to the def as well (click's test-local ``CustomFormatter`` and
+    rich's ``AsciiConsole(Console)``: 4 of the 12 callers the compiler oracle found and we missed).
     """
     body = func_ts.child_by_field_name("body")
     stack = list(body.children) if body is not None else []
@@ -264,22 +266,43 @@ def _add_nested_functions(
             if actual is None:
                 continue
         if actual.type == "function_definition":
-            name_node = actual.child_by_field_name("name")
-            if name_node is None:
-                continue
-            owner_qual = owner.id.rsplit(":", 2)[1]
-            inner = _build_function_node(actual, source, file_path, module_path, decorators, is_test)
-            qual = f"{owner_qual}.{inner.name}"
-            inner.id = f"{file_path}:{qual}:{NodeKind.FUNCTION}"
-            inner.qualified_name = _qualified_name(module_path, qual)
-            inner.metadata = {**(inner.metadata or {}), "nested_in": owner.id}
-            nodes.append(inner)
-            edges.append(Edge(source_id=owner.id, target_id=inner.id, type=EdgeType.DEFINES))
-            _add_nested_functions(actual, inner, source, file_path, module_path, is_test, nodes, edges)
-            continue
-        if actual.type in ("class_definition", "lambda"):
-            continue
-        stack.extend(node.children)
+            _add_nested_def(actual, owner, decorators, source, file_path, module_path, is_test, nodes, edges)
+        elif actual.type == "class_definition":
+            _add_nested_class(actual, owner, decorators, source, file_path, module_path, is_test, nodes, edges)
+        elif actual.type != "lambda":
+            stack.extend(node.children)
+
+
+def _add_nested_def(
+    func_ts: Any, owner: Node, decorators: list[str], source: bytes, file_path: str, module_path: str, is_test: bool,
+    nodes: list[Node], edges: list[Edge],
+) -> None:
+    """The Function node ``<owner qual>.<name>`` of a def nested in ``owner``, then the symbols nested in it."""
+    if func_ts.child_by_field_name("name") is None:
+        return
+    inner = _build_function_node(func_ts, source, file_path, module_path, decorators, is_test)
+    qual = f"{owner.id.rsplit(':', 2)[1]}.{inner.name}"
+    inner.id = f"{file_path}:{qual}:{NodeKind.FUNCTION}"
+    inner.qualified_name = _qualified_name(module_path, qual)
+    inner.metadata = {**(inner.metadata or {}), "nested_in": owner.id}
+    nodes.append(inner)
+    edges.append(Edge(source_id=owner.id, target_id=inner.id, type=EdgeType.DEFINES))
+    _add_nested_symbols(func_ts, inner, source, file_path, module_path, is_test, nodes, edges)
+
+
+def _add_nested_class(
+    cls_ts: Any, owner: Node, decorators: list[str], source: bytes, file_path: str, module_path: str, is_test: bool,
+    nodes: list[Node], edges: list[Edge],
+) -> None:
+    """The Class node ``<owner qual>.<name>`` of a class nested in ``owner``, with its methods and their nested
+    symbols, as ``_build_class_node`` builds a module class's."""
+    cls, members, member_edges = _build_class_node(
+        cls_ts, source, file_path, module_path, decorators, is_test, class_prefix=f"{owner.id.rsplit(':', 2)[1]}.",
+    )
+    cls.metadata = {**(cls.metadata or {}), "nested_in": owner.id}
+    nodes.extend((cls, *members))
+    edges.append(Edge(source_id=owner.id, target_id=cls.id, type=EdgeType.DEFINES))
+    edges.extend(member_edges)
 
 
 def _extract_decorators(decorated_node: Any) -> list[str]:
@@ -403,7 +426,7 @@ def _build_class_node(
             if actual.type == "function_definition":
                 method = _build_method_node(actual, source, file_path, module_path, full_cls_name, child_decorators, is_test)
                 owner = _add_method(cls_node_obj, method, child_decorators, methods, method_edges)
-                _add_nested_functions(actual, owner, source, file_path, module_path, is_test, methods, method_edges)
+                _add_nested_symbols(actual, owner, source, file_path, module_path, is_test, methods, method_edges)
 
             elif actual.type == "class_definition":
                 nested_cls, nested_methods, nested_edges = _build_class_node(

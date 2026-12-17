@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
@@ -64,7 +64,7 @@ class RawCall:
     receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
     file_defs: frozenset[str] = frozenset()  # Non-method def/class names anywhere in the file, never imported there
     scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
-    local_defs: dict[str, str] | None = None  # Nested defs visible from the caller (own and enclosing): name -> node
+    local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
 
 
 # ---------------------------------------------------------------------------
@@ -524,9 +524,7 @@ def _extract_from_children(
             if actual.child_by_field_name("body") is not None:
                 own_qual = caller_id.rsplit(":", 2)[1] if caller_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}")) else None
                 _trace_def_scope(
-                    actual, out, caller_id, own_qual, file_path, enclosing_class_id, graph,
-                    outer_hints=module_hints or {}, outer_names=frozenset(), outer_imports=frozenset(),
-                    outer_aliases={}, outer_defs={},
+                    actual, out, caller_id, own_qual, file_path, enclosing_class_id, graph, _Closure(module_hints or {}),
                 )
 
             # Decorators run when the ``def`` executes: the enclosing class body or module calls them
@@ -570,6 +568,19 @@ def _extract_from_children(
             )
 
 
+@dataclass(frozen=True)
+class _Closure:
+    """What a scope sees of the defs around it, as a closure does: their local names (a bare call to one is never
+    a module symbol) and import bindings, their receiver hints (a class defined there as ``local_class``) unless
+    rebound, their local aliases, and their nested defs and classes, callable by bare name."""
+
+    hints: dict[str, tuple[str, str]]
+    names: frozenset[str] = frozenset()
+    imports: frozenset[str] = frozenset()
+    aliases: dict[str, Any] = field(default_factory=dict)
+    defs: dict[str, str] = field(default_factory=dict)
+
+
 def _trace_def_scope(
     func_ts: Any,
     out: list[RawCall],
@@ -578,63 +589,116 @@ def _trace_def_scope(
     file_path: str,
     enclosing_class_id: str | None,
     graph: KnowledgeGraph,
-    outer_hints: dict[str, tuple[str, str]],
-    outer_names: frozenset[str],
-    outer_imports: frozenset[str],
-    outer_aliases: dict[str, Any],
-    outer_defs: dict[str, str],
+    outer: _Closure,
 ) -> None:
-    """Extract the calls of one def's body, crediting them to ``caller_id``; each nested def is its own scope.
+    """Extract the calls of one def's body, crediting them to ``caller_id``; each nested def is its own scope, and
+    each nested class (``_trace_class_scope``) too.
 
-    A nested def sees the enclosing scopes the way a closure does: their local names stay local (a bare call to
-    an outer local is never a module symbol), their receiver hints apply unless rebound, and their nested defs
-    are callable by bare name (``local_defs``). Its decorators and default values run when the ``def`` executes,
-    so they belong to the enclosing scope. A def the parser did not extract (a class inside a def) keeps its
-    calls in the enclosing def, as before.
+    A nested scope sees this one the way a closure does (``_Closure``). A nested def's or class's decorators, a
+    def's default values and a class's bases run when the ``def`` executes, so they belong to this scope. A def
+    the parser did not extract is still its own scope, its calls credited here; a class it did not extract keeps
+    all its calls here.
     """
     body = func_ts.child_by_field_name("body")
     local_names, local_imports = _collect_local_bindings(func_ts)
-    aliases = {k: v for k, v in outer_aliases.items() if k not in local_names}
+    aliases = {k: v for k, v in outer.aliases.items() if k not in local_names}
     aliases.update(_collect_local_aliases(body))
     nested: list[tuple[Any, list[Any]]] = []
     comps: list[tuple[Any, int, int]] = []
     start = len(out)
     _walk_scope_calls(body, out, caller_id, file_path, enclosing_class_id, aliases, nested, comps)
-    inner_ids: dict[str, str] = {}
-    for fn, decorators in nested:
-        for dec in decorators:
-            _extract_decorator_calls(dec, out, caller_id, file_path, None)
-        inner_params = fn.child_by_field_name("parameters")
-        if inner_params is not None:
-            _walk_for_calls(inner_params, out, caller_id, file_path, enclosing_class_id, aliases)
-        name = fn.child_by_field_name("name")
-        if caller_qual is not None and name is not None:
-            nid = f"{file_path}:{caller_qual}.{name.text.decode('utf-8', errors='replace')}:{NodeKind.FUNCTION}"
-            if graph.get_node(nid) is not None:
-                inner_ids[name.text.decode("utf-8", errors="replace")] = nid
-    end = len(out)
-
-    names = outer_names | local_names
-    imports = (outer_imports - local_names) | local_imports
-    defs = {k: v for k, v in outer_defs.items() if k not in local_names}
-    defs.update(inner_ids)
-    scope = {k: v for k, v in outer_hints.items() if k not in local_names}
-    scope.update(_collect_receiver_hints(func_ts, outer=outer_hints))
-    for raw in out[start:end]:
-        raw.local_names, raw.local_imports = names, imports
-        raw.scope_hints = scope
-        raw.local_defs = defs or None
-        if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
-            raw.receiver_hint = scope.get(raw.receiver)
+    placed: list[tuple[Any, str | None]] = []
+    for defn, decorators in nested:
+        _walk_nested_header(defn, decorators, out, caller_id, file_path, enclosing_class_id, aliases)
+        placed.append((defn, _nested_node(defn, caller_qual, file_path, graph)))
+        if placed[-1][1] is None and defn.type == "class_definition":
+            _walk_for_calls(defn.child_by_field_name("body"), out, caller_id, file_path, enclosing_class_id, aliases)
+    inner_ids = {nid.rsplit(":", 2)[1].rsplit(".", 1)[1]: nid for _, nid in placed if nid is not None}
+    scope = {k: v for k, v in outer.hints.items() if k not in local_names}
+    scope.update(_collect_receiver_hints(func_ts, outer=outer.hints))
+    scope.update({name: ("local_class", nid) for name, nid in inner_ids.items() if nid.endswith(f":{NodeKind.CLASS}")})
+    closure = _Closure(
+        scope, outer.names | local_names, (outer.imports - local_names) | local_imports, aliases,
+        {**{k: v for k, v in outer.defs.items() if k not in local_names}, **inner_ids},
+    )
+    _apply_closure(out[start:], closure)
     _type_comprehension_calls(comps, out)
 
-    for fn, _ in nested:
-        name = fn.child_by_field_name("name")
-        inner = inner_ids.get(name.text.decode("utf-8", errors="replace")) if name is not None else None
-        _trace_def_scope(
-            fn, out, inner or caller_id, inner.rsplit(":", 2)[1] if inner else None, file_path, enclosing_class_id,
-            graph, outer_hints=scope, outer_names=names, outer_imports=imports, outer_aliases=aliases, outer_defs=defs,
-        )
+    for defn, nid in placed:
+        _trace_nested(defn, nid, out, caller_id, file_path, enclosing_class_id, graph, closure)
+
+
+def _trace_class_scope(
+    cls_ts: Any, out: list[RawCall], cls_id: str, file_path: str, graph: KnowledgeGraph, closure: _Closure,
+) -> None:
+    """Extract the calls of a class defined in a def. Its body's statements, its members' decorators and default
+    values are the class's calls, as a module-level class body's are; each method is its own scope with the class
+    as ``self``. All of them see the def's names through ``closure``: Python gives a method no view of its class
+    body's names.
+    """
+    start = len(out)
+    members: list[tuple[Any, list[Any]]] = []
+    body = cls_ts.child_by_field_name("body")
+    for child in body.children if body is not None else ():
+        if not _collect_nested_def(child, members):
+            _walk_for_calls(child, out, cls_id, file_path, None, closure.aliases)
+    for defn, decorators in members:
+        _walk_nested_header(defn, decorators, out, cls_id, file_path, None, closure.aliases)
+    _apply_closure(out[start:], closure)
+    qual = cls_id.rsplit(":", 2)[1]
+    for defn, _ in members:
+        nid = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
+        _trace_nested(defn, nid, out, cls_id, file_path, cls_id, graph, closure)
+
+
+def _trace_nested(
+    defn: Any, nid: str | None, out: list[RawCall], owner_id: str, file_path: str, enclosing_class_id: str | None,
+    graph: KnowledgeGraph, closure: _Closure,
+) -> None:
+    """Trace a def or class nested in ``owner_id``'s scope: a def as its own scope, credited to its node ``nid`` or,
+    when the parser did not extract it, to the owner; a class only when it has a node (else the owner walked it)."""
+    if defn.type == "class_definition":
+        if nid is not None:
+            _trace_class_scope(defn, out, nid, file_path, graph, closure)
+        return
+    own_qual = nid.rsplit(":", 2)[1] if nid else None
+    _trace_def_scope(defn, out, nid or owner_id, own_qual, file_path, enclosing_class_id, graph, closure)
+
+
+def _nested_node(
+    defn: Any, owner_qual: str | None, file_path: str, graph: KnowledgeGraph, def_kind: str = NodeKind.FUNCTION,
+) -> str | None:
+    """The node of the def (a ``def_kind``) or class defined in ``owner_qual``; None when the parser did not
+    extract it."""
+    name = defn.child_by_field_name("name")
+    if owner_qual is None or name is None:
+        return None
+    kind = NodeKind.CLASS if defn.type == "class_definition" else def_kind
+    nid = f"{file_path}:{owner_qual}.{name.text.decode('utf-8', errors='replace')}:{kind}"
+    return nid if graph.get_node(nid) is not None else None
+
+
+def _walk_nested_header(
+    defn: Any, decorators: list[Any], out: list[RawCall], caller_id: str, file_path: str,
+    enclosing_class_id: str | None, aliases: dict[str, Any],
+) -> None:
+    """A nested def's or class's decorators, a def's default values and a class's bases run when the enclosing
+    scope reaches the statement: they are its calls."""
+    for dec in decorators:
+        _extract_decorator_calls(dec, out, caller_id, file_path, None)
+    head = defn.child_by_field_name("parameters" if defn.type == "function_definition" else "superclasses")
+    if head is not None:
+        _walk_for_calls(head, out, caller_id, file_path, enclosing_class_id, aliases)
+
+
+def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
+    """Give each call of a scope what the scope sees: its names, import bindings, receiver hints and nested defs."""
+    for raw in raws:
+        raw.local_names, raw.local_imports = closure.names, closure.imports
+        raw.scope_hints = closure.hints
+        raw.local_defs = closure.defs or None
+        if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
+            raw.receiver_hint = closure.hints.get(raw.receiver)
 
 
 def _walk_scope_calls(
@@ -647,13 +711,9 @@ def _walk_scope_calls(
     nested: list[tuple[Any, list[Any]]],
     comps: list[tuple[Any, int, int]],
 ) -> None:
-    """Like ``_walk_for_calls``, but a nested ``def`` is collected into ``nested`` instead of walked; a class
-    inside a def is walked whole (its methods are not extracted, so their calls stay with the def). Each
-    comprehension is listed in ``comps`` with the span of ``out`` its calls take, outer ones first."""
+    """Like ``_walk_for_calls``, but a nested ``def`` or ``class`` is collected into ``nested`` instead of walked.
+    Each comprehension is listed in ``comps`` with the span of ``out`` its calls take, outer ones first."""
     if _collect_nested_def(node, nested):
-        return
-    if node.type in ("class_definition", "decorated_definition"):
-        _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases)
         return
     if node.type == "call":
         _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases, descend=False)
@@ -667,9 +727,10 @@ def _walk_scope_calls(
 
 
 def _collect_nested_def(node: Any, nested: list[tuple[Any, list[Any]]]) -> bool:
-    """A nested ``def`` (decorated or not) goes into ``nested`` with its decorators, to be traced as its own scope."""
+    """A nested ``def`` or ``class`` (decorated or not) goes into ``nested`` with its decorators, to be traced as its
+    own scope."""
     inner = node.child_by_field_name("definition") if node.type == "decorated_definition" else node
-    if inner is None or inner.type != "function_definition":
+    if inner is None or inner.type not in ("function_definition", "class_definition"):
         return False
     nested.append((inner, [c for c in node.children if c.type == "decorator"] if inner is not node else []))
     return True
@@ -1560,17 +1621,31 @@ class _ClassResolver:
         """The class object itself (``_Cart = Cart``)."""
         return self.class_ref(hint[1], file_path)
 
+    def _local_class_rule(self, hint: tuple[str, str], *_: Any) -> str | None:
+        """A class defined in an enclosing def (``local_class`` <node id>): its name is no module symbol."""
+        return hint[1]
+
     def _call_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
-        """``T(...)`` / ``a.f(...)``: the class constructed, else the callee's return type; ``f(...)`` of a name
-        declared ``f: Callable[..., T]`` here: T."""
+        """``T(...)`` / ``a.f(...)``: the class constructed, else the callee's return type; ``f(...)`` of a name this
+        scope declares: ``_declared_call``."""
         declared = scope.get(hint[1]) if scope and hint[0] == "constructor" else None
-        if declared is not None and declared[0] == "annotation" and (ret := _callable_return(declared[1])):
-            return self.class_ref(ret, file_path)
+        if (made := self._declared_call(declared, file_path)) is not None:
+            return made
         cls_id, fn, owner = self._callee(hint[0], hint[1], file_path, ctx_class, scope, depth)
         return cls_id if cls_id is not None else self._returns(fn, owner)
+
+    def _declared_call(self, declared: tuple[str, str] | None, file_path: str) -> str | None:
+        """What calling a name with this scope hint makes: the class C defined in an enclosing def (``local_class``:
+        its name is no module symbol); the T of a name declared ``f: Callable[..., T]``."""
+        if declared is None:
+            return None
+        if declared[0] == "local_class":
+            return declared[1]
+        ret = _callable_return(declared[1]) if declared[0] == "annotation" else None
+        return self.class_ref(ret, file_path) if ret else None
 
     def _chain_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -1887,6 +1962,7 @@ class _ClassResolver:
     _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
         "annotation": _annotation_rule,
         "classref": _classref_rule,
+        "local_class": _local_class_rule,
         "constructor": _call_rule,
         "call_attr": _call_rule,
         **dict.fromkeys(_CHAIN_HOWS, _chain_rule),

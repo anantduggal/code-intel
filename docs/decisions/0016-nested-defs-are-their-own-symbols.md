@@ -45,7 +45,8 @@ How common nested defs are, in non-test code, by a tree-sitter count:
   - Impact and its precomputed hubs follow `DEFINES` from a Function or Method to a Function as a dependent edge, at
     weight 0.9.
   - `trace` steps from the owner to the nested def at the same 0.9.
-- **Not yet extracted:** a class defined inside a def. Its calls stay with the def.
+- **Not yet extracted:** a class defined inside a def. Its calls stay with the def. Since
+  [0019](0019-classes-in-defs-are-their-own-symbols.md) such a class is its own symbol too.
 - **Rebuild trigger.** `pipeline.GRAPH_FORMAT` goes to 2. It is part of the build's inputs digest, so a no-op
   `build --incremental` never keeps a graph of the old shape.
 
