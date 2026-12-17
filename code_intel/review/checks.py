@@ -20,6 +20,7 @@ from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
+from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
 from code_intel.review.signatures import (
@@ -112,6 +113,7 @@ class Index:
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     siblings: SiblingIndex | None = None
     walked: set[str] = field(default_factory=set)
+    frameworks: frozenset[str] = frozenset()
     _hub_min: int | None = None
     _calls_ast: dict[str, object] = field(default_factory=dict)
     _fan_in: dict[str, int] = field(default_factory=dict)
@@ -122,15 +124,22 @@ class Index:
     @classmethod
     def of(cls, snap: Snapshot) -> Index:
         ix = cls(snap)
+        imported: set[str] = set()
         for n in snap.graph.iter_nodes():
             ix.nodes[n.id] = n
             if n.kind == NodeKind.FILE:
                 ix.walked.add(n.file_path)
-            if n.kind in SYMBOL_KINDS:
+            elif n.kind == NodeKind.EXTERNAL_MODULE:
+                imported.add(n.name.partition("/")[0].partition(".")[0])
+            elif n.kind in SYMBOL_KINDS:
                 ix.symbols[n.id] = n
                 ix.by_file[n.file_path].append(n)
                 ix.by_qual[(qual_of(n.id), str(n.kind))].append(n)
                 ix.by_name[n.name].append(n)
+        # A framework may also import itself. Only consumers need its checks.
+        imported.intersection_update(pack.library for pack in RULE_PACKS)
+        if imported:
+            ix.frameworks = frozenset(imported.difference(own_names(ix.walked)))
         for e in snap.graph.iter_edges():
             if e.type in REF_EDGES:
                 ix.incoming[e.target_id].append(e)

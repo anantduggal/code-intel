@@ -14,9 +14,8 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from code_intel.constants import NodeKind
 from code_intel.review.checks import Context, is_test_path
-from code_intel.review.contracts import dotted, file_imports, own_packages, resolve
+from code_intel.review.contracts import dotted, file_imports, resolve
 from code_intel.review.libraries import RULE_PACKS, RulePack
 from code_intel.review.model import Evidence, Finding
 
@@ -64,13 +63,7 @@ def check_framework_rules(ctx: Context) -> list[Finding]:
 
 def enabled_packs(ctx: Context) -> list[RulePack]:
     """The packs whose framework the repository imports and is not."""
-    imported = {_root(n.name) for n in ctx.hix.nodes.values() if n.kind == NodeKind.EXTERNAL_MODULE}
-    own = own_packages(ctx)
-    return [p for p in RULE_PACKS if p.library in imported and p.library not in own]
-
-
-def _root(module: str) -> str:
-    return module.split("/", 1)[0].split(".", 1)[0]
+    return [p for p in RULE_PACKS if p.library in ctx.hix.frameworks]
 
 
 def _changed_files(ctx: Context) -> Iterator[_File]:
