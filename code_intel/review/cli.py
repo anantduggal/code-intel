@@ -286,7 +286,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         with tempfile.TemporaryDirectory(prefix="code-intel-review-head-") as head, contextlib.ExitStack() as stack:
             tools = None
             if graph_tools and report.context is not None:
-                tools = stack.enter_context(GraphTools(report.context.hix, repo, report.base_sha))
+                tools = stack.enter_context(GraphTools(report, repo))
             if backend == "claude-agent":
                 name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head)))
             elif backend == "codex":

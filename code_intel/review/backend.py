@@ -279,7 +279,7 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
     written outside *tree*, so the model never sees it.
 
     With *graph_tools* (``--graph-tools``), each call is a draw with code-intel's graph as its one MCP server, and
-    :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so. A draw whose server came up but was never called is
+    :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so, whatever the prompt. A draw whose server came up but was never called is
     asked once more (:data:`~code_intel.review.graph_tools.REPROMPT`), and every draw's calls are recorded."""
 
     def run(prompt: str, model: str, mcp: list[str] | None) -> str:
@@ -307,7 +307,7 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
             return run(prompt, model, None)
         from code_intel.review.graph_tools import GRAPH_NOTE, REPROMPT
 
-        prompt += GRAPH_NOTE if note else ""
+        prompt += GRAPH_NOTE  # also with a prompt of the user's own: the model is always told the tools are there
         draw = graph_tools.next_draw()
         text = run(prompt, model, graph_tools.overrides(draw))
         reprompted = graph_tools.needs_reprompt(draw)
