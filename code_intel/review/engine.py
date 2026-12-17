@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
-from code_intel.qa.history import check_undoes_recent_fix
+from code_intel.qa.history import attach_fix_tests, check_undoes_recent_fix, recent_fix_findings
 from code_intel.review.checks import (
     ALL_CHECKS,
     Context,
@@ -38,14 +39,13 @@ from code_intel.review.snapshot import (
 )
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
+HISTORY_CHECKS = (check_undoes_recent_fix, check_readds_fixed_code)
 DEFAULT_CHECKS = (
     *ALL_CHECKS,
     check_contracts,
     check_field_contracts,
     check_exception_flow,
-    # Both history checks require git repositories behind the snapshots.
-    check_undoes_recent_fix,
-    check_readds_fixed_code,
+    *HISTORY_CHECKS,
     check_config_keys,  # Also reads config files and documentation in the head tree.
 )
 
@@ -160,12 +160,8 @@ def review_snapshots(
     t = time.perf_counter()
     ctx = build_context(bsnap, hsnap, diff)
     report.context = ctx
-    if checks is DEFAULT_CHECKS and checks[-1] is check_undoes_recent_fix and bsnap.repo is not None:
-        # Git history reads can block. Keep graph-index caches on the calling thread.
-        graph, history = together(lambda: run_checks(ctx, checks[:-1]), lambda: check_undoes_recent_fix(ctx))
-        report.findings = _merge(graph + history)
-    else:
-        report.findings = _merge(run_checks(ctx, checks))
+    findings = _default_findings(ctx) if checks is DEFAULT_CHECKS and bsnap.repo is not None else run_checks(ctx, checks)
+    report.findings = _merge(findings)
     report.changed = changed_symbols(ctx)
     selected = _tests_to_run(ctx, report.changed)
     report.tests_to_run = selected[:40]
@@ -180,6 +176,24 @@ def review_snapshots(
         report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
                             "indexed language")
     return report
+
+
+def _default_findings(ctx: Context) -> list[Finding]:
+    """Overlap git reads with independent checks. Reassemble by rule order before deduplication."""
+    # The history worker reads the base through its own line cache. Graph indexes remain shared.
+    reader = replace(ctx, base=replace(ctx.base, _lines=ctx.base._lines.copy()))
+
+    def history() -> dict[int, list[Finding]]:
+        return {i: recent_fix_findings(reader) if check is check_undoes_recent_fix else check(reader)
+                for i, check in enumerate(DEFAULT_CHECKS) if check in HISTORY_CHECKS}
+
+    def local() -> dict[int, list[Finding]]:
+        return {i: check(ctx) for i, check in enumerate(DEFAULT_CHECKS) if check not in HISTORY_CHECKS}
+
+    findings, past = together(local, history)
+    findings.update(past)
+    attach_fix_tests(ctx, findings[DEFAULT_CHECKS.index(check_undoes_recent_fix)])
+    return [finding for i in range(len(DEFAULT_CHECKS)) for finding in findings[i]]
 
 
 def _tests_to_run(ctx: Context, changed: list[ChangedSymbol]) -> list[str]:
