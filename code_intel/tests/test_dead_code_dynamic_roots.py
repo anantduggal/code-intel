@@ -254,6 +254,48 @@ def test_a_computed_getattr_on_self_assigned_and_then_called_reaches_the_class_f
     assert _status(graph, "shop/views.py:Other.I:Method") == "dead"
 
 
+NESTED = """\
+class ScreenshotCase:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        for case in ("dark", "light"):
+            def test(self, _case=case):
+                return getattr(self, _case)()
+
+            setattr(cls, "test_" + case, test)
+
+    def dark(self):
+        return 1
+
+
+class HomePage(ScreenshotCase):
+    pass
+
+
+class Report:
+    def render(self):
+        return 2
+
+    def _stale(self):
+        return 3
+
+
+def run():
+    return HomePage(), Report().render()
+"""
+
+
+def test_a_computed_getattr_on_self_in_a_nested_def_reaches_only_its_class_family(tmp_path: Path) -> None:
+    # Django's SeleniumTestCase.__init_subclass__ defines `def test(self, ...)` that calls getattr(self, case)().
+    # Since nested defs are their own nodes, the read sat in a function with no class, which reached every method of
+    # every class: one such test helper kept each would-be-dead method of Django alive. Its class is the class of
+    # the method the def sits in
+    graph = build_python_graph(tmp_path, {"shop/shots.py": NESTED, "main.py": "from shop.shots import run\nrun()\n"})
+    assert _status(graph, "shop/shots.py:ScreenshotCase.dark:Method") == "alive"
+    assert "computed getattr on self" in _reason(graph, "shop/shots.py:ScreenshotCase.dark:Method")
+    assert _status(graph, "shop/shots.py:Report._stale:Method") == "dead"
+
+
 def test_setattr_with_a_prefix_keeps_nothing_alive(tmp_path: Path) -> None:
     # setattr(cls, "get_%s_display" % name, ...) creates attributes; it reads no existing method
     source = (
