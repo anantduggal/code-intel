@@ -437,6 +437,27 @@ def test_one_selector_answers_every_target_as_select_tests_does(shop_both) -> No
                 assert _key(selector.select([t])) == _key(fresh), (t.id, roots)
 
 
+def test_a_selector_normalizes_each_test_name_once_across_targets(shop_both, monkeypatch) -> None:
+    from code_intel.advanced import tests_for
+
+    _, mem, graph, _ = shop_both
+    targets = {t.qualified: t for t in _shop_targets(mem, graph) if t.kind == "Function"}
+    snake = tests_for._snake
+    calls = []
+
+    def counted(name: str) -> str:
+        if name == "test_price_of_rounding":
+            calls.append(name)
+        return snake(name)
+
+    monkeypatch.setattr(tests_for, "_snake", counted)
+    selector = Selector(mem)
+    selector.select([targets["write_log"]])
+    hits = selector.select([targets["price_of"]])
+    assert any(h.node.name == "test_price_of_rounding" and h.reason == "name" for h in hits)
+    assert len(calls) == 1
+
+
 def test_a_selector_reads_each_file_once_for_all_its_targets(shop_both) -> None:
     _, mem, graph, repo = shop_both
     targets = _shop_targets(mem, graph)
