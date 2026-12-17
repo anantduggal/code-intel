@@ -756,3 +756,29 @@ def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after
     assert [(i["path"], i["line"]) for i in data["issues"]] == [("shop/api.py", 5)]
     assert data["issues"][0]["what"].startswith("checkout adds 1 to None. total() can return None")
     assert data["stats"]["model_prompt"]["sha256"] == hashlib.sha256(sent.encode()).hexdigest()
+
+
+def test_a_prompt_file_keeps_the_code_the_diff_does_not_show(shop, monkeypatch, tmp_path):
+    from code_intel.review.llm import fill_template
+
+    assert fill_template("T {reach}", diff="", evidence="EV", base="", head="", reach="R") == "T R\n\nEV\n"
+    assert fill_template("T", diff="", evidence="EV", base="", head="", reach="R") == "T\n\nEV\n\nR\n"  # evidence, then reach
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Review this change.\n{diff}")
+    code, _, err = run(shop, "--backend", "codex", "--checker", "none", "--draws", "1", "--prompt-file", str(prompt_file))
+    assert code == 0, err
+    sent = calls[-1]["prompt"]
+    evidence, reach = sent.index("CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE"), sent.index("Code outside the diff, nearest first")
+    assert evidence < reach and "return total(items) + 1" in sent[reach:]  # the caller one hop up, with its code
+
+
+def test_every_report_keeps_the_models_claims_before_grounding_with_what_grounding_did(shop, model):
+    far = {"path": "shop/api.py", "line": 1, "symbol": "", "what": "The import of total is unused.", "evidence": [], "fix": ""}
+    model["issues"] = [CALLER, far]
+    data = json.loads(run(shop, "--format", "json", "--draws", "1")[1])
+    pre = data["stats"]["pre_gate_issues"]
+    assert [(p["path"], p["line"], p["what"]) for p in pre] == [("shop/api.py", 5, CALLER["what"]), ("shop/api.py", 1, far["what"])]
+    assert pre[0]["gate"] == "kept" and pre[1]["gate"].startswith("not grounded: line 1 of shop/api.py is not in the change")
+    assert [i["line"] for i in data["issues"]] == [5]  # the review keeps only what grounding placed

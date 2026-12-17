@@ -429,15 +429,17 @@ def _issue_row(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fill_template(template: str, *, diff: str, evidence: str, base: str, head: str, description: str = "") -> str:
-    """A prompt of the user's own (``--prompt-file``): its ``{diff}``, ``{evidence}``, ``{base}``, ``{head}`` and
-    ``{description}`` filled in, and nothing else touched (JSON braces stay). Without ``{evidence}``, code-intel's
-    evidence block follows the text."""
-    values = {"diff": diff, "evidence": evidence, "base": base, "head": head, "description": description}
+def fill_template(template: str, *, diff: str, evidence: str, base: str, head: str, description: str = "", reach: str = "") -> str:
+    """A prompt of the user's own (``--prompt-file``): its ``{diff}``, ``{evidence}``, ``{reach}``, ``{base}``,
+    ``{head}`` and ``{description}`` filled in, and nothing else touched (JSON braces stay). Without ``{evidence}``,
+    code-intel's evidence block follows the text, and without ``{reach}``, the code the diff does not show (callers one
+    hop up, callees two down) follows that."""
+    values = {"diff": diff, "evidence": evidence, "reach": reach, "base": base, "head": head, "description": description}
     out = template
     for name, value in values.items():
         out = out.replace("{" + name + "}", value)
-    return out if "{evidence}" in template or not evidence else f"{out.rstrip()}\n\n{evidence}\n"
+    tail = [text for name, text in (("evidence", evidence), ("reach", reach)) if text and "{" + name + "}" not in template]
+    return "\n\n".join([out.rstrip(), *tail]) + "\n" if tail else out
 
 
 def issues_pass(
@@ -477,7 +479,15 @@ def issues_pass(
         from code_intel.review.facts import evidence_block
 
         evidence = evidence_block(report, tools=True) if facts else ""
-        prompt = fill_template(template, diff=diff, evidence=evidence, base=report.base_sha, head=report.head_sha, description=description)
+        prompt = fill_template(
+            template,
+            diff=diff,
+            evidence=evidence,
+            base=report.base_sha,
+            head=report.head_sha,
+            description=description,
+            reach=reach if facts else "",
+        )
     else:
         prompt = build_prompt(
             diff,
