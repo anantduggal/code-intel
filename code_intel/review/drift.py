@@ -13,7 +13,9 @@ class or module) is the repository's code, not the change's, so it is not checke
 
 It then reads the PRACTICES of each sibling from its body (what it catches and raises, how it logs, which context
 managers it enters, whether it validates its input early, where it reads configuration, whether it is async, which
-functions it calls) and keeps the practices most siblings share. A design note says where the change departs from them:
+functions it calls) and keeps the practices most siblings share. Whether a function is async is set by its caller, so
+only siblings that share the caller (an interface method, a registration decorator) count for that one. A design note
+says where the change departs from them:
 a new function lacks the usual practice, or a modified function dropped it. Every note cites at least two sibling
 sites. Nothing is hand-written: the usual way is mined from the repository under review, and the thresholds are
 shares of the siblings found.
@@ -88,6 +90,7 @@ class Sibling:
     node: Node
     score: float
     why: list[str]
+    shares_caller: bool = False  # the same interface method or registration decorator: the same code calls both
 
 
 # --- reading practices from a body ------------------------------------------------------------------------------
@@ -350,18 +353,18 @@ class Profile:
         return cls(_decorators(n), _rare_callees(ix, n, hub_min), words(n.name)[:1], param_names(n))
 
 
-def pair_reasons(a: Profile, b: Profile, qual: dict[str, str]) -> list[tuple[float, str]]:
-    """(score, reason) for each way function b does the same kind of job as function a."""
+def pair_reasons(a: Profile, b: Profile, qual: dict[str, str]) -> list[tuple[float, str, bool]]:
+    """(score, reason, whether it means a shared caller) for each way function b does the same kind of job as a."""
     out = []
     shared_deco = a.decorators & b.decorators
     if shared_deco:
-        out.append((2.0, f"same decorator `@{sorted(shared_deco)[0]}`"))
+        out.append((2.0, f"same decorator `@{sorted(shared_deco)[0]}`", True))
     shared = a.callees & b.callees
     if len(shared) >= 2:
         names = ", ".join(f"`{qual[s]}`" for s in sorted(shared)[:3])
-        out.append((1.0 + len(shared) / len(a.callees), f"calls the same functions: {names}"))
+        out.append((1.0 + len(shared) / len(a.callees), f"calls the same functions: {names}", False))
     if a.word and b.word == a.word and a.params and len(a.params & b.params) / len(a.params | b.params) >= 0.5:
-        out.append((1.0, f"same leading word `{a.word[0]}` and parameters"))
+        out.append((1.0, f"same leading word `{a.word[0]}` and parameters", False))
     return out
 
 
@@ -386,19 +389,20 @@ def find_siblings(ctx: Context, n: Node, changed: set[str], profiles: dict[str, 
     ix = ctx.hix
     found: dict[str, Sibling] = {}
 
-    def add(m: Node, score: float, why: str) -> None:
+    def add(m: Node, score: float, why: str, caller: bool = False) -> None:
         s = found.setdefault(m.id, Sibling(m, 0.0, []))
         s.score += score
         s.why.append(why)
+        s.shares_caller |= caller
 
     candidates = _candidates(ix, n, changed)
     for m in _interface_siblings(ix, n):
         if m in candidates:
-            add(m, 3.0, f"same method `{m.name}` of a class with a shared base")
+            add(m, 3.0, f"same method `{m.name}` of a class with a shared base", caller=True)
     me, qual = Profile.of(ix, n, ctx.hub_min), {sid: qual_of(sid) for sid in _rare_callees(ix, n, ctx.hub_min)}
     for m in candidates:
-        for score, why in pair_reasons(me, _profile(cache, ix, m, ctx.hub_min), qual):
-            add(m, score, why)
+        for score, why, caller in pair_reasons(me, _profile(cache, ix, m, ctx.hub_min), qual):
+            add(m, score, why, caller)
     for m, cos in neighbours.nearest(ctx.head, n, candidates):
         add(m, 2.0, f"code close to it (embedding cosine {cos:.2f})")
     return sorted(found.values(), key=lambda s: (-s.score, s.node.id))[:MAX_SIBLINGS]
@@ -407,9 +411,13 @@ def find_siblings(ctx: Context, n: Node, changed: set[str], profiles: dict[str, 
 # --- the check ---------------------------------------------------------------------------------------------------
 
 
+CALLER_FAMILIES = frozenset({"async"})  # set by whoever calls the function, not chosen by its body
+
+
 def usual_practices(sibs: list[Sibling], bodies: Bodies) -> tuple[dict[str, list[tuple[Sibling, Practice, int]]], int]:
     """(practice key -> the siblings that show it, with the line, for the practices enough siblings share; how many
-    siblings' bodies were read)."""
+    siblings' bodies were read). A sibling votes on a CALLER_FAMILIES practice only if it shares the function's caller:
+    code that reads alike, or calls the same helpers, may still be called another way."""
     shown: dict[str, list[tuple[Sibling, Practice, int]]] = {}
     read = 0
     for s in sibs:
@@ -418,7 +426,8 @@ def usual_practices(sibs: list[Sibling], bodies: Bodies) -> tuple[dict[str, list
             continue
         read += 1
         for key, (p, line) in practices(fn).items():
-            shown.setdefault(key, []).append((s, p, line))
+            if s.shares_caller or p.family not in CALLER_FAMILIES:
+                shown.setdefault(key, []).append((s, p, line))
     need = max(MIN_SUPPORT, MAJORITY * read)
     return {k: v for k, v in shown.items() if len(v) >= need}, read
 
