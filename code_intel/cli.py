@@ -348,6 +348,9 @@ def _stored_graph_serves(
                   incremental=True, update=False)
     if verbose:
         click.echo(f"  [  0.0s] Revision {revision.rev} was built for this commit and these inputs -- published again")
+        # Like the no-op path above: every --incremental build that did not fall back ends its verbose log with this
+        # line, and scripts read it (the differential replay requires it at every step).
+        click.echo("  [  0.0s] Incremental build complete")
     click.echo(f"Published revision {revision.rev} again; nothing to build")
     return "reuse", revision
 
