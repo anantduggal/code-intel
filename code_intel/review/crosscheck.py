@@ -9,6 +9,10 @@ worth fixing before merge? yes or no, with one proof line quoting the code.
 - no: moved to NOTES with the checker's reason (never dropped from sight).
 - no verdict for it: kept, marked UNVERIFIED, and counted (never a silent no).
 A check that cannot run at all keeps every issue, marked unverified, and the answer says so first.
+
+:func:`recheck` is the same stage for ANY reviewer's findings (``review --verify``): each finding that grounding kept
+goes to the family that did not write it (Codex checks a Claude finding, Claude a Codex one), so a union of two
+families' findings is cleaned by the other family on each side.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from code_intel.review.snapshot import WORKTREE, git
 
@@ -62,15 +66,89 @@ def crosscheck(repo: Path, report: Report, issues: list[Issue], complete: Callab
     """Ask the other family about every candidate; keep the yes, demote the no, mark the unanswered (the module)."""
     if not issues:
         return Checked(by=model)
+    verdicts, error = verdicts_for(repo, report, issues, complete, model, diff)
+    if error:
+        return Checked(kept=list(issues), unverified=len(issues), error=error)
+    out = Checked(by=model)
+    for issue, verdict in zip(issues, verdicts, strict=True):
+        _sort(out, issue, verdict, model)
+    return out
+
+
+def verdicts_for(
+    repo: Path, report: Report, issues: list[Issue], complete: Callable[[str, str], str], model: str, diff: str
+) -> tuple[list[tuple[str, str] | None], str]:
+    """The checker's ``(real, proof)`` for each issue, in order (None: no verdict for it), from one batched call, and
+    the error when the call failed (then every verdict is None)."""
     blocks = "\n\n".join(_candidate(n, i, repo, report) for n, i in enumerate(issues, 1))
     try:
-        verdicts = _verdicts(complete(QUESTION.format(diff=diff[:MAX_DIFF], candidates=blocks), model))
+        got = _verdicts(complete(QUESTION.format(diff=diff[:MAX_DIFF], candidates=blocks), model))
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, keep the candidates unverified
-        return Checked(kept=list(issues), unverified=len(issues), error=f"{type(exc).__name__}: {exc}"[:300])
-    out = Checked(by=model)
-    for n, issue in enumerate(issues, 1):
-        _sort(out, issue, verdicts.get(n), model)
-    return out
+        return [None] * len(issues), f"{type(exc).__name__}: {exc}"[:300]
+    return [got.get(n) for n in range(1, len(issues) + 1)], ""
+
+
+#: Words in a finding's family / reviewer / model / arm field that say which model family wrote it.
+FAMILY_WORDS = (("anthropic", ("anthropic", "claude", "opus", "sonnet", "haiku", "fable")), ("openai", ("openai", "codex", "gpt")))
+_FACT_ID = re.compile(r"\[((?:caller|callee|test|result|fix):[^\]\s]+)\]")
+
+
+def family_of(raw: dict[str, Any]) -> str:
+    """The model family that wrote *raw* ("anthropic", "openai", or "" when its fields do not say)."""
+    said = " ".join(str(raw.get(k) or "") for k in ("family", "reviewer", "model", "arm", "source")).lower()
+    return next((family for family, words in FAMILY_WORDS if any(w in said for w in words)), "")
+
+
+def recheck(
+    result: dict[str, Any],
+    repo: Path,
+    report: Report,
+    diff: str,
+    checker_for: Callable[[str], tuple[Callable[[str, str], str], str] | None],
+) -> dict[str, Any]:
+    """Stage 4 over the findings grounding kept in *result* (:func:`code_intel.review.verify.verify_findings`).
+
+    Each finding goes to ``checker_for(its family)``: ``(complete, model)`` of the other family, or None for no check;
+    a checking model gets its findings in one batch. A no moves the finding to ``dropped`` with the checker's reason; no verdict keeps it, marked
+    unverified. Every finding gets a ``check`` (verdict yes / no / none, by, proof), and kept findings keep their order:
+    a scorer's top five stay the reviewer's own ranking."""
+    rows = result["kept"]
+    plan = {family: checker_for(family) for family in dict.fromkeys(map(family_of, rows))}
+    checks: dict[int, dict[str, str]] = {}
+    for picked in {p[1]: p for p in plan.values() if p is not None}.values():  # one batch per checking model
+        complete, model = picked
+        group = [r for r in rows if (plan[family_of(r)] or ("", ""))[1] == model]
+        verdicts, error = verdicts_for(repo, report, [_as_issue(r, repo) for r in group], complete, model, diff)
+        for r, v in zip(group, verdicts, strict=True):
+            real = v[0] if v and v[0] in ("yes", "no") else "none"
+            checks[id(r)] = {"verdict": real, "by": model, "proof": (v[1] if v else "") or error}
+    for r in rows:
+        r["check"] = checks.get(id(r), {"verdict": "none", "by": "", "proof": "no checker"})
+    kept = [r for r in rows if r["check"]["verdict"] != "no"]
+    rejected = [
+        r | {"verify": r["verify"] | {"kept": False, "reason": f"rejected by {r['check']['by']}: {r['check']['proof']}"}}
+        for r in rows
+        if r["check"]["verdict"] == "no"
+    ]
+    counts = result["counts"] | {
+        "grounded": len(rows),
+        "rejected": len(rejected),
+        "unverified": sum(r["check"]["verdict"] == "none" for r in kept),
+        "kept": len(kept),
+        "dropped": len(result["dropped"]) + len(rejected),
+    }
+    return result | {"kept": kept, "dropped": result["dropped"] + rejected, "counts": counts}
+
+
+def _as_issue(raw: dict[str, Any], repo: Path) -> Issue:
+    """Another reviewer's finding as a candidate: its place and words, and any code-intel fact id it quotes as a
+    citation, so the checker sees the code that fact points at."""
+    from code_intel.review.issues import Cite, Issue
+    from code_intel.review.verify import claim_of
+
+    c = claim_of(raw, repo)
+    cites = [Cite("cited", "", c.path, c.line, "", f"[{fact}]") for fact in _FACT_ID.findall(c.text)]
+    return Issue("minor", c.path, c.line, c.text, cites, "", c.symbol)
 
 
 def _sort(out: Checked, issue: Issue, verdict: tuple[str, str] | None, model: str) -> None:

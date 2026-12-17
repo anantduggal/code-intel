@@ -98,6 +98,30 @@ Choosing the model:
 `--plain` is the control for an evaluation: the same model, prompt and answer with no code-intel. It has no graph and
 no facts, its only grounding is "is it on the diff", and what depends on the change comes from `git grep`.
 
+## Checking another reviewer's findings (`--verify`)
+
+`code-intel review BASE...HEAD --verify findings.json` reads any reviewer's JSON: a list, or the list under a key
+such as `findings`, `issues` or `comments`. It runs the same last two stages on those findings, instead of reviewing:
+
+1. **Grounding.** A finding the graph contradicts is dropped, with the reason.
+2. **The other family's check.** Each finding grounding kept goes to the model family that did NOT write it:
+   - Codex checks a Claude finding, and Claude (`--model`) checks a Codex or GPT one;
+   - the family is read from the finding's `family`, `reviewer`, `model` or `arm` field;
+   - a finding that names no family is checked by Codex.
+
+   Each checking model gets its findings in one call, with:
+   - the code around each finding's place at the base and the head;
+   - the code behind any code-intel fact id the finding quotes (`[caller:path:line]`);
+   - the diff.
+
+   A no drops the finding, with the checker's reason. No verdict keeps it, marked unverified. Kept findings keep the
+   reviewer's order.
+
+`--checker codex` or `--checker claude` sends every finding to that model. `--checker none` or `--no-model` stops
+after grounding. The JSON lists `kept` and `dropped`, each finding whole with its `verify` reason and its `check`
+(`verdict`, `by`, `proof`). Its `counts` cover each stage: findings, grounded, rejected, unverified, kept, dropped. A
+union of two families' findings can be passed as one file, and each side is then checked by the other family.
+
 ## Rules
 
 | Rule | Catches | Graph facts used |
