@@ -543,12 +543,20 @@ class _Tracer:
         caller = _Caller(node, definition, f, self.members, self.resolver.resolve)
         initializers = [c for c in definition.named_children if c.type == "field_initializer_list"]
         for call in (c for part in (*initializers, body) for c in _calls(part)):
-            target, rule, name = self.resolver.resolve(call, caller)
             line = call.start_point[0] + 1
-            self.linker.link(node.id, target, rule, f.path, line, name, self._expanded(target, caller))
-            if target is not None and _dispatches(call):
-                for override in self.overrides.of(target.id):
-                    self.linker.dispatch(node.id, override, line, target.id)
+            if node.end_line and line > node.end_line:
+                # the grammar read the body on past its real end (cfamily_emit's _recover_overrun); a C++ call is
+                # resolved in its caller's scope, so one written in a later definition is left out, not moved
+                self.linker.stats["past_its_function"] += 1
+            else:
+                self._link(node, caller, call, f.path, line)
+
+    def _link(self, node: Node, caller: _Caller, call, path: str, line: int) -> None:
+        target, rule, name = self.resolver.resolve(call, caller)
+        self.linker.link(node.id, target, rule, path, line, name, self._expanded(target, caller))
+        if target is not None and _dispatches(call):
+            for override in self.overrides.of(target.id):
+                self.linker.dispatch(node.id, override, line, target.id)
 
     def _expanded(self, target: Node | None, caller: _Caller) -> list[tuple[Node, str]] | None:
         """The calls a macro's body makes where it is expanded; None for a call that is not of a macro."""

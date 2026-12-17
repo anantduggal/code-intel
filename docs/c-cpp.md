@@ -52,7 +52,9 @@ it costs, and what is done about it:
   which namespace each definition sits in.
 - **A function body that runs past its own brace is cut there.** A body the grammar cannot read
   (`f(MACRO("=") " or ")`) can swallow the definitions after it, sometimes a thousand lines. When the brace that
-  closes the body by count comes first, the function ends there and the rest is read again.
+  closes the body by count comes first, the function ends there and the rest is read again. The calls written in
+  that rest belong to the functions read there (lua 5.1's lparser.c: forstat's body ran over the ten functions after
+  it, and their calls were forstat's). In C++, where a call is resolved in its caller's scope, they are left out.
 
 ## How an include is resolved
 
@@ -227,7 +229,7 @@ by `(`, inside a function's body, and the caller is that function. Pairs of (cal
 | Repository | Calls recall | Precision | Function calls alone: recall, precision |
 |---|---|---|---|
 | lua 5.4.7 | 0.993 (5581 / 5623) | 0.986 | 0.990, 0.997 |
-| redis 7.2.17 | 0.966 (21159 / 21899) | 0.991 | 0.966, 0.994 |
+| redis 7.2.17 | 0.969 (21226 / 21899) | 0.994 | 0.969, 0.996 |
 | leveldb 1.23 (C++) | 0.955 (1747 / 1830) | 0.989 | |
 | fmt 12.1.0 (C++, library and tests) | 0.701 (3523 / 5026) | 0.784; 0.909 outside templates | |
 
@@ -257,7 +259,7 @@ What is left. In lua (42 pairs), 29 are functions passed by value as a macro's a
 expansion at the macro's name, and the `(` after that name reads as a call. The other 13 include calls whose
 definition a build option chooses: lua.c's `setsignal` and ldo.c's `LUAI_THROW` and `LUAI_TRY`, under
 `defined(LUA_USE_POSIX)`. In redis
-(740 pairs), 352 are the by-value effect: `module.c` registers its API by address through `REGISTER_API(name)`,
+(673 pairs), 352 are the by-value effect: `module.c` registers its API by address through `REGISTER_API(name)`,
 which pastes `RM_ ## name`. The rest are mostly macros whose definition depends on the platform (`atomicIncr` and its
 family, `redis_fsync`, `zmalloc_size`: 89) and `_serverAssert` calls (57) made through macros the default build does
 not settle. The index was built on macOS, so its `zmalloc_size` is the `__APPLE__` one; on Linux it is glibc's.
