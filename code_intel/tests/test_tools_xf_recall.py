@@ -152,6 +152,18 @@ def test_counts_only_rows_carry_no_names_and_the_summary_counts_the_non_test_tar
     assert s["within_cases"] == 1 and s["within_median"]["caller"] == [1, 2, 2]
 
 
+class _Star:
+    """Twenty starts, each one call from the goal: every start ends an equally short path."""
+
+    def neighbors(self, node: str, hop: str) -> list[str]:
+        return ["goal"] if hop == "call" and node.startswith("s") else []
+
+
+def test_equally_short_paths_break_ties_the_same_way_in_every_process():
+    starts = {f"s{i:02}" for i in range(20)}  # a set: its order changes with the hash seed, the answer must not
+    assert xf.shortest(_Star(), starts, {"goal"}, ("caller", "call")) == (1, ["call"], ["s00", "goal"])
+
+
 def test_a_failing_case_is_reported_not_raised(tmp_path):
     row = xf.run_case({"id": "x", "repo": str(tmp_path), "base": "a", "head": "b", "fix": "c"}, None)
     assert row["id"] == "x" and row["status"].startswith("error: ")

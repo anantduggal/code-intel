@@ -282,7 +282,7 @@ class Graph:
                 yield from edges.get((node, str(t)), [])
 
     def _config(self, node: str) -> Iterator[str]:
-        for key in self._keys(node):
+        for key in sorted(self._keys(node)):
             if key not in self._key_sites:
                 sites = find_sites(self.ctx.head, {key}).get(key, [])
                 self._key_sites[key] = [n for s in sites if (n := self._node_at(s.path, s.line)) is not None]
@@ -305,14 +305,17 @@ class Graph:
 
     def _co_change(self, node: str) -> Iterator[str]:
         n = self.ctx.hix.nodes.get(node)
-        for other in self.coupled.get(n.file_path, set()) if n else ():
+        for other in sorted(self.coupled.get(n.file_path, set())) if n else ():
             yield f"{other}:{other.rsplit('/', 1)[-1]}:{NodeKind.FILE}"
 
 
 def shortest(graph: Graph, starts: set[str], goal: set[str], hops: tuple[str, ...]) -> tuple[int | None, list[str], list[str]]:
-    """(hops, hop types, node ids) of one shortest path from *starts* to *goal* using *hops*, within MAX_HOPS."""
-    parent: dict[str, tuple[str, str] | None] = dict.fromkeys(starts)
-    frontier = deque((s, 0) for s in starts)
+    """(hops, hop types, node ids) of one shortest path from *starts* to *goal* using *hops*, within MAX_HOPS. Of equally
+    short paths, the one from the first start in sorted order, then the first hop type in *hops*, so a run is
+    reproducible (a set's order changes with the process's hash seed)."""
+    ordered = sorted(starts)
+    parent: dict[str, tuple[str, str] | None] = dict.fromkeys(ordered)
+    frontier = deque((s, 0) for s in ordered)
     while frontier:
         node, depth = frontier.popleft()
         if node in goal:
