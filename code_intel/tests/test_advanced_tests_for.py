@@ -18,6 +18,9 @@ from code_intel.advanced.mcp import register_advanced_tools
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import (
     SelectedTest,
+    Selector,
+    Source,
+    _Mentions,
     changed_ranges,
     dependents,
     format_tests_for,
@@ -373,6 +376,64 @@ def test_the_selection_is_the_same_from_kuzu_and_from_memory(shop_both) -> None:
         assert _key(select_tests(mem, [t], read_text=read)) == _key(select_tests(kuzu, [t], roots={"": repo}))
     total = next(t for t in targets if t.qualified == "Cart.total")
     assert "tests/test_client.py::test_checkout" in {h.node_id for h in select_tests(mem, [total], read_text=read)}
+
+
+def _shop_targets(view: GraphView, graph) -> list[NodeInfo]:
+    """Every function, method, class and file of the shop's code, in id order."""
+    kinds = ("Function", "Method", "Class", "File")
+    nodes = view.infos(n.id for n in graph.iter_nodes()).values()
+    return sorted((n for n in nodes if n.kind in kinds and n.file_path.startswith("shop/")), key=lambda n: n.id)
+
+
+def test_one_selector_answers_every_target_as_select_tests_does(shop_both) -> None:
+    """A selector keeps what it read between targets; every answer is still the one-off selection's."""
+    kuzu, mem, graph, repo = shop_both
+    targets = _shop_targets(kuzu, graph)
+
+    def read(path: str) -> str | None:
+        f = repo / path
+        return f.read_text() if f.is_file() else None
+
+    for view in (kuzu, mem):
+        for roots, read_text in (({"": repo}, None), (None, read), (None, None)):
+            selector = Selector(view, roots=roots, read_text=read_text)
+            for t in targets:
+                fresh = select_tests(view, [t], roots=roots, read_text=read_text)
+                assert _key(selector.select([t])) == _key(fresh), (t.id, roots)
+
+
+def test_a_selector_reads_each_file_once_for_all_its_targets(shop_both) -> None:
+    _, mem, graph, repo = shop_both
+    targets = _shop_targets(mem, graph)
+    reads: list[str] = []
+
+    def read(path: str) -> str | None:
+        reads.append(path)
+        f = repo / path
+        return f.read_text() if f.is_file() else None
+
+    for t in targets:
+        select_tests(mem, [t], read_text=read)
+    one_off = len(reads)
+    reads.clear()
+    selector = Selector(mem, read_text=read)
+    for t in targets:
+        selector.select([t])
+    assert sorted(reads) == sorted(set(reads))  # no file twice
+    assert 0 < len(reads) < one_off
+
+
+def test_class_names_kept_from_an_earlier_read_are_what_a_fresh_read_finds(shop_both) -> None:
+    """The kept referrers of the classes read first, and the new ones read with them later, are a fresh read's."""
+    _, mem, graph, repo = shop_both
+    classes = [n for n in _shop_targets(mem, graph) if n.kind == "Class"]
+    assert len(classes) >= 2
+    kept = _Mentions(mem, Source({"": repo}))
+    first = kept.referrers_of(classes[:1])
+    assert first  # the first class is named somewhere, so the test can see a lost answer
+    later = kept.referrers_of(classes)
+    assert sorted(later) == sorted(_Mentions(mem, Source({"": repo})).referrers(classes))
+    assert sorted(kept.referrers_of(classes[:1])) == sorted(first)
 
 
 def test_each_hit_carries_its_tier_in_stable_fields(shop_both) -> None:
