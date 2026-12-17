@@ -4,7 +4,8 @@ For a reviewed change (``base..head``) and the commit that later fixed a defect 
 hunks in files the reviewed change did not touch, find the def or class each sits in, and report:
 
 - (a) whether the product's ``evidence_block(report, tools=True)`` at ``head`` names that file or symbol;
-- (b) the shortest graph path, up to 3 hops, from any changed symbol to it, by edge type;
+- (b) the shortest graph path, up to 3 hops, from any changed symbol to it, by edge type, and how many nodes lie as
+  near (a reach means little when the same hops reach most of the graph);
 - (c) which evidence sections carried it.
 
 Model-free: the review runs as ``code-intel review --no-model`` does (no test runs, no docs context). Written so that
@@ -23,6 +24,7 @@ import argparse
 import ast
 import json
 import re
+import statistics
 import subprocess
 import time
 from collections import Counter, deque
@@ -57,6 +59,8 @@ HOP_TYPES = (*_STORED, "config_key", "co_change")
 # The hop types a walk over the review's own index can follow (its reference edges); the "ref" path uses only these, so
 # a ranker that walks that index can use its first hop.
 REF_TYPES = ("call", "caller", "import", "inherit", "type_use")
+# The hop groups whose neighbourhood sizes each case reports: a reach means little if the same hops reach most nodes.
+GROUPS: dict[str, tuple[str, ...]] = {"all": HOP_TYPES, "ref": REF_TYPES, **{h: (h,) for h in HOP_TYPES}}
 
 
 @dataclass(frozen=True)
@@ -323,6 +327,20 @@ def shortest(graph: Graph, starts: set[str], goal: set[str], hops: tuple[str, ..
     return None, [], []
 
 
+def within(graph: Graph, starts: set[str]) -> dict[str, list[int]]:
+    """Per hop group, how many nodes lie within 1, 2 and 3 hops of *starts* (the starts not counted)."""
+    return {name: _layers(graph, starts, hops) for name, hops in GROUPS.items()}
+
+
+def _layers(graph: Graph, starts: set[str], hops: tuple[str, ...]) -> list[int]:
+    seen, frontier, sizes = set(starts), set(starts), []
+    for _ in range(MAX_HOPS):
+        frontier = {nxt for node in frontier for hop in hops for nxt in graph.neighbors(node, hop)} - seen
+        seen |= frontier
+        sizes.append(len(seen) - len(starts))
+    return sizes
+
+
 def _path(parent: dict[str, tuple[str, str] | None], node: str) -> tuple[list[str], list[str]]:
     types: list[str] = []
     nodes = [node]
@@ -392,12 +410,15 @@ def _measure(case: dict[str, Any], cache: Path | None) -> dict[str, Any]:
     current = {n.file_path for n in ctx.hix.nodes.values() if n.kind == NodeKind.FILE}
     graph = Graph(ctx, coupled_files(repo, head, current))
     starts = {c.id for c in report.changed if c.id in ctx.hix.nodes}
-    targets = [_target_row(locate(ctx, t), text, shown, report, graph, starts) for t in targets_of(outside, _source(repo, f"{fix}^"))]
+    near = within(graph, starts)
+    targets = [_target_row(locate(ctx, t), text, shown, report, graph, starts, near) for t in targets_of(outside, _source(repo, f"{fix}^"))]
     return {
         "changed_symbols": len(report.changed),
         "evidence_chars": len(text),
         "facts_shown": len(shown),
         "same_file_hunks": len(hunks) - len(outside),
+        "starts": len(starts),
+        "within": near,
         "targets": targets,
     }
 
@@ -410,7 +431,9 @@ def _source(repo: Path, ref: str) -> Callable[[str], str | None]:
     return read
 
 
-def _target_row(loc: Located, text: str, shown: list[Shown], report: Report, graph: Graph, starts: set[str]) -> dict[str, Any]:
+def _target_row(
+    loc: Located, text: str, shown: list[Shown], report: Report, graph: Graph, starts: set[str], near: dict[str, list[int]]
+) -> dict[str, Any]:
     paths = paths_of(graph, starts, loc)
     target = loc.target
     return {
@@ -419,8 +442,15 @@ def _target_row(loc: Located, text: str, shown: list[Shown], report: Report, gra
         "level": "symbol" if target.qual else "file",
         **evidence_of(loc, text, shown, report),
         **{k: v for k, v in paths.items() if not k.startswith("_")},
+        "b_within": _size_at(near["all"], paths["b_hops"]),
+        "b_ref_within": _size_at(near["ref"], paths["b_ref_hops"]),
         "detail": {"file": target.path, "qual": target.qual, "kind": loc.kind, "path_nodes": paths["_nodes"]},
     }
+
+
+def _size_at(sizes: list[int], hops: int | None) -> int | None:
+    """The neighbourhood a target was reached in: the nodes within its hop count (none when it was not reached)."""
+    return None if hops is None else [0, *sizes][hops]
 
 
 # --- the run and its summary
@@ -439,6 +469,7 @@ def summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "cases": len(rows),
         "cases_ok": len(ok),
         "cases_with_targets": _with_targets(ok),
+        **_neighbourhoods(ok),
         "primary": _tally([t for t in every if not t["test"] and t["found_at_head"]]),
         "all_targets": _tally(every),
         "test_targets": _tally([t for t in every if t["test"]]),
@@ -449,17 +480,36 @@ def _with_targets(rows: list[dict[str, Any]]) -> int:
     return sum(bool(r["targets"]) for r in rows)
 
 
+def _neighbourhoods(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Per hop group and hop count, the median neighbourhood over cases with a changed symbol in the index."""
+    moved = [r["within"] for r in rows if r["starts"]]
+    return {
+        "within_cases": len(moved),
+        "within_median": {g: [_median(w[g][k] for w in moved) for k in range(MAX_HOPS)] for g in GROUPS},
+    }
+
+
 def _tally(targets: list[dict[str, Any]]) -> dict[str, Any]:
     flags = ("a_file_named", "a_symbol_named", "c_finding", "c_code_only")
     return {
         "n": len(targets),
         **{flag: sum(t[flag] for t in targets) for flag in flags},
-        "b_hops": _hop_counts(targets),
-        "reachable_by_type_alone": {h: sum(t["b_by_type"][h] is not None for t in targets) for h in HOP_TYPES},
-        "first_hop": _first_hops(targets, "b_path"),
-        "b_ref_hops": _hop_counts(targets, "b_ref_hops"),
-        "first_hop_ref": _first_hops(targets, "b_ref_path"),
+        **_reach(targets),
         "c_sections": dict(Counter(f"{s['section']}:{s['fact_kind']}:{s['level']}" for t in targets for s in t["c_sections"])),
+    }
+
+
+def _reach(targets: list[dict[str, Any]]) -> dict[str, Any]:
+    """(b) over a group of targets: how far, by which first hop, and inside how many nodes."""
+    return {
+        "b_hops": _hop_counts(t["b_hops"] for t in targets),
+        "reachable_by_type_alone": {h: sum(t["b_by_type"][h] is not None for t in targets) for h in HOP_TYPES},
+        "b_by_type_hops": {h: _hop_counts(t["b_by_type"][h] for t in targets) for h in HOP_TYPES},
+        "first_hop": _first_hops(targets, "b_path"),
+        "b_within_median": _median(t["b_within"] for t in targets),
+        "b_ref_hops": _hop_counts(t["b_ref_hops"] for t in targets),
+        "first_hop_ref": _first_hops(targets, "b_ref_path"),
+        "b_ref_within_median": _median(t["b_ref_within"] for t in targets),
     }
 
 
@@ -468,9 +518,15 @@ def _first_hops(targets: list[dict[str, Any]], key: str) -> dict[str, int]:
     return dict(Counter(t[key][0] for t in targets if t[key]))
 
 
-def _hop_counts(targets: list[dict[str, Any]], key: str = "b_hops") -> dict[str, int]:
-    hops = Counter("none" if t[key] is None else str(t[key]) for t in targets)
-    return {k: hops.get(k, 0) for k in ("0", "1", "2", "3", "none")}
+def _hop_counts(hops: Iterable[int | None]) -> dict[str, int]:
+    counts = Counter("none" if h is None else str(h) for h in hops)
+    return {k: counts.get(k, 0) for k in ("0", "1", "2", "3", "none")}
+
+
+def _median(values: Iterable[int | None]) -> float | None:
+    """The median of the values that are set (a target that was not reached has no neighbourhood)."""
+    known = [v for v in values if v is not None]
+    return statistics.median(known) if known else None
 
 
 def main(argv: list[str] | None = None) -> None:
