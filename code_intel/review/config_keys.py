@@ -312,9 +312,12 @@ def _common_words_out(sites: dict[str, list[Site]], files: int) -> dict[str, lis
 
 
 def _renames(removed: list[_Use], added: list[_Use]) -> list[tuple[_Use, _Use]]:
-    """Pairs (old read, new read) in one file whose lines are the same but for the key: the key was renamed."""
-    pairs = []
+    """Pairs (old read, new read) in one file whose lines are the same but for the key: the key was renamed. One pair
+    per old key: a key renamed on several lines is one finding."""
+    pairs: list[tuple[_Use, _Use]] = []
     for old in removed:
+        if any(o.use.key == old.use.key for o, _ in pairs):
+            continue
         for new in added:
             if new.path == old.path and new.use.key != old.use.key and _same_but_key(old, new):
                 pairs.append((old, new))
@@ -381,17 +384,15 @@ def _read(ctx: Context, new: _Use, elsewhere: list[Site], was: str | None) -> Fi
             suggestion="Give the key one default, in one place, and read it from there.",
             facts={"defaults": [default, *drift]},
         )
-    if was != _NEW and was == default:
-        return None  # the line changed, the key and its default did not
+    if not elsewhere or (was != _NEW and was == default):
+        return None  # nothing else to show for the key, or the line changed and the key and its default did not
     return _finding(
         ctx,
         new,
         "info",
         0.4,
         elsewhere,
-        title=f"`{key}` ({new.use.kind}): {_where(elsewhere)}"
-        if elsewhere
-        else f"`{key}` ({new.use.kind}) is read here and named nowhere else in the repository",
+        title=f"`{key}` ({new.use.kind}): {_where(elsewhere)}",
         message=f"Where else `{key}` is read, defined, set or documented, for checking that this read agrees.",
         suggestion="",
         facts={"default_before": None if was == _NEW else was},

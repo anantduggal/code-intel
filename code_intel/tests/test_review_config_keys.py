@@ -174,3 +174,27 @@ def test_a_module_level_constant_in_a_settings_module_is_a_definition_and_comes_
     repo.commit("read the cache ttl")
     (f,) = review(repo.path, "HEAD~1..HEAD", checks=(check_config_keys,)).findings
     assert [(e.path, e.note) for e in f.evidence] == [("site/conf/global_settings.py", "defined = 300"), ("docs/cache.md", "documented")]
+
+
+def test_a_new_read_of_a_key_named_nowhere_else_says_nothing(shop):
+    assert (
+        _edit(shop, "shop/client.py", "def owner(user):", 'def zone():\n    return os.getenv("SHOP_ZONE_ONLY_HERE")\n\n\ndef owner(user):')
+        == []
+    )
+
+
+def test_a_key_renamed_on_two_lines_is_one_finding(shop):
+    text = CLIENT.replace(
+        "def debug():", 'def timeout_ms():\n    return float(os.environ.get("SHOP_API_TIMEOUT", "30")) * 1000\n\n\ndef debug():'
+    )
+    (shop.path / "shop/client.py").write_text(text)
+    shop.commit("a second reader")
+    findings = _edit(
+        shop,
+        "shop/client.py",
+        text,
+        text.replace('"SHOP_API_TIMEOUT"', '"SHOP_TIMEOUT"').replace(
+            'environ.get("SHOP_TIMEOUT", "30")) * 1000', 'environ.get("SHOP_TIMEOUT", "30")) * 1000'
+        ),
+    )
+    assert [f.facts.get("renamed_from") for f in findings] == ["SHOP_API_TIMEOUT"]
