@@ -648,6 +648,18 @@ class Workspace:
         return self._test_baseline[targets]
 
 
+# A run that tested something: pytest's summary counts passed or failed tests; unittest's (Django) says OK or FAILED.
+_TESTS_RAN = re.compile(r"\b\d+ (passed|failed)\b|^OK\b|^FAILED \(", re.IGNORECASE)
+
+
+def ran_no_tests(tail: str) -> bool:
+    """Whether a test run's last line shows that no test ran, so "nothing failed" proves nothing: no tests selected,
+    every selected file erroring at collection ("9 errors in 1.3s": the baseline run errs the same way, so no failure
+    is new), only skips or deselections, unittest's "NO TESTS RAN", or a crash."""
+    last = tail.strip().splitlines()[-1] if tail.strip() else ""
+    return not _TESTS_RAN.search(last)
+
+
 def _pyflakes_undefined(path: Path) -> set[str]:
     """Names pyflakes reports undefined in *path* (in-process: pyflakes is pure and scope-aware)."""
     from pyflakes import api, messages
@@ -746,7 +758,7 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
                 checks["tests_tail"] = tail
                 if new_fails:
                     test_failures = new_fails
-                elif re.search(r"\bno tests ran\b|^\s*\d+ skipped in\b", tail.strip().splitlines()[-1] if tail.strip() else "no tests ran"):
+                elif ran_no_tests(tail):
                     static["unsure"].append(f"the selected tests did not run ({tail.strip()[-60:]})")
     finally:
         ws.restore()
