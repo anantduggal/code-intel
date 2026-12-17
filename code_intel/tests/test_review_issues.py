@@ -328,7 +328,12 @@ def test_the_review_model_runs_isolated_with_no_tools_no_mcp_and_no_instructions
 
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
     assert backend.claude_complete("prompt", "m") == "ok"
-    keys = ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS")
+    keys = (
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",  # the model call and nothing else: no logs, no telemetry
+    )
     assert {k: seen["env"].get(k) for k in keys} == dict.fromkeys(keys, "1")
     argv = seen["argv"]
     assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--mcp-config") + 1] == '{"mcpServers": {}}'
