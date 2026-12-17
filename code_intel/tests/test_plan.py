@@ -224,3 +224,55 @@ def test_outline_does_not_guess_at_a_branch_in_a_long_function():
 
     target = Target("options", "options.ts", "apply", 14, 44, ("body",), ("true",), 0, [])
     assert not _decision(target, iter(["if (options.verbose === true) { log(); }"] * 31))
+
+
+def test_matching_suite_follows_existing_evidence_and_adds_no_command(tmp_path: Path):
+    path = tmp_path / "src/__tests__/rates.test.ts"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    hit = SelectedTest(NodeInfo("id", "tax", "File", "frontend/tax.spec.ts", 1, 2, True), 1, "calls")
+    roots = {"frontend/": tmp_path}
+    checks, commands = _checks([hit], roots, ["frontend/src/rates.ts"] * 2)
+    assert [c.file for c in checks] == ["frontend/tax.spec.ts", "frontend/src/__tests__/rates.test.ts"]
+    assert checks[1].reason == "same filename in test directory"
+    assert commands == _checks([hit], roots)[1]
+
+
+def test_package_root_match_does_not_cross_into_a_nested_package(tmp_path: Path):
+    (tmp_path / "package.json").write_text("{}")
+    (tmp_path / "test").mkdir()
+    (tmp_path / "test/rates.spec.js").touch()
+    source = ["lib/rates.js"]
+    checks, _ = _checks([], {"": tmp_path}, source)
+    assert [check.file for check in checks] == ["test/rates.spec.js"]
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/package.json").write_text("{}")
+    assert _checks([], {"": tmp_path}, source) == ([], [])
+
+
+def test_package_entry_needs_a_test_declaration_and_no_better_match(tmp_path: Path):
+    (tmp_path / "package.json").write_text("{}")
+    entry = tmp_path / "test.js"
+    entry.write_text("export const helper = 1")
+    assert _checks([], {"": tmp_path}, ["index.js"]) == ([], [])
+    entry.write_text("test('discount applies', () => {})")
+    checks, commands = _checks([], {"": tmp_path}, ["index.js"])
+    assert [c.file for c in checks] == ["test.js"] and not commands
+    assert checks[0].reason == "package test entry only"
+    (tmp_path / "test").mkdir()
+    (tmp_path / "test/index.test.js").touch()
+    assert [c.file for c in _checks([], {"": tmp_path}, ["index.js"])[0]] == ["test/index.test.js"]
+
+
+def test_suite_hints_stay_in_checkout_and_respect_the_ten_file_limit(tmp_path: Path):
+    root = tmp_path / "app"
+    (root / "tests").mkdir(parents=True)
+    outside = tmp_path / "tests"
+    outside.mkdir()
+    (outside / "bad.spec.js").touch()
+    (root / "tests/bad.spec.js").symlink_to(outside / "bad.spec.js")
+    assert _checks([], {"": root}, ["../bad.js", "bad.js"]) == ([], [])
+    for i in range(12):
+        (root / f"tests/case{i}.spec.js").touch()
+    checks, commands = _checks([], {"": root}, (f"case{i}.js" for i in range(12)))
+    assert len(checks) == 10 and not commands
