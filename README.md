@@ -147,6 +147,9 @@ These keep the optional `scope` parameter (`fe` / `be` / `cross` / null).
 | `overview` | What is this part of the codebase? A folder's, file's or community's entry points, hubs, dependencies both ways and packages, counted from the graph ([docs](docs/overview.md)) |
 | `changes` | What changed in and around a symbol, a file or a folder since a date or a ref: the commits (PRs and reasons), the symbols changed with lines added and removed, and a symbol's callers and callees that changed too ([docs](docs/changes.md)) |
 | `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test / vitest command that runs them ([docs](docs/tests-for.md)) |
+| `review_skills` | Which review skills apply to this change? The skills whose triggers fire on a ref, with where and why, one line each ([docs](docs/review.md)) |
+| `review_skill` | What does a review skill check? One skill's checks and the views it reads ([docs](docs/review.md)) |
+| `review_view` | What does a view show for this symbol? One view of one symbol of the change, by the review's fact ids ([docs](docs/review.md)) |
 | `list_features` | Browse the feature doc catalog |
 | `feature_context` | Read a full feature document |
 | `query_intent` | Search the "why" layer for commits, PRs, issues and docs (needs the `intent` extra and `PINECONE_API_KEY`) |
