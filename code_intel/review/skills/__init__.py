@@ -27,6 +27,7 @@ import yaml
 
 from code_intel.review.checklists import KINDS, checklist_block, checklist_section, detect
 from code_intel.review.tags import TAGS, Tagged, tag_change
+from code_intel.review.views import Views
 
 HERE = Path(__file__).parent
 VIEWS = frozenset({"callers", "contract", "fields", "config", "history", "siblings"})
@@ -139,7 +140,8 @@ def candidates(report, skills: Iterable[Skill] | None = None) -> list[Item]:
     change = Change(tag_change(ctx), sorted({*ctx.added_by_file, *ctx.removed_by_file}), facts)
     replaced = {s.replaces for s in pool}
     left = [f for f in detect(report) if f.kind.name not in replaced]
-    return [Item(f"skill:{m.skill.name}", block(m), m.targets, m.why) for m in match(change, pool)] + [
+    views = Views(report)
+    return [Item(f"skill:{m.skill.name}", block(m, views), m.targets, m.why) for m in match(change, pool)] + [
         Item(f"checklist:{f.kind.name}", checklist_block(f), tuple(f.sites), ("lines show it",)) for f in left
     ]
 
@@ -161,11 +163,14 @@ def section(report, skills: Iterable[Skill] | None = None) -> tuple[str, dict[st
     return text, {"loaded": record(items), "chars": len(text)}
 
 
-def block(m: Match, shown: int = 3) -> str:
-    """The prompt block of a matched skill: its name and description, where it fired, then its checks."""
+def block(m: Match, views: Views | None = None, shown: int = 3) -> str:
+    """The prompt block of a matched skill: its name and description, where it fired, its checks, then the lines of
+    each view it reads for the symbols it fired on (:mod:`code_intel.review.views`), under the view's name."""
     more = f" and {len(m.targets) - shown} more" if len(m.targets) > shown else ""
     where = ", ".join(_where(t) for t in m.targets[:shown]) + more
-    return f"### {m.skill.name}: {m.skill.description} (on {where})\n{m.skill.body()}"
+    head = f"### {m.skill.name}: {m.skill.description} (on {where})\n{m.skill.body()}"
+    seen = [(v, line) for v in m.skill.views for t in m.targets[:shown] for line in (views.fresh(v, t) if views else [])]
+    return "\n".join([head, *(f"[{v}] {line}" for v, line in seen)])
 
 
 def _where(target: str) -> str:
