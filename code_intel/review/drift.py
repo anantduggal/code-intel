@@ -465,13 +465,42 @@ def _finding(ctx: Context, n: Node, drifts: list[tuple[str, list]], n_sibs: int,
     )
 
 
-def pick_drifts(usual: dict, own: dict, old: dict | None) -> list[tuple[str, list]]:
+def applies(key: str, own_methods: set[str]) -> bool:
+    """A ``self.x(...)`` call practice (key ``call:.x``) applies only where the class defines or inherits x."""
+    if not key.startswith("call:."):
+        return True
+    return key[len("call:.") :].split(".", 1)[0].split("(", 1)[0] in own_methods
+
+
+def class_methods(ix: Index, n: Node) -> set[str]:
+    """The method names n's class defines or inherits within the repository (empty for a module-level function)."""
+    cid = class_id_of(n)
+    if cid is None:
+        return set()
+    return {name for c in [cid, *ix.ancestors(cid)] for name in ix.methods_of(c)}
+
+
+def inherited(ix: Index, n: Node, fn: ast.FunctionDef | ast.AsyncFunctionDef, bodies: Bodies) -> dict[str, tuple[Practice, int]]:
+    """The practices of the ancestor method n delegates to with ``super().<name>(...)``: n has them too."""
+    cid = class_id_of(n)
+    if cid is None or f"call:super().{n.name}" not in practices(fn):
+        return {}
+    for anc in ix.ancestors(cid):
+        m = ix.methods_of(anc).get(n.name)
+        body = bodies.of(m) if m is not None else None
+        if body is not None:
+            return practices(body)
+    return {}
+
+
+def pick_drifts(usual: dict, own: dict, old: dict | None, own_methods: set[str]) -> list[tuple[str, list]]:
     """The practices to note: the best-supported one per family, families in FAMILY_ORDER, at most MAX_NOTES_PER_SYMBOL.
 
-    A practice the function follows is no drift; for a modified function, neither is one it never followed."""
+    A practice the function follows is no drift; for a modified function, neither is one it never followed; nor is a
+    call of ``self.x(...)`` when the function's class has no method x (the siblings' class has its own step)."""
     best: dict[str, tuple[str, list]] = {}
     for key, sites in sorted(usual.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        if key in own or (old is not None and key not in old):
+        if key in own or (old is not None and key not in old) or not applies(key, own_methods):
             continue
         best.setdefault(sites[0][1].family, (key, sites))
     return [best[f] for f in FAMILY_ORDER if f in best][:MAX_NOTES_PER_SYMBOL]
@@ -499,9 +528,9 @@ def drift_note(
     usual, read = usual_practices(sibs, bodies[0])
     if read < MIN_SUPPORT:
         return None
-    own = practices(fn)
+    own = {**inherited(ctx.hix, n, fn, bodies[0]), **practices(fn)}
     old = practices(f) if before is not None and (f := bodies[1].of(before)) is not None else None
-    drifts = pick_drifts(usual, own, old)
+    drifts = pick_drifts(usual, own, old, class_methods(ctx.hix, n))
     return _finding(ctx, n, drifts, read, own, dropped=old is not None) if drifts else None
 
 

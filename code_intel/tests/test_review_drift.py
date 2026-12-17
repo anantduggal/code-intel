@@ -279,3 +279,35 @@ def test_a_new_subclass_init_without_the_base_init_is_noted(git_repo):
     assert f.symbol.endswith("Yaml.__init__:Method")
     assert [x["practice"] for x in f.facts["practices"]] == ["call:super().__init__"]
     assert len(f.evidence) == 2 and all("super().__init__(name)" in e.snippet for e in f.evidence)
+
+
+def test_a_subclass_that_delegates_to_its_base_inherits_its_practice(git_repo):
+    repo = git_repo("params")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("par/__init__.py", "")
+    cls = "\n\nclass {n}(Param):\n    def __init__(self, name, kind=None):\n        if not name:\n            raise TypeError(name)\n        self.kind = kind\n"
+    base = "class Param:\n    def __init__(self, name, kind=None):\n        if not name:\n            raise TypeError(name)\n        self.name = name\n"
+    repo.write("par/params.py", base + "".join(cls.format(n=n) for n in ("Opt", "Arg")))
+    repo.commit("params")
+    _append(
+        repo,
+        "par/params.py",
+        "\n\nclass Flag(Opt):\n    def __init__(self, name, kind=None):\n        super().__init__(name or 'flag', kind)\n",
+    )
+    assert _drift(repo) == []  # Flag checks nothing itself, but super().__init__ does
+
+
+def test_a_self_call_the_class_does_not_have_is_no_practice(git_repo):
+    repo = git_repo("reg")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("reg/__init__.py", "")
+    deferred = "\n    @setup\n    def add_{n}(self, f):\n        self.record(f)\n"
+    repo.write(
+        "reg/core.py",
+        "def setup(f):\n    return f\n\n\nclass Deferred:\n    def record(self, f):\n        return f\n"
+        + "".join(deferred.format(n=n) for n in ("a", "b", "c"))
+        + "\n\nclass Direct:\n    pass\n",
+    )
+    repo.commit("registry")
+    _append(repo, "reg/core.py", "\n\nclass Direct2:\n    @setup\n    def add_d(self, f):\n        return f\n")
+    assert _drift(repo) == []  # Direct2 has no record(): the siblings' self.record(...) step is not its practice
