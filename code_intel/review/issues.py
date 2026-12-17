@@ -308,8 +308,11 @@ class Facts:
             issue.severity, issue.why = "pre-existing", "away from the change, and names no changed symbol"
         elif proved := list(dict.fromkeys(c.fact for c in issue.evidence if c.proof)):
             issue.severity, issue.why = "blocker", "proved by code-intel: " + "; ".join(proved[:2])
-        elif cited := list(dict.fromkeys(c.fact for c in issue.evidence if c.fact)):  # each fact once
+        elif cited := list(dict.fromkeys(c.fact for c in issue.evidence if c.fact and not c.fact.startswith("[doc:"))):
+            # each fact once; a passage of the project's docs shows intent, not a defect, so it never raises severity
             issue.severity, issue.why = "major", "cites code-intel: " + "; ".join(cited[:3])
+        elif docs := list(dict.fromkeys(c.fact for c in issue.evidence if c.fact.startswith("[doc:"))):
+            issue.why = "cites the project's docs only (intent, not a defect): " + "; ".join(docs[:2])
         else:
             issue.why = "no code-intel fact cited"
         return issue

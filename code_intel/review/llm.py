@@ -346,7 +346,8 @@ def issues_pass(
     )
     log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
     # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
-    report.stats["model_prompt"] = {"chars": len(prompt), "facts": len(report.facts) if facts else 0, "draws": draws}
+    docs = sum(f.kind == "doc" for f in report.facts) if facts else 0  # the project's docs: counted apart from code facts
+    report.stats["model_prompt"] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
     claims: list[dict[str, Any]] = []
     for answer in _ask(complete, prompt, model, draws):
         claims += [c for c in parse_issues(answer) if not any(_near(c, d) for d in claims)]
