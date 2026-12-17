@@ -552,3 +552,26 @@ def test_removed_row_is_not_listed_twice(shop):
     _mark_covered(report)
     assert [x.get("covered_by_checks", False) for x in report["removed"]] == [True, False]
 
+
+
+def test_the_snapshot_cache_key_follows_the_graph_code_not_the_review_logic_nor_file_times(tmp_path, monkeypatch):
+    import shutil
+    from pathlib import Path
+
+    from code_intel.review import snapshot
+
+    root = Path(snapshot.__file__).resolve().parents[2]
+    copy = tmp_path / "copy"
+    for sub in ("pipeline", "code_intel/graph.py", "code_intel/review/snapshot.py", "code_intel/review/llm.py"):
+        src, dst = root / sub, copy / sub
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        (shutil.copytree if src.is_dir() else shutil.copy)(src, dst)  # a second checkout: same contents, new file times
+    monkeypatch.setattr(snapshot, "__file__", str(copy / "code_intel/review/snapshot.py"))
+    key = snapshot._code_version()
+    (copy / "code_intel/review/llm.py").write_text("# the review's prompt changed\n")
+    assert snapshot._code_version() == key  # the review's logic is not graph code
+    monkeypatch.setattr(snapshot, "__file__", str(root / "code_intel/review/snapshot.py"))
+    assert snapshot._code_version() == key  # same contents in another checkout: the same key
+    monkeypatch.setattr(snapshot, "__file__", str(copy / "code_intel/review/snapshot.py"))
+    (copy / "code_intel/graph.py").write_text((copy / "code_intel/graph.py").read_text() + "\n# changed\n")
+    assert snapshot._code_version() != key  # the graph's own code: a new key

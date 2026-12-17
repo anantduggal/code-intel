@@ -186,14 +186,21 @@ def _plans(
     return ts, legacy_plans(root, ts.root, plugins, disabled=disabled, scan=scan, log=log)
 
 
+#: The code that builds or holds a snapshot's graph: a change to any of it makes a cached snapshot stale. The review's
+#: own logic (its checks, facts, prompts, verifier) reads a snapshot and is not here, so two versions of the review
+#: share one cached build of the same tree: a paired comparison of a review change costs no second build.
+_GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/review/snapshot.py")
+
+
 def _code_version() -> str:
-    """Changes when the review or pipeline code changes, so stale cached snapshots are not reused."""
+    """Changes when the code that builds a snapshot's graph changes, so stale cached snapshots are not reused. It hashes
+    the files' contents, not their times, so two checkouts of the same code (two jobs, two arms) share a cache."""
     h = hashlib.sha256(_CACHE_VERSION.encode())
     pkg = Path(__file__).resolve().parents[2]
-    for sub in ("pipeline", "code_intel/review"):
-        for p in sorted((pkg / sub).rglob("*.py")):
-            st = p.stat()
-            h.update(f"{p.relative_to(pkg)}:{st.st_size}:{int(st.st_mtime)}".encode())
+    for sub in _GRAPH_CODE:
+        root = pkg / sub
+        for p in sorted(root.rglob("*.py")) if root.is_dir() else [root] if root.is_file() else []:
+            h.update(f"{p.relative_to(pkg).as_posix()}:".encode() + hashlib.sha256(p.read_bytes()).digest())
     return h.hexdigest()[:12]
 
 
