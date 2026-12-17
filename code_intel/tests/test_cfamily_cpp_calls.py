@@ -81,12 +81,20 @@ FILES = {
          public:
           Maker(int n) {}
         };
+        int Seed();
+        class Child : public Maker {
+         public:
+          Child() : Maker(Seed()), size_(0) {}
+         private:
+          int size_;
+        };
         }  // namespace kv
     """,
     "cc/open.cc": """
         #include <string>
         #include "types.h"
         namespace kv {
+        int Seed() { return 1; }
         void Open(int* mu) {
           MutexLock l(mu);
           Slice("tmp");
@@ -165,3 +173,9 @@ def test_a_construction_calls_the_constructor_and_a_copy_constructor_comes_last(
 def test_a_receiver_declared_with_a_type_from_outside_the_repository_gets_no_edge(calls) -> None:
     """`s.clear()` on a std::string is not `Slice::clear`, though Slice is the one repository class with a clear."""
     assert not any("clear" in callee for callee in callees(calls, "kv::Open(int* mu)"))
+
+
+def test_a_constructor_s_initializers_call_the_base_constructor_and_what_their_arguments_call(calls) -> None:
+    """`Child() : Maker(Seed()), size_(0)`: the base class's constructor, and `Seed`; a member's initializer names no
+    class."""
+    assert callees(calls, "kv::Child::Child()") == {"kv::Maker::Maker(int n)", "kv::Seed()"}

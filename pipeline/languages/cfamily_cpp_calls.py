@@ -292,9 +292,13 @@ class _CppResolver:
 
 
 def _constructed(node):
-    """(the type written, the arguments) of a `new T(..)` or of a declarator in a declaration `T x(..)`."""
+    """(the type written, the arguments) of a `new T(..)`, of a declarator in a declaration `T x(..)`, or of a
+    constructor's initializer `: Base(..)` (a member's, `ptr_(..)`, names no class)."""
     if node.type == "new_expression":
         return node.child_by_field_name("type"), node.child_by_field_name("arguments")
+    if node.type == "field_initializer":
+        named = node.named_children
+        return (named[0], named[-1]) if len(named) >= 2 else (None, None)
     field = "value" if node.type == "init_declarator" else "parameters"
     return node.parent.child_by_field_name("type"), node.child_by_field_name(field)
 
@@ -342,18 +346,20 @@ def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[s
                 linker.stats["caller_not_a_node"] += 1
                 continue
             caller = _Caller(node, definition, f, members)
-            for call in _calls(body):
+            initializers = [c for c in definition.named_children if c.type == "field_initializer_list"]
+            for call in (c for part in (*initializers, body) for c in _calls(part)):
                 target, rule, name = resolver.resolve(call, caller)
                 linker.link(node.id, target, rule, f.path, call.start_point[0] + 1, name)
     return dict(linker.stats)
 
 
 def _calls(body):
-    """Each call, `new T(..)` and `T x(..)` in a body, in source order; those inside arguments and lambdas included."""
+    """Each call, `new T(..)`, `T x(..)` and constructor initializer `: Base(..)` under a body or an initializer list,
+    in source order; those inside arguments and lambdas included."""
     stack = [body]
     while stack:
         node = stack.pop()
         declarator = node.type in ("init_declarator", "function_declarator")
-        if node.type in ("call_expression", "new_expression") or (declarator and node.parent.type == "declaration"):
+        if node.type in ("call_expression", "new_expression", "field_initializer") or (declarator and node.parent.type == "declaration"):
             yield node
         stack.extend(reversed(node.named_children))
