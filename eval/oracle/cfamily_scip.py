@@ -451,13 +451,14 @@ def grade(index_path: str, repo: Path, graph_dir: Path, language: str) -> tuple[
     profile.remember_columns(index)
     bodies = profile.enclose_functions(index)
     truth = so.build_truth(index, repo, language)
+    extends, truth.implementations = heritage(index)  # overrides are graded as IMPLEMENTS by the shared scorer
     moved = profile.prefer_written(truth)
     profile.remember_duplicates(truth)
     documents = {d.path for d in index.documents}
-    result = so.score(
-        truth, _Scoped(graph_all, files.mine & documents), symbol_kinds=SYMBOL_KINDS, def_filter=in_language, language=language
-    )
+    scoped = _Scoped(graph_all, files.mine & documents)
+    result = so.score(truth, scoped, symbol_kinds=SYMBOL_KINDS, def_filter=in_language, language=language)
     detail = result.pop("_detail")
+    result["extends"], detail["missed_extends"], detail["extra_extends"] = _extends(truth, scoped, extends, in_language, language)
     judge = ExtraJudge(other_definitions(index, truth, in_language), definition_lines(index), renamed_lines(truth, profile), profile)
     extras, detail["wrong_extra_nodes"] = classify_extras(graph_all, detail["extra_nodes"], judge)
     not_indexed = files.mine - documents
@@ -474,6 +475,46 @@ def grade(index_path: str, repo: Path, graph_dir: Path, language: str) -> tuple[
         "definitions_active": _active(result["definitions"], extras),
     }
     return report, detail
+
+
+_IMPLEMENTATION = 2  # a SCIP relationship's flag: the symbol implements the related one (derives from, overrides it)
+
+
+def heritage(index: so.ScipIndex) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """The index's inheritance, from the implementation relationships scip-clang records on each symbol: (class, base
+    class) pairs, and (method, the method it overrides) pairs."""
+    classes: set[tuple[str, str]] = set()
+    methods: set[tuple[str, str]] = set()
+    for doc in index.documents:
+        for info in doc.symbols:
+            kind = so.descriptor_class(info.symbol)
+            pairs = classes if kind == "type" else methods if kind == "method" else None
+            for base, flags in info.relationships:
+                if pairs is not None and flags & _IMPLEMENTATION:
+                    pairs.add((info.symbol, base))
+    return classes, methods
+
+
+def _extends(truth: so.Truth, scoped, pairs: set[tuple[str, str]], in_language, language: str) -> tuple[dict, list, list]:
+    """(class, base class) pairs graded against the graph's EXTENDS edges, and the missed and extra lists."""
+    nodes = [n for n in scoped.iter_nodes() if n.kind in SYMBOL_KINDS and (n.metadata or {}).get("language") == language]
+    sym2node, node2sym, _missed, _extra = so.match_definitions(truth, nodes, def_filter=in_language)
+    want = {(s, t) for s, t in pairs if s in sym2node and t in sym2node}
+    got = _extends_edges(scoped, node2sym)
+    score = so.Score(len(want & got), len(want), len(got)).as_dict()
+    return score, _named(want - got, sym2node), _named(got - want, sym2node)
+
+
+def _extends_edges(scoped, node2sym: dict[str, str]) -> set[tuple[str, str]]:
+    """The graph's EXTENDS edges between two symbols the index has, as symbol pairs."""
+    from code_intel.constants import EdgeType
+
+    edges = (e for e in scoped.iter_edges() if e.type == EdgeType.EXTENDS)
+    return {(node2sym[e.source_id], node2sym[e.target_id]) for e in edges if e.source_id in node2sym and e.target_id in node2sym}
+
+
+def _named(pairs: set[tuple[str, str]], sym2node: dict[str, str]) -> list[tuple[str, str]]:
+    return sorted((sym2node[s], sym2node[t]) for s, t in pairs)
 
 
 def _by_rule(truth: so.Truth, files: FileLanguages, profile: CFamilyProfile) -> Counter:

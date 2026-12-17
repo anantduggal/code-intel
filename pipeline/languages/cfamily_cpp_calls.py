@@ -22,12 +22,13 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from copy import copy
+from typing import NamedTuple
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.languages.cfamily import SPEC_CPP
 from pipeline.languages.cfamily_calls import CallLinker, Functions, function_bodies
-from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
+from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core, _fn_declarator
 from pipeline.languages.cfamily_overloads import Hint, choose, plain, template_header
 from pipeline.languages.engine import Grammar
 
@@ -63,8 +64,21 @@ def _scopes(qual: str) -> list[tuple[str, ...]]:
     return [parts[:i] for i in range(len(parts), -1, -1)]
 
 
-class _Members:
-    """C++ functions, methods and classes by qualified name, and each class's fields and bases, read once."""
+class Layout(NamedTuple):
+    """What a class's definition says, read once: its fields (name -> type as written), its base classes, and the
+    methods it declares virtual (`virtual`, `= 0`, `override`, `final`; `~` for its destructor)."""
+
+    fields: dict[str, str]
+    bases: list[str]
+    virtuals: frozenset[str]
+
+
+_NO_LAYOUT = Layout({}, [], frozenset())
+_MEMBER_ITEMS = frozenset({"field_declaration", "declaration", "function_definition"})
+
+
+class Members:
+    """C++ functions, methods and classes by qualified name, and each class's layout, read once."""
 
     def __init__(self, graph, files: list[ParsedFile]) -> None:
         self.by_qual: dict[str, list[Node]] = defaultdict(list)
@@ -72,11 +86,12 @@ class _Members:
         self.classes: dict[str, Node] = {}
         self.aliases: dict[str, str] = {}  # `using string_view = basic_string_view<char>;`: what each alias names
         self.by_start: dict[tuple[str, int], Node] = {}
+        self.methods_in: dict[str, list[Node]] = defaultdict(list)  # a class's methods, by its qualified name
         for n in graph.iter_nodes():
             if (n.metadata or {}).get("language") == "cpp" and n.qualified_name:
                 self._index(n)
         self.files = {f.path: f for f in files}
-        self._layouts: dict[str, tuple[dict[str, str], list[str]]] = {}
+        self._layouts: dict[str, Layout] = {}
 
     def _index(self, n: Node) -> None:
         if n.kind == NodeKind.CLASS:
@@ -88,6 +103,7 @@ class _Members:
             self.by_start[(n.file_path, n.start_line or 0)] = n
             if n.kind == NodeKind.METHOD:
                 self.methods_named[n.name].append(n)
+                self.methods_in[_qual(n).rsplit("::", 1)[0]].append(n)
 
     def lookup(self, written: str, scopes: list[tuple[str, ...]]) -> list[Node]:
         """The functions a name written in these scopes reaches: the innermost scope that has it."""
@@ -113,7 +129,7 @@ class _Members:
         found = self.by_qual.get(f"{cls}::{name}")
         if found or depth > 8:
             return found or []
-        return next((m for b in self.layout(cls)[1] if (m := self.member(b, name, depth + 1))), [])
+        return next((m for b in self.layout(cls).bases if (m := self.member(b, name, depth + 1))), [])
 
     def returned(self, n: Node) -> str | None:
         """The class a function returns (or a pointer to it), read from its signature: `UnitTestImpl* impl()`,
@@ -131,32 +147,59 @@ class _Members:
     def field_type(self, cls: str, name: str, depth: int = 0) -> str | None:
         """The class a field of ``cls`` (or of a base) holds, by its declared type; _OUTSIDE for a type from outside
         the repository, None for no such field."""
-        fields, bases = self.layout(cls)
+        fields, bases, _virtuals = self.layout(cls)
         if name in fields:
             return self.class_named(fields[name], _scopes(f"{cls}::x")) or _OUTSIDE
         return next((t for b in bases if depth < 8 and (t := self.field_type(b, name, depth + 1))), None)
 
-    def layout(self, cls: str) -> tuple[dict[str, str], list[str]]:
-        """A class's fields (name -> type as written) and its base classes, read from its definition's tree."""
+    def layout(self, cls: str) -> Layout:
+        """A class's layout, read from its definition's tree."""
         if cls not in self._layouts:
-            self._layouts[cls] = ({}, [])  # a class deriving from itself through a typo ends here
+            self._layouts[cls] = _NO_LAYOUT  # a class deriving from itself through a typo ends here
             self._layouts[cls] = self._read_layout(cls)
         return self._layouts[cls]
 
-    def _read_layout(self, cls: str) -> tuple[dict[str, str], list[str]]:
+    def _read_layout(self, cls: str) -> Layout:
         node = self.classes.get(cls)
         f = self.files.get(node.file_path) if node is not None else None
         record = _record_at(f, (node.start_line or 1) - 1) if f is not None and node is not None else None
         if record is None or f is None:
-            return {}, []
+            return _NO_LAYOUT
         scopes = _scopes(f"{cls}::x")[1:]
         bases = [b for c in record.named_children if c.type == "base_class_clause" for b in self._bases(c, f, scopes)]
-        return _declared(record.child_by_field_name("body"), f, ("field_declaration",)), bases
+        body = record.child_by_field_name("body")
+        return Layout(_declared(body, f, ("field_declaration",)), bases, _virtual_names(body, f))
 
     def _bases(self, clause, f: ParsedFile, scopes) -> list[str]:
         kinds = ("type_identifier", "qualified_identifier", "template_type")
         names = (_text(f, c) for c in clause.named_children if c.type in kinds)
         return [q for q in (self.class_named(n, scopes) for n in names) if q is not None]
+
+
+def _virtual_names(body, f: ParsedFile) -> frozenset[str]:
+    """The methods a class body declares virtual: `virtual ..`, `.. = 0`, `.. override`, `.. final`; `~` for the
+    destructor, whose name differs from class to class."""
+    items = (c for c in (body.named_children if body is not None else ()) if c.type in _MEMBER_ITEMS)
+    return frozenset(name for name in (_virtual_name(item, f) for item in items) if name is not None)
+
+
+def _virtual_name(item, f: ParsedFile) -> str | None:
+    """The name a member declaration or inline definition declares virtual, or None."""
+    fn = _fn_declarator(item.child_by_field_name("declarator"))
+    name = fn.child_by_field_name("declarator") if fn is not None else None
+    if fn is None or name is None:
+        return None
+    if not _declared_virtual(item, fn, f):
+        return None
+    return "~" if name.type == "destructor_name" else _text(f, name)
+
+
+def _declared_virtual(item, fn, f: ParsedFile) -> bool:
+    """`virtual` before it, `override` or `final` after its parameters, or `= 0`."""
+    pure = item.child_by_field_name("default_value")
+    if any(c.type == "virtual" for c in item.children) or (pure is not None and _text(f, pure) == "0"):
+        return True
+    return any(c.type == "virtual_specifier" for c in fn.children)
 
 
 def _aliased(source: str, name: str) -> str | None:
@@ -229,7 +272,7 @@ def _made(declarator):
 class _Caller:
     """One function body being traced: where it is, its scopes, its class, and the types of its names."""
 
-    def __init__(self, node: Node, definition, f: ParsedFile, members: _Members, resolve) -> None:
+    def __init__(self, node: Node, definition, f: ParsedFile, members: Members, resolve) -> None:
         self.node, self.f, self.path, self.members = node, f, f.path, members
         self.source = f.source  # what `text` reads: the file, or a macro body expanded here (`reading`)
         self.resolve = resolve  # _CppResolver.resolve: a call's result is typed by what the call reaches
@@ -275,7 +318,7 @@ class _Caller:
         """A name's type as its declaration writes it: a parameter's or local's, else a field's of the calling class."""
         if name in self.locals:
             return self.locals[name]
-        return self.members.layout(self.cls)[0].get(name) if self.cls else None
+        return self.members.layout(self.cls).fields.get(name) if self.cls else None
 
     def _name_type(self, name: str) -> str | None:
         """A parameter's or local's declared class, else a field's of the calling class."""
@@ -297,7 +340,7 @@ _TYPE_READERS = {
 class _CppResolver:
     """Which function or method a C++ call expression reaches, and by which rule."""
 
-    def __init__(self, members: _Members, functions: Functions) -> None:
+    def __init__(self, members: Members, functions: Functions) -> None:
         self.members, self.functions = members, functions
 
     def resolve(self, call, caller: _Caller) -> tuple[Node | None, str, str]:
@@ -395,7 +438,7 @@ def _constructed(node):
     return node.parent.child_by_field_name("type"), node.child_by_field_name(field)
 
 
-def _caller_node(members: _Members, f: ParsedFile, definition) -> Node | None:
+def _caller_node(members: Members, f: ParsedFile, definition) -> Node | None:
     """The graph node of a definition: it starts at the definition, or at the `template <..>` line above it."""
     node = members.by_start.get((f.path, definition.start_point[0] + 1))
     parent = definition.parent
@@ -463,7 +506,7 @@ class _Expansions:
 
 def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[str, int]:
     """Add a CALLS edge for each C++ call that resolves; return how many calls each rule linked or left out."""
-    members = _Members(graph, files)
+    members = Members(graph, files)
     functions = Functions(graph, files, language)
     tracer = _Tracer(members, CallLinker(graph, functions, language), _CppResolver(members, functions))
     for f in files:
@@ -475,7 +518,7 @@ def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[s
 class _Tracer:
     """Links the calls of one function definition after another: its initializers' and its body's."""
 
-    def __init__(self, members: _Members, linker: CallLinker, resolver: _CppResolver) -> None:
+    def __init__(self, members: Members, linker: CallLinker, resolver: _CppResolver) -> None:
         self.members, self.linker, self.resolver = members, linker, resolver
         self.expansions = _Expansions(resolver)
 
