@@ -226,3 +226,52 @@ def test_the_section_is_capped_with_the_most_notable_callees_first(git_repo):
     assert len(lines) == 6  # the header and five of the seven callees
     assert "`weak`" in lines[1] or "`maybe`" in lines[1]  # a weak spot or a None return before a plain raise
     assert {"`weak`", "`maybe`"} <= {w for ln in lines[1:3] for w in ("`weak`", "`maybe`") if w in ln}
+
+
+# ── library facts: one table, read through each file's imports, for consumers only ──────────────────────────────
+
+
+def _contract(source: str, name: str, libraries=None):
+    import ast
+
+    from code_intel.constants import NodeKind
+    from code_intel.models import Node
+    from code_intel.review.contracts import contract_of
+    from code_intel.review.libraries import LIBRARIES
+
+    fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name == name)
+    node = Node(f"app/x.py:{name}:Function", name, NodeKind.FUNCTION, "app/x.py", fn.lineno, fn.end_lineno)
+    return contract_of(source.splitlines(), node, LIBRARIES if libraries is None else libraries)
+
+
+def test_every_library_entry_names_its_public_source():
+    from code_intel.review.libraries import LIBRARIES
+
+    assert LIBRARIES and all(lib.name and lib.source.startswith("https://") for lib in LIBRARIES)
+
+
+def test_a_library_call_is_known_through_the_files_imports_aliases_included():
+    src = "import requests as rq\nimport os\n\n\ndef fetch(url):\n    os.remove(url)\n    return rq.get(url)\n"
+    assert _contract(src, "fetch").effects == ("changes the filesystem (line 6)", "calls the network (line 7)")
+
+
+def test_a_local_name_that_shadows_a_library_is_not_that_library():
+    src = "def collect(items):\n    requests = []\n    requests.append(items)\n    return requests\n"
+    shadow = "import requests\n\n\ndef keep(requests):\n    return requests.get(1)\n"
+    assert _contract(src, "collect").effects == () and _contract(shadow, "keep").effects == ()
+
+
+def test_a_context_bound_name_is_read_from_any_import_form():
+    plain = "import flask\n\n\ndef who():\n    return flask.request.args\n"
+    deep = "from flask.globals import request\n\n\ndef who():\n    return request.args\n"
+    for src in (plain, deep):
+        assert _contract(src, "who").needs == ("an app or request context (flask: uses request)",)
+
+
+def test_a_library_reviewing_itself_is_not_its_own_consumer():
+    from code_intel.review.libraries import active
+
+    src = "import requests\n\n\ndef send(url):\n    return requests.get(url)\n"
+    own = active({"requests"})
+    assert all(lib.name != "requests" for lib in own)
+    assert _contract(src, "send", own).effects == ()

@@ -25,10 +25,13 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import Context, Index, qual_of
 from code_intel.review.libraries import (
-    CONTEXT_GLOBALS,
     DEPRECATION_WARNINGS,
-    SIDE_EFFECT_CALLS,
+    LIBRARIES,
     TRANSACTION_METHODS,
+    Library,
+    active,
+    context_of,
+    effect,
 )
 from code_intel.review.model import Evidence, Finding
 
@@ -70,9 +73,49 @@ class _Body:
     returns: list[ast.Return] = field(default_factory=list)
     raises: list[ast.Raise] = field(default_factory=list)
     calls: list[ast.Call] = field(default_factory=list)
-    names: set[str] = field(default_factory=set)
+    names: set[str] = field(default_factory=set)  # names read
+    stored: set[str] = field(default_factory=set)  # names the function binds itself
+    refs: set[str] = field(default_factory=set)  # dotted attribute chains read (``mod.attr.x``)
     handlers: list[ast.ExceptHandler] = field(default_factory=list)
     globals_: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Scope:
+    """How the callee's names resolve: its file's imports, the names it binds itself, the libraries in play."""
+
+    imports: dict[str, str]  # local name -> the dotted name it imports
+    local: frozenset[str]  # parameters and names the function assigns: they shadow any import
+    libraries: tuple[Library, ...]
+
+    def resolve(self, name: str) -> str:
+        """``rq.get`` -> ``requests.get`` through ``import requests as rq``; "" for a name no import binds."""
+        head, _, rest = name.partition(".")
+        if head in self.local or head not in self.imports:
+            return ""
+        return f"{self.imports[head]}.{rest}" if rest else self.imports[head]
+
+
+def file_imports(lines: list[str]) -> dict[str, str]:
+    """Local name -> dotted name, for every absolute import in a file (``import a.b as c``, ``from a import b``)."""
+    try:
+        tree = ast.parse("\n".join(lines))
+    except (SyntaxError, ValueError):
+        return {}
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out.update(_bound_by_import(node))
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            out.update({a.asname or a.name: f"{node.module}.{a.name}" for a in node.names})
+    return out
+
+
+def _bound_by_import(node: ast.Import) -> dict[str, str]:
+    """``import a.b`` binds ``a`` to ``a``; ``import a.b as c`` binds ``c`` to ``a.b``."""
+    return {a.asname: a.name for a in node.names if a.asname} | {
+        a.name.split(".")[0]: a.name.split(".")[0] for a in node.names if not a.asname
+    }
 
 
 def _own_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> _Body:
@@ -95,7 +138,9 @@ def _collect(body: _Body, node: ast.AST) -> None:
     elif isinstance(node, ast.Call):
         body.calls.append(node)
     elif isinstance(node, ast.Name):
-        body.names.add(node.id)
+        (body.names if isinstance(node.ctx, ast.Load) else body.stored).add(node.id)
+    elif isinstance(node, ast.Attribute) and dotted(node):
+        body.refs.add(dotted(node))
     elif isinstance(node, ast.ExceptHandler):
         body.handlers.append(node)
     elif isinstance(node, ast.Global):
@@ -125,21 +170,23 @@ def parse_function(lines: list[str], node: Node) -> tuple[ast.FunctionDef | ast.
     return (fn, start - 1) if fn is not None else None
 
 
-def contract_of(lines: list[str], node: Node) -> Contract:
-    """The contract of the function *node* spans in *lines* (the file's text at HEAD)."""
+def contract_of(lines: list[str], node: Node, libraries: tuple[Library, ...] = LIBRARIES) -> Contract:
+    """The contract of the function *node* spans in *lines* (the file's text at HEAD); library facts only from
+    *libraries*, for names that resolve to them through the file's imports."""
     parsed = parse_function(lines, node)
     if parsed is None:
         return Contract(node.id)
     fn, off = parsed
     body = _own_body(fn)
+    scope = _Scope(file_imports(lines), frozenset(body.stored | set(_params(fn))), libraries)
     return Contract(
         node.id,
         returns_none=_returns_none(fn, body, off),
         none_line=_none_line(body, off),
         raises=_raises(body),
-        needs=_needs(fn, body, lines),
+        needs=_needs(fn, body, scope),
         deprecated=_deprecated(fn, body, off),
-        effects=_effects(body, off),
+        effects=_effects(body, off, scope),
         weak=_weak(fn, body, lines, node, off),
     )
 
@@ -182,26 +229,29 @@ def _raises(body: _Body) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _needs(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, lines: list[str]) -> tuple[str, ...]:
+def _params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    return [a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
+
+
+def _needs(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, scope: _Scope) -> tuple[str, ...]:
     out = ["to be awaited in a running event loop (async def)"] if isinstance(fn, ast.AsyncFunctionDef) else []
-    params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
-    out += [f"the caller's DB session or connection (`{p}`)" for p in params if p in _SESSION_PARAMS][:1]
-    out += _context_needs(body, lines)
+    out += [f"the caller's DB session or connection (`{p}`)" for p in _params(fn) if p in _SESSION_PARAMS][:1]
+    out += _context_needs(body, scope)
     doc = ast.get_docstring(fn) or ""
     m = _PRECONDITION.search(doc.replace("\n", " "))
     out += [f'"{m.group(0).strip()[:110]}" (docstring)'] if m else []
     return tuple(out)
 
 
-def _context_needs(body: _Body, lines: list[str]) -> list[str]:
-    """A context a library's globals need, when the callee's file imports them from it and the callee uses them."""
-    imports = "\n".join(lines[:120])
-    out = []
-    for module, (names, context) in CONTEXT_GLOBALS.items():
-        used = sorted(names & body.names) if f"from {module} import" in imports else []
-        if used:
-            out.append(f"{context} ({module}: uses {', '.join(used)})")
-    return out
+def _context_needs(body: _Body, scope: _Scope) -> list[str]:
+    """A context a library's names need, for each such name the callee reads through an import of that library."""
+    used: dict[str, tuple[Library, set[str]]] = {}
+    for ref in sorted(body.names | body.refs):
+        resolved = scope.resolve(ref)
+        hit = context_of(scope.libraries, resolved) if resolved else None
+        if hit is not None:
+            used.setdefault(hit[0].name, (hit[0], set()))[1].add(hit[1])
+    return [f"{lib.context} ({lib.name}: uses {', '.join(sorted(names))})" for lib, names in used.values()]
 
 
 def _deprecated(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, off: int) -> str:
@@ -232,23 +282,25 @@ def _deprecated_docstring(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return "its docstring says deprecated" if ".. deprecated::" in doc or doc.lower().startswith("deprecated") else ""
 
 
-def _effects(body: _Body, off: int) -> tuple[str, ...]:
+def _effects(body: _Body, off: int, scope: _Scope) -> tuple[str, ...]:
     out: dict[str, int] = {}
-    for call in body.calls:
-        effect = _effect_of(call)
-        if effect and effect not in out:
-            out[effect] = call.lineno + off
+    for call in sorted(body.calls, key=lambda c: c.lineno):
+        what = _effect_of(call, scope)
+        if what and what not in out:
+            out[what] = call.lineno + off
     for name in body.globals_:
         out.setdefault(f"rebinds the global `{name}`", 0)
     return tuple(f"{e} (line {ln})" if ln else e for e, ln in out.items())
 
 
-def _effect_of(call: ast.Call) -> str:
-    """What one call does outside the function: a library call's effect, a transaction method, a file opened to write."""
+def _effect_of(call: ast.Call, scope: _Scope) -> str:
+    """What one call does outside the function: a library call's effect (the call resolved through the file's
+    imports), a transaction method, a file opened to write."""
     name = dotted(call.func)
-    if name == "open":
+    if name == "open" and "open" not in scope.local:
         return "writes files" if _opens_for_writing(call) else ""
-    return next((e for prefix, e in SIDE_EFFECT_CALLS.items() if name.startswith(prefix)), "") or _transaction(name, call)
+    resolved = scope.resolve(name)
+    return (effect(scope.libraries, resolved) if resolved else "") or _transaction(name, call)
 
 
 def _transaction(name: str, call: ast.Call) -> str:
@@ -328,9 +380,10 @@ def contract_lines(ctx: Context, sid: str) -> list[str]:
     """The pack's lines for one changed symbol: the newly relied-on callees whose contracts say most, at most
     _LINES_PER_SYMBOL lines with the header, each cut at _LINE_CHARS."""
     path = ctx.hix.file_of(sid)
+    libraries = consumer_libraries(ctx)
     found = []
     for callee, line in new_callees(ctx, sid):
-        contract = contract_of(ctx.head.lines(callee.file_path), callee)
+        contract = contract_of(ctx.head.lines(callee.file_path), callee, libraries)
         if contract.facts():
             found.append((_weight(contract), callee, line, contract))
     found.sort(key=lambda t: -t[0])
@@ -339,6 +392,28 @@ def contract_lines(ctx: Context, sid: str) -> list[str]:
         for _, callee, line, contract in found[: _LINES_PER_SYMBOL - 1]
     ]
     return ["callees it newly relies on (their contracts):", *(o[:_LINE_CHARS] for o in out)] if out else []
+
+
+def consumer_libraries(ctx: Context) -> tuple[Library, ...]:
+    """The library entries that apply to the repository under review: not the ones it is itself (once per review)."""
+    cached = ctx.__dict__.get("_consumer_libraries")
+    if cached is None:
+        cached = ctx.__dict__["_consumer_libraries"] = active(own_packages(ctx))
+    return cached
+
+
+def own_packages(ctx: Context) -> set[str]:
+    """The repository's own top-level import names at HEAD: ``pkg/__init__.py``, ``src/pkg/__init__.py``, ``mod.py``."""
+    out = set()
+    for n in ctx.hix.nodes.values():
+        if n.kind != NodeKind.FILE:
+            continue
+        parts = n.file_path.split("/")
+        if parts[-1] == "__init__.py" and (len(parts) == 2 or (len(parts) == 3 and parts[0] == "src")):
+            out.add(parts[-2])
+        elif len(parts) == 1 and parts[0].endswith(".py"):
+            out.add(parts[0][:-3])
+    return out
 
 
 def _weight(c: Contract) -> int:
@@ -364,7 +439,7 @@ def check_unchecked_none(ctx: Context) -> list[Finding]:
             continue
         for callee, line in new_callees(ctx, sid):
             if callee.id not in contracts:
-                contracts[callee.id] = contract_of(ctx.head.lines(callee.file_path), callee)
+                contracts[callee.id] = contract_of(ctx.head.lines(callee.file_path), callee, consumer_libraries(ctx))
             found = _unchecked_use(ctx, caller, callee.name, line) if contracts[callee.id].none_line else None
             if found is not None:
                 out.append(_none_finding(ctx, caller, callee, contracts[callee.id], line, found))
