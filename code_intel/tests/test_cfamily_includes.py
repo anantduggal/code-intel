@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
-from pipeline.languages.cfamily_includes import Include, IncludeResolver, add_include_edges, includes
+from code_intel.models import Node
+from pipeline.languages.cfamily_includes import Include, IncludeResolver, add_include_edges, include_macros, includes
 
 REPO = [
     "src/server.c",
@@ -40,6 +42,32 @@ def test_includes_in_every_preprocessor_branch_are_read() -> None:
 
 def test_a_computed_include_has_no_path() -> None:
     assert _paths("#include LUA_USER_H\n#include_next <limits.h>\n") == ["limits.h"]
+
+
+def test_an_include_through_a_macro_reads_the_path_the_macro_names() -> None:
+    named = {"RAX_MALLOC_INCLUDE": ("rax_malloc.h", False)}
+    found = list(includes(b"#include RAX_MALLOC_INCLUDE /* the allocator */\n#include LUA_USER_H\n", named.get))
+    assert found == [Include(1, "rax_malloc.h", False)]
+
+
+def _macro(name: str, source: str, cfg: tuple[str, ...] = ()) -> Node:
+    meta = {"language": "c", "macro": True, "cfg": list(cfg)}
+    return Node(id=f"src/rax.c:{name}:Constant", name=name, kind=NodeKind.CONSTANT, file_path="src/rax.c", source=source, metadata=meta)
+
+
+def test_a_macro_names_an_include_when_the_repository_gives_it_one_default_path() -> None:
+    """redis's rax.c has `#ifndef RAX_MALLOC_INCLUDE` / `#define RAX_MALLOC_INCLUDE "rax_malloc.h"`, then
+    `#include RAX_MALLOC_INCLUDE`: a build that passes no `-D` includes that default. A path chosen by the platform,
+    or one of two, is not taken."""
+    nodes = [
+        _macro("RAX_MALLOC_INCLUDE", '#define RAX_MALLOC_INCLUDE "rax_malloc.h"', ("!defined(RAX_MALLOC_INCLUDE)",)),
+        _macro("SYS_H", "#define SYS_H <sys/x.h>"),
+        _macro("PLATFORM_H", '#define PLATFORM_H "mac.h"', ("defined(__APPLE__)",)),
+        _macro("TWICE_H", '#define TWICE_H "a.h"'),
+        _macro("TWICE_H", '#define TWICE_H "b.h"'),
+        _macro("NOT_A_PATH", "#define NOT_A_PATH 3"),
+    ]
+    assert include_macros(nodes) == {"RAX_MALLOC_INCLUDE": ("rax_malloc.h", False), "SYS_H": ("sys/x.h", True)}
 
 
 def test_a_quoted_include_lands_beside_the_includer_first() -> None:

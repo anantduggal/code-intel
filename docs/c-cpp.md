@@ -66,7 +66,10 @@ most builds set them up:
    `include/leveldb/db.h`). Among several, the nearest to the includer wins. An angle include takes a file outside
    its includer's directory first, because the compiler does not look there for `<...>`: redis-cli.c's `<sds.h>` is
    hiredis's.
-4. An include that matches no repository file is external. So is `#include MACRO`, which has no literal path.
+4. An include that matches no repository file is external.
+5. `#include NAME` lands where NAME's path does when the repository defines NAME once, as a path, under no condition
+   but its own `#ifndef NAME`: redis's rax.c defines `RAX_MALLOC_INCLUDE` as `"rax_malloc.h"` that way, and a build
+   that passes no `-D` includes it. Any other `#include NAME` has no path.
 
 ## How a C call is resolved
 
@@ -211,13 +214,12 @@ branch is read: the edges from the branches it skipped are extra by design.
 | Repository | Imports recall | Precision on the branches built |
 |---|---|---|
 | lua 5.4.7 | 1.000 (450 / 450) | 1.000 |
-| redis 7.2.17 | 0.997 (1217 / 1221) | 0.998 |
+| redis 7.2.17 | 0.998 (1218 / 1221) | 0.998 |
 | fmt 12.1.0 | 1.000 (372 / 372) | 1.000 |
 | leveldb 1.23 (C++) | 1.000 (463 / 463) | 1.000 |
 | leveldb 1.23 (C API) | 1.000 (6 / 6) | 1.000 |
 
-redis's misses are an include through a macro (`#include RAX_MALLOC_INCLUDE`) and three targets the graph has no file
-for: `commands.def`, and a `release.h` the build generates.
+redis's misses are three targets the graph has no file for: `commands.def`, and a `release.h` the build generates.
 
 Calls, graded against the same scip-clang indexes: a call is a reference to a function, method or macro followed
 by `(`, inside a function's body, and the caller is that function. Pairs of (caller, callee) are counted once.
@@ -225,7 +227,7 @@ by `(`, inside a function's body, and the caller is that function. Pairs of (cal
 | Repository | Calls recall | Precision | Function calls alone: recall, precision |
 |---|---|---|---|
 | lua 5.4.7 | 0.993 (5581 / 5623) | 0.986 | 0.990, 0.997 |
-| redis 7.2.17 | 0.964 (21118 / 21899) | 0.991 | 0.965, 0.994 |
+| redis 7.2.17 | 0.966 (21159 / 21899) | 0.991 | 0.966, 0.994 |
 | leveldb 1.23 (C++) | 0.955 (1747 / 1830) | 0.989 | |
 | fmt 12.1.0 (C++, library and tests) | 0.701 (3523 / 5026) | 0.784; 0.909 outside templates | |
 
@@ -255,7 +257,7 @@ What is left. In lua (42 pairs), 29 are functions passed by value as a macro's a
 expansion at the macro's name, and the `(` after that name reads as a call. The other 13 include calls whose
 definition a build option chooses: lua.c's `setsignal` and ldo.c's `LUAI_THROW` and `LUAI_TRY`, under
 `defined(LUA_USE_POSIX)`. In redis
-(781 pairs), 352 are the by-value effect: `module.c` registers its API by address through `REGISTER_API(name)`,
+(740 pairs), 352 are the by-value effect: `module.c` registers its API by address through `REGISTER_API(name)`,
 which pastes `RM_ ## name`. The rest are mostly macros whose definition depends on the platform (`atomicIncr` and its
 family, `redis_fsync`, `zmalloc_size`: 89) and `_serverAssert` calls (57) made through macros the default build does
 not settle. The index was built on macOS, so its `zmalloc_size` is the `__APPLE__` one; on Linux it is glibc's.
