@@ -51,27 +51,34 @@ OPTIONAL_TOOLS: tuple[str, ...] = (
 REVIEW_TOOL = "review_context"
 
 
+#: Every tool name CODE_INTEL_TOOLS may list one by one.
+_KNOWN_TOOLS: tuple[str, ...] = CORE_TOOLS + OPTIONAL_TOOLS
+
+#: Names that stand for a set of tools.
+_GROUPS: dict[str, tuple[str, ...]] = {"core": CORE_TOOLS, "all": _KNOWN_TOOLS, "advanced": ADVANCED_TOOLS}
+
+
 def enabled_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
-    """The tool names to serve, from ``CODE_INTEL_TOOLS`` (comma-separated names, ``core`` and ``all``)."""
+    """The tool names to serve, from ``CODE_INTEL_TOOLS``: comma-separated tool names and the groups ``core``,
+    ``all`` and ``advanced``. Unset or empty means ``core``; an unknown name is logged and ignored."""
     raw = (env if env is not None else os.environ).get(ENV_VAR, "").strip()
     names = {n.strip() for n in raw.split(",") if n.strip()} or {"core"}
     out: set[str] = set()
     for name in names:
-        if name == "core":
-            out.update(CORE_TOOLS)
-        elif name == "all":
-            out.update(CORE_TOOLS + OPTIONAL_TOOLS)
-        elif name == "advanced":
-            out.update(ADVANCED_TOOLS)
-        elif name in CORE_TOOLS or name in OPTIONAL_TOOLS:
+        if name in _GROUPS:
+            out.update(_GROUPS[name])
+        elif name in _KNOWN_TOOLS:
             out.add(name)
         else:
-            logger.warning("%s: unknown tool %r ignored (known: %s)", ENV_VAR, name, ", ".join(CORE_TOOLS + OPTIONAL_TOOLS))
+            logger.warning("%s: unknown tool %r ignored (known: %s)", ENV_VAR, name, ", ".join(_KNOWN_TOOLS))
     return frozenset(out)
 
 
 #: Keys whose value maps names to schemas (a parameter may be called "title"; that one stays).
 _NAME_MAPS = ("properties", "$defs", "definitions")
+
+#: The null branch of pydantic's ``anyOf [X, null]`` for an optional X (either position).
+_NULL = {"type": "null"}
 
 
 def compact_schema(schema: Any) -> Any:
@@ -82,20 +89,26 @@ def compact_schema(schema: Any) -> Any:
         return [compact_schema(s) for s in schema]
     if not isinstance(schema, dict):
         return schema
-    out: dict[str, Any] = {}
-    for key, value in schema.items():
-        if key == "title":
-            continue
-        if key in _NAME_MAPS and isinstance(value, dict):
-            out[key] = {name: compact_schema(sub) for name, sub in value.items()}
-        else:
-            out[key] = compact_schema(value)
+    out = {key: _compact_value(key, value) for key, value in schema.items() if key != "title"}
+    return _without_null_branch(out)
+
+
+def _compact_value(key: str, value: Any) -> Any:
+    """``value`` compacted; under a name map, each named schema is compacted but the names stay, "title" too."""
+    if key in _NAME_MAPS and isinstance(value, dict):
+        return {name: compact_schema(sub) for name, sub in value.items()}
+    return compact_schema(value)
+
+
+def _without_null_branch(out: dict[str, Any]) -> dict[str, Any]:
+    """``out`` with ``anyOf [X, null]`` replaced by X's keys and a null default dropped; any other ``out`` as is."""
     any_of = out.get("anyOf")
-    if isinstance(any_of, list) and len(any_of) == 2 and {"type": "null"} in any_of:
-        out.pop("anyOf")
-        out.update(next(s for s in any_of if s != {"type": "null"}))
-        if "default" in out and out["default"] is None:
-            out.pop("default")
+    if not (isinstance(any_of, list) and len(any_of) == 2 and _NULL in any_of):
+        return out
+    out.pop("anyOf")
+    out.update(next(s for s in any_of if s != _NULL))
+    if "default" in out and out["default"] is None:
+        out.pop("default")
     return out
 
 
