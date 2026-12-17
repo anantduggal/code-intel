@@ -92,6 +92,20 @@ class _Sources:
                 self._cache[path] = b""
         return self._cache[path]
 
+    def read_rel(self, rel: str) -> bytes:
+        """A file by its path from the repository root, read or not by a plug-in (`commands.def`); empty if none or
+        outside the repository."""
+        return b"" if rel.startswith(("../", "/")) or rel == ".." else self.read(self.mount + rel)
+
+    def names_in(self, rel_dir: str) -> list[str]:
+        """The names in a directory of the repository, as the disk spells them; none if it cannot be listed."""
+        if rel_dir.startswith(("../", "/")) or rel_dir == "..":
+            return []
+        try:
+            return sorted(p.name for p in (self.root / rel_dir).iterdir())
+        except OSError:
+            return []
+
     def of_language(self, language: str) -> list[str]:
         """The graph paths of the files ``language`` reads, sorted."""
         return sorted(p for p in self.paths if source_language(self.rel(p), self.has_c, self.has_cpp, lambda p=p: self.read(p)) == language)
@@ -102,6 +116,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
     spec: LanguageSpec
     calls_module: str  # the module whose trace_calls(graph, files, language) adds the CALLS edges
     heritage_module: str | None = None  # the module whose add_heritage(graph, files) adds EXTENDS and IMPLEMENTS
+    roots_module: str | None = None  # the module whose add_roots(graph, files, language, repo) readies dead code
 
     def __init__(self) -> None:
         self._grammar = Grammar(self.spec)
@@ -135,7 +150,8 @@ class _CFamilyPlugin(BaseLanguagePlugin):
 
     def trace_calls(self, graph, symtab, ctx):
         """Heritage first, where the language has it (``heritage_module``), then CALLS from every function body, by
-        the language's tracer (``calls_module``); the parsed files are released after."""
+        the language's tracer (``calls_module``), then dead code's roots (``roots_module``); the parsed files are
+        released after."""
         files = self._files.pop(f"{ctx.name}\0{ctx.root}", None)
         if files and self.heritage_module:
             stats = importlib.import_module(self.heritage_module).add_heritage(graph, files)
@@ -143,6 +159,9 @@ class _CFamilyPlugin(BaseLanguagePlugin):
         if files:
             stats = importlib.import_module(self.calls_module).trace_calls(graph, files, self.id)
             ctx.log(f"{self.display_name} calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
+        if files and self.roots_module:
+            stats = importlib.import_module(self.roots_module).add_roots(graph, files, self.id, _Sources(graph, ctx))
+            ctx.log(f"{self.display_name} dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         return graph
 
     def resolve_imports(self, graph, symtab, ctx):
@@ -188,6 +207,7 @@ class CPlugin(_CFamilyPlugin):
     display_name = "C"
     maturity = "L3"
     calls_module = "pipeline.languages.cfamily_calls"
+    roots_module = "pipeline.languages.cfamily_roots"
     spec = SPEC_C
     extensions = SPEC_C.extensions
     grammar_module = SPEC_C.grammar_module

@@ -586,14 +586,22 @@ def test_test_files_are_found_by_directory_and_name(graph) -> None:
     assert is_test_path("test/util.c") and is_test_path("db/version_set_test.cc") and not is_test_path("src/testing.c")
 
 
-def test_dead_code_skips_c_family_until_calls_are_traced(graph) -> None:
+def test_dead_code_judges_c_functions_and_skips_cpp_and_macros(graph) -> None:
+    """C's calls are traced and its roots modelled (cfamily_roots.py, test_cfamily_roots.py), so a C function a default
+    build compiles is judged; one under `#if defined(_WIN32)` is not. C++'s roots are not modelled yet, and a macro is
+    never judged: a macro use is not a CALLS edge."""
     syms = [
         n
         for n in graph.iter_nodes()
         if (n.metadata or {}).get("language") in ("c", "cpp") and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD)
     ]
-    assert syms and all(n.metadata["calls_traced"] is False for n in syms)
-    assert not [n.id for n in syms if n.metadata.get("dead_status") == "dead"]
+    cpp = [n for n in syms if n.metadata["language"] == "cpp"]
+    c_functions = [n for n in syms if n.metadata["language"] == "c" and not n.metadata.get("macro")]
+    c_macros = [n for n in syms if n.metadata["language"] == "c" and n.metadata.get("macro")]
+    assert cpp and all(n.metadata["calls_traced"] is False and "dead_status" not in n.metadata for n in cpp)
+    assert c_functions and all(n.metadata["calls_traced"] is True for n in c_functions)
+    assert [n.metadata.get("cfg") for n in c_functions if "dead_status" not in n.metadata] == [["defined(_WIN32)"]]
+    assert c_macros and all("dead_status" not in n.metadata for n in c_macros)
 
 
 def _imports(g) -> set[tuple[str, str]]:

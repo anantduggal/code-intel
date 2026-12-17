@@ -11,9 +11,10 @@ An out-of-line definition ``void Cart::size() {}`` is a method of ``Cart`` when 
 name, else a function in namespace ``Cart``: the syntax alone cannot tell, so `collect_classes` reads every C++ file
 before any symbol is emitted.
 
-C calls are traced (cfamily_calls.py), C++ calls not yet. Every symbol still carries ``calls_traced: False``, so dead
-code and communities skip them: dead code also needs the functions a program uses by address (a callback in a table),
-which are not traced.
+C symbols carry ``calls_traced: True`` and ``dead_code_roots: False``; once the calls are traced, cfamily_roots.py lifts
+the second from functions, with their roots and the uses that are not calls (a callback in a table), so dead code judges
+C functions and nothing else. C++ symbols still carry ``calls_traced: False``: their roots (virtual methods,
+constructors, templates) are not modelled yet, so dead code and communities skip them.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ from pipeline.languages.cfamily_text import (
 from pipeline.languages.engine import text
 
 _SOURCE_CAP = 4000
+# what dead code and communities may read from a symbol, per language (decision 0060; cfamily_roots.py)
+_TRACED: dict[str, dict[str, bool]] = {"c": {"calls_traced": True, "dead_code_roots": False}, "cpp": {"calls_traced": False}}
 _DEFERRED = "\0deferred"  # parent_id of an out-of-line member: its DEFINES edge is added once its class is known
 
 # declarator wrappers around a declared name, outermost first in the tree
@@ -234,7 +237,7 @@ class Emitter:
         return node_id, qual
 
     def _metadata(self, scope: Scope, meta: dict) -> dict:
-        out = {"language": self.f.language, "calls_traced": False, **meta}
+        out = {"language": self.f.language, **_TRACED[self.f.language], **meta}
         if scope.gates:
             out["cfg"] = list(scope.gates)
         if scope.template:
