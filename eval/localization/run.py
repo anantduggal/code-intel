@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import shutil
 import subprocess
@@ -137,6 +138,21 @@ def checkout_and_build(
     return graph_dir(db), src
 
 
+def _repo_pipeline() -> None:
+    """Import the repo's ``pipeline`` package, which a graph.pickle's symbol table names (pipeline.symbol_table). Run as
+    a script, this folder is first on sys.path and its pipeline.py (the A/B harness's retrieval agent) would stand for
+    the package, so the package is imported with this folder off the path; once imported, it stays the one used."""
+    if getattr(sys.modules.get("pipeline"), "__path__", None) is not None:
+        return
+    here, saved = Path(__file__).resolve().parent, list(sys.path)
+    sys.modules.pop("pipeline", None)
+    sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != here]
+    try:
+        importlib.import_module("pipeline.symbol_table")
+    finally:
+        sys.path[:] = saved
+
+
 def index_from_graph(graphs: Path, sources: Path, work: Path, sha: str, rebuild: bool) -> tuple[Path, Path]:
     """(index dir, source root) from a graph built elsewhere: only the search indexes are written, with this code."""
     from code_intel.graph_diff import load_graph
@@ -146,6 +162,7 @@ def index_from_graph(graphs: Path, sources: Path, work: Path, sha: str, rebuild:
     out = work / sha / "index"
     if rebuild or not (out / "symbols.json").exists():
         out.mkdir(parents=True, exist_ok=True)
+        _repo_pipeline()
         graph = load_graph(graphs / sha / "graph.pickle")
         write_search_indexes(graph, out, generate_text_representations(graph), source_roots={"": sources / sha})
     return out, sources / sha

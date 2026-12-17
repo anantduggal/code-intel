@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -183,6 +184,51 @@ def test_gold_from_a_patch_takes_existing_innermost_definitions():
     # count for nothing
     assert gold.funcs == ["pkg/m.py:K.a", "pkg/m.py:top"]
     assert gold.files == ["pkg/m.py"]
+
+
+def test_run_as_a_script_loads_a_prebuilt_graph_whose_pickle_names_the_repos_pipeline_package(tmp_path):
+    """Run as a script, the harness's folder is first on sys.path, and its pipeline.py must not stand for the repo's
+    ``pipeline`` package: a graph.pickle from ``code-intel build`` holds a SymbolTable (pipeline.symbol_table)."""
+    sources = tmp_path / "sources"
+    _, index_dir, _ = build_shop_repo(sources / "abc123")
+    (tmp_path / "graphs" / "abc123").mkdir(parents=True)
+    shutil.copy(index_dir / "graph.pickle", tmp_path / "graphs" / "abc123" / "graph.pickle")
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text(
+        json.dumps(
+            {
+                "instance_id": "shop-1",
+                "repo": "example/shop",
+                "base_commit": "abc123",
+                "problem_statement": "Cancelling an order that already shipped succeeds: OrderService.cancel should refuse it.",
+                "edit_functions": ["shop/orders.py:OrderService.cancel"],
+            }
+        )
+    )
+    root = _EVAL_DIR.parents[1]
+    out = tmp_path / "result.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_EVAL_DIR / "run.py"),
+            "--tasks",
+            str(tasks),
+            "--graphs",
+            str(tmp_path / "graphs"),
+            "--sources",
+            str(sources),
+            "--work",
+            str(tmp_path / "work"),
+            "--out",
+            str(out),
+        ],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root)},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert json.loads(out.read_text())["summary"]["func@10"]["n"] == 1
 
 
 def test_a_run_scores_each_task_on_its_sets_gold_or_else_its_patch_and_compares_with_a_baseline(tmp_path):
