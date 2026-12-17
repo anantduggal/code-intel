@@ -65,6 +65,12 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--verify", "verify_path", default=None, metavar="FILE",
               help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
                    "keep the ones it supports, drop the rest, each with a reason")
+@click.option("--run-tests", "run_tests", is_flag=True, default=False,
+              help="Also run the tests code-intel selects for the change, at the base and at the head, with pytest: "
+                   "a test that passed before and fails after (or a new test that fails) is a finding. Executes the "
+                   "repository's tests")
+@click.option("--test-python", default=None, metavar="PYTHON",
+              help="Interpreter that runs the repository's tests for --run-tests (default: the one running code-intel)")
 @click.option("--description", default=None, metavar="FILE",
               help="Also check this pull-request description against the diff ('-' reads stdin)")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
@@ -78,7 +84,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    no_model: bool, plain: bool, backend: str, review_model: str, max_issues: int, draws: int,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
-                   description: str | None, with_rules: bool, out_path: Path | None, verbose: bool) -> None:
+                   run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
+                   out_path: Path | None, verbose: bool) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -96,6 +103,11 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
+    if run_tests and report.context is not None:
+        from code_intel.qa.test_runs import check_test_regressions
+
+        found = check_test_regressions(report, repo_path, python=test_python or sys.executable)
+        report.findings = _merge(report.findings + found)
     reach = _reach(report, reach_tokens) if with_reach or not no_model else None
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,

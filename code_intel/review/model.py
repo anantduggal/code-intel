@@ -32,6 +32,7 @@ RULES: dict[str, str] = {
                                     "description never names",
     "description-claim-unmet": "a rename or removal the description announces but the diff does not carry out",
     "description-tests": "tests the description claims that the diff does not add, or that do not reach the change",
+    "test-regression": "a selected test passes at the base and fails at the head, or a new test fails (--run-tests)",
     "llm": "found by the optional LLM pass (--llm), kept only where the graph can place it",
     "repo-rule-unmet": "the repository's own contributor rules (base side) ask for tests, a changelog entry or "
                        "versionadded / versionchanged, and the change does not do it (--rules)",
