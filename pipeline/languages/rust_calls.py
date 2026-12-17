@@ -155,115 +155,163 @@ class _TypeParser:
         return tok
 
     def type(self, depth: int = 0):
+        """One type, read from the current token: a reference or a pointer (what it points to), a tuple, a slice, a
+        `dyn` / `impl` bound (`_BY_FIRST`), or a path; None for what is not followed."""
         if depth > 12:
             return None
         tok = self.peek()
-        if tok == "&":
-            self.take()
-            if self.peek().startswith("'"):
-                self.take()
-            if self.peek() == "mut":
-                self.take()
-            return self.type(depth + 1)
-        if tok == "*":
-            self.take()
-            if self.peek() in ("const", "mut"):
-                self.take()
-            return self.type(depth + 1)
-        if tok == "(":
-            self.take()
-            elems = []
-            while self.peek() not in (")", ""):
-                elems.append(self.type(depth + 1))
-                if self.peek() == ",":
-                    self.take()
-                elif self.peek() != ")":
-                    return None
-            self.take()
-            return ("tuple", elems)
-        if tok == "[":
-            self.take()
-            elem = self.type(depth + 1)
-            level = 1
-            while level and self.peek():
-                t = self.take()
-                level += t == "["
-                level -= t == "]"
-            return ("path", ("[]",), [elem], {})
-        if tok in ("dyn", "impl"):
-            self.take()
-            bounds = []
-            while True:
-                if self.peek().startswith("'") or self.peek() == "?":
-                    self.take()
-                    if self.peek() and self.peek() not in ("+", ",", ">", ")"):
-                        self.take()
-                else:
-                    b = self.path(depth + 1)
-                    if b is None:
-                        break
-                    bounds.append(b)
-                if self.peek() != "+":
-                    break
-                self.take()
-            return ("bound", bounds)
+        read = self._BY_FIRST.get(tok)
+        if read is not None:
+            return read(self, depth)
         if tok == "<":  # <T as Trait>::Assoc: an associated type, not followed
             return None
         if tok in ("fn", "unsafe", "extern", "for", "_", "!", ""):
             return None
         return self.path(depth + 1)
 
+    def _reference(self, depth: int):
+        """`&'a mut T`: T."""
+        self.take()
+        if self.peek().startswith("'"):
+            self.take()
+        if self.peek() == "mut":
+            self.take()
+        return self.type(depth + 1)
+
+    def _pointer(self, depth: int):
+        """`*const T`, `*mut T`: T."""
+        self.take()
+        if self.peek() in ("const", "mut"):
+            self.take()
+        return self.type(depth + 1)
+
+    def _tuple(self, depth: int):
+        self.take()
+        elems = []
+        while self.peek() not in (")", ""):
+            elems.append(self.type(depth + 1))
+            if self.peek() == ",":
+                self.take()
+            elif self.peek() != ")":
+                return None
+        self.take()
+        return ("tuple", elems)
+
+    def _slice(self, depth: int):
+        """`[T]` and `[T; N]`: a slice of T."""
+        self.take()
+        elem = self.type(depth + 1)
+        level = 1
+        while level and self.peek():
+            t = self.take()
+            level += t == "["
+            level -= t == "]"
+        return ("path", ("[]",), [elem], {})
+
+    def _bound(self, depth: int):
+        """`dyn A + B + 'a`, `impl Trait<..> + ?Sized`: the traits' paths."""
+        self.take()
+        bounds = []
+        while True:
+            if self.peek().startswith("'") or self.peek() == "?":
+                self._skip_modifier()
+            else:
+                b = self.path(depth + 1)
+                if b is None:
+                    break
+                bounds.append(b)
+            if self.peek() != "+":
+                break
+            self.take()
+        return ("bound", bounds)
+
+    def _skip_modifier(self) -> None:
+        """A lifetime, or `?` and the trait it relaxes (`?Sized`)."""
+        self.take()
+        if self.peek() and self.peek() not in ("+", ",", ">", ")"):
+            self.take()
+
+    _BY_FIRST: ClassVar[dict[str, Callable]] = {
+        "&": _reference,
+        "*": _pointer,
+        "(": _tuple,
+        "[": _slice,
+        "dyn": _bound,
+        "impl": _bound,
+    }
+
     def path(self, depth: int):
+        """`a::b::C<T, Item = U>`, and `Fn(A) -> R`: ("path", segments, type arguments, associated types)."""
         segs: list[str] = []
         args: list = []
         assoc: dict = {}
         if self.peek() == "::":
             self.take()
         while True:
-            tok = self.peek()
-            if not re.match(r"[A-Za-z_]", tok) or tok in ("dyn", "impl", "as"):
+            if not _is_segment(self.peek()):
                 return None if not segs else ("path", tuple(segs), args, assoc)
             segs.append(self.take())
-            if self.peek() == "::" and self.peek(1) == "<":
-                self.take()
+            self._skip_turbofish_colons()
             if self.peek() == "<":
-                self.take()
-                args, assoc = [], {}
-                while self.peek() not in (">", ""):
-                    if self.peek().startswith("'"):
-                        self.take()
-                    elif re.match(r"[A-Za-z_]", self.peek()) and self.peek(1) == "=":
-                        name = self.take()
-                        self.take()
-                        assoc[name] = self.type(depth + 1)
-                    else:
-                        start = self.i
-                        args.append(self.type(depth + 1))
-                        if self.i == start:  # a const generic or anything unparsed: skip one token
-                            self.take()
-                    if self.peek() == ",":
-                        self.take()
-                self.take()
+                args, assoc = self._generic_args(depth)
             elif self.peek() == "(" and segs[-1] in _FN_TRAITS:
-                self.take()
-                fargs = []
-                while self.peek() not in (")", ""):
-                    start = self.i
-                    fargs.append(self.type(depth + 1))
-                    if self.i == start:
-                        self.take()
-                    if self.peek() == ",":
-                        self.take()
-                self.take()
-                ret = None
-                if self.peek() == "->":
-                    self.take()
-                    ret = self.type(depth + 1)
-                return ("path", tuple(segs), [], {"(args)": fargs, "Output": ret})
+                return self._fn_sugar(segs, depth)
             if self.peek() == "::":
                 self.take()
                 continue
             return ("path", tuple(segs), args, assoc)
+
+    def _skip_turbofish_colons(self) -> None:
+        """The `::` of `Vec::<T>`."""
+        if self.peek() == "::" and self.peek(1) == "<":
+            self.take()
+
+    def _generic_args(self, depth: int) -> tuple[list, dict]:
+        """`<'a, T, Item = U>`: the type arguments and the associated types named."""
+        self.take()
+        args: list = []
+        assoc: dict = {}
+        while self.peek() not in (">", ""):
+            if self.peek().startswith("'"):
+                self.take()
+            elif re.match(r"[A-Za-z_]", self.peek()) and self.peek(1) == "=":
+                name = self.take()
+                self.take()
+                assoc[name] = self.type(depth + 1)
+            else:
+                args.append(self._type_or_skip(depth))
+            if self.peek() == ",":
+                self.take()
+        self.take()
+        return args, assoc
+
+    def _fn_sugar(self, segs: list[str], depth: int):
+        """`Fn(A, B) -> R`: its arguments as `(args)` and R as `Output`."""
+        self.take()
+        fargs = []
+        while self.peek() not in (")", ""):
+            fargs.append(self._type_or_skip(depth))
+            if self.peek() == ",":
+                self.take()
+        self.take()
+        ret = None
+        if self.peek() == "->":
+            self.take()
+            ret = self.type(depth + 1)
+        return ("path", tuple(segs), [], {"(args)": fargs, "Output": ret})
+
+    def _type_or_skip(self, depth: int):
+        """A type; a const generic or anything it cannot read is skipped, one token."""
+        start = self.i
+        t = self.type(depth + 1)
+        if self.i == start:
+            self.take()
+        return t
+
+
+def _is_segment(tok: str) -> bool:
+    """Whether a token can be a path segment (a name, not `dyn`, `impl` or `as`)."""
+    return bool(re.match(r"[A-Za-z_]", tok)) and tok not in ("dyn", "impl", "as")
 
 
 _PARSED: dict[str, object] = {}
