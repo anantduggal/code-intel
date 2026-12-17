@@ -18,7 +18,7 @@ from code_intel.mcp.hints import detect_changes_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType
 from pipeline.languages import all_extensions, load_plugins
 
-# File extensions that map to graph symbols.
+# The installed language plug-ins.
 _PLUGINS = load_plugins()
 # Files whose change can change the graph: every language plug-in's extensions.
 _GRAPH_EXTENSIONS = set(all_extensions(_PLUGINS))
@@ -32,17 +32,18 @@ def _scope_extensions(scope: str) -> tuple[str, ...]:
     return tuple(sorted(plugin.extensions)) if plugin else ()
 
 
-def _tracks(file_path: str) -> bool:
+def _is_graph_file(file_path: str) -> bool:
     """True when a change to ``file_path`` can change the graph: some language plug-in reads its extension."""
     return any(file_path.endswith(ext) for ext in _GRAPH_EXTENSIONS)
 
 
 def _in_scope(graph_files: list[str], scope: ScopeType) -> list[str]:
-    """The changed graph files a scope keeps. "be" and "fe" keep their language's files; "cross" keeps none, because
-    no changed file is cross-repo (flags are not files); no scope keeps them all."""
+    """The changed graph files a scope keeps. "be" and "fe" keep their language's files, and "cross" keeps none,
+    because no changed file is cross-repo (flags are not files). Without a scope, or with any other value, every
+    file is kept."""
     if scope == "cross":
         return []
-    if scope in _SCOPE_LANGUAGE:
+    if isinstance(scope, str) and scope in _SCOPE_LANGUAGE:
         extensions = _scope_extensions(scope)
         return [f for f in graph_files if f.endswith(extensions)]
     return graph_files
@@ -101,10 +102,12 @@ def _map_changes(adapter: KuzuAdapter, changed: list[str], scope: ScopeType) -> 
     Only files some language reads can map to symbols, and the scope narrows those. So a changed file no language
     reads is always unmapped, and a graph file outside the scope is not listed at all.
     """
-    graph_files = _in_scope([f for f in changed if _tracks(f)], scope)
+    graph_files = _in_scope([f for f in changed if _is_graph_file(f)], scope)
     nodes = _map_files_to_nodes(adapter, graph_files) if graph_files else []
     mapped_files = {n["file_path"] for n in nodes}
-    return nodes, [f for f in changed if not _tracks(f)] + [f for f in graph_files if f not in mapped_files]
+    not_read = [f for f in changed if not _is_graph_file(f)]
+    without_symbols = [f for f in graph_files if f not in mapped_files]
+    return nodes, not_read + without_symbols
 
 
 def _repo_from_file(file_path: str) -> str:
@@ -125,7 +128,9 @@ def _grouped(nodes: list[dict[str, Any]], key: Callable[[dict[str, Any]], str]) 
 def _file_lines(nodes: list[dict[str, Any]]) -> list[str]:
     """A ``### file`` heading per changed file, in path order, each followed by its symbols and a blank line."""
     lines: list[str] = []
-    for file_path, symbols in sorted(_grouped(nodes, lambda n: n["file_path"]).items()):
+    by_file = _grouped(nodes, lambda n: n["file_path"])
+    for file_path in sorted(by_file):
+        symbols = by_file[file_path]
         lines.append(f"### {file_path}\n")
         lines += [f"- {format_symbol_ref(n['name'], n['file_path'], n['start_line'])} ({n['kind']})" for n in symbols]
         lines.append("")
@@ -134,11 +139,13 @@ def _file_lines(nodes: list[dict[str, Any]]) -> list[str]:
 
 def _symbol_lines(nodes: list[dict[str, Any]], scope: ScopeType) -> list[str]:
     """The changed symbols by file. An unscoped diff that spans more than one repository gets a ``##`` heading per
-    repository, in the usual order, with its files under it."""
+    repository, in ``_REPO_ORDER``, with its files under it."""
     if not nodes:
         return ["No symbols mapped to changed files.\n"]
+    if scope is not None:
+        return _file_lines(nodes)
     by_repo = _grouped(nodes, lambda n: _repo_from_file(n["file_path"]))
-    if scope is not None or len(by_repo) <= 1:
+    if len(by_repo) <= 1:
         return _file_lines(nodes)
     lines: list[str] = []
     for repo_key in _REPO_ORDER:
@@ -172,8 +179,8 @@ def format_detect_changes(
         ref: Git ref to diff against, or None for working tree changes.
         staleness_header: Pre-formatted staleness warning (may be empty).
         include_hints: Include the Next Steps hint section (default True).
-        scope: Repo filter. "fe" keeps .ts/.tsx files, "be" keeps .py files,
-            "cross" keeps nothing, None shows all partitioned by repo.
+        scope: Repo filter. "fe" keeps the TypeScript plug-in's files (.ts, .tsx, .js and the
+            rest), "be" keeps .py files, "cross" keeps nothing, None shows all partitioned by repo.
 
     Returns:
         Structured markdown with changed symbols grouped by file, plus
