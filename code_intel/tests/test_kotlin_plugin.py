@@ -149,6 +149,18 @@ MISREAD = {
             fun balance(): Int = 0
         }
         """,
+    f"{MAIN}/Till.kt": """
+        package shop
+
+        class Till
+        @PublishedApi internal constructor(val id: Int) {
+            fun open(): Int {
+                val copy = id
+                get(copy)
+                return copy
+            }
+        }
+        """,
     f"{MAIN}/Meter.kt": """
         package shop
 
@@ -348,3 +360,13 @@ def test_layouts_the_grammar_fails_on_are_masked_and_keep_their_lines(tmp_path: 
     ledger, meter = f"{MAIN}/Ledger.kt", f"{MAIN}/Meter.kt"
     assert (nodes[f"{ledger}:Ledger.balance:Method"].start_line, nodes[f"{meter}:Meter.read:Method"].start_line) == (5, 8)
     assert _meta(nodes[f"{ledger}:Ledger.Ledger:Method"])["visibility"] == "internal"
+
+
+@needs_grammar
+def test_a_file_masking_does_not_make_parse_is_read_as_written(tmp_path: Path) -> None:
+    """Till.kt has the split constructor and a second trap the masks do not cover (a `get(..)` call after a local
+    `val`). Masked, it still fails and loses even its class; read as written, the class stays."""
+    db = tmp_path / "o" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(_repo(tmp_path, MISREAD)), "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    assert f"{MAIN}/Till.kt:Till:Class" in _kotlin(load_graph(db.parent))

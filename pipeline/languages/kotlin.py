@@ -295,7 +295,7 @@ class KotlinPlugin(BaseLanguagePlugin):
         self.stats = Counter()
         for fnode in sorted(files, key=lambda n: n.file_path):
             try:
-                source = _mask_grammar_traps((ctx.root / fnode.file_path[len(mount) :]).read_bytes().replace(b"\x00", b" "))
+                source = self._parseable((ctx.root / fnode.file_path[len(mount) :]).read_bytes().replace(b"\x00", b" "))
             except OSError:
                 self.stats["unreadable"] += 1
                 continue
@@ -309,6 +309,13 @@ class KotlinPlugin(BaseLanguagePlugin):
             f"skipped): {s['types']} types, {s['functions']} functions, {s['methods']} methods, {s['constants']} constants"
         )
         return graph
+
+    def _parseable(self, raw: bytes) -> bytes:
+        """``raw`` with ``_GRAMMAR_TRAPS`` masked, when that makes it parse without an error; else ``raw``. Where an
+        error remains, masking only moves the damage: okio's ByteString.kt then parsed past the constructor, and the
+        rest of its class floated out as 39 top-level functions, wrong where the unmasked parse only missed them."""
+        masked = _mask_grammar_traps(raw)
+        return masked if masked != raw and not self._grammar.parse(masked).root_node.has_error else raw
 
     def extract(self, source: bytes) -> Facts:
         """Package, definitions in source order and whether the tree has syntax errors, for one file."""
