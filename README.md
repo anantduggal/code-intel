@@ -30,7 +30,8 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
   definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
   history behind a symbol), `tests_for` (the tests that exercise a symbol or a diff), `overview` (the shape of a
-  folder, file or community) and more are opt-in (see [MCP server](#mcp-server)).
+  folder, file or community), `changes` (what changed lately, in and around a symbol, file or folder) and more are
+  opt-in (see [MCP server](#mcp-server)).
 - **Generated docs, no LLM:** `code-intel docs` writes a page per module. Each page has its purpose, entry points,
   key types, a Mermaid call map, tests, dead code and owners. Its history says why each change was made: the PR,
   the issues and the reason from the commit message, by the same rules as `why`
@@ -144,6 +145,7 @@ These keep the optional `scope` parameter (`fe` / `be` / `cross` / null).
 | `span` | Which code emits this trace span? Emitting symbol, callers and tests ([docs](docs/span.md)) |
 | `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |
 | `overview` | What is this part of the codebase? A folder's, file's or community's entry points, hubs, dependencies both ways and packages, counted from the graph ([docs](docs/overview.md)) |
+| `changes` | What changed in and around a symbol, a file or a folder since a date or a ref: the commits (PRs and reasons), the symbols changed with lines added and removed, and a symbol's callers and callees that changed too ([docs](docs/changes.md)) |
 | `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test / vitest command that runs them ([docs](docs/tests-for.md)) |
 | `list_features` | Browse the feature doc catalog |
 | `feature_context` | Read a full feature document |
