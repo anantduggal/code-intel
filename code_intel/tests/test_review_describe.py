@@ -213,7 +213,7 @@ def test_review_command_checks_a_description_file(shop, tmp_path):
     _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
     desc = tmp_path / "pr.md"
     desc.write_text("refactor: no behaviour change")
-    res = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--format", "json",
+    res = CliRunner().invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--format", "json",
                                    "--description", str(desc)])
     assert res.exit_code == 0, res.output
     assert any(f["rule"] == "description-contradiction" for f in json.loads(res.output)["findings"])

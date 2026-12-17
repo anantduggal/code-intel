@@ -96,8 +96,10 @@ def review(
     cache_dir: Path | None = None,
     checks=DEFAULT_CHECKS,
     log: Callable[[str], None] = lambda _m: None,
+    graphs: bool = True,
 ) -> Report:
-    """Review the change *spec* (or *base* → *head*) of the git repository at *repo*."""
+    """Review the change *spec* (or *base* → *head*) of the git repository at *repo*. ``graphs=False`` stops after the
+    diff: no graph, no checks (the plain-model control of an evaluation)."""
     repo = repo.resolve()
     t0 = time.perf_counter()
     if base is None or head is None:
@@ -115,6 +117,9 @@ def review(
             report.notes.append("no changes in range")
             if head_sha != WORKTREE:  # a clean working tree is a normal state; an explicit empty range is not
                 report.problems.append(empty_range(spec or f"{base}..{head}"))
+            report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
+            return report
+        if not graphs:
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
         t = time.perf_counter()

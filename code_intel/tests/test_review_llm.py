@@ -101,7 +101,7 @@ def test_the_cli_passes_both_switches(cart, monkeypatch):
     prompts: list[str] = []
     model = _model(_answer(("tax", 6)))
     monkeypatch.setattr("code_intel.review.llm._anthropic_complete", lambda p, m: prompts.append(p) or model(p, m))
-    args = ["review", "HEAD~1..HEAD", "--repo", str(cart.path), "--format", "json", "--no-cache", "--llm"]
+    args = ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(cart.path), "--format", "json", "--no-cache", "--llm"]
     out = json.loads(CliRunner().invoke(cli, [*args, "--llm-findings", "3", "--llm-draws", "2"]).output)
     assert len(prompts) == 2 and all("Report at most 3 findings" in p for p in prompts)
     assert any("2 of 2 draws" in n for n in out["notes"])

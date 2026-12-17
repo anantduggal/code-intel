@@ -1,0 +1,255 @@
+"""The review's answer, ISSUES first: each with a severity, a place, one sentence, code-intel's evidence and a fix.
+
+A model reviews the change over code-intel's facts; the graph checks are evidence, not the review. Each model claim
+is grounded first: one that names a file, line, symbol or caller the graph does not have is dropped (the drops are
+counted, never shown). Then the EVIDENCE decides the severity, never the model's own score (a competitor found a
+model-scored severity "nearly random", and one false blocker costs more trust than ten misses):
+
+- blocker: code-intel PROVED it. A graph rule in ``PROVEN_RULES`` fired: a rule joins only with a measured precision
+  of 0.9 or more on DEV, over 20 or more findings.
+- major: a graph error from a rule not yet measured, or a model claim that cites a code-intel fact (a caller or callee
+  to depth 2, or a test that reaches the change).
+- minor: any other claim that survives grounding.
+- pre-existing: a claim away from the change that names no changed symbol. Never a blocker; listed last.
+
+Graph warnings and notes go to the model as candidates. Without a model (``--no-model``, for CI), the graph's errors
+and warnings are the issues.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any
+
+from code_intel.review.checks import qual_of
+from code_intel.review.reach import changed_symbols, walk
+from code_intel.review.verify import Verifier, claim_of
+
+if TYPE_CHECKING:
+    from code_intel.review.checks import Context
+    from code_intel.review.model import Finding, Report
+
+SEVERITIES = ("blocker", "major", "minor", "pre-existing")
+
+#: Graph rules whose findings are proof, and why. A rule joins with a measured DEV precision >= 0.9 over n >= 20.
+PROVEN_RULES: dict[str, str] = {
+    "test-regression": "a test that reaches the change passes at the base and fails at the head",
+}
+DEPTH = 2  # callers and callees this many hops from a changed symbol count as code-intel facts
+# verify's reasons for a place that is about the change: on it, inside a changed symbol, in a caller or callee of it,
+# or in a test that names it. Anything else is away from the change.
+_ABOUT_CHANGE = ("on a changed line", "from a changed line", "inside changed", "of the change", "names changed")
+_SAME_PLACE = 2  # lines: a model claim this close to a graph issue in one file is about the same thing
+
+
+@dataclass
+class Cite:
+    """One piece of an issue's evidence, and what code-intel knows of it (``fact`` empty: nothing)."""
+
+    kind: str  # caller | callee | test | check | diff
+    text: str
+    path: str = ""
+    line: int | None = None
+    symbol: str = ""
+    fact: str = ""
+
+
+@dataclass
+class Issue:
+    severity: str
+    path: str
+    line: int | None
+    what: str  # ONE sentence: what goes wrong, for which input or caller
+    evidence: list[Cite] = field(default_factory=list)
+    fix: str = ""
+    symbol: str = ""
+    source: str = "model"  # model | graph | model+graph
+    why: str = ""  # why this severity
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class Answer:
+    """The issues, the notes, and what the model claimed and the grounding dropped."""
+
+    issues: list[Issue] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    model: str = ""  # "" when no model ran (code-intel's checks alone)
+    claims: int = 0
+    dropped: Counter[str] = field(default_factory=Counter)
+
+    def counts(self) -> dict[str, int]:
+        c = Counter(i.severity for i in self.issues)
+        return {s: c[s] for s in SEVERITIES}
+
+    def headline(self) -> str:
+        """The line a reader sees first: how many issues of each severity, or plainly that there are none."""
+        c = self.counts()
+        found = sum(c[s] for s in SEVERITIES[:3])
+        if not found:
+            head = "No issues found"
+        else:
+            head = f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor"
+        return head + (f" (+{c['pre-existing']} pre-existing)" if c["pre-existing"] else "")
+
+    def verdict(self) -> str:
+        c = self.counts()
+        return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] else "no-issues"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict(),
+            "headline": self.headline(),
+            "issues": [i.to_dict() for i in self.issues],
+            "notes": self.notes,
+            "counts": self.counts(),
+            "model": self.model,
+            "claims": self.claims,
+            "dropped": dict(self.dropped),
+        }
+
+
+def answer(report: Report, claims: list[dict[str, Any]] | None = None, model: str = "", plain: bool = False) -> Answer:
+    """The review's answer. *claims* are the model's issues (``None``: no model ran, the graph's checks alone).
+    ``plain``: the plain-model control of an evaluation, the claims as the model gave them, with no graph."""
+    if plain:
+        return Answer([_plain(c) for c in claims or []], list(report.notes), model, len(claims or []))
+    issues, notes = from_graph(report, with_model=claims is not None)
+    out = Answer(notes=notes + list(report.notes), model=model)
+    if claims is not None and report.context is not None:
+        found, out.dropped = ground(claims, report)
+        out.claims = len(claims)
+        issues = _joined(issues, found)
+    out.issues = sorted(issues, key=lambda i: (SEVERITIES.index(i.severity), i.path, i.line or 0))
+    return out
+
+
+def from_graph(report: Report, *, with_model: bool) -> tuple[list[Issue], list[str]]:
+    """The graph findings as issues (errors; warnings too without a model) and the rest as notes."""
+    issues, notes = [], []
+    for f in report.ranked():
+        if f.source != "graph":
+            continue
+        if f.severity == "error" or (f.severity == "warning" and not with_model):
+            issues.append(_graph_issue(f))
+        else:
+            notes.append(f"{f.title} ({f.path}:{f.line})" if f.line else f.title)
+    return issues, notes
+
+
+def _graph_issue(f: Finding) -> Issue:
+    proof = PROVEN_RULES.get(f.rule)
+    cites = [Cite("check", e.note, e.path, e.line, fact=e.fact or f.rule) for e in f.evidence[:4]]
+    why = f"proved by code-intel: {proof}" if proof else f"code-intel rule {f.rule}; its precision is not measured yet"
+    return Issue(
+        "blocker" if proof else "major", f.path, f.line, f.title, cites, f.suggestion, qual_of(f.symbol) if f.symbol else "", "graph", why
+    )
+
+
+def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], Counter[str]]:
+    """The model's claims the graph supports, each graded by its evidence, and the drops counted by reason."""
+    ctx = report.context
+    verifier, facts = Verifier(ctx, report), Facts(ctx, report)
+    kept, dropped = [], Counter()
+    for raw in claims:
+        verdict = verifier(
+            claim_of({"path": raw.get("path"), "line": raw.get("line"), "title": raw.get("what", ""), "symbol": raw.get("symbol", "")})
+        )
+        if not verdict["kept"]:
+            dropped[_reason(verdict["reason"])] += 1
+            continue
+        issue = Issue(
+            "minor",
+            str(raw.get("path", "")),
+            raw.get("line"),
+            str(raw.get("what", "")),
+            [facts.cite(e) for e in raw.get("evidence") or [] if isinstance(e, dict)],
+            str(raw.get("fix", "")),
+            str(raw.get("symbol", "")),
+        )
+        kept.append(facts.grade(issue, verdict["reason"]))
+    return kept, dropped
+
+
+class Facts:
+    """What code-intel knows around the change: callers and callees to ``DEPTH`` hops, and the reaching tests."""
+
+    def __init__(self, ctx: Context, report: Report) -> None:
+        changed = changed_symbols(ctx)
+        self.changed_names = {_short(qual_of(i)) for i in changed | ctx.removed_ids}
+        self.near = {_short(qual_of(r.sid)): r for r in walk(ctx.hix, changed, DEPTH, DEPTH)}
+        self.tests = list(report.tests_to_run) + [t for c in report.changed for t in c.tests]
+
+    def cite(self, e: dict[str, Any]) -> Cite:
+        kind, symbol = str(e.get("kind", "diff")), _short(str(e.get("symbol", "")))
+        line = e.get("line") if isinstance(e.get("line"), int) else None
+        c = Cite(kind, str(e.get("text", ""))[:300], str(e.get("path", "")), line, symbol)
+        reached = self.near.get(symbol)
+        if kind in ("caller", "callee") and reached is not None and reached.direction == kind:
+            c.fact = f"{kind} of `{_short(qual_of(reached.via))}`, {reached.hop} hop{'s' * (reached.hop > 1)}"
+        elif kind == "test" and symbol and any(symbol in t for t in self.tests):
+            c.fact = "a test that reaches the change"
+        return c
+
+    def grade(self, issue: Issue, place: str) -> Issue:
+        """The severity the evidence supports (a model claim is never a blocker on its own word)."""
+        named = {issue.symbol and _short(issue.symbol)} | {c.symbol for c in issue.evidence}
+        if not any(p in place for p in _ABOUT_CHANGE) and not named & self.changed_names:
+            issue.severity, issue.why = "pre-existing", "away from the change, and names no changed symbol"
+        elif cited := [c.fact for c in issue.evidence if c.fact]:
+            issue.severity, issue.why = "major", "cites code-intel: " + "; ".join(cited[:3])
+        else:
+            issue.why = "no code-intel fact cited"
+        return issue
+
+
+def _plain(raw: dict[str, Any]) -> Issue:
+    cites = [
+        Cite(
+            str(e.get("kind", "diff")),
+            str(e.get("text", ""))[:300],
+            str(e.get("path", "")),
+            e.get("line") if isinstance(e.get("line"), int) else None,
+            str(e.get("symbol", "")),
+        )
+        for e in raw.get("evidence") or []
+        if isinstance(e, dict)
+    ]
+    return Issue(
+        "minor",
+        str(raw.get("path", "")),
+        raw.get("line"),
+        str(raw.get("what", "")),
+        cites,
+        str(raw.get("fix", "")),
+        str(raw.get("symbol", "")),
+        why="plain-model control: no code-intel",
+    )
+
+
+def _joined(graph: list[Issue], model: list[Issue]) -> list[Issue]:
+    """The graph's issues, each taking the model's clearer sentence, fix and evidence when the model found the same
+    place, then the model's other issues. The graph's severity stands: it rests on proof or on a rule."""
+    out, rest = list(graph), []
+    for m in model:
+        g = next((g for g in graph if g.path == m.path and abs((g.line or 0) - (m.line or 0)) <= _SAME_PLACE), None)
+        if g is None:
+            rest.append(m)
+            continue
+        g.what, g.fix = m.what or g.what, m.fix or g.fix
+        g.evidence, g.source = m.evidence + g.evidence, "model+graph"
+    return out + rest
+
+
+def _reason(reason: str) -> str:
+    """A drop reason without its specifics (the names and lines), for the summary's counts."""
+    return re.sub(r"`[^`]*`|\b\d+\b|\S+/\S+", "_", reason).split(":")[0].strip()
+
+
+def _short(name: str) -> str:
+    return PurePosixPath(name.replace(".", "/")).name if name else ""

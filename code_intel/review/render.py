@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from typing import TYPE_CHECKING
+
 from code_intel.review.model import Finding, Report
+
+if TYPE_CHECKING:
+    from code_intel.review.issues import Answer, Cite, Issue
 
 _ICON = {"error": "✖", "warning": "▲", "info": "·"}
 
@@ -109,3 +115,71 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
         lines += ["<details><summary>Tests that reach the change</summary>", "",
                   *[f"- `{t}`" for t in report.tests_to_run[:30]], "", "</details>", ""]
     return "\n".join(lines)
+
+
+# -- the review's answer: ISSUES first (code_intel.review.issues) -------------------------------------------------------
+
+
+def render_answer(report: Report, answer: Answer) -> str:
+    """Terminal text: the header, the count line, each issue (severity, place, one sentence, code-intel's evidence,
+    the fix), then NOTES and SUMMARY. The count line is first, whatever the review found."""
+    out = [_header(report, answer), "", answer.headline(), *_prefixed("INCOMPLETE REVIEW: ", report.problems)]
+    for n, issue in enumerate(answer.issues, 1):
+        out += ["", f"{n}  {issue.severity.upper():12} {_loc(issue.path, issue.line)}" + _sym(issue.symbol),
+                f"   {issue.what}"]
+        out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
+        out += [f"   fix        {issue.fix}"] if issue.fix else []
+        out += [f"   severity   {issue.why}"] if issue.why else []
+    out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
+    return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}"]) + "\n"
+
+
+def render_answer_markdown(report: Report, answer: Answer) -> str:
+    """The PR body: the count line, a table of the issues, each issue with its evidence folded, then NOTES, SUMMARY
+    and a machine line for CI (``<!-- code-intel-review: {...} -->``)."""
+    lines = ["### code-intel review", "", f"**{answer.headline()}**", "",
+             *_prefixed("> **Incomplete review:** ", report.problems, end="\n")]
+    if answer.issues:
+        lines += ["| # | severity | where | what |", "|---|---|---|---|"]
+        lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {i.what} |" for n, i in enumerate(answer.issues, 1)]
+    for n, issue in enumerate(answer.issues, 1):
+        lines += ["", f"#### {n}. {issue.severity.upper()} · `{_loc(issue.path, issue.line)}`", "", issue_comment(issue)]
+    lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
+    counts = {s: answer.counts()[s] for s in ("blocker", "major", "minor")}
+    return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "",
+                      f"<!-- code-intel-review: {json.dumps(counts, separators=(',', ':'))} -->"]) + "\n"
+
+
+def issue_comment(issue: Issue) -> str:
+    """One issue as a PR comment, inline at its line: severity and sentence, the evidence, the fix."""
+    lines = [f"**{issue.severity.upper()}** · {issue.what}"]
+    if issue.evidence:
+        lines += ["", "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
+    lines += [f"\n**Fix:** {issue.fix}"] if issue.fix else []
+    return "\n".join(lines + ([f"\n_Severity: {issue.why}._"] if issue.why else []))
+
+
+def _header(report: Report, answer: Answer) -> str:
+    who = f"{answer.model} + code-intel" if answer.model else "code-intel checks only (no model)"
+    return (f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
+            f"    {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · {who}")
+
+
+def _cite(c: Cite, md: bool = False) -> str:
+    where, sym = (f"`{_loc(c.path, c.line)}`" if md else _loc(c.path, c.line)), (f" `{c.symbol}`" if c.symbol else "")
+    text = f": `{c.text}`" if md and c.text else f": {c.text}" if c.text else ""
+    return f"{where}{sym}{text}" + (f"  (code-intel: {c.fact})" if c.fact else "")
+
+
+def _sym(symbol: str) -> str:
+    return f"  `{symbol}`" if symbol else ""
+
+
+def _summary(report: Report, answer: Answer) -> str:
+    parts = [answer.headline()]
+    if answer.model:
+        drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())
+        parts.append(f"the model made {answer.claims} claim(s); code-intel dropped {sum(answer.dropped.values())}"
+                     + (f" ({drops})" if drops else ""))
+    el = report.stats.get("elapsed_s")
+    return " · ".join(parts + ([f"{el:.0f} s"] if el is not None else []))

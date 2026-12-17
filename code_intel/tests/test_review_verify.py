@@ -117,7 +117,7 @@ def test_the_cli_verifies_a_file_and_keeps_each_finding_whole(shop, tmp_path):
     findings = tmp_path / "findings.json"
     findings.write_text(json.dumps([_at("shop/cart.py", 5, "kept") | {"severity": "high"}, _at("x.py", 1, "gone")]))
     run = CliRunner().invoke(
-        cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--format", "json", "--verify", str(findings)]
+        cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--format", "json", "--verify", str(findings)]
     )
     out = json.loads(run.output)
     assert out["schema"] == "code-intel.verify/1" and out["counts"] == {"findings": 2, "kept": 1, "dropped": 1}

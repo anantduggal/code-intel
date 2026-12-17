@@ -54,13 +54,25 @@ _VOTE_BONUS = 0.15  # confidence a place gains when every draw reports it (still
 _RANK_STEP = 0.01  # confidence a finding loses per place before it in its draw, so the model's order is kept
 
 
-def build_prompt(diff_text: str, context: str | None, max_diff: int = 60_000, reach: str = "", max_findings: int | None = None) -> str:
+def build_prompt(
+    diff_text: str,
+    context: str | None,
+    max_diff: int = 60_000,
+    reach: str = "",
+    max_findings: int | None = None,
+    instructions: str = "",
+    depends: str = "",
+) -> str:
+    """The model's prompt: *instructions* (default: the findings answer), the diff, what depends on the change
+    (*depends*: a heading line, then one line per dependent), code-intel's facts, the reach."""
     if len(diff_text) > max_diff:
         diff_text = diff_text[:max_diff] + "\n… (diff truncated)"
-    parts = [INSTRUCTIONS] + ([RANKED.format(n=max_findings)] if max_findings else [])
+    parts = [instructions or INSTRUCTIONS] + ([RANKED.format(n=max_findings)] if max_findings and not instructions else [])
     if context is not None:
         parts += ["", GRAPH_NOTE]
     parts += ["", "## Diff", "```diff", diff_text, "```"]
+    if depends:
+        parts += ["", "## " + depends]
     if context is not None:
         parts += ["", "## Code graph", context or "(no changed symbols)"]
     if reach:
@@ -247,9 +259,137 @@ def _absorb(into: Finding, other: Finding) -> None:
 
 
 def _anthropic_complete(prompt: str, model: str) -> str:
-    from code_intel.extras import require
+    from code_intel.review.backend import api_complete
 
-    sdk = require("synthesis", "anthropic")
-    client = sdk.Anthropic()
-    msg = client.messages.create(model=model, max_tokens=4000, messages=[{"role": "user", "content": prompt}])
-    return "".join(getattr(b, "text", "") for b in msg.content)
+    return api_complete(prompt, model)
+
+
+# -- the review's issues (the default review: a model over code-intel's facts) ----------------------------------------
+
+REVIEW_MODEL = "claude-opus-5-5"
+
+ISSUES = """You are reviewing a code change before it merges{intro}
+
+For each changed function: compare the old and the new code, and ask whether its contract changed. Does the return \
+value change (type, None, empty, units)? The exceptions it raises? The meaning or order of its arguments? Its side \
+effects (writes, I/O, state)? What it requires of its inputs? On a yes, check every caller {callers} against the \
+new behaviour, and the tests that pin the old one. Report a problem only with a call site, a test, or the changed \
+line that shows it.
+
+Report only real problems this change introduces: a crash, a wrong result, a broken caller, a security hole, lost \
+data. No style, naming, praise, "consider" remarks or missing tests.{graph}
+
+Answer with one JSON object and nothing else:
+{{"issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
+"symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
+"evidence": [{{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", \
+"text": "<the line of code or test that shows it>"}}], "fix": "<one sentence>"}}]}}
+Copy evidence from {source}, with their paths and lines. Report at most {n} issues, the most likely real first. \
+If nothing is wrong, answer {{"issues": []}}."""
+
+#: The prompt's parts that name code-intel; the plain-model control of an evaluation gets the other column, so the two
+#: arms differ in code-intel alone.
+_WITH = {
+    True: {
+        "intro": ", with code-intel's facts about the code around it: for each changed symbol its callers (with "
+        "the calling lines, also in files the diff does not touch), the tests that reach it, the graph "
+        "checks' findings, and the code of callers and callees outside the diff.",
+        "callers": "code-intel lists",
+        "source": "code-intel's facts and the diff above",
+        "graph": " Treat the graph checks' findings as verified facts; report one only to say what it breaks, in a clearer sentence.",
+    },
+    False: {"intro": ".", "callers": "you can find", "source": "the diff above", "graph": ""},
+}
+
+
+def issues_prompt(max_issues: int, facts: bool = True) -> str:
+    return ISSUES.format(n=max_issues, **_WITH[facts])
+
+
+def parse_issues(text: str) -> list[dict[str, Any]]:
+    """The ``issues`` list of the first JSON object in *text* (tolerant of prose around it)."""
+    m = re.search(r"\{.*\}", text or "", re.DOTALL)
+    try:
+        data = json.loads(m.group(0)) if m else {}
+    except json.JSONDecodeError:
+        return []
+    rows = data.get("issues", []) if isinstance(data, dict) else []
+    return [
+        r | {"path": str(r.get("path", "")).removeprefix("b/").removeprefix("a/"), "line": _int(r.get("line"))}
+        for r in rows
+        if isinstance(r, dict)
+    ]
+
+
+def issues_pass(
+    repo: Path,
+    report: Report,
+    complete: Callable[[str, str], str],
+    *,
+    model: str = REVIEW_MODEL,
+    reach: str = "",
+    max_issues: int = 10,
+    draws: int = 1,
+    facts: bool = True,
+    log: Callable[[str], None] = lambda _m: None,
+) -> list[dict[str, Any]]:
+    """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
+    control): every draw's, each place once (the first draw's wording). Grounding and severity come after
+    (:mod:`code_intel.review.issues`)."""
+    if facts and report.context is None:
+        return []
+    context = pack_context(report, report.context) if facts else None
+    diff = diff_text(repo, report.base_sha, report.head_sha)
+    prompt = build_prompt(
+        diff, context, reach=reach if facts else "", instructions=issues_prompt(max_issues, facts), depends=_depends(repo, report, diff)
+    )
+    log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
+    claims: list[dict[str, Any]] = []
+    for answer in _ask(complete, prompt, model, draws):
+        claims += [c for c in parse_issues(answer) if not any(_near(c, d) for d in claims)]
+    return claims
+
+
+GREP_NOTE = (
+    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep: lines that name a function the diff "
+    "changes). For each listed caller, check it still holds under the new behaviour."
+)
+_DEF = re.compile(r"^[+-]?\s*(?:async\s+)?def\s+(\w+)|^@@.*@@.*\bdef\s+(\w+)", re.MULTILINE)
+
+
+def _depends(repo: Path, report: Report, diff: str) -> str:
+    """What depends on the change, prefetched for the model: from code-intel's graph, or, for the plain-model control
+    (no graph), from git grep, so the two arms get the same kind of list and differ in where it comes from."""
+    from code_intel.review.reach import DEPENDENTS, DEPENDENTS_NOTE, dependents
+
+    if report.context is not None:
+        rows = dependents(report.context, {c.name: c.tests for c in report.changed})
+        return f"{DEPENDENTS_NOTE}\n{rows}" if rows else ""
+    names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
+    rows = [row for name in names for row in _grep(repo, report.head_sha, name)][:DEPENDENTS]
+    return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
+
+
+def _grep(repo: Path, head: str, name: str) -> list[str]:
+    """``- path:line: text`` for each line at *head* that names *name* and does not define it."""
+    try:
+        out = git(repo, "grep", "-n", "-w", "-I", name, head if head != WORKTREE else "HEAD", "--", "*.py")
+    except RuntimeError:
+        return []  # git grep exits 1 when nothing matches
+    rows = []
+    for hit in str(out).splitlines():
+        _, path, line, text = [*hit.split(":", 3), "", "", ""][:4]
+        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text):
+            rows.append(f"- {path}:{line}: {text.strip()[:160]}")
+    return rows
+
+
+def _near(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return a["path"] == b["path"] and abs((a["line"] or 0) - (b["line"] or 0)) <= NEAR_LINES
+
+
+def _int(v: Any) -> int | None:
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
