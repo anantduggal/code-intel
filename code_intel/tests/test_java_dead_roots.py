@@ -153,3 +153,29 @@ def test_unknown_receiver_remains_conservative_within_the_module(tmp_path: Path)
     graph, plugin = _parse(tmp_path, files)
     apply_roots(graph, tmp_path, files, index=plugin._index)
     assert "alive_reference" in _facts(graph, "Store.refresh")["dead_code_root"]
+
+
+def test_eval_command_lists_only_tracked_candidates_at_their_name_lines(git_repo, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+
+    from eval.dead.polyglot.java_methods import main
+
+    repo = git_repo("shop")
+    repo.write(
+        "src/Checkout.java",
+        """class Checkout {
+    private void
+        spare() {}
+    void spare(int count) {}
+    public static void main(String[] args) { run(); }
+    private static void run() {}
+}
+""",
+    )
+    repo.git("add", "src/Checkout.java")
+    repo.write("src/Local.java", "class Local { private void untracked() {} }")
+    main(["--repo", str(repo.path)])
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"file": "src/Checkout.java", "line": 3, "name": "spare"},
+        {"file": "src/Checkout.java", "line": 4, "name": "spare"},
+    ]
