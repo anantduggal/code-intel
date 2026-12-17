@@ -164,6 +164,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     reason, never a quiet fall back to the checks alone."""
     from code_intel.review.backend import NoBackend, pick
     from code_intel.review.issues import answer
+    from code_intel.review.linemap import git_diff
     from code_intel.review.llm import issues_pass
 
     if backend is None:
@@ -179,7 +180,9 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         click.echo(f"Error: the model review failed ({type(exc).__name__}: {exc}); --no-model runs code-intel's "
                    "checks alone", err=True)
         sys.exit(2)
-    return answer(report, claims, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""), plain=plain)
+    diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
+    return answer(report, claims, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""), plain=plain,
+                  diff=diff)
 
 
 def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None:
@@ -188,7 +191,7 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None
     if name is None:
         return
     from code_intel.review.backend import NoBackend, checker
-    from code_intel.review.crosscheck import crosscheck
+    from code_intel.review.crosscheck import Checked, crosscheck
     from code_intel.review.llm import diff_text
 
     try:
@@ -198,11 +201,10 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None
         sys.exit(2)
     if picked is None:
         why = "--checker none" if name == "none" else "no second model family: the codex CLI is not on PATH"
-        answer.checked(answer.issues, "", 0, why)
+        answer.checked(Checked(kept=answer.issues, unverified=len(answer.issues), error=why))
         return
     _, complete, model = picked
-    done = crosscheck(repo, report, answer.issues, complete, model, diff_text(repo, report.base_sha, report.head_sha))
-    answer.checked(done.kept, done.by, done.rejected, done.error)
+    answer.checked(crosscheck(repo, report, answer.issues, complete, model, diff_text(repo, report.base_sha, report.head_sha)))
 
 
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:

@@ -179,8 +179,9 @@ def _summary(report: Report, answer: Answer) -> str:
     parts = [answer.headline()]
     if answer.model:
         drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())
-        parts.append(f"the model made {answer.claims} claim(s); code-intel dropped {sum(answer.dropped.values())}"
+        parts.append(f"the model made {answer.claims} claim(s); {sum(answer.dropped.values())} moved to NOTES as not grounded"
                      + (f" ({drops})" if drops else ""))
-        parts.append(f"{answer.checked_by} rejected {answer.rejected}" if answer.checked_by else "UNVERIFIED by a second model family")
+        parts.append(f"{answer.checked_by} rejected {answer.rejected}, left {answer.unverified} unverified" if answer.checked_by
+                     else "UNVERIFIED by a second model family")
     el = report.stats.get("elapsed_s")
     return " · ".join(parts + ([f"{el:.0f} s"] if el is not None else []))

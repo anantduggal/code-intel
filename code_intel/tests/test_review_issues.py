@@ -104,6 +104,7 @@ def test_the_evidence_not_the_model_decides_severity_and_made_up_claims_are_drop
         ("minor", "shop/cart.py", 3),  # on the change, but no code-intel fact cited
     ]
     assert (data["claims"], sum(data["dropped"].values()), data["verdict"]) == (3, 1, "changes-requested")
+    assert any(n.startswith("not grounded (names `ghost_total`") for n in data["notes"])  # demoted, never dropped
     assert data["headline"] == "2 issues: 0 blocker, 1 major, 1 minor" and "findings" in data and "schema" in data
 
 
@@ -177,8 +178,9 @@ def test_the_other_family_keeps_what_it_confirms_and_rejects_the_rest(shop, mode
     model["real"] = lambda k: "yes" if k == 1 else "no"
     data = json.loads(run(shop, "--format", "json")[1])
     assert [i["path"] for i in data["issues"]] == ["shop/api.py"]
-    assert (data["checked_by"], data["rejected"], data["unchecked"]) == ("checker-x", 1, "")
+    assert (data["checked_by"], data["rejected"], data["unverified"], data["unchecked"]) == ("checker-x", 1, 0, "")
     assert data["issues"][0]["why"].endswith("; confirmed by checker-x: shown")
+    assert "rejected by checker-x (shown): The empty-cart branch returns None, not 0. (shop/cart.py:3)" in data["notes"]
     asked = model["checks"][0]
     assert "### candidate 1: shop/api.py:5" in asked and "base:" in asked and "head:" in asked and "return None" in asked
 
@@ -226,3 +228,23 @@ def test_an_entry_point_with_no_caller_in_the_graph_is_unknown_not_uncalled(git_
     assert "UNKNOWN FROM THE GRAPH: shop/web.py:7 total_route has no caller and no selected test" in prompt
     assert "callers: unknown from the graph, not none: `total_route` is a route handler" in prompt
     assert "tests that reach it: none found" not in prompt
+
+
+def test_a_candidate_without_a_verdict_is_kept_unverified_never_a_silent_no(shop, model):
+    model["issues"] = [CALLER]
+    model["real"] = lambda _k: "maybe"
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert len(data["issues"]) == 1 and data["unverified"] == 1
+    assert data["issues"][0]["why"].endswith("; UNVERIFIED: checker-x gave no verdict")
+
+
+def test_the_checker_sees_the_code_each_cited_fact_points_at(shop, model):
+    model["issues"] = [CALLER | {"evidence": [CALLER["evidence"][0] | {"fact": "[caller:shop/api.py:5]"}]}]
+    run(shop)
+    assert "code the cited facts point at:" in model["checks"][0] and "return total(items) + 1" in model["checks"][0]
+
+
+def test_the_plain_control_moves_a_claim_away_from_the_diff_to_notes(shop, model):
+    model["issues"] = [CALLER]  # shop/api.py is not in the diff: only code-intel links it to the change
+    data = json.loads(run(shop, "--plain", "--format", "json")[1])
+    assert data["issues"] == [] and any(n.startswith("not on the change (diff only)") for n in data["notes"])

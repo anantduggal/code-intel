@@ -31,6 +31,8 @@ from code_intel.review.verify import Verifier, claim_of
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
+    from code_intel.review.crosscheck import Checked
+    from code_intel.review.linemap import Diff
     from code_intel.review.model import Finding, Report
 
 SEVERITIES = ("blocker", "major", "minor", "pre-existing")
@@ -85,7 +87,8 @@ class Answer:
     claims: int = 0
     dropped: Counter[str] = field(default_factory=Counter)
     checked_by: str = ""  # the other family's model that confirmed the issues (stage 4), "" when none did
-    rejected: int = 0  # candidates the other family said no to
+    rejected: int = 0  # candidates the other family said no to (now notes)
+    unverified: int = 0  # candidates kept without a verdict
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
 
     def counts(self) -> dict[str, int]:
@@ -104,10 +107,12 @@ class Answer:
         c = self.counts()
         return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] else "no-issues"
 
-    def checked(self, kept: list[Issue], by: str, rejected: int, error: str) -> None:
-        """Stage 4's outcome: the confirmed issues, or, when the check could not run, every issue kept and marked
-        unverified, with a note that says so first."""
-        self.issues, self.checked_by, self.rejected, self.unchecked = kept, by, rejected, error
+    def checked(self, done: Checked) -> None:
+        """Stage 4's outcome: the issues kept, the rejected as notes; when the check could not run, every issue kept
+        and marked unverified, with a note that says so first."""
+        self.issues, self.checked_by, self.unchecked = done.kept, done.by, done.error
+        self.rejected, self.unverified, self.notes = done.rejected, done.unverified, self.notes + done.notes
+        error = done.error
         if error:
             self.notes.insert(0, f"UNVERIFIED: the second model family did not check these issues ({error})")
 
@@ -123,25 +128,52 @@ class Answer:
             "dropped": dict(self.dropped),
             "checked_by": self.checked_by,
             "rejected": self.rejected,
+            "unverified": self.unverified,
             "unchecked": self.unchecked,
         }
 
 
-def answer(report: Report, claims: list[dict[str, Any]] | None = None, model: str = "", plain: bool = False) -> Answer:
+def answer(
+    report: Report, claims: list[dict[str, Any]] | None = None, model: str = "", plain: bool = False, diff: Diff | None = None
+) -> Answer:
     """The review's answer. *claims* are the model's issues (``None``: no model ran, the graph's checks alone).
     ``plain``: the plain-model control of an evaluation, the claims as the model gave them, with no graph. A claim
     away from the change (pre-existing) becomes a note: it is not this change's issue."""
     if plain:
-        return Answer([_plain(c) for c in claims or []], list(report.notes), model, len(claims or []))
+        return _plain_answer(report, claims or [], model, diff)
     issues, notes = from_graph(report, with_model=claims is not None)
     out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model)
     if claims is not None and report.context is not None:
-        found, out.dropped = ground(claims, report)
-        out.claims = len(claims)
+        found, unfound, out.dropped = ground(claims, report)
+        out.claims, out.notes = len(claims), out.notes + unfound
         issues = _joined(issues, found)
     out.issues, early = _ranked(issues)
     out.notes += [f"pre-existing, not from this change: {i.what} ({_place(i)})" for i in early]
     return out
+
+
+def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff: Diff | None) -> Answer:
+    """The plain control's answer: the diff-only part of grounding (on a changed line, or near one) and nothing of the
+    graph, so the two arms differ by code-intel alone. A claim away from the diff is a note, as in the review."""
+    out = Answer(notes=list(report.notes), model=model, claims=len(claims))
+    for issue in map(_plain, claims):
+        if diff is None or _on_diff(diff, issue.path, issue.line):
+            out.issues.append(issue)
+        else:
+            out.dropped["not on or near a changed line"] += 1
+            out.notes.append(f"not on the change (diff only): {issue.what} ({_place(issue)})")
+    return out
+
+
+def _on_diff(diff: Diff, path: str, line: int | None) -> bool:
+    """*path*:*line* is on a changed line or within ``_SAME_PLACE + 1`` lines of one, at either side."""
+    f = diff.by_new().get(path) or diff.by_old().get(path)
+    if f is None:
+        return False
+    if line is None:
+        return True
+    near = range(line - _SAME_PLACE - 1, line + _SAME_PLACE + 2)
+    return any(n in h.added or n in h.removed for h in f.hunks for n in near)
 
 
 def _ranked(issues: list[Issue]) -> tuple[list[Issue], list[Issue]]:
@@ -184,17 +216,19 @@ def _graph_issue(f: Finding) -> Issue:
     )
 
 
-def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], Counter[str]]:
-    """The model's claims the graph supports, each graded by its evidence, and the drops counted by reason."""
+def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], list[str], Counter[str]]:
+    """The model's claims the graph supports, each graded by its evidence; the others DEMOTED to notes with the
+    graph's reason (never dropped: a reader can still see them), and counted by reason."""
     ctx = report.context
     verifier, facts = Verifier(ctx, report), Facts(ctx, report)
-    kept, dropped = [], Counter()
+    kept, notes, demoted = [], [], Counter()
     for raw in claims:
         verdict = verifier(
             claim_of({"path": raw.get("path"), "line": raw.get("line"), "title": raw.get("what", ""), "symbol": raw.get("symbol", "")})
         )
         if not verdict["kept"]:
-            dropped[_reason(verdict["reason"])] += 1
+            demoted[_reason(verdict["reason"])] += 1
+            notes.append(f"not grounded ({verdict['reason']}): {raw.get('what', '')}")
             continue
         issue = Issue(
             "minor",
@@ -206,7 +240,7 @@ def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], C
             str(raw.get("symbol", "")),
         )
         kept.append(facts.grade(issue, verdict["reason"]))
-    return kept, dropped
+    return kept, notes, demoted
 
 
 class Facts:

@@ -1,11 +1,14 @@
 """Stage 4 of the review: the OTHER model family checks every candidate issue before anyone sees it.
 
 One family proposes, the other disposes: a model is a poor judge of its own claims, and two families rarely make the
-same mistake. Every candidate except a proved blocker goes, in one batch, to the other family (Codex when Claude
-proposed), with the code at the base and at the head around its place and the diff. The question asks whether it is
-a real defect, introduced or exposed by this change, worth fixing before merge, and wants yes or no plus one proof
-line quoting the code. Only a yes is kept. A check that cannot run never passes silently: the issues are kept,
-marked unverified, and the answer says so.
+same mistake. Every candidate, blockers included, goes in one batch to the other family (Codex when Claude proposed),
+each with the code its cited facts point at (the caller's call, the callee's definition), and the code at the base
+and at the head around its place, plus the diff. The question: a real defect, introduced or exposed by this change,
+worth fixing before merge? yes or no, with one proof line quoting the code.
+- yes: kept, with the proof line added to its reason.
+- no: moved to NOTES with the checker's reason (never dropped from sight).
+- no verdict for it: kept, marked UNVERIFIED, and counted (never a silent no).
+A check that cannot run at all keeps every issue, marked unverified, and the answer says so first.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ MAX_DIFF = 30_000
 QUESTION = """You are checking another reviewer's candidate issues on a code change, before they are posted. For each \
 candidate decide: is it a REAL defect, introduced or exposed by this change, worth fixing before merge? Style, naming, \
 "consider" remarks, missing tests and problems the change did not touch are not. Answer yes only when the code below \
-shows it; quote the line that does.
+shows it; quote the line that does. A citation marked "not a code-intel fact" supports nothing.
 
 Answer with one JSON object and nothing else:
 {{"verdicts": [{{"id": <candidate id>, "real": "yes|no", "proof": "<one line of the code above that shows it, or why not>"}}]}}
@@ -39,56 +42,65 @@ Answer with one JSON object and nothing else:
 {diff}
 ```
 
-## The candidates, each with the code at the base and at the head around its place
+## The candidates: each claim, the code its cited facts point at, and the code at the base and at the head
 {candidates}"""
 
 
 @dataclass
 class Checked:
-    """The candidates the other family confirmed, and what happened to the rest."""
+    """What the other family said: the issues kept, the notes for the rejected, and the counts."""
 
     kept: list[Issue] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     rejected: int = 0
+    unverified: int = 0  # candidates with no verdict: kept, marked UNVERIFIED
     by: str = ""  # the checking model, "" when the check did not run
-    error: str = ""  # why the check did not run or did not parse; the candidates are then kept, unverified
+    error: str = ""  # why the check did not run at all; every candidate is then kept, unverified
 
 
 def crosscheck(repo: Path, report: Report, issues: list[Issue], complete: Callable[[str, str], str], model: str, diff: str) -> Checked:
-    """Ask the other family about every candidate but proved blockers; keep the yes answers (see the module)."""
-    asked = [i for i in issues if i.severity != "blocker"]
-    if not asked:
-        return Checked(kept=list(issues), by=model)
-    blocks = "\n\n".join(_candidate(n, i, repo, report) for n, i in enumerate(asked, 1))
-    prompt = QUESTION.format(diff=diff[:MAX_DIFF], candidates=blocks)
+    """Ask the other family about every candidate; keep the yes, demote the no, mark the unanswered (the module)."""
+    if not issues:
+        return Checked(by=model)
+    blocks = "\n\n".join(_candidate(n, i, repo, report) for n, i in enumerate(issues, 1))
     try:
-        verdicts = _verdicts(complete(prompt, model))
+        verdicts = _verdicts(complete(QUESTION.format(diff=diff[:MAX_DIFF], candidates=blocks), model))
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, keep the candidates unverified
-        return Checked(kept=list(issues), error=f"{type(exc).__name__}: {exc}"[:300])
-    if not verdicts:
-        return Checked(kept=list(issues), error="the checking model's answer had no verdicts")
-    proved = [i for i in issues if i.severity == "blocker"]
-    confirmed = _confirmed(asked, verdicts, model)
-    return Checked(kept=proved + confirmed, rejected=len(asked) - len(confirmed), by=model)
-
-
-def _confirmed(asked: list[Issue], verdicts: dict[int, tuple[str, str]], model: str) -> list[Issue]:
-    """The candidates the checker said yes to (by their 1-based number), each with its proof line added to ``why``."""
-    out = []
-    for n, issue in enumerate(asked, 1):
-        real, proof = verdicts.get(n, ("no", ""))
-        if real == "yes":
-            issue.why += f"; confirmed by {model}" + (f": {proof}" if proof else "")
-            out.append(issue)
+        return Checked(kept=list(issues), unverified=len(issues), error=f"{type(exc).__name__}: {exc}"[:300])
+    out = Checked(by=model)
+    for n, issue in enumerate(issues, 1):
+        _sort(out, issue, verdicts.get(n), model)
     return out
 
 
+def _sort(out: Checked, issue: Issue, verdict: tuple[str, str] | None, model: str) -> None:
+    if verdict is None or verdict[0] not in ("yes", "no"):
+        issue.why += f"; UNVERIFIED: {model} gave no verdict"
+        out.kept.append(issue)
+        out.unverified += 1
+    elif verdict[0] == "yes":
+        issue.why += f"; confirmed by {model}" + (f": {verdict[1]}" if verdict[1] else "")
+        out.kept.append(issue)
+    else:
+        out.rejected += 1
+        out.notes.append(
+            f"rejected by {model} ({verdict[1] or 'not a real defect of this change'}): {issue.what} "
+            f"({issue.path}{f':{issue.line}' if issue.line else ''})"
+        )
+
+
 def _candidate(n: int, issue: Issue, repo: Path, report: Report) -> str:
+    from code_intel.review.facts import cited_code
+
+    ids = [m.group(1) for c in issue.evidence if (m := re.match(r"\[([^\]]+)\]", c.fact))]
+    cited = cited_code(report, ids) if ids and report.context is not None else ""
     evidence = "; ".join(f"{c.kind} {c.path}:{c.line} {c.text}".strip() for c in issue.evidence[:4])
     head = _excerpt(repo, report.head_sha, issue.path, issue.line)
     base = _excerpt(repo, report.base_sha, issue.path, issue.line)
     return (
         f"### candidate {n}: {issue.path}:{issue.line}\nclaim: {issue.what}\n"
         + (f"evidence: {evidence}\n" if evidence else "")
+        + (f"code the cited facts point at:\n{cited}\n" if cited else "")
         + f"base:\n```\n{base or '(not in the base)'}\n```\nhead:\n```\n{head or '(not in the head)'}\n```"
     )
 
