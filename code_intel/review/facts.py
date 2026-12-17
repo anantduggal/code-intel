@@ -1,16 +1,14 @@
 """Facts a model review cites: what code-intel established about each changed symbol, each with a stable id and a kind.
 
-A model reviewing a change misses most cross-file bugs because it never opens the caller that breaks (an agent miss
-analysis on a private set of Python PRs: the gold file was never opened in 76 of 85 cross-file misses). So the review
-hands the model the places to open, and holds it to them:
+A model reviewing a change misses most cross-file bugs because it never opens the caller that breaks (the miss
+analysis is in ADR 0097). So the review hands the model the places to open, and holds it to them:
 
 - ``caller``: a call site of a changed symbol, to depth 2 (a caller of a caller follows a wrapper that passes the
   result or exception on), nearest first: depth 1 before depth 2, then sites outside the diff (the author did not
   look at them). A site a ``broken-call`` finding binds as failing is ``proof``.
 - ``callee``: a function a changed symbol calls, to depth 2, at its definition: what the changed lines rely on.
-- ``history`` (only when asked, :func:`history_facts`): a recent fix commit whose lines this change deletes; on 60
-  click bug-introducing commits its findings were right 4 times in 36. Peers (a guard most sibling functions have)
-  were right 0 times in 7 there, so they are not facts.
+- ``history`` (only when asked, :func:`history_facts`): a recent fix commit whose lines this change deletes. Peers (a
+  guard most sibling functions have) are not facts: they were right too rarely (ADR 0097).
 - ``test``: a test the selection finds for a changed symbol, and, with ``--run-tests``, what running it showed: a
   test that passed at the base and fails at the head is ``proof``; the same inputs giving a different result at the
   head is a fact, not a proof (an intended change changes results too).
