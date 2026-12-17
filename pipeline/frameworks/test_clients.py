@@ -73,19 +73,20 @@ def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
     if not routes:
         return 0
     idx, added = py_index(ctx), 0
-    for fp in _requesting_files(ctx, idx):
-        for edge in _TestFile(ctx, idx, fp, routes).edges():
+    for fp, root in _requesting_files(ctx, idx):
+        for edge in _TestFile(ctx, idx, fp, root, routes).edges():
             graph.add_edge(edge)
             added += 1
     return added
 
 
-def _requesting_files(ctx: FrameworkCtx, idx: PyIndex) -> Iterator[str]:
-    """Test files that may make a test-client request, by a byte scan before any parse."""
+def _requesting_files(ctx: FrameworkCtx, idx: PyIndex) -> Iterator[tuple[str, Any]]:
+    """(file, parse tree) of each test file that may make a test-client request, by a byte scan before any parse."""
     for fp in ctx.files("python", scan_only=False):
         src = ctx.source(fp) if is_test_path(fp) else None
-        if src and b"lient" in src and _REQUEST.search(src) and idx.tree(fp) is not None:
-            yield fp
+        root = idx.tree(fp) if src and b"lient" in src and _REQUEST.search(src) else None
+        if root is not None:
+            yield fp, root
 
 
 def _routes(graph: KnowledgeGraph) -> list[_Route]:
@@ -117,9 +118,8 @@ def _parts(path: str) -> tuple[str, ...]:
 class _TestFile:
     """One test file's requests, each tied to the test function or method that makes it."""
 
-    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, fp: str, routes: list[_Route]) -> None:
-        self.ctx, self.idx, self.fp, self.routes = ctx, idx, fp, routes
-        self.root = idx.tree(fp)
+    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, fp: str, root: Any, routes: list[_Route]) -> None:
+        self.ctx, self.idx, self.fp, self.root, self.routes = ctx, idx, fp, root, routes
         self.defs = [d for d in pyast.iter_definitions(self.root) if d.kind == "function"]
         self._imported: set[str] | None = None
 
@@ -178,7 +178,7 @@ class _TestFile:
         module level."""
         scope = self._enclosing_def(at)
         found = list(_bindings(scope.node)) if scope is not None else []
-        found += [b for child in self.root.children for b in _bindings(child, deep=False)]
+        found += [(name, value) for name, value, _ in pyast.module_assignments(self.root)]
         return {name for name, value in found if (pyast.as_call(value) is not None and self._is_client(value, at))}
 
     def _path(self, arg: Any, at: Any) -> str | None:
@@ -296,19 +296,12 @@ def _segment(want: str, got: str) -> int | None:
     return 0 if re.fullmatch(".+".join(re.escape(p) for p in got.split(_ANY)), want) else None
 
 
-def _bindings(node: Any, *, deep: bool = True) -> Iterator[tuple[str, Any]]:
-    """(name, value) for each ``name = value`` and ``with value as name`` in *node* (with *deep*, nested too)."""
-    nodes = pyast.walk(node, frozenset({"assignment", "as_pattern"})) if deep else _top_level(node)
-    for n in nodes:
+def _bindings(node: Any) -> Iterator[tuple[str, Any]]:
+    """(name, value) for each ``name = value`` and ``with value as name`` in *node*, nested ones too."""
+    for n in pyast.walk(node, frozenset({"assignment", "as_pattern"})):
         target, value = _bound(n)
         if target is not None and target.type == "identifier" and value is not None:
             yield pyast.txt(target), value
-
-
-def _top_level(node: Any) -> Iterator[Any]:
-    """The assignment a module-level statement makes, if any."""
-    if node.type == "expression_statement":
-        yield from (c for c in node.named_children if c.type == "assignment")
 
 
 def _bound(node: Any) -> tuple[Any | None, Any | None]:

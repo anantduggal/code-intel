@@ -37,8 +37,9 @@ def link_wrapped_calls(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
     idx, helpers, added = py_index(ctx), _Helpers(ctx), 0
     for fp in ctx.files("python", scan_only=False):
         src = ctx.source(fp) or b""
-        if (b"__wrapped__" in src or b"unwrap" in src) and idx.tree(fp) is not None:
-            for edge in _File(ctx, idx, helpers, fp).edges():
+        root = idx.tree(fp) if b"__wrapped__" in src or b"unwrap" in src else None
+        if root is not None:
+            for edge in _File(ctx, idx, helpers, fp, root).edges():
                 graph.add_edge(edge)
                 added += 1
     return added
@@ -61,7 +62,7 @@ class _Helpers:
 
     def _reads_wrapped(self, node: Node) -> bool:
         if node.id not in self._reads:
-            lines = (self.ctx.source(node.file_path) or b"").splitlines()[node.start_line - 1 : node.end_line]
+            lines = (self.ctx.source(node.file_path) or b"").splitlines()[(node.start_line or 1) - 1 : node.end_line]
             self._reads[node.id] = any(b"__wrapped__" in line for line in lines)
         return self._reads[node.id]
 
@@ -69,9 +70,8 @@ class _Helpers:
 class _File:
     """One file's calls past decorators, each tied to the function or method that makes it."""
 
-    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, helpers: _Helpers, fp: str) -> None:
-        self.ctx, self.idx, self.helpers, self.fp = ctx, idx, helpers, fp
-        self.root = idx.tree(fp)
+    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, helpers: _Helpers, fp: str, root: Any) -> None:
+        self.ctx, self.idx, self.helpers, self.fp, self.root = ctx, idx, helpers, fp, root
         self.defs = [d for d in pyast.iter_definitions(self.root) if d.kind == "function"]
 
     def edges(self) -> Iterator[Edge]:
@@ -106,12 +106,10 @@ class _File:
     def _aliases(self) -> dict[str, tuple[Node, str]]:
         """Module-level ``name = _unwrap(X)`` / ``name = X.__wrapped__``: name -> (X, how)."""
         out = {}
-        for stmt in self.root.children:
-            assign = next((c for c in stmt.named_children if c.type == "assignment"), None) if stmt.type == "expression_statement" else None
-            left = assign.child_by_field_name("left") if assign is not None else None
-            found = self._reached(assign.child_by_field_name("right")) if left is not None and left.type == "identifier" else None
+        for name, value, _ in pyast.module_assignments(self.root):
+            found = self._reached(value)
             if found is not None:
-                out[pyast.txt(left)] = found
+                out[name] = found
         return out
 
     def _function(self, expr: Any) -> Node | None:

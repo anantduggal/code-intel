@@ -109,9 +109,10 @@ class _Mounts:
 
     def _mount_path(self, fp: str, node: Any) -> tuple[str, bool] | None:
         """(path, dynamic) of a ``Mount(...)`` call; None for any other node."""
-        if not _is_mount(node):
+        call = pyast.as_call(node) if _is_mount(node) else None
+        if call is None:
             return None
-        path = self.idx.const_str(fp, pyast.as_call(node).arg(0, "path"))
+        path = self.idx.const_str(fp, call.arg(0, "path"))
         return (path or "", path is None)
 
     def _named(self, fp: str, name: str, depth: int) -> list[tuple[str, bool]]:
@@ -160,7 +161,8 @@ def _is_mount(node: Any) -> bool:
 def _module_name(node: Any) -> str | None:
     """The name a module-level ``name = [...]`` assigns, for its assignment node; else None."""
     left = node.child_by_field_name("left") if node.type == "assignment" else None
-    top = node.parent is not None and node.parent.type == "expression_statement" and node.parent.parent is not None
-    if left is None or left.type != "identifier" or not top or node.parent.parent.type != "module":
+    stmt = node.parent
+    module = stmt.parent if stmt is not None and stmt.type == "expression_statement" else None
+    if left is None or left.type != "identifier" or module is None or module.type != "module":
         return None
     return pyast.txt(left)
