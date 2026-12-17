@@ -804,3 +804,16 @@ def test_the_prompt_says_to_use_code_intel_and_an_uncited_claim_outside_the_chan
     assert "code-intel flag contract-change" in json.dumps(data["issues"][0]) and "UNVERIFIED" not in data["issues"][0]["why"]
     run(shop, "--plain", "--draws", "1", "--checker", "none")
     assert USE_CODE_INTEL.strip() not in model["prompts"][-1]  # the plain control has no code-intel to use
+
+
+def test_a_site_a_code_intel_tool_returned_counts_as_a_citation(shop):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Facts, tool_sites
+
+    draws = [["shop/api.py:4", "shop/x.py:1-9", "no-line", 3], "not a draw", ["shop/api.py:7-8"]]
+    assert tool_sites(draws) == {"shop/api.py": [(4, 4), (7, 8)], "shop/x.py": [(1, 9)]}
+    report = review(shop.path, "HEAD~1..HEAD")
+    report.stats["graph_tool_sites"] = [["shop/other.py:2-6"]]  # a block of code one --graph-tools call returned
+    facts = Facts(report.context, report)
+    assert facts.cite({"kind": "diff", "path": "shop/other.py", "line": 5}).fact == "code-intel tool result shop/other.py:2-6"
+    assert facts.cite({"kind": "diff", "path": "shop/other.py", "line": 9}).fact == ""  # outside what it returned

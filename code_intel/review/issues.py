@@ -23,7 +23,7 @@ and warnings are the issues.
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -338,6 +338,7 @@ class Facts:
         self.by_place = {(f.path, f.line): f for f in report.facts if f.line}
         self.flags = {f.id: f for f in report.findings}  # review_context's flags: a finding's id, and its proof sites
         self.flag_sites = {(e.path, e.line): f for f in report.findings for e in f.evidence if e.line}
+        self.tool_sites = tool_sites(report.stats.get("graph_tool_sites"))
         self.in_change = ctx.diff.changed_paths()
 
     def cite(self, e: dict[str, Any]) -> Cite:
@@ -353,8 +354,18 @@ class Facts:
         elif flag is not None:  # a flag code-intel raised (review_context): its rule and title
             c.fact = f"[{flag.id}] code-intel flag {flag.rule}: {flag.title[:160]}"
         else:
-            c.fact = self._near(kind, symbol)
+            c.fact = self._near(kind, symbol) or self._shown(c.path, line)
         return c
+
+    def _shown(self, path: str, line: int | None) -> str:
+        """A site one of the model's code-intel tool calls returned (``--graph-tools``): its line, or a block of code
+        that holds it ("" when none did)."""
+        if line is None:
+            return ""
+        for a, b in self.tool_sites.get(path, ()):
+            if a <= line <= b:
+                return f"code-intel tool result {path}:{a}" + (f"-{b}" if b != a else "")
+        return ""
 
     def unverified(self, issue: Issue) -> bool:
         """A claim about code outside the change that cites no code-intel result."""
@@ -388,6 +399,18 @@ class Facts:
         """On the change, in code that calls it or that it calls, in a test of it, or naming a changed symbol."""
         named = {_short(issue.symbol)} | {c.symbol for c in issue.evidence}
         return any(p in place for p in _ABOUT_CHANGE) or bool(named & self.changed_names)
+
+
+def tool_sites(draws: Any) -> dict[str, list[tuple[int, int]]]:
+    """The sites the model's code-intel tool calls returned (the report's ``graph_tool_sites``: per draw, ``path:line``
+    or ``path:first-last`` strings), by path, every draw's together."""
+    sites: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for site in (s for draw in draws or [] if isinstance(draw, list) for s in draw if isinstance(s, str)):
+        path, _, where = site.rpartition(":")
+        a, _, b = where.partition("-")
+        if path and a.isdigit() and (not b or b.isdigit()):
+            sites[path].append((int(a), int(b or a)))
+    return dict(sites)
 
 
 def _plain(raw: dict[str, Any]) -> Issue:
