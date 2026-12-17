@@ -817,3 +817,20 @@ def test_a_site_a_code_intel_tool_returned_counts_as_a_citation(shop):
     facts = Facts(report.context, report)
     assert facts.cite({"kind": "diff", "path": "shop/other.py", "line": 5}).fact == "code-intel tool result shop/other.py:2-6"
     assert facts.cite({"kind": "diff", "path": "shop/other.py", "line": 9}).fact == ""  # outside what it returned
+
+
+def test_with_the_graph_tools_the_prompt_leaves_the_steps_to_their_note(shop):
+    from code_intel.review.engine import review
+    from code_intel.review.llm import USE_CODE_INTEL, issues_pass
+
+    report = review(shop.path, "HEAD~1..HEAD")
+    prompts: list[str] = []
+
+    def complete(prompt: str, _model: str) -> str:
+        prompts.append(prompt)
+        return '{"issues": []}'
+
+    for template in (None, "Review this change.\n{diff}\n{evidence}"):
+        for tools in (False, True):
+            issues_pass(shop.path, report, complete, template=template, graph_tools=tools)
+            assert (USE_CODE_INTEL.strip() in prompts[-1]) is not tools  # one set of steps: the graph tools' note has them
