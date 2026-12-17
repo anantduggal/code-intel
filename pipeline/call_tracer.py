@@ -742,6 +742,80 @@ def _unpack(text: str) -> tuple[str, str]:
     return how, rest
 
 
+# Hints for a receiver expression (``_receiver_expr_hint``), resolved by ``_ClassResolver._chain_class``
+_CHAIN_HOWS = frozenset({"name", "attr_of", "item_of", "returns_of"})
+
+
+def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | None:
+    """A hint for a receiver expression made of steps on a name or a call: ``a.b``, ``a[k]``, ``a.f(...)``, up to
+    4 deep.
+
+    ``("name", a)`` is typed later from the caller's scope (``self``/``cls``: the enclosing class); ``T(...)`` and
+    ``a.f(...)`` keep their call hints (``constructor`` / ``call_attr``). Each further step wraps the hint before it:
+    ``attr_of`` ``b|<base>``, ``item_of`` ``<base>``, ``returns_of`` ``f|<base>``. Anything else -> None.
+    """
+    if node is None or depth > 4:
+        return None
+    if node.type == "identifier":
+        return ("name", node.text.decode("utf-8", errors="replace"))
+    if node.type == "parenthesized_expression":
+        return _receiver_expr_hint(node.named_children[0], depth) if node.named_children else None
+    if node.type == "subscript":
+        return _subscript_hint(node, depth)
+    return _attribute_step_hint(node, depth)
+
+
+def _subscript_hint(node: Any, depth: int) -> tuple[str, str] | None:
+    """``a[k]`` -> ``item_of`` a. A slice gives a container, not an item -> None."""
+    if any(c.type == "slice" for c in node.named_children):
+        return None
+    base = _receiver_expr_hint(node.child_by_field_name("value"), depth + 1)
+    return ("item_of", _pack(base)) if base is not None else None
+
+
+def _attribute_step_hint(node: Any, depth: int) -> tuple[str, str] | None:
+    """``a.b`` -> ``attr_of`` b on a; ``a.f(...)`` -> its call hint, else ``returns_of`` f on a; else None."""
+    if node.type == "call" and (call := _declared_call_hint(node)) is not None:  # ``T(...)``, ``a.f(...)``
+        return (call[0], call[1])
+    step = node.child_by_field_name("function") if node.type == "call" else node
+    if step is None or step.type != "attribute" or (attr := step.child_by_field_name("attribute")) is None:
+        return None
+    base = _receiver_expr_hint(step.child_by_field_name("object"), depth + 1)
+    if base is None:
+        return None
+    how = "returns_of" if node.type == "call" else "attr_of"
+    return (how, f"{attr.text.decode('utf-8', errors='replace')}|{_pack(base)}")
+
+
+def _chain_parts(how: str, text: str) -> tuple[str, tuple[str, str]]:
+    """(step name, base hint) of an ``attr_of`` / ``returns_of`` / ``item_of`` hint (``item_of`` has no name)."""
+    if how == "item_of":
+        return "", _unpack(text)
+    step, _, packed = text.partition("|")
+    return step, _unpack(packed)
+
+
+def _chain_value_hint(value: Any | None) -> tuple[str, str] | None:
+    """The hint of an assigned value: ``T(...)``, ``a.f(...)``, ``a.b``, ``a[k]``, ``a.b.f(...)`` (never a bare
+    name: ``x = y`` is an alias)."""
+    hint = _receiver_expr_hint(value) if value is not None and value.type in ("attribute", "subscript", "call") else None
+    return hint if hint is not None and hint[0] != "name" else None
+
+
+def _bind_chain_names(hint: tuple[str, str], bind: Any) -> tuple[str, str] | None:
+    """Replace the name at the head of a chain hint by ``bind(name)`` (None if unknown); ``self``/``cls`` stay."""
+    how, text = hint
+    if how == "name":
+        return hint if text in ("self", "cls") else bind(text)
+    if how not in _CHAIN_HOWS:
+        return hint
+    step, base = _chain_parts(how, text)
+    bound = _bind_chain_names(base, bind)
+    if bound is None or bound[0] == "classref":  # a class object's ``first`` is the property object, not its value
+        return None
+    return (how, _pack(bound) if how == "item_of" else f"{step}|{_pack(bound)}")
+
+
 def _collect_receiver_hints(
     scope_node: Any, outer: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, tuple[str, str]]:
@@ -775,7 +849,7 @@ def _collect_receiver_hints(
         if (value.type == "attribute" and (obj := value.child_by_field_name("object")) is not None
                 and obj.type == "identifier" and obj.text == b"self"):
             return ("self_attr", text(value.child_by_field_name("attribute")))  # ``x = self.cart``
-        return call_hint(value)
+        return _chain_value_hint(value)
 
     def note(name_node: Any | None, hint: tuple[str, str] | None) -> None:
         if name_node is not None and name_node.type == "identifier":
@@ -907,6 +981,8 @@ def _collect_receiver_hints(
             target = (hints.get(rest) if rest in bound else (outer or {}).get(rest))
             target = deref(target, depth + 1) if target is not None and depth < 4 else None
             return ("elem", _pack(target)) if target is not None else None
+        if hint[0] in _CHAIN_HOWS:  # ``x = cart.first``: type ``cart`` here, where x is bound
+            return _bind_chain_names(hint, lambda name: deref(("alias", name), depth + 1) if depth < 4 else None)
         return hint
 
     out: dict[str, tuple[str, str]] = {}
@@ -974,10 +1050,10 @@ _ELEMENT_CONTAINERS = frozenset({
 })
 
 
-def _element_type(ann: str) -> str | None:
-    """What iterating an ``ann`` yields: ``list[T]``, ``Iterator[T]``, ``Generator[T, ...]``, ``tuple[T, ...]``."""
+def _unwrap_optional(ann: str) -> str:
+    """``Optional[C]`` / ``C | None`` -> ``C`` (up to 3 layers), quotes stripped."""
     ann = ann.strip().strip("'\"").strip()
-    for _ in range(3):  # unwrap Optional[...] / X | None around the container
+    for _ in range(3):
         m = re.match(r"^(?:[\w.]*\.)?Optional\[(.*)\]$", ann, re.DOTALL)
         if m is not None:
             ann = m.group(1).strip().strip("'\"")
@@ -987,12 +1063,37 @@ def _element_type(ann: str) -> str | None:
             ann = parts[0]
             continue
         break
-    m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.DOTALL)
+    return ann
+
+
+def _element_type(ann: str) -> str | None:
+    """What iterating an ``ann`` yields: ``list[T]``, ``Iterator[T]``, ``Generator[T, ...]``, ``tuple[T, ...]``."""
+    m = re.match(r"^([\w.]+)\[(.*)\]$", _unwrap_optional(ann), re.DOTALL)
     if m is None:
         return None
     base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
     if base in _ELEMENT_CONTAINERS and args:
         return args[0]
+    if base in ("tuple", "Tuple") and len(args) == 2 and args[1] == "...":
+        return args[0]
+    return None
+
+
+_INDEXED_BY_POSITION = frozenset({"list", "List", "Sequence", "MutableSequence", "deque", "Deque"})
+_INDEXED_BY_KEY = frozenset({"dict", "Dict", "Mapping", "MutableMapping", "defaultdict", "DefaultDict", "OrderedDict"})
+
+
+def _subscript_type(ann: str) -> str | None:
+    """What ``x[k]`` gives for a declared ``ann``: ``list[T]``/``Sequence[T]``/``tuple[T, ...]`` -> T,
+    ``dict[K, V]``/``Mapping[K, V]`` -> V (an ``Optional`` around the container unwrapped)."""
+    m = re.match(r"^([\w.]+)\[(.*)\]$", _unwrap_optional(ann), re.DOTALL)
+    if m is None:
+        return None
+    base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
+    if base in _INDEXED_BY_POSITION and len(args) == 1:
+        return args[0]
+    if base in _INDEXED_BY_KEY and len(args) == 2:
+        return args[1]
     if base in ("tuple", "Tuple") and len(args) == 2 and args[1] == "...":
         return args[0]
     return None
@@ -1012,6 +1113,12 @@ def _tuple_item(ann: str, index: int) -> str | None:
     if "..." in items or index >= len(items):
         return None
     return items[index]
+
+
+def _return_text(fn: Node | None, file_path: str) -> tuple[str | None, str]:
+    """(``fn``'s return annotation text, the file to read it in), or (None, ``file_path``)."""
+    ret = (fn.metadata or {}).get("return_type") if fn is not None else None
+    return (ret, fn.file_path) if fn is not None and ret else (None, file_path)
 
 
 class _ClassResolver:
@@ -1073,8 +1180,10 @@ class _ClassResolver:
             if cls_id is not None:
                 return cls_id
             return self._returns(fn, owner)
-        if how == "self_attr":
-            return self.attr_type(ctx_class, text, depth + 1) if ctx_class is not None else None
+        if how == "self_attr":  # ``self.<attr>`` is the one-step chain ``attr_of <attr>|self``
+            how, text = "attr_of", f"{text}|{_pack(('name', 'self'))}"
+        if how in _CHAIN_HOWS:
+            return self._chain_class(how, text, file_path, ctx_class, scope, depth)
         if how == "one_of":
             found = {self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in text.split(_SEP)}
             return found.pop() if len(found) == 1 else None
@@ -1095,23 +1204,94 @@ class _ClassResolver:
             return self.class_ref(item, fn.file_path)
         return None
 
+    def _chain_class(
+        self, how: str, text: str, file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """The class of a receiver chain (``_receiver_expr_hint``): the head name's type in ``scope``, then per
+        step the attribute's or typed property's type, the method's return type, or ``_item_class``."""
+        if how == "name":
+            if text in ("self", "cls"):
+                return ctx_class
+            found = self._name_hint(text, scope)
+            return self.from_hint(found, file_path, ctx_class, scope, depth + 1) if found else None
+        step, base = _chain_parts(how, text)
+        owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
+        if how == "item_of":
+            return self._item_class(owner, base, file_path, ctx_class, scope, depth)
+        if owner is None:
+            return None
+        if how == "attr_of":
+            return self.attr_type(owner, step, depth + 1)
+        return self._returns(self._method(owner, step), owner)
+
+    def _item_class(
+        self, owner: str | None, base: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """``x[k]``: the return type of ``__getitem__`` on x's class, else the item type of x's declared
+        ``list[T]`` / ``dict[K, V]``."""
+        getitem = self._method(owner, "__getitem__") if owner is not None else None
+        if getitem is not None:
+            return self._returns(getitem, owner)
+        ann, where = self._declared_text(base, file_path, ctx_class, scope, depth + 1)
+        item = _subscript_type(ann) if ann else None
+        return self.class_ref(item, where) if item else None
+
+    def _method(self, owner: str, name: str) -> Node | None:
+        return self.graph.get_node(self.lookup(owner, name) or "")
+
+    @staticmethod
+    def _name_hint(name: str, scope: dict[str, tuple[str, str]] | None) -> tuple[str, str] | None:
+        """The scope hint of a chain's head name. None for ``self``/``cls`` (the enclosing class), an unknown
+        name, and a class object (``Cart.first`` is the property object, not a ``Line``)."""
+        found = (scope or {}).get(name) if name not in ("self", "cls") else None
+        return found if found is not None and found[0] != "classref" else None
+
     def _declared_text(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> tuple[str | None, str]:
         """The declared type text behind a hint, and the file it is to be read in: an annotation,
-        a callee's return annotation, or a ``self.<attr>`` annotation."""
+        a callee's return annotation, or an attribute's annotation (``self.<attr>``, a chain's last step)."""
         how, text = hint
         if how == "annotation":
             return text, file_path
-        if how == "self_attr" and ctx_class is not None:
-            raw, where = self.attr_hint(ctx_class, text)
-            return (raw[1], where) if raw is not None and raw[0] == "annotation" else (None, file_path)
+        if how == "self_attr":  # ``self.<attr>`` is the one-step chain ``attr_of <attr>|self``
+            how, text = "attr_of", f"{text}|{_pack(('name', 'self'))}"
+        if how in _CHAIN_HOWS:
+            return self._chain_declared_text(how, text, file_path, ctx_class, scope, depth)
         if how in ("constructor", "call_attr"):
             _, fn, _ = self._callee(how, text, file_path, ctx_class, scope, depth)
-            ret = (fn.metadata or {}).get("return_type") if fn is not None else None
-            return (ret, fn.file_path) if fn is not None and ret else (None, file_path)
+            return _return_text(fn, file_path)
         return None, file_path
+
+    def _chain_declared_text(
+        self, how: str, text: str, file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[str | None, str]:
+        """``_declared_text`` of a chain: the head name's own hint, or the last step's declared attribute or
+        return type text (``cart.lines`` -> ``list[Line]``)."""
+        if how == "name":
+            found = self._name_hint(text, scope)
+            return self._declared_text(found, file_path, ctx_class, scope, depth + 1) if found and depth < 4 else (None, file_path)
+        step, base = _chain_parts(how, text)
+        owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
+        if owner is None or how == "item_of":
+            return None, file_path
+        if how == "attr_of":
+            raw, where = self.attr_hint(owner, step)
+            return (raw[1], where) if raw is not None and raw[0] == "annotation" else (None, file_path)
+        return _return_text(self._method(owner, step), file_path)
+
+    def _chain_owner(
+        self, base: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """The class a chain step is taken on: the enclosing class for ``self``/``cls``, else its base's class."""
+        if base[0] == "name" and base[1] in ("self", "cls"):
+            return ctx_class
+        return self.from_hint(base, file_path, ctx_class, scope, depth + 1)
 
     def _callee(
         self, how: str, text: str, file_path: str, ctx_class: str | None,
@@ -1487,13 +1667,8 @@ def _parse_callee(
                     call_line=call_line, call_type="super_method", arg_count=arg_count, receiver="super",
                     attr_chain=None, enclosing_class_id=enclosing_class_id,
                 )
-            hint = _declared_call_hint(obj)
-            if hint is None:
-                return None
-            return RawCall(
-                caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
-                call_line=call_line, call_type="attribute", arg_count=arg_count, receiver="<call>",
-                attr_chain=None, enclosing_class_id=enclosing_class_id, receiver_hint=(hint[0], hint[1]),
+            return _typed_receiver_call(
+                obj, "<call>", method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id,
             )
 
         # self.method()
@@ -1544,7 +1719,28 @@ def _parse_callee(
                 receiver_hint=_except_binding(func_node, obj.text),
             )
 
+        # ``a.b.m()``, ``a[k].m()``, ``self.a.b.m()``: typed step by step at resolution
+        return _typed_receiver_call(
+            obj, "<expr>", method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id,
+        )
+
     return None
+
+
+def _typed_receiver_call(
+    obj: Any, receiver: str, method_name: str, call_line: int, arg_count: int,
+    source_node_id: str, file_path: str, enclosing_class_id: str | None,
+) -> RawCall | None:
+    """``<obj>.m()`` where ``obj`` is a call or a chain (``receiver`` ``<call>`` / ``<expr>``), typed at resolution
+    from its ``_receiver_expr_hint``; None when it has none (it is never matched by name)."""
+    hint = _receiver_expr_hint(obj)
+    if hint is None:
+        return None
+    return RawCall(
+        caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
+        call_line=call_line, call_type="attribute", arg_count=arg_count, receiver=receiver,
+        attr_chain=None, enclosing_class_id=enclosing_class_id, receiver_hint=hint,
+    )
 
 
 # ---------------------------------------------------------------------------
