@@ -44,6 +44,7 @@ from code_intel.mcp.descriptions import (
     SEARCH_DESCRIPTION,
 )
 from code_intel.mcp.envelope import Status, ref_error, tool_error
+from code_intel.mcp.flagged import Flagged
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
@@ -245,6 +246,13 @@ def register_tools(
             search_engine.semantic_weight = local[1].semantic_weight
         logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
 
+    # -- The change under review, when the server is given its review context: the places its checks flagged go first
+    # in every reply that names them (code_intel.mcp.flagged); without it, replies are as they were.
+    flagged = Flagged.load(search_engine.symbols if search_engine is not None else None)
+
+    def marked(text: str) -> str:
+        return flagged.mark(text) if flagged is not None else text
+
     # This closure, the adapter and both indexes belong to one server revision.
     # Replacing the revision retires the cache. Never cache live literal searches
     # or provider results, which can change independently of the graph.
@@ -320,11 +328,11 @@ def register_tools(
         # Build warning prefix if fallback
         warning = _HYBRID_FALLBACK_WARNING if fallback else ""
 
-        return warning + format_query_results(
+        return warning + marked(format_query_results(
             results, process_groups, staleness_header + search_engine.notice,
             include_hints=include_hints, include=include,
             mode=effective_mode, fallback=fallback, scope=scope, prefiltered=search_engine.can_filter, query=query,
-        )
+        ))
 
     # Core tools: plain-text answers, and CallToolResult(isError=True) with a status when they cannot answer.
     # structured_output=False: no output schema (smaller tools/list, and error results pass through unchanged).
@@ -338,10 +346,10 @@ def register_tools(
             results = ranked(query, mode, 10, True, kinds, None)
         except ValueError as exc:
             return tool_error(Status.BAD_INPUT, str(exc))
-        return format_query_results(
+        return marked(format_query_results(
             results, None, staleness_header + search_engine.notice, include_hints=False,
             prefiltered=search_engine.can_filter, query=query,
-        )
+        ))
 
     def _resolve(symbol_id: str) -> Resolution:
         return resolve_symbol(symbol_id, graph, search_engine.symbols if search_engine is not None else None)
@@ -356,17 +364,17 @@ def register_tools(
         r = _resolve(symbol)
         if r.node_id is None:
             return _unresolved(r)
-        return r.message + format_callers(r.node_id, graph, staleness_header)
+        return marked(r.message + format_callers(r.node_id, graph, staleness_header))
 
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
         r = _resolve(symbol)
         if r.node_id is None:
             return _unresolved(r)
-        return r.message + format_context(
+        return marked(r.message + format_context(
             r.node_id, graph, staleness_header, include_hints=False, include=include or ["callers", "callees"],
             source_roots=roots,
-        )
+        ))
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
     async def impact(
@@ -385,7 +393,7 @@ def register_tools(
             ))
         if direction != "callers":
             parts.append(format_callees(r.node_id, graph, max_depth, "" if parts else staleness_header, roots=roots))
-        return r.message + "\n\n".join(parts)
+        return marked(r.message + "\n\n".join(parts))
 
     @mcp.tool(structured_output=False)
     async def detect_changes(
