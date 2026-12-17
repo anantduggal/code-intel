@@ -75,11 +75,11 @@ Two rules keep the line honest:
   - stay silent when findings were not compared;
   - never count dropped symbols;
   - claim "no change" for a list that was not compared.
-- Cost, measured on a loaded machine, so these are upper bounds:
-  - 0.20 ms median for a 40-symbol pull request, with a 1.6 KB state line;
-  - 0.90 ms median at the 300-entry cap, with an 8.2 KB state line.
-
-  Both are medians of 50 (`bench/since_bench.py` in the lane). No API request is added.
+- Cost: the line adds at most a few milliseconds to a push, and no API request. `python eval/perf/since_line.py` times
+  writing, reading and comparing the state; two runs, each the median of 50, on a shared machine under heavy load
+  (load average about 20), so the times vary between runs:
+  - 0.20 and 0.29 ms for a 40-symbol pull request, with a 1.6 KB state line;
+  - 0.90 and 2.15 ms at the 300-entry cap, with an 8.2 KB state line.
 
 ## Consequences
 
