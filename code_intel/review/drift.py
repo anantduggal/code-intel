@@ -90,13 +90,17 @@ class Sibling:
 
 
 def dotted(expr: ast.AST) -> str:
-    """``a.b.c`` for a name or attribute chain (a call's function, a decorator); '' for anything else."""
+    """``a.b.c`` for a name or attribute chain (a call's function, a decorator); '' for anything else.
+
+    A call inside the chain is kept: ``super().__init__``, ``logging.getLogger().info``; a call at the end is its function.
+    """
     parts: list[str] = []
     while isinstance(expr, ast.Attribute):
         parts.append(expr.attr)
         expr = expr.value
     if isinstance(expr, ast.Call):
-        return dotted(expr.func)
+        inner = dotted(expr.func)
+        return ".".join([inner + "()", *reversed(parts)]) if inner and parts else inner
     if isinstance(expr, ast.Name):
         parts.append(expr.id)
         return ".".join(reversed(parts))
@@ -346,8 +350,19 @@ def _candidates(ix: Index, n: Node, changed: set[str]) -> list[Node]:
     return [m for m in ix.symbols.values() if m.kind in _FUNCS and m.id != n.id and m.id not in changed and not ix.is_test(m)]
 
 
-def find_siblings(ctx: Context, n: Node, changed: set[str]) -> list[Sibling]:
-    """Up to MAX_SIBLINGS unchanged, non-test functions doing n's kind of job, strongest first."""
+def _profile(cache: dict[str, Profile], ix: Index, m: Node, hub_min: int) -> Profile:
+    """m's profile, computed once per review."""
+    if m.id not in cache:
+        cache[m.id] = Profile.of(ix, m, hub_min)
+    return cache[m.id]
+
+
+def find_siblings(ctx: Context, n: Node, changed: set[str], profiles: dict[str, Profile] | None = None) -> list[Sibling]:
+    """Up to MAX_SIBLINGS unchanged, non-test functions doing n's kind of job, strongest first.
+
+    ``profiles`` caches each function's :class:`Profile` across the changed functions of one review (a repository's
+    every function is a candidate for each of them)."""
+    cache = profiles if profiles is not None else {}
     ix = ctx.hix
     found: dict[str, Sibling] = {}
 
@@ -362,7 +377,7 @@ def find_siblings(ctx: Context, n: Node, changed: set[str]) -> list[Sibling]:
             add(m, 3.0, f"same method `{m.name}` of a class with a shared base")
     me, qual = Profile.of(ix, n, ctx.hub_min), {sid: qual_of(sid) for sid in _rare_callees(ix, n, ctx.hub_min)}
     for m in candidates:
-        for score, why in pair_reasons(me, Profile.of(ix, m, ctx.hub_min), qual):
+        for score, why in pair_reasons(me, _profile(cache, ix, m, ctx.hub_min), qual):
             add(m, score, why)
     return sorted(found.values(), key=lambda s: (-s.score, s.node.id))[:MAX_SIBLINGS]
 
@@ -473,10 +488,12 @@ def _targets(ctx: Context) -> list[tuple[Node, Node | None]]:
     return out
 
 
-def drift_note(ctx: Context, n: Node, before: Node | None, bodies: tuple[Bodies, Bodies], changed: set[str]) -> Finding | None:
+def drift_note(
+    ctx: Context, n: Node, before: Node | None, bodies: tuple[Bodies, Bodies], changed: set[str], profiles: dict[str, Profile]
+) -> Finding | None:
     """The design note of one changed function, or None when it follows its siblings (or has too few)."""
     fn = bodies[0].of(n)
-    sibs = find_siblings(ctx, n, changed)
+    sibs = find_siblings(ctx, n, changed, profiles)
     if fn is None or len(sibs) < MIN_SUPPORT:
         return None
     usual, read = usual_practices(sibs, bodies[0])
@@ -493,9 +510,10 @@ def check_design_drift(ctx: Context) -> list[Finding]:
     targets = _targets(ctx)
     changed = {n.id for n, _ in targets}
     bodies = (Bodies(ctx.head), Bodies(ctx.base))
+    profiles: dict[str, Profile] = {}
     out: list[Finding] = []
     for n, before in targets:
-        note = drift_note(ctx, n, before, bodies, changed)
+        note = drift_note(ctx, n, before, bodies, changed, profiles)
         if note is not None:
             out.append(note)
     return out
