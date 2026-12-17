@@ -49,32 +49,33 @@ a file can't contain it.
 
 ## Evidence
 
-The localization numbers come from an external harness that is not in this repository yet, so they cannot be rerun
-from here. Its inputs are public:
-- the dataset is SWE-bench Lite as filtered by LocAgent (`czlll/SWE-bench_Lite`, the 102 Django tasks);
-- the gold is each task's `edit_functions` at its base commit;
-- the metric is LocAgent's Acc@k;
-- the paired bootstrap uses 5,000 resamples, seed 7.
+Re-measured 2026-12-17 with `eval/localization/run.py`. The numbers first recorded here came from an external harness;
+its comparison against the previous default and plain BM25 cannot be rerun here, so the rows below replace it.
 
-The harness built each base commit's graph, rebuilt the search indexes with this change's `write_search_indexes`, and
-ran `SearchEngine.search(issue, top_k=100)` at the defaults. It reproduced the previous default's stored ranks on
-20/20 tasks. A second, independent harness reproduced this decision's ranks on 102/102. The claims that can be rerun
-here are the retrieval suite (`eval/retrieval/run.py --retriever engine`, unchanged on code-intel, click and rich) and
-the bit-equality tests in `code_intel/tests/test_search_fast_paths.py`. Default search, tests included, n=102:
+The inputs are public: SWE-bench Lite as filtered by LocAgent (`czlll/SWE-bench_Lite`, the 102 Django tasks), the gold
+each task's `edit_functions` at its base commit, LocAgent's Acc@k as the metric, tests included. Both arms search the
+same indexes. "These features off" turns this decision's parts off with `SearchEngine` fields. Traceback linking
+([0047](0047-traceback-frames.md)) came later and is off in both:
 
-| | file@1 | file@5 | module@10 | func@5 | func@10 |
+```
+python eval/localization/run.py --tasks <czlll SWE-bench_Lite parquet> --ids <102 Django ids> --repos <clones> \
+    --work <dir> --set long_query_words=1000000 --set entity_mode=off --set link_traceback=false --out off.json
+python eval/localization/run.py --tasks <...> --ids <...> --repos <...> --work <dir> --set link_traceback=false \
+    --out this.json --baseline off.json
+```
+
+| n=102 | file@1 | file@5 | module@10 | func@5 | func@10 |
 |---|---|---|---|---|---|
-| previous default | 0.26 | 0.51 | 0.53 | 0.21 | 0.28 |
-| these features off, current index | 0.30 | 0.60 | 0.58 | 0.27 | 0.37 |
-| this decision | 0.46 | 0.72 | 0.72 | 0.49 | 0.54 |
-| BM25 over files | 0.33 | 0.64 | - | - | - |
-| BM25 over function bodies | 0.26 | 0.53 | 0.50 | 0.30 | 0.37 |
+| these features off | 0.30 | 0.60 | 0.58 | 0.26 | 0.37 |
+| this decision | 0.46 | 0.73 | 0.73 | 0.49 | 0.54 |
 
-- Paired bootstrap (5,000 resamples) against BM25 over files, file@5: +0.09 [+0.01, +0.17], 14 wins / 5 losses.
-- Against BM25 over function bodies, func@10: +0.17 [+0.09, +0.25], 19 / 2.
-- The 98 tasks outside the harness's design set give file@5 0.72 and func@10 0.55.
-- The neighbour list alone (measured before the module-path fix) is within noise at n=102: file@1 +0.04,
-  func@5 +0.05, func@10 −0.03, every CI crossing zero. It is kept for the first ranks, which agents read.
+- Paired (bootstrap, 5,000 resamples, seed 7; Holm across func@5 and file@5, two-sided alpha 0.05):
+  - file@5 +0.13 [+0.06, +0.21], 15 tasks won, 2 lost;
+  - func@5 +0.23 [+0.15, +0.31], 24 won, 1 lost;
+  - both significant (Holm p = 0.0008);
+  - func@10 +0.17 [+0.09, +0.25], 20 won, 3 lost.
+- The neighbour list alone was within noise in the original comparison. It is kept for the first ranks, which agents
+  read.
 - The retrieval suite (exact, literal, concept, scoped and nonsense queries on code-intel, click and rich) is
   unchanged.
 - Speed: profiled per query on a warm engine, linking, members, neighbours and fusion take about 0.4 ms of an issue

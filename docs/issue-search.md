@@ -35,29 +35,32 @@ Results show why each one is there: `entity`, `members` and `neighbours` appear 
 SWE-bench Lite localization on Django. The query is the issue text; the gold is the functions the fix edits; the
 metric is LocAgent's Acc@k. Search runs at its defaults, with tests included.
 
-These numbers come from an external harness on public inputs: LocAgent's filtered SWE-bench Lite
-(`czlll/SWE-bench_Lite`, 102 Django tasks) and a 5,000-resample paired bootstrap. A second, independent run reproduced
-every rank, and so does this repository's harness (`eval/localization/run.py`: 47, 74 and 55 of 102 for "now").
-n=102:
+Measured with `eval/localization/run.py` on public inputs: LocAgent's filtered SWE-bench Lite
+(`czlll/SWE-bench_Lite`, 102 Django tasks), every arm on the same indexes. n=102:
 
 | | file@1 | file@5 | func@10 |
 |---|---|---|---|
-| before | 0.26 | 0.51 | 0.28 |
-| BM25 over whole files | 0.33 | 0.64 | - |
-| BM25 over function bodies | 0.26 | 0.53 | 0.37 |
-| now | 0.46 | 0.72 | 0.54 |
+| issue-length features off | 0.30 | 0.60 | 0.37 |
+| issue-length search ([decision 0046](decisions/0046-issue-length-queries.md)) | 0.46 | 0.73 | 0.54 |
+| and traceback frames ([decision 0047](decisions/0047-traceback-frames.md)), the default | 0.47 | 0.74 | 0.57 |
 
-Paired against the better baseline:
-- file@5: +0.09 [+0.01, +0.17];
-- func@10: +0.17 [+0.09, +0.25].
+Command, for the middle row (47, 74 and 55 of 102). The first row adds
+`--set long_query_words=1000000 --set entity_mode=off`; the last drops `--set link_traceback=false`:
 
-The 98 tasks outside the harness's design set give 0.72 and 0.55. The usual retrieval suite (names, literal text,
+```
+python eval/localization/run.py --tasks <czlll SWE-bench_Lite parquet> --ids <102 Django ids> --repos <clones> \
+    --work <dir> --set link_traceback=false --out this.json --baseline off.json
+```
+
+Issue-length search against its features off (bootstrap, 5,000 resamples, seed 7): file@5 +0.13 [+0.06, +0.21]
+(15 tasks won, 2 lost) and func@10 +0.17 [+0.09, +0.25] (20 won, 3 lost). With func@5 (+0.23, 24 won, 1 lost) it
+is significant on the primary metrics (Holm, p = 0.0008). The usual retrieval suite (names, literal text,
 concepts, scoped and nonsense queries) is unchanged.
 
 Linking traceback frames came later, measured with `eval/localization/run.py` on the same 102 tasks: func@10 55 → 58
-(3 tasks won, none lost), file@5 74 → 75, func@5 50 → 51 (2 won, 1 lost), file@1 47 → 48, func@1 25 → 24. Only 18 of
-the issues paste traceback frames, so this is a change that loses nothing rather than a significant gain (exact sign test,
-p = 0.25 at func@10). Details: [decision 0047](decisions/0047-traceback-frames.md).
+(3 tasks won, none lost), file@5 74 → 75, func@5 50 → 51 (2 won, 1 lost), file@1 47 → 48, func@1 25 → 24. Only 18
+of the issues paste traceback frames, so this is a change that loses nothing rather than a significant gain (exact
+sign test, p = 0.25 at func@10). Details: [decision 0047](decisions/0047-traceback-frames.md).
 
 The added work costs about 0.4 ms per issue query. The same change made long queries faster: each distinct word is
 scored once, and the literal scan skips files that can't contain the text. The warm p50 for a Django issue fell
