@@ -122,6 +122,15 @@ def test_a_glob_matches_names_and_case_is_tried_last(shop) -> None:
     assert (any_case.how, owners(any_case)) == ("case-insensitive", [("Billing.Charge", "charge"), ("billing.charge", "charge")])
 
 
+def test_a_glob_lists_each_site_once_dynamic_ones_included(shop) -> None:
+    result = lookup(shop, "orders.*", max_sites=10)  # the glob also fits the f-string site's own pattern, orders.*
+    assert (result.how, result.total_sites) == ("glob", 4)
+    assert owners(result) == [
+        ("orders.place", "charge"), ("orders.place", "Orders.place"), ("orders.place", "Orders.replace"),
+        ("orders.*", "Orders.ship"),
+    ]  # fmt: skip
+
+
 def test_no_match_suggests_up_to_five_names_that_contain_the_query_nearest_length_first(shop) -> None:
     result = lookup(shop, "pay")
     assert (result.how, result.matches) == ("none", [])

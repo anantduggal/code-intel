@@ -363,13 +363,14 @@ def _listing(sites: list[SpanSite]) -> list[tuple[str, int]]:
 def _hits(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], How]:
     """The sites a query names, and how they matched (``SpanResult.how``).
 
-    A query with ``*`` or ``?`` is a glob over the names, anything else an exact literal name. Then the dynamic sites
-    whose pattern fits the query are added: ``how`` becomes "pattern", or "exact + pattern" when the first step found
-    any (for a glob too). A dynamic site both steps find (``orders.*`` for the glob ``orders.*``) is listed twice. With
-    no hit, the literal names equal to the query but for case.
+    A query with ``*`` or ``?`` is a glob over the names (dynamic ones included), anything else an exact literal name.
+    Then the dynamic sites whose pattern fits the query, and that the first step did not find, are added: ``how``
+    becomes "pattern", or "exact + pattern" when the first step found any (for a glob too). With no hit, the literal
+    names equal to the query but for case.
     """
     hits, how = _named(sites, q)
-    patterns = [s for s in sites if s.dynamic and s.matches(q)]
+    found = set(hits)  # a glob can already have found a dynamic site (the glob ``orders.*`` finds ``orders.*``)
+    patterns = [s for s in sites if s.dynamic and s.matches(q) and s not in found]
     if patterns:
         how = "exact + pattern" if hits else "pattern"
         hits += patterns
