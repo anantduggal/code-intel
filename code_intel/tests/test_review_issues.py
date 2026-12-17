@@ -632,3 +632,20 @@ def test_a_reviewed_repos_own_mcp_servers_and_settings_never_start_in_the_agents
     # ...and the CLI is told to load neither: only the empty server list we pass, and no settings file at all
     assert "--strict-mcp-config" in argv and argv[argv.index("--mcp-config") + 1] == '{"mcpServers": {}}'
     assert "--restricted" in argv and "--setting-sources" not in argv
+
+
+def test_the_codex_checker_runs_read_only_with_no_memories_no_project_docs_and_no_analytics(monkeypatch):
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen.update(argv=argv, cwd=kw["cwd"])
+        (Path(kw["cwd"]) / "answer.txt").write_text("ok")
+        return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    assert backend.codex_complete("prompt", "m") == "ok"
+    argv = seen["argv"]
+    assert argv[argv.index("--sandbox") + 1] == "read-only" and "--ephemeral" in argv
+    overrides = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
+    assert "project_doc_max_bytes=0" in overrides
+    assert "analytics.enabled=false" in overrides  # no metrics to the vendor's analytics endpoint

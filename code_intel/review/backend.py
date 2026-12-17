@@ -174,7 +174,8 @@ def checker(name: str) -> tuple[str, Complete, str] | None:
 
 def codex_complete(prompt: str, model: str) -> str:
     """One answer from ``codex exec``: read-only, no memories, no session, no AGENTS.md from the folders above (the
-    recipe verified on the shared devbox). Raises on any failure."""
+    recipe verified on the shared devbox), and no analytics: its built-in metrics exporter is off. Raises on any
+    failure."""
     argv = [
         "codex",
         "exec",
@@ -188,6 +189,8 @@ def codex_complete(prompt: str, model: str) -> str:
         "memories",
         "-c",
         "project_doc_max_bytes=0",
+        "-c",
+        "analytics.enabled=false",  # no metrics to the vendor's analytics endpoint: code-intel sends no telemetry by default
         "-o",
         "answer.txt",
         "-",
