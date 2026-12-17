@@ -135,6 +135,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._sigs: dict[str, tuple] = {}  # method node id (or "iface:<pkg>.<T>.<m>") -> signature
         self._files: dict[str, GoFile] = {}
         self._packages: dict[str, GoPackage] = {}
+        self._dispatch_by_name: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -375,11 +376,22 @@ class GoPlugin(BaseLanguagePlugin):
             pkg.method_results[(ref.name, name)] = res
 
     def _link_methods(self, graph) -> None:
+        # Forward declarations and methods can live in different files. Index the final bindings in
+        # package/type order here so dispatch preserves the order of edges from a full scan.
+        self._dispatch_by_name.clear()
         for pkg in self._packages.values():
-            for info in pkg.types.values():
-                for mid in info.methods.values():
-                    parent = info.node_id or f"{graph.get_node(mid).file_path}:{graph.get_node(mid).file_path.rsplit('/', 1)[-1]}:File"
-                    graph.add_edge(Edge(source_id=parent, target_id=mid, type=EdgeType.DEFINES))
+            for type_name, info in pkg.types.items():
+                concrete = info.kind != NodeKind.INTERFACE and not pkg.import_path.endswith("_test")
+                receiver = TypeRef(pkg.import_path, type_name)
+                for name, method in info.methods.items():
+                    path = method.split(":", 1)[0]
+                    parent = info.node_id
+                    if not parent:
+                        file_path = graph.get_node(method).file_path
+                        parent = f"{file_path}:{file_path.rsplit('/', 1)[-1]}:File"
+                    graph.add_edge(Edge(source_id=parent, target_id=method, type=EdgeType.DEFINES))
+                    if concrete and not path.endswith("_test.go"):
+                        self._dispatch_by_name[name].append((receiver, method))
 
     # -- imports -----------------------------------------------------------------------------------------------
     def resolve_imports(self, graph, symtab, ctx):
@@ -470,7 +482,11 @@ class GoPlugin(BaseLanguagePlugin):
         """
         if self.dispatch == "off":
             return []
-        return self._wrapper_methods(recv, name)
+        return [
+            method
+            for receiver, method in self._dispatch_by_name.get(name, ())
+            if self._embeds(receiver, recv) or self._implements(receiver, recv)
+        ]
 
     def _embeds(self, ref: TypeRef, target: TypeRef, depth: int = 0) -> bool:
         pkg = self._packages.get(ref.pkg)
@@ -478,27 +494,6 @@ class GoPlugin(BaseLanguagePlugin):
         if info is None or depth > 4:
             return False
         return any(e == target or self._embeds(e, target, depth + 1) for e in info.embedded)
-
-    def _wrapper_methods(self, iface: TypeRef, name: str) -> list[str]:
-        """Methods named ``name`` of module types that embed ``iface`` (directly or via embedded module types).
-
-        Such a type implements the interface (embedding promotes its methods), so a call through the interface
-        can reach the type's own ``name``. A module interface also counts the module types that declare all of
-        its methods by name.
-        """
-        out = []
-        for pkg in self._packages.values():
-            if pkg.import_path.endswith("_test"):
-                continue
-            for tname, info in pkg.types.items():
-                if info.kind == NodeKind.INTERFACE or name not in info.methods:
-                    continue
-                if info.methods[name].split(":", 1)[0].endswith("_test.go"):
-                    continue
-                ref = TypeRef(pkg.import_path, tname)
-                if self._embeds(ref, iface) or self._implements(ref, iface):
-                    out.append(info.methods[name])
-        return out
 
     def _implements(self, ref: TypeRef, iface: TypeRef) -> bool:
         ipkg = self._packages.get(iface.pkg)
