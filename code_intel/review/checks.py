@@ -344,15 +344,20 @@ class Context:
         return inside[0] if inside else n.start_line
 
 
+def _every_line(snap: Snapshot, path: str) -> set[int]:
+    """The lines of a file a change adds or deletes whole: each one is changed, and there are no others."""
+    return set(range(1, len(snap.lines(path)) + 1))
+
+
 def build_context(base: Snapshot, head: Snapshot, diff: Diff) -> Context:
     bix, hix = Index.of(base), Index.of(head)
     removed_by_file: dict[str, set[int]] = {}
     added_by_file: dict[str, set[int]] = {}
     for fd in diff.files:
         if fd.old_path:
-            removed_by_file[fd.old_path] = fd.removed_lines if fd.new_path else set(range(1, 10**7))
+            removed_by_file[fd.old_path] = fd.removed_lines if fd.new_path else _every_line(base, fd.old_path)
         if fd.new_path:
-            added_by_file[fd.new_path] = fd.added_lines if fd.old_path else set(range(1, 10**7))
+            added_by_file[fd.new_path] = fd.added_lines if fd.old_path else _every_line(head, fd.new_path)
     bids, hids = set(bix.symbols), set(hix.symbols)
     added, removed = hids - bids, bids - hids
     modified: set[str] = set()
