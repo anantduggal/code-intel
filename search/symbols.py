@@ -48,6 +48,10 @@ _PIN_PRIORITY: dict[str, int] = {
     NodeKind.FILE.value: 4,
 }
 
+#: Nodes that group code. Their ids hold a key, not their name, and their names may hold spaces ("shop (cancel)",
+#: "GET /cart/"), so they are looked up by their exact name (:meth:`SymbolIndex.groups_named`), never pinned.
+GROUP_KINDS = frozenset({NodeKind.COMMUNITY.value, NodeKind.PROCESS.value})
+
 
 def pin_priority(node_id: str, kind: str) -> float:
     """``_PIN_PRIORITY``, with a nested def (``outer.inner``) after methods: its bare name is in scope only inside its
@@ -100,7 +104,10 @@ class SymbolIndex:
     def __init__(self, entries: Iterable[SymbolEntry]):
         self.entries: dict[str, SymbolEntry] = {e.id: e for e in entries}
         self._by_name: dict[str, list[str]] = {}
+        self._groups: dict[str, list[str]] = {}
         for e in self.entries.values():
+            if e.kind in GROUP_KINDS:
+                self._groups.setdefault(e.name, []).append(e.id)
             if e.kind not in _PIN_PRIORITY:
                 continue
             keys = {e.name.lower(), e.key.lower()}
@@ -163,6 +170,10 @@ class SymbolIndex:
             return (not case_exact, e.is_test, pin_priority(e.id, e.kind), len(e.file_path), e.id)
 
         return sorted(ids, key=rank)
+
+    def groups_named(self, name: str, kind: str | None = None) -> list[str]:
+        """Ids of the communities and processes whose name is exactly ``name`` (of ``kind`` when given), by id."""
+        return sorted(i for i in self._groups.get(name, ()) if kind is None or self.entries[i].kind == kind)
 
     def name_counts(self) -> dict[str, int]:
         """Lower-cased definition name -> number of definitions (for cheap "is this a symbol?" gates)."""
