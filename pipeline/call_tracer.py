@@ -921,7 +921,7 @@ def _collect_receiver_hints(
                         and obj.text in (b"self", b"cls")):
                     inner = ("self_attr", text(right.child_by_field_name("attribute")))
                 elif right is not None:
-                    inner = call_hint(right)
+                    inner = _chain_value_hint(right)  # ``f(...)``, ``a.f(...)``, ``a.items``, ``a.b.f(...)``
                 if left is not None and left.type == "identifier" and inner is not None:
                     note(left, ("elem", _pack(inner)))
                 else:
@@ -976,6 +976,9 @@ def _collect_receiver_hints(
             return ("one_of", _SEP.join(_pack(x) for x in known))
         if hint[0] == "elem":
             how, rest = _unpack(hint[1])
+            if how in _CHAIN_HOWS:  # ``for x in cart.lines``: type ``cart`` here, where x is bound
+                inner = _bind_chain_names((how, rest), lambda name: deref(("alias", name), depth + 1) if depth < 4 else None)
+                return ("elem", _pack(inner)) if inner is not None else None
             if how != "name":
                 return hint
             target = (hints.get(rest) if rest in bound else (outer or {}).get(rest))
