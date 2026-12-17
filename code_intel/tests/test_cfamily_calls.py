@@ -83,6 +83,16 @@ FILES = {
     "tools/a/extra.c": "int start(void);\nint more(void) { return start(); }\n",
     "tools/b/main.c": "int start(void) { return 2; }\nint go(void) { return start(); }\n",
     "apps/use.c": "int start(void);\nint use(void) { return start(); }\n",
+    "ev/ev.h": "#define die(m) die_(m)\nvoid die_(const char *m);\n",
+    "ev/die.c": '#include "ev.h"\nvoid die_(const char *m) { (void)m; }\n',
+    "ev/loop.c": '#include "ev.h"\n#include "poll_impl.c"\nint loop(void) { return wait_once(); }\n',
+    "ev/poll_impl.c": 'static int wait_once(void) { die("no events"); return 0; }\n',
+    "amal/quiet.h": "#define say(x) ((void)(x))\n",
+    "amal/one.c": '#include "quiet.h"\n#include "part.c"\n',
+    "amal/part.c": "void say(int x) { (void)x; }\nint part(void) { say(1); return 0; }\n",
+    "cxx/quiet.h": "namespace q {}\n#define say(x) ((void)(x))\n",  # C++ syntax: a C++ header
+    "cxx/all.cc": '#include "quiet.h"\n#include "part.cc"\n',
+    "cxx/part.cc": "namespace p {\nvoid say(int x) { (void)x; }\nint part() { say(1); return 0; }\n}\n",
 }
 
 
@@ -176,3 +186,26 @@ def test_of_a_macro_s_definitions_in_if_branches_the_one_a_default_build_compile
         "src/order.h:order_check!#4",
         "src/order.h:swap32!",
     }
+
+
+def test_a_source_file_compiled_inside_its_includer_sees_the_includer_s_headers(edges) -> None:
+    """redis's ae.c includes ae_epoll.c, whose functions are all static: nothing links to it, so it is compiled only
+    inside ae.c, and its `panic()` is the macro of redisassert.h, which ae.c includes."""
+    assert ("ev/loop.c:loop", "ev/poll_impl.c:wait_once") in edges
+    assert ("ev/poll_impl.c:wait_once", "ev/ev.h:die!") in edges
+    assert edges[("ev/poll_impl.c:wait_once", "ev/die.c:die_")]["via_macro"] == "die"
+
+
+def test_an_amalgamation_s_parts_keep_their_own_view(calls) -> None:
+    """lua's onelua.c includes every source file, but those define functions other files link to, and a build compiles
+    them on their own: a part does not see the headers the amalgamation includes."""
+    assert ("amal/part.c:part", "amal/part.c:say") in calls
+    assert not any(callee == "amal/quiet.h:say!" for _, callee in calls)
+
+
+def test_a_cpp_source_file_is_never_read_as_compiled_inside_its_includer(calls) -> None:
+    """C++ functions and methods link across files whatever their file's `static`s (fmt's os.cc, which fmt.cc and a
+    test both include, is compiled on its own), so an included C++ file keeps its own view."""
+    pytest.importorskip("tree_sitter_cpp")
+    assert any(caller.startswith("cxx/part.cc:") and callee.startswith("cxx/part.cc:") for caller, callee in calls)
+    assert not any(callee == "cxx/quiet.h:say!" for _, callee in calls)
