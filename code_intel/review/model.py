@@ -23,6 +23,8 @@ RULES: dict[str, str] = {
     "untested-hub-change": "a widely used symbol changed and code-intel's test selection finds no test for it (a note)",
     "logic-flip": "a condition was inverted in a symbol with callers",
     "undoes-recent-fix": "lines this change rewrites or removes were written by a code fix less than a year ago",
+    "field-contract": "a data-model field (dataclass, pydantic, attrs, TypedDict, NamedTuple, Enum) was removed, "
+                      "renamed or retyped and code in other files still uses it",
     "new-dead-code": "new or changed code that nothing reaches",
     "description-contradiction": "a claim of the description (no behaviour change, non-breaking, docs/tests only, "
                                  "does not change X) that the diff and the graph contradict",
