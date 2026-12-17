@@ -162,3 +162,15 @@ def test_the_default_review_runs_the_check(shop):
     (shop.path / "shop/client.py").write_text(CLIENT.replace('"SHOP_API_TIMEOUT", "30"', '"SHOP_TIMEOUT", "30"'))
     shop.commit("rename the timeout variable")
     assert any(f.rule == "config-key" for f in review(shop.path, "HEAD~1..HEAD").findings)
+
+
+def test_a_module_level_constant_in_a_settings_module_is_a_definition_and_comes_first(git_repo):
+    repo = git_repo("site")
+    repo.write("site/conf/global_settings.py", "SITE_CACHE_TTL = 300\n")
+    repo.write("docs/cache.md", "Set `SITE_CACHE_TTL` to change how long pages stay cached.\n")
+    repo.write("site/views.py", "def ttl(settings):\n    return 60\n")
+    repo.commit("site")
+    (repo.path / "site/views.py").write_text("def ttl(settings):\n    return settings.SITE_CACHE_TTL\n")
+    repo.commit("read the cache ttl")
+    (f,) = review(repo.path, "HEAD~1..HEAD", checks=(check_config_keys,)).findings
+    assert [(e.path, e.note) for e in f.evidence] == [("site/conf/global_settings.py", "defined = 300"), ("docs/cache.md", "documented")]
