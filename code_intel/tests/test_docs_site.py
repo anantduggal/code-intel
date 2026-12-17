@@ -309,6 +309,27 @@ def test_a_status_line_wrapped_at_the_line_width_keeps_its_relation(tmp_path: Pa
     assert f"**Status:** Accepted (`f4c2973`).\n\n{later}" in page
 
 
+def test_a_relation_that_lists_records_reaches_each_one_but_not_a_record_named_in_passing(tmp_path: Path) -> None:
+    """A list right after the verb ("Refines [0055](...) and [0056](...)") relates each record in it; a record named
+    later in the sentence (", as [0003](...) asks") is context."""
+    hooks = _docs_hooks()
+    folder = tmp_path / "decisions"
+    folder.mkdir()
+    for name in ("0003-tiers.md", "0055-overlay.md", "0056-jvm.md"):
+        _write_record(folder, name, "Accepted.")
+    both = "Refines [0055](0055-overlay.md) and [0056](0056-jvm.md), as [0003](0003-tiers.md) asks."
+    _write_record(folder, "0057-ts.md", f"Accepted (TypeScript). {both}")
+    found = hooks.records(tmp_path)
+    tiers, overlay, jvm, ts = found
+    assert [(r.verb, r.target) for r in ts.relations] == [("Refines", "0055"), ("Refines", "0056")]
+    for older in (overlay, jvm):
+        page = hooks.with_later_records((folder / older.name).read_text(encoding="utf-8"), older, found)
+        assert f"**Later records:** [0057](0057-ts.md): {both}" in page
+    table = hooks.index_table(found)
+    assert "| [0056](0056-jvm.md) | Record 0056 | Accepted | Refined by [0057](0057-ts.md) |" in table
+    assert "| [0003](0003-tiers.md) | Record 0003 | Accepted |  |" in table
+
+
 def test_a_record_may_start_with_front_matter(tmp_path: Path) -> None:
     """Front matter is allowed and ignored: the index reads the title line and the Status line."""
     hooks = _docs_hooks()

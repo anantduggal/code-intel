@@ -32,8 +32,11 @@ FRONT_MATTER = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
 STATUS = re.compile(r"^\*\*Status:\*\*[ \t]*(.+?)(?=\n[ \t]*\n|\Z)", re.MULTILINE | re.DOTALL)
 STATUS_WORDS = re.compile(r"\b(accepted|proposed|in progress|superseded|deprecated|rejected)\b", re.IGNORECASE)
 # "Extends [0001](...)", "Refines [0006](...)", "Supersedes the on-disk format in [0002](...)": the verb, then the
-# first linked record number in the same sentence.
-RELATION = re.compile(r"\b(Extends|Refines|Supersedes)\b[^.]*?\[(\d{4})\]\((\d{4}-[\w.-]+\.md)\)")
+# first linked record in the same sentence, with any records listed right after it ("Refines [0055](...) and
+# [0056](...)"). A record named later in the sentence ("..., as [0003](...) did") is context, not a relation.
+LINK = r"\[\d{4}\]\(\d{4}-[\w.-]+\.md\)"
+RELATION = re.compile(r"\b(Extends|Refines|Supersedes)\b[^.]*?(" + LINK + r"(?:(?:,\s*|,?\s+and\s+)" + LINK + r")*)")
+LINKED_NUMBER = re.compile(r"\[(\d{4})\]")
 PAST = {"Extends": "Extended by", "Refines": "Refined by", "Supersedes": "Superseded by"}
 
 
@@ -101,9 +104,8 @@ def parse_record(path: Path) -> Record:
     relations = []
     status_text = " ".join(status.group(1).split())
     for sentence in _sentences(status_text):
-        for verb, target, _file in RELATION.findall(sentence):
-            if target != match.group(1):
-                relations.append(Relation(verb, target, sentence))
+        for verb, links in RELATION.findall(sentence):
+            relations += [Relation(verb, n, sentence) for n in LINKED_NUMBER.findall(links) if n != match.group(1)]
     return Record(match.group(1), path.name, title.group(2).strip(), status_text, tuple(relations))
 
 

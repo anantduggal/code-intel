@@ -12,8 +12,9 @@ other file lists them.
   Front matter above it is allowed but not read: the table comes from the title line and the Status line.
 - **Status**: a `**Status:**` line saying Accepted, Proposed or In progress, with the commit. If the record
   extends, refines or supersedes an older one, it says so there with a link, for example "Refines
-  [0006](0006-calls-traced-below-l3.md)." The older record's page then names the newer one. The older file is not
-  edited, so the reasoning at the time stays readable.
+  [0006](0006-calls-traced-below-l3.md)." For several, list them after the verb: "Refines
+  [0055](0055-precise-mode-scip-overlay.md) and [0056](0056-precise-mode-jvm-rules.md)." Each older record's page then
+  names the newer one. The older file is not edited, so the reasoning at the time stays readable.
 - **Five sections**, which `code_intel/tests/test_docs_site.py` checks:
   - **Context**: the problem and the evidence that it mattered.
   - **Decision**.
