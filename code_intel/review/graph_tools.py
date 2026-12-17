@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from code_intel.review.checks import Index
 
 SERVER = "code_intel"
+#: The folder the socket and the call log go in (a fresh subfolder per review); default: the system temp folder.
+DIR_ENV = "CODE_INTEL_GRAPH_TOOLS_DIR"
 #: The allowed tools, in the order the model sees them. Nothing else is served: no writes, no build, no network.
 TOOLS = ("lookup", "callers", "callees", "references", "impact", "cochange", "line_history")
 MAX_LINES = 40
@@ -289,7 +291,8 @@ class GraphTools:
         return self.folder / "calls.log"
 
     def __enter__(self) -> GraphTools:
-        self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-"))
+        # CODE_INTEL_GRAPH_TOOLS_DIR: where the private folder goes, for a jail that must expose it to codex's relay
+        self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir=os.environ.get(DIR_ENV) or None))
         if len(str(self.socket)) > 100:  # sun_path holds 104 bytes on macOS, 108 on Linux
             shutil.rmtree(self.folder)
             self.folder = Path(tempfile.mkdtemp(prefix="ci-gt-", dir="/tmp"))

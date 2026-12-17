@@ -186,3 +186,17 @@ def test_through_the_review_socket_the_relay_answers_as_the_review_process_does(
 
 def test_a_relay_whose_review_has_gone_says_the_graph_is_unreachable(tmp_path):
     assert "The graph is not reachable" in gt._ask(str(tmp_path / "gone"), "callers", {"symbol": "total"})
+
+
+def test_the_private_folder_goes_where_the_jail_says(change, tmp_path, monkeypatch):
+    repo, ix, base = change
+    monkeypatch.setenv(gt.DIR_ENV, str(tmp_path))
+    tools = gt.GraphTools(ix, repo.path, base)
+    try:
+        tools.__enter__()
+    except PermissionError as exc:
+        pytest.skip(f"this machine does not allow binding a unix socket: {exc}")
+    try:
+        assert tools.socket.parent.parent == tmp_path and tools.socket.parent.name.startswith("ci-gt-")
+    finally:
+        tools.__exit__(None, None, None)
