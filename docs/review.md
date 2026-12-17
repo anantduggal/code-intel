@@ -120,6 +120,8 @@ issues only.
 
 Choosing the model:
 - `--backend auto` uses the Anthropic API when `ANTHROPIC_API_KEY` is set, and the `claude` CLI otherwise.
+- The `claude` CLI runs in restricted mode (CLI 2.1.248 or later): it loads no settings file, neither yours nor the
+  reviewed repository's `.claude` settings and hooks, and its file tools stay inside the folder it works in.
 - `--backend claude-agent` sends the same prompt to the `claude` CLI, which may also read the repository at the
   change's head. It works in an export of that commit, with read-only tools (Read, Grep, Glob) and up to 40 turns.
   It is slower and costs more. It is meant for following callers and callees the prompt does not show.

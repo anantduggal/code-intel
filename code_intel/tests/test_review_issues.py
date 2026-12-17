@@ -338,6 +338,8 @@ def test_the_review_model_runs_isolated_with_no_tools_no_mcp_and_no_instructions
     argv = seen["argv"]
     assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--mcp-config") + 1] == '{"mcpServers": {}}'
     assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
+    # no settings file from the machine or a reviewed repository, and file tools kept inside the working folder
+    assert "--restricted" in argv and "--setting-sources" not in argv
 
 
 def test_a_finding_that_cites_only_the_projects_docs_stays_minor_and_says_so(shop, model, monkeypatch):
@@ -578,6 +580,7 @@ def test_the_agent_arm_gets_the_same_prompt_and_may_only_read_the_heads_files(sh
     argv = agent_call["argv"]
     assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob" and argv[argv.index("--max-turns") + 1] == "40"
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk" and "--strict-mcp-config" in argv
+    assert "--restricted" in argv  # reads stay inside the export, and its own .claude settings and hooks never load
     assert agent_call["files"] == ["shop/api.py", "shop/cart.py"] and agent_call["cart"] == CART_HEAD  # the head, no .git
     assert not agent_call["cwd"].exists()  # removed once the review has its answer
     assert (

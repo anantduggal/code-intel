@@ -5,12 +5,15 @@ when it is on PATH. With neither, it raises :class:`NoBackend` with what to do: 
 code-intel's checks alone without saying so (``--no-model`` asks for that).
 
 The CLI runs one turn, with no tools and nothing from the machine's setup: no CLAUDE.md from the folders above (a
-shared workspace's rules would change what the model is asked), no auto-memory, project settings only, no MCP
-servers and no saved session. That is the recipe verified on the shared devbox.
+shared workspace's rules would change what the model is asked), no auto-memory, no MCP servers and no saved session.
+It runs ``--restricted``: no user, project or local settings file is loaded, so neither the machine's settings nor a
+reviewed repository's own ``.claude`` settings and hooks can change or act on the run, and the file tools stay inside
+the working folder. ``--restricted`` needs claude CLI 2.1.248 or later; an older CLI fails the review with its error.
 
 ``claude-agent`` (:func:`agent_complete`) keeps that recipe but lets the model read: it works in an export of the
 change's head with read-only tools, for up to :data:`AGENT_TURNS` turns. It is slower and costs more; it is for
-following callers and callees the prompt does not show.
+following callers and callees the prompt does not show. Restricted mode is what keeps its reads inside the export,
+and keeps the exported repository's settings and hooks from running.
 """
 
 from __future__ import annotations
@@ -132,8 +135,7 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         str(turns),
         "--tools",
         tools,
-        "--setting-sources",
-        "project",
+        "--restricted",
         "--strict-mcp-config",
         "--mcp-config",
         json.dumps({"mcpServers": {}}),
