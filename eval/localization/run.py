@@ -115,35 +115,38 @@ def checkout_and_build(
 
     The graph database is deleted after the build. Scoring reads only the search indexes (and graph.pickle for a
     rebuild), and the database is the largest artifact: 47 of 128 MB on a Django build, which adds up over hundreds of
-    base commits. A build slower than ``timeout`` seconds raises ``subprocess.TimeoutExpired``, a counted miss."""
+    base commits. A build slower than ``timeout`` seconds raises ``subprocess.TimeoutExpired``, a counted miss.
+    The build publishes its files as a revision (``graphs/<rev>/``, named by ``CURRENT``); ``graph_dir`` finds it."""
+    from code_intel.freshness.revisions import graph_dir
+
     src = work / sha / "src"
     db = src / ".code-intel" / "graph.db"
-    if not (src / ".code-intel" / "symbols.json").exists():
+    if not (graph_dir(db) / "symbols.json").exists():
         if not src.exists():
             _git("-C", repos / repo.replace("/", "__"), "worktree", "add", "--detach", src, sha)
         cmd = _build_command(src, db, frontend)
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         # search_manifest.json is the build's last search artifact. A crash after it, at interpreter exit (seen as
         # SIGSEGV with tqdm installed beside bm25s), leaves a complete index: say so and use it.
-        if done.returncode and not (db.parent / "search_manifest.json").exists():
+        if done.returncode and not (graph_dir(db) / "search_manifest.json").exists():
             raise subprocess.CalledProcessError(done.returncode, cmd, done.stdout, done.stderr)
         if done.returncode:
             print(f"{sha}: build exited {done.returncode} after writing its indexes; using them", file=sys.stderr)
-        for leftover in db.parent.glob("graph.db*"):
+        for leftover in graph_dir(db).glob("graph.db*"):
             shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
-    return db.parent, src
+    return graph_dir(db), src
 
 
 def index_from_graph(graphs: Path, sources: Path, work: Path, sha: str, rebuild: bool) -> tuple[Path, Path]:
     """(index dir, source root) from a graph built elsewhere: only the search indexes are written, with this code."""
-    from code_intel.graph import KnowledgeGraph
+    from code_intel.graph_diff import load_graph
     from search.build import write_search_indexes
     from search.text_repr import generate_text_representations
 
     out = work / sha / "index"
     if rebuild or not (out / "symbols.json").exists():
         out.mkdir(parents=True, exist_ok=True)
-        graph, _ = KnowledgeGraph.deserialize(graphs / sha / "graph.pickle")
+        graph = load_graph(graphs / sha / "graph.pickle")
         write_search_indexes(graph, out, generate_text_representations(graph), source_roots={"": sources / sha})
     return out, sources / sha
 
@@ -209,7 +212,7 @@ def rank(engine: Any, text: str, mode: str) -> tuple[list[str], float]:
     start = time.perf_counter()
     try:
         ids = [r.node_id for r in engine.search(text, top_k=TOP_K, mode=mode)]
-    except Exception as exc:  # any failure is one task's miss, never the end of the run
+    except Exception as exc:  # noqa: BLE001 -- any failure is one task's miss, never the end of the run
         print(f"search failed: {exc!r}", file=sys.stderr)
         ids = []
     return ids, time.perf_counter() - start
