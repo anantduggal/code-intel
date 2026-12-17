@@ -154,3 +154,52 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
         if len(distinct) == 1:
             table[name] = list(next(iter(distinct)))
     return table
+
+
+_UNION_HEADS = frozenset({"Union", "Optional"})
+
+
+def module_type_aliases(root: Any) -> dict[str, str]:
+    """A module's union type aliases at module level, name -> type text: ``TextType = Union[str, "Text"]``,
+    ``X = Optional[T]``, ``X = A | B``, ``X: TypeAlias = ...`` and ``type X = A | B``. Any other assignment is a value."""
+    out: dict[str, str] = {}
+    for stmt in root.named_children:
+        node = stmt.named_children[0] if stmt.type == "expression_statement" and stmt.named_children else stmt
+        found = _type_alias(node) if node.type in ("assignment", "type_alias_statement") else None
+        if found is not None:
+            out[found[0]] = found[1]
+    return out
+
+
+def _type_alias(node: Any) -> tuple[str, str] | None:
+    """(name, type text) when an assignment or ``type`` statement makes a union type alias, else None."""
+    left, right, ann = (_unwrap_type(node.child_by_field_name(f)) for f in ("left", "right", "type"))
+    if ann is not None and not _text(ann).endswith("TypeAlias"):
+        return None
+    if left is None or left.type != "identifier" or right is None or not _is_union(right):
+        return None
+    return _text(left), _text(right)
+
+
+def _unwrap_type(node: Any | None) -> Any | None:
+    """The expression inside a ``type`` node (``type X = ...``, ``x: T = ...``), else the node itself."""
+    return node.named_children[0] if node is not None and node.type == "type" and node.named_children else node
+
+
+def _is_union(node: Any) -> bool:
+    if node.type == "subscript":
+        value = node.child_by_field_name("value")
+        return value is not None and _text(value).rsplit(".", 1)[-1] in _UNION_HEADS
+    operator = node.child_by_field_name("operator") if node.type == "binary_operator" else None
+    if operator is None or operator.text != b"|":
+        return False
+    return all(_is_type_operand(node.child_by_field_name(f)) for f in ("left", "right"))
+
+
+def _is_type_operand(node: Any | None) -> bool:
+    """A side of ``A | B`` that can name a type: a name, ``mod.C``, ``"C"``, ``None``, ``C[...]`` or another ``|``."""
+    if node is None:
+        return False
+    if node.type == "binary_operator":
+        return _is_union(node)
+    return node.type in ("identifier", "attribute", "string", "none", "subscript")
