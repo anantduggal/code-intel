@@ -1038,6 +1038,18 @@ class TestGlobalStagesRecomputed:
         assert g.node_count == 1 and g.edge_count == 0
         assert _get(g, "a.py:f:Function").metadata == {"is_pydantic": False}
 
+    def test_clear_layer2_keeps_the_language_facts_needed_to_recompute_dead_code(self) -> None:
+        graph = KnowledgeGraph()
+        facts = {"dead_code_root": "alive_entry: main", "dead_code_refs": ["main.rs:cart:Function"]}
+        entry = _make_node("main.rs:main:Function", file_path="main.rs", metadata={**facts, "alive_reason": "old"})
+        skipped = _make_node("Cart.java:Cart:Class", kind=NodeKind.CLASS, file_path="Cart.java",
+                             metadata={"dead_code_roots": False, "dead_status": "dead"})
+        graph.add_node(entry)
+        graph.add_node(skipped)
+        graph.clear_layer2()
+        assert entry.metadata == facts
+        assert skipped.metadata == {"dead_code_roots": False}
+
     def test_clear_layer2_restores_none_where_layer2_created_the_metadata(self) -> None:
         """A Folder gets metadata only from the dead-code rollup; once cleared it is stored as a full build stores it."""
         g = KnowledgeGraph()
