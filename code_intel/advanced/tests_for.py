@@ -28,8 +28,9 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -431,6 +432,21 @@ class _Mentions:
         self.view = view
         self.source = source
         self.symbols: dict[str, list[NodeInfo]] = {}
+        self.found: dict[str, list[tuple[str, str]]] = {}  # class id -> its referrers, once read
+
+    def referrers_of(self, classes: list[NodeInfo]) -> list[tuple[str, str]]:
+        """:meth:`referrers`, kept per class, so a :class:`Selector` reads a class's names once for all its targets.
+
+        A class's referrers do not depend on the classes read with it: each has its own files, and its name matches as
+        a whole word. (A name with a character that is not a word character, such as ``$`` in JavaScript, can hide a
+        shorter name read with it; Python, Go, Rust and Java names are words.)
+        """
+        todo = [c for c in classes if c.id not in self.found]
+        for c in todo:
+            self.found[c.id] = []
+        for sid, cid in self.referrers(todo):
+            self.found[cid].append((sid, cid))
+        return [pair for c in classes for pair in self.found[c.id]]
 
     def _symbols(self, path: str) -> list[NodeInfo]:
         if path not in self.symbols:
@@ -526,9 +542,14 @@ def dependents(
     client whose other method takes a cart.
     """
     view = as_view(graph)
+    return _walk(view, seeds, max_depth, _Mentions(view, Source(roots, read_text)))
+
+
+def _walk(view: GraphView, seeds: set[str], max_depth: int, mentions: _Mentions) -> dict[str, tuple[int, float, str, bool]]:
+    """:func:`dependents`, reading class names through ``mentions`` (a :class:`Selector` keeps one for all its walks)."""
     best: _Best = {(s, False): (0, 1.0, "") for s in seeds}
     kinds: dict[str, str] = {}
-    hops = _Hops(view, Source(roots, read_text), kinds)
+    hops = _Hops(view, mentions, kinds)
     frontier: set[_State] = set(best)
     for depth in range(1, max_depth + 1):
         if not frontier:
@@ -542,9 +563,9 @@ class _Hops:
     trace's override and constructor hops), then a method to its class (INSTANCE), then a class to the code that
     names it (MENTION, once per class)."""
 
-    def __init__(self, view: GraphView, source: Source, kinds: dict[str, str]) -> None:
+    def __init__(self, view: GraphView, mentions: _Mentions, kinds: dict[str, str]) -> None:
         self.view, self.kinds = view, kinds
-        self.mentions = _Mentions(view, source)
+        self.mentions = mentions
         self.mentioned: set[str] = set()
 
     def into(self, frontier: set[_State]) -> list[tuple[str, str, EdgeInfo]]:
@@ -567,7 +588,7 @@ class _Hops:
     def _mention_hops(self, infos: dict[str, NodeInfo]) -> list[tuple[str, str, EdgeInfo]]:
         classes = [n for i, n in infos.items() if n.kind in _TYPE_KINDS and i not in self.mentioned]
         self.mentioned |= {c.id for c in classes}
-        return [(sid, cid, EdgeInfo(MENTION, _MENTION_CONF, None)) for sid, cid in self.mentions.referrers(classes)]
+        return [(sid, cid, EdgeInfo(MENTION, _MENTION_CONF, None)) for sid, cid in self.mentions.referrers_of(classes)]
 
 
 def _relax(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], best: _Best, kinds: dict[str, str], depth: int) -> set[_State]:
@@ -681,7 +702,7 @@ def select_tests(
     roots: dict[str, Path] | None = None,
     read_text: ReadText | None = None,
 ) -> list[SelectedTest]:
-    """Ranked tests for ``targets`` (each test once, at its best signal).
+    """Ranked tests for ``targets`` (each test once, at its best signal): a one-off :class:`Selector`'s answer.
 
     ``graph``: the Kuzu adapter, or any :class:`~code_intel.advanced.graphview.GraphView` (``MemoryView`` over the
     in-memory graph of a review). The source, from ``roots`` (graph path prefix -> folder) or ``read_text`` (graph
@@ -692,98 +713,152 @@ def select_tests(
     goes through an object of a class), ``reason``. Direct = ``depth is not None and not may``. Sorted by
     :meth:`SelectedTest.rank`.
     """
-    view = as_view(graph)
-    source = Source(roots, read_text)
-    best: dict[str, SelectedTest] = {}
+    return Selector(graph, roots=roots, read_text=read_text).select(targets, max_depth=max_depth)
 
-    def offer(hit: SelectedTest) -> None:
-        old = best.get(hit.node.id)
+
+class Selector:
+    """Test selection over one graph and one source, for as many targets as the caller asks about.
+
+    ``review`` asks once per changed symbol. Each selection reads the source (class names in the files that can
+    name a class it reaches) and graph facts that no target changes (the test cases, their parameters, what each
+    fixture constructs). A selector reads each of those once and keeps it, so a later selection only walks the
+    graph, and answers as :func:`select_tests` does. Keep one per graph snapshot: kept text is not read again.
+    """
+
+    def __init__(self, graph: GraphView | KuzuAdapter, *, roots: dict[str, Path] | None = None, read_text: ReadText | None = None) -> None:
+        self.view = as_view(graph)
+        self.source = Source(roots, read_text)
+        self._mentions = _Mentions(self.view, self.source)
+
+    def select(self, targets: list[NodeInfo], *, max_depth: int = DEFAULT_MAX_DEPTH) -> list[SelectedTest]:
+        """Ranked tests for ``targets``, as :func:`select_tests` gives them: the tests the reverse walk reaches and
+        the tests that use a fixture it reaches, then calls on fixture objects, then tests named after a target."""
+        hits = _Hits()
+        seeds = self._seeds(targets, hits)
+        deps = _walk(self.view, seeds, max_depth, self._mentions)
+        label = targets[0].qualified if len(targets) == 1 else f"{len(targets)} changed symbols"
+        self._graph_hits(deps, label, hits)
+        if self.source and self._typed:
+            self._fixture_calls({**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}, hits)
+        self._name_guesses(targets, hits)
+        return hits.ranked(targets)
+
+    @cached_property
+    def _rust(self) -> set[str]:
+        return rust_tests(self.view)
+
+    @cached_property
+    def _tests(self) -> list[NodeInfo]:
+        return _all_tests(self.view, self._rust)
+
+    @cached_property
+    def _typed(self) -> dict[str, list[tuple[NodeInfo, set[str]]]]:
+        return _fixture_types(self.view)
+
+    @cached_property
+    def _methods(self) -> dict[str, dict[str, str]]:
+        return _methods_of(self.view, {c for entries in self._typed.values() for _, cs in entries for c in cs})
+
+    @cached_property
+    def _params(self) -> dict[str, Any]:
+        return self.view.field([t.id for t in self._tests], "parameters")
+
+    def _seeds(self, targets: list[NodeInfo], hits: _Hits) -> set[str]:
+        """The targets and their members (a class's methods); a target that is a test selects itself."""
+        seeds: set[str] = set()
+        for t in targets:
+            seeds.add(t.id)
+            seeds.update(_members(self.view, t))
+            if is_test_case(t, self._rust):
+                hits.offer(SelectedTest(t, 1.0, "is the test", 0, t.qualified))
+        return seeds
+
+    def _graph_hits(self, deps: dict[str, tuple[int, float, str, bool]], label: str, hits: _Hits) -> None:
+        """The tests the walk reached, and the tests that use a fixture it reached."""
+        infos = self.view.infos(deps)
+        decos = self._test_side_decorators(infos)
+        fixtures: dict[str, tuple[NodeInfo, float, int, bool]] = {}
+        for nid, (depth, conf, via, may) in deps.items():
+            info = infos.get(nid)
+            if info is None:
+                continue
+            score = conf * _HOP_DECAY ** max(0, depth - 1)
+            if is_test_case(info, self._rust):
+                hits.offer(SelectedTest(info, score, _reached_by(info, via), depth, label, may))
+            elif _is_fixture(info, decos.get(nid)) and (nid not in fixtures or score > fixtures[nid][1]):
+                fixtures[nid] = (info, score, depth, may)
+        for test, fixture, score, depth, may in _fixture_users(self.view, fixtures):
+            hits.offer(SelectedTest(test, score * _FIXTURE_FACTOR, "fixture", depth + 1, fixture.name, may))
+
+    def _test_side_decorators(self, infos: dict[str, NodeInfo]) -> dict[str, Any]:
+        """The decorators of the reached nodes on the test side, where fixtures are."""
+        return self.view.field([i for i, n in infos.items() if n.is_test or is_test_file(n.file_path)], "decorators")
+
+    def _fixture_calls(self, reach: dict[str, tuple[int, float, str, bool]], hits: _Hits) -> None:
+        """Fixture-typed receivers: a test's ``runner`` parameter holds what the ``runner`` fixture constructs, so
+        ``runner.invoke(...)`` in its body reaches that class's ``invoke`` (the graph cannot type the parameter)."""
+        for t in self._tests:
+            names = set(_PARAM_NAME.findall(self._params.get(t.id) or "")) & self._typed.keys()
+            if names and t.start_line:
+                body = "\n".join(self.source.lines(t.file_path)[t.start_line - 1 : t.end_line or t.start_line])
+                for pname in names:
+                    for hit in self._calls_on(t, pname, body, reach):
+                        hits.offer(hit)
+
+    def _calls_on(self, test: NodeInfo, pname: str, body: str, reach: dict[str, tuple[int, float, str, bool]]) -> Iterator[SelectedTest]:
+        """The hits from calls on the fixture object ``pname`` in ``test``'s body that reach the walk."""
+        for fixture, class_ids in self._typed[pname]:
+            if not _in_scope(test, fixture):
+                continue
+            for called in set(re.findall(rf"\b{re.escape(pname)}\s*\.\s*([A-Za-z_]\w*)\s*\(", body)):
+                for cid in class_ids:
+                    mid = self._methods.get(cid, {}).get(called)
+                    if mid and mid in reach:
+                        depth, conf, _, may = reach[mid]
+                        score = conf * _FIXTURE_FACTOR * _HOP_DECAY**depth
+                        yield SelectedTest(test, score, "fixture call", depth + 1, f"{pname}.{called}", may)
+
+    def _name_guesses(self, targets: list[NodeInfo], hits: _Hits) -> None:
+        """Name and file heuristics: tests named after a target, among those the graph did not already select."""
+        for target in targets:
+            pattern = _name_pattern(target.qualified if target.kind != "File" else _module_stem(target.file_path))
+            if pattern is None:
+                continue
+            for t in self._tests:
+                if t.id not in hits.best and pattern.search(_snake(t.qualified.rsplit(".", 1)[-1])):
+                    hits.offer(SelectedTest(t, _NAME_SCORE, "name", None, target.qualified))
+
+
+class _Hits:
+    """A selection's tests, each kept at its best signal."""
+
+    def __init__(self) -> None:
+        self.best: dict[str, SelectedTest] = {}
+
+    def offer(self, hit: SelectedTest) -> None:
+        old = self.best.get(hit.node.id)
         # equal ranks: the reason and label in a fixed order, so the store's row order cannot choose
         if old is None or (hit.rank(), hit.reason, hit.via) < (old.rank(), old.reason, old.via):
-            best[hit.node.id] = hit
+            self.best[hit.node.id] = hit
 
-    rust = rust_tests(view)
-    seeds: set[str] = set()
-    for t in targets:
-        seeds.add(t.id)
-        seeds.update(_members(view, t))
-        if is_test_case(t, rust):
-            offer(SelectedTest(t, 1.0, "is the test", 0, t.qualified))
-    deps = dependents(view, seeds, max_depth, roots, read_text=read_text)
-    infos = view.infos(deps)
-    label = targets[0].qualified if len(targets) == 1 else f"{len(targets)} changed symbols"
-    test_side = [i for i in deps if infos.get(i) and (infos[i].is_test or is_test_file(infos[i].file_path))]
-    decos = view.field(test_side, "decorators")
-    fixtures: dict[str, tuple[NodeInfo, float, int, bool]] = {}
-    for nid, (depth, conf, via, may) in deps.items():
-        info = infos.get(nid)
-        if info is None:
-            continue
-        score = conf * _HOP_DECAY ** max(0, depth - 1)
-        if is_test_case(info, rust):
-            # a JS/TS test file reached through its import of the code: the file is the unit the runner takes
-            reason = "imports" if info.kind == "File" and via == "IMPORTS" else "calls"
-            offer(SelectedTest(info, score, reason, depth, label, may))
-        elif (
-            info.kind in ("Function", "Method")
-            and "fixture" in str(decos.get(nid) or "")
-            and (nid not in fixtures or score > fixtures[nid][1])
-        ):
-            fixtures[nid] = (info, score, depth, may)
-    for test, fixture, score, depth, may in _fixture_users(view, fixtures):
-        offer(SelectedTest(test, score * _FIXTURE_FACTOR, "fixture", depth + 1, fixture.name, may))
+    def ranked(self, targets: list[NodeInfo]) -> list[SelectedTest]:
+        """Ranked by hop distance (the tests closest to the code first), then by path confidence. Paths through an
+        object of a class (INSTANCE) come after the direct ones, and name guesses, with no path, come last. Guesses
+        from a test file named after the module, or from a test file that imports it, were dropped: on click they
+        were right for 41 of 1,096 and 2 of 864 selections."""
+        stems = {stem for t in targets for stem in _target_stems(t)}
+        for hit in self.best.values():
+            hit.named = _file_named_after(hit.node.file_path, stems)
+        return sorted(self.best.values(), key=lambda h: (*h.rank(), h.node.file_path, h.node.start_line or 0))
 
-    # Fixture-typed receivers: a test's ``runner`` parameter holds what the ``runner`` fixture constructs, so
-    # ``runner.invoke(...)`` in its body reaches that class's ``invoke`` (the graph cannot type the parameter).
-    tests = _all_tests(view, rust)
-    if source:
-        typed = _fixture_types(view)
-        if typed:
-            methods = _methods_of(view, {c for entries in typed.values() for _, cs in entries for c in cs})
-            params = view.field([t.id for t in tests], "parameters")
-            reach = {**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}
-            for t in tests:
-                names = set(_PARAM_NAME.findall(params.get(t.id) or "")) & typed.keys()
-                if not names or not t.start_line:
-                    continue
-                body = "\n".join(source.lines(t.file_path)[t.start_line - 1 : t.end_line or t.start_line])
-                for pname in names:
-                    for fixture, class_ids in typed[pname]:
-                        if not _in_scope(t, fixture):
-                            continue
-                        for called in set(re.findall(rf"\b{re.escape(pname)}\s*\.\s*([A-Za-z_]\w*)\s*\(", body)):
-                            for cid in class_ids:
-                                mid = methods.get(cid, {}).get(called)
-                                if mid and mid in reach:
-                                    depth, conf, _, may = reach[mid]
-                                    offer(
-                                        SelectedTest(
-                                            t,
-                                            conf * _FIXTURE_FACTOR * _HOP_DECAY**depth,
-                                            "fixture call",
-                                            depth + 1,
-                                            f"{pname}.{called}",
-                                            may,
-                                        )
-                                    )
 
-    # Name and file heuristics (only tests the graph did not already select).
-    for target in targets:
-        pattern = _name_pattern(target.qualified if target.kind != "File" else _module_stem(target.file_path))
-        for t in tests:
-            if t.id in best:
-                continue
-            leaf = _snake(t.qualified.rsplit(".", 1)[-1])
-            if pattern is not None and pattern.search(leaf):
-                offer(SelectedTest(t, _NAME_SCORE, "name", None, target.qualified))
-    stems = {stem for t in targets for stem in _target_stems(t)}
-    for hit in best.values():
-        hit.named = _file_named_after(hit.node.file_path, stems)
-    # Ranked by hop distance (the tests closest to the code first), then by path confidence. Paths through an object
-    # of a class (INSTANCE) come after the direct ones, and name guesses, with no path, come last. Guesses from a
-    # test file named after the module, or from a test file that imports it, were dropped: on click they were right
-    # for 41 of 1,096 and 2 of 864 selections.
-    return sorted(best.values(), key=lambda h: (*h.rank(), h.node.file_path, h.node.start_line or 0))
+def _reached_by(info: NodeInfo, via: str) -> str:
+    """ "calls", or "imports" for a JS/TS test file reached through its import of the code (the runner takes files)."""
+    return "imports" if info.kind == "File" and via == "IMPORTS" else "calls"
+
+
+def _is_fixture(info: NodeInfo, decorators: Any) -> bool:
+    return info.kind in ("Function", "Method") and "fixture" in str(decorators or "")
 
 
 def changed_ranges(repo: Path, spec: str | None) -> list[tuple[str, tuple[tuple[int, int], ...]]]:
