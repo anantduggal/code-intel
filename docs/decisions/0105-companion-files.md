@@ -1,6 +1,6 @@
 # 0105. Suggest companion files from staged edits
 
-**Status:** Proposed
+**Status:** Accepted
 
 ## Context
 
@@ -19,6 +19,24 @@ Add a read-only `companions` command. Query local first-parent history at a fixe
 ## Evidence
 
 The [file recovery check](../companions.md#reproduce-the-file-recovery-check) masks one path from real changes, excludes the commit being scored and compares the top three suggestions with two controls. A separate single-file control measures how often an intentional small change could trigger extra reading.
+
+With full public histories, run these commands from the project root.
+
+```sh
+uv run python -m eval.companions.replay --click ../click --output click.jsonl
+uv run python -m eval.companions.replay --rich ../rich --django ../django --output heldout.jsonl
+```
+
+The table gives hits in the first three files. Each bracket shows the paired 95% interval for the difference between companions and that control, in percentage points. We resampled ten-position blocks within each repository 10,000 times.
+
+| Sample | Changes | Companions | Global frequency | Unweighted co-change |
+|---|---:|---:|---:|---:|
+| Click (development) | 24 | 13 | 9 [−4.35, +42.86] | 12 [−24.00, +29.17] |
+| Rich | 25 | 7 | 8 [−21.43, +15.00] | 9 [−22.58, +7.41] |
+| Django | 123 | 33 | 3 [+17.65, +31.53] | 28 [−1.74, +9.84] |
+| Rich and Django (held out) | 148 | 40 | 11 [+12.75, +26.81] | 37 [−3.57, +7.64] |
+
+The pooled gain over global frequency came from Django. The comparison with unweighted co-change was inconclusive. Of 189 held-out single-file changes, 159 got suggestions.
 
 ## Consequences
 
