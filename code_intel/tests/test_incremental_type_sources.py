@@ -20,6 +20,7 @@ import pytest
 from code_intel.freshness.refresh import Fallback, refresh
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, StepResult, run_replay
+from pipeline import GRAPH_FORMAT
 from pipeline.symbol_table import SymbolTable
 
 CARTS = {
@@ -116,7 +117,12 @@ def test_type_sources_name_other_files_and_go_with_their_file() -> None:
 def test_a_graph_pickled_before_type_sources_were_kept_is_no_incremental_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     graph = KnowledgeGraph()
     del graph.__dict__["_type_sources"], graph.__dict__["_type_sources_kept"]  # as an older build pickled it
-    manifest = {"be_commit_sha": "aaa111", "fe_commit_sha": "", "build_timestamp": "2026-01-01T00:00:00Z"}
+    manifest = {
+        "be_commit_sha": "aaa111",
+        "fe_commit_sha": "",
+        "build_timestamp": "2026-01-01T00:00:00Z",
+        "graph_format": GRAPH_FORMAT,  # current, so the missing type sources are the only reason to rebuild
+    }
     (tmp_path / "manifest.json").write_text(json.dumps({**manifest, "node_count": 0, "edge_count": 0, "symbol_names": []}))
     with (tmp_path / "graph.pickle").open("wb") as f:
         pickle.dump((graph, SymbolTable()), f, protocol=5)
