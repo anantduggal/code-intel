@@ -5,10 +5,12 @@ The truth is a TSV, one row per call site the TypeScript checker binds:
     caller_file  caller_name  caller_line  callee_file  callee_name  callee_line  kind  site_line
 
 Paths are relative to the analysed repository. Lines are 1-based. ``caller_name`` is ``<module>`` for top-level
-code, and ``kind`` is call / new / jsx / ref / iface / impl / extends / get / decorator / tagged. Any tool that
-reports the checker's resolution of each site in that shape will do. For TypeScript that means walking every
-CallExpression / NewExpression / JSX tag of a ``ts.createProgram`` with ``checker.getSymbolAtLocation`` and
-following aliases.
+code, and ``kind`` is call / new / jsx / ref / iface / impl / extends / get / decorator / tagged.
+``ts_calls_oracle.mjs`` next to this file writes it: one walk of a ``ts.createProgram`` per tsconfig, binding each
+site with ``checker.getSymbolAtLocation`` and following aliases. It needs Node and the JS compiler API (typescript
+5.x or 6.x, not 7), and never loads TypeScript from the analysed repository:
+
+    node eval/oracle/ts_calls_oracle.mjs REPO --tsconfig packages/a/tsconfig.json --typescript TS_DIR --out truth.tsv
 
 Mapping: an endpoint (file, line) maps to the innermost graph symbol in that file whose [start_line, end_line]
 holds the line. A ``<module>`` caller maps to the File node. Graph call-like edges are CALLS, RENDERS and USES_HOOK.

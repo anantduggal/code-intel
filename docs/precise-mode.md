@@ -214,16 +214,23 @@ overlay, against 4.6 s for the language phases (one run, on a loaded machine).
 ### TypeScript
 
 Measured with scip-typescript 0.6.2 on the repositories decision 0050 measured the TS plug-in on, against the same
-TypeScript checker truth tables: a `ts.createProgram` walk resolving every call, `new` and JSX site
-(`eval/oracle/ts_truth.py` describes the table). Like javac for Java, the checker is the one scip-typescript runs, so
-this shows the index's answers reach the graph intact. Each package was indexed in its own folder, with no
-dependencies installed:
+TypeScript checker truth tables: a `ts.createProgram` walk resolving every call, `new` and JSX site, which
+`eval/oracle/ts_calls_oracle.mjs` writes (`eval/oracle/ts_truth.py` describes the table). Like javac for Java, the
+checker is the one scip-typescript runs, so this shows the index's answers reach the graph intact. Each package was
+indexed in its own folder, with no dependencies installed:
 
 ```bash
+node eval/oracle/ts_calls_oracle.mjs query --tsconfig packages/query-core/tsconfig.json \
+  --tsconfig packages/react-query/tsconfig.json --typescript TS_DIR --out query.tsv
+scip-typescript index --cwd query/packages/query-core --output query-core.scip
+scip-typescript index --cwd query/packages/react-query --output react-query.scip
 code-intel build --repo empty --frontend query --db plain/graph.db
 code-intel build --repo empty --frontend query --db precise/graph.db --scip query-core.scip --scip react-query.scip
 uv run python -m eval.oracle.ts_truth --graph precise --truth query.tsv --under packages/query-core/src --under packages/react-query/src
 ```
+
+`TS_DIR` is the folder of the `typescript` 6.0.3 package. `empty` is an empty git repository: TypeScript is parsed
+from the `--frontend` repository.
 
 | function-to-function calls, recall / precision | tree-sitter alone | with `--scip` |
 |---|---|---|
