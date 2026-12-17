@@ -28,6 +28,16 @@ _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with
 tree against A), or nothing (uncommitted changes against HEAD)."""
 
 
+def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -> tuple[str, ...]:
+    """``--reach-sections``: the names, checked (an unknown one is a usage error)."""
+    from code_intel.review.context_sections import parse
+
+    try:
+        return parse(value or "")
+    except ValueError as e:
+        raise click.BadParameter(str(e)) from e
+
+
 @click.command("review", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
 @click.option("--repo", default=".", show_default=True, help="Repository root")
@@ -92,6 +102,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="The order of the code outside the diff (--reach, and the model's prompt): nearest = the hop, callees "
                    "first; facts = the symbols code-intel's graph findings point at first (callers a contract change puts "
                    "at risk, sites missing a required field, exception flow, config keys), then nearest")
+@click.option("--reach-sections", "reach_sections", default="", metavar="NAMES", callback=_sections_option,
+              help="Put these sections ahead of the reach context's code, in the same budget: history (the newest "
+                   "commits that wrote each changed hunk), cochange (files outside the change that usually change "
+                   "with it), tests (the tests that reach each changed function). Comma-separated; default none")
 @click.option("--verify", "verify_path", default=None, metavar="FILE",
               help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
                    "keep the ones it supports, drop the rest, each with a reason")
@@ -132,7 +146,8 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
                    no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int, draws: int, checker: str,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
-                   with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str, verify_path: str | None,
+                   with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
+                   reach_sections: tuple[str, ...], verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False) -> None:
@@ -165,7 +180,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
-    reach = _reach(report, reach_tokens, order=reach_order) if with_reach or not no_model else None
+    reach = _reach(report, reach_tokens, sections=reach_sections, order=reach_order) if with_reach or not no_model else None
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
@@ -376,18 +391,27 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
         sys.exit(1)
 
 
-def _reach(report: Report, tokens: int, *, order: str = "nearest") -> str:
+def _reach(report: Report, tokens: int, *, sections: tuple[str, ...] = (), order: str = "nearest") -> str:
+    """The reach context, in *order*; with *sections*, theirs go first, and the files they name are recorded for the
+    verifier."""
     from code_intel.review.reach import reach_context
 
     if report.context is None:
         return ""
-    if order != "facts":
-        return reach_context(report.context, tokens)
-    from code_intel.review.slices import describe, fact_rank
+    rank = None
+    if order == "facts":
+        from code_intel.review.slices import describe, fact_rank
 
-    rank = fact_rank(report)
-    report.stats["reach_order"] = describe(report, rank)  # its own key: stats.evidence is the facts block's
-    return reach_context(report.context, tokens, rank=rank)
+        rank = fact_rank(report)
+        report.stats["reach_order"] = describe(report, rank)  # its own key: stats.evidence is the facts block's
+    if not sections:
+        return reach_context(report.context, tokens, rank=rank)
+    from code_intel.review import context_sections
+
+    built = context_sections.build(report.context, sections)
+    text = reach_context(report.context, tokens, sections=built, rank=rank)
+    context_sections.record(report.stats, built)
+    return text
 
 
 def _context(report: Report) -> str | None:

@@ -17,11 +17,15 @@ symbol's code carries its line numbers, so a finding about it can name ``path:li
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import Budget, estimate_tokens
 from code_intel.review.checks import REF_EDGES, Context, Index, qual_of, span
+
+if TYPE_CHECKING:
+    from code_intel.review.context_sections import Section
 
 CALLER_HOPS, CALLEE_HOPS = 1, 2
 SYMBOL_TOKENS = 1_000  # about 100 lines of code
@@ -72,21 +76,33 @@ def _neighbours(ix: Index, sid: str, direction: str) -> list[str]:
     return sorted(n for n in ends if n in ix.symbols and not ix.is_test(ix.symbols[n]))
 
 
-def reach_context(ctx: Context, max_tokens: int, *, rank: Callable[[Reached], tuple[int, ...]] | None = None) -> str:
+def reach_context(
+    ctx: Context,
+    max_tokens: int,
+    *,
+    sections: Sequence[Section] = (),
+    rank: Callable[[Reached], tuple[int, ...]] | None = None,
+) -> str:
     """The code of the symbols :func:`walk` reaches from the change, nearest first: the longest run of their blocks
-    that fits *max_tokens*. *rank*: a key that orders them before that (``--evidence slices``:
-    :func:`code_intel.review.slices.fact_rank`)."""
+    that fits *max_tokens*. *rank*: a key that orders them before that (``--reach-order facts``:
+    :func:`code_intel.review.slices.fact_rank`).
+
+    *sections* (:mod:`code_intel.review.context_sections`: history, co-change, tests) go first, in the same budget:
+    each is short and capped, and one that does not fit is left out whole. Each one's ``shown`` says whether it did."""
     ix = ctx.hix
     found = walk(ix, changed_symbols(ctx))
     first = rank or (lambda _r: ())
     ranked = sorted(found, key=lambda r: (*first(r), r.hop, list(_WALK).index(r.direction), _size(ix, r.sid), r.sid))
     budget = Budget(max_tokens)
+    for s in sections:
+        s.shown = bool(s.text) and budget.add(s.text)
+    shown = [s.name for s in sections if s.shown]
     count = 0
     for block in _blocks(ctx, ranked):
         if not budget.add(block):
             break
         count += 1
-    if not count:
+    if not count and not shown:
         return ""
     body = budget.text()
     head = (
@@ -94,6 +110,7 @@ def reach_context(ctx: Context, max_tokens: int, *, rank: Callable[[Reached], tu
         f"callers {CALLER_HOPS} hop up, callees {CALLEE_HOPS} hops down. "
         f"{count} of {len(found)} symbols, ~{estimate_tokens(body)} tokens"
         + (f"; the rest did not fit the {max_tokens}-token budget." if budget.cut else ".")
+        + (f" Before the code: {', '.join(shown)}." if shown else "")
     )
     return f"{head}\n\n{body}"
 

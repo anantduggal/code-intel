@@ -8,7 +8,8 @@ changed code. ``code-intel review RANGE --verify FINDINGS.json`` keeps a finding
 2. Its line is in the change, within ``NEAR_LINES`` of it, inside a changed symbol, or in code the change reaches. Code
    the change reaches is a caller one hop up or a callee two hops down (:mod:`code_intel.review.reach`). The line may
    also be a cited third-hop behavior, a graph check site, or in a test naming a changed symbol. A finding with a file but no
-   line is kept when its file is in the change.
+   line is kept when its file is in the change. With or without a line, a finding is placed in a file the reach
+   context's sections named (a co-change partner, a test that reaches the change: :mod:`code_intel.review.context_sections`).
 3. A name it places IN THE REPO exists: its own ``symbol`` field, or a dotted name that starts with one of the repo's
    top-level packages (``shop.cart.total``). A name only mentioned in its text is UNKNOWN, never missing: it may come
    from the standard library, a dependency or another language (``ServerResponse``, ``$var``), and a cut-off summary
@@ -125,6 +126,8 @@ class Verifier:
     def __init__(self, ctx: Context, report: Report) -> None:
         self.ctx = ctx
         self.cited = {(e.path, e.line) for f in report.findings for e in f.evidence if e.line}
+        # files the reach context's sections named (co-change partners, the tests that reach the change): path -> section
+        self.context_files: dict[str, str] = dict(report.stats.get("context_sections", {}).get("files", {}))
         self.callee_sites = _third_hop_sites(report)
         self.changed = ctx.added_ids | ctx.modified_ids | ctx.removed_ids | set(ctx.renamed) | set(ctx.moved)
         self.changed |= set(ctx.renamed.values()) | set(ctx.moved.values())
@@ -152,6 +155,8 @@ class Verifier:
         if c.line is None:
             if c.path in self.ctx.diff.changed_paths():
                 return True, "a file in the change"
+            if c.path in self.context_files:
+                return True, self._context_file(c.path)
             return False, f"no line, and {c.path or 'its file'} is not in the change"
         side, missing = self._side(c.path, c.line)
         if missing:
@@ -192,8 +197,13 @@ class Verifier:
             return "on the cited behavior of a callee of the change (3 hop)"
         if (c.path, c.line) in self.cited:
             return "on a site the graph's checks cited"
+        if c.path in self.context_files:
+            return self._context_file(c.path)
         named = sorted(self.changed_names & self._words(c.path)) if is_test_path(c.path) else []
         return f"in a test that names changed `{named[0]}`" if named else ""
+
+    def _context_file(self, path: str) -> str:
+        return f"in a file the review's context named ({self.context_files[path]})"
 
     # -- 3: the names ----------------------------------------------------------------------------------------------
 
