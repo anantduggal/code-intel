@@ -23,6 +23,21 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
   - A prefix that cannot be resolved statically is marked `prefix_dynamic`.
 - **Alive roots.** These are the functions, methods and classes the framework calls. Each one is alive with an
   `alive_reason` that names the rule, for example `alive_framework: route GET /orders/{order_id}`.
+- **Tests that reach handlers.** A test runs a route handler without calling it by name, so the stage adds the
+  calls it makes another way, as `CALLS` edges from the test function or method:
+  - A test-client request, `client.get("/orders/7")` (also `post`, `put`, `patch`, `delete`, `head`, `options`),
+    reaches the handler of the route it fits (`resolution_tier: test_client`, the request in `request`). The
+    client is a name that says client, or one bound to `TestClient(...)`, `AsyncClient(...)`, `Client(...)`,
+    `APIClient(...)` or `app.test_client()`. The path may be a literal, a constant, `settings.API_PREFIX`, an
+    f-string, a `+` of these or a local name; a part the test computes stands for one segment. A segment written
+    as the route has it beats a parameter, so `/orders/recent` does not reach `/orders/{id}`. When one path
+    belongs to several apps, the app the test file imports wins. Only test files are read: in other code
+    `client.get("/x")` is usually a call to another service.
+  - A call past a function's decorators reaches the function (`resolution_tier: unwrap`): `checkout.__wrapped__`,
+    `inspect.unwrap(checkout)`, a helper named for unwrapping or whose body reads `__wrapped__`
+    (`_unwrap(checkout)(cart)`), and a module-level name bound to one of these.
+
+  So `callers` of a handler and `tests-for` of it name these tests. Every build replaces both kinds of edge.
 
 Why it works this way, and what lost: [decision 0065](decisions/0065-framework-plugins.md).
 
