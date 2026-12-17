@@ -139,9 +139,9 @@ def _code(ix: Index, node_id: str, n: int = CODE_LINES) -> list[str]:
     return [f"    | {line.rstrip()}" for line in lines]
 
 
-def resolve(ix: Index, symbol: str) -> tuple[str | None, str]:
+def resolve(ix: Index, symbol: str, side: str = "head") -> tuple[str | None, str]:
     """``(node id, "")`` for a node id, a qualified name (``Cart.total``) or a bare name that names one symbol; else
-    ``(None, why)``, with the candidates when there are several."""
+    ``(None, why)``, with the candidates when there are several. *side* names the graph in the reply (head or base)."""
     from code_intel.review.checks import qual_of
 
     if symbol in ix.symbols:
@@ -150,8 +150,22 @@ def resolve(ix: Index, symbol: str) -> tuple[str | None, str]:
     if len(found) == 1:
         return found[0], ""
     if not found:
-        return None, f"No symbol named `{symbol}` in the change's head."
+        return None, _no_symbol(ix, symbol, side)
     return None, capped([_where(ix, i) for i in found], f"`{symbol}` names {len(found)} symbols; ask again with one id:")
+
+
+def _no_symbol(ix: Index, symbol: str, side: str) -> str:
+    """Why *symbol* names nothing. A model also asks for fields, columns and keys, which the graph does not hold;
+    told so, it searches the files for them instead of guessing. For ``Owner.member`` with a known owner, says where
+    the owner is, so the model reads it there."""
+    owner, _, member = symbol.rpartition(".")
+    oid = resolve(ix, owner, side)[0] if owner else None
+    held = f" `{owner}` is {_where(ix, oid)}, and it defines no symbol named `{member}`." if oid else ""
+    new = " A symbol new in this change has no history before it." if side == "base" else ""
+    return (
+        f"No symbol named `{symbol}` in the change's {side}.{held}{new} A field, attribute, column, key, table or "
+        "config name is not a symbol: search the files for it."
+    )
 
 
 def _linked(ix: Index, sid: str, direction: str, types: tuple[str, ...]) -> list[tuple[str, str]]:
@@ -260,9 +274,9 @@ def why(base_ix: Index | None, repo: Path, base: str, symbol: str, max_commits: 
     adds has no history there."""
     if base_ix is None:
         return "No base graph: why needs the review's graph of the base."
-    sid, reason = resolve(base_ix, symbol)
+    sid, reason = resolve(base_ix, symbol, "base")
     if sid is None:
-        return reason.replace("change's head", "change's base") + " (new in this change: no history before it)"
+        return reason
     node = base_ix.nodes[sid]
     if not node.start_line or not node.end_line:
         return f"`{sid}` has no line range in the base graph."
