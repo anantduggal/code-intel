@@ -196,14 +196,17 @@ def _merged(flags: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[di
         _extend(f["proof"], g.get("proof", []), lambda p: (p["path"], p["line"], p["note"]))
         _extend(f["context"], g.get("context", []), lambda c: (c["kind"], c["path"], c["line"]))
         added = [c for c in g.get("context", []) if c.get("line") and c["kind"] != "site"]
-        f["context"] = [c for c in f["context"] if not (c["kind"] == "site" and any(_holds(a, c) for a in added))]
+        f["context"] = [c for c in f["context"] if not (c["kind"] == "site" and _shown(c, f["proof"], added))]
         f["context"].sort(key=lambda c: _CONTEXT_ORDER.get(c["kind"], 2))  # stable: each kind keeps its order
     return list(by_id.values())
 
 
-def _holds(outer: dict[str, Any], site: dict[str, Any]) -> bool:
-    """*outer* (a generator's block of code) shows every line of *site*: the site would send the same lines twice."""
-    return outer["path"] == site["path"] and outer["line"] <= site["line"] and site["end_line"] <= outer["end_line"]
+def _shown(site: dict[str, Any], proof: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> bool:
+    """A site shows the lines around proof sites; it adds nothing when the generators' blocks of code show every proof
+    line in it (a sibling's whole function, say, holds the line its practice is cited on)."""
+    cited = [p["line"] for p in proof if p["path"] == site["path"] and p["line"] and site["line"] <= p["line"] <= site["end_line"]]
+    held = [b for b in blocks if b["path"] == site["path"]]
+    return bool(cited) and all(any(b["line"] <= n <= b["end_line"] for b in held) for n in cited)
 
 
 #: each report's generator results, by generator: a model calls review_context many times in one review (a page, a
