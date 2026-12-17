@@ -34,6 +34,7 @@ from typing import Any, Literal, NamedTuple
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.resolve import NodeInfo, node_infos
 from code_intel.db import KuzuAdapter
+from code_intel.mcp.formatting import stable_key
 
 _STR = r"""(?P<prefix>[fFrRuUbB]{0,2})(?P<q>"|'|`)(?P<name>(?:\\.|(?!(?P=q)).){1,200}?)(?P=q)"""
 #: (label, regex, file extensions or None, substrings one of which the file must contain for the regex to run).
@@ -320,10 +321,12 @@ def _impact_summary(adapter: KuzuAdapter, match: SpanMatch) -> None:
         return
     tiers = _batch_bfs(adapter, match.symbol.id, 3)
     deps = [s for syms in tiers.values() for s in syms]
-    direct = sorted((s for s in deps if s["depth"] == 1), key=lambda s: (-s["path_confidence"], s["file_path"] or ""))
+    direct = sorted((s for s in deps if s["depth"] == 1), key=stable_key)  # a total order: ties don't follow storage
     match.caller_count = len(direct)
     match.dependents = len(deps)
-    match.callers = list(node_infos(adapter, [s["id"] for s in direct[:3]]).values())
+    first = [s["id"] for s in direct[:3]]
+    infos = node_infos(adapter, first)  # keyed by id, in the database's order
+    match.callers = [infos[i] for i in first if i in infos]
     match.test_files = _test_files(tiers)[:5]
 
 

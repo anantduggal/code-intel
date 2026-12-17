@@ -24,6 +24,7 @@ from code_intel.advanced.spans import (
     format_span,
 )
 from code_intel.db import KuzuAdapter
+from code_intel.graph import KnowledgeGraph
 from code_intel.tests.graph_fixture import build_python_graph
 
 OTHER_DECORATORS = 19  # the span decorator, 19 more, then the def: 20 lines below the span (the last line that counts)
@@ -197,6 +198,30 @@ def test_a_file_that_cannot_be_read_has_no_spans(tmp_path: Path) -> None:
 def test_one_name_on_one_line_is_one_site_whichever_forms_find_it() -> None:
     text = 'tracer.start_span(name="x")\nwithSpan("a")(withSpan("a"))\nwithSpan("a")\n'
     assert [(s.name, s.line) for s in extract_spans(text, "f.ts")] == [("x", 1), ("a", 2), ("a", 3)]
+
+
+CALLED = "def target():\n    with tracer.start_span('lib.target'):\n        return 1\n\n\n" + "".join(
+    f"def c_{n}():\n    return target()\n\n\n" for n in "eadbc"
+)
+
+
+def test_the_callers_shown_are_the_same_however_the_graph_was_stored(tmp_path: Path) -> None:
+    """Five callers, equally certain, in one file: the reply shows the first three by line, whatever order the
+    database returns them in (it returns storage order, which differs between builds of the same graph)."""
+    shown = []
+    for name, order in (("forward", list), ("backward", lambda items: list(reversed(items)))):
+        built = build_python_graph(tmp_path / name / "repo", {"lib.py": CALLED})
+        graph = KnowledgeGraph()
+        for node in order(built.nodes()):
+            graph.add_node(node)
+        for edge in order(list(built.iter_edges())):
+            graph.add_edge(edge)
+        adapter = KuzuAdapter(tmp_path / name / "graph.db")
+        adapter.init_db()
+        adapter.bulk_load(graph)
+        (match,) = find_span(adapter, "lib.target", {"": tmp_path / name / "repo"}).matches
+        shown.append((match.caller_count, [caller.name for caller in match.callers]))
+    assert shown == [(5, ["c_e", "c_a", "c_d"])] * 2
 
 
 def test_ties_the_later_starting_definition_owns_a_site_and_a_decorator_decorates_the_shorter_callable() -> None:
