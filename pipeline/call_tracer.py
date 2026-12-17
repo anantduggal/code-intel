@@ -1433,6 +1433,11 @@ class _ClassResolver:
                 return edge.target_id.rsplit(":", 2)[0]
         return None
 
+    def class_object(self, receiver: str, file_path: str) -> str | None:
+        """The class ``receiver`` names when it is the class object itself (``Cart.empty()``, ``cart.Cart.empty()``):
+        one defined in ``file_path`` or imported there. A subscript or call receiver is no class object."""
+        return self._named_class(receiver, file_path) if all(p.isidentifier() for p in receiver.split(".")) else None
+
     def _named_class(self, ann: str, file_path: str) -> str | None:
         """The class one (non-union) type text names: ``C``, ``mod.C``, ``Optional[C]``, ``C[X]``."""
         name = _normalize_annotation(ann)
@@ -2589,8 +2594,9 @@ def _resolve_tier3(
 
 def _receiver_type(call: RawCall, classes: _ClassResolver) -> tuple[str, bool] | None:
     """The class of ``x`` in ``x.m()``, and whether it is declared (``x: T``, ``except T as x``: a subclass may run
-    instead). A hint of the caller's scope types x; else an imported x the caller does not bind itself
-    (``from m import x``, ``m.x``) has the type m's module scope gives it."""
+    instead). A hint of the caller's scope types x; else an x the caller does not bind itself is a class object
+    (``Cart.empty()``: exactly that class), or an imported value (``from m import x``, ``m.x``) of the type m's module
+    scope gives it."""
     hint = call.receiver_hint
     cls = classes.from_hint(hint, call.caller_file, call.enclosing_class_id, call.scope_hints) if hint else None
     if cls is not None and hint is not None:
@@ -2598,7 +2604,8 @@ def _receiver_type(call: RawCall, classes: _ClassResolver) -> tuple[str, bool] |
     receiver = call.receiver or ""
     if receiver.partition(".")[0] in call.local_names:
         return None
-    return classes.imported_value(call.caller_file, receiver)
+    named = classes.class_object(receiver, call.caller_file)
+    return (named, False) if named is not None else classes.imported_value(call.caller_file, receiver)
 
 
 def _resolve_self_attr_type(
