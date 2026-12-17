@@ -32,6 +32,17 @@ def _clear_dead_code_results(node: Node) -> None:
         node.metadata = None
 
 
+def outranks(edge: Edge, kept: Edge) -> bool:
+    """Whether storage keeps edge instead of kept, two edges of one (source, target, type): the higher confidence; on
+    a tie, a call edge with an override-dispatch mark (``dispatch_from``); else the first. A refresh derives dispatch
+    again from the stored edges, so a method calling its target twice, first unmarked (``source.m()``) then marked
+    (``self._remote.m()``), must store the marked call: storing the first lost its dispatch edges at every refresh
+    (dify: 24 on ``RecommendedAppCatalogRouter``)."""
+    if edge.confidence != kept.confidence:
+        return edge.confidence > kept.confidence
+    return "dispatch_from" in edge.metadata and "dispatch_from" not in kept.metadata
+
+
 @dataclass
 class KnowledgeGraph:
     """In-memory accumulator for code knowledge graph nodes and edges.
@@ -222,8 +233,8 @@ class KnowledgeGraph:
         """Make the graph exactly what the database stores.
 
         Drops edges whose source or target is not a node (unresolved or external
-        targets), and keeps one edge per (source, target, type): the highest
-        confidence, the first on ties (the rule KuzuAdapter.bulk_load applies).
+        targets), and keeps one edge per (source, target, type) by ``outranks`` (the
+        rule KuzuAdapter.bulk_load applies).
         Then drops ExternalModule placeholders that no edge references any more:
         a full build only creates them when referenced, so an incremental build
         must not keep them after the last reference goes.
@@ -247,7 +258,7 @@ class KnowledgeGraph:
                 kept.append(edge)
             else:
                 duplicates += 1
-                if edge.confidence > kept[i].confidence:
+                if outranks(edge, kept[i]):
                     kept[i] = edge
         self._edges = kept
         touched = {e.source_id for e in kept} | {e.target_id for e in kept}
