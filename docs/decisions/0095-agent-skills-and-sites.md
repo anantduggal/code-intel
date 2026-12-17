@@ -45,14 +45,22 @@ Ship a skill pack and the command it relies on.
 - Tool only, without an agent, on 20 hand-written DEV who-calls and impact tasks (click, rich, code-intel), scored
   with the agent A/B scorer: mean F1 for graph alone 0.636, grep alone 0.724, `sites` confirmed callers 0.693, and
   `sites` confirmed plus open calls 0.772. The agent's job is to decide the open lines.
-- The agent-level comparison (skills arm against grep alone and against `setup`, on held-out tasks) is pending. This
-  record will be updated with its numbers before the status changes.
+- Agent level, impact (10 hand-written tasks, Sonnet 5.5, 2 runs each): at ceiling. Grep alone scored 0.95, `setup`
+  1.00, so no setup can show a gain there.
+- Agent level, localization (50 issue tasks, 10 each in Python, Go, Java, Rust and TypeScript/JavaScript, Sonnet 5.5,
+  3 runs each): a FAIL for the pack. Function-level accuracy (all gold functions in the top 10) was 0.449 with grep
+  alone, 0.456 with `setup`, 0.442 with `setup --skills` and 0.435 with the pack through the CLI. Paired against grep
+  alone, every interval includes 0, and in Python and Rust every setup scored exactly the same. The pack used 24-42 %
+  more input tokens. Agents read the localize procedure in 93-100 % of runs, then made 0.6 code-intel calls each: the
+  procedure did not change what they did.
+- A separate measurement is planned for exhaustive-site tasks (every function a real rename had to change), the work
+  `sites` was built for. Until it reports, there is no measured gain for the pack on any task class.
 
 ## Consequences
 
 - A new top-level command, `sites`, and a new `setup` option. Neither changes existing commands or MCP replies.
 - The installed files are owned by code-intel (marker line). User text in CLAUDE.md and AGENTS.md is kept, and
   `--remove` restores the repository.
-- The index costs ~340 tokens on every request in a repository set up with `--skills`. The agent eval measures
-  whether it pays for itself.
+- The index costs ~365 tokens on every request in a repository set up with `--skills`, and the skill list about 290
+  more. On localization it did not pay for itself, so `--skills` stays opt-in.
 - `sites` reads every tracked text file once per call: about 1.6 s on click. It is meant for a decision, not a hot loop.

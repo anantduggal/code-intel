@@ -17,6 +17,11 @@ created   .agents/skills/code-intel-call-sites/SKILL.md
 updated   AGENTS.md
 ```
 
+**Measured so far.** On 50 localization tasks in five languages (Sonnet 5.5, 3 runs each), the pack did not help:
+function-level accuracy was 0.442 against 0.449 with grep alone, at 24-42 % more input tokens. On 10 impact tasks
+every setup was at or near the ceiling. `--skills` is opt-in. A measurement on exhaustive-site tasks (every function a
+real rename had to change) is planned; until then, no gain is shown for any task class.
+
 ## What is installed
 
 | Agent | Skills | Always-loaded index |
