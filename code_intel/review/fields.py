@@ -301,13 +301,24 @@ def _renamed_to(f: Field, gone: list[Field], new: list[Field]) -> Field | None:
 # typing's aliases of builtin generics, and the module prefixes a typing name is written with
 _TYPING_ALIASES = {"List": "list", "Dict": "dict", "Set": "set", "FrozenSet": "frozenset", "Tuple": "tuple", "Type": "type"}
 _TYPING_MODULES = ("typing.", "typing_extensions.", "t.", "te.")
+# the parameters that say no more than the bare generic: `list[Any]` is `list`, `tuple[Any, ...]` is `tuple`
+# (but `tuple[Any]` is a 1-tuple), `Callable[..., Any]` is `Callable`
+_ANY_PARAMS = {
+    "list": "Any",
+    "set": "Any",
+    "frozenset": "Any",
+    "type": "Any",
+    "dict": "Any,Any",
+    "tuple": "Any,Ellipsis",
+    "Callable": "Ellipsis,Any",
+}
 
 
 def _canonical(annotation: str) -> str:
     """One spelling per type, so that a new spelling is no retype: ``Optional[X]``, ``Union[X, None]`` and
-    ``X | None`` are one; so are ``List[str]`` and ``list[str]``, and a quoted annotation and the same unquoted (a
-    django sweep found ``Optional[datetime]`` → ``datetime | None`` reported as retyped). An annotation that does
-    not parse compares as written, less its spaces."""
+    ``X | None`` are one; so are ``List[str]`` and ``list[str]``, ``list`` and ``list[Any]``, and a quoted
+    annotation and the same unquoted. Typing modernisations rewrite annotations this way without changing a type.
+    An annotation that does not parse compares as written, less its spaces."""
     try:
         return _canon(ast.parse(annotation.strip(), mode="eval").body)
     except SyntaxError:
@@ -321,7 +332,8 @@ def _canon(node: ast.expr) -> str:
     if members is not None:
         return "|".join(sorted({_canon(m) for m in members}))
     if isinstance(node, ast.Subscript):
-        return f"{_canon(node.value)}[{','.join(_canon(a) for a in _args(node))}]"
+        origin, params = _canon(node.value), ",".join(_canon(a) for a in _args(node))
+        return origin if _ANY_PARAMS.get(origin) == params else f"{origin}[{params}]"
     if isinstance(node, (ast.Name, ast.Attribute)):
         name = ast.unparse(node)
         for prefix in _TYPING_MODULES:
