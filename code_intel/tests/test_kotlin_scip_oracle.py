@@ -173,3 +173,16 @@ def test_a_member_of_an_expect_type_is_a_half_without_its_own_modifier() -> None
     graph = SimpleNamespace(iter_nodes=lambda: iter(nodes))
     extras = ["common/Sink.kt:Sink.flush:Method", "jvm/Pipe.kt:Pipe.flush:Method"]
     assert expect_actual_halves({"_detail": {"extra_nodes": extras}}, graph) == ["common/Sink.kt:Sink.flush:Method"]
+
+
+def test_a_symbol_defined_at_several_sites_is_found_at_any_whatever_the_index_order() -> None:
+    """The index defines `now` in the JVM file first; the graph has only the common half (the JVM file did not parse).
+    The symbol still counts as found, at the common half, and a site order the other way round gives the same."""
+    nodes = [Node("common/Clock.kt:now:Function", "now", NodeKind.FUNCTION, "common/Clock.kt", 3, 3)]
+    for order in ([("jvm/Clock.kt", 4, 11), ("common/Clock.kt", 2, 11)], [("common/Clock.kt", 2, 11), ("jvm/Clock.kt", 4, 11)]):
+        profile = KotlinProfile(Path("."), ScipIndex())
+        profile.sites["shop/now()."] = order
+        first = order[0]
+        d = so.Definition("shop/now().", first[0], first[1], "method", 0, "now", None)
+        assert profile.settle(SimpleNamespace(definitions={d.symbol: d}), nodes) == int(first[0] != "common/Clock.kt")
+        assert (d.path, d.line, profile.at[d.symbol]) == ("common/Clock.kt", 2, (2, 11))

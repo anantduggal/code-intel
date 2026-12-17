@@ -8,8 +8,9 @@ The shared reader and scorer (``eval/scip_oracle.py``) do the work; this adapter
              its class as the graph names it. Properties count as the plug-in's constants: a ``const val``, a plain
              ``val`` at the top level or in an object or companion, an enum entry. Type aliases do not count.
   calls      a reference in call position: ``f(..)``, ``f<T>(..)``, or a trailing lambda on the same line ``f { .. }``
-  expect     an ``expect`` declaration and its ``actual`` share one symbol, and the scorer keeps the first definition;
-             graph nodes left over because their other half matched are reported apart
+  expect     an ``expect`` declaration and its ``actual`` share one symbol, defined at each. The symbol counts as found
+             when the graph has any of them (the index lists documents in no fixed order, and the shared scorer keeps
+             the first definition), and graph nodes left over because their other half matched are reported apart
   scope      only the documents the index covers count
 
     python -m eval.oracle.kotlin_scip --index index.scip --repo ROOT --graph OUT_DIR [--detail out.json]
@@ -21,6 +22,7 @@ import argparse
 import json
 import re
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 from eval import scip_oracle as so
@@ -41,11 +43,13 @@ class KotlinProfile:
         self.repo = repo
         self.defs: dict[str, so.Definition] = {}
         self._lines: dict[str, list[str]] = {}
-        self.at: dict[str, tuple[int, int]] = {}  # symbol -> (line, column) of its first definition occurrence
+        self.at: dict[str, tuple[int, int]] = {}  # symbol -> (line, column) of the definition scored
+        self.sites: dict[str, list[tuple[str, int, int]]] = defaultdict(list)  # symbol -> every (path, line, column)
         for doc in index.documents:
             for occ in doc.occurrences:
-                if occ.is_definition and occ.symbol not in self.at:
-                    self.at[occ.symbol] = (occ.line, occ.col)
+                if occ.is_definition:
+                    self.sites[occ.symbol].append((doc.path, occ.line, occ.col))
+                    self.at.setdefault(occ.symbol, (occ.line, occ.col))
 
     def line(self, path: str, line: int) -> str:
         if path not in self._lines:
@@ -87,6 +91,24 @@ class KotlinProfile:
         getter = "get(" in after or self.line(d.path, d.line + 1).lstrip().startswith(("get(", "get ="))
         return static and _CONSTANT_VAL.search(before) is not None and not getter
 
+    def settle(self, truth, nodes) -> int:
+        """Point each symbol defined in several files (an ``expect`` and its ``actual``s) at the first of them, in path
+        order, where the graph has a node of its name over the line, else at the first: found when any half is, and
+        the same whatever order the index lists its documents in. Returns how many moved."""
+        spans: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+        for n in nodes:
+            spans[(n.file_path, n.name)].append((n.start_line or 0, n.end_line or n.start_line or 0))
+        moved = 0
+        for d in truth.definitions.values():
+            sites = sorted(set(self.sites.get(d.symbol, ())))
+            if len({path for path, _, _ in sites}) < 2:
+                continue
+            held = [s for s in sites if any(a <= s[1] + 1 <= b for a, b in spans.get((s[0], d.name), ()))]
+            path, line, col = (held or sites)[0]
+            moved += int((path, line) != (d.path, d.line))
+            d.path, d.line, self.at[d.symbol] = path, line, (line, col)
+        return moved
+
     def profile(self) -> so.LanguageProfile:
         return so.LanguageProfile(
             extensions=(".kt",),
@@ -121,6 +143,21 @@ def _is_half(node, in_file: dict) -> bool:
     return False
 
 
+def _definitions_apart(result: dict, graph) -> list[str]:
+    halves = expect_actual_halves(result, graph)
+    d = result["definitions"]
+    produced = d["produced"] - len(halves)
+    result["definitions_excluding_expect_actual_halves"] = {
+        "recall": d["recall"],
+        "precision": round(d["hits"] / produced, 4) if produced else None,
+        "hits": d["hits"],
+        "expected": d["expected"],
+        "produced": produced,
+        "expect_actual_halves": len(halves),
+    }
+    return halves
+
+
 def main(argv: list[str] | None = None) -> int:
     from code_intel.constants import NodeKind
     from code_intel.graph_diff import load_graph
@@ -139,18 +176,11 @@ def main(argv: list[str] | None = None) -> int:
     files = {d.path for d in index.documents}
     graph = _Scoped(load_graph(Path(args.graph)), files)
     kinds = {NodeKind.METHOD, NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.ENUM, NodeKind.CONSTANT}
+    nodes = [n for n in graph.iter_nodes() if n.kind in kinds and (n.metadata or {}).get("language") == "kotlin"]
+    moved = profile.settle(truth, nodes)
     result = so.score(truth, graph, symbol_kinds=kinds, def_filter=profile.def_filter, language="kotlin")
-    halves = expect_actual_halves(result, graph)
-    d = result["definitions"]
-    produced = d["produced"] - len(halves)
-    result["definitions_excluding_expect_actual_halves"] = {
-        "recall": d["recall"],
-        "precision": round(d["hits"] / produced, 4) if produced else None,
-        "hits": d["hits"],
-        "expected": d["expected"],
-        "produced": produced,
-        "expect_actual_halves": len(halves),
-    }
+    result["definitions_moved_to_a_half_the_graph_has"] = moved
+    halves = _definitions_apart(result, graph)
     detail = result.pop("_detail")
     detail["expect_actual_halves"] = halves
     if args.detail:
