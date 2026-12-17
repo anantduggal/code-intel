@@ -7,14 +7,20 @@ merge with one another, even though they shared nothing else. Now:
   order;
 - `on_page_markdown` fills the index's table from each record's title and **Status:** line;
 - when a newer record says, on its Status line, that it extends, refines or supersedes an older one, the older
-  record's page gains a "Later records" line quoting that sentence, so nobody edits an older record to point forward.
+  record's page gains a "Later records" line quoting that sentence, so nobody edits an older record to point forward;
+- with the repository's whole history (the docs workflow checks it out in full), the index gains an "Accepted in"
+  column, and an Accepted record whose Status line names no commit gains an "Accepted in" line: the first commit
+  whose diff adds its Accepted Status line, read from git rather than written by hand.
 
 Nothing here imports mkdocs, so the tests load this module without the docs toolchain.
 """
 
 # No `from __future__ import annotations`: mkdocs and the tests load this file by path, and dataclasses with string
 # annotations then look up a module that was never registered.
+import functools
+import os
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -132,24 +138,79 @@ def _cell(text: str) -> str:
     return text.replace("|", r"\|")
 
 
-def index_table(found: list[Record]) -> str:
+# A line that makes a record Accepted, as `git log -G` reads it (a POSIX basic regex).
+ACCEPTED_LINE = r"^\*\*Status:\*\*.*Accepted"
+SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+@functools.cache
+def accepted_in(docs_dir: str) -> dict[str, str]:
+    """For each record, by file name, the first commit whose diff adds an Accepted **Status:** line to it: the commit
+    that brought the decision to this branch as Accepted. Empty without the whole history: in a shallow clone every
+    record would seem to arrive in its one commit."""
+    folder = Path(docs_dir).resolve() / DECISIONS
+    root = folder.parent.parent
+
+    def git(*argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True)
+
+    if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        return {}
+    log = git("log", "--reverse", "--format=%x00%h", "--name-only", "-G", ACCEPTED_LINE, "--", os.path.relpath(folder, root))
+    first: dict[str, str] = {}
+    for chunk in log.stdout.split("\x00")[1:]:
+        sha, *names = chunk.split()
+        for name in names:
+            first.setdefault(Path(name).name, sha)
+    return first
+
+
+def _accepted(record: Record) -> bool:
+    return "Accepted" in record.status_words.split("; ")
+
+
+def _commit_link(sha: str, repo_url: str) -> str:
+    return f"[`{sha}`]({repo_url.rstrip('/')}/commit/{sha})" if repo_url else f"`{sha}`"
+
+
+def index_table(found: list[Record], accepted: dict[str, str] | None = None, repo_url: str = "") -> str:
+    """The index's table. With ``accepted`` (from :func:`accepted_in`), an "Accepted in" column names the commit each
+    Accepted record arrived in."""
     by_number = {r.number: r for r in found}
     later = later_records(found)
-    rows = ["| # | Decision | Status | Related |", "|---|---|---|---|"]
+    if accepted:
+        rows = ["| # | Decision | Status | Accepted in | Related |", "|---|---|---|---|---|"]
+    else:
+        rows = ["| # | Decision | Status | Related |", "|---|---|---|---|"]
     for r in found:
         related = [
             f"{rel.verb} [{rel.target}]({by_number[rel.target].name})" for rel in r.relations if rel.target in by_number
         ]
         related += [f"{PAST[rel.verb]} [{newer.number}]({newer.name})" for newer, rel in later.get(r.number, [])]
-        rows.append(f"| [{r.number}]({r.name}) | {_cell(r.title)} | {r.status_words} | {'; '.join(related) or ''} |")
+        commit = ""
+        if accepted is not None and _accepted(r) and r.name in accepted:
+            commit = _commit_link(accepted[r.name], repo_url)
+        cells = [f"[{r.number}]({r.name})", _cell(r.title), r.status_words]
+        cells += [commit] if accepted else []
+        rows.append("| " + " | ".join([*cells, "; ".join(related)]) + " |")
     return "\n".join(rows) + "\n"
 
 
-def fill_index(markdown: str, found: list[Record]) -> str:
+def with_accepted_in(markdown: str, record: Record, accepted: dict[str, str], repo_url: str = "") -> str:
+    """Add an "Accepted in" line under the Status line of an Accepted record that names no commit itself, so every
+    accepted decision points at the change that carries it without anyone editing the record."""
+    status = STATUS.search(markdown)
+    if not status or not _accepted(record) or SHA.search(record.status) or record.name not in accepted:
+        return markdown
+    line = f"\n\n**Accepted in:** {_commit_link(accepted[record.name], repo_url)}"
+    return markdown[: status.end()] + line + markdown[status.end() :]
+
+
+def fill_index(markdown: str, found: list[Record], accepted: dict[str, str] | None = None, repo_url: str = "") -> str:
     start, end = markdown.find(TABLE_START), markdown.find(TABLE_END)
     if start < 0 or end < start:
         raise RecordError(f"{INDEX} lost its '{TABLE_START}' ... '{TABLE_END}' lines, where the table of records goes")
-    return markdown[:start] + index_table(found) + markdown[end + len(TABLE_END) :]
+    return markdown[:start] + index_table(found, accepted, repo_url) + markdown[end + len(TABLE_END) :]
 
 
 def with_later_records(markdown: str, record: Record, found: list[Record]) -> str:
@@ -203,13 +264,15 @@ def on_config(config):
 
 def on_page_markdown(markdown, page, config, files):
     src = page.file.src_uri
+    accepted, repo_url = accepted_in(str(config["docs_dir"])), config.get("repo_url") or ""
     if src == INDEX:
         try:
-            return fill_index(markdown, records(Path(config["docs_dir"])))
+            return fill_index(markdown, records(Path(config["docs_dir"])), accepted, repo_url)
         except RecordError as error:
             _fail(error)
     if src.startswith(f"{DECISIONS}/") and RECORD_NAME.match(src.split("/", 1)[1]):
         found = records(Path(config["docs_dir"]))
         record = next(r for r in found if r.name == src.split("/", 1)[1])
-        return with_later_records(markdown, record, found)
+        # Later records go under the Status line first, so "Accepted in" ends up directly beneath it.
+        return with_accepted_in(with_later_records(markdown, record, found), record, accepted, repo_url)
     return markdown
