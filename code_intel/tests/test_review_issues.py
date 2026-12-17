@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -56,13 +57,20 @@ def shop(git_repo):
 @pytest.fixture
 def model(monkeypatch):
     """A fake backend: answers with the issues set on it, and keeps every prompt it was asked."""
-    state = {"issues": [], "prompts": []}
+    state: dict[str, Any] = {"issues": [], "prompts": []}
 
     def complete(prompt, _model):
         state["prompts"].append(prompt)
         return json.dumps({"issues": state["issues"]})
 
+    def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
+        state["checks"].append(prompt)
+        n = prompt.count("### candidate ")
+        return json.dumps({"verdicts": [{"id": k, "real": state["real"](k), "proof": "shown"} for k in range(1, n + 1)]})
+
+    state |= {"checks": [], "real": lambda _k: "yes"}
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
     return state
 
 
@@ -118,8 +126,8 @@ def test_a_model_that_fails_stops_the_review_loudly(shop, monkeypatch):
 
 def test_the_plain_control_differs_from_the_review_in_code_intel_alone(shop, model):
     model["issues"] = [MADE_UP]
-    _, ours, _ = run(shop, "--format", "json")
-    _, plain, _ = run(shop, "--plain", "--format", "json")
+    _, ours, _ = run(shop, "--format", "json", "--draws", "1")
+    _, plain, _ = run(shop, "--plain", "--format", "json", "--draws", "1")
     with_facts, without = model["prompts"]
     assert "code-intel" in with_facts and "code-intel" not in without and "## Code graph" not in without
     assert (
@@ -151,10 +159,69 @@ def test_an_issue_as_a_pull_request_comment():
 
 
 def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_control_from_git_grep(shop, model):
-    run(shop)
-    run(shop, "--plain")
+    run(shop, "--draws", "1")
+    run(shop, "--plain", "--draws", "1")
     ours, plain = (p.split("## Code graph")[0] for p in model["prompts"])
     assert "## CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel" in ours
-    assert "- [caller:shop/api.py:5] caller, 1 hop" in ours and ": return total(items) + 1" in ours
+    assert "[caller:shop/api.py:5] caller, 1 hop, outside the diff: return total(items) + 1" in ours
     assert "## CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep" in plain
     assert "- shop/api.py:5: return total(items) + 1" in plain and "code-intel" not in plain
+
+
+# -- review v2: the other family checks, pre-existing claims are notes, entry points are honest, text-only says so ------
+
+
+def test_the_other_family_keeps_what_it_confirms_and_rejects_the_rest(shop, model):
+    model["issues"] = [CALLER, ON_CHANGE]
+    model["real"] = lambda k: "yes" if k == 1 else "no"
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert [i["path"] for i in data["issues"]] == ["shop/api.py"]
+    assert (data["checked_by"], data["rejected"], data["unchecked"]) == ("checker-x", 1, "")
+    assert data["issues"][0]["why"].endswith("; confirmed by checker-x: shown")
+    asked = model["checks"][0]
+    assert "### candidate 1: shop/api.py:5" in asked and "base:" in asked and "head:" in asked and "return None" in asked
+
+
+def test_a_check_that_cannot_run_keeps_the_issues_and_says_they_are_unverified(shop, model, monkeypatch):
+    model["issues"] = [CALLER]
+    monkeypatch.setattr(backend, "checker", lambda _name: None)
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert len(data["issues"]) == 1 and data["checked_by"] == ""
+    assert data["notes"][0].startswith("UNVERIFIED: the second model family did not check these issues (no second")
+
+
+def test_a_claim_away_from_the_change_is_a_note_not_an_issue(shop, model):
+    model["issues"] = [
+        {"path": "shop/cart.py", "line": None, "symbol": "", "what": "The module has no docstring.", "evidence": [], "fix": ""}
+    ]  # kept (its file is in the change), but about nothing that changed
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert data["issues"] == [] and data["headline"] == "No issues found"
+    assert "pre-existing, not from this change: The module has no docstring. (shop/cart.py)" in data["notes"]
+
+
+def test_a_text_only_change_says_the_graph_checks_do_not_apply(git_repo, model):
+    repo = git_repo("shop")
+    repo.write("shop/cart.py", CART)
+    repo.write("README.md", "# shop\n")
+    repo.commit("cart")
+    repo.write("README.md", "# shop\n\nA small shop.\n")
+    repo.commit("docs")
+    data = json.loads(run(repo, "--format", "json")[1])
+    assert data["notes"][0] == "text-only change: no code symbol changed, so the graph checks do not apply"
+
+
+def test_an_entry_point_with_no_caller_in_the_graph_is_unknown_not_uncalled(git_repo, model):
+    repo = git_repo("shop")
+    repo.write(
+        "shop/web.py",
+        "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get('/total')\n"
+        "def total_route(items: str):\n    return {'total': len(items)}\n",
+    )
+    repo.commit("route")
+    repo.write("shop/web.py", (repo.path / "shop/web.py").read_text().replace("len(items)", "len(items) - 1"))
+    repo.commit("off by one")
+    run(repo)
+    prompt = model["prompts"][0]
+    assert "UNKNOWN FROM THE GRAPH: shop/web.py:7 total_route has no caller and no selected test" in prompt
+    assert "callers: unknown from the graph, not none: `total_route` is a route handler" in prompt
+    assert "tests that reach it: none found" not in prompt

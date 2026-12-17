@@ -85,3 +85,49 @@ def claude_complete(prompt: str, model: str) -> str:
     if data.get("is_error"):
         raise RuntimeError(f"claude CLI: {str(data.get('result'))[:300]}")
     return str(data.get("result", ""))
+
+
+# -- stage 4: the other model family checks the candidates (code_intel.review.crosscheck) ------------------------------
+
+CODEX_MODEL = "gpt-6.3-astra"
+
+
+def checker(name: str) -> tuple[str, Complete, str] | None:
+    """``(backend, complete, model)`` of the other family for stage 4, or None when there is none (``auto`` without
+    the codex CLI, or ``none``). The review says so in that case; it never claims a check that did not run."""
+    if name == "none":
+        return None
+    if shutil.which("codex") is None:
+        if name == "codex":
+            raise NoBackend("the codex checker needs the codex CLI on PATH; --checker none skips stage 4")
+        return None
+    return "codex", codex_complete, CODEX_MODEL
+
+
+def codex_complete(prompt: str, model: str) -> str:
+    """One answer from ``codex exec``: read-only, no memories, no session, no AGENTS.md from the folders above (the
+    recipe verified on the shared devbox). Raises on any failure."""
+    argv = [
+        "codex",
+        "exec",
+        "-m",
+        model,
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        "--disable",
+        "memories",
+        "-c",
+        "project_doc_max_bytes=0",
+        "-o",
+        "answer.txt",
+        "-",
+    ]
+    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work:
+        proc = subprocess.run(argv, input=prompt, cwd=work, capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False)
+        answer = os.path.join(work, "answer.txt")
+        text = open(answer).read() if os.path.exists(answer) else ""
+    if not text:
+        raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
+    return text
