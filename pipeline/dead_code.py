@@ -34,6 +34,7 @@ from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.unused_imports import mark_dead_imports
+from pipeline.unused_locals import mark_dead_locals
 
 logger = logging.getLogger(__name__)
 
@@ -2016,6 +2017,9 @@ def detect_dead_code(
     # 9b. Imports nothing reads (Python): what the parser found unread, minus re-exports and kept-on-purpose imports
     dead_import_count = mark_dead_imports(graph)
     logger.info("%d dead imports", dead_import_count)
+
+    # 9c. Nested functions and private constants nothing reads (Python): the graph has no node for them
+    logger.info("%d dead nested functions and private constants", mark_dead_locals(graph))
 
     # 10. Build report list (DEAD-009)
     reports: list[DeadCodeReport] = []
