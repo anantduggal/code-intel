@@ -132,12 +132,14 @@ def find_sites(snap: Snapshot, keys: set[str]) -> dict[str, list[Site]]:
         return sites
     any_key = re.compile("|".join(rf"(?<![\w.-]){re.escape(k)}(?![\w-])" for k in sorted(keys, key=len, reverse=True)), re.IGNORECASE)
     canon = {k.lower(): k for k in keys}
-    for path in snap.files:
-        kind = file_type(path)
-        if kind is not None:
-            for key, site in _file_sites(kind, path, _text(snap, path), any_key, canon):
-                sites[key].append(site)
-    return sites
+    for path, kind, lines in _candidates(snap, set(canon)):
+        for key, site in _file_sites(kind, path, lines, any_key, canon):
+            sites[key].append(site)
+    return {k: sorted(v, key=lambda s: (_ROLE_ORDER[s.role], s.path, s.line)) for k, v in sites.items()}
+
+
+# the order sites are shown in: what defines or sets the key first, prose last
+_ROLE_ORDER = {"defined": 0, "set": 1, "read": 2, "named": 3, "documented": 4}
 
 
 def _file_sites(kind: str, path: str, lines: list[str], any_key: re.Pattern[str], canon: dict[str, str]) -> list[tuple[str, Site]]:
@@ -148,6 +150,19 @@ def _file_sites(kind: str, path: str, lines: list[str], any_key: re.Pattern[str]
             site = _site(kind, path, i, text, key, _class_at(lines, i) if kind == "python" else "")
             if site:
                 out.append((key, site))
+    return out
+
+
+def _candidates(snap: Snapshot, lowered: set[str]) -> list[tuple[str, str, list[str]]]:
+    """(path, kind, lines) of the searchable files that contain a key at all: a substring test, so the line-by-line
+    matching only runs on the few files that can hold a site."""
+    out = []
+    for path in snap.files:
+        kind = file_type(path)
+        lines = _text(snap, path) if kind else []
+        low = "\n".join(lines).lower()
+        if kind and any(k in low for k in lowered):
+            out.append((path, kind, lines))
     return out
 
 
@@ -176,8 +191,8 @@ def _python_site(path: str, line: int, text: str, key: str, cls: str) -> Site | 
         if use.key.lower() == key.lower():
             assigned = re.search(rf"""['"]{re.escape(use.key)}['"]\s*\]\s*=[^=]""", text)
             return Site(path, line, "set" if assigned else "read", use.default, text.strip())
-    field = re.match(rf"^\s+{re.escape(key)}\s*(?::[^=]+)?=\s*(?P<value>.+)$", text, re.IGNORECASE)
-    if field and _settings_like(cls):
+    field = re.match(rf"^(?P<indent>\s*){re.escape(key)}\s*(?::[^=]+)?=\s*(?P<value>.+)$", text, re.IGNORECASE)
+    if field and (_settings_like(cls) if field.group("indent") else _settings_file(path)):
         return Site(path, line, "defined", field.group("value").strip(), text.strip())
     if _identifier_like(key) and re.search(rf"""['"]{re.escape(key)}['"]""", text, re.IGNORECASE):
         return Site(path, line, "named", None, text.strip())
@@ -200,6 +215,11 @@ def _class_at(lines: list[str], line: int) -> str:
             if own == 0:
                 return ""
     return ""
+
+
+def _settings_file(path: str) -> bool:
+    """A module whose name says it holds settings: settings.py, config.py, global_settings.py, conf/defaults.py, ..."""
+    return bool(re.search(r"(?i)(settings|config|conf|defaults)[^/]*\.py$|/(conf|config|settings)/", path))
 
 
 def _settings_like(cls: str) -> bool:
