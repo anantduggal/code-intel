@@ -96,7 +96,7 @@ def contract_of(snap: Snapshot, n: Node) -> Contract | None:
     if fn is None:
         return None
     c = Contract()
-    for node in _own_nodes(fn):
+    for node in own_nodes(fn):
         if isinstance(node, ast.Return):
             if node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
                 c.none_lines.append(node.lineno)
@@ -158,8 +158,9 @@ def _function(snap: Snapshot, n: Node) -> ast.FunctionDef | ast.AsyncFunctionDef
     return min(inside or defs, key=lambda d: abs(d.lineno - at), default=None)
 
 
-def _own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
-    """The nodes of *fn*'s body, not those of functions, lambdas or classes nested in it."""
+def own_nodes(fn: ast.AST) -> Iterator[ast.AST]:
+    """The nodes of *fn*'s body, not those of functions, lambdas or classes nested in it (public: other checks that
+    read one function's own body use it)."""
     todo = list(ast.iter_child_nodes(fn))
     while todo:
         node = todo.pop()
