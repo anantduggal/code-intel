@@ -11,8 +11,14 @@ if TYPE_CHECKING:
 
 @click.command()
 @click.argument("paths", nargs=-1)
-@click.option("--repo", type=click.Path(exists=True, file_okay=False, path_type=Path), default=".", show_default=True)
-@click.option("--limit", type=click.IntRange(1, 20), default=3, show_default=True)
+@click.option(
+    "--repo",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=".",
+    show_default=True,
+    help="Git checkout to read; no graph needed.",
+)
+@click.option("--limit", type=click.IntRange(1, 20), default=3, show_default=True, help="Most files to suggest.")
 @click.option("--min-shared", type=click.IntRange(0, 500), default=0, show_default=True, help="Require this many shared changes.")
 @click.option("--identifiers", is_flag=True, help="Scan HEAD for words in staged edits. Use with --limit 1 to 3 and no PATHS.")
 @click.option("--json", "as_json", is_flag=True, help="Print structured evidence.")

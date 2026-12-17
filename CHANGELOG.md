@@ -64,6 +64,9 @@
 
 ### Fixed
 
+- Every option of every command now says what it does in `--help` and on the CLI reference page. Four did not:
+  `companions --repo` and `--limit`, `review --format` and `--verbose`. A test fails on any new option without a
+  help text (`pytest code_intel/tests/test_cli_touches.py`).
 - The generated-docs grader (`eval/docs_facts.py`) counts a folder's files in the languages a build of the checkout
   parses. It counted a JavaScript file in a Python folder, which a plain build does not index, so the docs check
   failed on a page whose file count was right.
