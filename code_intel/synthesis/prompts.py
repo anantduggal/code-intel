@@ -8,7 +8,7 @@ for synthesis output.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -298,10 +298,11 @@ def render_markdown(result: dict[str, Any], ctx: AssembledContext) -> str:
     return "\n".join(parts)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True)  # the fields can't be rebound; the lists are shared, not copied
 class FeatureMeta:
-    """What a feature doc's front matter records. The store writes it again when it saves the doc, and it is what the
-    JSON index and the Pinecone records carry."""
+    """What a feature doc's front matter records: ``render_markdown`` writes it, and the store writes it again when it
+    saves the doc. The store's JSON index entry is these fields but the slug (its key), plus a summary; each Pinecone
+    record carries the title, date, scope type, tags and changed files."""
 
     title: str
     date: str  # today, UTC, ``YYYY-MM-DD``
@@ -317,14 +318,18 @@ class FeatureMeta:
         """Tags are the communities, without repeats; key symbols are the first 10 changed symbols."""
         return cls(
             title=feature_name,
+            slug=slugify(feature_name),
             date=datetime.now(tz=UTC).strftime("%Y-%m-%d"),
             scope=ctx.scope_description,
             scope_type=_scope_type(ctx.scope_description),
-            slug=slugify(feature_name),
             tags=list(dict.fromkeys(ctx.communities)),
             changed_files=ctx.changed_files,
             key_symbols=[s["name"] for s in ctx.changed_symbols[:10]],
         )
+
+    def as_dict(self) -> dict[str, Any]:
+        """The fields by name, in order. Shallow: the lists are the record's own (``changed_files`` is the context's)."""
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
     def yaml(self) -> list[str]:
         """The front matter's lines, ``---`` to ``---``. Title and scope are quoted; an empty list is written ``[]``."""
@@ -409,7 +414,7 @@ def insert_wikilinks(
     Returns:
         Markdown with appended Related Features section (or unchanged).
     """
-    # Imported here: the store imports this module (through the synthesizer) when it loads.
+    # Imported here: the store imports this module when it loads.
     from code_intel.synthesis.store import _parse_frontmatter
 
     fm, _ = _parse_frontmatter(markdown)
