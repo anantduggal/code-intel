@@ -5,6 +5,7 @@ Registered on the main CLI by ``register(cli)`` at the end of code_intel/cli.py.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -44,15 +45,23 @@ def models() -> None:
 
 
 @models.command("list")
-def list_models() -> None:
+@click.option("--json", "as_json", is_flag=True, default=False, help="Print the model dir and the models as JSON")
+def list_models(as_json: bool) -> None:
     """Show the supported models, the configured one, and which are on disk."""
     model_dir = _model_dir()
     configured = os.environ.get(MODEL_ENV, DEFAULT_MODEL)
+    rows = [
+        {"name": name, "dim": spec.dim, "max_chars": spec.max_chars, "configured": name == configured, "on_disk": _present(name, model_dir)}
+        for name, spec in MODELS.items()
+    ]
+    if as_json:
+        click.echo(json.dumps({"model_dir": str(model_dir), "configured": configured, "models": rows}, indent=2))
+        return
     click.echo(f"model dir: {model_dir} (set {MODEL_DIR_ENV} to change)")
-    for name, spec in MODELS.items():
-        mark = "*" if name == configured else " "
-        state = "on disk" if _present(name, model_dir) else "not downloaded"
-        click.echo(f"{mark} {name}  dim {spec.dim}, {spec.max_chars} chars/record  [{state}]")
+    for r in rows:
+        mark = "*" if r["configured"] else " "
+        state = "on disk" if r["on_disk"] else "not downloaded"
+        click.echo(f"{mark} {r['name']}  dim {r['dim']}, {r['max_chars']} chars/record  [{state}]")
     click.echo(f"* = configured ({MODEL_ENV}); `code-intel models pull` fetches it")
 
 

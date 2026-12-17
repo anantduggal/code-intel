@@ -16,7 +16,7 @@ code-intel build --repo .                  # embeds the code's symbols after the
 code-intel serve                           # `search` is now hybrid: exact names, literals, BM25 and semantic
 ```
 
-`code-intel models list` shows the supported models and which ones are on disk. Settings:
+`code-intel models list` shows the supported models and which ones are on disk (`--json` for scripts). Settings:
 
 | variable | default | meaning |
 |---|---|---|

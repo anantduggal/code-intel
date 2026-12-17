@@ -121,6 +121,35 @@ def test_the_command_walk_reaches_subcommands() -> None:
     assert {"code-intel", "code-intel models", "code-intel models list"} <= set(names), names
 
 
+#: The commands that print no JSON, each with the reason. Every other command takes `--json` or `--format json`.
+NO_JSON = {
+    "code-intel serve": "a long-running MCP server on stdio",
+    "code-intel explore": "a long-running web server for the explorer",
+    "code-intel pack": "a token-budgeted text map that an agent reads as it is",
+    "code-intel models pull": "a download: the exit code says whether it worked, and `models list --json` shows the result",
+    "code-intel setup": "not yet: with --review, a second writer prints its own changes before setup's",
+    "code-intel synthesize": "writes feature pages with a model: the pages are its output",
+    "code-intel backfill-features": "rebuilds the feature index from the pages on disk: the index files are its output",
+}
+
+
+def _prints_json(cmd: click.Command) -> bool:
+    """True when ``cmd`` takes ``--json``, or a ``--format`` with ``json`` among its choices."""
+    return any(
+        "--json" in o.opts or ("--format" in o.opts and isinstance(o.type, click.Choice) and "json" in o.type.choices)
+        for o in cmd.params
+        if isinstance(o, click.Option)
+    )
+
+
+def test_every_command_prints_json_or_is_listed_with_its_reason() -> None:
+    leaves = {name: cmd for name, cmd in _commands() if not isinstance(cmd, click.Group)}
+    unlisted = sorted(name for name, cmd in leaves.items() if not _prints_json(cmd) and name not in NO_JSON)
+    assert not unlisted, f"add --json to these commands, or list them in NO_JSON with the reason: {unlisted}"
+    stale = sorted(name for name in NO_JSON if name not in leaves or _prints_json(leaves[name]))
+    assert not stale, f"these commands print JSON now or are gone; take them out of NO_JSON: {stale}"
+
+
 def test_incremental_build_json_says_incremental(tmp_path: Path) -> None:
     files = {f"shop/m{i}.py": f"def f{i}(x):\n    return x + {i}\n" for i in range(12)}  # small changes stay incremental
     repo = write_repo(tmp_path / "shop", files)
