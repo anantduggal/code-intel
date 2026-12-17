@@ -199,6 +199,27 @@ def test_a_loaded_config_names_its_file(tmp_path):
     assert load_repo_config(tmp_path, explicit).source == explicit
 
 
+def test_a_file_that_is_not_utf8_is_a_config_error(tmp_path):
+    path = tmp_path / ".code-intel.toml"
+    path.write_bytes(b'[exclude]\npatterns = ["caf\xe9/"]\n')  # Latin-1: TOML files are UTF-8
+    with pytest.raises(ConfigError, match=rf"^{path}: .*utf-8"):
+        load_repo_config(tmp_path)
+
+
+def test_the_framework_stage_falls_back_to_defaults_on_a_file_that_is_not_utf8(tmp_path, caplog):
+    from pipeline.frameworks.stage import repo_sections
+
+    (tmp_path / ".code-intel.toml").write_bytes(b"[dead_code]\nroots = ['\xff']\n")
+    with caplog.at_level(logging.WARNING):
+        assert repo_sections(tmp_path) == {}
+    assert "using defaults" in caplog.text
+
+
+def test_a_utf8_file_is_read_as_utf8(tmp_path):
+    (tmp_path / ".code-intel.toml").write_bytes('[exclude]\npatterns = ["café/"]\n'.encode())
+    assert load_repo_config(tmp_path).exclude == ("café/",)
+
+
 def test_a_config_elsewhere_still_indexes_the_start_folder(tmp_path):
     start = tmp_path / "shop"
     start.mkdir()
