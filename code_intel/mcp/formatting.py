@@ -69,28 +69,6 @@ def format_total_header(label: str, total: int, shown: int) -> str:
     return f"## {label} ({total})" if shown >= total else f"## {label} ({total}, showing {shown})"
 
 
-def format_count_header(label: str, count: int, truncated: bool = False) -> str:
-    """Format a section header with count information.
-
-    Args:
-        label: Section label (e.g. "Callers").
-        count: Number of items shown.
-        truncated: Whether the results were capped at the display limit.
-
-    Returns:
-        A markdown H2 header with counts.
-
-    Examples:
-        >>> format_count_header("Callers", 10, truncated=True)
-        '## Top 10 Callers'
-        >>> format_count_header("Callers", 5)
-        '## Callers (5)'
-    """
-    if truncated:
-        return f"## Top {count} {label}"
-    return f"## {label} ({count})"
-
-
 def stable_key(sym: dict) -> tuple:
     """One order for every symbol list the tools print: nearest hop first, then most certain, then path:line, then
     id. Query results come back in storage order, which differs between builds of the same graph; without a total
