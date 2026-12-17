@@ -33,6 +33,7 @@ class Route:
     calls: tuple[tuple[str, int | None], ...]
     target: str
     behavior: Behavior | None
+    definition_in_diff: bool
 
     def describe(self, path: str) -> str:
         """Show the calling symbols in order and the line supporting the behavior label."""
@@ -139,5 +140,6 @@ class Callees:
                     continue
                 if dst not in self._behaviors:
                     self._behaviors[dst] = _behavior(self.ctx, node)
-                yield node, Route(calls, qual_of(dst), self._behaviors[dst])
+                visible = self.ctx.in_diff(node.file_path, node.start_line)
+                yield node, Route(calls, qual_of(dst), self._behaviors[dst], visible)
             frontier = following

@@ -3,7 +3,7 @@
 import pytest
 
 from code_intel.review.engine import review
-from code_intel.review.facts import CODE_BUDGET, Fact, evidence_block
+from code_intel.review.facts import CODE_BUDGET, Fact, block_layout, evidence_block
 from code_intel.review.model import Report
 from code_intel.review.verify import Claim, Verifier
 
@@ -66,13 +66,14 @@ def downstream(git_repo):
 
 
 def test_chain_through_local_wrapper_shows_effect_before_neutral_helper(downstream):
-    block = evidence_block(downstream, cap=1, code_entries=0, tools=False)
+    block = evidence_block(downstream, cap=2, code_entries=0, tools=False)
+    assert "[callee:shop/orders.py:6]" in block
     assert "[callee:shop/db.py:3] callee, 3 hops" in block
     assert "order:4 → prepare:7 → submit:5 → store" in block
     assert "shop/db.py:5 raises: raise ValueError(n)" in block
     assert "format_key" not in block
     assert not any(f.path == "shop/last.py" for f in downstream.facts)
-    assert downstream.stats["prefetch"]["callee_hops_shown"] == {"3": 1}
+    assert downstream.stats["prefetch"]["callee_hops_shown"] == {"1": 1, "3": 1}
 
 
 def test_verifier_only_extends_reach_to_the_cited_line(downstream):
@@ -135,3 +136,38 @@ def test_graph_budget_includes_headers_and_complete_rows():
     assert stats["dropped"] == {"character_budget": 50 - stats["shown"]}
     evidence_block(report, cap=1)
     assert report.stats["prefetch"]["dropped"] == {"entry_cap": 49}
+
+
+def test_direct_callers_and_callees_share_the_excerpt_slots(git_repo):
+    repo = git_repo()
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/api.py", "".join(f"def part_{i}(n):\n    return n + {i}\n\n" for i in range(14)))
+    calls = "".join(f"    api.part_{i}(n)\n" for i in range(14))
+    code = f"import shop.api as api\n\ndef order(n):\n{calls}    return n\n"
+    repo.write("shop/orders.py", code)
+    users = "".join(f"def buyer_{i}():\n    return order({i})\n\n" for i in range(7))
+    repo.write("shop/users.py", "from shop.orders import order\n\n" + users)
+    repo.commit("many callers and callees")
+    repo.write("shop/orders.py", code.replace("return n", "return n + 1"))
+    repo.commit("change the order result")
+    report = review(repo.path, "HEAD~1..HEAD", checks=())
+    layout = block_layout(report)
+    assert [p.fact.kind for p in layout if p.code] == ["callee", "caller"] * 6
+    assert [p.fact.kind for p in block_layout(report, cap=2) if not p.dropped] == ["callee", "caller"]
+
+
+def test_unseen_same_file_definition_precedes_a_definition_already_in_the_diff(git_repo):
+    repo = git_repo()
+    repo.write("shop/__init__.py", "")
+    api = "def external(n):\n    return n\n"
+    code = "from shop.api import external\n\ndef local(n):\n    return n\n\ndef order(n):\n    return external(local(n))\n"
+    repo.write("shop/api.py", api)
+    repo.write("shop/orders.py", code)
+    repo.commit("two callees")
+    repo.write("shop/api.py", api.replace("external(n)", "external(n=0)"))
+    repo.write("shop/orders.py", code.replace("external(local(n))", "external(local(n + 1))"))
+    repo.commit("change the external definition and its input")
+    report = review(repo.path, "HEAD~1..HEAD", checks=())
+    callees = [p.fact for p in block_layout(report) if p.fact.kind == "callee"]
+    assert [f.path for f in callees] == ["shop/orders.py", "shop/api.py"]
+    assert [f.route.definition_in_diff for f in callees] == [False, True]
