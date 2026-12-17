@@ -687,20 +687,29 @@ class CallTracer:
         Without that, the first impl wins and links io::Error::from(err) to an unrelated conversion."""
         if not item.trait:
             return item
-        pool = (item.owner_item.members.get(item.name) if item.owner_item is not None
-                else getattr(self.st, "ext_impls", {}).get(item.ext_key or "", {}).get(item.name)) or [item]
-        cands = [c for c in pool if c.trait == item.trait and c.kind in _CALLABLE]
+        cands = self._trait_impls(item)
         generic = {id(c): self.trait_arg(c) for c in cands}
         if not any(generic.values()):
             return item
-        args = call.child_by_field_name("arguments")
-        first = args.named_children[0] if args is not None and args.named_children else None
-        aty = self.infer(first, src, frame, cache) if first is not None else None
-        name = aty.item.name if aty is not None and aty.kind == "item" else (aty.last if aty is not None else None)
+        name = self._argument_type_name(call, src, frame, cache)
         if name is None:
             return item if len(cands) == 1 else None
-        match = [c for c in cands if generic[id(c)] == name]
-        return match[0] if match else None
+        return next((c for c in cands if generic[id(c)] == name), None)
+
+    def _trait_impls(self, item) -> list:
+        """The callable members named like ``item`` from impls of its trait: on its owner type, or on the std type
+        the impl extends."""
+        pool = (item.owner_item.members.get(item.name) if item.owner_item is not None
+                else getattr(self.st, "ext_impls", {}).get(item.ext_key or "", {}).get(item.name)) or [item]
+        return [c for c in pool if c.trait == item.trait and c.kind in _CALLABLE]
+
+    def _argument_type_name(self, call, src: bytes, frame: Frame, cache) -> str | None:
+        """The last name of the type of a call's first argument, or None when it cannot be told."""
+        first = _first_arg(call.child_by_field_name("arguments"))
+        aty = self.infer(first, src, frame, cache) if first is not None else None
+        if aty is None:
+            return None
+        return aty.item.name if aty.kind == "item" and aty.item is not None else aty.last
 
     def trait_arg(self, item) -> str | None:
         node = self.graph.get_node(item.node_id) if item.node_id else None
