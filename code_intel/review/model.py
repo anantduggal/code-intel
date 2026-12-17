@@ -16,8 +16,6 @@ _SEV_RANK = {"error": 3, "warning": 2, "info": 1}
 
 # Rules, in the order a report lists them when severity and confidence tie.
 RULES: dict[str, str] = {
-    "async-contract": "a caller still uses the previous await contract",
-    "blocking-in-async": "a new synchronous operation can block the event loop",
     "broken-call": "a call site no longer matches the signature it calls",
     "removed-still-referenced": "a removed or renamed symbol is still referenced",
     "public-api-break": "a public symbol was removed or changed incompatibly",
@@ -40,6 +38,8 @@ RULES: dict[str, str] = {
                        "versionadded / versionchanged, and the change does not do it (--rules)",
     "description-why": "lines this change removes were added for a stated reason the description does not address",
     "readds-fixed-code": "lines this change adds were taken out by an earlier code fix, so its bug can come back",
+    "async-contract": "a caller still uses the previous await contract",
+    "blocking-in-async": "a new synchronous operation can block the event loop",
 }
 
 
