@@ -27,6 +27,7 @@ from pathlib import Path
 import kuzu
 
 from code_intel.db import open_database
+from code_intel.freshness.revisions import resolve_graph
 from code_intel.models import is_nested_def
 
 SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
@@ -45,7 +46,8 @@ def main() -> None:
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of text")
     args = ap.parse_args()
 
-    conn = kuzu.Connection(open_database(args.db, read_only=True))
+    # A build publishes the database under <state>/graphs/<revision>/, not at the --db path itself.
+    conn = kuzu.Connection(open_database(resolve_graph(args.db), read_only=True))
 
     status: dict[str, str] = {}
     res = conn.execute("MATCH (n:CodeNode) RETURN n.qualified_name, n.kind, n.metadata")

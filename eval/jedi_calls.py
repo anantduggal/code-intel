@@ -164,9 +164,11 @@ def grade_edges(args: argparse.Namespace) -> None:
     import kuzu
 
     from code_intel.db import open_database
+    from code_intel.freshness.revisions import resolve_graph
 
     oracle = Oracle(Path(args.src))
-    conn = kuzu.Connection(open_database(args.db, read_only=True))
+    # A build publishes the database under <state>/graphs/<revision>/, not at the --db path itself.
+    conn = kuzu.Connection(open_database(resolve_graph(args.db), read_only=True))
     spans: dict[str, tuple[int, int]] = {}
     methods_at: dict[str, list[tuple[int, int, str]]] = {}
     for nid, kind, fp, start, end in _rows(conn, "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] "
