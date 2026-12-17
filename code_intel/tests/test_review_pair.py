@@ -116,3 +116,13 @@ def test_a_side_git_cannot_read_raises_with_gits_reason(git_repo, tmp_path):
     repo, head = _filtered(git_repo, "*.key filter=crypt -text\n", "api.key")
     with pytest.raises(RuntimeError, match=r"git archive \w+ failed: .*smudge filter crypt failed"):
         snapshot.extract(repo.path, head, tmp_path / "out")
+
+
+@pytest.mark.parametrize(("limit", "forced", "at_once"), [(1, "", 0), (10_000, "", 1), (1, "1", 1), (10_000, "0", 0)])
+def test_a_tree_too_large_for_two_builds_builds_in_turn_unless_told(git_repo, monkeypatch, limit, forced, at_once):
+    repo, base, head = _shop(git_repo)  # two files
+    monkeypatch.setattr(snapshot, "AT_ONCE_MAX_FILES", limit)
+    monkeypatch.setenv("CODE_INTEL_REVIEW_AT_ONCE", forced)
+    with SnapshotBuilder(repo.path) as sb:
+        bsnap, hsnap, secs = sb.pair(base, head)
+    assert secs["graphs_at_once"] == at_once and (bsnap.sha, hsnap.sha) == (base, head)

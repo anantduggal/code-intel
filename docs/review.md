@@ -3,7 +3,11 @@
 `code-intel review` reviews a change with the code graph. It builds the graph of both sides of the diff in memory
 (cached by git tree) and compares them, so every finding is a fact about the code with `path:line` evidence,
 including the call sites in files the change never touched. It needs no graph database: it reads both commits from
-git. By default a model reviews the change over those facts, and code-intel checks every issue it raises
+git. The two graphs build at once, each in its own process, when the tree has at most 10,000 files. A build's memory
+grows with the tree, and a 43,000-file repository peaked near 30 GB per side, so a larger tree builds one side after
+the other. `CODE_INTEL_REVIEW_AT_ONCE=1` or `0` forces either way.
+
+By default a model reviews the change over those facts, and code-intel checks every issue it raises
 ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
 
 ```
