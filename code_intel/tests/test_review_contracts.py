@@ -265,7 +265,18 @@ def test_a_context_bound_name_is_read_from_any_import_form():
     plain = "import flask\n\n\ndef who():\n    return flask.request.args\n"
     deep = "from flask.globals import request\n\n\ndef who():\n    return request.args\n"
     for src in (plain, deep):
-        assert _contract(src, "who").needs == ("an app or request context (flask: uses request)",)
+        assert _contract(src, "who").needs == ("a request context (flask: uses request)",)
+    app = "from flask import current_app, request\n\n\ndef cfg():\n    return current_app.config, request.args\n"
+    assert _contract(app, "cfg").needs == ("an app context (flask: uses current_app)", "a request context (flask: uses request)")
+
+
+def test_a_library_member_its_docs_give_no_effect_has_none():
+    src = (
+        "import requests\nimport shutil\nimport subprocess\n\n\n"
+        "def setup(cmd):\n    s = requests.Session()\n    tool = shutil.which(cmd)\n"
+        "    err = subprocess.CalledProcessError(1, cmd)\n    return s, tool, err\n"
+    )
+    assert _contract(src, "setup").effects == ()
 
 
 def test_a_library_reviewing_itself_is_not_its_own_consumer():

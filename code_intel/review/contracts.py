@@ -245,12 +245,12 @@ def _needs(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, scope: _Scop
 
 def _context_needs(body: _Body, scope: _Scope) -> list[str]:
     """A context a library's names need, for each such name the callee reads through an import of that library."""
-    used: dict[str, tuple[Library, set[str]]] = {}
+    used: dict[tuple[str, str], tuple[Library, set[str]]] = {}
     for ref in sorted(body.names | body.refs):
         resolved = scope.resolve(ref)
         hit = context_of(scope.libraries, resolved) if resolved else None
         if hit is not None:
-            used.setdefault(hit[0].name, (hit[0], set()))[1].add(hit[1])
+            used.setdefault((hit[0].name, hit[0].context), (hit[0], set()))[1].add(hit[1])
     return [f"{lib.context} ({lib.name}: uses {', '.join(sorted(names))})" for lib, names in used.values()]
 
 
