@@ -33,11 +33,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.dead_code import _public_api_mode
+from pipeline.dead_code import _is_library, _public_api_setting
 
 _GIT = ["git", "-c", "user.name=planted-dead", "-c", "user.email=planted-dead@localhost", "-c", "commit.gpgsign=false"]
 _SKIP_DIRS = {"tests", "test", "docs", "doc", "examples", "example", "benchmarks", "scripts", "tools"}
 SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
+
+
+def _public_api_mode(repo: Path) -> bool:
+    """Apply the root project's public API policy to the package chosen for planting."""
+    setting = _public_api_setting(repo)
+    return setting if isinstance(setting, bool) else _is_library(repo)
 
 
 def _run(cmd: list[str], cwd: Path) -> None:
