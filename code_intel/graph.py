@@ -16,6 +16,22 @@ if TYPE_CHECKING:
     from pipeline.symbol_table import SymbolTable
 
 
+# Language plug-ins write these during tracing (decision 0060). They are inputs to global analysis.
+_DEAD_CODE_INPUTS = frozenset({"dead_code_root", "dead_code_roots", "dead_code_refs"})
+
+
+def _clear_dead_code_results(node: Node) -> None:
+    metadata = node.metadata
+    if not metadata:
+        return
+    for key in list(metadata):
+        if key.startswith(("dead_", "alive_")) and key not in _DEAD_CODE_INPUTS:
+            del metadata[key]
+    if not metadata:
+        # Global analysis may have created this dict. An empty dict and NULL persist differently.
+        node.metadata = None
+
+
 @dataclass
 class KnowledgeGraph:
     """In-memory accumulator for code knowledge graph nodes and edges.
@@ -142,7 +158,7 @@ class KnowledgeGraph:
         """Remove what global analysis derived, so it can be recomputed from scratch.
 
         Community and Process nodes, MEMBER_OF and STEP_IN_PROCESS edges, and the
-        dead-code marks in node metadata (``dead_*``, ``alive_*``).
+        dead-code results. Preserve language roots, safeguards and non-call uses on unchanged symbols.
 
         Returns:
             (Layer-2 nodes removed, Layer-2 edges removed)
@@ -155,16 +171,8 @@ class KnowledgeGraph:
         before = len(self._edges)
         self._edges = [e for e in self._edges
                        if e.type not in layer2_edges and e.source_id not in gone and e.target_id not in gone]
-        for n in self._nodes.values():
-            if n.metadata:
-                for key in [k for k in n.metadata if k.startswith(("dead_", "alive_"))]:
-                    del n.metadata[key]
-                if not n.metadata:
-                    # Layer-2 stages create the dict on a node that has none (dead code: `if node.metadata is None:
-                    # node.metadata = {}`), so a dict they alone filled was None before them. The database stores
-                    # None as NULL and {} as "{}": leaving {} differed from a full build (`check --strict` on every
-                    # stored column, a Folder whose files stopped being all dead).
-                    n.metadata = None
+        for node in self._nodes.values():
+            _clear_dead_code_results(node)
         return len(gone), before - len(self._edges)
 
     def normalize_for_storage(self) -> tuple[int, int, int]:
