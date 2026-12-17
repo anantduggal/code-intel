@@ -64,6 +64,27 @@ FILES = {
         }
         }  // namespace kv
     """,
+    "cc/log.h": """
+        #pragma once
+        namespace kv {
+        class Log {
+         public:
+          Log(int level) {}
+          int Stream() { return 0; }
+        };
+        class Sink {  // a second class with `Stream`: no fallback finds it
+         public:
+          int Stream() { return 1; }
+        };
+        }  // namespace kv
+        #define KV_LOG(level) ::kv::Log(level).Stream()
+    """,
+    "cc/report.cc": """
+        #include "log.h"
+        namespace kv {
+        void Report() { KV_LOG(2); }
+        }  // namespace kv
+    """,
     "cc/types.h": """
         #pragma once
         namespace kv {
@@ -217,3 +238,8 @@ def test_a_call_s_result_is_typed_by_the_return_type_its_signature_writes(calls)
 def test_a_receiver_declared_through_an_alias_is_the_class_the_alias_names(calls) -> None:
     """`typedef View ShortView;` and `using View = BasicView<char>;`: `v.width()` is BasicView's."""
     assert callees(calls, "kv::Measure(ShortView v)") == {"kv::BasicView::width()"}
+
+
+def test_a_macro_s_body_is_read_as_cpp_where_it_is_expanded(calls) -> None:
+    """`KV_LOG(2)` expands to `::kv::Log(level).Stream()`: the constructor, and `Stream` on the temporary it makes."""
+    assert callees(calls, "kv::Report()") == {"KV_LOG(level)", "kv::Log::Log(int level)", "kv::Log::Stream()"}

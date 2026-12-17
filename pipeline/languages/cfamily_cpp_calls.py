@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from copy import copy
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
+from pipeline.languages.cfamily import SPEC_CPP
 from pipeline.languages.cfamily_calls import CallLinker, Functions, function_bodies
-from pipeline.languages.cfamily_emit import ParsedFile, _core
+from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
 from pipeline.languages.cfamily_overloads import Hint, choose, plain, template_header
+from pipeline.languages.engine import Grammar
 
 _LITERAL_TYPES = {
     "string_literal": "char*",
@@ -114,7 +117,11 @@ class _Members:
 
     def returned(self, n: Node) -> str | None:
         """The class a function returns (or a pointer to it), read from its signature: `UnitTestImpl* impl()`,
-        `auto out() const -> iterator`; looked up from the function's own scopes. _OUTSIDE when it names none."""
+        `auto out() const -> iterator`; looked up from the function's own scopes. A constructor makes its class.
+        _OUTSIDE when it names none."""
+        owner = _qual(n).rsplit("::", 1)[0]
+        if owner in self.classes and owner.rsplit("::", 1)[-1] == n.name:
+            return owner
         written = _return_type(n)
         return (self.class_named(written, _scopes(_qual(n))) or _OUTSIDE) if written else None
 
@@ -224,6 +231,7 @@ class _Caller:
 
     def __init__(self, node: Node, definition, f: ParsedFile, members: _Members, resolve) -> None:
         self.node, self.f, self.path, self.members = node, f, f.path, members
+        self.source = f.source  # what `text` reads: the file, or a macro body expanded here (`reading`)
         self.resolve = resolve  # _CppResolver.resolve: a call's result is typed by what the call reaches
         self.scopes = _scopes(_qual(node))
         owner = _qual(node).rsplit("::", 1)[0]
@@ -231,7 +239,13 @@ class _Caller:
         self.locals = _declared(definition, f, ("parameter_declaration", "optional_parameter_declaration", "declaration"))
 
     def text(self, node) -> str:
-        return _text(self.f, node)
+        return self.source[node.start_byte : node.end_byte].decode("utf-8", "replace")
+
+    def reading(self, source: bytes) -> _Caller:
+        """This caller reading another text: a macro's body, expanded in it."""
+        view = copy(self)
+        view.source = source
+        return view
 
     def type_of(self, expr) -> str | None:
         """The class an expression's value is (or points to), when its declaration says so: `this`, a name, a field
@@ -390,24 +404,88 @@ def _caller_node(members: _Members, f: ParsedFile, definition) -> Node | None:
     return node
 
 
+class _Expansions:
+    """C++ macro bodies parsed as C++, once each, and the calls an invocation makes through one, resolved where it is
+    expanded: in the caller's scopes, with its names' types (`GTEST_LOG_(..)` constructs `GTestLog` and calls its
+    `GetStream()`). Macros within a body are followed, each once, and are not linked from the caller (cfamily_calls)."""
+
+    def __init__(self, resolver: _CppResolver) -> None:
+        self.resolver = resolver
+        self._grammar: Grammar | None = None
+        self._bodies: dict[str, tuple[bytes, object] | None] = {}
+
+    def calls(self, macro: Node, caller: _Caller) -> list[tuple[Node, str]]:
+        out: list[tuple[Node, str]] = []
+        queue, seen = [macro], {macro.id}
+        while queue:
+            parsed = self._body(queue.pop())
+            if parsed is None:
+                continue
+            source, body = parsed
+            for call in _calls(body):
+                target, rule, _ = self.resolver.resolve(call, caller.reading(source))
+                if target is None or target.id in seen:
+                    continue
+                seen.add(target.id)
+                if (target.metadata or {}).get("macro"):
+                    queue.append(target)
+                else:
+                    out.append((target, rule))
+        return out
+
+    def _body(self, macro: Node) -> tuple[bytes, object] | None:
+        if macro.id not in self._bodies:
+            self._bodies[macro.id] = self._parse(macro)
+        return self._bodies[macro.id]
+
+    def _parse(self, macro: Node) -> tuple[bytes, object] | None:
+        """The body as the statement of a function: line continuations joined, `a ## b` pasted, `#x` a string."""
+        text = (macro.source or "").lstrip()
+        head = _DEFINE_HEAD.match(text)
+        if head is None:
+            return None
+        body = re.sub(r"\\\r?\n", " ", text[head.end() :])
+        body = re.sub(r"(?<![\w#])#\s*(\w+)", r'"\1"', re.sub(r"\s*##\s*", "", body))
+        source = f"void expansion_() {{ {body}\n; }}".encode()
+        self._grammar = self._grammar or Grammar(SPEC_CPP)
+        found = next(function_bodies(self._grammar.parse(source).root_node), None)
+        return (source, found[1]) if found is not None else None
+
+
 def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[str, int]:
     """Add a CALLS edge for each C++ call that resolves; return how many calls each rule linked or left out."""
     members = _Members(graph, files)
     functions = Functions(graph, files, language)
-    linker = CallLinker(graph, functions, language)
-    resolver = _CppResolver(members, functions)
+    tracer = _Tracer(members, CallLinker(graph, functions, language), _CppResolver(members, functions))
     for f in files:
         for definition, body in function_bodies(f.tree.root_node):
-            node = _caller_node(members, f, definition)
-            if node is None:
-                linker.stats["caller_not_a_node"] += 1
-                continue
-            caller = _Caller(node, definition, f, members, resolver.resolve)
-            initializers = [c for c in definition.named_children if c.type == "field_initializer_list"]
-            for call in (c for part in (*initializers, body) for c in _calls(part)):
-                target, rule, name = resolver.resolve(call, caller)
-                linker.link(node.id, target, rule, f.path, call.start_point[0] + 1, name)
-    return dict(linker.stats)
+            tracer.trace(f, definition, body)
+    return dict(tracer.linker.stats)
+
+
+class _Tracer:
+    """Links the calls of one function definition after another: its initializers' and its body's."""
+
+    def __init__(self, members: _Members, linker: CallLinker, resolver: _CppResolver) -> None:
+        self.members, self.linker, self.resolver = members, linker, resolver
+        self.expansions = _Expansions(resolver)
+
+    def trace(self, f: ParsedFile, definition, body) -> None:
+        node = _caller_node(self.members, f, definition)
+        if node is None:
+            self.linker.stats["caller_not_a_node"] += 1
+            return
+        caller = _Caller(node, definition, f, self.members, self.resolver.resolve)
+        initializers = [c for c in definition.named_children if c.type == "field_initializer_list"]
+        for call in (c for part in (*initializers, body) for c in _calls(part)):
+            target, rule, name = self.resolver.resolve(call, caller)
+            self.linker.link(node.id, target, rule, f.path, call.start_point[0] + 1, name, self._expanded(target, caller))
+
+    def _expanded(self, target: Node | None, caller: _Caller) -> list[tuple[Node, str]] | None:
+        """The calls a macro's body makes where it is expanded; None for a call that is not of a macro."""
+        if target is None or not (target.metadata or {}).get("macro"):
+            return None
+        return self.expansions.calls(target, caller)
 
 
 def _calls(body):
