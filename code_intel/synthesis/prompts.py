@@ -107,115 +107,141 @@ def format_context_for_llm(ctx: AssembledContext) -> str:
     """Render assembled context as structured markdown for the LLM prompt.
 
     Organizes context into clear sections: Scope, Changed Symbols, Blast Radius,
-    Processes and Communities, Developer Intent, and Code.
+    Processes and Communities, Developer Intent, and Code. A section with nothing in it is left out.
     """
-    sections: list[str] = []
+    head = [*_scope_lines(ctx), *_changed_symbol_lines(ctx), *_blast_radius_lines(ctx), *_process_lines(ctx)]
+    intent, intent_search = _intent_lines(ctx)
+    # Known bug, kept so the prompt is unchanged: the intent search results land here, above the Developer Intent
+    # heading, while their "### Intent Search Results" heading goes under it.
+    tail = [*_titled("\n## Developer Intent\n", intent), *_titled("\n## Code\n", _code_lines(ctx))]
+    return "\n".join([*head, *intent_search, *tail])
 
-    # Scope
-    sections.append(f"## Scope\n\n{ctx.scope_description}")
-    sections.append(f"Changed files: {len(ctx.changed_files)}")
-    sections.append(f"Changed symbols: {len(ctx.changed_symbols)}")
+
+_BLAST_SHOWN = 30  # affected symbols listed; the rest are counted
+# The optional fields of a code block, in order: the symbol's key, its label, and how many characters are kept
+# (None: all).
+_ENTRY_POINT_FIELDS: tuple[tuple[str, str, int | None], ...] = (("decorators", "Decorators", None), ("parameters", "Parameters", None))
+_KEY_FUNCTION_FIELDS: tuple[tuple[str, str, int | None], ...] = (("parameters", "Parameters", None), ("docstring", "Docstring", 200))
+
+
+def _titled(heading: str, lines: list[str]) -> list[str]:
+    """``heading`` then ``lines``, or nothing when there are no lines."""
+    return [heading, *lines] if lines else []
+
+
+def _scope_lines(ctx: AssembledContext) -> list[str]:
+    lines = [
+        f"## Scope\n\n{ctx.scope_description}",
+        f"Changed files: {len(ctx.changed_files)}",
+        f"Changed symbols: {len(ctx.changed_symbols)}",
+    ]
     if ctx.changed_files:
-        sections.append("\nFiles:\n" + "\n".join(f"- {f}" for f in ctx.changed_files))
+        lines.append("\nFiles:\n" + "\n".join(f"- {f}" for f in ctx.changed_files))
+    return lines
 
-    # Changed Symbols
-    if ctx.changed_symbols:
-        sections.append("\n## Changed Symbols\n")
-        for sym in ctx.changed_symbols:
-            sections.append(f"- **{sym['name']}** ({sym['kind']}) in `{sym.get('file_path', '')}`")
 
-    # Blast Radius
-    if ctx.blast_radius:
-        sections.append(f"\n## Blast Radius ({len(ctx.blast_radius)} affected symbols)\n")
-        for affected in ctx.blast_radius[:30]:  # Cap display at 30
-            sections.append(
-                f"- {affected['name']} ({affected['kind']}) in `{affected.get('file_path', '')}` "
-                f"-- depth {affected.get('depth', '?')}, confidence {affected.get('confidence', '?')}"
-            )
-        if len(ctx.blast_radius) > 30:
-            sections.append(f"- ...and {len(ctx.blast_radius) - 30} more")
+def _changed_symbol_lines(ctx: AssembledContext) -> list[str]:
+    symbols = [f"- **{sym['name']}** ({sym['kind']}) in `{sym.get('file_path', '')}`" for sym in ctx.changed_symbols]
+    return _titled("\n## Changed Symbols\n", symbols)
 
-    # Processes and Communities
-    if ctx.processes or ctx.communities:
-        sections.append("\n## Processes and Communities\n")
-        if ctx.processes:
-            sections.append("**Processes:** " + ", ".join(ctx.processes))
-        if ctx.communities:
-            sections.append("**Communities:** " + ", ".join(ctx.communities))
 
-    # Developer Intent
-    intent_parts: list[str] = []
-    if ctx.commit_messages:
-        intent_parts.append("### Commit Messages\n")
-        for cm in ctx.commit_messages:
-            intent_parts.append(f"- **{cm.get('sha', '')[:8]}**: {cm.get('subject', '')}")
-            if cm.get("body"):
-                intent_parts.append(f"  {cm['body'][:200]}")
+def _blast_radius_lines(ctx: AssembledContext) -> list[str]:
+    """The first 30 affected symbols with their depth and confidence, and a count of the rest."""
+    if not ctx.blast_radius:
+        return []
+    lines = [f"\n## Blast Radius ({len(ctx.blast_radius)} affected symbols)\n"]
+    lines += [
+        f"- {affected['name']} ({affected['kind']}) in `{affected.get('file_path', '')}` "
+        f"-- depth {affected.get('depth', '?')}, confidence {affected.get('confidence', '?')}"
+        for affected in ctx.blast_radius[:_BLAST_SHOWN]
+    ]
+    if len(ctx.blast_radius) > _BLAST_SHOWN:
+        lines.append(f"- ...and {len(ctx.blast_radius) - _BLAST_SHOWN} more")
+    return lines
 
-    if ctx.pr_description:
-        intent_parts.append("\n### PR Description\n")
-        intent_parts.append(ctx.pr_description[:3000])
 
-    if ctx.pr_comments:
-        intent_parts.append("\n### PR Comments\n")
-        for comment in ctx.pr_comments[:10]:
-            intent_parts.append(f"- {comment[:300]}")
+def _process_lines(ctx: AssembledContext) -> list[str]:
+    named = (("Processes", ctx.processes), ("Communities", ctx.communities))
+    return _titled("\n## Processes and Communities\n", [f"**{label}:** " + ", ".join(names) for label, names in named if names])
 
+
+def _intent_lines(ctx: AssembledContext) -> tuple[list[str], list[str]]:
+    """The Developer Intent lines, and apart from them, the intent search results (see format_context_for_llm).
+
+    Commit bodies are cut to 200 characters, the PR description to 3,000, the first 10 PR comments to 300 each, and
+    the first 10 intent search results to 200.
+    """
+    lines = _titled("### Commit Messages\n", _commit_lines(ctx.commit_messages))
+    lines += _titled("\n### PR Description\n", [ctx.pr_description[:3000]] if ctx.pr_description else [])
+    lines += _titled("\n### PR Comments\n", [f"- {comment[:300]}" for comment in ctx.pr_comments[:10]])
     if ctx.intent_results:
-        intent_parts.append("\n### Intent Search Results\n")
-        for ir in ctx.intent_results[:10]:
-            if isinstance(ir, dict):
-                content = ir.get("content", ir.get("fields", {}).get("content", ""))
-                if content:
-                    sections.append(f"- {str(content)[:200]}")
+        lines.append("\n### Intent Search Results\n")
+    return lines, _intent_search_lines(ctx.intent_results)
 
-    if intent_parts:
-        sections.append("\n## Developer Intent\n")
-        sections.extend(intent_parts)
 
-    # Code
-    code_parts: list[str] = []
+def _commit_lines(commits: list[dict[str, str]]) -> list[str]:
+    lines: list[str] = []
+    for cm in commits:
+        lines.append(f"- **{cm.get('sha', '')[:8]}**: {cm.get('subject', '')}")
+        if cm.get("body"):
+            lines.append(f"  {cm['body'][:200]}")
+    return lines
 
-    if ctx.entry_points:
-        code_parts.append("### Entry Points\n")
-        for ep in ctx.entry_points:
-            code_parts.append(f"**{ep['name']}** ({ep['kind']}) in `{ep.get('file_path', '')}`")
-            if ep.get("decorators"):
-                code_parts.append(f"Decorators: {ep['decorators']}")
-            if ep.get("parameters"):
-                code_parts.append(f"Parameters: {ep['parameters']}")
-            if ep.get("source"):
-                code_parts.append(f"```python\n{ep['source']}\n```")
-            code_parts.append("")
 
-    if ctx.key_functions:
-        code_parts.append("### Key Functions\n")
-        for kf in ctx.key_functions:
-            code_parts.append(f"**{kf['name']}** ({kf['kind']}) in `{kf.get('file_path', '')}`")
-            if kf.get("parameters"):
-                code_parts.append(f"Parameters: {kf['parameters']}")
-            if kf.get("docstring"):
-                code_parts.append(f"Docstring: {kf['docstring'][:200]}")
-            if kf.get("source"):
-                code_parts.append(f"```python\n{kf['source']}\n```")
-            code_parts.append("")
+def _intent_search_lines(results: list[dict[str, Any]]) -> list[str]:
+    """A result's text is its ``content``, or its ``fields``' ``content``; a result with none is skipped."""
+    lines: list[str] = []
+    for ir in results[:10]:
+        if isinstance(ir, dict):
+            content = ir.get("content", ir.get("fields", {}).get("content", ""))
+            if content:
+                lines.append(f"- {str(content)[:200]}")
+    return lines
 
-    if ctx.helper_metadata:
-        code_parts.append("### Helper Functions (metadata only)\n")
-        for hm in ctx.helper_metadata:
-            doc = f" -- {hm['docstring'][:100]}" if hm.get("docstring") else ""
-            code_parts.append(f"- **{hm['name']}** ({hm['kind']}) in `{hm.get('file_path', '')}`{doc}")
 
-    if code_parts:
-        sections.append("\n## Code\n")
-        sections.extend(code_parts)
+def _code_lines(ctx: AssembledContext) -> list[str]:
+    return [
+        *_titled("### Entry Points\n", _code_blocks(ctx.entry_points, _ENTRY_POINT_FIELDS)),
+        *_titled("### Key Functions\n", _code_blocks(ctx.key_functions, _KEY_FUNCTION_FIELDS)),
+        *_titled("### Helper Functions (metadata only)\n", [_helper_line(helper) for helper in ctx.helper_metadata]),
+    ]
 
-    return "\n".join(sections)
+
+def _code_blocks(symbols: list[dict[str, Any]], fields: tuple[tuple[str, str, int | None], ...]) -> list[str]:
+    """Each symbol: a name line, the ``fields`` it has, its source in a fenced block, then a blank line."""
+    lines: list[str] = []
+    for sym in symbols:
+        lines.append(f"**{sym['name']}** ({sym['kind']}) in `{sym.get('file_path', '')}`")
+        for key, label, keep in fields:
+            if sym.get(key):
+                lines.append(f"{label}: {sym[key] if keep is None else sym[key][:keep]}")
+        if sym.get("source"):
+            lines.append(f"```python\n{sym['source']}\n```")
+        lines.append("")
+    return lines
+
+
+def _helper_line(helper: dict[str, Any]) -> str:
+    """A helper is listed without its source: name, kind, file, and the first 100 characters of its docstring."""
+    doc = f" -- {helper['docstring'][:100]}" if helper.get("docstring") else ""
+    return f"- **{helper['name']}** ({helper['kind']}) in `{helper.get('file_path', '')}`{doc}"
 
 
 # ---------------------------------------------------------------------------
 # Markdown rendering
 # ---------------------------------------------------------------------------
+
+# The body sections of each result schema, in order: the result key, its heading, and whether the value is a list
+# (one bullet per item) or a block of text.
+_FULL_SECTIONS = (
+    ("capabilities", "Capabilities", True),
+    ("architecture", "Architecture", False),
+    ("design_decisions", "Design Decisions", True),
+    ("limitations", "Limitations", True),
+    ("dependencies", "Dependencies", True),
+    ("integration_points", "Integration Points", True),
+)
+_SMALL_SECTIONS = (("key_decisions", "Key Decisions", True),)
 
 
 def render_markdown(result: dict[str, Any], ctx: AssembledContext) -> str:
@@ -223,163 +249,73 @@ def render_markdown(result: dict[str, Any], ctx: AssembledContext) -> str:
 
     Renders with enriched YAML frontmatter (title, date, scope, scope_type,
     slug, tags, changed_files list, key_symbols list) and section-appropriate
-    formatting.  Handles both FULL_SCHEMA and SMALL_SCHEMA results.
+    formatting.  Handles both FULL_SCHEMA and SMALL_SCHEMA results: a result with
+    ``capabilities`` is a full one. Empty sections are left out.
     """
     feature_name = result.get("feature_name", "Untitled Feature")
-    slug = re.sub(r"[^a-z0-9-]", "", feature_name.lower().replace(" ", "-")).strip("-")
-    if not slug:
-        slug = "feature"
+    parts = _frontmatter(feature_name, ctx)
+    parts += [f"# {feature_name}", "", result.get("summary", ""), ""]
+    for key, heading, is_list in _FULL_SECTIONS if "capabilities" in result else _SMALL_SECTIONS:
+        parts += _section(result.get(key), heading, is_list)
+    parts += _key_file_lines(result.get("key_files", []))
+    return "\n".join(parts)
+
+
+def _frontmatter(feature_name: str, ctx: AssembledContext) -> list[str]:
+    """The YAML front matter, then a blank line. Tags are the communities, without repeats; key symbols are the
+    first 10 changed symbols."""
+    slug = _slug(feature_name)
     date_str = datetime.now(tz=UTC).strftime("%Y-%m-%d")
-
-    # Infer scope type from scope description
-    scope_desc = ctx.scope_description
-    if scope_desc.startswith("PR"):
-        scope_type = "pr"
-    elif "recent" in scope_desc.lower():
-        scope_type = "recent"
-    else:
-        scope_type = "range"
-
-    # Tags from communities (deduplicated, preserving order)
-    tags = list(dict.fromkeys(ctx.communities))
-
-    # Key symbols (first 10 symbol names)
-    key_symbols = [s["name"] for s in ctx.changed_symbols[:10]]
-
-    # Detect schema type based on available fields
-    is_full = "capabilities" in result
-
-    # YAML frontmatter -- enriched with lists
-    parts: list[str] = [
+    return [
         "---",
         f'title: "{feature_name}"',
         f"date: {date_str}",
-        f'scope: "{scope_desc}"',
-        f"scope_type: {scope_type}",
+        f'scope: "{ctx.scope_description}"',
+        f"scope_type: {_scope_type(ctx.scope_description)}",
         f"slug: {slug}",
+        *_yaml_list("tags", list(dict.fromkeys(ctx.communities))),
+        *_yaml_list("changed_files", ctx.changed_files),
+        *_yaml_list("key_symbols", [s["name"] for s in ctx.changed_symbols[:10]]),
+        "---",
+        "",
     ]
 
-    # Tags as YAML list
-    if tags:
-        parts.append("tags:")
-        for tag in tags:
-            parts.append(f"  - {tag}")
-    else:
-        parts.append("tags: []")
 
-    # Changed files as YAML list (full paths, not count)
-    if ctx.changed_files:
-        parts.append("changed_files:")
-        for f in ctx.changed_files:
-            parts.append(f"  - {f}")
-    else:
-        parts.append("changed_files: []")
+def _slug(name: str) -> str:
+    """Lowercase, spaces to dashes, everything else outside ``a-z0-9-`` dropped; "feature" when nothing is left."""
+    return re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-")).strip("-") or "feature"
 
-    # Key symbols as YAML list
-    if key_symbols:
-        parts.append("key_symbols:")
-        for sym in key_symbols:
-            parts.append(f"  - {sym}")
-    else:
-        parts.append("key_symbols: []")
 
-    parts.extend(
-        [
-            "---",
-            "",
-            f"# {feature_name}",
-            "",
-        ]
-    )
+def _scope_type(scope_description: str) -> str:
+    """``pr``, ``recent`` or ``range``, read from how the assembler worded the scope."""
+    if scope_description.startswith("PR"):
+        return "pr"
+    return "recent" if "recent" in scope_description.lower() else "range"
 
-    # Summary (always present)
-    parts.append(result.get("summary", ""))
-    parts.append("")
 
-    if is_full:
-        # Full schema rendering -- all 8 sections
+def _yaml_list(key: str, items: list[str]) -> list[str]:
+    return [f"{key}:", *(f"  - {item}" for item in items)] if items else [f"{key}: []"]
 
-        # Capabilities
-        capabilities = result.get("capabilities", [])
-        if capabilities:
-            parts.append("## Capabilities")
-            parts.append("")
-            for cap in capabilities:
-                parts.append(f"- {cap}")
-            parts.append("")
 
-        # Architecture
-        architecture = result.get("architecture", "")
-        if architecture:
-            parts.append("## Architecture")
-            parts.append("")
-            parts.append(architecture)
-            parts.append("")
+def _section(value: Any, heading: str, is_list: bool) -> list[str]:
+    if not value:
+        return []
+    return [f"## {heading}", "", *([f"- {item}" for item in value] if is_list else [value]), ""]
 
-        # Design Decisions
-        decisions = result.get("design_decisions", [])
-        if decisions:
-            parts.append("## Design Decisions")
-            parts.append("")
-            for dec in decisions:
-                parts.append(f"- {dec}")
-            parts.append("")
 
-        # Limitations
-        limitations = result.get("limitations", [])
-        if limitations:
-            parts.append("## Limitations")
-            parts.append("")
-            for lim in limitations:
-                parts.append(f"- {lim}")
-            parts.append("")
-
-        # Dependencies
-        dependencies = result.get("dependencies", [])
-        if dependencies:
-            parts.append("## Dependencies")
-            parts.append("")
-            for dep in dependencies:
-                parts.append(f"- {dep}")
-            parts.append("")
-
-        # Integration Points
-        integration = result.get("integration_points", [])
-        if integration:
-            parts.append("## Integration Points")
-            parts.append("")
-            for ip in integration:
-                parts.append(f"- {ip}")
-            parts.append("")
-    else:
-        # Small schema rendering -- key_decisions
-        decisions = result.get("key_decisions", [])
-        if decisions:
-            parts.append("## Key Decisions")
-            parts.append("")
-            for dec in decisions:
-                parts.append(f"- {dec}")
-            parts.append("")
-
-    # Key Files (always present)
-    key_files = result.get("key_files", [])
-    if key_files:
-        parts.append("## Key Files")
-        parts.append("")
-        for kf in key_files:
-            path = kf.get("path", "")
-            purpose = kf.get("purpose", "")
-            functions = kf.get("functions", [])
-            parts.append(f"### `{path}`")
-            parts.append("")
-            if purpose:
-                parts.append(purpose)
-                parts.append("")
-            if functions:
-                parts.append("Functions: " + ", ".join(f"`{fn}`" for fn in functions))
-                parts.append("")
-
-    return "\n".join(parts)
+def _key_file_lines(key_files: list[dict[str, Any]]) -> list[str]:
+    """Each key file: its path as a heading, what it is for, and its functions."""
+    if not key_files:
+        return []
+    lines = ["## Key Files", ""]
+    for kf in key_files:
+        path, purpose, functions = kf.get("path", ""), kf.get("purpose", ""), kf.get("functions", [])
+        lines += [f"### `{path}`", ""]
+        if purpose:
+            lines += [purpose, ""]
+        if functions:
+            lines += ["Functions: " + ", ".join(f"`{fn}`" for fn in functions), ""]
+    return lines
 
 
 # ---------------------------------------------------------------------------
