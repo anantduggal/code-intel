@@ -128,6 +128,14 @@ class Item:
     why: tuple[str, ...]
 
 
+def change_of(report) -> Change:
+    """What triggers read about *report*'s change: its tagged symbols, its changed files, the graph rules that fired."""
+    ctx = report.context
+    graph = [f for f in report.findings if f.source == "graph"]
+    facts = {rule: [f.symbol for f in graph if f.rule == rule] for rule in {f.rule for f in graph}}
+    return Change(tag_change(ctx), sorted({*ctx.added_by_file, *ctx.removed_by_file}), facts)
+
+
 def candidates(report, skills: Iterable[Skill] | None = None) -> list[Item]:
     """What could load for *report*'s change: the matched skills, then the per-class checklists of the kinds no
     skill replaces. A kind a skill replaces is the skill's to decide, so it never loads twice."""
@@ -135,9 +143,7 @@ def candidates(report, skills: Iterable[Skill] | None = None) -> list[Item]:
     if ctx is None:
         return []
     pool = list(catalog().values() if skills is None else skills)
-    graph = [f for f in report.findings if f.source == "graph"]
-    facts = {rule: [f.symbol for f in graph if f.rule == rule] for rule in {f.rule for f in graph}}
-    change = Change(tag_change(ctx), sorted({*ctx.added_by_file, *ctx.removed_by_file}), facts)
+    change = change_of(report)
     replaced = {s.replaces for s in pool}
     left = [f for f in detect(report) if f.kind.name not in replaced]
     views = Views(report)

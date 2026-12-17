@@ -366,6 +366,10 @@ Under its checks, a skill's block lists what it reads about the symbols it fired
 Views are made from the review's own facts, and one fact is cited once per run. The views a skill names that this
 build does not have yet (`fields`, `config`, `history`, `siblings`) add nothing.
 
+An agent reviewing a change can ask for the same skills one step at a time: `review_skills(ref)` names the skills
+that fire, where and why; `review_skill(name)` gives one skill's checks; `review_view(ref, node, view)` gives one
+view. They are opt-in MCP tools: `CODE_INTEL_TOOLS=core,review_skills,review_skill,review_view`.
+
 Kinds no skill replaces yet (database access, exception handling, public API) load as the per-class checklists,
 seen in the change's own lines. The JSON report's `stats.plan` records each skill that loaded, where it fired, the
 trigger that fired it, and its size. A malformed skill (an unknown tag, predicate, view or checklist kind) fails

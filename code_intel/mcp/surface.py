@@ -40,6 +40,9 @@ OPTIONAL_TOOLS: tuple[str, ...] = (
     "query_intent",
     "link_doc",
     "query_feature",
+    "review_skills",  # review skills on demand: names, then one skill's checks, then one view
+    "review_skill",
+    "review_view",
     *ADVANCED_TOOLS,  # trace, ...: code_intel/advanced (group name "advanced")
 )
 
