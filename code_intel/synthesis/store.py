@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import logging
 import os
-import re
-from datetime import UTC, datetime
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code_intel.extras import require
 from code_intel.synthesis.assembler import AssembledContext
+from code_intel.synthesis.prompts import FeatureMeta, insert_wikilinks, slugify
 from code_intel.synthesis.synthesizer import SynthesisResult
 
 if TYPE_CHECKING:
@@ -37,87 +37,38 @@ MAX_TAGS = 20
 
 
 # ---------------------------------------------------------------------------
-# Slug generation
-# ---------------------------------------------------------------------------
-
-
-def generate_slug(name: str) -> str:
-    """Generate a URL-safe slug from a feature name.
-
-    Lowercases, replaces spaces with hyphens, strips non-alphanumeric
-    characters (except hyphens), and removes leading/trailing hyphens.
-    Falls back to ``"feature"`` if the result is empty.
-    """
-    slug = re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-")).strip("-")
-    return slug if slug else "feature"
-
-
-def _slugify_section(name: str) -> str:
-    """Create a safe ID fragment from a section heading."""
-    return re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-")).strip("-") or "section"
-
-
-# ---------------------------------------------------------------------------
 # Frontmatter parsing
 # ---------------------------------------------------------------------------
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
-    """Parse YAML-like frontmatter from markdown content.
-
-    Supports simple ``key: value`` pairs and list items (``- item``).
-    Returns ``(metadata_dict, body_string)``.  If no frontmatter is present
-    (content doesn't start with ``---``), returns ``({}, content)``.
-    """
-    if not content.startswith("---"):
-        return {}, content
-
-    # Split on the closing --- delimiter
-    parts = content.split("---", 2)
+    """``(front matter, body)`` of a markdown doc. Without front matter (the doc does not start with ``---``, or has no
+    closing ``---``) the front matter is ``{}`` and the body is the whole doc."""
+    parts = content.split("---", 2) if content.startswith("---") else []
     if len(parts) < 3:
         return {}, content
+    return _frontmatter_fields(parts[1].strip()), parts[2].lstrip("\n")
 
-    raw_meta = parts[1].strip()
-    body = parts[2].lstrip("\n")
 
-    metadata: dict[str, Any] = {}
-    current_key: str | None = None
-    current_list: list[str] | None = None
-
-    for line in raw_meta.split("\n"):
-        stripped = line.strip()
-        if not stripped:
+def _frontmatter_fields(text: str) -> dict[str, Any]:
+    """The simple YAML this package writes: ``key: value``, and ``key:`` followed by ``- item`` lines for a list (so
+    ``key: []`` is the string ``"[]"``). Quotes around a value or an item are dropped. Blank lines are skipped; any
+    other line ends a list, and one without a colon is ignored."""
+    fields: dict[str, Any] = {}
+    items: list[str] | None = None  # the list being read, if any
+    for line in filter(None, map(str.strip, text.split("\n"))):
+        if items is not None and line.startswith("- "):
+            items.append(line[2:].strip().strip('"').strip("'"))
             continue
-
-        # List item continuation
-        if stripped.startswith("- ") and current_key is not None and current_list is not None:
-            current_list.append(stripped[2:].strip().strip('"').strip("'"))
+        items = None
+        key, colon, value = line.partition(":")
+        if not colon:
             continue
-
-        # Flush any accumulated list
-        if current_key is not None and current_list is not None:
-            metadata[current_key] = current_list
-            current_key = None
-            current_list = None
-
-        # Key: value pair
-        if ":" in stripped:
-            key, _, value = stripped.partition(":")
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-
-            if not value:
-                # Start of a list
-                current_key = key
-                current_list = []
-            else:
-                metadata[key] = value
-
-    # Flush final list
-    if current_key is not None and current_list is not None:
-        metadata[current_key] = current_list
-
-    return metadata, body
+        if value := value.strip().strip('"').strip("'"):  # inline, as above: a helper call per line made reading 6% slower
+            fields[key.strip()] = value
+        else:
+            items = fields[key.strip()] = []
+    return fields
 
 
 # ---------------------------------------------------------------------------
@@ -130,54 +81,44 @@ def _chunk_markdown_sections(
     markdown_body: str,
     frontmatter: dict[str, Any],
 ) -> list[dict[str, object]]:
-    """Split a markdown body by ``## `` headers into Pinecone-ready records.
+    """One Pinecone record per non-empty section of the body, each carrying the doc's metadata (so a record found
+    alone says which feature it is from). Tags and changed files are capped; a value in the front matter that is not
+    a list counts as an empty one."""
+    tags, changed_files = _list(frontmatter, "tags"), _list(frontmatter, "changed_files")
+    return [
+        {
+            "_id": f"feature:{slug}:{slugify(name, empty='section')}",
+            "content": f"{name}\n\n{text}",
+            "feature_slug": slug,
+            "feature_name": str(frontmatter.get("title", "")),
+            "section": name,
+            "date": str(frontmatter.get("date", "")),
+            "scope_type": str(frontmatter.get("scope_type", "")),
+            "tags": tags[:MAX_TAGS],
+            "changed_files": changed_files[:MAX_CHANGED_FILES],
+        }
+        for name, text in _sections(markdown_body)
+    ]
 
-    Each non-empty section becomes a record with rich metadata for external
-    consumers (self-contained -- all metadata is in the record).
-    """
-    # Split on ## headers
+
+def _list(frontmatter: dict[str, Any], key: str) -> list[Any]:
+    value = frontmatter.get(key, [])
+    return value if isinstance(value, list) else []
+
+
+def _sections(markdown_body: str) -> list[tuple[str, str]]:
+    """``(heading, text)`` for each ``## `` section with text, in order; text before the first heading is the
+    "Introduction"."""
     sections: list[tuple[str, str]] = []
-    current_name = "Introduction"
-    current_lines: list[str] = []
-
-    for line in markdown_body.split("\n"):
+    name, lines = "Introduction", []
+    for line in [*markdown_body.split("\n"), "## "]:  # a last heading closes the last section
         if line.startswith("## "):
-            text = "\n".join(current_lines).strip()
-            if text:
-                sections.append((current_name, text))
-            current_name = line[3:].strip()
-            current_lines = []
+            if text := "\n".join(lines).strip():
+                sections.append((name, text))
+            name, lines = line[3:].strip(), []
         else:
-            current_lines.append(line)
-
-    # Flush last section
-    text = "\n".join(current_lines).strip()
-    if text:
-        sections.append((current_name, text))
-
-    tags_raw = frontmatter.get("tags", [])
-    tags = tags_raw if isinstance(tags_raw, list) else []
-
-    changed_files_raw = frontmatter.get("changed_files", [])
-    changed_files = changed_files_raw if isinstance(changed_files_raw, list) else []
-
-    records: list[dict[str, object]] = []
-    for section_name, section_text in sections:
-        records.append(
-            {
-                "_id": f"feature:{slug}:{_slugify_section(section_name)}",
-                "content": f"{section_name}\n\n{section_text}",
-                "feature_slug": slug,
-                "feature_name": str(frontmatter.get("title", "")),
-                "section": section_name,
-                "date": str(frontmatter.get("date", "")),
-                "scope_type": str(frontmatter.get("scope_type", "")),
-                "tags": tags[:MAX_TAGS],
-                "changed_files": changed_files[:MAX_CHANGED_FILES],
-            }
-        )
-
-    return records
+            lines.append(line)
+    return sections
 
 
 # ---------------------------------------------------------------------------
@@ -287,138 +228,44 @@ def write_feature_doc(
     index: FeatureIndex,
     feature_store: FeatureStore | None = None,
 ) -> Path:
-    """Persist synthesized feature documentation to markdown, JSON index, and Pinecone.
+    """Save a synthesized feature doc: ``docs_dir/{slug}.md``, its entry in the JSON index and ``_index.md``, and, when
+    ``feature_store`` is given, its sections in Pinecone (best effort: a failure there is logged, not raised).
 
-    This is the main orchestrator for feature storage:
-    1. Enrich the existing markdown frontmatter with rich metadata
-    2. Add wikilinks for related features
-    3. Write ``docs_dir/{slug}.md``
-    4. Update the JSON index
-    5. Regenerate ``_index.md``
-    6. Upsert sections to Pinecone (best-effort)
-
-    Args:
-        result: The SynthesisResult from synthesize_feature().
-        ctx: The AssembledContext used for synthesis.
-        docs_dir: Directory for markdown output (e.g. ``docs/features``).
-        index: FeatureIndex for JSON index management.
-        feature_store: Optional FeatureStore for Pinecone upsert.
+    The doc's front matter is written afresh from ``ctx``, replacing any in ``result.markdown``, and a Related
+    Features section links the indexed docs that share its changed files.
 
     Returns:
         Path to the written markdown file.
     """
-    from code_intel.synthesis.prompts import insert_wikilinks
+    meta = FeatureMeta.of(result.feature_name, ctx)
+    _old_frontmatter, body = _parse_frontmatter(result.markdown)
+    markdown = "\n".join(meta.yaml()) + "\n\n" + body.lstrip("\n")
+    markdown = insert_wikilinks(markdown, meta.slug, index.items())
 
-    slug = generate_slug(result.feature_name)
-    date_str = datetime.now(tz=UTC).strftime("%Y-%m-%d")
-
-    # Infer scope type
-    scope_desc = ctx.scope_description
-    if scope_desc.startswith("PR"):
-        scope_type = "pr"
-    elif "recent" in scope_desc.lower():
-        scope_type = "recent"
-    else:
-        scope_type = "range"
-
-    # Build tags from communities (deduplicated)
-    tags = list(dict.fromkeys(ctx.communities))
-
-    # Key symbols (first 10)
-    key_symbols = [s["name"] for s in ctx.changed_symbols[:10]]
-
-    # Parse the existing markdown to get the body
-    _existing_fm, body = _parse_frontmatter(result.markdown)
-
-    # Build enriched frontmatter
-    enriched_fm: dict[str, Any] = {
-        "title": result.feature_name,
-        "date": date_str,
-        "scope": ctx.scope_description,
-        "scope_type": scope_type,
-        "slug": slug,
-        "tags": tags,
-        "changed_files": ctx.changed_files,
-        "key_symbols": key_symbols,
-    }
-
-    # Render enriched frontmatter as YAML
-    fm_lines = ["---"]
-    fm_lines.append(f'title: "{enriched_fm["title"]}"')
-    fm_lines.append(f"date: {enriched_fm['date']}")
-    fm_lines.append(f'scope: "{enriched_fm["scope"]}"')
-    fm_lines.append(f"scope_type: {enriched_fm['scope_type']}")
-    fm_lines.append(f"slug: {enriched_fm['slug']}")
-
-    if enriched_fm["tags"]:
-        fm_lines.append("tags:")
-        for tag in enriched_fm["tags"]:
-            fm_lines.append(f"  - {tag}")
-    else:
-        fm_lines.append("tags: []")
-
-    if enriched_fm["changed_files"]:
-        fm_lines.append("changed_files:")
-        for f in enriched_fm["changed_files"]:
-            fm_lines.append(f"  - {f}")
-    else:
-        fm_lines.append("changed_files: []")
-
-    if enriched_fm["key_symbols"]:
-        fm_lines.append("key_symbols:")
-        for sym in enriched_fm["key_symbols"]:
-            fm_lines.append(f"  - {sym}")
-    else:
-        fm_lines.append("key_symbols: []")
-
-    fm_lines.append("---")
-
-    # Combine enriched frontmatter with body
-    enriched_markdown = "\n".join(fm_lines) + "\n\n" + body.lstrip("\n")
-
-    # Insert wikilinks for related features
-    index_items = index.items()
-    enriched_markdown = insert_wikilinks(enriched_markdown, slug, index_items)
-
-    # Write markdown file
     docs_dir.mkdir(parents=True, exist_ok=True)
-    output_path = docs_dir / f"{slug}.md"
-    output_path.write_text(enriched_markdown)
+    output_path = docs_dir / f"{meta.slug}.md"
+    output_path.write_text(markdown)
     logger.info("Wrote feature doc: %s", output_path)
 
-    # Extract summary for index entry
-    summary = ""
-    for line in body.split("\n"):
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#"):
-            summary = stripped[:200]
-            break
-
-    # Update JSON index
-    index.update(
-        slug,
-        {
-            "title": result.feature_name,
-            "date": date_str,
-            "scope": ctx.scope_description,
-            "scope_type": scope_type,
-            "tags": tags,
-            "changed_files": ctx.changed_files,
-            "key_symbols": key_symbols,
-            "summary": summary,
-        },
-    )
-
-    # Regenerate _index.md
+    fields = asdict(meta)
+    del fields["slug"]  # the index's key
+    index.update(meta.slug, {**fields, "summary": _summary(body)})
     index.generate_index_md(docs_dir)
 
-    # Best-effort Pinecone upsert
     if feature_store is not None:
-        try:
-            sections = _chunk_markdown_sections(slug, body, enriched_fm)
-            count = feature_store.upsert_feature(slug, sections)
-            logger.info("Upserted %d sections to Pinecone for '%s'", count, slug)
-        except Exception:  # noqa: BLE001 - optional upload: the doc is already written locally
-            logger.warning("Pinecone upsert failed for '%s', continuing", slug, exc_info=True)
-
+        _upsert_sections(feature_store, meta, body)
     return output_path
+
+
+def _summary(body: str) -> str:
+    """The first line of the body that is neither blank nor a heading, cut to 200 characters; "" if there is none."""
+    lines = (line.strip() for line in body.split("\n"))
+    return next((line[:200] for line in lines if line and not line.startswith("#")), "")
+
+
+def _upsert_sections(feature_store: FeatureStore, meta: FeatureMeta, body: str) -> None:
+    try:
+        count = feature_store.upsert_feature(meta.slug, _chunk_markdown_sections(meta.slug, body, asdict(meta)))
+        logger.info("Upserted %d sections to Pinecone for '%s'", count, meta.slug)
+    except Exception:  # noqa: BLE001 - optional upload: the doc is already written locally
+        logger.warning("Pinecone upsert failed for '%s', continuing", meta.slug, exc_info=True)
