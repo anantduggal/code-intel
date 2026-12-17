@@ -77,15 +77,15 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 <!-- --8<-- [start:numbers] -->
 | | click | rich | code-intel |
 |---|---:|---:|---:|
-| Full build, wall time | 3.3 s | 4.6 s | 8.1 s |
-| Graph size (nodes / edges) | 1,371 / 4,556 | 2,672 / 11,744 | 2,935 / 12,677 |
+| Full build, wall time | 2.1 s | 2.8 s | 13.4 s |
+| Graph size (nodes / edges) | 1,847 / 4,895 | 2,790 / 10,146 | 10,997 / 41,585 |
 | CALLS precision vs Jedi | 1.000 | 1.000 | 1.000 |
-| impact F1@5 vs Jedi references | 0.750 | 0.840 | 0.710 |
+| impact F1@5 vs Jedi references | 0.723 | 0.811 | 0.731 |
 | Dead-code precision, labelled sample | 1.00 (1 of 40 still flagged) | no labelled row flagged (of 40) | – |
-| Generated-docs facts verified | 163/163 | 155/155 | 578/578 |
+| Generated-docs facts verified | 158/158 | 128/128 | 1486/1486 |
 <!-- --8<-- [end:numbers] -->
 
-Measured by `python eval/doc_numbers.py` at code-intel `2b5aab6e8`; commands and details in [docs/benchmarks.md](docs/benchmarks.md).
+Measured by `python eval/doc_numbers.py` at code-intel `9146e9e12` on Linux x86_64, 2 cores; commands and details in [docs/benchmarks.md](docs/benchmarks.md).
 <!-- numbers:end -->
 
 ## Install
