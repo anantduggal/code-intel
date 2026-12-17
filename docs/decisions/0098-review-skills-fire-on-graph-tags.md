@@ -31,6 +31,12 @@ Matching reads frontmatter only; a body is read when the skill fires. `review --
 skills, then the per-class checklists of kinds that no skill replaces, after every other part of the prompt. The
 instructions therefore stay a cacheable prefix. The JSON report's `stats.plan` records what loaded and why.
 
+What loads is the router's choice. It picks a tier from the change's features: none for a docs-, tests- or
+generated-only change. It values each part (a skill, a checklist, a second draw, the checker) by the cost ledger, or
+by a prior until the ledger has a row, and costs each part in tokens, seconds and dollars. Over budget, it drops the
+least value per cost. The plan record, `code-intel.review-plan/1`, says what ran and why. Prices are an input: a
+dollar budget with no price is recorded as not enforced.
+
 ## Alternatives
 
 - Tags at index time, in node metadata or a column. Queryable, but every tag change would change the pipeline, and

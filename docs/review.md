@@ -345,6 +345,18 @@ Skills shipped:
 | `model-fields` | a data model's own lines (fields, defaults, bases, decorators); the `field-contract` rule | data-model fields |
 | `config-keys` | a changed config reader; a changed config file; the `config-key` rule | configuration |
 
+The router (`code_intel/review/router.py`) decides what loads. It picks a tier from the change's features:
+- **T0:** a docs-, tests- or generated-only change, or one with no changed line. One draw and no skills.
+- **T2:** a public or hub symbol called from outside the diff, or a graph finding at error severity. The checker is
+  required.
+- **T1:** every other change.
+
+Each part (a second draw, the checker, each skill or checklist) has a value, from the cost ledger or else a prior,
+and an estimated cost. Under a dollar or time budget, the least value per cost is dropped first. A part the ledger
+shows does not pay is dropped even with no budget. Its plan record (`code-intel.review-plan/1`) is the JSON
+report's `stats.plan`. For now `--skills` applies only the plan's skills and checklists; the draws and checker it
+suggests are recorded, not applied.
+
 Kinds no skill replaces yet (database access, exception handling, public API) load as the per-class checklists,
 seen in the change's own lines. The JSON report's `stats.plan` records each skill that loaded, where it fired, the
 trigger that fired it, and its size. A malformed skill (an unknown tag, predicate, view or checklist kind) fails
