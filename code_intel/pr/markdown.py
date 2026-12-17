@@ -196,7 +196,7 @@ def _hubs(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
         ]
         for x in hubs[:limit]
     ]
-    return ["#### Hubs touched", "", *_table(["symbol", "where", "callers", "tests that reach it"], rows), ""]
+    return _list(["#### Hubs touched", ""], ["symbol", "where", "callers", "tests that reach it"], rows, len(hubs) - limit)
 
 
 def _tests(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
