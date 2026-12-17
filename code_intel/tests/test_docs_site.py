@@ -8,6 +8,8 @@ import importlib.util
 import os
 import re
 import shlex
+import subprocess
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -278,22 +280,12 @@ def _on_fixture(word: str, repo: Path, tmp: Path) -> str:
     return word
 
 
-def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
-    """Every quickstart command that ends on its own runs, in the page's order, on a tiny repo in place of the click
-    clone. A command that fails, or one that only works after a later step, fails the test."""
-    import subprocess
-
-    from click.testing import CliRunner
-
+def _committed_repo(root: Path, files: dict[str, str]) -> Path:
+    """A git repo at ``root`` holding ``files`` in one commit by a fixed author, so output read from history is the
+    same on every machine."""
     from code_intel.tests.graph_fixture import write_repo
 
-    repo = write_repo(
-        tmp_path / "click",
-        {
-            "shop/__init__.py": '"""A tiny shop."""\n',
-            "shop/cart.py": "def total(items):\n    return sum(items)\n\n\ndef checkout(items):\n    return total(items)\n",
-        },
-    )
+    repo = write_repo(root, files)
     env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "Dana Shop",
@@ -302,6 +294,21 @@ def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
         "GIT_COMMITTER_EMAIL": "dana@example.com",
     }
     subprocess.run(["git", "commit", "-q", "-m", "shop"], cwd=repo, check=True, env=env)
+    return repo
+
+
+def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
+    """Every quickstart command that ends on its own runs, in the page's order, on a tiny repo in place of the click
+    clone. A command that fails, or one that only works after a later step, fails the test."""
+    from click.testing import CliRunner
+
+    repo = _committed_repo(
+        tmp_path / "click",
+        {
+            "shop/__init__.py": '"""A tiny shop."""\n',
+            "shop/cart.py": "def total(items):\n    return sum(items)\n\n\ndef checkout(items):\n    return total(items)\n",
+        },
+    )
     runs = _quickstart_runs()
     assert {"build", "docs"} <= {argv[0] for argv in runs}, runs
     runner = CliRunner()
@@ -310,6 +317,54 @@ def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
         assert result.exit_code == 0, (argv, result.output)
     pages = list(tmp_path.rglob("modules/shop.md"))
     assert pages and "> A tiny shop." in pages[0].read_text()
+
+
+def _worked_example(text: str) -> tuple[dict[str, str], list[tuple[list[str], str]]]:
+    """The terminal page's worked example: its files (```python fences titled with a path, indented in a collapsed
+    block) and its runs (```console fences: one `$ code-intel ...` line, then what the command prints)."""
+    section = text.split("## What the answers look like", 1)[1].split("\n## ", 1)[0]
+    fences = re.findall(r'^( *)```python title="([^"]+)"\n(.*?)^\1```', section, re.MULTILINE | re.DOTALL)
+    files = {path: textwrap.dedent(body) for _, path, body in fences}
+    runs = []
+    for block in re.findall(r"^```console\n(.*?)^```", section, re.MULTILINE | re.DOTALL):
+        prompt, _, printed = block.partition("\n")
+        words = shlex.split(prompt.removeprefix("$ "))
+        assert words[:1] == ["code-intel"], prompt
+        runs.append((words[1:], printed))
+    return files, runs
+
+
+def _printed(text: str) -> list[str]:
+    """Output as a page shows it: no blank lines around it, no trailing spaces (a table pads its last column)."""
+    return [line.rstrip() for line in text.strip("\n").splitlines()]
+
+
+def test_the_terminal_page_shows_what_its_commands_print(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The terminal page's output is real: its files are committed and built, each command it shows runs, and what the
+    command prints must equal the page."""
+    from click.testing import CliRunner
+
+    files, runs = _worked_example((DOCS / "terminal.md").read_text(encoding="utf-8"))
+    assert "shop/cart.py" in files and len(runs) >= 4, (sorted(files), runs)
+    monkeypatch.chdir(_committed_repo(tmp_path / "shop", files))
+    monkeypatch.setenv("COLUMNS", "120")  # the width the page states; piped output is 160 columns without it
+    runner = CliRunner()
+    assert runner.invoke(cli, ["build"]).exit_code == 0
+    for argv, printed in runs:
+        result = runner.invoke(cli, argv)
+        assert result.exit_code == 0, (argv, result.output)
+        assert _printed(result.stdout) == _printed(printed), f"code-intel {' '.join(argv)}"
+
+
+def test_the_worked_example_parser_reads_indented_files_and_console_runs() -> None:
+    page = (
+        "## What the answers look like\n\n"
+        '??? example "files"\n\n    ```python title="a/b.py"\n    def f():\n        return 1\n    ```\n\n'
+        "```console\n$ code-intel where f\nprinted line\n```\n\n## Next\n\n```console\n$ code-intel dead\n```\n"
+    )
+    files, runs = _worked_example(page)
+    assert files == {"a/b.py": "def f():\n    return 1\n"}
+    assert runs == [(["where", "f"], "printed line\n")]
 
 
 DECISIONS = sorted((DOCS / "decisions").glob("[0-9][0-9][0-9][0-9]-*.md"))

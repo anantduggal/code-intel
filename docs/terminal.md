@@ -16,6 +16,126 @@ code-intel diff-impact main...HEAD           # what this branch changes, and wha
 Every command takes `--json` (for scripts and agents), `--db` (default `.code-intel/graph.db`) and `--repo`. Each
 warns when the graph was built at a commit other than `HEAD`, because answers from an old graph can be wrong.
 
+## What the answers look like
+
+Here is a five-file shop, committed once and built with `code-intel build`. The output below is real, not typed by
+hand: a test builds these files, runs each command, and fails when what it prints differs from this page. The output
+was printed at `COLUMNS=120`. Piped output is 160 columns wide unless `COLUMNS` says otherwise.
+
+??? example "The shop's five files"
+
+    ```python title="shop/__init__.py"
+    """A tiny shop: a cart and its prices."""
+
+    from shop.checkout import quick_buy
+
+    __all__ = ["quick_buy"]
+    ```
+
+    ```python title="shop/pricing.py"
+    def format_price(cents):
+        return f"${cents / 100:.2f}"
+
+
+    def bulk_discount(cents, quantity):
+        return cents * quantity * 0.9
+    ```
+
+    ```python title="shop/cart.py"
+    from shop.pricing import format_price
+
+
+    class Cart:
+        def __init__(self):
+            self.items = []
+
+        def add_item(self, name, cents):
+            self.items.append((name, cents))
+
+        def total(self):
+            return sum(cents for _, cents in self.items)
+
+        def receipt(self):
+            return format_price(self.total())
+    ```
+
+    ```python title="shop/checkout.py"
+    from shop.cart import Cart
+
+
+    def quick_buy(name, cents):
+        cart = Cart()
+        cart.add_item(name, cents)
+        return cart.receipt()
+    ```
+
+    ```python title="tests/test_cart.py"
+    from shop.cart import Cart
+
+
+    def test_receipt():
+        cart = Cart()
+        cart.add_item("tea", 350)
+        assert cart.receipt() == "$3.50"
+    ```
+
+`where` lists every definition of a name, with its callers and whether it is alive:
+
+```console
+$ code-intel where format_price
+1 definition(s) of 'format_price'
+kind     ┃ name         ┃ where             ┃ callers ┃ status ┃ id
+━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Function │ format_price │ shop/pricing.py:1 │ 1       │ alive  │ shop/pricing.py:format_price:Function
+```
+
+`callers` lists direct dependents, production code first. `conf` is the edge's confidence (see [Tiers](#tiers)):
+
+```console
+$ code-intel callers Cart.add_item
+Callers of Method shop.cart:Cart.add_item  shop/cart.py:8
+2 direct dependents
+caller       ┃ kind     ┃ where                ┃ via   ┃ conf
+━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━
+quick_buy    │ Function │ shop/checkout.py:4   │ CALLS │ 0.80
+test_receipt │ Function │ tests/test_cart.py:4 │ CALLS │ 0.80
+```
+
+`impact` follows dependents further, up to `--depth` (default 3). The package's `__init__.py` imports `quick_buy`, so
+it is two hops away, at 0.80 × 0.9 for the import. All three dependents are at 0.7 or more, so all three **will
+break**:
+
+```console
+$ code-intel impact Cart.add_item
+Impact of Method shop.cart:Cart.add_item  shop/cart.py:8
+3 dependents (depth 3): 3 will break
+
+WILL BREAK (3)
+symbol       ┃ kind     ┃ where                ┃ depth ┃ via     ┃ conf
+━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━╇━━━━━
+quick_buy    │ Function │ shop/checkout.py:4   │ 1     │ CALLS   │ 0.80
+__init__.py  │ File     │ shop/__init__.py     │ 2     │ IMPORTS │ 0.72
+test_receipt │ Function │ tests/test_cart.py:4 │ 1     │ CALLS   │ 0.80
+
+Tests that reach it: tests/test_cart.py
+Files most likely to change with it: shop/checkout.py, tests/test_cart.py, shop/__init__.py
+```
+
+`dead` says why it calls something dead. Nothing calls `bulk_discount`, nothing reads its name, and the package does
+not export it. If `__init__.py` did not import and export `quick_buy`, it would be dead too, and `Cart` would be
+reported as used only by a test:
+
+```console
+$ code-intel dead shop/ --possibly
+Dead code under shop: 1 confirmed, 0 possibly dead
+
+Confirmed dead (1)
+symbol        ┃ kind     ┃ where             ┃ why
+━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+bulk_discount │ Function │ shop/pricing.py:5 │ 0 callers; 0 name reads outside its definition; not exported, not an
+              │          │                   │ entry point; no registry / framework decorator
+```
+
 ## Naming a symbol
 
 Type a symbol the way you would say it:
