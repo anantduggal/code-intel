@@ -139,7 +139,8 @@ def test_a_generator_runs_once_per_report_and_a_block_that_shows_a_site_replaces
     report = _report(git_repo)
     base = next(f for f in review_context.build(report, generators=())["flags"] if f["rule"] == "contract-change")
     site = next(c for c in base["context"] if c["kind"] == "site" and c["path"] == "shop/api.py")
-    block = site | {"kind": "sibling", "line": site["line"], "end_line": site["end_line"] + 2, "why": "its whole function"}
+    cited = next(p["line"] for p in base["proof"] if p["path"] == "shop/api.py")
+    block = site | {"kind": "sibling", "line": cited - 1, "end_line": cited, "why": "its whole function"}  # shows the cited line
     alone = {**base, "id": "a" * 12, "rule": "skill:demo", "proof": [], "context": [], "rank": 0}
     before = {k: (list(v) if isinstance(v, list) else v) for k, v in alone.items()}
     calls: list[int] = []
@@ -158,3 +159,6 @@ def test_a_generator_runs_once_per_report_and_a_block_that_shows_a_site_replaces
     assert len(calls) == 2  # another report runs it again
     contract = next(f for f in report.findings if f.rule == "contract-change")
     assert review_context.flag_of(report, contract, context=False)["context"] == []
+    elsewhere = block | {"line": cited + 40, "end_line": cited + 45}  # same file, not the cited line: the site stays
+    kept = review_context.build(report, generators=(lambda _r: [base | {"proof": [], "context": [elsewhere]}],))
+    assert site in next(f for f in kept["flags"] if f["id"] == base["id"])["context"]
