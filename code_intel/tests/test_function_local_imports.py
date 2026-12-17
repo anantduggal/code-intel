@@ -59,11 +59,7 @@ def test_a_function_local_alias_of_a_name_the_module_imports_binds_the_alias(tmp
             "shop/__init__.py": "",
             "shop/tax.py": TAX,
             "shop/checkout.py": (
-                "from shop.tax import rate\n"
-                "\n\n"
-                "def total(order):\n"
-                "    from shop.tax import rate as tax_rate\n"
-                "    return tax_rate('eu')\n"
+                "from shop.tax import rate\n\n\ndef total(order):\n    from shop.tax import rate as tax_rate\n    return tax_rate('eu')\n"
             ),
         },
         dead_code=False,

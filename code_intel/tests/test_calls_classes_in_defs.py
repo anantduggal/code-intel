@@ -77,11 +77,7 @@ def test_its_owner_keeps_it_alive_and_impact_on_it_names_the_owner(tmp_path: Pat
     from code_intel.db import KuzuAdapter
     from code_intel.mcp.tools.impact import _batch_bfs
 
-    flow = (
-        "def make_formatter():\n"
-        "    class Plain:\n        def heading(self, text):\n            return text\n\n"
-        "    return 1\n"
-    )
+    flow = "def make_formatter():\n    class Plain:\n        def heading(self, text):\n            return text\n\n    return 1\n"
     main = "from shop.flow import make_formatter\n\nmake_formatter()\n"
     graph = build_python_graph(tmp_path / "repo", {"shop/__init__.py": "", "shop/flow.py": flow, "shop/main.py": main}, dead_code=True)
     plain = graph.get_node("shop/flow.py:make_formatter.Plain:Class")
