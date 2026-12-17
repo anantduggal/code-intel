@@ -60,6 +60,25 @@ FILES = {
     "srv/debug.c": '#include "server.h"\nvoid panic_(const char *m) { (void)m; }\n',
     "srv/cliassert.c": "void panic_(const char *m) { (void)m; }\n",
     "srv/cmd.c": '#include "server.h"\nvoid run_cmd(void) { panic_("x"); }\n',
+    "src/order.h": """
+        #if defined(ORDER_DEBUG)
+        #define order_check(x) order_debug_check(x)
+        #else
+        #define order_check(x) ((void)(x))
+        #endif
+        #if BYTE_ORDER == LITTLE_ENDIAN
+        #define swap32(v) (v)
+        #else
+        #define swap32(v) swap32_slow(v)
+        #endif
+        #define ORDER_MAX 8
+    """,
+    "src/order.c": """
+        #include "order.h"
+        int order_debug_check(int x) { return x; }
+        int swap32_slow(int v) { return v; }
+        int place(int v) { order_check(v); return swap32(v); }
+    """,
     "tools/a/main.c": "int start(void) { return 1; }\nint main(void) { return start(); }\n",
     "tools/a/extra.c": "int start(void);\nint more(void) { return start(); }\n",
     "tools/b/main.c": "int start(void) { return 2; }\nint go(void) { return start(); }\n",
@@ -148,3 +167,12 @@ def test_of_two_definitions_beside_the_caller_the_one_implementing_the_prototype
     declares it, and debug.c includes server.h too: a file implements the prototypes it includes."""
     assert ("srv/cmd.c:run_cmd", "srv/debug.c:panic_") in edges
     assert ("srv/cmd.c:run_cmd", "srv/cliassert.c:panic_") not in edges
+
+
+def test_of_a_macro_s_definitions_in_if_branches_the_one_a_default_build_compiles_is_called(calls) -> None:
+    """A default build passes no option (`ORDER_DEBUG` is in the repository's namespace, never defined) on a
+    little-endian host: `order_check` is the `#else` one, `swap32` the first, and neither calls a function."""
+    assert {callee for caller, callee in calls if caller == "src/order.c:place"} == {
+        "src/order.h:order_check!#4",
+        "src/order.h:swap32!",
+    }

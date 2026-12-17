@@ -6,8 +6,9 @@ and every header it includes, directly or through other headers (the include edg
   file      a macro or function of the calling file (a `static` function is visible nowhere else);
   included  the one macro, or else `static inline` function, of a header the file includes. A macro the file sees
             wins over a function of the same name, since the name is replaced before the compiler sees it
-            (`#define sdsfree hi_sdsfree`); a macro in a header the file does not include is never called. Two that
-            the file sees (one macro in two `#if` branches) give no edge.
+            (`#define sdsfree hi_sdsfree`); a macro in a header the file does not include is never called;
+  configured  of several the file sees (one macro in two `#if` branches), the one a default build compiles, read
+            from the branches' conditions (cfamily_cond.py). If that is unknown (`__APPLE__` or `__linux__`), none.
 Else the linker's choice among other files' non-`static` functions:
   unique    the only one of that name;
   declared  of several, the one whose file includes a header that declares the name and that the caller includes
@@ -32,6 +33,7 @@ from pathlib import PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
+from pipeline.languages.cfamily_cond import DefaultBuild
 from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
 
 _HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".h++", ".inl"})
@@ -42,9 +44,10 @@ _TIER = {
     "included": "import_resolved",
     "unique": "import_resolved",
     "declared": "import_resolved",
+    "configured": "import_resolved",
     "sibling": "global_fuzzy",
 }
-_CONFIDENCE = {"file": 1.0, "included": 1.0, "unique": 1.0, "declared": 0.9, "sibling": 0.8}
+_CONFIDENCE = {"file": 1.0, "included": 1.0, "unique": 1.0, "declared": 0.9, "configured": 0.9, "sibling": 0.8}
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 # a macro body's text: strings, characters and comments are blanked first; a call there is `name(` not written after
 # `.`, `->` or `##` (a member through a pointer; a pasted name: `luaV_##op(`)
@@ -98,7 +101,17 @@ class _Functions:
                 self.by_start[(n.file_path, n.start_line or 0)] = n.id
         self.includes = _Includes(graph)
         self.declared = _prototypes(files)
+        self.build = DefaultBuild(self._macro_files())
+        self._conditions: dict[tuple[str, str], bool | None] = {}
         self._expansions: dict[tuple[str, str], list[tuple[Node, str]]] = {}
+
+    def _macro_files(self) -> dict[str, list[str]]:
+        """The files defining each macro name."""
+        files: dict[str, list[str]] = defaultdict(list)
+        for nodes in self.by_name.values():
+            for n in filter(_is_macro, nodes):
+                files[n.name].append(n.file_path)
+        return files
 
     @staticmethod
     def body_calls(n: Node) -> list[str]:
@@ -156,13 +169,35 @@ class _Functions:
         seen = [n for n in candidates if n.file_path in sees]
         return [n for n in seen if _is_macro(n)] or seen
 
-    @staticmethod
-    def _one_seen(found: list[Node], path: str) -> tuple[Node, str] | tuple[None, str]:
-        """Of the definitions under one name that a file sees: its own, else the one in a header it includes."""
+    def _one_seen(self, found: list[Node], path: str) -> tuple[Node, str] | tuple[None, str]:
+        """Of the definitions under one name that a file sees: its own, else the one in a header it includes; of
+        several (one name in two `#if` branches), the one a default build compiles."""
         own = [n for n in found if n.file_path == path]
-        if own:
-            return own[0], "file"
-        return (found[0], "included") if len(found) == 1 else (None, "twins")
+        pick = own or found
+        chosen = pick[0] if len(pick) == 1 else self._configured(pick, path)
+        if chosen is not None:
+            return chosen, "file" if own else ("included" if len(pick) == 1 else "configured")
+        return (own[0], "file") if own else (None, "twins")
+
+    def _configured(self, twins: list[Node], path: str) -> Node | None:
+        """The definition a default build compiles (cfamily_cond.py): the one whose `#if` conditions can hold, or of
+        several in one file the first whose conditions do, as an `#if`/`#elif` chain takes its first true branch."""
+        live = [n for n in twins if self._holds(n, path) is not False]
+        if len(live) == 1:
+            return live[0]
+        if live and len({n.file_path for n in live}) == 1:
+            first = min(live, key=lambda n: n.start_line or 0)
+            return first if self._holds(first, path) else None
+        return None
+
+    def _holds(self, n: Node, path: str) -> bool | None:
+        """Whether all of a definition's `#if` conditions hold when ``path`` is compiled by default (None: unknown)."""
+        key = (n.id, path)
+        if key not in self._conditions:
+            sees = self.includes.closure(path)
+            values = [self.build.holds(c, sees) for c in (n.metadata or {}).get("cfg", ())]
+            self._conditions[key] = False if False in values else (None if None in values else True)
+        return self._conditions[key]
 
     def _from_another_file(self, name: str, path: str, offered: list[Node]) -> tuple[Node, str] | tuple[None, str]:
         """Of the functions other files offer under one name: the only one, else the only one implementing a prototype
