@@ -1149,14 +1149,16 @@ class CallTracer:
         if ty.kind == "item" and "Item" in ty.item.assoc:  # impl Iterator / IntoIterator for a workspace type
             module, text = ty.item.assoc["Item"]
             return self.ty_text(text, Scope(module, ty.item.generics, ty, self.subst_of(ty)))
-        if ty.kind == "ext":
-            if ty.last in _SEQ or ty.last == "Option" or ty.last == "Receiver":
-                return ty.arg(0)
-            if ty.last in _MAP:
-                return Ty("tuple", args=(ty.arg(0), ty.arg(1)))
-            if ty.last in _DEREF and ty.args:
-                return self.elem(ty.args[0])
-        return None
+        return self._ext_elem(ty) if ty.kind == "ext" else None
+
+    def _ext_elem(self, ty: Ty) -> Ty | None:
+        """A std type's element: a sequence's, an Option's or a channel Receiver's item, a map's (key, value), or a
+        smart pointer's pointee's."""
+        if ty.last in _SEQ or ty.last in ("Option", "Receiver"):
+            return ty.arg(0)
+        if ty.last in _MAP:
+            return Ty("tuple", args=(ty.arg(0), ty.arg(1)))
+        return self.elem(ty.args[0]) if ty.last in _DEREF and ty.args else None
 
     def trait_member(self, trait, name: str, depth: int = 0):
         for cand in trait.members.get(name, []):
