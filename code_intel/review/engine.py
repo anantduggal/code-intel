@@ -19,6 +19,7 @@ from code_intel.review.checks import (
     is_test_path,
     run_checks,
 )
+from code_intel.review.fields import check_field_contracts
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
 from code_intel.review.snapshot import (
@@ -30,8 +31,9 @@ from code_intel.review.snapshot import (
 )
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
-# The graph checks, then the ones that read the repository's history (they need a git repository behind the snapshots)
-DEFAULT_CHECKS = (*ALL_CHECKS, check_undoes_recent_fix)
+# The graph checks, the field contracts (graph plus source), then the ones that read the repository's history (they
+# need a git repository behind the snapshots)
+DEFAULT_CHECKS = (*ALL_CHECKS, check_field_contracts, check_undoes_recent_fix)
 
 
 def parse_range(repo: Path, spec: str | None) -> tuple[str, str]:
