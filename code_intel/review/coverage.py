@@ -17,46 +17,55 @@ means a wrong base or head (for example the base branch after the change was mer
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from code_intel.constants import NodeKind
 from code_intel.review.snapshot import parsed_languages
 from pipeline.parser import GENERATED, UNPARSABLE, parse_tree, skip_reason
 
 if TYPE_CHECKING:
+    from code_intel.review.checks import Index
     from code_intel.review.linemap import Diff
     from code_intel.review.snapshot import Snapshot
     from pipeline.languages.base import LanguagePlugin
 
 
-def coverage(diff: Diff, bsnap: Snapshot, hsnap: Snapshot) -> tuple[list[str], list[str]]:
-    """(problems, notes): one line per side and cause, with how many changed source files went unread and one of
-    them. A problem makes the review incomplete; a note records a file left out on purpose."""
+@dataclass(frozen=True)
+class Coverage:
+    """Use the same parse result for symbol suppression and the visible coverage warnings."""
+
+    unread_base: set[str]
+    unread_head: set[str]
+    problems: list[str]
+    notes: list[str]
+
+
+def coverage(diff: Diff, base: Index, head: Index) -> Coverage:
+    """Report each unread source once by side and cause, preserving the first example for each cause."""
     languages = _languages()
     gaps: dict[tuple[str, str, bool], list[str]] = defaultdict(list)
-    for side, snap, paths in (("head", hsnap, [f.new_path for f in diff.files]), ("base", bsnap, [f.old_path for f in diff.files])):
-        for path, why, fatal in _unread(snap, [p for p in paths if p], languages):
+    unread: dict[str, set[str]] = {"base": set(), "head": set()}
+    for side, index, paths in (("head", head, [f.new_path for f in diff.files]), ("base", base, [f.old_path for f in diff.files])):
+        for path, why, fatal in _unread(index, [p for p in paths if p], languages):
+            unread[side].add(path)
             gaps[(side, why, fatal)].append(path)
-    lines = {fatal: [_line(side, why, ps) for (side, why, f), ps in sorted(gaps.items()) if f == fatal] for fatal in (True, False)}
-    return lines[True], lines[False]
+    messages: dict[bool, list[str]] = {True: [], False: []}
+    for (side, why, fatal), files in sorted(gaps.items()):
+        messages[fatal].append(_line(side, why, files))
+    return Coverage(unread["base"], unread["head"], messages[True], messages[False])
 
 
-def unread(snap: Snapshot, paths: list[str]) -> set[str]:
-    """The source files of *paths* present in *snap* that its graph did not parse."""
-    return {path for path, _why, _fatal in _unread(snap, paths, _languages())}
-
-
-def _unread(snap: Snapshot, paths: list[str], languages: dict[str, LanguagePlugin]) -> list[tuple[str, str, bool]]:
+def _unread(index: Index, paths: list[str], languages: dict[str, LanguagePlugin]) -> list[tuple[str, str, bool]]:
     """(path, why, fatal) for each source file of *paths* present in *snap* that its graph did not parse."""
+    snap = index.snap
     parsed, present = parsed_languages(snap), set(snap.files)
-    walked = {n.file_path for n in snap.graph.iter_nodes() if n.kind == NodeKind.FILE}
     out = []
     for path in paths:
         plugin = languages.get(PurePosixPath(path).suffix.lower())
         if plugin is None or path not in present:
             continue  # not source code, or not on this side
-        unread = _why(plugin, parsed) if plugin.id not in parsed or path not in walked else _file_unread(snap, path, plugin)
+        unread = _why(plugin, parsed) if plugin.id not in parsed or path not in index.walked else _file_unread(snap, path, plugin)
         if unread is not None:
             out.append((path, *unread))
     return out

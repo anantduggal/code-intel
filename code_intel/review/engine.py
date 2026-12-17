@@ -33,6 +33,7 @@ from code_intel.review.latency import together
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
 from code_intel.review.required_fields import check_required_fields
+from code_intel.review.resident import PreparedSide, index_for
 from code_intel.review.rulepacks import check_framework_rules
 from code_intel.review.snapshot import (
     WORKTREE,
@@ -152,8 +153,8 @@ def review(
 
 
 def review_snapshots(
-    bsnap: Snapshot,
-    hsnap: Snapshot,
+    bsnap: Snapshot | PreparedSide,
+    hsnap: Snapshot | PreparedSide,
     diff: Diff,
     *,
     checks=DEFAULT_CHECKS,
@@ -161,12 +162,15 @@ def review_snapshots(
     timings: dict[str, float] | None = None,
 ) -> Report:
     """Run the checks on two built snapshots and their diff (the engine without git: evaluations call this)."""
+    t = time.perf_counter()
+    bix, hix = index_for(bsnap, diff.base), index_for(hsnap, diff.head)
+    bsnap, hsnap = bix.snap, hix.snap
     report = report or Report(bsnap.ref, hsnap.ref, bsnap.sha, hsnap.sha)
     timings = timings if timings is not None else {}
     if not report.files:
         report.files = _files(diff)
-    t = time.perf_counter()
-    ctx = build_context(bsnap, hsnap, diff)
+    parsed = coverage(diff, bix, hix)
+    ctx = build_context(bix, hix, diff, parsed)
     report.context = ctx
     findings = _default_findings(ctx) if checks is DEFAULT_CHECKS and bsnap.repo is not None else run_checks(ctx, checks)
     report.findings = _merge(findings)
@@ -177,9 +181,8 @@ def review_snapshots(
     report.facts = changed_symbol_facts(ctx, report.changed, report.findings)
     timings["checks_s"] = round(time.perf_counter() - t, 3)
     report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
-    problems, notes = coverage(diff, bsnap, hsnap)
-    report.problems += problems
-    report.notes += notes
+    report.problems += parsed.problems
+    report.notes += parsed.notes
     if _has_non_python_code(report):
         report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
                             "indexed language")

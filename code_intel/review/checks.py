@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
-from code_intel.review.coverage import unread
+from code_intel.review.coverage import Coverage
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
 from code_intel.review.signatures import (
@@ -109,6 +109,8 @@ class Index:
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
+    walked: set[str] = field(default_factory=set)
+    _hub_min: int | None = None
     _calls_ast: dict[str, object] = field(default_factory=dict)
     _fan_in: dict[str, int] = field(default_factory=dict)
     _view: MemoryView | None = None
@@ -120,6 +122,8 @@ class Index:
         ix = cls(snap)
         for n in snap.graph.iter_nodes():
             ix.nodes[n.id] = n
+            if n.kind == NodeKind.FILE:
+                ix.walked.add(n.file_path)
             if n.kind in SYMBOL_KINDS:
                 ix.symbols[n.id] = n
                 ix.by_file[n.file_path].append(n)
@@ -213,8 +217,9 @@ class Index:
             from code_intel.advanced.graphview import MemoryView
             from code_intel.advanced.tests_for import Selector
 
-            if self._view is None or self._selector is None:
+            if self._view is None:
                 self._view = MemoryView(self.snap.graph)
+            if self._selector is None:
                 self._selector = Selector(self._view, read_text=self._read)
             targets = list(self._view.infos([sid]).values())
             self._selected[sid] = self._selector.select(targets) if targets else []
@@ -230,10 +235,10 @@ class Index:
 
     def hub_threshold(self) -> int:
         """The fan-in a hub of this repository has: the top decile of its own fan-in, and at least ``HUB_FLOOR``."""
-        fans = sorted(self.fan_in(s) for s in self.symbols if self.fan_in(s) > 0)
-        if not fans:
-            return HUB_FLOOR
-        return max(HUB_FLOOR, fans[min(len(fans) - 1, int(len(fans) * 0.9))])
+        if self._hub_min is None:
+            fans = sorted(fan for sid in self.symbols if (fan := self.fan_in(sid)) > 0)
+            self._hub_min = max(HUB_FLOOR, fans[int(len(fans) * 0.9)]) if fans else HUB_FLOOR
+        return self._hub_min
 
     def is_public(self, n: Node) -> bool:
         reason = str((n.metadata or {}).get("alive_reason") or "")
@@ -386,8 +391,19 @@ def _every_line(snap: Snapshot, path: str) -> set[int]:
     return set(range(1, len(snap.lines(path)) + 1))
 
 
-def build_context(base: Snapshot, head: Snapshot, diff: Diff) -> Context:
-    bix, hix = Index.of(base), Index.of(head)
+def _touched(index: Index, changed: dict[str, set[int]]) -> set[str]:
+    """Unchanged files cannot overlap any hunk. Avoid reading their decorator lines."""
+    return {
+        node.id
+        for path, lines in changed.items()
+        if lines
+        for node in index.by_file.get(path, [])
+        if _touches(node, lines, index.snap)
+    }
+
+
+def build_context(bix: Index, hix: Index, diff: Diff, parsed: Coverage) -> Context:
+    base, head = bix.snap, hix.snap
     removed_by_file: dict[str, set[int]] = {}
     added_by_file: dict[str, set[int]] = {}
     for fd in diff.files:
@@ -395,22 +411,14 @@ def build_context(base: Snapshot, head: Snapshot, diff: Diff) -> Context:
             removed_by_file[fd.old_path] = fd.removed_lines if fd.new_path else _every_line(base, fd.old_path)
         if fd.new_path:
             added_by_file[fd.new_path] = fd.added_lines if fd.old_path else _every_line(head, fd.new_path)
-    bids, hids = set(bix.symbols), set(hix.symbols)
-    # A changed file that is in the tree but not in one side's graph (the parser dropped it: a syntax error, or syntax
-    # newer than its grammar) says nothing about its symbols on that side; coverage reports the file instead.
-    unread_head = unread(head, [fd.new_path for fd in diff.files if fd.new_path])
-    unread_base = unread(base, [fd.old_path for fd in diff.files if fd.old_path])
+    # A parser failure hides symbols on one side. It cannot make them new, removed or modified.
     by_old, by_new = diff.by_old(), diff.by_new()
-    added = {sid for sid in hids - bids
-             if (by_new[p].old_path if (p := hix.symbols[sid].file_path) in by_new else p) not in unread_base}
-    removed = {sid for sid in bids - hids
-               if (by_old[p].new_path if (p := bix.symbols[sid].file_path) in by_old else p) not in unread_head}
-    modified: set[str] = set()
-    for sid in bids & hids:
-        hn, bn = hix.symbols[sid], bix.symbols[sid]
-        if (_touches(hn, added_by_file.get(hn.file_path, set()), head)
-                or _touches(bn, removed_by_file.get(bn.file_path, set()), base)):
-            modified.add(sid)
+    added = {sid for sid in hix.symbols.keys() - bix.symbols.keys()
+             if (by_new[p].old_path if (p := hix.symbols[sid].file_path) in by_new else p) not in parsed.unread_base}
+    removed = {sid for sid in bix.symbols.keys() - hix.symbols.keys()
+               if (by_old[p].new_path if (p := bix.symbols[sid].file_path) in by_old else p) not in parsed.unread_head}
+    touched = _touched(hix, added_by_file) | _touched(bix, removed_by_file)
+    modified = {sid for sid in touched if sid in bix.symbols and sid in hix.symbols}
     moved: dict[str, str] = {}
     for sid in removed:
         bn = bix.symbols[sid]
@@ -1196,6 +1204,17 @@ def _caller_evidence(ctx: Context, sid: str, quote: bool) -> list[Evidence]:
 # ---------------------------------------------------------------------------
 
 
+def _dead_candidates(ctx: Context) -> list[str]:
+    """An existing symbol can only fire this rule if the diff touched a former caller."""
+    targets = {
+        edge.target_id
+        for source in ctx.removed_ids | ctx.modified_ids
+        for edge in ctx.bix.outgoing.get(source, [])
+        if edge.type == EdgeType.CALLS and edge.target_id in ctx.hix.symbols
+    }
+    return sorted(ctx.added_ids | targets)
+
+
 def check_new_dead_code(ctx: Context) -> list[Finding]:
     ix, bix = ctx.hix, ctx.bix
     out: list[Finding] = []
@@ -1203,7 +1222,8 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
     dead_classes = {sid for sid in ctx.added_ids - renamed_or_moved if (c := ix.symbols.get(sid)) is not None
                     and c.kind == NodeKind.CLASS and (c.metadata or {}).get("dead_status") == "dead" and not ix.is_test(c)}
     members: dict[str, int] = defaultdict(int)
-    for sid, n in sorted(ix.symbols.items()):
+    for sid in _dead_candidates(ctx):
+        n = ix.symbols[sid]
         if ix.is_test(n) or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
             continue
         meta = n.metadata or {}
