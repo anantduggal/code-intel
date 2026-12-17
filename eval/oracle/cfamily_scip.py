@@ -33,7 +33,7 @@ import bisect
 import json
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -506,11 +506,24 @@ def _extends(truth: so.Truth, scoped, pairs: set[tuple[str, str]], in_language, 
 
 
 def _extends_edges(scoped, node2sym: dict[str, str]) -> set[tuple[str, str]]:
-    """The graph's EXTENDS edges between two symbols the index has, as symbol pairs."""
+    """What the graph's EXTENDS edges say derives from what, between symbols the index has, as symbol pairs. The
+    graph keeps direct bases; the index relates a class to every ancestor, so the edges are closed transitively."""
     from code_intel.constants import EdgeType
 
-    edges = (e for e in scoped.iter_edges() if e.type == EdgeType.EXTENDS)
-    return {(node2sym[e.source_id], node2sym[e.target_id]) for e in edges if e.source_id in node2sym and e.target_id in node2sym}
+    direct: dict[str, set[str]] = defaultdict(set)
+    for e in scoped.iter_edges():
+        if e.type == EdgeType.EXTENDS:
+            direct[e.source_id].add(e.target_id)
+    out = set()
+    for start in direct:
+        seen, stack = set(), list(direct[start])
+        while stack:
+            base = stack.pop()
+            if base not in seen:
+                seen.add(base)
+                stack.extend(direct.get(base, ()))
+        out |= {(node2sym[start], node2sym[b]) for b in seen if start in node2sym and b in node2sym}
+    return out
 
 
 def _named(pairs: set[tuple[str, str]], sym2node: dict[str, str]) -> list[tuple[str, str]]:
