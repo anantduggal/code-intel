@@ -261,18 +261,39 @@ def test_through_the_review_socket_the_relay_answers_as_the_review_process_does(
     assert not tools.socket.exists()  # the private folder is gone with the review
 
 
-def test_the_private_folder_goes_where_the_jail_says(change, tmp_path, monkeypatch):
+def test_the_private_folder_goes_where_the_jail_says(change, monkeypatch):
+    import shutil
+    import tempfile
+    from pathlib import Path
+
     repo, report = change
-    monkeypatch.setenv(gt.DIR_ENV, str(tmp_path))
+    try:  # short: pytest's own tmp_path can be too long for a socket path
+        jail = Path(tempfile.mkdtemp(prefix="gt", dir="/tmp"))
+    except PermissionError as exc:
+        pytest.skip(f"this machine does not allow writing /tmp: {exc}")
+    monkeypatch.setenv(gt.DIR_ENV, str(jail))
     tools = gt.GraphTools(report, repo.path)
     try:
-        tools.__enter__()
-    except PermissionError as exc:
-        pytest.skip(f"this machine does not allow binding a unix socket: {exc}")
-    try:
-        assert tools.socket.parent.parent == tmp_path and tools.socket.parent.name.startswith("ci-gt-")
+        try:
+            tools.__enter__()
+        except PermissionError as exc:
+            pytest.skip(f"this machine does not allow binding a unix socket: {exc}")
+        try:
+            assert tools.socket.parent.parent == jail and tools.socket.parent.name.startswith("ci-gt-")
+        finally:
+            tools.__exit__(None, None, None)
     finally:
-        tools.__exit__(None, None, None)
+        shutil.rmtree(jail, ignore_errors=True)
+
+
+def test_a_jail_folder_too_long_for_a_socket_is_refused_not_left(change, tmp_path, monkeypatch):
+    repo, report = change
+    deep = tmp_path / ("d" * 120)
+    deep.mkdir()
+    monkeypatch.setenv(gt.DIR_ENV, str(deep))
+    with pytest.raises(ValueError, match=gt.DIR_ENV):
+        gt.GraphTools(report, repo.path).__enter__()
+    assert list(deep.iterdir()) == []  # nothing left behind, and no folder made outside the jail's
 
 
 def test_a_relay_whose_review_has_gone_says_the_graph_is_unreachable(tmp_path):
