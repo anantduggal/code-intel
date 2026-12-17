@@ -1,7 +1,7 @@
 """Turn a search ranking into a reviewable change plan without reading a patch or executing tests."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
@@ -10,6 +10,7 @@ from code_intel.advanced.resolve import NodeInfo, node_infos
 from code_intel.advanced.tests_for import SelectedTest, is_test_case, is_test_file, run_commands, select_tests
 from code_intel.contextpack.callers import Call, direct_callers
 from code_intel.contextpack.history import Fix, past_fixes
+from code_intel.contextpack.suites import suite_hints
 from code_intel.db import KuzuAdapter
 from search.build import load_source_roots
 from search.engine import load_search_engine
@@ -118,7 +119,7 @@ def _adjacent_tests(roots: dict[str, Path], nodes: list[NodeInfo]) -> list[Selec
     return hits
 
 
-def _checks(hits: list[SelectedTest], roots: dict[str, Path]) -> tuple[list[Check], list[str]]:
+def _checks(hits: list[SelectedTest], roots: dict[str, Path], files: Iterable[str] = ()) -> tuple[list[Check], list[str]]:
     # One example per file gives distinct suites a turn. Runner commands interpolate paths and identifiers.
     distinct: dict[str, SelectedTest] = {}
     for hit in hits:
@@ -126,6 +127,9 @@ def _checks(hits: list[SelectedTest], roots: dict[str, Path]) -> tuple[list[Chec
         if len(distinct) == 10:
             break
     checks = [Check(h.node.file_path, h.node_id, h.reason, h.depth) for h in distinct.values()]
+    # Weak file matches fill spare slots only. A filename cannot tell us which runner to invoke.
+    hints = suite_hints(roots, files, set(distinct))
+    checks.extend(Check(path, path, reason, None) for path, reason in islice(hints, 10 - len(distinct)))
     safe = [h for h in distinct.values() if _safe_id(h)]
     if "frontend/" in roots:
         safe = [replace(hit, node=replace(hit.node, file_path=hit.node.file_path.removeprefix("frontend/"))) for hit in safe]
@@ -219,7 +223,7 @@ def make_plan(adapter: KuzuAdapter, index: Path, repo: Path, issue: str, limit: 
     targets = _targets(adapter, nodes, results)
     roots = load_source_roots(index, repo)
     hits = select_tests(adapter, nodes, max_depth=2, roots=roots)
-    checks, commands = _checks(hits or _adjacent_tests(roots, nodes), roots)
+    checks, commands = _checks(hits or _adjacent_tests(roots, nodes), roots, (node.file_path for node in nodes))
     return _with_context(issue, targets, checks, commands, roots, index, repo)
 
 

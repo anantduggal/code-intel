@@ -31,8 +31,11 @@ index lives alongside it.
 4. **Review tests.** A single [tests-for](tests-for.md) selection starts at all
    candidates and follows dependencies for two hops. Fixture and name heuristics
    can add other tests. The plan includes one example per file for up to ten
-   files. A sibling JS or TS test filename is a weak fallback. Review commands
-   and adapt the runner to the project. The plan executes no tests.
+   files. In JavaScript and TypeScript, remaining slots can suggest a matching
+   filename in a test directory. With no match in a single package, the plan
+   checks common test entry files for a test declaration. These suggestions
+   carry a reason and add no runner commands. Review commands and adapt the
+   runner to the project. The plan executes no tests.
 5. **Read the cited fixes.** Inspect the commit using `git show SHA`. The
    planner examines up to 40 recent non-merge commits touching the first three
    distinct candidate files in the leading checkout. It identifies fix subjects,
