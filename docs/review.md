@@ -324,7 +324,8 @@ per-class checklist it replaces; its body holds at most six checks. A trigger is
 - the graph rules that fired.
 
 It never names a repository, a file or a symbol. A symbol fires only where its own lines changed, so editing a method
-of a data model does not load the model's field checks.
+of a data model does not load the model's field checks. `added_any` and `removed_any` read the tags of the changed
+lines themselves, so an unrelated edit inside a function that already awaits does not load the async checks.
 
 | Tag | On a symbol that |
 |---|---|
@@ -341,9 +342,9 @@ Skills shipped:
 
 | Skill | Fires on | Replaces |
 |---|---|---|
-| `async-contract` | `async` added or removed; a new await; the `async-contract` rule | async |
+| `async-contract` | `async` added or removed; an added line that awaits; the `async-contract` rule | async |
 | `model-fields` | a data model's own lines (fields, defaults, bases, decorators); the `field-contract` rule | data-model fields |
-| `config-keys` | a changed config reader; a changed config file; the `config-key` rule | configuration |
+| `config-keys` | an added or removed line that reads config; a changed config file; the `config-key` rule | configuration |
 
 The router (`code_intel/review/router.py`) decides what loads. It picks a tier from the change's features:
 - **T0:** a docs-, tests- or generated-only change, or one with no changed line. One draw and no skills.

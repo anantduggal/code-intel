@@ -45,9 +45,7 @@ class Features:
     files: int
     lines: int  # changed lines, both sides
     only: str  # "docs", "tests" or "generated" when every changed file is one; "" otherwise
-    public: int  # public symbols changed or removed
-    hubs: int  # hub symbols changed
-    callers_outside: int  # callers outside the diff, summed over the changed symbols
+    reach: int  # changed symbols that are public or a hub AND called from outside the diff: one symbol, both signals
     errors: int  # graph findings at error severity
 
 
@@ -59,9 +57,7 @@ def features(report) -> Features:
         files=len(paths),
         lines=sum(len(v) for side in by_side for v in side.values()),
         only=_only(paths),
-        public=sum(1 for c in report.changed if c.public and c.change != "added"),
-        hubs=sum(1 for c in report.changed if c.hub),
-        callers_outside=sum(c.callers_outside_diff for c in report.changed),
+        reach=sum(1 for c in report.changed if (c.public or c.hub) and c.callers_outside_diff > 0 and c.change != "added"),
         errors=sum(1 for f in report.findings if f.source == "graph" and f.severity == "error"),
     )
 
@@ -83,11 +79,7 @@ def _file_kind(path: str) -> str:
 TIERS: tuple[tuple[str, str, Any], ...] = (
     ("T0", "only {only} files changed", lambda f: bool(f.only)),
     ("T0", "no line changed", lambda f: f.lines == 0),
-    (
-        "T2",
-        "{public} public and {hubs} hub symbol(s) changed, called {callers_outside} time(s) from outside the diff",
-        lambda f: (f.public + f.hubs) > 0 and f.callers_outside > 0,
-    ),
+    ("T2", "{reach} public or hub symbol(s) changed and called from outside the diff", lambda f: f.reach > 0),
     ("T2", "{errors} graph finding(s) at error severity", lambda f: f.errors > 0),
     ("T1", "a code change", lambda _f: True),
 )

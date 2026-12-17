@@ -140,7 +140,7 @@ def test_every_shipped_skill_is_well_formed_and_names_only_known_tags():
     shipped = catalog()
     assert set(shipped) == {"async-contract", "model-fields", "config-keys"}
     for s in shipped.values():
-        used = {v for t in s.triggers for k in ("tags_any", "tags_all", "flip") for v in t.get(k, [])}
+        used = {v for t in s.triggers for k in ("tags_any", "tags_all", "flip", "added_any", "removed_any") for v in t.get(k, [])}
         assert used <= TAGS
         assert s.body().startswith("- ") and len(s.body()) <= skills.MAX_BODY
 
@@ -302,3 +302,30 @@ def test_one_fact_is_cited_once_in_a_run_however_many_skills_read_it(svc):
     target = "svc/orders.py:fetch:Function"
     assert views.fresh("callers", target) and views.fresh("callers", target) == []
     assert views.get("callers", target)  # the memo still answers; only the repeat citation is left out
+
+
+# -- line predicates read what the change itself wrote, not what was already there ------------------------------------
+
+
+def _loop(git_repo, before: str, after: str) -> dict[str, list[str]]:
+    repo = git_repo("loop")
+    repo.write("loop/__init__.py", "")
+    repo.write("loop/jobs.py", before)
+    repo.commit("base")
+    repo.write("loop/jobs.py", after)
+    repo.commit("head")
+    return _fired(Change(tag_change(review(repo.path, "HEAD~1..HEAD").context), []))
+
+
+def test_an_unrelated_edit_in_a_function_that_already_awaits_loads_no_async_skill(git_repo):
+    body = "async def run(client):\n    data = await client.get()\n    return data{}\n"
+    assert _loop(git_repo, body.format(""), body.format(" or {}")) == {}
+
+
+def test_a_new_await_in_an_async_function_loads_the_async_skill(git_repo):
+    before = "async def run(client):\n    data = client.cached()\n    return data\n"
+    assert _loop(git_repo, before, before.replace("client.cached()", "await client.get()")) == {"async-contract": ["run"]}
+
+
+def test_removing_only_a_field_of_a_data_model_loads_the_fields_skill(svc):
+    assert _fired(_change(svc, "svc/orders.py", "    id: int\n    total: float\n", "    id: int\n")) == {"model-fields": ["Order"]}

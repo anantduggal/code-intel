@@ -3,7 +3,7 @@ name: async-contract
 description: A function became or stopped being async, or awaits something new; check its callers and blocking work on the loop.
 triggers:
   - {flip: [async]}
-  - {tags_any: [awaits], lines: added}
+  - {added_any: [awaits]}
   - {fact: async-contract}
 views: [callers, contract]
 replaces: async  # the per-class checklist (#8) this skill supersedes in a routed review

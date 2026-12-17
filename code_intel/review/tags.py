@@ -94,6 +94,8 @@ class Tagged:
     base: frozenset[str]
     head: frozenset[str]
     lines: frozenset[str]  # subset of {"added", "removed"}
+    added: frozenset[str] = frozenset()  # tags its own ADDED lines show (awaits, raises, config-reader, ...)
+    removed: frozenset[str] = frozenset()  # tags its own REMOVED lines show
 
     @property
     def tags(self) -> frozenset[str]:
@@ -116,23 +118,38 @@ def tag_change(ctx) -> list[Tagged]:
 
 
 def _tagged(ctx, base_id: str | None, head_id: str | None, base: Tagger, head: Tagger) -> Tagged:
-    sides = {"removed": (ctx.bix, base_id, ctx.removed_by_file), "added": (ctx.hix, head_id, ctx.added_by_file)}
-    lines = frozenset(side for side, (ix, sid, by_file) in sides.items() if sid and _own_touched(ix, sid, by_file))
+    removed = _own_changed(ctx.bix, base_id, ctx.removed_by_file)
+    added = _own_changed(ctx.hix, head_id, ctx.added_by_file)
+    lines = frozenset(side for side, own in (("removed", removed), ("added", added)) if own)
     node = ctx.hix.symbols[head_id] if head_id else ctx.bix.symbols[base_id]
     return Tagged(
-        base_id, head_id, node.file_path, base.of(base_id) if base_id else frozenset(), head.of(head_id) if head_id else frozenset(), lines
+        base_id,
+        head_id,
+        node.file_path,
+        base.of(base_id) if base_id else frozenset(),
+        head.of(head_id) if head_id else frozenset(),
+        lines,
+        _shown(ctx.head, node.file_path if head_id else "", added),
+        _shown(ctx.base, ctx.bix.symbols[base_id].file_path if base_id else "", removed),
     )
 
 
-def _own_touched(ix, sid: str, by_file: dict[str, set[int]]) -> bool:
-    n = ix.symbols.get(sid)
+def _shown(snap, path: str, lines: list[int]) -> frozenset[str]:
+    """The line tags (_BODY) that *lines* of *path* show: what the change itself wrote or deleted, not what was there."""
+    text = "\n".join(snap.line(path, n) or "" for n in lines)
+    return frozenset(tag for tag, rx in _BODY.items() if rx.search(text)) if text.strip() else frozenset()
+
+
+def _own_changed(ix, sid: str | None, by_file: dict[str, set[int]]) -> list[int]:
+    """The changed lines inside *sid*'s own lines (not inside a nested symbol), sorted; none for no symbol."""
+    n = ix.symbols.get(sid) if sid else None
     if n is None or not n.start_line:
-        return False
+        return []
     changed = by_file.get(n.file_path, set())
     inner = [c for c in ix.by_file.get(n.file_path, []) if c.id != sid and c.kind in _SYMBOLS and _within(c, n)]
     own = set(range(n.start_line, (n.end_line or n.start_line) + 1))
     own -= {line for c in inner for line in range(c.start_line, (c.end_line or c.start_line) + 1)}
-    return bool(own & changed)
+    return sorted(own & changed)
 
 
 def _within(inner, outer) -> bool:

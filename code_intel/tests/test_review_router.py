@@ -91,11 +91,11 @@ def test_a_dollar_budget_without_a_price_is_recorded_as_not_enforced(svc):
 @pytest.mark.parametrize(
     ("features", "tier"),
     [
-        (Features(1, 4, "", public=1, hubs=0, callers_outside=3, errors=0), "T2"),  # public reach outside the diff
-        (Features(1, 4, "", public=1, hubs=0, callers_outside=0, errors=0), "T1"),  # public, but nothing outside calls it
-        (Features(1, 4, "", public=0, hubs=0, callers_outside=0, errors=1), "T2"),  # a graph finding at error severity
-        (Features(2, 9, "tests", public=0, hubs=0, callers_outside=0, errors=0), "T0"),
-        (Features(0, 0, "", public=0, hubs=0, callers_outside=0, errors=0), "T0"),
+        (Features(1, 4, "", reach=1, errors=0), "T2"),  # a public or hub symbol that code outside the diff calls
+        (Features(1, 4, "", reach=0, errors=0), "T1"),  # public somewhere, called from outside elsewhere: not one symbol
+        (Features(1, 4, "", reach=0, errors=1), "T2"),  # a graph finding at error severity
+        (Features(2, 9, "tests", reach=0, errors=0), "T0"),
+        (Features(0, 0, "", reach=0, errors=0), "T0"),
     ],
 )
 def test_the_tier_comes_from_the_change_features_alone(features: Features, tier: str):
