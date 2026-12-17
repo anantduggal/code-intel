@@ -37,6 +37,7 @@ RULES: dict[str, str] = {
     "repo-rule-unmet": "the repository's own contributor rules (base side) ask for tests, a changelog entry or "
                        "versionadded / versionchanged, and the change does not do it (--rules)",
     "description-why": "lines this change removes were added for a stated reason the description does not address",
+    "readds-fixed-code": "lines this change adds were taken out by an earlier code fix, so its bug can come back",
 }
 
 
