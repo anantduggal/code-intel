@@ -96,6 +96,15 @@ def _by_rule(report, rule: str):
     return [f for f in report.findings if f.rule == rule]
 
 
+def test_a_file_added_or_deleted_whole_is_changed_on_each_of_its_lines(shop):
+    shop.write("shop/vendored.py", "def a():\n    return 1\n\n\ndef b():\n    return a()\n")
+    shop.remove("shop/orders.py")
+    shop.commit("vendor a module, drop orders")
+    ctx = review(shop.path, "HEAD~1..HEAD").context
+    assert ctx.added_by_file["shop/vendored.py"] == set(range(1, 7))
+    assert ctx.removed_by_file["shop/orders.py"] == set(range(1, len(ORDERS.splitlines()) + 1))
+
+
 # ── graph checks ──────────────────────────────────────────────────────────────
 
 
