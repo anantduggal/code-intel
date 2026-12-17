@@ -712,58 +712,79 @@ class CallTracer:
         return segs, qualified
 
     def path_value(self, fn, src: bytes, frame: Frame):
+        """The item a path in value position names (`T::method`, `module::f`, `<T as Trait>::m`), or None."""
         segs, qualified = self.segments(fn, src)
         if not segs or "" in segs[1:]:
             return None
-        last = segs[-1]
         if qualified is not None:  # <T as Trait>::m(..)
-            q = next((c for c in qualified.named_children), None)
-            if q is None:
-                return None
-            if q.type == "qualified_type":
-                ty_node, tr_node = q.child_by_field_name("type"), q.child_by_field_name("alias")
-                ty = self.ty_text(_t(ty_node, src), frame.scope) if ty_node is not None else None
-                trait = self.ty_text(_t(tr_node, src), frame.scope) if tr_node is not None else None
-                trait_name = _t(tr_node, src).split("<", 1)[0].rsplit("::", 1)[-1] if tr_node is not None else None
-            else:
-                ty, trait, trait_name = self.ty_text(_t(q, src), frame.scope), None, None
-            prefix = [s for s in segs[:-1] if s]
-            if prefix or ty is None:
-                return None
-            if ty.kind == "item" and ty.item.kind != "trait":
-                for cand in ty.item.members.get(last, []):
-                    if cand.trait == trait_name and cand.kind in _CALLABLE:
-                        return cand
-            if trait is not None and trait.kind == "item" and trait.item.kind == "trait":
-                return self.trait_member(trait.item, last)
-            found = self.find_method(ty, last)
-            return found[0] if found else None
+            return self._qualified_value(qualified, segs, src, frame)
         first = segs[0]
         if first == "Self" or first in frame.scope.generics or first in frame.locals:
-            ty = self.ty_path(segs[:-1], frame.scope)
-            found = self.find_method(ty, last) if ty is not None else None
-            return found[0] if found else None
+            return self._method_of_path(segs, frame)
         if first not in ("crate", "self", "super", "$crate", ""):
-            t = self.via_uses(first, frame, "type")
-            if t is not None:
-                rest = tuple(segs[1:])
-                cur = t
-                for i, seg in enumerate(rest):
-                    cur = self.res.member(cur, seg, set(), ns="value" if i == len(rest) - 1 else "type")
-                    if cur is None:
-                        break
-                if cur is not None:
-                    return cur[1] if cur[0] == "item" else None
+            cur = self._walk_use(first, segs, frame)
+            if cur is not None:
+                return cur[1] if cur[0] == "item" else None
+        return self._resolved_value(segs, frame)
+
+    def _qualified_value(self, qualified, segs, src: bytes, frame: Frame):
+        """`<T as Trait>::m`: T's `m` from its `impl Trait`, else the trait's `m`, else any `m` of T; `<T>::m`: T's."""
+        q = next((c for c in qualified.named_children), None)
+        if q is None:
+            return None
+        ty, trait, trait_name = self._qualified_parts(q, src, frame)
+        if any(segs[:-1]) or ty is None:
+            return None
+        member = _impl_member(ty, trait_name, segs[-1])
+        if member is not None:
+            return member
+        trait_item = _trait_item(trait)
+        if trait_item is not None:
+            return self.trait_member(trait_item, segs[-1])
+        found = self.find_method(ty, segs[-1])
+        return found[0] if found else None
+
+    def _qualified_parts(self, q, src: bytes, frame: Frame) -> tuple[Ty | None, Ty | None, str | None]:
+        """`<T as Trait>`: T's type, Trait's, and Trait's last name; `<T>`: T's type only."""
+        if q.type != "qualified_type":
+            return self.ty_text(_t(q, src), frame.scope), None, None
+        ty_node, tr_node = q.child_by_field_name("type"), q.child_by_field_name("alias")
+        ty = self.ty_text(_t(ty_node, src), frame.scope) if ty_node is not None else None
+        if tr_node is None:
+            return ty, None, None
+        return ty, self.ty_text(_t(tr_node, src), frame.scope), _t(tr_node, src).split("<", 1)[0].rsplit("::", 1)[-1]
+
+    def _method_of_path(self, segs, frame: Frame):
+        """The method a path's last segment names on the type its other segments name."""
+        ty = self.ty_path(segs[:-1], frame.scope)
+        found = self.find_method(ty, segs[-1]) if ty is not None else None
+        return found[0] if found else None
+
+    def _walk_use(self, first: str, segs, frame: Frame):
+        """What a path reaches from a `use` that brings its first segment in, walked member by member; None when the
+        use or the walk does not reach it."""
+        t = self.via_uses(first, frame, "type")
+        if t is None:
+            return None
+        rest = tuple(segs[1:])
+        cur = t
+        for i, seg in enumerate(rest):
+            cur = self.res.member(cur, seg, set(), ns="value" if i == len(rest) - 1 else "type")
+            if cur is None:
+                break
+        return cur
+
+    def _resolved_value(self, segs, frame: Frame):
+        """A path through the resolver: a workspace item, an extension trait's method on an external type, or a method
+        of a type the resolver cannot walk."""
         t = self.res.resolve(frame.module, tuple(segs), ns="value")
         if t is not None and t[0] == "external" and len(segs) >= 2:  # io::Error::error_message (extension trait)
-            cands = getattr(self.st, "ext_impls", {}).get(segs[-2], {}).get(last)
+            cands = getattr(self.st, "ext_impls", {}).get(segs[-2], {}).get(segs[-1])
             return cands[0] if cands else None
         if t is not None:
             return t[1] if t[0] == "item" else None
         if len(segs) >= 2:  # a type alias, a primitive (`i32::from`), or a type the resolver cannot walk
-            ty = self.ty_path(segs[:-1], frame.scope)
-            found = self.find_method(ty, last) if ty is not None else None
-            return found[0] if found else None
+            return self._method_of_path(segs, frame)
         return None
 
     def resolve_macro(self, text: str, frame: Frame):
@@ -1729,6 +1750,22 @@ class CallTracer:
                 return recv
             return None
         return self.std_ret(recv, name)
+
+
+def _trait_item(ty: Ty | None):
+    """The workspace trait a type names, or None."""
+    if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.kind == "trait":
+        return ty.item
+    return None
+
+
+def _impl_member(ty: Ty, trait_name: str | None, name: str):
+    """`<T as Trait>::m`: T's own `m` from its `impl Trait for T`, or None."""
+    if ty.kind == "item" and ty.item is not None and ty.item.kind != "trait":
+        for cand in ty.item.members.get(name, []):
+            if cand.trait == trait_name and cand.kind in _CALLABLE:
+                return cand
+    return None
 
 
 def _bounding_traits(st: Ty) -> tuple | None:
