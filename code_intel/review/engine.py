@@ -22,6 +22,7 @@ from code_intel.review.checks import (
 from code_intel.review.config_keys import check_config_keys
 from code_intel.review.contract_changes import check_contracts
 from code_intel.review.coverage import coverage, empty_range
+from code_intel.review.exception_flow import check_exception_flow
 from code_intel.review.facts import changed_symbol_facts
 from code_intel.review.fields import check_field_contracts
 from code_intel.review.fix_history import check_readds_fixed_code
@@ -36,11 +37,16 @@ from code_intel.review.snapshot import (
 )
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
-# The graph checks, then the contract changes checked at their callers (cross-file), the field contracts (graph plus
-# source), then the ones that read the repository's history (they need a git repository behind the snapshots), then
-# the configuration keys the change reads (they read the head tree's config files and docs, not the graph)
-DEFAULT_CHECKS = (*ALL_CHECKS, check_contracts, check_field_contracts, check_undoes_recent_fix, check_readds_fixed_code,
-                  check_config_keys)
+DEFAULT_CHECKS = (
+    *ALL_CHECKS,
+    check_contracts,
+    check_field_contracts,
+    check_exception_flow,
+    # Both history checks require git repositories behind the snapshots.
+    check_undoes_recent_fix,
+    check_readds_fixed_code,
+    check_config_keys,  # Also reads config files and documentation in the head tree.
+)
 
 
 def parse_range(repo: Path, spec: str | None) -> tuple[str, str]:

@@ -40,6 +40,7 @@ RULES: dict[str, str] = {
     "readds-fixed-code": "lines this change adds were taken out by an earlier code fix, so its bug can come back",
     "async-contract": "a caller still uses the previous await contract",
     "blocking-in-async": "a new synchronous operation can block the event loop",
+    "swallowed-exception": "a new call can raise an exception that a broad handler silently consumes",
 }
 
 
