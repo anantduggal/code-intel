@@ -78,8 +78,13 @@ class Issue:
     why: str = ""  # why this severity
     confidence: int | None = None  # the model's own 0-10 (None: a graph finding); it orders issues, never sets severity
 
+    input_claim: object = field(default=None, repr=False, compare=False)
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        row = asdict(self)
+        if self.input_claim is None:
+            row.pop("input_claim")
+        return row
 
 
 @dataclass
@@ -296,6 +301,7 @@ def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], l
             str(raw.get("fix", "")),
             str(raw.get("symbol", "")),
             confidence=confidence_of(raw),
+            input_claim=raw.get("input_claim"),
         )
         issue = facts.grade(issue, verdict["reason"])
         if raw.get("new") is False and issue.severity != "blocker":  # the reviewer says the base already had it

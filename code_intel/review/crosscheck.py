@@ -16,8 +16,9 @@ dismiss findings misses confirmed bugs). What each answer does:
   without such a quote is unsure: missing context is not a refutation.
 - minor: a major issue becomes minor. The checker can lower a severity, never raise one; a proved blocker stays.
 - new = no: the issue moves to BUGS ALREADY THERE. A real defect no one caught is a win, not noise.
-- reachable = no, about a function that is not public and not an entry point, whose every call site the graph knows
-  and listed: kept, marked UNREACHABLE INPUT with those call sites as evidence, minor, ranked last.
+- All known calls exclude the claimed input, or the checker quotes a listed argument to support a negative
+  reachability verdict. Only complete, private caller sets qualify. Keep the issue as UNREACHABLE INPUT, minor,
+  ranked last with the caller lines. A static proof still applies when the checker is off.
 - unsure, or no verdict: kept, marked UNVERIFIED, and counted.
 A check that cannot run at all keeps every issue, marked unverified, and the answer says so first. Evidence removes a
 candidate only earlier: grounding (stage 3) drops what the graph contradicts.
@@ -36,6 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from code_intel.review.preconditions import CallerView, caller_context
+from code_intel.review.python_sites import Sources
 from code_intel.review.snapshot import WORKTREE, git
 
 if TYPE_CHECKING:
@@ -109,23 +112,37 @@ def crosscheck(repo: Path, report: Report, issues: list[Issue], complete: Callab
     """Ask the other family about every candidate, and sort each by its answer (the module): nothing is removed."""
     if not issues:
         return Checked(by=model)
-    verdicts, error = verdicts_for(repo, report, issues, complete, model, diff)
-    if error:
-        return Checked(kept=list(issues), unverified=len(issues), error=error)
-    out, later = Checked(by=model), []
-    for issue, verdict in zip(issues, verdicts, strict=True):
-        _sort(out, later, issue, verdict, model, report)
+    views = _batch_sites(report, issues)
+    verdicts, error = verdicts_for(repo, report, issues, complete, model, diff, views)
+    out, later = Checked(by="" if error else model, error=error), []
+    for issue, verdict, view in zip(issues, verdicts, views, strict=True):
+        _sort(out, later, issue, verdict, model, view)
+    out.kept += later
+    return out
+
+
+def unchecked(report: Report, issues: list[Issue], why: str) -> Checked:
+    """A disabled or unavailable checker does not disable deterministic input proofs."""
+    out, later = Checked(error=why), []
+    for issue, view in zip(issues, _batch_sites(report, issues, structured_only=True), strict=True):
+        _sort(out, later, issue, None, "", view)
     out.kept += later
     return out
 
 
 def verdicts_for(
-    repo: Path, report: Report, issues: list[Issue], complete: Callable[[str, str], str], model: str, diff: str
+    repo: Path,
+    report: Report,
+    issues: list[Issue],
+    complete: Callable[[str, str], str],
+    model: str,
+    diff: str,
+    views: list[CallerView | None] | None = None,
 ) -> tuple[list[Verdict | None], str]:
-    """The checker's :class:`Verdict` for each issue, in order (None: no verdict for it), from one batched call, and
-    the error when the call failed (then every verdict is None). A no counts only with its proof quoted from the code
-    that candidate was shown; a no without one is unsure: missing context is not a refutation."""
-    blocks = [_candidate(n, i, repo, report) for n, i in enumerate(issues, 1)]
+    """Check a batch. A rejection needs a quote from the candidate's block or the diff."""
+    if views is None:
+        views = _batch_sites(report, issues)
+    blocks = [_candidate(n, i, repo, report, view) for n, (i, view) in enumerate(zip(issues, views, strict=True), 1)]
     prompt = QUESTION.format(diff=diff[:MAX_DIFF], context=_context(report), candidates="\n\n".join(blocks))
     try:
         got = _verdicts(complete(prompt, model))
@@ -171,17 +188,26 @@ def recheck(
     rows = result["kept"]
     plan = {family: checker_for(family) for family in dict.fromkeys(map(family_of, rows))}
     checks: dict[int, dict[str, str]] = {}
+    candidates = {id(r): _as_issue(r, repo) for r in rows}
+    views = dict(zip(candidates, _batch_sites(report, list(candidates.values())), strict=True))
     for picked in {p[1]: p for p in plan.values() if p is not None}.values():  # one batch per checking model
         complete, model = picked
         group = [r for r in rows if (plan[family_of(r)] or ("", ""))[1] == model]
-        verdicts, error = verdicts_for(repo, report, [_as_issue(r, repo) for r in group], complete, model, diff)
+        verdicts, error = verdicts_for(
+            repo, report, [candidates[id(r)] for r in group], complete, model, diff, [views[id(r)] for r in group]
+        )
         for r, v in zip(group, verdicts, strict=True):
             checks[id(r)] = _check_of(v, model, error)
     for r in rows:
         c = r["check"] = checks.get(id(r), _check_of(None, "", "no checker"))
         r["disputed"] = c["verdict"] == "no"
         r["pre_existing"] = c["new"] == "no" and not r["disputed"]
-        r["unreachable"] = c["reachable"] == "no" and _closed(report, _as_issue(r, repo))
+        view = views[id(r)]
+        reason = _excluded(view, c["reachable"], c["proof"])
+        r["unreachable"] = bool(reason) and not r["pre_existing"] and r.get("severity") != "blocker"
+        r.pop("input_evidence", None)
+        if r["unreachable"] and view:
+            r["input_evidence"] = {"reason": reason, "lines": view.lines}
     kept = sorted(rows, key=lambda r: r["disputed"] or r["unreachable"])  # stable: the reviewer's order within each
     counts = result["counts"] | {
         "grounded": len(rows),
@@ -216,10 +242,10 @@ def _as_issue(raw: dict[str, Any], repo: Path) -> Issue:
 
     c = claim_of(raw, repo)
     cites = [Cite("cited", "", c.path, c.line, "", f"[{fact}]") for fact in _FACT_ID.findall(c.text)]
-    return Issue("minor", c.path, c.line, c.text, cites, "", c.symbol)
+    return Issue("minor", c.path, c.line, c.text, cites, "", c.symbol, input_claim=raw.get("input_claim"))
 
 
-def _sort(out: Checked, later: list[Issue], issue: Issue, v: Verdict | None, model: str, report: Report) -> None:
+def _sort(out: Checked, later: list[Issue], issue: Issue, v: Verdict | None, model: str, view: CallerView | None) -> None:
     """Mark *issue* by the checker's answer and put it where it belongs (the module docstring): never removed."""
     real = v.real if v else ""
     if real == "yes":
@@ -229,19 +255,21 @@ def _sort(out: Checked, later: list[Issue], issue: Issue, v: Verdict | None, mod
         issue.why += f"; DISPUTED by {model}: {v.proof if v else ''}"
     else:
         out.unverified += 1
-        issue.why += f"; UNVERIFIED: {model} gave no verdict"
-    if v is None:
-        out.kept.append(issue)
-        return
-    if v.severity == "minor" and issue.severity == "major":
+        if model:
+            issue.why += f"; UNVERIFIED: {model} gave no verdict"
+    if v and v.severity == "minor" and issue.severity == "major":
         issue.severity, issue.why = "minor", issue.why + f"; minor, by {model}"
-    if real != "no" and v.new == "no" and issue.severity != "blocker":
+    reason = _excluded(view, v.reachable if v else "", v.proof if v else "")
+    if v and real != "no" and v.new == "no" and issue.severity != "blocker":
         issue.severity, issue.why = "pre-existing", issue.why + f"; {model}: the base already had it"
         out.pre_existing.append(issue)
-    elif v.reachable == "no" and _closed(report, issue):
+    elif reason and view and issue.severity != "blocker":
+        from code_intel.review.issues import Cite
+
+        issue.evidence.extend(Cite("caller", text, path, line, fact=reason) for path, line, text in view.lines)
         out.unreachable += 1
         issue.severity = "minor" if issue.severity == "major" else issue.severity
-        issue.why += f"; UNREACHABLE INPUT: {model} found that no listed call site passes it (every call site is listed)"
+        issue.why += f"; UNREACHABLE INPUT: {reason}"
         later.append(issue)
     else:
         (later if real == "no" else out.kept).append(issue)
@@ -261,7 +289,7 @@ def _context(report: Report) -> str:
     return f"\n## What the reviewer was shown: code-intel's facts about the change\n{facts}\n" if facts else ""
 
 
-def _candidate(n: int, issue: Issue, repo: Path, report: Report) -> str:
+def _candidate(n: int, issue: Issue, repo: Path, report: Report, view: CallerView | None) -> str:
     from code_intel.review.facts import cited_code
 
     ids = [m.group(1) for c in issue.evidence if (m := re.match(r"\[([^\]]+)\]", c.fact))]
@@ -273,7 +301,7 @@ def _candidate(n: int, issue: Issue, repo: Path, report: Report) -> str:
         f"### candidate {n}: {issue.path}:{issue.line}\nclaim: {issue.what}\n"
         + (f"evidence: {evidence}\n" if evidence else "")
         + (f"code the cited facts point at:\n{cited}\n" if cited else "")
-        + _sites(report, issue)
+        + (view.prompt() if view else "")
         + f"base:\n```\n{base or '(not in the base)'}\n```\nhead:\n```\n{head or '(not in the head)'}\n```"
     )
 
@@ -294,31 +322,31 @@ def _function_of(report: Report, issue: Issue) -> Node | None:
     return next((n for n in funcs if n.name == name), None)
 
 
-def _sites(report: Report, issue: Issue) -> str:
-    """Every call site of the candidate's function the graph knows, with its calling line (the caller-precondition
-    evidence), or what the graph cannot say."""
+def _batch_sites(report: Report, issues: list[Issue], *, structured_only: bool = False) -> list[CallerView | None]:
+    """Share parsed files within one review, never across snapshots."""
+    if report.context is None:
+        return [None] * len(issues)
+    sources = Sources(report.context.head)
+    return [_sites(report, issue, sources) if issue.input_claim or not structured_only else None for issue in issues]
+
+
+def _sites(report: Report, issue: Issue, sources: Sources | None = None) -> CallerView | None:
+    """Use exactly the same source lines for the prompt, reachability decision and citations."""
     fn = _function_of(report, issue)
     if fn is None or report.context is None:
+        return None
+    return caller_context(report.context, fn, issue.input_claim, MAX_SITES, 160, sources or Sources(report.context.head))
+
+
+def _excluded(view: CallerView | None, reachable: str, proof: str) -> str:
+    if not view or not view.closed:
         return ""
-    ix, head = report.context.hix, report.context.head
-    calls = [(ix.file_of(e.source_id), (e.metadata or {}).get("call_line")) for e in ix.callers(fn.id)]
-    if not calls:
-        return f"call sites of `{fn.name}`: none in the graph (it may be called from outside the repository)\n"
-    shown = [f"  {path}:{line}: {head.line(path, line).strip()[:160]}" for path, line in calls[:MAX_SITES]]
-    more = f"  ... and {len(calls) - MAX_SITES} more\n" if len(calls) > MAX_SITES else ""
-    return f"call sites of `{fn.name}` (every one the graph knows):\n" + "\n".join(shown) + "\n" + more
-
-
-def _closed(report: Report, issue: Issue) -> bool:
-    """The graph knows every way into the candidate's function: it has callers, all listed to the checker, and it is
-    neither public API nor an entry point a framework calls. Only then is "no listed call site passes it" evidence."""
-    fn = _function_of(report, issue)
-    if fn is None or report.context is None:
-        return False
-    from code_intel.review.checks import entry_point
-
-    ix = report.context.hix
-    return 0 < len(ix.callers(fn.id)) <= MAX_SITES and not ix.is_public(fn) and not entry_point(ix, fn.id)
+    if view.reason:
+        return view.reason
+    # Never let a quoted line override an inconclusive structured argument check.
+    if not view.structured and reachable == "no" and any(_shown(proof, code, "") for _, _, code in view.lines):
+        return "the checker found that no listed caller passes the input"
+    return ""
 
 
 def _excerpt(repo: Path, sha: str, path: str, line: int | None) -> str:

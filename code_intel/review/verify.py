@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.review.checks import REF_EDGES, Context, Index, is_test_path, qual_of, span
+from code_intel.review.model import SCHEMA as REVIEW_SCHEMA
 from code_intel.review.model import Report
 from code_intel.review.reach import CALLEE_HOPS, CALLER_HOPS, changed_symbols, walk
 
@@ -41,7 +42,7 @@ _LISTS = ("findings", "comments", "issues", "results")
 _KEYS = {
     "path": ("path", "file", "filename", "file_path"),
     "line": ("line", "start_line", "line_start", "startLine", "original_line"),
-    "text": ("title", "summary", "claim", "message", "body", "description", "comment"),
+    "text": ("title", "summary", "claim", "message", "body", "description", "comment", "what"),
     "symbol": ("symbol", "function"),
 }
 _TICKED = re.compile(r"`([^`\n]{1,120})`")
@@ -67,10 +68,14 @@ class Claim:
 
 
 def load_findings(text: str) -> list[dict[str, Any]]:
-    """The findings in a reviewer's JSON output: a list, or the first list under one of ``_LISTS``."""
+    """Read the review's issues when present. Other reviewers retain their usual list precedence."""
     data = json.loads(text)
     if isinstance(data, dict):
-        data = next((data[k] for k in _LISTS if isinstance(data.get(k), list)), [])
+        issues = data.get("issues")
+        if data.get("schema") == REVIEW_SCHEMA and isinstance(issues, list) and issues:
+            data = issues
+        else:
+            data = next((data[k] for k in _LISTS if isinstance(data.get(k), list)), [])
     return [f for f in data if isinstance(f, dict)] if isinstance(data, list) else []
 
 
