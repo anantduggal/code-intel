@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.advanced.resolve import edge_line
 from code_intel.cli_graph.queries import node_info
+from code_intel.freshness.revisions import graph_dir
 from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, names_itself, receiver, search, use_shape, view_of
 from pipeline.dead_code import is_test_path
 from pipeline.fingerprint import BuildManifest
@@ -52,9 +53,10 @@ class Mounts:
 
     @classmethod
     def of(cls, db: Path, root: Path) -> Mounts:
-        """The mounts the build manifest next to ``db`` records; none when there is no manifest or no frontend under
-        ``root`` (a sibling frontend is not searched)."""
-        manifest = BuildManifest.load(db.parent)
+        """The mounts the build manifest of ``db``'s graph records; none when there is no manifest or no frontend under
+        ``root`` (a sibling frontend is not searched). The manifest sits in the published revision's folder, not next
+        to ``db``, so it is read through `graph_dir`."""
+        manifest = BuildManifest.load(graph_dir(db))
         if manifest is None or not manifest.frontend_root:
             return cls()
         try:
