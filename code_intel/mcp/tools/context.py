@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ _COL_REPO = 15
 _COL_METADATA = 16
 
 _TOP_N = 10
+_SECTION_TAGS = frozenset({"callers", "callees", "processes", "community", "heritage", "types", "skills"})  # what "all" expands
 _COMMUNITY_PEERS = 5
 
 
@@ -68,7 +70,6 @@ def format_context(
         Structured markdown with identity, callers, callees, processes,
         community, heritage, and types sections.
     """
-    # Q1: find_node (kept as-is)
     row = adapter.find_node(symbol_id)
     if row is None:
         return (
@@ -79,35 +80,12 @@ def format_context(
         )
 
     t0 = time.monotonic()
-
-    # Determine expansion mode
     expand_all = include is not None and "all" in include
-    expand = set(include or [])
+    tags = set(include or ())
+    expanded = _SECTION_TAGS if expand_all else tags
 
-    parts: list[str] = []
-
-    # -- Staleness header --
-    if staleness_header:
-        parts.append(staleness_header)
-
-    # -- Identity section (always full) --
-    name = row[_COL_NAME]
-    kind = row[_COL_KIND]
-    file_path = row[_COL_FILE_PATH]
-    start_line = row[_COL_START_LINE]
-    docstring = row[_COL_DOCSTRING]
-    parameters = row[_COL_PARAMETERS]
-
-    parts.append(f"# {name}\n")
-    loc = f"{file_path}:{start_line}" if start_line is not None else file_path
-    parts.append(f"**Kind:** {kind} | **File:** {loc}")
-    if parameters:
-        parts.append(f"**Signature:** {parameters}")
-    if docstring:
-        if len(docstring) > _DOCSTRING_CHARS:
-            docstring = docstring[:_DOCSTRING_CHARS].rstrip() + f" ... (+{len(docstring) - _DOCSTRING_CHARS} chars)"
-        parts.append(f"**Docstring:**\n```\n{docstring}\n```")
-    parts.append("")
+    parts = [staleness_header] if staleness_header else []
+    parts += _identity(row)
 
     # Filter before truncating so scoped counts and displayed rows agree.
     if isinstance(adapter, ServingGraph):
@@ -115,119 +93,20 @@ def format_context(
     else:
         callers, callees = _query_callers_callees(adapter, symbol_id, _TOP_N, scope=scope)
         n_callers, n_callees = _count_callers_callees(adapter, symbol_id, scope=scope)
-
-    # -- Callers (the count is the true total, not the length of the capped list) --
-    if expand_all or "callers" in expand:
-        parts.append(format_total_header("Callers", n_callers, len(callers)))
-        parts.append(_format_edge_list(callers) if callers else "(none)")
-        if n_callers > len(callers):
-            parts.append(f"+{n_callers - len(callers)} more: the callers tool lists them all.")
-        parts.append("")
-    else:
-        parts.append(f"Callers: {n_callers}")
-
-    # -- Callees --
-    if expand_all or "callees" in expand:
-        parts.append(format_total_header("Callees", n_callees, len(callees)))
-        parts.append(_format_edge_list(callees) if callees else "(none)")
-        if n_callees > len(callees):
-            parts.append(f"+{n_callees - len(callees)} more.")
-        parts.append("")
-    else:
-        parts.append(f"Callees: {n_callees}")
+    parts += _calls_section("Callers", callers, n_callers, "callers" in expanded, ": the callers tool lists them all.")
+    parts += _calls_section("Callees", callees, n_callees, "callees" in expanded, ".")
 
     # Q3: outgoing non-CALLS edges (processes, community, heritage parents, types)
     outgoing = _query_outgoing_edges(adapter, symbol_id, scope=scope)
-
-    # -- Processes --
     processes = outgoing.get("STEP_IN_PROCESS", [])
-    if expand_all or "processes" in expand:
-        parts.append(f"## Processes ({len(processes)})")
-        if processes:
-            for proc in processes:
-                parts.append(f"- {proc['name']}")
-        else:
-            parts.append("(none)")
-        parts.append("")
-    else:
-        parts.append(f"Processes: {len(processes)}")
-
-    # -- Community --
-    member_of = outgoing.get("MEMBER_OF", [])
-    if expand_all or "community" in expand:
-        parts.append("## Community")
-        if member_of:
-            comm = member_of[0]
-            comm_id = comm["id"]
-            comm_name = comm["name"]
-            comm_metadata = comm.get("metadata")
-            meta_str = ""
-            if comm_metadata:
-                meta_str = f" | size: {comm_metadata}" if isinstance(comm_metadata, int) else f" | {comm_metadata}"
-            parts.append(f"**{comm_name}**{meta_str}\n")
-            # Q4 (conditional): community peers
-            peers = _query_community_peers(adapter, comm_id, symbol_id, _COMMUNITY_PEERS)
-            if peers:
-                parts.append(f"Top {len(peers)} peers:")
-                for peer in peers:
-                    parts.append(f"- {format_symbol_ref(peer['name'], peer['file_path'], None)} ({peer['kind']})")
-            else:
-                parts.append("(no peers)")
-        else:
-            parts.append("(none)")
-        parts.append("")
-    else:
-        if member_of:
-            comm_name = member_of[0]["name"]
-            comm_id = member_of[0]["id"]
-            if isinstance(adapter, ServingGraph):
-                count = adapter.peer_count(comm_id, symbol_id, _COMMUNITY_PEERS)
-            else:
-                count = len(_query_community_peers(adapter, comm_id, symbol_id, _COMMUNITY_PEERS))
-            parts.append(f"Community: {comm_name} ({count} peers)")
-        else:
-            parts.append("Community: (none)")
-
-    # -- Heritage --
-    heritage_parents = outgoing.get("EXTENDS", []) + outgoing.get("IMPLEMENTS", [])
-    # Q3b: incoming heritage children
-    children = _query_incoming_heritage(adapter, symbol_id)
-    total_heritage = len(heritage_parents) + len(children)
-    if expand_all or "heritage" in expand:
-        parts.append(f"## Heritage ({total_heritage})")
-        if heritage_parents:
-            for p in heritage_parents:
-                parts.append(f"- extends {format_symbol_ref(p['name'], '', None)} ({p['rel_type'].lower()})")
-        if children:
-            for c in children:
-                parts.append(f"- extended by {format_symbol_ref(c['name'], '', None)} ({c['rel_type'].lower()})")
-        if not heritage_parents and not children:
-            parts.append("(none)")
-        parts.append("")
-    else:
-        parts.append(f"Heritage: {total_heritage}")
-
-    # -- Types --
-    types = outgoing.get("USES_TYPE", [])
-    if expand_all or "types" in expand:
-        parts.append(f"## Types ({len(types)})")
-        if types:
-            for t in types:
-                parts.append(f"- {format_symbol_ref(t['name'], t['file_path'], None)} ({t['kind']})")
-        else:
-            parts.append("(none)")
-        parts.append("")
-    else:
-        parts.append(f"Types: {len(types)}")
-
-    if source_roots and (expand_all or "skills" in expand):
-        references = scoped_guidance(file_path, source_roots)
-        if references:
-            parts.append("## Local guidance (paths only)")
-            parts.extend(f"- `{ref}`" for ref in references)
-            parts.append("")
-
-    # -- Next-step hints --
+    parts += _list_section("Processes", processes, _process_bullet, "processes" in expanded)
+    parts += _community_section(adapter, symbol_id, outgoing.get("MEMBER_OF", []), "community" in expanded)
+    parents = outgoing.get("EXTENDS", []) + outgoing.get("IMPLEMENTS", [])
+    children = _query_incoming_heritage(adapter, symbol_id)  # Q3b, after the community's peers (Q4)
+    parts += _heritage_section(parents, children, "heritage" in expanded)
+    parts += _list_section("Types", outgoing.get("USES_TYPE", []), _type_bullet, "types" in expanded)
+    if source_roots and "skills" in expanded:
+        parts += _guidance_section(row[_COL_FILE_PATH], source_roots)
     if include_hints:
         parts.append(
             context_hints(
@@ -239,8 +118,99 @@ def format_context(
         )
 
     logger.debug("Context queries completed in %.3fs", time.monotonic() - t0)
-
     return "\n".join(parts)
+
+
+def _identity(row: list[Any]) -> list[str]:
+    """The symbol's name, kind and location, its signature, and its docstring cut to ``_DOCSTRING_CHARS``."""
+    start_line, docstring, parameters = row[_COL_START_LINE], row[_COL_DOCSTRING], row[_COL_PARAMETERS]
+    loc = f"{row[_COL_FILE_PATH]}:{start_line}" if start_line is not None else row[_COL_FILE_PATH]
+    lines = [f"# {row[_COL_NAME]}\n", f"**Kind:** {row[_COL_KIND]} | **File:** {loc}"]
+    if parameters:
+        lines.append(f"**Signature:** {parameters}")
+    if docstring:
+        if len(docstring) > _DOCSTRING_CHARS:
+            docstring = docstring[:_DOCSTRING_CHARS].rstrip() + f" ... (+{len(docstring) - _DOCSTRING_CHARS} chars)"
+        lines.append(f"**Docstring:**\n```\n{docstring}\n```")
+    return [*lines, ""]
+
+
+def _calls_section(title: str, edges: list[dict[str, Any]], total: int, expanded: bool, hint: str) -> list[str]:
+    """Callers or callees: the count alone when compact; expanded, the top rows under a header with the true total
+    (not the length of the capped list), and how many more there are, followed by ``hint``."""
+    if not expanded:
+        return [f"{title}: {total}"]
+    lines = [format_total_header(title, total, len(edges)), _format_edge_list(edges) if edges else "(none)"]
+    if total > len(edges):
+        lines.append(f"+{total - len(edges)} more{hint}")
+    return [*lines, ""]
+
+
+def _list_section(
+    title: str, items: list[dict[str, Any]], bullet: Callable[[dict[str, Any]], str], expanded: bool
+) -> list[str]:
+    """A section of one bullet per item: the count alone when compact; expanded, a header with the count and each
+    item's ``bullet``. The bullets are built only when they are shown: a compact reply reads no item."""
+    if not expanded:
+        return [f"{title}: {len(items)}"]
+    return _expanded_list(title, [bullet(item) for item in items])
+
+
+def _heritage_section(parents: list[dict[str, Any]], children: list[dict[str, Any]], expanded: bool) -> list[str]:
+    """What the symbol extends or implements (``parents``), then what extends or implements it (``children``): the
+    count alone when compact; expanded, one bullet each."""
+    if not expanded:
+        return [f"Heritage: {len(parents) + len(children)}"]
+    return _expanded_list(
+        "Heritage",
+        [f"- extends {format_symbol_ref(p['name'], '', None)} ({p['rel_type'].lower()})" for p in parents]
+        + [f"- extended by {format_symbol_ref(c['name'], '', None)} ({c['rel_type'].lower()})" for c in children],
+    )
+
+
+def _expanded_list(title: str, bullets: list[str]) -> list[str]:
+    return [f"## {title} ({len(bullets)})", *(bullets or ["(none)"]), ""]
+
+
+def _process_bullet(proc: dict[str, Any]) -> str:
+    return f"- {proc['name']}"
+
+
+def _type_bullet(used_type: dict[str, Any]) -> str:
+    return f"- {format_symbol_ref(used_type['name'], used_type['file_path'], None)} ({used_type['kind']})"
+
+
+def _community_section(
+    adapter: KuzuAdapter | ServingGraph, symbol_id: str, member_of: list[dict[str, Any]], expanded: bool
+) -> list[str]:
+    """The symbol's community: its name and peer count when compact; expanded, its metadata (its size, when that is a
+    number) and its top peers. Reads the peers from the graph (Q4)."""
+    if not member_of:
+        return ["## Community", "(none)", ""] if expanded else ["Community: (none)"]
+    comm = member_of[0]
+    if not expanded:
+        name = comm["name"]
+        if isinstance(adapter, ServingGraph):
+            count = adapter.peer_count(comm["id"], symbol_id, _COMMUNITY_PEERS)
+        else:
+            count = len(_query_community_peers(adapter, comm["id"], symbol_id, _COMMUNITY_PEERS))
+        return [f"Community: {name} ({count} peers)"]
+    comm_id, name, metadata = comm["id"], comm["name"], comm.get("metadata")
+    meta_str = (f" | size: {metadata}" if isinstance(metadata, int) else f" | {metadata}") if metadata else ""
+    lines = ["## Community", f"**{name}**{meta_str}\n"]
+    peers = _query_community_peers(adapter, comm_id, symbol_id, _COMMUNITY_PEERS)  # Q4
+    if not peers:
+        return [*lines, "(no peers)", ""]
+    peer_lines = [f"- {format_symbol_ref(peer['name'], peer['file_path'], None)} ({peer['kind']})" for peer in peers]
+    return [*lines, f"Top {len(peers)} peers:", *peer_lines, ""]
+
+
+def _guidance_section(file_path: str, source_roots: dict[str, Path]) -> list[str]:
+    """Paths of the local guidance (skills) that apply to the symbol's file, or nothing when none does."""
+    references = scoped_guidance(file_path, source_roots)
+    if not references:
+        return []
+    return ["## Local guidance (paths only)", *(f"- `{ref}`" for ref in references), ""]
 
 
 # ---------------------------------------------------------------------------
