@@ -48,13 +48,15 @@ def _builtins() -> list[LanguagePlugin]:
     from pipeline.languages.cfamily import CPlugin, CppPlugin
     from pipeline.languages.go import GoPlugin
     from pipeline.languages.java import JavaPlugin
+    from pipeline.languages.kotlin import KotlinPlugin
     from pipeline.languages.python import PythonPlugin
     from pipeline.languages.rust import RustPlugin
     from pipeline.languages.typescript import TypeScriptPlugin
 
     # each plug-in sets `maturity` as a plain class attribute (a str to the checker, a Maturity by convention)
     return cast(
-        "list[LanguagePlugin]", [PythonPlugin(), TypeScriptPlugin(), GoPlugin(), JavaPlugin(), RustPlugin(), CPlugin(), CppPlugin()]
+        "list[LanguagePlugin]",
+        [PythonPlugin(), TypeScriptPlugin(), GoPlugin(), JavaPlugin(), KotlinPlugin(), RustPlugin(), CPlugin(), CppPlugin()],
     )
 
 

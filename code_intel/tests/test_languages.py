@@ -72,7 +72,7 @@ def fake_entry_points(monkeypatch: pytest.MonkeyPatch):
 
 def test_builtins_registered() -> None:
     ids = [p.id for p in load_plugins()]
-    assert ids[:7] == ["python", "typescript", "go", "java", "rust", "c", "cpp"]
+    assert ids[:8] == ["python", "typescript", "go", "java", "kotlin", "rust", "c", "cpp"]
     assert {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} <= all_extensions()
     ts = languages.get_plugin("typescript")
     assert ts is not None
@@ -91,7 +91,7 @@ def test_entry_point_plugin_loaded_and_bad_ones_reported(fake_entry_points) -> N
     assert infos["cartlang"].plugin is not None and infos["cartlang"].source == "entry point cartlang (cartlang-plugin)"
     assert infos["broken"].plugin is None and "ImportError" in infos["broken"].error
     assert infos["notaplugin"].plugin is None and "missing" in infos["notaplugin"].error
-    assert [p.id for p in load_plugins()] == ["python", "typescript", "go", "java", "rust", "c", "cpp", "cartlang"]
+    assert [p.id for p in load_plugins()] == ["python", "typescript", "go", "java", "kotlin", "rust", "c", "cpp", "cartlang"]
     assert ".cart" in all_extensions()
 
 
@@ -190,7 +190,7 @@ def test_legacy_plans_layout(tmp_path: Path) -> None:
     fe.mkdir()
     plans = legacy_plans(tmp_path, fe, plugins, disabled=set())
     assert [(p.ctx.name, p.ctx.mount, p.full_walk, [x.id for x in p.plugins]) for p in plans] == [
-        ("root", "", True, ["python", "go", "java", "rust", "c", "cpp"]),
+        ("root", "", True, ["python", "go", "java", "kotlin", "rust", "c", "cpp"]),
         ("frontend", "frontend/", False, ["typescript"]),
     ]
     assert len(legacy_plans(tmp_path, fe, plugins, disabled={"typescript"})) == 1
