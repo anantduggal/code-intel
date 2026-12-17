@@ -91,3 +91,6 @@ there on a repository of more than 5,000 tracked files, it does not export the b
 - On 60 click bug-introducing commits (DEV, located catch@5, UNAUDITED), the evidence-only findings listed ahead of a
   model's review added 5 catches and lost none (p 0.062 exact). The measurement of a model fed
   these facts is pending.
+- History facts, on the same 60 commits: a recent fix commit whose lines the change deletes was right 4 times in 36.
+  Peers (a guard most sibling functions have) were right 0 times in 7, so peers are not facts, and history facts are
+  given only when asked.
