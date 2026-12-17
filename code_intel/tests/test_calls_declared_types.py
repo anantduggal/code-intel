@@ -556,3 +556,48 @@ def test_an_element_is_untyped_when_union_members_disagree_or_the_iterator_is_un
         ),
     )
     assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
+
+
+def test_a_two_name_loop_target_unpacks_the_declared_element_of_its_iterable(tmp_path: Path) -> None:
+    """``for k, v in d.items()`` of a ``dict[K, V]`` and ``for a, b in pairs`` of a ``list[tuple[A, B]]`` type each
+    name as ``a, b = t`` does; on an attribute, a local, a call's declared return, and in a comprehension."""
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, Order\n\n\n"
+            "class Book:\n"
+            "    def __init__(self):\n"
+            "        self.orders: dict[str, Order] = {}\n\n"
+            "    def ship_all(self):\n"
+            "        for key, order in self.orders.items():\n"
+            "            order.ship()\n\n\n"
+            "def pairs() -> list[tuple[Cart, Order]]:\n"
+            "    return []\n\n\n"
+            "def run(carts: dict[str, Cart], rows: list[tuple[Cart, Order]]):\n"
+            "    for name, cart in carts.items():\n"
+            "        cart.total()\n"
+            "    for cart, order in rows:\n"
+            "        order.ship()\n\n\n"
+            "def again():\n"
+            "    return [cart.total() for cart, order in pairs()]\n"
+        ),
+    )
+    assert SHIP in _targets(g, "shop/flow.py:Book.ship_all:Method")
+    assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:run:Function")
+    assert TOTAL in _targets(g, "shop/flow.py:again:Function")
+
+
+def test_a_two_name_loop_target_over_an_undeclared_or_open_ended_iterable_is_untyped(tmp_path: Path) -> None:
+    """No declared element, or a ``list[tuple[Cart, ...]]`` whose items may be any number: no type."""
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart\n\n\n"
+            "def run(rows, many: list[tuple[Cart, ...]]):\n"
+            "    for a, b in rows:\n"
+            "        a.total()\n"
+            "    for c, d in many:\n"
+            "        d.total()\n"
+        ),
+    )
+    assert TOTAL not in _targets(g, "shop/flow.py:run:Function")

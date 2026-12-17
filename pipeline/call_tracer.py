@@ -896,25 +896,29 @@ def _unpacked_bindings(target: Any, value: Any | None) -> list[tuple[Any, tuple[
 
 def _loop_bindings(loop: Any) -> list[tuple[Any, tuple[str, str] | None]]:
     """Each name a ``for`` target binds (a statement's or a comprehension clause's) with its hint, None if unknown:
-    ``for x in it`` -> an element of ``it``; ``for i, x in enumerate(it)`` -> x is one; ``for a, b in zip(xs, ys)``
-    -> a of xs, b of ys. A name nested deeper in the target is unknown."""
+    ``for x in it`` -> an element of ``it``; ``for a, b in it`` -> ``_unpacked_hints``. A name nested deeper in the
+    target is unknown."""
     left, right = loop.child_by_field_name("left"), loop.child_by_field_name("right")
     if left is not None and left.type == "identifier":
         return [(left, _element_hint(right))]
     items = left.named_children if left is not None and left.type in ("pattern_list", "tuple_pattern") else []
     out: list[tuple[Any, tuple[str, str] | None]] = []
-    for item, source in zip(items, _unpacked_iterables(right, len(items))):
-        out.extend([(item, _element_hint(source))] if item.type == "identifier" else _unknown_names(item))
+    for item, hint in zip(items, _unpacked_hints(right, len(items))):
+        out.extend([(item, hint)] if item.type == "identifier" else _unknown_names(item))
     return out if items else _unknown_names(left)
 
 
-def _unpacked_iterables(it: Any | None, n: int) -> list[Any | None]:
-    """What each of a ``for`` target's n names is an element of: ``enumerate(xs)`` -> (the index, xs); ``zip(a, b)``
-    -> (a, b); anything else -> unknown for each."""
+def _unpacked_hints(it: Any | None, n: int) -> list[tuple[str, str] | None]:
+    """The hint of each of a ``for`` target's n names: ``enumerate(xs)`` -> (the index: unknown, an element of xs);
+    ``zip(a, b)`` -> (an element of a, of b); any other iterable -> item i of an element of it, as ``a, b = t``
+    unpacks t (``for k, v in d.items()``, ``for a, b in pairs``)."""
     name, args = _bare_call(it)
-    if name == b"enumerate" and n == 2 and args:
-        return [None, args[0]]
-    return list(args) if name == b"zip" and len(args) == n else [None] * n
+    if name == b"enumerate":
+        return [None, _element_hint(args[0])] if n == 2 and args else [None] * n
+    if name == b"zip":
+        return [_element_hint(a) for a in args] if len(args) == n else [None] * n
+    elem = _element_hint(it)
+    return [("item", f"{i}|{_pack(elem)}") if elem is not None else None for i in range(n)]
 
 
 def _bare_call(node: Any | None) -> tuple[bytes | None, list[Any]]:
@@ -1268,10 +1272,11 @@ def _collect_receiver_hints(
         return _bind_chain_names(hint, lambda name: deref(("alias", name), depth + 1) if depth < 4 else None)
 
     def deref_iterable(inner: tuple[str, str], depth: int) -> tuple[str, str] | None:
-        """``for x in it``: a name's or a chain's hint bound here; any other hint as it is."""
+        """``for x in it``: a name's or a chain's hint bound here; any other hint dereferenced (an element's own
+        iterable, in ``for k, v in it``)."""
         if inner[0] == "name":
             return bind(inner[1], depth)
-        return bind_chain(inner, depth) if inner[0] in _CHAIN_HOWS else inner
+        return bind_chain(inner, depth) if inner[0] in _CHAIN_HOWS else deref(inner, depth + 1)
 
     def deref(hint: tuple[str, str], depth: int = 0) -> tuple[str, str] | None:
         """Resolve ``x = y`` (one_of members too); unknown y -> None."""
@@ -1430,15 +1435,17 @@ def _subscript_type(ann: str) -> str | None:
     return None
 
 
-_MAPPING_RETURNS = {"get": "{v}", "pop": "{v}", "setdefault": "{v}", "values": "list[{v}]", "copy": "{ann}"}
+_MAPPING_RETURNS = {
+    "get": "{v}", "pop": "{v}", "setdefault": "{v}", "values": "list[{v}]", "items": "list[tuple[{k}, {v}]]", "copy": "{ann}",
+}
 _COLLECTION_RETURNS = {"pop": "{t}", "copy": "{ann}"}
 _POPPED_COLLECTIONS = _INDEXED_BY_POSITION | {"set", "Set", "MutableSet"}
 
 
 def _container_method_type(ann: str, method: str) -> str | None:
     """What ``x.method(...)`` gives for an x declared ``ann``, for the stdlib container methods that hand back an
-    item: a mapping's ``get``/``pop``/``setdefault`` -> V and ``values()`` -> a list of V; a list's or set's
-    ``pop()`` -> T; ``copy()`` -> ``ann``. Any other type or method -> None."""
+    item: a mapping's ``get``/``pop``/``setdefault`` -> V, ``values()`` -> a list of V, ``items()`` -> a list of
+    ``tuple[K, V]``; a list's or set's ``pop()`` -> T; ``copy()`` -> ``ann``. Any other type or method -> None."""
     ann = _unwrap_optional(ann)
     m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.DOTALL)
     if m is None:
@@ -1446,7 +1453,7 @@ def _container_method_type(ann: str, method: str) -> str | None:
     base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
     if base in _INDEXED_BY_KEY and len(args) == 2:
         found = _MAPPING_RETURNS.get(method)
-        return found.format(v=args[1], ann=ann) if found else None
+        return found.format(k=args[0], v=args[1], ann=ann) if found else None
     found = _COLLECTION_RETURNS.get(method) if base in _POPPED_COLLECTIONS and len(args) == 1 else None
     return found.format(t=args[0], ann=ann) if found else None
 
@@ -1778,20 +1785,20 @@ class _ClassResolver:
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
-        """``for x in it``: the class of an element of ``it``'s declared type, through ``_element_class``; for a union,
+        """``for x in it``: the class of an element of ``it``'s declared type, through ``_element_text``; for a union,
         the one class every member's elements have (``Union[list[Text], Lines]`` with ``Lines`` iterating ``Text``)."""
         ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
-        found = {self._element_class(member, where) for member in _union_members(ann)} if ann else {None}
+        found = {self._text_class(*self._element_text(m, where)) for m in _union_members(ann)} if ann else {None}
         return found.pop() if len(found) == 1 else None
 
-    def _element_class(self, ann: str, file_path: str) -> str | None:
-        """The class of an element of one (non-union) type: T of ``list[T]`` / ``Iterator[T]`` / ``tuple[T, ...]``,
-        or of the ``Iterator[T]`` a project class's ``__iter__`` is declared to return."""
+    def _element_text(self, ann: str, file_path: str) -> tuple[str | None, str]:
+        """The type text of an element of one (non-union) type, and its file: T of ``list[T]`` / ``Iterator[T]`` /
+        ``tuple[T, ...]``, or of the ``Iterator[T]`` a project class's ``__iter__`` is declared to return."""
         item, where = _element_type(ann), file_path
         if item is None and (cls := self.class_ref(ann, file_path)) is not None:
             ret, where = _return_text(self._method(cls, "__iter__"), file_path)
             item = _element_type(ret) if ret else None
-        return self.class_ref(item, where) if item else None
+        return (item, where) if item else (None, file_path)
 
     def _item_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -1927,6 +1934,10 @@ class _ClassResolver:
         how, text = _as_chain(hint, scope)
         if how == "annotation":
             return text, file_path
+        if how == "elem":  # an element of one declared type (a union's members may have different elements)
+            ann, where = self._declared_text(_unpack(text), file_path, ctx_class, scope, depth + 1)
+            members = _union_members(ann) if ann else []
+            return self._element_text(members[0], where) if len(members) == 1 else (None, file_path)
         if how in _CHAIN_HOWS:
             return self._chain_declared_text(how, text, file_path, ctx_class, scope, depth)
         if how in ("constructor", "call_attr"):
