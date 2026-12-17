@@ -275,10 +275,12 @@ FILL_TO = 5
 ISSUES = """You are reviewing a code change before it merges{intro} Find the bugs this change introduces: code that \
 will fail, or behaviour that is now wrong for some input, caller or state.
 
-For each changed function: compare the old and the new code, and ask whether its contract changed. Does the return \
-value change (type, None, empty, units)? The exceptions it raises? The meaning or order of its arguments? Its side \
-effects (writes, I/O, state)? What it requires of its inputs? On a yes, check every caller {callers} against the \
-new behaviour, and the tests that pin the old one.
+First, before any issue, walk the changed functions, the riskiest first, at most {walk}, and write each down in \
+"walk": what the callers {callers}, and its tests, pass it and rely on getting back (values, None, empty, exceptions, \
+order, state left behind); what the new code returns, raises, mutates or requires differently from the old, also \
+through the functions it calls, followed two or three calls down; and which caller, invariant or stored state that \
+difference breaks, or "nothing". If checks are listed at the end of this prompt, ask them in the walk too. Then \
+report the issues: each break the walk found, and any other problem it did not reach.
 
 Report a problem only when all of these hold:
 1. This change introduced it, or made an existing problem reachable. A problem the code this change touches already \
@@ -298,8 +300,10 @@ the bar, each separately (one defect per issue). Then, if you have fewer than {f
 problems in this change until you have {fill}, each with its honest confidence (it may be below 5). Report fewer \
 than {fill} only if the change cannot fail in more ways.{graph}
 
-Answer with one JSON object and nothing else:
-{{"issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
+Answer with one JSON object and nothing else, "walk" first:
+{{"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", \
+"now": "<what differs now, and through which callee>", "breaks": "<the caller, invariant or state it breaks, or \
+nothing>"}}], "issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
 "symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
 "confidence": <0-10>, "new": <true, or false when the base already had it>, \
 "evidence": [{{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", \
@@ -308,7 +312,7 @@ Answer with one JSON object and nothing else:
 Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable assumption \
 about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it; \
 it is listed last). Copy evidence from {source}, with their paths and lines. List the issues most severe and most \
-certain first, at most {n}.{design_ask} {empty}"""
+certain first, at most {n}.{design_ask} If nothing is wrong, "issues" is []."""
 
 #: The prompt's parts that name code-intel; the plain-model control of an evaluation gets the other column, so the two
 #: arms differ in code-intel alone.
@@ -325,7 +329,11 @@ _WITH = {
 }
 
 
-_NO_DESIGN = {"design_schema": "", "design_ask": "", "empty": 'If nothing is wrong, answer {"issues": []}.'}
+_NO_DESIGN = {"design_schema": "", "design_ask": ""}
+
+#: Changed functions the model walks before it lists issues: the riskiest, enough for most changes, few enough that the
+#: walk stays a short part of the answer.
+WALK_MAX = 8
 
 
 def issues_prompt(max_issues: int, facts: bool = True, design: bool = False) -> str:
@@ -333,30 +341,44 @@ def issues_prompt(max_issues: int, facts: bool = True, design: bool = False) -> 
     in the same answer."""
     from code_intel.review import design as notes
 
-    asked = {
-        "design_schema": notes.SCHEMA,
-        "design_ask": notes.ASK.format(n=notes.MAX_NOTES),
-        "empty": 'If nothing is wrong, "issues" is [].',
-    }
-    return ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), **_WITH[facts], **(asked if design else _NO_DESIGN))
+    asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
+    return ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **_WITH[facts], **(asked if design else _NO_DESIGN))
 
 
 @dataclass
 class Drafts:
-    """What the model answered, before grounding: its issues and, when asked, the design decisions it names."""
+    """What the model answered, before grounding: its issues, the walk of the changed functions it wrote first (every
+    draw's), and, when asked, the design decisions it names."""
 
     issues: list[dict[str, Any]] = field(default_factory=list)
     design: list[dict[str, Any]] = field(default_factory=list)
+    walk: list[dict[str, Any]] = field(default_factory=list)
 
 
-def parse_issues(text: str) -> list[dict[str, Any]]:
-    """The ``issues`` list of the first JSON object in *text* (tolerant of prose around it)."""
+def _answer_object(text: str) -> dict[str, Any]:
+    """The first JSON object in *text* (tolerant of prose around it); {} for none."""
     m = re.search(r"\{.*\}", text or "", re.DOTALL)
     try:
         data = json.loads(m.group(0)) if m else {}
     except json.JSONDecodeError:
-        return []
-    rows = data.get("issues", []) if isinstance(data, dict) else []
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def parse_walk(text: str) -> list[dict[str, Any]]:
+    """The ``walk`` the model wrote before its issues: one entry per changed function it checked."""
+    return [r for r in _answer_object(text).get("walk", []) or [] if isinstance(r, dict)]
+
+
+def _breaks(step: dict[str, Any]) -> bool:
+    """Whether a walk step names something the change breaks (not empty, not "nothing" or "none")."""
+    said = str(step.get("breaks") or "").strip()
+    return bool(said) and not re.match(r"\W*(?:nothing|none)\b|\W*no\W*$", said, re.I)
+
+
+def parse_issues(text: str) -> list[dict[str, Any]]:
+    """The ``issues`` list of the first JSON object in *text* (tolerant of prose around it)."""
+    rows = _answer_object(text).get("issues", []) or []
     return [
         r | {"path": str(r.get("path", "")).removeprefix("b/").removeprefix("a/"), "line": _int(r.get("line"))}
         for r in rows
@@ -399,9 +421,20 @@ def issues_pass(
     docs = sum(f.kind == "doc" for f in report.facts) if facts else 0  # the project's docs: counted apart from code facts
     report.stats["model_prompt"] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
     out = Drafts()
+    walked: list[list[str]] = []
     for answer in _ask(complete, prompt, model, draws):
         out.issues += [c for c in parse_issues(answer) if not any(_near(c, d) for d in out.issues)]
         out.design += parse_design(answer) if design else []
+        walk = parse_walk(answer)
+        out.walk += walk
+        walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in walk])
+    # proof the model walked the changed functions before its issues: per draw, the places it walked (a "!" where it
+    # named a break), so a run shows whether the walk reached a given function without a judge
+    report.stats["model_walk"] = {
+        "functions": [len(d) for d in walked],
+        "breaks": sum(_breaks(w) for w in out.walk),
+        "walked": walked,
+    }
     return out
 
 

@@ -63,7 +63,11 @@ SUMMARY
    ([below](#facts-a-model-review-cites)). Proofs come first, then direct callers with the code around the call. There
    are at most 40 facts, and anything the graph cannot know is stated: a route handler or other entry point reads
    "callers: unknown from the graph, not none".
-2. **The question.** The model reports a problem only when the change introduced it or made it reachable, it can
+2. **The question.** Before any issue, the model walks the changed functions, the riskiest first (at most 8), and
+   writes down for each one what its callers and tests pass it and rely on, what the new code returns, raises,
+   mutates or requires differently (also through what it calls, two or three calls down), and which caller,
+   invariant or stored state that breaks. The walk is never an issue itself; `stats.model_walk` counts it per draw.
+   Then the model reports a problem only when the change introduced it or made it reachable, it can
    name the trigger (an input, a caller or a state) and the wrong result, a behaviour change callers can see names who
    sees it, and the author would fix it. Style, naming, comments, type hints, missing tests, logging and "consider"
    remarks without a failing input are not issues. It reports every problem that passes, one defect each, then the
