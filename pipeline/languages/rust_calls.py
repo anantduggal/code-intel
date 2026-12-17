@@ -735,12 +735,11 @@ class CallTracer:
         return aty.item.name if aty.kind == "item" and aty.item is not None else aty.last
 
     def trait_arg(self, item) -> str | None:
+        """The last name of the first type argument of the trait an impl's member implements (``impl From<X> for
+        T``: X), or None."""
         node = self.graph.get_node(item.node_id) if item.node_id else None
         text = (node.metadata or {}).get("trait") if node is not None else None
-        ast = parse_type(text.replace(".", "::")) if text and "<" in text else None
-        if ast is None or ast[0] != "path" or not ast[2] or ast[2][0] is None or ast[2][0][0] != "path":
-            return None
-        return ast[2][0][1][-1]
+        return _first_arg_name(parse_type(text.replace(".", "::")) if text and "<" in text else None)
 
     def expected_default(self, call, src: bytes, frame: Frame):
         """``let x: T = Default::default();``: T's own ``impl Default`` (none when it is derived)."""
@@ -2015,6 +2014,14 @@ def _is_path(ast) -> bool:
 def _is_fn_path(ast) -> bool:
     """Whether a parsed type is an ``Fn(..)``, ``FnMut(..)`` or ``FnOnce(..)`` path."""
     return _is_path(ast) and ast[1][-1] in _FN_TRAITS
+
+
+def _first_arg_name(ast) -> str | None:
+    """The last name of a path type's first type argument, when that is a path (``io::Error`` in
+    ``From<io::Error>``); else None."""
+    if not _is_path(ast) or not ast[2] or not _is_path(ast[2][0]):
+        return None
+    return ast[2][0][1][-1]
 
 
 def _param_name(ast) -> str | None:
