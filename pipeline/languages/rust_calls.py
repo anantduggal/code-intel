@@ -1791,28 +1791,14 @@ class CallTracer:
 
     # -- closures ----------------------------------------------------------------------------------------------------
     def closure_params(self, recv: Ty, name: str) -> list | None:
+        """The parameter types of the closure a std method takes (``v.iter().map(|x| ..)``: x is an element), by the
+        receiver's std family (`_CLOSURE_PARAMS`); through a smart pointer, the pointee's."""
         if recv.kind != "ext":
             return None
-        last = recv.last
-        if last in _DEREF and recv.args and recv.args[0] is not None and name not in _WRAPPER_OWN:
+        if recv.last in _DEREF and recv.args and recv.args[0] is not None and name not in _WRAPPER_OWN:
             return self.closure_params(recv.args[0], name)
-        if last in _SEQ:
-            if name in _SEQ_ONE:
-                return [recv.arg(0)]
-            if name in _SEQ_TWO:
-                return [recv.arg(0), recv.arg(0)]
-            if name == "fold":
-                return [None, recv.arg(0)]
-        if last in _MAP and name in ("retain", "for_each"):
-            return [recv.arg(0), recv.arg(1)]
-        if last == "Option" and name in _OPT_ONE:
-            return [recv.arg(0)]
-        if last == "Result":
-            if name in _ERR_ONE:
-                return [recv.arg(1)]
-            if name in _OPT_ONE:
-                return [recv.arg(0)]
-        return None
+        family = _CLOSURE_PARAMS.get(recv.last)
+        return family(recv, name) if family is not None else None
 
     def as_iter(self, ty: Ty | None, name: str) -> Ty | None:
         """A workspace type implementing Iterator, seen as ``Iter<Item>`` for std adapters it does not define."""
@@ -2241,6 +2227,36 @@ _COMBINATORS: dict[str, Callable[[Ty, str, Callable[[], Ty | None]], Ty | None]]
     **dict.fromkeys(_SEQ, _seq_combinator),
     "Option": _option_combinator,
     "Result": _result_combinator,
+}
+
+
+def _seq_closure(recv: Ty, name: str) -> list | None:
+    if name in _SEQ_ONE:
+        return [recv.arg(0)]
+    if name in _SEQ_TWO:
+        return [recv.arg(0), recv.arg(0)]
+    return [None, recv.arg(0)] if name == "fold" else None
+
+
+def _map_closure(recv: Ty, name: str) -> list | None:
+    return [recv.arg(0), recv.arg(1)] if name in ("retain", "for_each") else None
+
+
+def _option_closure(recv: Ty, name: str) -> list | None:
+    return [recv.arg(0)] if name in _OPT_ONE else None
+
+
+def _result_closure(recv: Ty, name: str) -> list | None:
+    if name in _ERR_ONE:
+        return [recv.arg(1)]
+    return [recv.arg(0)] if name in _OPT_ONE else None
+
+
+_CLOSURE_PARAMS: dict[str, Callable[[Ty, str], list | None]] = {
+    **dict.fromkeys(_SEQ, _seq_closure),
+    **dict.fromkeys(_MAP, _map_closure),
+    "Option": _option_closure,
+    "Result": _result_closure,
 }
 
 
