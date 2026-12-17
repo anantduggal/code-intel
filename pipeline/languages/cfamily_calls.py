@@ -53,6 +53,7 @@ _TIER = {
     "receiver": "receiver_method",
     "constructor": "import_resolved",
     "unique_method": "global_fuzzy",
+    "dispatch": "override_dispatch",  # an override a call through its base's method may reach at run time
 }
 _CONFIDENCE = {
     "file": 1.0,
@@ -66,6 +67,7 @@ _CONFIDENCE = {
     "receiver": 0.9,
     "constructor": 1.0,
     "unique_method": 0.7,
+    "dispatch": 0.6,
 }
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 # a macro body's text: strings, characters and comments are blanked first; a call there is `name(` not written after
@@ -310,6 +312,11 @@ class CallLinker:
             if not (inner.metadata or {}).get("macro"):  # a macro a body invokes is invoked there, not by the caller
                 self.stats["in_a_macro_body"] += 1
                 self._edge(caller, inner, inner_rule, line, {"via_macro": name})
+
+    def dispatch(self, caller: str, override: Node, line: int, of: str) -> None:
+        """The edge to an override a virtual call of ``of`` may reach (C++), marked with the method it overrides."""
+        self.stats["dispatch"] += 1
+        self._edge(caller, override, "dispatch", line, {"dispatch_of": of})
 
     def _edge(self, caller: str, target: Node, rule: str, line: int, extra: dict) -> None:
         if (caller, target.id, line) in self._seen:

@@ -30,7 +30,7 @@ SHAPES = """
      public:
       ~Square() override {}
       double Area() const override { return 1; }
-      void Draw(int scale) {}
+      void Draw(int scale) { Shape::Draw(scale); }
       void Name() {}
     };
     using Base = Shape;
@@ -38,6 +38,7 @@ SHAPES = """
      public:
       double Area() const { return 2; }
     };
+    double Total(const Shape& s) { return s.Area(); }
     }  // namespace geo
 """
 
@@ -67,6 +68,9 @@ def edges(tmp_path_factory) -> dict[str, set[tuple[str, str]]]:
         for kind in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS)
     }
     found["base files"] = {(e.target_id.split(":")[0], "") for e in graph.get_edges(edge_type=EdgeType.EXTENDS)}
+    for e in graph.get_edges(edge_type=EdgeType.CALLS):
+        tier = (e.metadata or {}).get("resolution_tier")
+        found.setdefault("dispatch" if tier == "override_dispatch" else "calls", set()).add((qual[e.source_id], qual[e.target_id]))
     return found
 
 
@@ -105,3 +109,15 @@ def test_the_oracle_reads_heritage_from_the_implementation_relationships() -> No
 def test_a_base_named_like_a_source_file_s_own_class_is_the_header_s(edges) -> None:
     """A test file's local `struct Shape` shares the name; the header's class is the one other files derive from."""
     assert edges["base files"] == {("geo/shapes.h", "")}
+
+
+def test_a_call_through_a_base_also_reaches_the_overrides(edges) -> None:
+    """`s.Area()` on a `const Shape&` calls Shape::Area, and at run time any override: those edges are marked
+    `override_dispatch`. `Shape::Draw(scale)` names its class and calls that method only."""
+    assert ("geo::Total", "geo::Shape::Area") in edges["calls"]
+    assert {(c, t) for c, t in edges["dispatch"] if c == "geo::Total"} == {
+        ("geo::Total", "geo::Square::Area"),
+        ("geo::Total", "geo::Circle::Area"),
+    }
+    assert ("geo::Square::Draw", "geo::Shape::Draw") in edges["calls"]
+    assert not any(c == "geo::Square::Draw" for c, _ in edges["dispatch"])
