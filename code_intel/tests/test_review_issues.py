@@ -908,3 +908,45 @@ def test_a_claim_on_code_a_generators_flag_showed_is_placed_and_its_id_cites_cod
     [issue] = ground([claim], report, trail)[0]
     assert "in code a code-intel flag showed (text:demo)" in trail[0]["reason"]
     assert issue.evidence[0].fact.startswith("[" + "a" * 12 + "] code-intel flag text:demo")  # its id is a citation
+
+
+def test_where_the_fix_goes_is_its_own_issue_outside_the_change(git_repo, monkeypatch):
+    from code_intel.review import review_context
+    from code_intel.review.engine import review
+    from code_intel.review.issues import answer
+
+    repo = git_repo("fixat")
+    shim = "import io\n\ntry:\n    any = any\nexcept NameError:\n    def any(vals):\n        return bool([v for v in vals if v])\n"
+    far = "def far_away():\n    x = 1\n    y = 2\n    return x + y\n"
+    files = {"pkg/__init__.py": "", "pkg/core.py": shim, "pkg/basic.py": "from .core import io, any\n", "pkg/far.py": far}
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write("pkg/core.py", "import io\n")
+    repo.commit("drop the any shim")
+    region = {"path": "pkg/far.py", "line": 1, "end_line": 4, "why": "the list now checks far_away"}
+    proof = [{"path": "pkg/core.py", "line": 1, "in_pr": True, "note": "the list's line", "snippet": ""}]
+    flag = {
+        "id": "b" * 12,
+        "rule": "text:listed-symbol",
+        "title": "a list names far_away",
+        "path": "pkg/core.py",
+        "line": 1,
+        "proof": proof,
+        "context": [],
+        "fix_at": [region],
+    }
+    monkeypatch.setattr(review_context, "default_generators", lambda: [lambda _r: [flag]])
+    claim = {
+        "path": "pkg/core.py",
+        "line": 1,
+        "what": "far_away is now checked and fails its rule.",
+        "evidence": [{"kind": "callee", "path": "pkg/far.py", "line": 3}],
+    }
+    out = answer(review(repo.path, "HEAD~1..HEAD"), [claim])
+    places = {(i.path, i.line): i for i in out.issues + out.pre_existing}
+    assert ("pkg/basic.py", 1) in places and places["pkg/basic.py", 1].what.startswith("Fix here:")  # the stale import
+    assert ("pkg/far.py", 3) in places  # inside the region the flag proves: the claim's own evidence line, not the def
+    assert ("pkg/far.py", 1) not in places
+    kept = next(i for i in out.issues + out.pre_existing if i.path == "pkg/core.py" and "far_away" in i.what)
+    assert kept.fix_at == ["pkg/far.py:3"] and kept.to_dict()["fix_at"] == ["pkg/far.py:3"]
