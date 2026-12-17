@@ -18,6 +18,7 @@ from code_intel.contextpack.callers import direct_callers
 from code_intel.contextpack.history import past_fixes
 from code_intel.contextpack.plan import _checks
 from code_intel.db import KuzuAdapter
+from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.graph_fixture import build_python_graph
 from search.build import write_search_indexes
 from search.text_repr import generate_text_representations
@@ -129,6 +130,30 @@ def test_mcp_is_opt_in_and_matches_cli(shop: Path):
         assert text == cli_text.strip()
         error = asyncio.run(mcp.call_tool("plan", {"issue": " "}))
         assert getattr(error, "isError", False)
+
+
+def test_published_revision_keeps_graph_search_and_history_together(shop: Path, tmp_path: Path):
+    from eval.contextpack.plans import predict
+
+    store = RevisionStore(tmp_path)
+    staging = store.stage(seed_from=shop / ".code-intel", seed_db=True)
+    sha = json.loads((staging / "manifest.json").read_text())["be_commit_sha"]
+    published = store.publish(staging, sha)
+    db = tmp_path / "graph.db"
+    issue = "discount_rate"
+    expected = _cli(shop, issue)
+    assert _cli(shop, issue, "--db", str(db)) == expected
+    result = predict({"task": "published", "base_commit": sha, "repo": str(shop), "db": str(db), "issue": issue})
+    assert result["plan"]["fixes"][0]["sha"] == sha
+    with KuzuAdapter(published.path / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        mcp = FastMCP(name="test")
+        register_advanced_tools(mcp, adapter, str(shop), enabled=["plan"], db_path=db)
+        # An in-flight server still owns the old adapter after another build.
+        store.publish(store.stage(), "a" * 40)
+        out = asyncio.run(mcp.call_tool("plan", {"issue": issue}))
+        text = "".join(getattr(c, "text", "") for c in (out[0] if isinstance(out, tuple) else out))
+        assert text == expected.strip()
 
 
 def test_score_counts_boundary_overlap_once_and_keeps_added_tests_in_denominator():

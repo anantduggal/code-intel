@@ -44,8 +44,10 @@ def plan(issue: str, limit: int, db: str | None, repo: str, as_json: bool) -> No
 
     from code_intel.cli_graph.commands import open_graph, staleness_note
     from code_intel.contextpack.plan import format_plan, make_plan
+    from code_intel.freshness.revisions import resolve_graph
 
-    path = Path(db) if db else Path(repo) / ".code-intel" / "graph.db"
+    # Pin graph, search and history to one revision even if CURRENT advances.
+    path = resolve_graph(db or Path(repo) / ".code-intel" / "graph.db")
     with open_graph(str(path)) as adapter:
         try:
             result = make_plan(adapter, path.parent, Path(repo), issue, limit)

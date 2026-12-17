@@ -276,12 +276,14 @@ def register_advanced_tools(
 
     if "plan" in names:
         from code_intel.contextpack.plan import format_plan, make_plan
+        from code_intel.freshness.revisions import graph_dir
         from code_intel.mcp.envelope import Status, tool_error
+
+        repo = Path(repo_path or ".")
+        index = graph_dir(db_path or repo / ".code-intel" / "graph.db")
 
         async def plan(issue: str, limit: int = 5):
             """How could I fix this issue? Candidate functions, caller impact, tests and local fixes. Limit 1 to 10."""
-            repo = Path(repo_path or ".")
-            index = Path(db_path).parent if db_path else repo / ".code-intel"
             try:
                 answer = make_plan(adapter, index, repo, issue, limit)
             except FileNotFoundError as exc:
