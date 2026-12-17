@@ -126,4 +126,5 @@ jobs:
       - name: Structural build of this repository (no API keys)
         run: |
           "$RUNNER_TEMP/venv/bin/code-intel" build --repo . --db "$RUNNER_TEMP/state/graph.db"
-          test -s "$RUNNER_TEMP/state/manifest.json"
+          # A build publishes graphs/<rev>/ and points CURRENT at it; graph_dir() is how every reader finds it.
+          "$RUNNER_TEMP/venv/bin/python" -c "import sys; from code_intel.freshness.revisions import graph_dir; m = graph_dir(sys.argv[1]) / 'manifest.json'; print(m); sys.exit(not (m.is_file() and m.stat().st_size))" "$RUNNER_TEMP/state/graph.db"
