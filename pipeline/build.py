@@ -19,7 +19,7 @@ from pathlib import Path
 
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import stage
-from pipeline.languages import PHASES, LanguagePlugin, RepoCtx
+from pipeline.languages import PHASES, LanguagePlugin, RepoCtx, all_extensions
 from pipeline.symbol_table import SymbolTable
 
 
@@ -28,6 +28,13 @@ class RepoPlan:
     ctx: RepoCtx
     plugins: list[LanguagePlugin]
     full_walk: bool  # walk every tracked file (root repository) or only the plug-ins' own skeletons
+
+    @property
+    def walk_extensions(self) -> frozenset[str]:
+        """The same config and enabled language files belong in fresh and refreshed root walks."""
+        from pipeline.file_walker import DEFAULT_EXTENSIONS
+
+        return DEFAULT_EXTENSIONS | all_extensions(self.plugins)
 
 
 @dataclass
@@ -76,14 +83,12 @@ def _merge(graph: KnowledgeGraph, part: KnowledgeGraph) -> None:
 
 def build_languages(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], KnowledgeGraph] | None = None) -> LanguageBuild:
     """Run the skeleton and the language phases for every repository plan, in order."""
-    from pipeline.file_walker import DEFAULT_EXTENSIONS, walk_repo
+    from pipeline.file_walker import walk_repo
 
     def _walk_root(plan: RepoPlan) -> KnowledgeGraph:
         ctx = plan.ctx
         ctx.log("Walking repository...")
-        # config/infra files plus every extension a plug-in of this repository indexes
-        extensions = DEFAULT_EXTENSIONS | {ext for p in plan.plugins for ext in p.extensions}
-        walked = walk_repo(ctx.root, extensions=frozenset(extensions), **ctx.walk_kwargs())
+        walked = walk_repo(ctx.root, extensions=plan.walk_extensions, **ctx.walk_kwargs())
         ctx.log(f"Found {walked.node_count} files/folders")
         return walked
 
