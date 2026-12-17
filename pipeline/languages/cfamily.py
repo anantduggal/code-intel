@@ -20,6 +20,7 @@ from pathlib import PurePosixPath
 from code_intel.constants import NodeKind
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.cfamily_emit import ClassIndex, Emitter, ParsedFile, Scope, collect_classes
+from pipeline.languages.cfamily_includes import add_include_edges
 from pipeline.languages.cfamily_macros import macro_rewriter
 from pipeline.languages.cfamily_text import outside_cplusplus, text_guard
 from pipeline.languages.engine import Grammar, LanguageSpec
@@ -96,7 +97,7 @@ class _Sources:
 
 
 class _CFamilyPlugin(BaseLanguagePlugin):
-    maturity = "L1"
+    maturity = "L2"
     spec: LanguageSpec
 
     def __init__(self) -> None:
@@ -125,6 +126,16 @@ class _CFamilyPlugin(BaseLanguagePlugin):
             count += len(emitter.seen)
         classes.link_pending(graph)
         ctx.log(f"Parsed {len(files)} {self.display_name} files: {count} definitions")
+        return graph
+
+    def resolve_imports(self, graph, symtab, ctx):
+        """IMPORTS: each file this language reads -> the repository file each `#include` lands on, or one
+        ExternalModule per header from outside the repository (cfamily_includes.py)."""
+        sources = _Sources(graph, ctx)
+        paths = sources.of_language(self.id)
+        if paths:
+            stats = add_include_edges(graph, sources.file_ids, sources.read, paths, self.id)
+            ctx.log(f"{self.display_name} includes: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         return graph
 
     def _parsed(self, sources: _Sources, paths: list[str]) -> list[ParsedFile]:
