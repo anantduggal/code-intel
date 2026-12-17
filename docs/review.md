@@ -195,6 +195,7 @@ union of two families' findings can be passed as one file, and each side is then
 | `test-regression` (`--run-tests`) | a test code-intel selects for the change passes at the base and fails at the head (error), or a test the change adds fails (warning); the finding quotes the failure and names the changed symbol the test reaches. Opt-in: it runs the repository's tests with `--test-python` (default: code-intel's interpreter) | the test selection, pytest at both commits |
 | `new-dead-code` | new code nothing reaches, or code whose last caller this change removed | dead-code analysis on both sides |
 | `design-drift` | a note: an added or modified function leaves out (or, modified, drops) a practice that at least 2 and two thirds of its siblings share: what they catch and raise, how they log, the context managers they enter (sessions, transactions, locks), an early input check, configuration access, async, a retry decorator, a shared call. Siblings are unchanged, non-test functions doing the same kind of job: the same method in classes sharing a base, the same registration decorator, two or more shared rarely-called callees, or the same leading name word and parameters. Each practice cites two sibling sites | EXTENDS chains, decorators, CALLS edges, parameter names, the siblings' bodies (`code_intel/review/drift.py`) |
+| `unchecked-none` | a function the change newly calls (or calls on a line it added) returns None on some path and a value on others, and a line the change added uses the result as an object (`x.attr`, `x[...]`, `f(...).attr`) with no check of it in between; `x = f() or default` never counts. The evidence is the callee's own `return None` line, outside the diff | CALLS edges at both sides, the callee's body at the head (`code_intel/review/contracts.py`) |
 
 Severity says what happens if the change merges as it is. **error**: it fails at import or call time. **warning**:
 behaviour changes for callers, or a public API breaks. **info**: a note (suspected dead code, an override renamed
@@ -286,7 +287,8 @@ code-intel setup --review                    # install or update; files without 
 code-intel setup --review --dry-run          # show what would change
 code-intel setup --review --remove           # remove the pack's files
 code-intel review main...HEAD --context      # the packet the reviewers read: per changed symbol, the signature
-                                             # before and after, callers (marked outside the diff), tests, hunk
+                                             # before and after, callers (marked outside the diff), tests, the
+                                             # contracts of the functions it newly calls, hunk
 ```
 
 `--llm` adds an older, narrower model pass to the graph checks; evaluation runs use it as one of their arms. It looks
