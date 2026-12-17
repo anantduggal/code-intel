@@ -46,8 +46,25 @@ _TIER = {
     "declared": "import_resolved",
     "configured": "import_resolved",
     "sibling": "global_fuzzy",
+    # C++ (cfamily_cpp_calls.py): a name looked up through the caller's scopes; one of its overloads, by arity; a
+    # method of a receiver's declared type; the one class with a method of that name
+    "scope": "import_resolved",
+    "overload": "import_resolved",
+    "receiver": "receiver_method",
+    "unique_method": "global_fuzzy",
 }
-_CONFIDENCE = {"file": 1.0, "included": 1.0, "unique": 1.0, "declared": 0.9, "configured": 0.9, "sibling": 0.8}
+_CONFIDENCE = {
+    "file": 1.0,
+    "included": 1.0,
+    "unique": 1.0,
+    "declared": 0.9,
+    "configured": 0.9,
+    "sibling": 0.8,
+    "scope": 1.0,
+    "overload": 0.9,
+    "receiver": 0.9,
+    "unique_method": 0.7,
+}
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 # a macro body's text: strings, characters and comments are blanked first; a call there is `name(` not written after
 # `.`, `->` or `##` (a member through a pointer; a pasted name: `luaV_##op(`)
@@ -86,7 +103,7 @@ class _Includes:
         return self._closures[path]
 
 
-class _Functions:
+class Functions:
     """The repository's functions and macros of one language, by name, and which of them a file can call."""
 
     def __init__(self, graph, files: list[ParsedFile], language: str) -> None:
@@ -233,7 +250,7 @@ def _outermost(root, kinds: frozenset[str]):
         stack.extend(reversed(node.named_children))
 
 
-def _function_bodies(root):
+def function_bodies(root):
     """Each function definition in a file, with its body."""
     for node in _outermost(root, frozenset({"function_definition"})):
         body = node.child_by_field_name("body")
@@ -267,18 +284,21 @@ def _named_calls(body):
         stack.extend(reversed(node.named_children))
 
 
-class _Linker:
+class CallLinker:
     """Adds one language's CALLS edges, one per (caller, callee, line), and counts what each rule linked or left out."""
 
-    def __init__(self, graph, files: list[ParsedFile], language: str) -> None:
-        self.graph, self.language = graph, language
-        self.functions = _Functions(graph, files, language)
+    def __init__(self, graph, functions: Functions, language: str) -> None:
+        self.graph, self.functions, self.language = graph, functions, language
         self.stats: Counter = Counter()
         self._seen: set[tuple[str, str, int]] = set()
 
     def call(self, caller: str, name: str, path: str, line: int) -> None:
-        """A call of ``name`` written at ``line`` of ``path``, and, when it names a macro, the calls its body makes."""
+        """A C call of ``name`` written at ``line`` of ``path``."""
         target, rule = self.functions.resolve(name, path)
+        self.link(caller, target, rule, path, line, name)
+
+    def link(self, caller: str, target: Node | None, rule: str, path: str, line: int, name: str) -> None:
+        """The edge to what a call of ``name`` resolved to, and, when that is a macro, to the calls its body makes."""
         self.stats[rule] += 1
         if target is None:
             return
@@ -298,9 +318,9 @@ class _Linker:
 
 def trace_calls(graph, files: list[ParsedFile], language: str) -> dict[str, int]:
     """Add a CALLS edge for each call that resolves; return how many calls each rule linked or left out."""
-    linker = _Linker(graph, files, language)
+    linker = CallLinker(graph, Functions(graph, files, language), language)
     for f in files:
-        for definition, body in _function_bodies(f.tree.root_node):
+        for definition, body in function_bodies(f.tree.root_node):
             caller = linker.functions.by_start.get((f.path, definition.start_point[0] + 1))
             if caller is None:
                 linker.stats["caller_not_a_node"] += 1
