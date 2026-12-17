@@ -63,6 +63,7 @@ def _builtins() -> list[FrameworkPlugin]:
         TemporalPlugin,
         TestRunnerPlugin,
     )
+    from pipeline.frameworks.python_starlette import StarlettePlugin
     from pipeline.frameworks.python_web import FastAPIPlugin, FlaskPlugin
     from pipeline.frameworks.ts_express import ExpressPlugin
     from pipeline.frameworks.ts_nest import NestPlugin
@@ -71,6 +72,7 @@ def _builtins() -> list[FrameworkPlugin]:
     return [
         FastAPIPlugin(),
         FlaskPlugin(),
+        StarlettePlugin(),
         DjangoPlugin(),
         TemporalPlugin(),
         CliPlugin(),
