@@ -197,6 +197,12 @@ def _code_version() -> str:
     return h.hexdigest()[:12]
 
 
+#: Base and head build at once only for a tree of at most this many files. A build's memory grows with the tree: a
+#: 43,000-file repository peaked at 26-32 GB per side, so two at once could exhaust the machine. Above it they build
+#: in turn. CODE_INTEL_REVIEW_AT_ONCE=1 or 0 forces either way.
+AT_ONCE_MAX_FILES = 10_000
+
+
 class SnapshotBuilder:
     """Builds (and caches) the snapshots of one repository."""
 
@@ -229,16 +235,23 @@ class SnapshotBuilder:
 
         Two commits build at once, each in its own ``python -m code_intel.review.side`` process: the builds are
         independent and CPU-bound, so a large repository's review waits about one build instead of two, for the
-        graphs :meth:`at` builds. A working tree, or one commit twice, builds here, in turn. A side that fails raises
-        with its process's reason."""
+        graphs :meth:`at` builds. A working tree, one commit twice, or a tree too large for two builds' memory
+        (:data:`AT_ONCE_MAX_FILES`) builds here, in turn. A side that fails raises with its process's reason."""
         shas = [ref if ref == WORKTREE else resolve_ref(self.repo, ref) for ref in (base, head)]
-        if WORKTREE in shas or shas[0] == shas[1]:
+        if WORKTREE in shas or shas[0] == shas[1] or not self._at_once(shas[1]):
             return self._in_turn(base, head)
         procs = [self._start_side(sha) for sha in shas]
         (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (self._finish_side(*p) for p in procs)
         return (Snapshot(base, shas[0], self._scratch / shas[0], bgraph, bfiles, repo=self.repo),
                 Snapshot(head, shas[1], self._scratch / shas[1], hgraph, hfiles, repo=self.repo),
                 {"base_graph_s": bsecs, "head_graph_s": hsecs, "graphs_at_once": 1})
+
+    def _at_once(self, sha: str) -> bool:
+        """Whether two builds of the tree at *sha* fit at once: by its size, unless CODE_INTEL_REVIEW_AT_ONCE says."""
+        forced = os.environ.get("CODE_INTEL_REVIEW_AT_ONCE", "")
+        if forced in ("0", "1"):
+            return forced == "1"
+        return len(tracked_at(self.repo, sha)) <= AT_ONCE_MAX_FILES
 
     def _start_side(self, sha: str) -> tuple[str, subprocess.Popen[bytes], Path]:
         work = self._scratch / f"side-{sha}"
