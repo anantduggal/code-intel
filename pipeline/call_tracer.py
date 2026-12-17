@@ -1169,6 +1169,16 @@ def _is_type_of(ann: str) -> bool:
     return re.match(r"^(?:[\w.]*\.)?(?:type|Type)\[", ann.strip().strip("'\"")) is not None
 
 
+def _callable_return(ann: str) -> str | None:
+    """What calling a value declared ``Callable[[A, B], R]`` / ``Callable[..., R]`` gives: ``R`` (an ``Optional``
+    around the ``Callable`` unwrapped); any other annotation -> None."""
+    m = re.match(r"^([\w.]+)\[(.*)\]$", _unwrap_optional(ann), re.DOTALL)
+    if m is None or m.group(1).rsplit(".", 1)[-1] != "Callable":
+        return None
+    args = _split_top_level(m.group(2))
+    return args[1] if len(args) == 2 else None
+
+
 def _tuple_item(ann: str, index: int) -> str | None:
     """Element ``index`` of a ``tuple[A, B]`` / ``Tuple[A, B]`` annotation (not ``tuple[A, ...]``)."""
     m = re.match(r"^(?:[\w.]*\.)?(?:tuple|Tuple)\[(.*)\]$", ann.strip().strip("'\""), re.DOTALL)
@@ -1331,7 +1341,11 @@ class _ClassResolver:
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
-        """``T(...)`` / ``a.f(...)``: the class constructed, else the callee's return type."""
+        """``T(...)`` / ``a.f(...)``: the class constructed, else the callee's return type; ``f(...)`` of a name
+        declared ``f: Callable[..., T]`` here: T."""
+        declared = scope.get(hint[1]) if scope and hint[0] == "constructor" else None
+        if declared is not None and declared[0] == "annotation" and (ret := _callable_return(declared[1])):
+            return self.class_ref(ret, file_path)
         cls_id, fn, owner = self._callee(hint[0], hint[1], file_path, ctx_class, scope, depth)
         return cls_id if cls_id is not None else self._returns(fn, owner)
 
