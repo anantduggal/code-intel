@@ -127,7 +127,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
             count += len(emitter.seen)
         classes.link_pending(graph)
         ctx.log(f"Parsed {len(files)} {self.display_name} files: {count} definitions")
-        if self.id == "c":  # C++ calls need overloads, members and templates: not yet (decision 0062)
+        if self.id == "c":  # C++ calls need overloads, members and templates resolved: not traced yet
             self._files[f"{ctx.name}\0{ctx.root}"] = files
         return graph
 
@@ -182,6 +182,7 @@ class CPlugin(_CFamilyPlugin):
 
     id = "c"
     display_name = "C"
+    maturity = "L3"  # calls: cfamily_calls.py
     spec = SPEC_C
     extensions = SPEC_C.extensions
     grammar_module = SPEC_C.grammar_module
