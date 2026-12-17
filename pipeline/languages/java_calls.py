@@ -33,6 +33,7 @@ from typing import Any, ClassVar
 from code_intel.constants import NodeKind
 from pipeline.languages.java_jdk import (
     BOX,
+    FUNCTIONAL_ARITY,
     JAVA_LANG,
     JDK_ANY_RETURNS,
     JDK_CONSTANTS,
@@ -60,6 +61,22 @@ _INT_LITERALS = frozenset({"decimal_integer_literal", "hex_integer_literal", "oc
 _FLOAT_LITERALS = frozenset({"decimal_floating_point_literal", "hex_floating_point_literal"})
 _LITERAL_TYPES = {"I": "int", "L": "long", "D": "double", "F": "float", "C": "char", "B": "boolean", "S": "String"}
 _NULL, _LAMBDA = "\x00null", "\x00lambda"  # argument types of `null` and of a lambda / method reference
+
+
+def _function_hint(a, src: bytes) -> str:
+    """The argument hint of a lambda or method reference: ``λ``, and the number of parameters it takes when the source
+    says it (a lambda's own; 1 for an array constructor reference such as ``int[]::new``)."""
+    if a.type == "method_reference":
+        first = a.named_children[0] if a.named_children else None
+        return "λ1" if first is not None and first.type == "array_type" and _text(a, src).rstrip().endswith("new") else "λ"
+    params = a.child_by_field_name("parameters")
+    if params is None:
+        return "λ"
+    if params.type == "identifier":
+        return "λ1"
+    return f"λ{sum(c.type in ('formal_parameter', 'spread_parameter', 'identifier') for c in params.named_children)}"
+
+
 _WIDENING = {"byte": frozenset({"short", "int", "long", "float", "double"}),
              "short": frozenset({"int", "long", "float", "double"}), "char": frozenset({"int", "long", "float", "double"}),
              "int": frozenset({"long", "float", "double"}), "long": frozenset({"float", "double"}),
@@ -459,7 +476,7 @@ class JavaIndex:
         if t == "null_literal":
             return "N"
         if t in ("lambda_expression", "method_reference"):
-            return "λ"
+            return _function_hint(a, src)
         return self._ir(a, u, src)
 
     def _ir(self, n, u: _Unit, src: bytes) -> tuple:
@@ -753,8 +770,11 @@ class JavaIndex:
             return 1, 0
         if a == _NULL:
             return None if p in PRIMITIVES else (1, 1)
-        if a == _LAMBDA:
-            return None if p in PRIMITIVES or p in UNBOX or p in ("String", "Object") or p.endswith("]") else (1, 0)
+        if a.startswith(_LAMBDA):  # a lambda or method reference: any functional type, of its arity when it says one
+            if p in PRIMITIVES or p in UNBOX or p in ("String", "Object") or p.endswith("]"):
+                return None
+            n, arity = a[len(_LAMBDA):], FUNCTIONAL_ARITY.get(p)
+            return None if n and arity is not None and int(n) != arity else (1, 0)
         if a == p:
             return 1, 3
         if a == "Object" and p not in PRIMITIVES:  # only an Object parameter accepts a value typed Object
@@ -860,7 +880,7 @@ class JavaIndex:
     def arg_type(self, hint, site: CallSite) -> str | None:
         """Erased simple type of a call argument (``int``, ``String[]``, ``Cart``), or None when unknown."""
         if isinstance(hint, str):
-            return _NULL if hint == "N" else _LAMBDA if hint == "λ" else _LITERAL_TYPES.get(hint)
+            return _NULL if hint == "N" else _LAMBDA + hint[1:] if hint.startswith("λ") else _LITERAL_TYPES.get(hint)
         return self.value_type(hint, site)
 
     def value_type(self, ir: tuple | None, site: CallSite) -> str | None:
