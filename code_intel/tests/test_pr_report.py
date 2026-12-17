@@ -157,22 +157,33 @@ def test_prepush_compares_the_branch_with_main(shop):
     assert gate.exit_code == 1
 
 
-def _report(tmp_path, base: dict[str, str], head: dict[str, str]) -> dict:
-    """The report for one commit that turns *base* into *head*, from a graph built at the head."""
+def _report(tmp_path, base: dict[str, str], head: dict[str, str], *, pickled: bytes | bool = False) -> dict:
+    """The report for one commit that turns *base* into *head*, from a graph built at the head. ``pickled``: also
+    write the graph's ``graph.pickle`` beside the database (True), or these bytes there."""
     from code_intel.db import KuzuAdapter
+    from code_intel.graph import KnowledgeGraph
     from code_intel.pr.report import build_report
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
     from code_intel.tests.review_fixture import git as g
+    from pipeline.symbol_table import SymbolTable
 
     root = tmp_path / "repo"
     write_repo(root, base)
     g(root, "commit", "-q", "-m", "base")
     graph = build_python_graph(root, head)
     g(root, "commit", "-q", "-am", "head")
-    a = KuzuAdapter(tmp_path / "g.db")
+    store = tmp_path / "graph"
+    store.mkdir(parents=True)
+    a = KuzuAdapter(store / "graph.db")
     a.init_db()
     a.bulk_load(graph)
-    return build_report(a, str(root), "HEAD~1..HEAD")
+    if pickled is True:
+        KnowledgeGraph.serialize(graph, SymbolTable(), store / "graph.pickle")
+    elif pickled:
+        (store / "graph.pickle").write_bytes(pickled)
+    report = build_report(a, str(root), "HEAD~1..HEAD")
+    report.pop("elapsed_ms")
+    return report
 
 
 def test_removed_symbol_still_referenced_is_reported(tmp_path):
@@ -235,3 +246,54 @@ def test_the_tests_to_run_are_the_tests_with_a_direct_path(tmp_path):
     (hub,) = report["hubs"]
     assert not hub["untested"]
     assert set(hub["tests"]) == {"tests/test_checkout.py", "tests/test_priced.py", "tests/test_cart.py", "tests/test_pricing.py"}
+
+
+# A nested def holds the change, and its owner returns it rather than calling it: no call edge reaches it, so tests
+# reach it only through the def that owns it (the nested hop).
+NESTED = {
+    **PRICING,
+    "shop/pricing.py": PRICING["shop/pricing.py"]
+    + "\n\ndef make_rounder():\n    def rounded(value):\n        return value\n\n    return rounded\n",
+    "shop/cart.py": "from shop.pricing import make_rounder, price_of\n\n\nclass Cart:\n    def total(self, items):\n"
+                    "        return make_rounder()(sum(price_of(i) for i in items))\n\n    def size(self):\n        return 0\n",
+    "tests/conftest.py": "import pytest\n\nfrom shop.cart import Cart\n\n\n@pytest.fixture\ndef cart():\n    return Cart()\n",
+    "tests/test_checkout.py": "def test_total(cart):\n    assert cart.total([{\"price\": 1}]) == 1\n",
+    "tests/test_cart.py": "from shop.cart import Cart\n\n\ndef test_size():\n    assert Cart().size() == 0\n",
+}
+NESTED_HEAD = {**NESTED, "shop/pricing.py": NESTED["shop/pricing.py"].replace("return value", "return round(value, 2)")}
+
+
+def _memory_views(monkeypatch) -> list:
+    """The in-memory views the report builds from now on."""
+    import code_intel.pr.report as report
+
+    made: list = []
+    real = report.MemoryView
+
+    def spy(graph):
+        made.append(graph)
+        return real(graph)
+
+    monkeypatch.setattr(report, "MemoryView", spy)
+    return made
+
+
+def test_the_selection_walks_the_graph_pickle_and_picks_the_tests_the_database_picks(tmp_path, monkeypatch):
+    """With the build's graph.pickle beside the database, the test selection reads the graph from memory (a dict
+    lookup per read, not a query) and the report is the same: tests, hubs and all."""
+    made = _memory_views(monkeypatch)
+    from_db = _report(tmp_path / "db", NESTED, NESTED_HEAD)
+    assert made == []
+    from_memory = _report(tmp_path / "memory", NESTED, NESTED_HEAD, pickled=True)
+    assert len(made) == 1
+    assert from_memory == from_db
+    assert from_db["changed"][0]["name"] == "rounded"
+    assert "tests/test_checkout.py" in from_db["tests"]  # through the owner of the changed nested def
+
+
+def test_an_unreadable_graph_pickle_leaves_the_database_to_answer(tmp_path, monkeypatch):
+    """A pickle from another version, or a damaged one, is not an error: the database answers, as before."""
+    made = _memory_views(monkeypatch)
+    from_db = _report(tmp_path / "db", NESTED, NESTED_HEAD)
+    damaged = _report(tmp_path / "damaged", NESTED, NESTED_HEAD, pickled=b"not a pickle")
+    assert made == [] and damaged == from_db
