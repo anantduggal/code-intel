@@ -46,16 +46,18 @@ _DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
     "IMPORTS": 0.9,
     "USES_TYPE": 0.8,
 }
-# A def nested in a def is returned, passed or registered by its owner (``return wrapper``, a decorated tool
-# function inside ``register_*``), so the owner depends on it. Only DEFINES from a Function/Method to a Function
-# is such a nesting; a class's or file's DEFINES never count (members are seeds, see _seed_members).
+# A def or class nested in a def is returned, passed or registered by its owner (``return wrapper``, a decorated
+# tool function inside ``register_*``, ``formatter_class = Fancy``), so the owner depends on it. Only DEFINES from a
+# Function/Method to one of NESTED_KINDS is such a nesting; a class's or file's DEFINES never count (members are
+# seeds, see _seed_members), so a method of a class nested in a def reaches the def only through its callers.
+NESTED_KINDS = ("Function", "Class")
 _NESTED_DEF_WEIGHT = 0.9
 
 
 def is_dependent_edge(edge_type: str, source_kind: str, target_kind: str) -> bool:
     """Whether an edge's source depends on its target. The one rule for cold queries and the hot hubs."""
     return edge_type in _DEPENDENT_EDGE_WEIGHTS or (
-        edge_type == "DEFINES" and source_kind in ("Function", "Method") and target_kind == "Function")
+        edge_type == "DEFINES" and source_kind in ("Function", "Method") and target_kind in NESTED_KINDS)
 
 
 def dependent_weight(edge_type: str) -> float:

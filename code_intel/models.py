@@ -5,9 +5,10 @@ from code_intel.constants import EdgeType, NodeKind
 
 
 def is_nested_def(node_id: str, kind: str) -> bool:
-    """A def inside a def (``path:outer.inner:Function``). Its name is in scope only inside its owner, so a bare-name
-    lookup ranks it after module-level definitions and methods; ``outer.inner`` names it exactly."""
-    if kind != "Function" or node_id.count(":") < 2:
+    """A def or class inside a def or class (``path:outer.inner:Function``, ``path:outer.Cls:Class``,
+    ``path:Outer.Inner:Class``). Its bare name is in scope only inside its owner, so a bare-name lookup ranks it after
+    module-level definitions and methods; ``outer.inner`` names it exactly."""
+    if kind not in ("Function", "Class") or node_id.count(":") < 2:
         return False
     return "." in node_id.rsplit(":", 2)[1]
 

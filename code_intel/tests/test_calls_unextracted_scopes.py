@@ -59,7 +59,9 @@ def test_no_dangling_call_edges_from_an_unextracted_class(tmp_path: Path) -> Non
     assert ("shop/demo.py:ColorBox.render:Method", "shop/segment.py:Segment:Class") in calls
     assert ("shop/demo.py:ColorBox.Inner:Class", "shop/segment.py:Segment:Class") in calls
     assert (file_id, box) in calls
-    # A class inside a def is still not extracted: its calls run under the def, never from a missing node.
-    assert graph.get_node("shop/demo.py:LocalBox:Class") is None
-    assert ("shop/demo.py:build:Function", "shop/segment.py:Segment:Class") in calls
-    assert ("shop/demo.py:build:Function", "shop/style.py:Style.parse:Method") in calls
+    # A class inside a def is that def's symbol since 2026-12-17 (test_calls_classes_in_defs.py): its body and its
+    # method are their own callers too.
+    local_box = "shop/demo.py:build.LocalBox:Class"
+    assert graph.get_node(local_box) is not None
+    assert (local_box, "shop/segment.py:Segment:Class") in calls
+    assert ("shop/demo.py:build.LocalBox.render:Method", "shop/style.py:Style.parse:Method") in calls

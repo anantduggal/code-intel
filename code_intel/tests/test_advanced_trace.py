@@ -233,6 +233,30 @@ def test_goes_through_a_nested_def_to_what_it_calls(tmp_path) -> None:
                                      "shop/receipts.py:format_receipt:Function"]
     assert "nested def in register_tools" in format_trace(result)
 
+
+def test_goes_through_a_class_defined_in_a_def_to_what_it_calls(tmp_path) -> None:
+    graph = build_python_graph(tmp_path / "repo", {
+        "shop/__init__.py": "",
+        "shop/receipts.py": "def format_receipt(order):\n    return str(order)\n",
+        "shop/tools.py": (
+            "from shop.receipts import format_receipt\n\n\n"
+            "def register_tools(app):\n"
+            "    class ReceiptTool:\n"
+            "        def __init__(self, order):\n"
+            "            self.text = format_receipt(order)\n\n"
+            "    app.add(ReceiptTool)\n"
+        ),
+    })
+    db = KuzuAdapter(tmp_path / "graph.db")
+    db.init_db()
+    db.bulk_load(graph)
+    result = trace(db, "register_tools", "format_receipt")
+    assert result.paths, format_trace(result)
+    assert _ids(result.paths[0]) == ["shop/tools.py:register_tools:Function",
+                                     "shop/tools.py:register_tools.ReceiptTool:Class",
+                                     "shop/tools.py:register_tools.ReceiptTool.__init__:Method",
+                                     "shop/receipts.py:format_receipt:Function"]
+
 def test_near_misses_resolve_or_suggest(adapter) -> None:
     near = resolve(adapter, "BaseJob.run")  # no such class, but one method named run
     assert near.best.id == "shop/jobs.py:Job.run:Method" and near.how.startswith("nearest")

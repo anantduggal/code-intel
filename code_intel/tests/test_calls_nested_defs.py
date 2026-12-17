@@ -91,7 +91,7 @@ def test_a_registered_closure_lives_with_its_owner(tmp_path: Path) -> None:
         dead_code=True,
     )
     node = g.get_node(TOOL)
-    assert node is not None and (node.metadata or {}).get("dead_code_status") != "dead"
+    assert node is not None and (node.metadata or {}).get("dead_status") == "alive"
 
 
 def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path) -> None:

@@ -1688,17 +1688,17 @@ def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
 
 
 def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """A nested def lives as long as its owner, when the owner uses it.
+    """A def or class nested in a def lives as long as its owner, when the owner uses it.
 
     It is reached by being returned, passed or registered (``return wrapper``, ``@app.tool()`` on a closure,
-    ``executor.submit(work)``), none of which is a CALLS edge. Since 2026-12-16 nested defs are their own nodes
-    (``outer.inner``). Counting the owner as a user keeps them exactly as alive as before, when their body was part
-    of the owner. A def whose owner never reads its name (``unread_nested`` on its File node,
-    pipeline/unused_nested.py) gets no use: nothing else can see it.
+    ``executor.submit(work)``, ``formatter_class = Fancy``), none of which is a CALLS edge. Since 2026-12-16 nested
+    defs are their own nodes (``outer.inner``), and since 2026-12-17 nested classes. Counting the owner as a user
+    keeps them exactly as alive as before, when their body was part of the owner. A def whose owner never reads its
+    name (``unread_nested`` on its File node, pipeline/unused_nested.py) gets no use: nothing else can see it.
     """
     unread = _unread_nested_lines(graph)
     return [(owner, n.id, 1.0) for n in graph.iter_nodes()
-            if n.kind == NodeKind.FUNCTION and (owner := (n.metadata or {}).get("nested_in"))
+            if n.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and (owner := (n.metadata or {}).get("nested_in"))
             and n.start_line not in unread.get(n.file_path, ())]
 
 

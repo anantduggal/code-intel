@@ -32,7 +32,7 @@ from code_intel.advanced.resolve import (
     resolve,
 )
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.tools.impact import dependent_weight
+from code_intel.mcp.tools.impact import NESTED_KINDS, dependent_weight
 
 DEFAULT_MAX_HOPS = 6
 DEFAULT_MAX_PATHS = 5
@@ -168,15 +168,16 @@ def _expand(
                 kinds[src] = kind or ""
                 out.append((src, dst, EdgeInfo(_OVERRIDE, OVERRIDE_CONFIDENCE, None)))
 
-    # A def reaches the defs nested in it: the owner returns, registers or calls them, and their calls are theirs
-    # (``outer.inner`` nodes, DEFINES owner -> inner), so a path through a closure goes owner -> closure -> callee.
+    # A def reaches the defs and classes nested in it: the owner returns, registers or calls them, and their calls
+    # are theirs (``outer.inner`` nodes, DEFINES owner -> inner), so a path through a closure goes owner -> closure
+    # -> callee.
     if "CALLS" in edge_types:
         weight = dependent_weight("DEFINES")  # the weight impact gives the same link
         if forward:
             rows = adapter.query(
                 "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
-                "AND a.kind IN $def_kinds AND b.kind = 'Function' RETURN a.id, b.id, b.kind",
-                {"ids": list(ids), "def_kinds": list(_DEF_KINDS)},
+                "AND a.kind IN $def_kinds AND b.kind IN $nested_kinds RETURN a.id, b.id, b.kind",
+                {"ids": list(ids), "def_kinds": list(_DEF_KINDS), "nested_kinds": list(NESTED_KINDS)},
             )
             for src, dst, kind in rows:
                 kinds[dst] = kind or ""
@@ -184,8 +185,8 @@ def _expand(
         else:
             rows = adapter.query(
                 "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids AND r.type = 'DEFINES' "
-                "AND a.kind IN $def_kinds AND b.kind = 'Function' RETURN a.id, b.id, a.kind",
-                {"ids": list(ids), "def_kinds": list(_DEF_KINDS)},
+                "AND a.kind IN $def_kinds AND b.kind IN $nested_kinds RETURN a.id, b.id, a.kind",
+                {"ids": list(ids), "def_kinds": list(_DEF_KINDS), "nested_kinds": list(NESTED_KINDS)},
             )
             for src, dst, kind in rows:
                 kinds[src] = kind or ""
