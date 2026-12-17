@@ -85,6 +85,7 @@ _PRIMITIVES = frozenset({"bool", "char", "str", "u8", "u16", "u32", "u64", "u128
                          "i128", "isize", "f32", "f64", "String"})
 _TOKEN = re.compile(r"'[A-Za-z_]\w*|[A-Za-z_]\w*|::|->|[<>,&()\[\];+=*!?]|\S")
 _CALLABLE = frozenset({"fn", "method", "macro"})
+_NO_CALL = (None, None, None)
 _MISSING = object()
 _FN_TRAITS = frozenset({"Fn", "FnMut", "FnOnce"})
 # std traits an owned wrapper implements itself: ``boxed.fmt(f)`` is Box's Display impl, not the inner type's
@@ -639,48 +640,63 @@ class CallTracer:
             self.stats["macro_bodies"] += 1
 
     def resolve_call(self, node, src: bytes, frame: Frame, cache) -> tuple:
+        """A call's callee, its resolution tier and extra edge metadata, read by the callee's shape (`_CALLEE`);
+        ``(None, None, None)`` when it cannot be told."""
         key = node.id
         if key in cache:
             return cache[key]
-        cache[key] = (None, None, None)  # recursion guard
-        fn = node.child_by_field_name("function")
-        out: tuple = (None, None, None)
-        if fn is not None and fn.type == "generic_function":
-            fn = fn.child_by_field_name("function")
-        if fn is None:
-            pass
-        elif fn.type == "field_expression":
-            recv = self.infer(fn.child_by_field_name("value"), src, frame, cache)
-            field = fn.child_by_field_name("field")
-            if field is not None and recv is not None:
-                self.hint_closures(node, recv, _t(field, src), cache)
-                found = self.find_method(recv, _t(field, src))
-                if found is not None:
-                    out = (found[0], "receiver_method", {"dispatch": "trait"} if found[1] else {})
-                    self.hint_from_signature(node, found[0], recv, cache)
-                else:
-                    self.stats["method_unresolved_known_receiver" if recv.kind in ("item", "bound")
-                               else "method_external"] += 1
-            elif field is not None:
-                self.stats["method_unknown_receiver"] += 1
-        elif fn.type == "identifier":
-            name = _t(fn, src)
-            if name not in frame.env:
-                item = self.value(name, frame)
-                if item is not None:
-                    out = (item, self.tier(frame, item), {})
-                    self.hint_from_signature(node, item, None, cache)
-        elif fn.type == "scoped_identifier":
-            item = self.path_value(fn, src, frame)
-            if item is not None:
-                item = self.by_argument(item, node, src, frame, cache)
-            elif _t(fn, src).replace(" ", "") in ("Default::default", "std::default::Default::default"):
-                item = self.expected_default(node, src, frame)
-            if item is not None:
-                out = (item, self.tier(frame, item), {})
-                self.hint_from_signature(node, item, None, cache)
+        cache[key] = _NO_CALL  # recursion guard
+        fn = _callee_of(node)
+        step = self._CALLEE.get(fn.type) if fn is not None else None
+        out = step(self, node, fn, src, frame, cache) if step is not None else _NO_CALL
         cache[key] = out
         return out
+
+    def _call_method(self, node, fn, src: bytes, frame: Frame, cache) -> tuple:
+        """``recv.name(..)``: the method found on the receiver's type, counted by why when it is not found."""
+        recv = self.infer(fn.child_by_field_name("value"), src, frame, cache)
+        field = fn.child_by_field_name("field")
+        if field is None:
+            return _NO_CALL
+        if recv is None:
+            self.stats["method_unknown_receiver"] += 1
+            return _NO_CALL
+        self.hint_closures(node, recv, _t(field, src), cache)
+        found = self.find_method(recv, _t(field, src))
+        if found is None:
+            self.stats["method_unresolved_known_receiver" if recv.kind in ("item", "bound") else "method_external"] += 1
+            return _NO_CALL
+        out = (found[0], "receiver_method", {"dispatch": "trait"} if found[1] else {})
+        self.hint_from_signature(node, found[0], recv, cache)
+        return out
+
+    def _call_name(self, node, fn, src: bytes, frame: Frame, cache) -> tuple:
+        """``name(..)``: the function the name means here, unless the name is a local binding."""
+        name = _t(fn, src)
+        return self._called(node, None if name in frame.env else self.value(name, frame), frame, cache)
+
+    def _call_path(self, node, fn, src: bytes, frame: Frame, cache) -> tuple:
+        """``Type::name(..)``: the path's function, chosen among a trait's impls by the argument; a bare
+        ``Default::default()`` is the expected type's own."""
+        item = self.path_value(fn, src, frame)
+        if item is not None:
+            item = self.by_argument(item, node, src, frame, cache)
+        elif _t(fn, src).replace(" ", "") in ("Default::default", "std::default::Default::default"):
+            item = self.expected_default(node, src, frame)
+        return self._called(node, item, frame, cache)
+
+    def _called(self, node, item, frame: Frame, cache) -> tuple:
+        if item is None:
+            return _NO_CALL
+        out = (item, self.tier(frame, item), {})
+        self.hint_from_signature(node, item, None, cache)
+        return out
+
+    _CALLEE: ClassVar[dict[str, Callable[..., tuple]]] = {
+        "field_expression": _call_method,
+        "identifier": _call_name,
+        "scoped_identifier": _call_path,
+    }
 
     def by_argument(self, item, call, src: bytes, frame: Frame, cache):
         """``Type::from(x)`` with several ``impl From<X> for Type``: the impl whose trait argument is x's type.
