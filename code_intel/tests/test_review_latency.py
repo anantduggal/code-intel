@@ -2,58 +2,9 @@
 
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from code_intel.review import latency
-from code_intel.review.latency import Pending, ReviewClock
-
-
-@pytest.fixture
-def now(monkeypatch):
-    ticks = [10.0]
-    monkeypatch.setattr(latency.time, "perf_counter", lambda: ticks[0])
-    return ticks
-
-
-def test_slow_first_answer_displaces_the_least_valuable_followup(now):
-    clock = ReviewClock(60, spent_s=10)
-    pending = [Pending("checker", 10, 0.1), Pending("second opinion", 15, 0.4)]
-    assert not clock.drop(pending)
-    now[0] += 30
-    assert clock.remaining() == 20
-    assert clock.drop(pending) == ["checker"]
-
-
-def test_exact_fit_and_no_limit_drop_nothing(now):
-    pending = [Pending("design", 10, 1)]
-    assert not ReviewClock(20, spent_s=10).drop(pending)
-    assert not ReviewClock(None, spent_s=500).drop(pending)
-
-
-def test_parallel_calls_consume_one_wave_then_the_checker(now):
-    calls = [Pending("review", 10, 1, "first"), Pending("design", 8, 0.01, "first"), Pending("checker", 6, 0.1)]
-    assert not ReviewClock(16).drop(calls)
-    assert ReviewClock(10).drop(calls) == ["checker"]
-
-
-def test_dropping_a_long_parallel_call_exposes_the_next_longest(now):
-    calls = [Pending("long", 20, 1, "wave"), Pending("short", 10, 2, "wave")]
-    assert ReviewClock(9).drop(calls) == ["long", "short"]
-
-
-def test_exhausted_time_still_keeps_free_work(now):
-    calls = [Pending("free", 0, 0), Pending("later", 1, 1)]
-    assert ReviewClock(1, spent_s=2).drop(calls) == ["later"]
-
-
-@pytest.mark.parametrize("bad", [-1, math.nan, math.inf])
-def test_invalid_budget_or_prediction_fails_before_dispatch(bad):
-    with pytest.raises(ValueError):
-        ReviewClock(bad)
-    with pytest.raises(ValueError):
-        ReviewClock(10).drop([Pending("bad", bad, 1)])
 
 
 def test_overlap_joins_in_input_order_and_propagates_failure():

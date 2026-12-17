@@ -21,6 +21,7 @@ and why. The ledger fits values and costs from it.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
@@ -110,7 +111,7 @@ class CostModel:
 @dataclass(frozen=True)
 class Budget:
     dollars: float | None = None
-    seconds: float | None = None  # the model parts' share of the PR's time budget; graph time is logged apart
+    seconds: float | None = None  # from request entry, including graph update
 
 
 @dataclass
@@ -136,6 +137,7 @@ class Plan:
     steps: list[Step]
     items: list[Item] = field(default_factory=list)  # the skills and checklists to load
     notes: list[str] = field(default_factory=list)
+    elapsed_s: float = 0.0  # already spent when the plan was made
 
     def runs(self, part: str) -> bool:
         return any(s.part == part and s.decision == "run" for s in self.steps)
@@ -158,6 +160,7 @@ class Plan:
             "why": self.why,
             "features": asdict(self.features),
             "budget": asdict(self.budget),
+            "elapsed_before_plan_s": self.elapsed_s,
             "draws": self.draws,
             "checker": self.runs("checker"),
             "steps": [asdict(s) for s in self.steps],
@@ -183,6 +186,8 @@ def plan(
     budget: Budget = NO_BUDGET,
     cost: CostModel = DEFAULT_COST,
     ledger: dict[str, float] | None = None,
+    elapsed_s: float | None = None,
+    checker: bool = True,
 ) -> Plan:
     """The tier, then every part with its value and cost, then the drops the budget forces."""
     f = features(report)
@@ -195,7 +200,11 @@ def plan(
         _checker(tier, cost, ledger or {}),
         *(_item(i, draws, cost, ledger or {}) for i in found),
     ]
-    p = Plan(tier, why, f, budget, steps)
+    spent = report.stats.get("elapsed_s", 0.0) if elapsed_s is None else elapsed_s
+    if not checker:
+        disabled = next(step for step in steps if step.part == "checker")
+        disabled.decision, disabled.why = "skipped", "checker disabled"
+    p = Plan(tier, why, f, budget, steps, elapsed_s=spent)
     _fit(p, cost)
     p.items = [i for i in found if p.runs(i.name)]
     return p
@@ -256,6 +265,35 @@ def _valued(step: Step, prior: str, ledger: dict[str, float]) -> Step:
     return step
 
 
+def _remaining(budget: Budget, elapsed_s: float) -> float:
+    if not math.isfinite(elapsed_s) or elapsed_s < 0:
+        raise ValueError("elapsed seconds must be finite and nonnegative")
+    limit = budget.seconds
+    if limit is None:
+        return math.inf
+    if not math.isfinite(limit) or limit < 0:
+        raise ValueError("time budget must be finite and nonnegative")
+    return max(0.0, limit - elapsed_s)
+
+
+def admit_checker(plan: Plan, *, elapsed_s: float, findings: int) -> bool:
+    """Reconsider only the pending checker, using observed wall since request entry."""
+    step = next(s for s in plan.steps if s.part == "checker")
+    if step.decision != "run":
+        return False
+    step.detail["elapsed_before_s"] = elapsed_s
+    if not findings:
+        step.decision, step.why = "skipped", "no findings to check"
+        return False
+    if step.seconds > _remaining(plan.budget, elapsed_s):
+        if step.required:
+            plan.notes.append("required checker predicted to exceed the remaining time")
+        else:
+            step.decision, step.why = "dropped", "insufficient wall time after the review"
+            return False
+    return True
+
+
 def _fit(p: Plan, cost: CostModel) -> None:
     """Route off the optional parts the ledger shows do not pay, then drop the rest least value per cost first,
     until the plan fits both budgets."""
@@ -264,16 +302,19 @@ def _fit(p: Plan, cost: CostModel) -> None:
             s.decision, s.why = "dropped", f"the ledger's value {s.value} is at or below the floor {LEDGER_FLOOR}"
     if p.budget.dollars is not None and cost.price is None:
         p.notes.append("no price for the review model: the dollar budget is not enforced")
+    available = Budget(dollars=p.budget.dollars, seconds=_remaining(p.budget, p.elapsed_s))
     optional = sorted(
-        (s for s in p.steps if s.decision == "run" and not s.required), key=lambda s: s.value / max(1e-9, _share(s, p.budget))
+        (s for s in p.steps if s.decision == "run" and not s.required), key=lambda s: s.value / max(1e-9, _share(s, available))
     )
-    for s in optional:
-        over = _over(p)
-        if not over:
-            return
-        s.decision, s.why = "dropped", f"over the {over} budget: least value per cost"
-    if over := _over(p):
-        p.notes.append(f"over the {over} budget with the required parts alone")
+    while over := _over(p):
+        # A parallel draw saves money only. Reconsider it if time fits but price no longer does.
+        unit = "seconds" if over == "time" else "dollars"
+        cut = next((s for s in optional if getattr(s, unit)), None)
+        if cut is None:
+            p.notes.append(f"over the {over} budget with the required parts alone")
+            break
+        cut.decision, cut.why = "dropped", f"over the {over} budget: least value per cost"
+        optional.remove(cut)
 
 
 def _share(s: Step, b: Budget) -> float:
@@ -283,7 +324,7 @@ def _share(s: Step, b: Budget) -> float:
 
 def _over(p: Plan) -> str:
     run = [s for s in p.steps if s.decision == "run"]
-    if p.budget.seconds is not None and sum(s.seconds for s in run) > p.budget.seconds:
+    if sum(s.seconds for s in run) > _remaining(p.budget, p.elapsed_s):
         return "time"
     dollars = sum(s.dollars or 0.0 for s in run)
     return "dollar" if p.budget.dollars is not None and dollars > p.budget.dollars else ""
