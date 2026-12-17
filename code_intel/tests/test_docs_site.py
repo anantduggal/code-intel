@@ -225,30 +225,63 @@ def test_numbers_come_from_the_script() -> None:
     assert mod.MARK_START in readme
 
 
-def test_docs_examples_run_on_a_fixture_repo(tmp_path: Path) -> None:
-    """The quickstart's build -> docs sequence, on a tiny repo instead of a clone."""
+# A quickstart command the test does not run: a server runs until it is stopped.
+NOT_RUN = {"serve"}
+
+
+def _quickstart_runs() -> list[list[str]]:
+    """The quickstart's own `code-intel ...` lines in page order, as the argv after `code-intel`. A line that only
+    passes the name to another tool (`claude mcp add code-intel ...`) is not one."""
+    runs = []
+    for line in _shell_lines((DOCS / "quickstart.md").read_text(encoding="utf-8")):
+        for part in re.split(r"&&|;|\|", line):
+            words = shlex.split(part)
+            if words[:1] == ["code-intel"] and len(words) > 1 and words[1] not in NOT_RUN:
+                runs.append(words[1:])
+    return runs
+
+
+def _on_fixture(word: str, repo: Path, tmp: Path) -> str:
+    """A quickstart path, moved onto the fixture: the `click` checkout becomes the fixture repo, /tmp the test's folder."""
+    if word == "click" or word.startswith("click/"):
+        return str(repo / word.removeprefix("click").lstrip("/"))
+    if word.startswith("/tmp/"):
+        return str(tmp / word.removeprefix("/tmp/"))
+    return word
+
+
+def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
+    """Every quickstart command that ends on its own runs, in the page's order, on a tiny repo in place of the click
+    clone. A command that fails, or one that only works after a later step, fails the test."""
     import subprocess
 
     from click.testing import CliRunner
 
     from code_intel.tests.graph_fixture import write_repo
 
-    repo = write_repo(tmp_path / "shop", {
-        "shop/__init__.py": '"""A tiny shop."""\n',
-        "shop/cart.py": "def total(items):\n    return sum(items)\n\n\ndef checkout(items):\n    return total(items)\n",
-    })
-    env = {**os.environ, "GIT_AUTHOR_NAME": "Dana Shop", "GIT_AUTHOR_EMAIL": "dana@example.com",
-           "GIT_COMMITTER_NAME": "Dana Shop", "GIT_COMMITTER_EMAIL": "dana@example.com"}
+    repo = write_repo(
+        tmp_path / "click",
+        {
+            "shop/__init__.py": '"""A tiny shop."""\n',
+            "shop/cart.py": "def total(items):\n    return sum(items)\n\n\ndef checkout(items):\n    return total(items)\n",
+        },
+    )
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Dana Shop",
+        "GIT_AUTHOR_EMAIL": "dana@example.com",
+        "GIT_COMMITTER_NAME": "Dana Shop",
+        "GIT_COMMITTER_EMAIL": "dana@example.com",
+    }
     subprocess.run(["git", "commit", "-q", "-m", "shop"], cwd=repo, check=True, env=env)
-    db = repo / ".code-intel" / "graph.db"
+    runs = _quickstart_runs()
+    assert {"build", "docs"} <= {argv[0] for argv in runs}, runs
     runner = CliRunner()
-    built = runner.invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
-    assert built.exit_code == 0, built.output
-    out = tmp_path / "docs"
-    docs = runner.invoke(cli, ["docs", "--repo", str(repo), "--out", str(out), "--no-git"])
-    assert docs.exit_code == 0, docs.output
-    assert "Wrote" in docs.output and (out / "modules" / "shop.md").is_file()
-    assert "> A tiny shop." in (out / "modules" / "shop.md").read_text()
+    for argv in runs:
+        result = runner.invoke(cli, [_on_fixture(word, repo, tmp_path) for word in argv])
+        assert result.exit_code == 0, (argv, result.output)
+    pages = list(tmp_path.rglob("modules/shop.md"))
+    assert pages and "> A tiny shop." in pages[0].read_text()
 
 
 DECISIONS = sorted((DOCS / "decisions").glob("[0-9][0-9][0-9][0-9]-*.md"))
