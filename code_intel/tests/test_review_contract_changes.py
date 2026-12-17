@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from code_intel.review.engine import review
+from code_intel.review.model import Finding
 
 CATALOG = """class CardDeclined(LookupError):
     pass
@@ -90,7 +91,7 @@ def shown_count(items):
 """
 
 
-def _contracts(git_repo, head: str) -> dict[str, object]:
+def _contracts(git_repo, head: str) -> dict[str, Finding]:
     repo = git_repo("shop")
     repo.write("shop/__init__.py", "")
     repo.write("shop/catalog.py", CATALOG)
@@ -102,7 +103,7 @@ def _contracts(git_repo, head: str) -> dict[str, object]:
     return {f.facts["contract"]: f for f in found}
 
 
-def _at_risk(f) -> list[str]:
+def _at_risk(f: Finding) -> list[str]:
     return [f"{e.path}:{e.line} {e.note}" for e in f.evidence[1:]] if f.severity == "warning" else []
 
 
