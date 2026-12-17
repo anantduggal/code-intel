@@ -328,9 +328,16 @@ def ci_python(ci_root: Path, explicit: str | None) -> str:
     An existing .venv is re-synced when uv.lock changed since the harness last synced it. Without that check, a venv
     synced before a dependency landed builds every graph with an ImportError: after main added pyarrow (bulk copy
     into Kuzu), a week-old .venv failed every B/S/G graph build with "No module named 'pyarrow'". ``--inexact`` keeps
-    packages the lock does not name (a dev overlay's pytest), so a sync never removes a tool someone is using."""
+    packages the lock does not name (a dev overlay's pytest), so a sync never removes a tool someone is using.
+
+    Only another checkout (``--ci-ref``) is synced. The checkout the harness runs from serves with this interpreter, and
+    nothing is synced or written there: a sync replaces packages under the running interpreter. On CI's Python 3.11
+    job, the test suite's own venv was synced to 3.12 mid-run, and every module not yet imported was gone. Whoever
+    starts the harness syncs its venv first."""
     if explicit:
         return explicit
+    if ci_root.resolve() == REPO_ROOT.resolve():
+        return sys.executable
     venv = ci_root / ".venv" / "bin" / "python"
     lock = ci_root / "uv.lock"
     stamp = ci_root / ".venv" / LOCK_STAMP

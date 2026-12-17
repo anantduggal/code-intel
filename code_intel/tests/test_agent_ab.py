@@ -793,6 +793,15 @@ def test_diagnose_misses_names_the_nested_def_gap(tmp_path):
     assert d["fp"] == [("pkg/m.py:outer", "agent: added")] and not d["stopped_early"]
 
 
+def test_the_checkout_the_harness_runs_from_is_never_synced(monkeypatch):
+    """CI's Python 3.11 job: tests started the harness with arms that serve code-intel and no --ci-python, and its
+    `uv sync --python 3.12` in the repo root swapped the suite's own venv mid-run. That checkout now serves with the
+    running interpreter, and nothing is synced or written there."""
+    calls = []
+    monkeypatch.setattr(run.subprocess, "run", lambda argv, **kw: calls.append(argv))
+    assert run.ci_python(run.REPO_ROOT, None) == sys.executable and calls == []
+
+
 def test_ci_python_resyncs_a_venv_older_than_its_lockfile(tmp_path, monkeypatch):
     """A venv synced before a dependency landed (pyarrow, for the bulk copy into Kuzu) failed every graph build. The
     harness re-syncs when uv.lock changed since its last sync, and only then."""
