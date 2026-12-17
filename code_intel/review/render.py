@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from code_intel.review.model import Finding, Report
 
 if TYPE_CHECKING:
+    from code_intel.review.design import DesignNote
     from code_intel.review.issues import Answer, Cite, Issue
 
 _ICON = {"error": "✖", "warning": "▲", "info": "·"}
@@ -130,6 +131,7 @@ def render_answer(report: Report, answer: Answer) -> str:
         out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
         out += [f"   fix        {issue.fix}"] if issue.fix else []
         out += [f"   severity   {issue.why}"] if issue.why else []
+    out += _design_text(answer)
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
     return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}"]) + "\n"
 
@@ -144,10 +146,35 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
         lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
     for n, issue in enumerate(answer.issues, 1):
         lines += ["", f"#### {n}. {issue.severity.upper()} · `{_loc(issue.path, issue.line)}`", "", issue_comment(issue)]
+    lines += _design_markdown(answer)
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
     counts = {s: answer.counts()[s] for s in ("blocker", "major", "minor")}
     return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "",
                       f"<!-- code-intel-review: {json.dumps(counts, separators=(',', ':'))} -->"]) + "\n"
+
+
+def _backing(note: DesignNote, md: bool = False) -> str:
+    """What backs a design note: the project's docs it cites, and the quoted line that makes the choice."""
+    tick = "`" if md else ""
+    docs = f"the docs {', '.join(f'{tick}[{d}]{tick}' for d in note.docs)}; " if note.docs else "the code only; "
+    return docs + f"the change {tick}{_first_line(note.text)}{tick}"
+
+
+def _design_text(answer: Answer) -> list[str]:
+    """DESIGN NOTES: each decision the change makes, with the alternative, why, and what backs it."""
+    out = ["", "DESIGN NOTES"] if answer.design else []
+    for n, d in enumerate(answer.design, 1):
+        out += [f"{n}  {_loc(d.path, d.line)}", f"   choice       {_flat(d.choice)}", f"   alternative  {_flat(d.alternative)}",
+                f"   why          {_flat(d.why)}", f"   backed by    {_backing(d)}"]
+    return out
+
+
+def _design_markdown(answer: Answer) -> list[str]:
+    out = ["", "**Design notes**", ""] if answer.design else []
+    for d in answer.design:
+        out += [f"- `{_loc(d.path, d.line)}`: {_cell(d.choice)}", f"  - instead of: {_cell(d.alternative)}",
+                f"  - why: {_cell(d.why)}", f"  - backed by: {_backing(d, md=True)}"]
+    return out
 
 
 def issue_comment(issue: Issue) -> str:

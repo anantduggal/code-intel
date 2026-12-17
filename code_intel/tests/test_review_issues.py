@@ -58,11 +58,11 @@ def shop(git_repo):
 @pytest.fixture
 def model(monkeypatch):
     """A fake backend: answers with the issues set on it, and keeps every prompt it was asked."""
-    state: dict[str, Any] = {"issues": [], "prompts": []}
+    state: dict[str, Any] = {"issues": [], "design": [], "prompts": []}
 
     def complete(prompt, _model):
         state["prompts"].append(prompt)
-        return json.dumps({"issues": state["issues"]})
+        return json.dumps({"issues": state["issues"], "design": state["design"]})
 
     def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
         state["checks"].append(prompt)
@@ -366,3 +366,52 @@ def test_with_docs_context_the_model_reads_the_passage_and_the_rule_for_it(docum
     without, with_docs = model["prompts"][0], model["prompts"][-1]
     assert "never None" not in without and DOC_RULE not in without
     assert "never None" in with_docs and DOC_RULE in with_docs
+
+
+# -- Design notes (with --docs-context): the decisions a change makes, grounded like issues -----------------------------
+
+NOTE = {
+    "choice": "An empty cart now has no total: `order_total` returns None.",
+    "alternative": "Return 0 for an empty cart.",
+    "why": "The README promises an order_total of 0 for an empty cart, never None.",
+    "path": "shop/cart.py",
+    "line": 3,
+    "text": "return None",
+    "facts": ["[doc:README.md:3]", "[doc:NOT/LISTED.md:1]"],
+}
+
+
+def test_a_design_note_names_the_choice_the_alternative_and_why_backed_by_the_projects_docs(documented, model):
+    model["design"] = [NOTE]
+    data = json.loads(run(documented, "--docs-context", "--format", "json")[1])
+    (note,) = data["design"]
+    assert (note["path"], note["line"], note["text"]) == ("shop/cart.py", 3, "return None")
+    assert note["backing"] == ["doc:README.md:3"]  # an id the review did not list backs nothing
+    assert data["stats"]["design"] == {"asked": 2, "kept": 1, "not_grounded": 0}  # two draws named it: one decision
+    text = run(documented, "--docs-context")[1]
+    assert "DESIGN NOTES\n1  shop/cart.py:3\n   choice       An empty cart now has no total" in text
+    assert "   alternative  Return 0 for an empty cart.\n" in text
+    assert "   backed by    the docs [doc:README.md:3]; the change return None" in text
+    assert "**Design notes**" in run(documented, "--docs-context", "--format", "markdown")[1]
+
+
+@pytest.mark.parametrize(
+    "bad, why",
+    [
+        ({"text": "return 0 if not items"}, "the quoted line is not at shop/cart.py:3"),
+        ({"path": "README.md", "line": 1, "text": "# Shop and its carts"}, "README.md"),
+        ({"alternative": ""}, "no choice, alternative or why"),
+    ],
+)
+def test_a_design_note_without_its_place_and_quote_in_the_change_is_a_counted_note(documented, model, bad, why):
+    model["design"] = [NOTE | bad]
+    data = json.loads(run(documented, "--docs-context", "--format", "json")[1])
+    assert data["design"] == [] and data["stats"]["design"]["not_grounded"] == 2
+    assert any(n.startswith("design note not grounded (") and why in n for n in data["notes"])
+
+
+def test_without_docs_context_no_design_is_asked_or_shown(documented, model):
+    model["design"] = [NOTE]
+    data = json.loads(run(documented, "--format", "json")[1])
+    assert data["design"] == [] and "design" not in data["stats"]
+    assert all('"design"' not in p for p in model["prompts"])

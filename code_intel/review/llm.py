@@ -284,9 +284,9 @@ Answer with one JSON object and nothing else:
 "symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
 "evidence": [{{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", \
 "text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}}], \
-"fix": "<one sentence>"}}]}}
-Copy evidence from {source}, with their paths and lines. Report at most {n} issues, the most likely real first. \
-If nothing is wrong, answer {{"issues": []}}."""
+"fix": "<one sentence>"}}]{design_schema}}}
+Copy evidence from {source}, with their paths and lines. Report at most {n} issues, the most likely real first.{design_ask} \
+{empty}"""
 
 #: The prompt's parts that name code-intel; the plain-model control of an evaluation gets the other column, so the two
 #: arms differ in code-intel alone.
@@ -303,8 +303,28 @@ _WITH = {
 }
 
 
-def issues_prompt(max_issues: int, facts: bool = True) -> str:
-    return ISSUES.format(n=max_issues, **_WITH[facts])
+_NO_DESIGN = {"design_schema": "", "design_ask": "", "empty": 'If nothing is wrong, answer {"issues": []}.'}
+
+
+def issues_prompt(max_issues: int, facts: bool = True, design: bool = False) -> str:
+    """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
+    in the same answer."""
+    from code_intel.review import design as notes
+
+    asked = {
+        "design_schema": notes.SCHEMA,
+        "design_ask": notes.ASK.format(n=notes.MAX_NOTES),
+        "empty": 'If nothing is wrong, "issues" is [].',
+    }
+    return ISSUES.format(n=max_issues, **_WITH[facts], **(asked if design else _NO_DESIGN))
+
+
+@dataclass
+class Drafts:
+    """What the model answered, before grounding: its issues and, when asked, the design decisions it names."""
+
+    issues: list[dict[str, Any]] = field(default_factory=list)
+    design: list[dict[str, Any]] = field(default_factory=list)
 
 
 def parse_issues(text: str) -> list[dict[str, Any]]:
@@ -332,26 +352,35 @@ def issues_pass(
     max_issues: int = 10,
     draws: int = 1,
     facts: bool = True,
+    design: bool = False,
     log: Callable[[str], None] = lambda _m: None,
-) -> list[dict[str, Any]]:
+) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
-    control): every draw's, each place once (the first draw's wording). Grounding and severity come after
-    (:mod:`code_intel.review.issues`)."""
+    control): every draw's, each place once (the first draw's wording). ``design`` (with facts): also every draw's
+    design notes. Grounding and severity come after (:mod:`code_intel.review.issues`)."""
+    from code_intel.review.design import parse_design
+
     if facts and report.context is None:
-        return []
+        return Drafts()
+    design = design and facts
     context = pack_context(report, report.context) if facts else None
     diff = diff_text(repo, report.base_sha, report.head_sha)
     prompt = build_prompt(
-        diff, context, reach=reach if facts else "", instructions=issues_prompt(max_issues, facts), depends=_depends(repo, report, diff)
+        diff,
+        context,
+        reach=reach if facts else "",
+        instructions=issues_prompt(max_issues, facts, design),
+        depends=_depends(repo, report, diff),
     )
     log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
     # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
     docs = sum(f.kind == "doc" for f in report.facts) if facts else 0  # the project's docs: counted apart from code facts
     report.stats["model_prompt"] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
-    claims: list[dict[str, Any]] = []
+    out = Drafts()
     for answer in _ask(complete, prompt, model, draws):
-        claims += [c for c in parse_issues(answer) if not any(_near(c, d) for d in claims)]
-    return claims
+        out.issues += [c for c in parse_issues(answer) if not any(_near(c, d) for d in out.issues)]
+        out.design += parse_design(answer) if design else []
+    return out
 
 
 DEPENDS_CAP = 40  # entries in the prefetched list: the nearest callers of a large change, few enough to read them all
