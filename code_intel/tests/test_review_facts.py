@@ -12,7 +12,7 @@ from code_intel.qa.test_runs import run_selected_tests
 from code_intel.review.checks import Context
 from code_intel.review.cli import review_command
 from code_intel.review.engine import review
-from code_intel.review.facts import as_lines, caller_facts, cited_code, evidence_block, history_facts
+from code_intel.review.facts import as_lines, block_layout, caller_facts, cited_code, evidence_block, history_facts
 from code_intel.review.model import Report
 
 CART = "def total(items):\n    return sum(items)\n"
@@ -223,3 +223,12 @@ def test_a_deleted_line_that_was_not_a_fix_or_is_old_is_not_history(git_repo):
     assert history_facts(repo.path, report) == []
     repo, report = _fix_then_undo(git_repo, "fix: None", date="2001-01-01T00:00:00")
     assert history_facts(repo.path, report, days=30) == []
+
+
+def test_the_block_layout_says_where_each_fact_sits_and_what_code_it_shows(git_repo):
+    report = _changed(_shop(git_repo), CART.replace("sum(items)", "sum(items) * 2"))
+    layout = block_layout(report, code_entries=1)
+    assert [p.rank for p in layout] == list(range(len(report.facts)))
+    first, rest = layout[0], layout[1:]
+    assert first.fact.id == "caller:shop/api.py:5" and any(">" in c for c in first.code)
+    assert all(p.code == () for p in rest)  # past the code entries: listed, no code
