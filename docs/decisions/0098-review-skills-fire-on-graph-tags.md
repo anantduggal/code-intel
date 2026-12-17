@@ -37,6 +37,10 @@ by a prior until the ledger has a row, and costs each part in tokens, seconds an
 least value per cost. The plan record, `code-intel.review-plan/1`, says what ran and why. Prices are an input: a
 dollar budget with no price is recorded as not enforced.
 
+Agents get the same skills one step at a time, through three opt-in MCP tools. `review_skills(ref)` names what
+fires, a line each. `review_skill(name)` gives the checks. `review_view(ref, node, view)` gives one view, by the
+review's fact ids. A skill's checks enter an agent's context only when the agent asks for them.
+
 ## Alternatives
 
 - Tags at index time, in node metadata or a column. Queryable, but every tag change would change the pipeline, and

@@ -401,6 +401,43 @@ def register_tools(
         )
 
     @mcp.tool(structured_output=False)
+    async def review_skills(ref: str = "HEAD~1..HEAD") -> str | CallToolResult:
+        """Review skills whose triggers fire on a change: name, one line, where and why. No checks yet.
+
+        Args:
+            ref: Git range to review (e.g. "main..HEAD").
+
+        Related: review_skill (one skill's checks) | review_view (what a skill reads about one symbol)
+        """
+        from code_intel.mcp.tools.review_skills import format_matches
+
+        if (err := ref_error(repo_path or "", ref)) is not None:
+            return err
+        return format_matches(Path(repo_path or "."), ref)
+
+    @mcp.tool(structured_output=False)
+    async def review_skill(name: str) -> str:
+        """One review skill's checks and the views it reads (names from review_skills)."""
+        from code_intel.mcp.tools.review_skills import format_skill
+
+        return format_skill(name)
+
+    @mcp.tool(structured_output=False)
+    async def review_view(ref: str, node: str, view: str) -> str | CallToolResult:
+        """One view a review skill reads, for one changed symbol: its callers or its contract, by fact id.
+
+        Args:
+            ref: Git range, as given to review_skills.
+            node: A node id that review_skills listed.
+            view: "callers" or "contract".
+        """
+        from code_intel.mcp.tools.review_skills import format_view
+
+        if (err := ref_error(repo_path or "", ref)) is not None:
+            return err
+        return format_view(Path(repo_path or "."), ref, node, view)
+
+    @mcp.tool(structured_output=False)
     async def diff_impact(
         ref: str | None = None,
         max_depth: int = 3,
