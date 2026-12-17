@@ -6,6 +6,7 @@ import functools
 import json
 import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -40,8 +41,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--plain", is_flag=True, default=False,
               help="The plain-model control of an evaluation: the same model, prompt and answer, with no code-intel "
                    "(no graph, no facts, no grounding)")
-@click.option("--backend", type=click.Choice(["auto", "api", "claude"]), default="auto", show_default=True,
-              help="The model: auto = the Anthropic API when ANTHROPIC_API_KEY is set, else the claude CLI")
+@click.option("--backend", type=click.Choice(["auto", "api", "claude", "claude-agent"]), default="auto", show_default=True,
+              help="The model: auto = the Anthropic API when ANTHROPIC_API_KEY is set, else the claude CLI; "
+                   "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
+                   "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show")
 @click.option("--model", "review_model", default="claude-opus-5-5", show_default=True, help="Model for the review")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
 @click.option("--draws", type=int, default=2, show_default=True,
@@ -198,7 +201,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes)."""
-    from code_intel.review.backend import NoBackend, pick
+    from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent
     from code_intel.review.issues import answer
     from code_intel.review.linemap import git_diff
     from code_intel.review.llm import issues_pass
@@ -206,9 +209,11 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     if backend is None:
         return answer(report)
     try:
-        name, complete = pick(backend)
-        drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
-                             facts=not plain, design=design, log=log)
+        with tempfile.TemporaryDirectory(prefix="code-intel-review-head-") as head:
+            agent = backend == "claude-agent"
+            name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head))) if agent else pick(backend)
+            drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
+                                 facts=not plain, design=design, log=log)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
@@ -256,7 +261,7 @@ def _checkers(name: str, model: str, backend: str) -> Any:
     def get(who: str) -> tuple[Any, str]:
         try:
             if who == "claude":
-                return pick("claude" if backend == "auto" else backend)[1], model
+                return pick("claude" if backend in ("auto", "claude-agent") else backend)[1], model
             if shutil.which("codex") is None:
                 raise NoBackend("checking a finding needs the codex CLI on PATH; --checker none skips stage 4")
             return codex_complete, CODEX_MODEL

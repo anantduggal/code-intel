@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -507,3 +508,39 @@ def test_an_answer_without_a_walk_still_gives_its_issues(shop, model):
     data = json.loads(run(shop, "--format", "json", "--draws", "1")[1])
     assert data["stats"]["model_walk"] == {"functions": [0], "breaks": 0, "walked": [[]]}
     assert [i["path"] for i in data["issues"]] == ["shop/api.py"]
+
+
+def test_the_agent_arm_gets_the_same_prompt_and_may_only_read_the_heads_files(shop, monkeypatch):
+    real_run, calls = backend.subprocess.run, []
+
+    def fake_run(argv, **kw):
+        if argv[0] != "claude":
+            return real_run(argv, **kw)  # git archive: the head's files, exported for the agent
+        cwd = Path(kw["cwd"])
+        files = sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob("*") if p.is_file())
+        calls.append(
+            {"argv": argv, "cwd": cwd, "prompt": kw["input"], "files": files, "cart": (cwd / "shop/cart.py").read_text() if files else None}
+        )
+        return type("Proc", (), {"stdout": json.dumps({"result": json.dumps({"issues": [CALLER]})}), "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "claude" else None)
+    one, agent = (run(shop, "--backend", b, "--checker", "none", "--draws", "1", "--format", "json") for b in ("claude", "claude-agent"))
+    assert one[0] == 0, one[2]
+    assert agent[0] == 0 and [i["path"] for i in json.loads(agent[1])["issues"]] == ["shop/api.py"]
+    plain_call, agent_call = calls
+    assert agent_call["prompt"] == plain_call["prompt"] + backend.AGENT_NOTE  # the arms differ in what the model may read
+    argv = agent_call["argv"]
+    assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob" and argv[argv.index("--max-turns") + 1] == "40"
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk" and "--strict-mcp-config" in argv
+    assert agent_call["files"] == ["shop/api.py", "shop/cart.py"] and agent_call["cart"] == CART_HEAD  # the head, no .git
+    assert not agent_call["cwd"].exists()  # removed once the review has its answer
+    assert (
+        plain_call["argv"][plain_call["argv"].index("--tools") + 1] == "" and plain_call["files"] == []
+    )  # one call: no tools, an empty folder
+
+
+def test_the_agent_arm_without_the_claude_cli_is_an_error_with_what_to_do(shop, monkeypatch):
+    monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
+    code, out, err = run(shop, "--backend", "claude-agent")
+    assert (code, out) == (2, "") and "Error: the claude-agent backend needs the claude CLI on PATH" in err

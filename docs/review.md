@@ -120,6 +120,9 @@ issues only.
 
 Choosing the model:
 - `--backend auto` uses the Anthropic API when `ANTHROPIC_API_KEY` is set, and the `claude` CLI otherwise.
+- `--backend claude-agent` sends the same prompt to the `claude` CLI, which may also read the repository at the
+  change's head. It works in an export of that commit, with read-only tools (Read, Grep, Glob) and up to 40 turns.
+  It is slower and costs more. It is meant for following callers and callees the prompt does not show.
 - `--model` picks the model (default `claude-opus-5-5`); `--max-issues` caps the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - `--no-model` runs the graph checks alone, with no network; their errors and warnings are the issues.
