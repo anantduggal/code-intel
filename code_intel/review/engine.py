@@ -19,7 +19,7 @@ from code_intel.review.checks import (
     is_test_path,
     run_checks,
 )
-from code_intel.review.contracts import check_contracts
+from code_intel.review.contract_changes import check_contracts
 from code_intel.review.coverage import coverage, empty_range
 from code_intel.review.facts import changed_symbol_facts
 from code_intel.review.fields import check_field_contracts
