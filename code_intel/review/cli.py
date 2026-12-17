@@ -30,7 +30,9 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.command("review", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
 @click.option("--repo", default=".", show_default=True, help="Repository root")
-@click.option("--format", "fmt", type=click.Choice(["text", "json", "markdown"]), default="text", show_default=True)
+@click.option("--format", "fmt", type=click.Choice(["text", "json", "markdown"]), default="text", show_default=True,
+              help="Output: text for a terminal, markdown for a pull-request body, json for tools (the "
+                   "code-intel.review/1 report)")
 @click.option("--min-severity", type=click.Choice(list(SEVERITIES)), default="info", show_default=True,
               help="Leave out findings below this severity")
 @click.option("--max-findings", type=int, default=50, show_default=True, help="Most findings to report (ranked)")
@@ -109,7 +111,8 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
                    "comparison, without one rule")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
-@click.option("--verbose", is_flag=True, default=False)
+@click.option("--verbose", is_flag=True, default=False,
+              help="Print progress on stderr: the graph snapshots as they build, and each model call")
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
                    no_model: bool, plain: bool, backend: str, review_model: str, max_issues: int, draws: int, checker: str,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,

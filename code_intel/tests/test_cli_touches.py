@@ -7,9 +7,11 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import click
 from click.testing import CliRunner
 
 from code_intel.cli import cli
@@ -87,11 +89,36 @@ def test_serve_without_a_graph_names_the_build_command(tmp_path: Path) -> None:
     assert "no graph at" in res.stderr and "code-intel build --repo <repo> --db" in res.stderr
 
 
+def _commands(cmd: click.Command = cli, name: str = "code-intel") -> Iterator[tuple[str, click.Command]]:
+    """``cmd`` and every visible command under it, by full name (``code-intel models list``)."""
+    yield name, cmd
+    if isinstance(cmd, click.Group):
+        for sub_name, sub in sorted(cmd.commands.items()):
+            if not sub.hidden:
+                yield from _commands(sub, f"{name} {sub_name}")
+
+
 def test_every_command_has_a_user_facing_summary() -> None:
-    for name, cmd in cli.commands.items():
+    for name, cmd in _commands():
         first = (cmd.help or "").strip().splitlines()[0] if cmd.help else ""
-        assert first, f"`code-intel {name}` has no help text"
-        assert not re.search(r"\bPhase \d|placeholder", first), f"`code-intel {name}` help is internal: {first!r}"
+        assert first, f"`{name}` has no help text"
+        assert not re.search(r"\bPhase \d|placeholder", first), f"`{name}` help is internal: {first!r}"
+
+
+def test_every_option_says_what_it_does() -> None:
+    """`--help` and the CLI reference page (generated from these texts) show an option without one as a bare flag."""
+    bare = [
+        f"{name} {'/'.join(o.opts)}"
+        for name, cmd in _commands()
+        for o in cmd.params
+        if isinstance(o, click.Option) and not o.hidden and not o.help
+    ]
+    assert not bare, "options with no help text: " + ", ".join(bare)
+
+
+def test_the_command_walk_reaches_subcommands() -> None:
+    names = [name for name, _ in _commands()]
+    assert {"code-intel", "code-intel models", "code-intel models list"} <= set(names), names
 
 
 def test_incremental_build_json_says_incremental(tmp_path: Path) -> None:
