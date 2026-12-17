@@ -23,7 +23,7 @@ from typing import Any, ClassVar
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
-from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
@@ -388,12 +388,13 @@ def _build_name_to_nodes_index(
     method, so methods are not candidates. Nor can they reach a def nested in
     another def from outside it: click's termui ``_getchar(echo)`` (a module
     global) was name-matched to ``CliRunner.isolation._getchar``, the repo's only
-    *def* of that name, once nested defs became nodes (Jedi: DISAGREE).
+    *def* of that name, once nested defs became nodes (Jedi: DISAGREE). Nor can a Python call reach another
+    language's definition: a builtin ``TimeoutError(...)`` is not the TS ``class TimeoutError``.
     """
     index: dict[str, list[Node]] = {}
     for node in graph.iter_nodes():
         if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and "." not in node.name and not (
-                node.metadata or {}).get("nested_in"):
+                node.metadata or {}).get("nested_in") and node.file_path.endswith(PYTHON_EXTENSIONS):
             index.setdefault(node.name, []).append(node)
     return index
 

@@ -43,6 +43,10 @@ class EdgeType(StrEnum):
     CALLS_ENDPOINT = "CALLS_ENDPOINT"
 
 
+# A bare Python call binds only to a definition in one of these files: call tracing's global fuzzy tier looks the
+# name up among every language's definitions (a full build's Go, a refresh's TypeScript too).
+PYTHON_EXTENSIONS: tuple[str, ...] = (".py", ".pyi")
+
 # ---------------------------------------------------------------------------
 # Builtin blocklist — applied ONLY during tier 4 (global fuzzy) call resolution
 # to prevent false-positive CALLS edges from common names.
