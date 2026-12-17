@@ -228,7 +228,9 @@ def _changed(c: Any) -> dict[str, Any]:
 
 
 def markdown(ctx: dict[str, Any]) -> str:
-    """The review context as a prompt section: each flag with its proof and code, most severe first."""
+    """The review context as a prompt section: each flag with its proof and code, most severe first. Every site is
+    written ``(path:line)`` and every block of code ``(path:first-last)``, so a tool relay can keep the sites a reply
+    showed and a finding that cites one counts as resting on code-intel (:class:`code_intel.review.issues.Facts`)."""
     flags = ctx["flags"]
     lines = [
         f"## CODE-INTEL FLAGS: {len(flags)} raised about this change, ranked (code-intel review_context; "
@@ -239,9 +241,9 @@ def markdown(ctx: dict[str, Any]) -> str:
         lines.append(f"\n### [{f['id']}] {f['severity'].upper()} {f['rule']} ({f['kind']}): {f['title']} ({place})")
         for p in f["proof"]:
             where = "in the PR" if p["in_pr"] else "OUTSIDE the PR"
-            lines.append(f"- proof, {where}: {p['path']}:{p['line']} {p['note']}" + (f": `{p['snippet']}`" if p["snippet"] else ""))
+            lines.append(f"- proof, {where}: ({p['path']}:{p['line']}) {p['note']}" + (f": `{p['snippet']}`" if p["snippet"] else ""))
         for i in f["context"]:
-            lines += [f"{i['kind']} {i['path']}:{i['line']}-{i['end_line']} ({i['why']}):", "```", i["code"], "```"]
+            lines += [f"{i['kind']} ({i['path']}:{i['line']}-{i['end_line']}), {i['why']}:", "```", i["code"], "```"]
         if f["more"]["remaining"]:
             lines.append(f"({f['more']['remaining']} more context items: review_context(flag={f['id']}, page=2))")
     return "\n".join(lines)

@@ -33,7 +33,8 @@ def test_a_flag_carries_its_proof_outside_the_change_and_the_code_behind_it(git_
     assert any(i["kind"] == "definition" and "    3 |         return None" in i["code"] for i in flag["context"])
     assert "context_s" in out["timings"] and out["omitted"] == {"flags": 0, "context_items": 0}
     md = review_context.markdown(out)
-    assert f"### [{flag['id']}] WARNING contract-change (contract):" in md and "proof, OUTSIDE the PR: shop/api.py:5" in md
+    assert f"### [{flag['id']}] WARNING contract-change (contract):" in md and "proof, OUTSIDE the PR: (shop/api.py:5)" in md
+    assert f"site ({site['path']}:{site['line']}-{site['end_line']})," in md  # a block of code, as a tool relay keeps it
 
 
 def test_what_does_not_fit_the_budget_is_counted_and_a_flag_pages_its_context(git_repo):
