@@ -7,17 +7,24 @@ code-intel's checks alone without saying so (``--no-model`` asks for that).
 The CLI runs one turn, with no tools and nothing from the machine's setup: no CLAUDE.md from the folders above (a
 shared workspace's rules would change what the model is asked), no auto-memory, project settings only, no MCP
 servers and no saved session. That is the recipe verified on the shared devbox.
+
+``claude-agent`` (:func:`agent_complete`) keeps that recipe but lets the model read: it works in an export of the
+change's head with read-only tools, for up to :data:`AGENT_TURNS` turns. It is slower and costs more; it is for
+following callers and callees the prompt does not show.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from collections.abc import Callable
 from importlib.util import find_spec
+from pathlib import Path
 
 Complete = Callable[[str, str], str]  # (prompt, model) -> the model's text
 
@@ -31,7 +38,7 @@ class NoBackend(RuntimeError):
 
 
 def pick(name: str) -> tuple[str, Complete]:
-    """``(backend name, complete)`` for ``auto``, ``api`` or ``claude``."""
+    """``(backend name, complete)`` for ``auto``, ``api`` or ``claude``; ``claude-agent`` is :func:`pick_agent`."""
     api = bool(os.environ.get("ANTHROPIC_API_KEY")) and find_spec("anthropic") is not None
     cli = shutil.which("claude") is not None
     if name == "api" or (name == "auto" and api):
@@ -55,6 +62,51 @@ def api_complete(prompt: str, model: str) -> str:
 
 def claude_complete(prompt: str, model: str) -> str:
     """One answer from the ``claude`` CLI, isolated as the module docstring says. Raises on any failure."""
+    with tempfile.TemporaryDirectory(prefix="code-intel-review-model-") as work:
+        return _claude(prompt, model, work, turns=1, tools="", timeout=CLI_TIMEOUT)
+
+
+#: The agent may read the repository; these are its only tools. Nothing writes, runs or reaches the network.
+AGENT_TOOLS = "Read,Grep,Glob"
+AGENT_TURNS = 40  # reads before it must answer: enough to follow a walk two or three calls down in several files
+AGENT_TIMEOUT = 1800  # seconds for one answer
+AGENT_NOTE = (
+    "\n\nYour working folder holds the repository at the change's head. Read it (Read, Grep, Glob) to do the walk: "
+    "the callers, and the functions the changed code calls, two or three calls down, also in files the diff does not "
+    "touch. Edit nothing. Then answer as asked above, with the JSON object alone."
+)
+
+
+def pick_agent(tree: Path) -> tuple[str, Complete]:
+    """``(backend name, complete)`` for ``claude-agent``, reading *tree* (the change's head: :func:`export_tree`)."""
+    if shutil.which("claude") is None:
+        raise NoBackend("the claude-agent backend needs the claude CLI on PATH")
+    return "claude-agent", agent_complete(tree)
+
+
+def agent_complete(tree: Path) -> Complete:
+    """``complete`` for ``--backend claude-agent``: the same prompt, plus :data:`AGENT_NOTE`, to the ``claude`` CLI
+    working in *tree* (the change's head, exported) with read-only tools and up to :data:`AGENT_TURNS` turns. The
+    review's prompt is the same as the one-call backends', so the two differ in what the model may read alone."""
+
+    def complete(prompt: str, model: str) -> str:
+        return _claude(prompt + AGENT_NOTE, model, str(tree), turns=AGENT_TURNS, tools=AGENT_TOOLS, timeout=AGENT_TIMEOUT)
+
+    return complete
+
+
+def export_tree(repo: Path, sha: str, into: Path) -> Path:
+    """The files of *repo* at *sha*, written under *into* (``git archive``: no ``.git``, nothing of the checkout's own
+    state). Raises on any failure."""
+    proc = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha], capture_output=True, check=False)
+    if proc.returncode:
+        raise RuntimeError(f"git archive {sha[:12]}: {proc.stderr.decode(errors='replace').strip()[-300:]}")
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
+        tar.extractall(into, filter="data")
+    return into
+
+
+def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeout: int) -> str:
     argv = [
         "claude",
         "-p",
@@ -63,9 +115,9 @@ def claude_complete(prompt: str, model: str) -> str:
         "--model",
         model,
         "--max-turns",
-        "1",
+        str(turns),
         "--tools",
-        "",
+        tools,
         "--setting-sources",
         "project",
         "--strict-mcp-config",
@@ -75,10 +127,9 @@ def claude_complete(prompt: str, model: str) -> str:
         "--permission-mode",
         "dontAsk",
     ]
-    with tempfile.TemporaryDirectory(prefix="code-intel-review-model-") as work:
-        proc = subprocess.run(
-            argv, input=prompt, cwd=work, capture_output=True, text=True, timeout=CLI_TIMEOUT, env=os.environ | ISOLATION_ENV, check=False
-        )
+    proc = subprocess.run(
+        argv, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=os.environ | ISOLATION_ENV, check=False
+    )
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
