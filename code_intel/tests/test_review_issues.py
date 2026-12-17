@@ -175,6 +175,23 @@ def test_a_cited_hunk_or_a_pipe_in_the_sentence_never_breaks_the_layout():
     assert "- diff `shop/cart.py:7` `total`: `-    if qty: …`" in md
 
 
+def _twice(line: int, what: str, places: tuple[int, ...]) -> dict[str, Any]:
+    cites = [{"kind": "diff", "path": "shop/cart.py", "line": n, "symbol": "total", "text": "return None"} for n in places]
+    return {"path": "shop/cart.py", "line": line, "symbol": "total", "what": what, "evidence": cites, "fix": "Return 0."}
+
+
+@pytest.mark.parametrize("arm", [[], ["--plain"]])
+def test_one_problem_worded_twice_is_one_issue_and_the_repeat_a_counted_note(shop, model, arm):
+    first, again = _twice(1, "An empty cart's total is None.", (2, 3)), _twice(4, "total() returns None for [].", (3, 2))
+    model["issues"] = [first, again]
+    data = json.loads(run(shop, "--format", "json", *arm)[1])
+    assert [i["what"] for i in data["issues"]] == [first["what"]] and data["repeats"] == 1
+    assert any(n.startswith("repeats the issue at shop/cart.py:1: total() returns None") for n in data["notes"])
+    other = _twice(4, "The sum is taken twice.", (3, 4))  # one shared place is not the same evidence
+    model["issues"] = [first, other]
+    assert len(json.loads(run(shop, "--format", "json", *arm)[1])["issues"]) == 2
+
+
 def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_control_from_git_grep(shop, model):
     run(shop, "--draws", "1")
     run(shop, "--plain", "--draws", "1")

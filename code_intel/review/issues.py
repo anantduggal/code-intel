@@ -91,6 +91,7 @@ class Answer:
     rejected: int = 0  # candidates the other family said no to (now notes)
     unverified: int = 0  # candidates kept without a verdict
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
+    repeats: int = 0  # claims that repeated another issue (folded into it; each is a note)
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
@@ -131,6 +132,7 @@ class Answer:
             "rejected": self.rejected,
             "unverified": self.unverified,
             "unchecked": self.unchecked,
+            "repeats": self.repeats,
         }
 
 
@@ -147,7 +149,7 @@ def answer(
     if claims is not None and report.context is not None:
         found, unfound, out.dropped = ground(claims, report)
         out.claims, out.notes = len(claims), out.notes + unfound
-        issues = _joined(issues, found)
+        issues = _joined(issues, _distinct(found, out))
     out.issues, early = _ranked(issues)
     out.notes += [f"pre-existing, not from this change: {i.what} ({_place(i)})" for i in early]
     return out
@@ -163,7 +165,32 @@ def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff
         else:
             out.dropped["not on or near a changed line"] += 1
             out.notes.append(f"not on the change (diff only): {issue.what} ({_place(issue)})")
+    out.issues = _distinct(out.issues, out)  # as in the review: the arms differ by code-intel alone
     return out
+
+
+def _distinct(issues: list[Issue], out: Answer) -> list[Issue]:
+    """*issues* with each repeat folded into the first, the most severe one first. Two draws often word one problem
+    twice, anchored a few lines apart; a repeat becomes a note and is counted, so nothing is dropped unseen."""
+    kept: list[Issue] = []
+    for issue in sorted(issues, key=lambda i: SEVERITIES.index(i.severity)):
+        first = next((k for k in kept if _same_issue(k, issue)), None)
+        if first is None:
+            kept.append(issue)
+            continue
+        out.repeats += 1
+        out.notes.append(f"repeats the issue at {_place(first)}: {issue.what} ({_place(issue)})")
+    return kept
+
+
+def _same_issue(a: Issue, b: Issue) -> bool:
+    """One problem: the same file and symbol, and mostly the same evidence (two places or more, and three quarters
+    of the shorter list)."""
+    if a.path != b.path or _short(a.symbol) != _short(b.symbol):
+        return False
+    pa, pb = ({(c.path, c.line) for c in i.evidence if c.path} for i in (a, b))
+    shared = len(pa & pb)
+    return shared >= 2 and 4 * shared >= 3 * min(len(pa), len(pb))
 
 
 def _on_diff(diff: Diff, path: str, line: int | None) -> bool:
@@ -279,9 +306,9 @@ class Facts:
         """The severity the evidence supports (a model claim is never a blocker on its own word)."""
         if not self._about_change(issue, place):
             issue.severity, issue.why = "pre-existing", "away from the change, and names no changed symbol"
-        elif proved := [c.fact for c in issue.evidence if c.proof]:
+        elif proved := list(dict.fromkeys(c.fact for c in issue.evidence if c.proof)):
             issue.severity, issue.why = "blocker", "proved by code-intel: " + "; ".join(proved[:2])
-        elif cited := [c.fact for c in issue.evidence if c.fact]:
+        elif cited := list(dict.fromkeys(c.fact for c in issue.evidence if c.fact)):  # each fact once
             issue.severity, issue.why = "major", "cites code-intel: " + "; ".join(cited[:3])
         else:
             issue.why = "no code-intel fact cited"

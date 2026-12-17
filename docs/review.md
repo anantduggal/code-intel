@@ -59,7 +59,9 @@ SUMMARY
    ([below](#facts-a-model-review-cites)). Proofs come first, then direct callers with the code around the call. There
    are at most 40 facts, and anything the graph cannot know is stated: a route handler or other entry point reads
    "callers: unknown from the graph, not none".
-2. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is kept once.
+2. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is kept once. One
+   problem worded twice is one issue: same file and symbol, and mostly the same evidence (two places or more, and
+   three quarters of the shorter list). The repeat becomes a NOTE and is counted, in the plain control too.
 3. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
    contradicts moves to NOTES as "not grounded (reason)". Only positive claims are checked:
    - a name from outside the repository, or one in a cut-off sentence, is unknown, not wrong;
