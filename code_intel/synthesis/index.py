@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from code_intel.synthesis.store import _parse_frontmatter
+from code_intel.synthesis.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +197,7 @@ class FeatureIndex:
                 logger.warning("Failed to read %s, skipping", md_file)
                 continue
 
-            fm, body = _parse_frontmatter(content)
+            fm, body = parse_frontmatter(content)
             if not fm:
                 logger.warning("No frontmatter in %s, skipping", md_file)
                 continue

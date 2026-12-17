@@ -12,7 +12,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from code_intel.synthesis.store import _parse_frontmatter
+from code_intel.synthesis.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ def register_feature_context_tool(mcp: FastMCP, docs_dir: Path) -> None:
             )
 
         content = doc_path.read_text()
-        metadata, body = _parse_frontmatter(content)
+        metadata, body = parse_frontmatter(content)
 
         parts: list[str] = []
 

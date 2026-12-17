@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
 from code_intel.synthesis.assembler import AssembledContext
+from code_intel.synthesis.frontmatter import parse_frontmatter
 
 # ---------------------------------------------------------------------------
 # Feature size classification thresholds
@@ -414,10 +415,7 @@ def insert_wikilinks(
     Returns:
         Markdown with appended Related Features section (or unchanged).
     """
-    # Imported here: the store imports this module when it loads.
-    from code_intel.synthesis.store import _parse_frontmatter
-
-    fm, _ = _parse_frontmatter(markdown)
+    fm, _ = parse_frontmatter(markdown)
     our_files = set(fm.get("changed_files", []) if isinstance(fm.get("changed_files"), list) else [])
 
     if not our_files:
