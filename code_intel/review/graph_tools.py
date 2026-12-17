@@ -59,6 +59,10 @@ CODE_LINES = 3
 MAX_COMMITS = 100
 COUPLING_MAX_FILES = 50
 GIT_TIMEOUT = 20
+#: How codex approves a call to these tools. ``codex exec`` cannot ask anyone, so a tool that needs approval is
+#: rejected before the call reaches the relay: measured on 5 public reviews, the relay started every time and got no
+#: call. The tools only read, so every call is approved.
+APPROVAL = "approve"
 #: What codex waits for the relay to start, and for one call. The relay loads no graph: it starts in about the time
 #: Python takes to import the MCP library.
 STARTUP_TIMEOUT_S = 30
@@ -419,6 +423,7 @@ class GraphTools:
             f"{key}.args={json.dumps(args)}",
             f"{key}.env={{PYTHONPATH={json.dumps(package_root)}}}",
             f"{key}.enabled_tools={json.dumps(list(TOOLS))}",
+            f"{key}.default_tools_approval_mode={json.dumps(APPROVAL)}",
             f"{key}.startup_timeout_sec={STARTUP_TIMEOUT_S}",
             f"{key}.tool_timeout_sec={TOOL_TIMEOUT_S}",
         ]
@@ -481,6 +486,11 @@ def _ask(sock: str, draw: int, tool: str, args: dict[str, Any]) -> str:
 def relay(sock: str, log: str, draw: int) -> Any:
     """The stdio MCP server codex starts: the allowed tools, each forwarded to the review's socket and logged."""
     from mcp.server.fastmcp import FastMCP
+    from mcp.types import ToolAnnotations
+
+    #: What each tool is, for a client that decides by annotations which calls need approval: it reads, changes nothing
+    #: and reaches nothing outside the review.
+    read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
     def note(event: str) -> None:
         with open(log, "a") as f:  # one short write per line: lines from relays that run at once do not interleave
@@ -494,27 +504,27 @@ def relay(sock: str, log: str, draw: int) -> Any:
 
     mcp = FastMCP("code-intel review graph", instructions=INSTRUCTIONS)
 
-    @mcp.tool(description=DESCRIPTIONS["review_context"])
+    @mcp.tool(description=DESCRIPTIONS["review_context"], annotations=read_only)
     def review_context(tokens: int = 12000, flag: str | None = None, page: int = 1) -> str:
         return forward("review_context", tokens=tokens, flag=flag, page=page)
 
-    @mcp.tool(description=DESCRIPTIONS["context"])
+    @mcp.tool(description=DESCRIPTIONS["context"], annotations=read_only)
     def context(symbol: str, include: list[str] | None = None) -> str:
         return forward("context", symbol=symbol, include=include)
 
-    @mcp.tool(description=DESCRIPTIONS["callers"])
+    @mcp.tool(description=DESCRIPTIONS["callers"], annotations=read_only)
     def callers(symbol: str) -> str:
         return forward("callers", symbol=symbol)
 
-    @mcp.tool(description=DESCRIPTIONS["impact"])
+    @mcp.tool(description=DESCRIPTIONS["impact"], annotations=read_only)
     def impact(symbol: str, max_depth: int = 3, direction: str = "callers") -> str:
         return forward("impact", symbol=symbol, max_depth=max_depth, direction=direction)
 
-    @mcp.tool(description=DESCRIPTIONS["coupling"])
+    @mcp.tool(description=DESCRIPTIONS["coupling"], annotations=read_only)
     def coupling(file_path: str) -> str:
         return forward("coupling", file_path=file_path)
 
-    @mcp.tool(description=DESCRIPTIONS["why"])
+    @mcp.tool(description=DESCRIPTIONS["why"], annotations=read_only)
     def why(symbol: str, max_commits: int = 8) -> str:
         return forward("why", symbol=symbol, max_commits=max_commits)
 

@@ -148,12 +148,24 @@ def test_codex_gets_one_server_with_the_allow_list_and_a_draw_tag(change, tmp_pa
     tools.folder = tmp_path  # the paths only: no server needed
     overrides = dict(o.split("=", 1) for o in tools.overrides(3))
     key = f"mcp_servers.{gt.SERVER}"
-    keys = ("command", "args", "env", "enabled_tools", "startup_timeout_sec", "tool_timeout_sec")
+    keys = ("command", "args", "env", "enabled_tools", "default_tools_approval_mode", "startup_timeout_sec", "tool_timeout_sec")
     assert set(overrides) == {f"{key}.{k}" for k in keys}
     assert json.loads(overrides[f"{key}.enabled_tools"]) == list(gt.TOOLS)
+    assert json.loads(overrides[f"{key}.default_tools_approval_mode"]) == "approve"  # codex exec cannot ask: never rejected
     args = json.loads(overrides[f"{key}.args"])
     assert args[:3] == ["-m", "code_intel.review.graph_tools", "relay"] and args[args.index("--draw") + 1] == "3"
     assert json.loads(overrides[f"{key}.command"]) == sys.executable
+
+
+def test_every_relay_tool_is_marked_read_only(tmp_path):
+    import asyncio
+
+    server = gt.relay(str(tmp_path / "s"), str(tmp_path / "calls.log"), 1)
+    listed = asyncio.run(server.list_tools())
+    assert sorted(t.name for t in listed) == sorted(gt.TOOLS)
+    for tool in listed:
+        hints = tool.annotations
+        assert hints is not None and hints.readOnlyHint and not hints.destructiveHint and not hints.openWorldHint, tool.name
 
 
 async def _relay_session(sock: str, log: str, draw: int, calls: list[tuple[str, dict]]):
