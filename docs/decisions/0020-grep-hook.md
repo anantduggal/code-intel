@@ -1,7 +1,7 @@
 # 0020. Graph answers inside the agent's own Grep results (opt-in hook)
 
 **Status:** Proposed. Shipped opt-in as `code-intel setup --grep-hook`. Its agent-level effect (arm G of the agent
-A/B) is not measured yet; this record becomes Accepted or Rejected on that result.
+A/B) is not measured yet; arm G's result decides this record.
 
 ## Context
 
