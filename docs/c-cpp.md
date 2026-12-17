@@ -98,7 +98,8 @@ gets no edge.
 
 A C++ name is looked up from where it is written, by the qualified names the graph holds (`leveldb::DBImpl::Get`):
 
-1. **A macro the file sees**, as in C.
+1. **A macro the file sees**, as in C. Its body is read as C++ where it is expanded, so `GTEST_LOG_(..)`, which
+   expands to `GTestLog(..).GetStream()`, calls the constructor and the method on the temporary.
 2. **`f(x)` and `A::f(x)`**: a member of the calling method's class, or of a class it derives from; else the
    innermost enclosing namespace that has the name (`Free` written in `kv::DB::Get` is `kv::DB::Free`, else
    `kv::Free`, else `::Free`). A class's name called (`Slice(x)`) constructs a temporary: its constructor.
@@ -161,13 +162,13 @@ by `(`, inside a function's body, and the caller is that function. Pairs of (cal
 | lua 5.4.7 | 0.985 (5536 / 5623) | 0.986 | 0.990, 0.997 |
 | redis 7.2.17 | 0.964 (21103 / 21899) | 0.991 | 0.965, 0.994 |
 | leveldb 1.23 (C++) | 0.955 (1747 / 1830) | 0.989 | |
-| fmt 12.1.0 (C++, library and tests) | 0.685 (3445 / 5026) | 0.781; 0.907 outside templates | |
+| fmt 12.1.0 (C++, library and tests) | 0.698 (3510 / 5026) | 0.784; 0.909 outside templates | |
 
 fmt is mostly templates. scip-clang indexes no reference inside an uninstantiated template, because the types there
 depend on the template's arguments. So calls the plug-in reads in template code can be right and still count as
-extra. Outside templates and members of class templates, precision is 0.907. Its misses are mostly overloads that
+extra. Outside templates and members of class templates, precision is 0.909. Its misses are mostly overloads that
 differ only in template-typed parameters (fmt's `detail::write` has dozens), receivers typed by a template parameter,
-and calls inside gtest's macros (`GTEST_LOG_`, `EXPECT_EQ`).
+and annotation macros the index counts as calls (`GTEST_LOCK_EXCLUDED_(mu)` after a method's parameters).
 
 What is left. In lua (87 pairs): calls of macros whose definition depends on a value the default build does not
 know (`l_mathop` per `LUA_FLOAT_TYPE`, `lisdigit` per `LUA_USE_CTYPE`), and functions passed by value as a macro's
