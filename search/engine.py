@@ -66,6 +66,8 @@ EXPAND_MEMBERS = True
 #: linked a namesake elsewhere or nothing. SWE-bench Lite Django, n=102: func@10 0.54 -> 0.57 (3 tasks won, none
 #: lost), file@5 0.72 -> 0.73.
 LINK_TRACEBACK = True
+KEY_TERMS = 0
+KEY_TERMS_WEIGHT = 1.0
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _COMPOUND = re.compile(r"[_.0-9]|[a-z][A-Z]")
@@ -106,6 +108,10 @@ class SearchEngine:
     #: definitions are fused as one more list, in body-list order.
     neighbours: Callable[[str], Iterable[str]] | None = None
     link_traceback: bool = LINK_TRACEBACK
+    #: Issue-length queries: the body index ranked on only the query's ``key_terms`` rarest terms (those in the fewest
+    #: documents), as one more list. In a long issue an error code or a rare identifier is one term among hundreds.
+    key_terms: int = KEY_TERMS
+    key_terms_weight: float = KEY_TERMS_WEIGHT
     _filters: dict[tuple, tuple[set[str], np.ndarray | None, np.ndarray | None]] = field(default_factory=dict, repr=False)
     _linker: EntityLinker | None = field(default=None, repr=False)
 
@@ -268,11 +274,20 @@ class SearchEngine:
             lists.add("meta", [d for d, _ in self.meta.search(query, top_k=depth, allow=meta_mask)], meta_weight)
         if self.body is not None:
             lists.add("body", [d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
+            if long_query and self.key_terms:
+                lists.add("key_terms", self._key_term_list(query, depth, body_mask), self.key_terms_weight)
         if self.literal is None or not looks_like_literal(query):
             return []
         literal_hits = self.literal.search(query, top_k=depth, allow=allowed)
         lists.add("literal", literal_hits, LITERAL_WEIGHT)
         return literal_hits
+
+    def _key_term_list(self, query: str, depth: int, body_mask: np.ndarray | None) -> list[str]:
+        """The body index ranked on the query's ``key_terms`` rarest indexed terms (ties: first mention)."""
+        assert self.body is not None
+        frequency = {t: self.body.document_frequency(t) for t in dict.fromkeys(tokenize(query))}
+        rare = sorted((t for t, n in frequency.items() if n > 0), key=lambda t: frequency[t])[: self.key_terms]
+        return [d for d, _ in self.body.search_tokens(rare, top_k=depth, allow=body_mask)]
 
     def _entity_lists(self, query: str, allowed: set[str] | None, pinned: list[str], lists: _RankedLists) -> tuple[list[str], list[str]]:
         """Link the names an issue-like query mentions and add the lists they lead to; return (linked, pinned)."""

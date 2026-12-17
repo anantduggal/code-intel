@@ -92,6 +92,14 @@ class BM25Index:
             self.prepare_lookup()
         return self._index_of.get(doc_id)
 
+    def document_frequency(self, token: str) -> int:
+        """How many current documents contain ``token`` (0 for a token the index has never seen)."""
+        if self._postings is not None:
+            return sum(len(ids) for ids, _ in self._postings.live(token))
+        if self._engine is not None and token in self._engine.vocab_dict:
+            return int(self._engine.get_scores([token]).astype(bool).sum())
+        return 0
+
     def has_term(self, token: str) -> bool:
         """True when some document contains ``token`` (an already tokenized term)."""
         if self._postings is not None:
@@ -144,7 +152,10 @@ class BM25Index:
         ``allow`` is an optional boolean mask (see ``mask``): documents outside it are dropped *before* the top-k cut,
         so a filter never shortens the result list while other matching documents exist.
         """
-        tokens = tokenize(query)
+        return self.search_tokens(tokenize(query), top_k, allow)
+
+    def search_tokens(self, tokens: list[str], top_k: int = 20, allow: np.ndarray | None = None) -> list[tuple[str, float]]:
+        """``search`` for a query that is already tokens."""
         if self._postings is not None:
             scores = self._postings.scores(tokens, self.k1, self.b)
         elif self._engine is not None:
