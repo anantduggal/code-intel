@@ -30,6 +30,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from eval.dead.fixtures import HOME, ORACLE_PYTHON, WORK, background, git_env
 from eval.dead.symbols import Index, Symbol, inventory
@@ -45,6 +46,14 @@ CODE_INTEL_TOOLS = {
 VULTURE_TOOLS = {"vulture-60": 60, "vulture-100": 100}
 SKYLOS_TOOLS = ("skylos",)
 ALL_TOOLS = (*CODE_INTEL_TOOLS, *VULTURE_TOOLS, *SKYLOS_TOOLS)
+LEGACY_TOOLS = {  # the code-intel tools' names before 2026-12-16; results cached under them are still read
+    "ci-lane": "code-intel",
+    "ci-main": "code-intel-main",
+    "ci-base": "code-intel-base",
+    "ci-proto8": "code-intel-proto8",
+    "ci-now": "code-intel-now",
+}
+_OLD_NAMES = {new: old for old, new in LEGACY_TOOLS.items()}
 EXTRACT = Path(__file__).resolve().parent / "_ci_extract.py"
 
 _ENV_CAPS = {
@@ -232,16 +241,15 @@ def _place(what: str, r: dict, index: Index) -> tuple[str, Symbol | None]:
 
 
 def run_skylos(repo: Path) -> list[dict]:
-    """Skylos's findings on *repo*: the pinned release the groundtruth harness installs, run as it runs it."""
-    from eval.dead.groundtruth import ensure_skylos, parse_json_output  # groundtruth imports this module
+    """Skylos's findings on *repo*: the pinned release the groundtruth harness installs, run as it runs it (an empty
+    working directory, tokens removed from the environment, its 600 s timeout)."""
+    from eval.dead.groundtruth import ensure_skylos, parse_json_output, run_scanner  # groundtruth imports this module
 
     meta = ensure_skylos()
-    proc = subprocess.run(
-        [meta["bin"], str(repo), "--format", "json"], cwd=repo, capture_output=True, text=True, env={**tool_env(), **meta["env"]}
-    )
-    payload = parse_json_output(proc.stdout)
+    proc = run_scanner([meta["bin"], str(repo.resolve()), "--format", "json"], env=meta["env"])
+    payload = parse_json_output(proc.stdout) if proc.status == "ok" else None
     if not isinstance(payload, dict):
-        raise RuntimeError(f"skylos gave no JSON ({proc.returncode}): {proc.stderr[-2000:]}")
+        raise RuntimeError(f"skylos gave no JSON ({proc.status}, {proc.returncode}): {proc.stderr[-2000:]}")
     return skylos_rows(payload, repo)
 
 
@@ -268,7 +276,8 @@ def _skylos_row(e: dict, key: str, default_rule: str, repo: Path) -> dict | None
     name = str(e.get("simple_name") or e.get("name") or "").strip()
     msg = str(e.get("message") or f"{key}: {name}").strip()
     what = finding_kind(str(e.get("rule_id") or default_rule), msg)
-    return {"file": file, "line": int(e.get("line") or 0), "name": name, "what": what, "msg": msg}
+    line = str(e.get("line") or 0).split("-", 1)[0]  # a range "12-15" starts at 12, as groundtruth reads it
+    return {"file": file, "line": int(line) if line.isdigit() else 0, "name": name, "what": what, "msg": msg}
 
 
 def skylos_flags(rows: list[dict], index: Index) -> list[Flag]:
@@ -316,8 +325,9 @@ def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache:
         )
         tag = f"{tag}.{head.stdout.strip()}"
     cache_file = WORK / "flags" / f"{tag}.{tool}.json"
-    if cache and cache_file.exists():
-        return [Flag(**d) for d in json.loads(cache_file.read_text())]
+    cached = flags_cache(tag, tool)
+    if cache and cached.exists():
+        return load_flags(cached, tool)
     if tool in CODE_INTEL_TOOLS:
         # one folder per build: `code-intel build` writes graph.pickle, the manifest and BM25 files NEXT TO the DB,
         # so two builds sharing work/db/ raced on graph.pickle.tmp (a planted build died that way at 02:10)
@@ -333,6 +343,28 @@ def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache:
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     cache_file.write_text(json.dumps([f.as_dict() for f in flags], indent=0))
     return flags
+
+
+def current_names(per_tool: dict[str, Any]) -> dict[str, Any]:
+    """A cached per-tool mapping with every tool under its current name; an entry under the current name wins over
+    one under the old name."""
+    out = {LEGACY_TOOLS[k]: v for k, v in per_tool.items() if k in LEGACY_TOOLS}
+    out.update((k, v) for k, v in per_tool.items() if k not in LEGACY_TOOLS)
+    return out
+
+
+def flags_cache(tag: str, tool: str) -> Path:
+    """The cache file of *tool*'s flags for *tag*: under its current name, or under its old name when only that one
+    exists."""
+    path = WORK / "flags" / f"{tag}.{tool}.json"
+    old = _OLD_NAMES.get(tool)
+    legacy = WORK / "flags" / f"{tag}.{old}.json" if old else None
+    return legacy if legacy is not None and not path.exists() and legacy.exists() else path
+
+
+def load_flags(path: Path, tool: str) -> list[Flag]:
+    """Cached flags, credited to *tool* by its current name."""
+    return [Flag(**{**d, "tool": tool}) for d in json.loads(path.read_text())]
 
 
 GRADED_KINDS = frozenset({"function", "method", "class", "constant", "variable", "nested"})

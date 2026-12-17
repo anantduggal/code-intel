@@ -155,20 +155,60 @@ TRAIN = "def reward(x):\n    return x\n\n\ndef main():\n    return 0\n\n\nif __n
 
 
 def test_a_module_the_repository_launches_is_a_program_not_api(tmp_path: Path) -> None:
-    # training scripts inside a packaged library, run by the repository's own launchers (a research repository's
-    # run_scripts/*.sh running torchrun on src/pkg/train.py, a Makefile running python -m pkg.evaluate)
+    # a training script inside a packaged library, run by the repository's own launcher (a research repository's
+    # run_scripts/*.sh running torchrun on src/pkg/train.py, across continuation lines)
     files = {
         "src/vision/setup.py": SUB_SETUP,
         "src/vision/src/vision/__init__.py": "",
         "src/vision/src/vision/core.py": CORE,
         "src/vision/src/vision/train.py": TRAIN,
         "src/vision/src/vision/evaluate.py": TRAIN,
+        "src/vision/src/vision/serve.py": TRAIN,
         "src/vision/run_scripts/train.sh": "cd src/vision\ntorchrun --nproc_per_node=8 \\\n  src/vision/train.py --lr 1e-5\n",
+        # -m runs a library module that has a __main__ block: still API
         "Makefile": "eval:\n\tcd src/vision && python -m vision.evaluate\n",
+        "Dockerfile": 'CMD ["python", "-u", "src/vision/src/vision/serve.py"]\n',
         # a one-part path names only a module beside its launcher
         "scripts/demo.sh": "python core.py\n",
     }
     graph = build_python_graph(tmp_path, files)
     assert dead_status(graph, "src/vision/src/vision/train.py:reward:Function") == "dead"
-    assert dead_status(graph, "src/vision/src/vision/evaluate.py:reward:Function") == "dead"
+    assert dead_status(graph, "src/vision/src/vision/serve.py:reward:Function") == "dead"
+    assert dead_status(graph, "src/vision/src/vision/evaluate.py:reward:Function") == "alive"
     assert dead_status(graph, "src/vision/src/vision/core.py:make_order:Function") == "alive"
+
+
+def test_a_path_a_launcher_only_mentions_is_not_a_launch(tmp_path: Path) -> None:
+    # lint and coverage settings, COPY lines, commented-out commands and a standard-library -m name all mention a
+    # library module without running it: its public names stay API
+    files = {
+        "pyproject.toml": LIB,
+        "shop/__init__.py": "",
+        "shop/core.py": CORE,
+        "shop/plots.py": "def plot_curve():\n    return 1\n",
+        "shop/http/__init__.py": "",
+        "shop/http/server.py": "def make_server():\n    return 1\n",
+        "Makefile": "lint:\n\truff check shop/core.py\ndocs:\n\tcd docs && python -m http.server 8000\n",
+        "codecov.yml": 'ignore:\n  - "shop/plots.py"\n',
+        "Dockerfile": "COPY shop/core.py /app/shop/core.py\n",
+        "scripts/old.sh": "# python shop/plots.py\nuv run ruff format shop/plots.py\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "shop/core.py:make_order:Function") == "alive"
+    assert dead_status(graph, "shop/plots.py:plot_curve:Function") == "alive"
+    assert dead_status(graph, "shop/http/server.py:make_server:Function") == "alive"
+
+
+def test_a_vendored_or_private_subproject_is_not_api(tmp_path: Path) -> None:
+    files = {
+        "app.py": "def main():\n    return 1\n\n\nif __name__ == '__main__':\n    main()\n",
+        "_vendor/foo/setup.py": "from setuptools import setup\n\nsetup(name='foo', packages=['foo'])\n",
+        "_vendor/foo/foo/__init__.py": "",
+        "_vendor/foo/foo/api.py": "def unused_vendored():\n    return 1\n",
+        "third_party/bar/pyproject.toml": "[project]\nname = 'bar'\n",
+        "third_party/bar/bar/__init__.py": "",
+        "third_party/bar/bar/api.py": "def unused_third_party():\n    return 1\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "_vendor/foo/foo/api.py:unused_vendored:Function") == "dead"
+    assert dead_status(graph, "third_party/bar/bar/api.py:unused_third_party:Function") == "dead"

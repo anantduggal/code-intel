@@ -88,6 +88,49 @@ def test_repository_rebound_and_from_imported_roots_keep_their_reads(tmp_path: P
         assert _meta(graph, node_id).get("dead_status") == "alive", node_id
 
 
+def test_a_package_installed_under_another_name_is_the_repositorys_own(tmp_path: Path) -> None:
+    # package_dir={"mypkg": "src"} installs src/core.py as mypkg.core: the read is the repository's own. The console
+    # script makes the repository an application, so only that read can keep helper alive
+    setup = (
+        "from setuptools import setup\n\n"
+        "setup(name='mypkg', package_dir={'mypkg': 'src'}, packages=['mypkg'],\n"
+        "      entry_points={'console_scripts': ['run-it = run_it:main']})\n"
+    )
+    files = {
+        "setup.py": setup,
+        "src/__init__.py": "",
+        "src/core.py": "def helper(x):\n    return x\n",
+        "run_it.py": "import mypkg.core\n\nmypkg.core.helper(1)\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _meta(graph, "src/core.py:helper:Function").get("dead_status") == "alive"
+
+
+def test_a_repository_whose_root_is_a_package_is_imported_by_its_directory_name(tmp_path: Path) -> None:
+    root = tmp_path / "toolkit"
+    files = {
+        "__init__.py": "",
+        "core.py": "def helper(x):\n    return x\n",
+        "run_it.py": "import toolkit.core\n\ntoolkit.core.helper(1)\n",
+    }
+    graph = build_python_graph(root, files)
+    assert _meta(graph, "core.py:helper:Function").get("dead_status") == "alive"
+
+
+def test_a_registered_function_reached_through_an_outside_registry_stays_alive(tmp_path: Path) -> None:
+    # @torch.library.custom_op("myns::fused_gelu") makes the function callable as torch.ops.myns.fused_gelu
+    ops = (
+        "import torch\n\n\n"
+        "@torch.library.custom_op('myns::fused_gelu', mutates_args=())\n"
+        "def fused_gelu(x):\n    return x\n\n\n"
+        "def join(*parts):\n    return parts\n"
+    )
+    main = "import os\nimport torch\n\n\ndef run(x):\n    return torch.ops.myns.fused_gelu(x), os.path.join('a')\n\n\nrun(1)\n"
+    graph = build_python_graph(tmp_path, {"ops.py": ops, "main.py": main})
+    assert _meta(graph, "ops.py:fused_gelu:Function").get("dead_status") == "alive"
+    assert _meta(graph, "ops.py:join:Function").get("dead_status") == "dead"  # not registered: os.path.join is not it
+
+
 def test_the_name_reads_of_a_source_are_unchanged() -> None:
     src = "import os\n\nPATH = os.path.join('a', 'b')\n"
     assert {name for name, _line in read_names_in_source(src.encode())} == {"os", "path", "join"}

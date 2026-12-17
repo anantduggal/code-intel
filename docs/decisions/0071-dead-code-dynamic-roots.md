@@ -33,8 +33,10 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
    - on any other object: every symbol with that prefix.
    The read is recorded as the symbol's `dead_gap`. `setattr` with a prefix creates names and reads none.
    Amended 2026-12-16: a computed name with no literal prefix, on `self`, inside a class, whose result is called at
-   once (`getattr(self, piece)()`, Django's `Formatter.format`) is the empty prefix. It reaches any method of the
-   reader's class family. Uncalled (`getattr(self, cache_attr)`) it reads data; outside a class it reads nothing.
+   once (`getattr(self, piece)()`, Django's `Formatter.format`) or assigned to a local that the same function calls
+   (`handler = getattr(self, method, ...)`, then `handler(...)`, Django's `View.dispatch`) is the empty prefix. It
+   reaches any method of the reader's class family. Uncalled (`getattr(self, cache_attr)`) it reads data; outside a
+   class it reads nothing.
 4. All three go through the same name-read rule as plain reads, so a read inside dead code still does not count.
 5. **Third-party registries** are the framework plug-ins' job (`pipeline/frameworks`, ADR 0065): routes, request
    hooks, tasks, pytest and pluggy hooks, Django's conventions. Dead code adds one rule they do not have: `@x` is a
@@ -43,9 +45,14 @@ therefore needs evidence in the code itself, and a truly unused neighbour must s
 6. **Attribute reads through an outside module** (amended 2026-12-16). `os.path.join(...)` and
    `whisper.tokenizer.get_tokenizer(...)` read the standard library's `join` and a package's `get_tokenizer`, never a
    repository symbol of that name, so they are not name reads. The root must be bound in the file only by plain
-   `import a[.b] [as n]` statements, of modules whose top-level name no repository path claims (as
-   `pipeline/py_imports.py` matches modules), and never bound another way there. A `from` import keeps its reads:
-   `from django.conf import settings; settings.DEBUG` reads a repository setting. Code: `pipeline/module_roots.py`.
+   `import a[.b] [as n]` statements, of modules whose top-level name is not the repository's, and never bound
+   another way there. The repository's names are those its paths claim (as `pipeline/py_imports.py` matches
+   modules), those its packaging declares (`package_dir={"shop": "src"}`, the distribution name, `packages`), and
+   the root directory's name when the root is a package. A `from` import keeps its reads: `from django.conf import
+   settings; settings.DEBUG` reads a repository setting. A read of the name of a repository function or class with a
+   registering decorator (any decorator but `property`, `staticmethod`, `functools.cache` and the like) is kept too:
+   `@torch.library.custom_op("ns::gelu")` makes `gelu` callable as `torch.ops.ns.gelu`. Code:
+   `pipeline/module_roots.py`, `pipeline/package_names.py`.
 
 ## Alternatives
 

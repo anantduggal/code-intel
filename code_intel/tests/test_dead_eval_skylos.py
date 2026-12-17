@@ -1,5 +1,5 @@
 """Skylos is a tool of the dead-code oracles (planted, history, deletion), as vulture is: its JSON findings land on
-the same inventory keys, so DEAD-2 compares code-intel with both competitors on the same symbols."""
+the same inventory keys, so the oracles compare code-intel with both competitors on the same symbols."""
 
 from __future__ import annotations
 
@@ -44,3 +44,9 @@ def test_skylos_findings_land_on_inventory_keys(tmp_path: Path) -> None:
     assert {f.tier for f in flags.values()} == {"confirmed"}
     assert len(flags) == 4
     assert "skylos" in ALL_TOOLS
+
+
+def test_a_skylos_line_range_counts_from_its_first_line(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("def f():\n    return 1\n")
+    payload = {"unused_functions": [{"file": str(tmp_path / "a.py"), "line": "1-2", "name": "f", "simple_name": "f"}]}
+    assert [r["line"] for r in skylos_rows(payload, tmp_path)] == [1]

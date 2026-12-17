@@ -58,10 +58,11 @@ def collect_name_reads(
     (``unread_imports``, see pipeline/unused_imports.py) and its ``__all__`` entries (``dunder_all``)."""
     parser = Parser(PY_LANGUAGE)
     files = 0
-    tops = repo_tops(n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
+    tops = repo_tops((n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE), repo_path)
+    registered = _registered_names(graph)
     for node, source in _python_sources(graph, repo_path, changed_files):
         tree = parser.parse(source)
-        reads, import_uses = _file_reads(tree, tops)
+        reads, import_uses = _file_reads(tree, tops, registered)
         if node.metadata is None:
             node.metadata = {}
         node.metadata["name_reads"] = reads
@@ -86,11 +87,38 @@ def _python_sources(
             continue
 
 
-def _file_reads(tree: Any, tops: frozenset[str]) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+_PLAIN_DECORATORS = frozenset({
+    "property", "staticmethod", "classmethod", "abstractmethod", "abc.abstractmethod", "cached_property",
+    "functools.cached_property", "overload", "typing.overload", "override", "typing.override", "typing_extensions.override",
+    "cache", "functools.cache", "lru_cache", "functools.lru_cache", "wraps", "functools.wraps", "dataclass",
+    "dataclasses.dataclass", "final", "typing.final", "contextmanager", "contextlib.contextmanager",
+})
+
+
+def _registered_names(graph: KnowledgeGraph) -> frozenset[str]:
+    """Names of repository functions, methods and classes with a decorator that may register them somewhere (any but
+    the plain wrappers above): ``@torch.library.custom_op("ns::gelu")`` makes ``gelu`` callable as
+    ``torch.ops.ns.gelu``, through an outside module, so a read of that shape keeps its name."""
+    kinds = (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS)
+    return frozenset(
+        n.name for n in graph.iter_nodes()
+        if n.kind in kinds and any(_registering(d) for d in n.decorators or ())
+    )
+
+
+def _registering(decorator: str) -> bool:
+    name = decorator.lstrip("@").split("(", 1)[0].strip()
+    return name not in _PLAIN_DECORATORS and not name.endswith((".setter", ".getter", ".deleter"))
+
+
+def _file_reads(
+    tree: Any, tops: frozenset[str], registered: frozenset[str] = frozenset()
+) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
     """(name reads, kept to MAX_LINES_PER_NAME distinct lines per name; every line of each import use). *tops*: the
-    repository's top-level module names (pipeline/module_roots.py)."""
+    repository's top-level module names (pipeline/module_roots.py). A read through an outside module is dropped
+    unless its name is in *registered* (see ``_registered_names``)."""
     every = list(_reads(tree.root_node, store=False))
-    foreign = _foreign_lines(tree, every, tops)
+    foreign = {key for key in _foreign_lines(tree, every, tops) if key[0] not in registered}
     reads: dict[str, list[int]] = {}
     import_uses: dict[str, list[int]] = {}
     for name, line, kind in every:
@@ -459,7 +487,7 @@ def _read_call(node: Any, _store: bool) -> Iterator[Read]:
         yield from _reads(fn, store=False)
         if args is not None:
             yield from _string_arg_reads(fn, args)
-        if _computed_dispatch_on_self(fn):
+        if _computed_dispatch_on_self(fn) or _dispatch_through_local(node):
             yield Read("self.*", _line(fn), STRING)
     if args is not None:
         yield from _call_args(args) if args.type == "argument_list" else _reads(args, store=False)
@@ -469,7 +497,44 @@ def _computed_dispatch_on_self(fn: Any) -> bool:
     """``getattr(self, piece)`` called at once, inside a class, with a name that is neither a literal nor a literal
     prefix: a method dispatch by computed name (Django's ``Formatter.format``), which may reach any method of the
     reader's class family (stored as the empty prefix ``self.*``). Uncalled, it reads data, not a method."""
-    if fn.type != "call" or _text(fn.child_by_field_name("function")) != "getattr":
+    return fn.type == "call" and _computed_getattr_on_self(fn)
+
+
+def _dispatch_through_local(call: Any) -> bool:
+    """The two-step form: ``handler = getattr(self, name, ...)`` assigned to a local that the same function calls
+    (Django's ``View.dispatch``)."""
+    parent = call.parent
+    if parent is None or parent.type != "assignment" or parent.child_by_field_name("right") != call:
+        return False
+    left = parent.child_by_field_name("left")
+    if left is None or left.type != "identifier" or not _computed_getattr_on_self(call):
+        return False
+    scope = _enclosing_function(call)
+    return scope is not None and _calls_name(scope, _text(left))
+
+
+def _enclosing_function(node: Any) -> Any:
+    while (node := node.parent) is not None:
+        if node.type in ("function_definition", "lambda"):
+            return node
+    return None
+
+
+def _calls_name(scope: Any, name: str) -> bool:
+    """Whether *scope* calls the bare name *name* somewhere."""
+    stack = [scope]
+    while stack:
+        node = stack.pop()
+        if node.type == "call" and _text(node.child_by_field_name("function")) == name:
+            return True
+        stack.extend(node.named_children)
+    return False
+
+
+def _computed_getattr_on_self(fn: Any) -> bool:
+    """*fn* is ``getattr(self, piece[, default])`` inside a class, with *piece* neither a literal nor a literal
+    prefix."""
+    if _text(fn.child_by_field_name("function")) != "getattr":
         return False
     args = fn.child_by_field_name("arguments")
     positional = _positional(args) if args is not None and args.type == "argument_list" else []

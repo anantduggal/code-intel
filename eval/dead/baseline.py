@@ -24,7 +24,7 @@ from collections import Counter
 from eval.dead.deletion import grade_keys, sample_keys
 from eval.dead.fixtures import FIXTURES, WORK
 from eval.dead.symbols import Index, inventory
-from eval.dead.tools import ALL_TOOLS, CODE_INTEL_TOOLS, graded, run_tool
+from eval.dead.tools import ALL_TOOLS, CODE_INTEL_TOOLS, current_names, graded, run_tool
 
 SAMPLE = 50
 BASELINE_TOOLS = ("code-intel-base", "code-intel-main", "code-intel-proto8", "vulture-60", "vulture-100")
@@ -94,7 +94,7 @@ def grade_repo(repo: str, tools: tuple[str, ...] = BASELINE_TOOLS, run_tests: bo
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():  # a run on a subset of tools updates their rows and keeps the others
         prev = json.loads(path.read_text())
-        merged = {**prev.get("tools", {}), **out["tools"]}
+        merged = {**current_names(prev.get("tools", {})), **out["tools"]}
         pool = sorted(set(prev.get("pool", {}).get("dead", [])) | set(out["pool"]["dead"]))
         out = {**out, "tools": merged, "pool": {"dead": pool, "n": len(pool)}}
     tmp = path.with_suffix(".tmp")
@@ -156,11 +156,12 @@ def table(repos: list[str]) -> str:
             continue
         base = json.loads(bp.read_text())
         pool = set(_pool(repo))
-        for tool, row in sorted(base["tools"].items(), key=lambda kv: TABLE_ORDER.index(kv[0]) if kv[0] in TABLE_ORDER else 99):
+        tool_rows = current_names(base["tools"]).items()
+        for tool, row in sorted(tool_rows, key=lambda kv: TABLE_ORDER.index(kv[0]) if kv[0] in TABLE_ORDER else 99):
             conf = row.get("confirmed", {"flagged": 0, "precision": {}, "mcp_visible": None})
             prec = conf.get("precision", {})
-            pl = planted_all.get(repo, {}).get("per_tool", {}).get(tool, {})
-            hr = history.get("per_repo", {}).get(repo, {}).get("per_tool", {}).get(tool, {})
+            pl = current_names(planted_all.get(repo, {}).get("per_tool", {})).get(tool, {})
+            hr = current_names(history.get("per_repo", {}).get(repo, {}).get("per_tool", {})).get(tool, {})
             hn = history.get("per_repo", {}).get(repo, {}).get("n_cases")
             pr, hr_r = pl.get("recall_confirmed"), hr.get("recall_confirmed")
             poss = row.get("possibly")

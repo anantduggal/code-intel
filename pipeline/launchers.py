@@ -1,50 +1,52 @@
 """Python modules a repository runs as programs: the scripts its own launchers start.
 
-A shell script, Makefile, Dockerfile, Procfile, justfile or CI / compose YAML that runs ``python path/to/train.py``,
-``torchrun ... src/pkg/train.py`` or ``python -m pkg.train`` makes that module an entry point. Its public names are not
-a library's API: other projects do not import a training script (pipeline/dead_code.py leaves such modules out of a
+A tracked shell script, Makefile, Dockerfile, Procfile, justfile or CI / compose YAML that runs ``python
+path/to/train.py`` or ``torchrun ... src/pkg/train.py`` makes that module an entry point. Its public names are not a
+library's API: other projects do not import a training script (pipeline/dead_code.py leaves such modules out of a
 library's public-API roots).
 
 Matching errs toward keeping a module's API status:
 
-- a path of one part (``python train.py``) names only a module in the launcher's own directory;
-- a longer path names every module whose path ends with it (``src/pkg/train.py`` from a subproject's directory);
-- ``-m`` needs a dotted name of two or more parts: ``-m build`` runs a tool, not the repository's ``build.py``.
+- only the script a runner starts counts: the first ``.py`` argument of ``python`` (before any ``-m`` or ``-c``),
+  ``torchrun``, ``deepspeed`` or ``accelerate launch``. A path a linter, a coverage setting or a ``COPY`` line names
+  is not a launch, and neither is a commented-out command;
+- ``python -m pkg.mod`` is not a launch either: it is how a library module with a ``__main__`` block runs, and a
+  dotted name cannot tell the repository's ``http/server.py`` from the standard library's ``http.server``;
+- a path of one part (``python train.py``) names only a module in the launcher's own directory; a longer path names
+  every module whose path ends with it (``src/pkg/train.py`` from a subproject's directory).
 """
 
 from __future__ import annotations
 
-import os
 import re
+import stat
+import subprocess
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from pipeline.py_imports import module_keys
-
 _SUFFIXES = (".sh", ".bash", ".zsh", ".yml", ".yaml")
 _NAMES = frozenset({"Makefile", "makefile", "GNUmakefile", "Dockerfile", "Procfile", "justfile", "Justfile"})
-_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "site-packages"})
 _MAX_BYTES = 256 * 1024
 _MAX_FILES = 2000
-_SCRIPT = re.compile(r"(?<![\w.-])((?:[\w.-]+/)*[\w-][\w.-]*\.py)\b")
-_MODULE = re.compile(r"(?:^|\s)-m\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)")
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?w?")
+_LAUNCHERS = frozenset({"torchrun", "deepspeed"})
+_COMMENT = re.compile(r"(?:^|\s)#.*$", re.MULTILINE)
+_SEGMENT = re.compile(r"&&|\|\||[;|`]|\$\(")
+_TOKEN = re.compile(r"[^\s\"',\[\]()]+")
 
 
 def launched_modules(repo_path: Path, py_files: Iterable[str]) -> set[str]:
-    """The repository-relative paths among *py_files* that a launcher in *repo_path* runs."""
-    by_name: defaultdict[str, list[tuple[str, str, bool]]] = defaultdict(list)
-    for where, ref, dotted in _refs(repo_path):
-        name = ref.rsplit(".", 1)[-1] + ".py" if dotted else ref.rsplit("/", 1)[-1]
-        by_name[name].append((where, ref, dotted))
+    """The repository-relative paths among *py_files* that a launcher tracked in *repo_path* runs."""
+    by_name: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
+    for where, ref in _refs(repo_path):
+        by_name[ref.rsplit("/", 1)[-1]].append((where, ref))
     if not by_name:
         return set()
     return {f for f in py_files if any(_runs(f, *ref) for ref in by_name.get(f.rsplit("/", 1)[-1], ()))}
 
 
-def _runs(file_path: str, where: str, ref: str, dotted: bool) -> bool:
-    if dotted:
-        return ref in module_keys(file_path)
+def _runs(file_path: str, where: str, ref: str) -> bool:
     ref = ref.removeprefix("./")
     if "/" not in ref:
         return file_path == (f"{where}/{ref}" if where else ref)
@@ -52,33 +54,72 @@ def _runs(file_path: str, where: str, ref: str, dotted: bool) -> bool:
     return "/" in ref and (file_path == ref or file_path.endswith("/" + ref))
 
 
-def _refs(repo_path: Path) -> Iterator[tuple[str, str, bool]]:
-    """(launcher directory relative to the repository, reference, dotted) for every script a launcher names."""
-    for path in _launchers(repo_path):
-        where = path.parent.relative_to(repo_path).as_posix()
-        try:
-            text = path.read_text("utf-8", "replace")
-        except OSError:
-            continue
-        yield from ((where if where != "." else "", m.group(1), False) for m in _SCRIPT.finditer(text))
-        yield from ((where if where != "." else "", m.group(1), True) for m in _MODULE.finditer(text))
+def _refs(repo_path: Path) -> Iterator[tuple[str, str]]:
+    """(launcher directory relative to the repository, script path) for every script a launcher starts."""
+    for rel in _launchers(repo_path):
+        where = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        for command in _commands(_read(repo_path / rel)):
+            script = _script(_TOKEN.findall(command))
+            if script:
+                yield where, script
 
 
-def _launchers(repo_path: Path) -> Iterator[Path]:
-    seen = 0
-    for top, dirs, files in os.walk(repo_path):
-        dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
-        for name in sorted(files):
-            path = Path(top) / name
-            if (name in _NAMES or name.endswith(_SUFFIXES)) and _small(path):
-                seen += 1
-                if seen > _MAX_FILES:
-                    return
-                yield path
+def _commands(text: str) -> Iterator[str]:
+    """Each command of *text*: continuation lines joined, comments dropped, split at ``&&``, ``;``, ``|`` and the
+    like."""
+    text = _COMMENT.sub("", text.replace("\\\r\n", " ").replace("\\\n", " "))
+    for line in text.splitlines():
+        yield from _SEGMENT.split(line)
 
 
-def _small(path: Path) -> bool:
+def _script(tokens: list[str]) -> str | None:
+    """The script a command's runner starts, or None."""
+    for i, token in enumerate(tokens):
+        name = token.rsplit("/", 1)[-1]
+        if _PYTHON.fullmatch(name):
+            return _python_script(tokens[i + 1 :])
+        if name in _LAUNCHERS or (name == "accelerate" and tokens[i + 1 : i + 2] == ["launch"]):
+            return _launcher_script(tokens[i + 1 :])
+    return None
+
+
+def _python_script(args: list[str]) -> str | None:
+    """``python [options] x.py``: the first argument that is not an option, if it is a script."""
+    for arg in args:
+        if arg in ("-m", "-c"):
+            return None
+        if not arg.startswith("-"):
+            return arg if arg.endswith(".py") else None
+    return None
+
+
+def _launcher_script(args: list[str]) -> str | None:
+    """``torchrun [options] x.py``: options may take values, so the first ``.py`` argument, unless ``-m`` comes
+    first."""
+    for arg in args:
+        if arg in ("-m", "--module", "--no_python"):
+            return None
+        if arg.endswith(".py"):
+            return arg
+    return None
+
+
+def _launchers(repo_path: Path) -> list[str]:
+    """Tracked launcher files, at most _MAX_FILES of them; none outside a git repository."""
     try:
-        return path.stat().st_size <= _MAX_BYTES
+        out = subprocess.run(["git", "ls-files", "-z"], cwd=repo_path, capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    names = (f for f in out.stdout.split("\x00") if f)
+    return [f for f in names if f.rsplit("/", 1)[-1] in _NAMES or f.endswith(_SUFFIXES)][:_MAX_FILES]
+
+
+def _read(path: Path) -> str:
+    """The text of a regular file of at most _MAX_BYTES (not a link, a FIFO or a device), else ""."""
+    try:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BYTES:
+            return ""
+        return path.read_text("utf-8", "replace")
     except OSError:
-        return False
+        return ""
