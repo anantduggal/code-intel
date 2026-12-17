@@ -176,3 +176,21 @@ def test_a_traceback_links_its_frames_exactly_and_innermost_first(tmp_path):
     # place is a generic name with no link of its own; the frame's file makes it one method. json is not in the repo.
     assert linked[:2] == ["shop/orders.py:OrderService.place:Method", "shop/checkout.py:checkout:Function"]
     assert "shop/orders.py:OrderService.place:Method" not in linker.link(_TRACEBACK, traceback=False)
+
+
+def test_key_terms_rank_the_body_on_the_rarest_words_of_a_long_query(tmp_path):
+    from search.tokenizer import tokenize
+
+    root, index_dir, _ = build_shop_repo(tmp_path)
+    engine = load_search_engine(index_dir, root)
+    assert engine.body is not None
+    assert engine.body.document_frequency("zzzunseen") == 0
+    query = "when the cart is involved the whole thing goes wrong for every user of the shop and nothing in the logs says why"
+    assert not any("key_terms" in r.sources for r in engine.search(query, top_k=50))
+    indexed = [t for t in dict.fromkeys(tokenize(query)) if engine.body.document_frequency(t) > 0]
+    rarest = min(indexed, key=engine.body.document_frequency)  # ties: the first mentioned
+    engine.key_terms = 1
+    results = engine.search(query, top_k=50)
+    listed = {d for d, _ in engine.body.search_tokens([rarest], top_k=100)}
+    assert listed
+    assert {r.node_id for r in results if "key_terms" in r.sources} == listed & {r.node_id for r in results}
