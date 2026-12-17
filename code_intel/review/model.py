@@ -44,6 +44,9 @@ RULES: dict[str, str] = {
     "async-contract": "a caller still uses the previous await contract",
     "blocking-in-async": "a new synchronous operation can block the event loop",
     "swallowed-exception": "a new call can raise an exception that a broad handler silently consumes",
+    "read-then-unconditional-write": "a changed function reads row state and decides on it, then writes the row with no "
+                                     "lock and a WHERE / filter that does not re-check that state (a check-then-write "
+                                     "race)",
     "design-drift": "a changed function leaves out or drops a practice most of its sibling functions share (a note)",
     "unchecked-none": "a function the change newly calls can return None, and the change uses its result unchecked",
     "framework-rule": "an added line breaks a rule a framework the repository uses documents (rule packs, on only "
