@@ -297,7 +297,10 @@ def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], l
             str(raw.get("symbol", "")),
             confidence=confidence_of(raw),
         )
-        kept.append(facts.grade(issue, verdict["reason"]))
+        issue = facts.grade(issue, verdict["reason"])
+        if raw.get("new") is False and issue.severity != "blocker":  # the reviewer says the base already had it
+            issue.severity, issue.why = "pre-existing", issue.why + "; the reviewer: the base already had it"
+        kept.append(issue)
     return kept, notes, demoted
 
 

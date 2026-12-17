@@ -461,3 +461,13 @@ def test_the_review_asks_for_every_problem_with_a_calibrated_confidence_and_rank
     asked = model["prompts"][0]
     assert "Do not stop at the first problem" in asked and "until you have 5" in asked and '"confidence": <0-10>' in asked
     assert "below 5 = a suspicion the code shown cannot settle" in asked
+
+
+def test_a_problem_the_touched_code_already_had_is_reported_apart_as_a_bug_already_there(shop, model):
+    old = ON_CHANGE | {"what": "Summing does not check that items are numbers.", "new": False}
+    model["issues"] = [ON_CHANGE, old]
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert [i["what"] for i in data["issues"]] == [ON_CHANGE["what"]]
+    assert [(i["what"], i["severity"]) for i in data["pre_existing"]] == [(old["what"], "pre-existing")]
+    assert '"new": <true, or false when the base already had it>' in model["prompts"][0]
+    assert "pre-existing problems are not reported" not in model["prompts"][0]

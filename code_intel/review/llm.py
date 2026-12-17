@@ -281,7 +281,8 @@ effects (writes, I/O, state)? What it requires of its inputs? On a yes, check ev
 new behaviour, and the tests that pin the old one.
 
 Report a problem only when all of these hold:
-1. This change introduced it, or made an existing problem reachable (pre-existing problems are not reported).
+1. This change introduced it, or made an existing problem reachable. A problem the code this change touches already \
+had is reported too, marked "new": false: it is listed apart, as a bug already there.
 2. You can name what goes wrong and where: the input, caller or state that triggers it, and the wrong result (an \
 exception, a wrong value, lost data, a security hole). "This might affect other code" is not an issue: name the \
 affected code, or drop it.
@@ -300,7 +301,7 @@ than {fill} only if the change cannot fail in more ways.{graph}
 Answer with one JSON object and nothing else:
 {{"issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
 "symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
-"confidence": <0-10>, \
+"confidence": <0-10>, "new": <true, or false when the base already had it>, \
 "evidence": [{{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", \
 "text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}}], \
 "fix": "<one sentence>"}}]{design_schema}}}
