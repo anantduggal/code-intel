@@ -101,6 +101,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
     maturity = "L2"
     spec: LanguageSpec
     calls_module: str  # the module whose trace_calls(graph, files, language) adds the CALLS edges
+    heritage_module: str | None = None  # the module whose add_heritage(graph, files) adds EXTENDS and IMPLEMENTS
 
     def __init__(self) -> None:
         self._grammar = Grammar(self.spec)
@@ -133,9 +134,12 @@ class _CFamilyPlugin(BaseLanguagePlugin):
         return graph
 
     def trace_calls(self, graph, symtab, ctx):
-        """CALLS from every function body, by the language's tracer (``calls_module``); the parsed files are
-        released after."""
+        """Heritage first, where the language has it (``heritage_module``), then CALLS from every function body, by
+        the language's tracer (``calls_module``); the parsed files are released after."""
         files = self._files.pop(f"{ctx.name}\0{ctx.root}", None)
+        if files and self.heritage_module:
+            stats = importlib.import_module(self.heritage_module).add_heritage(graph, files)
+            ctx.log(f"{self.display_name} heritage: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         if files:
             stats = importlib.import_module(self.calls_module).trace_calls(graph, files, self.id)
             ctx.log(f"{self.display_name} calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
@@ -196,6 +200,7 @@ class CppPlugin(_CFamilyPlugin):
     display_name = "C++"
     maturity = "L3"
     calls_module = "pipeline.languages.cfamily_cpp_calls"
+    heritage_module = "pipeline.languages.cfamily_heritage"
     spec = SPEC_CPP
     extensions = SPEC_CPP.extensions
     grammar_module = SPEC_CPP.grammar_module

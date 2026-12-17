@@ -52,7 +52,7 @@ def _score(n: Node, args: list[Hint]) -> int:
     """How well an overload's parameters match what is known of the arguments."""
     held = _held(n.source or "")
     score = 0
-    for (arg_type, arg_name), (param_type, param_name) in zip(args, _params(n.parameters), strict=False):
+    for (arg_type, arg_name), (param_type, param_name) in zip(args, params(n.parameters), strict=False):
         score += _NAME_SCORE if arg_name and arg_name == param_name else 0
         score += _TYPE_SCORE if arg_type and _same(arg_type, param_type, held) else 0
     return score
@@ -102,7 +102,7 @@ def _default(part: str) -> bool:
 
 
 @lru_cache(maxsize=1 << 14)
-def _params(parameters: str | None) -> tuple[tuple[str, str], ...]:
+def params(parameters: str | None) -> tuple[tuple[str, str], ...]:
     """Each parameter's (type as written, name); a parameter written without a name has an empty one."""
     out = []
     for part in _split(parameters):
