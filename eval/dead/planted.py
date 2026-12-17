@@ -67,6 +67,7 @@ CONTROL_SHAPES = (
     "getattr_dispatch",
     "dict_dispatch",
     "framework_hook",
+    "private_constant_read",
 )
 PER_SHAPE = 6
 CONTROLS_PER_SHAPE = 3
@@ -769,6 +770,28 @@ class Planter:
         self.new_files.add(f)
         self.add("framework_hook", "alive", f, [self._rel_key(f, h1), self._rel_key(f, h2)])
 
+    def private_constant_read(self, i: int) -> None:
+        """A private module constant something reads: in an f-string at module level, by a ``from m import _X`` in a
+        new sibling module, or by ``getattr(m, "_X")`` there. A tool must not call it dead."""
+        f = self._pick(self.hosts.private)
+        const, fn = self.namer.upper("_", 2), self.namer.snake("_", 2)
+        _append_module(self.root, f, f'{const} = "{self.namer.word()}"\n')
+        if i % 3 == 0:
+            _append_module(self.root, f, f'\n\ndef {fn}(name):\n    return f"{{{const}}}:{{name}}"\n\n\n{fn}("init")\n')
+            self.add("private_constant_read", "alive", f, [self._rel_key(f, const)], note="read in an f-string")
+            return
+        reader = f"{Path(f).parent}/{self.namer.snake('_', 2)}.py"
+        mod = _module_name(self.fx, f)
+        body = (
+            f"from {mod} import {const}\n\n\ndef {fn}():\n    return {const}\n"
+            if i % 3 == 1
+            else f'import {mod} as _host\n\n\ndef {fn}():\n    return getattr(_host, "{const}")\n'
+        )
+        (self.root / reader).write_text(body, encoding="utf-8")
+        self.new_files.add(reader)
+        how = "imported by name" if i % 3 == 1 else "read by getattr on its module"
+        self.add("private_constant_read", "alive", f, [self._rel_key(f, const)], note=f"{how} in {reader}")
+
     # ---- driver
 
     def plant_all(self) -> None:
@@ -798,6 +821,8 @@ class Planter:
             self.dict_dispatch()
         for i in range(CONTROLS_PER_SHAPE):  # after the other plants, so their random draws are unchanged
             self.framework_hook(i)
+        for i in range(CONTROLS_PER_SHAPE):  # last, for the same reason
+            self.private_constant_read(i)
 
 
 # ------------------------------------------------------------------------------------------------ validation
