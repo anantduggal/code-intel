@@ -219,7 +219,7 @@ def _plan(repo: Path, report: Report, draws: int, checker: str, seconds: float |
 
 def _admit(report: Report, answer: Answer, routed: Plan, started: float) -> bool:
     """Charge observed wall once. Keep candidates explicitly unverified if a checker was routed off."""
-    from code_intel.review.crosscheck import Checked
+    from code_intel.review.crosscheck import unchecked
     from code_intel.review.router import admit_checker, loaded
 
     # Untimed --skills loads checklists only. Keep the requested checker and draws.
@@ -227,7 +227,7 @@ def _admit(report: Report, answer: Answer, routed: Plan, started: float) -> bool
     report.stats.setdefault("plan", {}).update(routed.to_dict(), loaded=loaded(routed))
     if not run and answer.issues:
         reason = next(step.why for step in routed.steps if step.part == "checker")
-        answer.checked(Checked(kept=answer.issues, unverified=len(answer.issues), error=reason))
+        answer.checked(unchecked(report, answer.issues, reason))
     return run
 
 
