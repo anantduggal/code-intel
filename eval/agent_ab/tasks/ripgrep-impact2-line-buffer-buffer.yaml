@@ -1,0 +1,43 @@
+id: ripgrep-impact2-line-buffer-buffer
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+split_note: moved from held-out 2026-12-16 before any held-out run; the Rust graph was tuned on this repo against this oracle (ci-lang-native)
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `LineBuffer.buffer` (defined in `crates/searcher/src/line_buffer.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count
+  only explicit calls in the source code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn`
+  value counts as a call of the trait''s method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - crates/searcher/src/line_buffer.rs:LineBufferReader.fill
+  - crates/searcher/src/line_buffer.rs:LineBufferReader.buffer
+  - crates/searcher/src/line_buffer.rs:LineBufferReader.consume
+  - crates/searcher/src/line_buffer.rs:LineBuffer.consume
+  - crates/searcher/src/line_buffer.rs:LineBuffer.fill
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.run
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.fill
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code:
+    3 direct, 4 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/searcher/src/line_buffer.rs:257 self.line_buffer.fill(&mut self.rdr) (LineBufferReader.fill -> LineBuffer.fill)
+  - crates/searcher/src/line_buffer.rs:262 self.line_buffer.buffer() (LineBufferReader.buffer -> LineBuffer.buffer)
+  - crates/searcher/src/line_buffer.rs:275 self.line_buffer.consume(amt); (LineBufferReader.consume -> LineBuffer.consume)
+  - crates/searcher/src/line_buffer.rs:374 assert!(amt <= self.buffer().len()); (LineBuffer.consume -> LineBuffer.buffer)
+  - crates/searcher/src/line_buffer.rs:411 return Ok(!self.buffer().is_empty()); (LineBuffer.fill -> LineBuffer.buffer)
+  - crates/searcher/src/searcher/glue.rs:41 if !self.core.match_by_line(self.rdr.buffer())? { (ReadByLine.run -> LineBufferReader.buffer)
+  - crates/searcher/src/searcher/glue.rs:59 assert!(self.rdr.buffer()[self.core.pos()..].is_empty()); (ReadByLine.fill ->
+    LineBufferReader.buffer)

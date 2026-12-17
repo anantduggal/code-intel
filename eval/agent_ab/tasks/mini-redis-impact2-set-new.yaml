@@ -1,0 +1,41 @@
+id: mini-redis-impact2-set-new
+repo: mini-redis
+class: impact
+tier: generated
+split: dev
+split_note: moved from held-out 2026-12-16 before any held-out run; the Rust graph was tuned on this repo against this oracle (ci-lang-native)
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Set.new` (defined in `src/cmd/set.rs`) changed, which functions and methods in the library
+  and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s
+  method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/bin/cli.rs:main
+  - src/clients/blocking_client.rs:BlockingClient.set
+  - src/clients/blocking_client.rs:BlockingClient.set_expires
+  - src/clients/buffered_client.rs:run
+  - src/clients/client.rs:Client.set
+  - src/clients/client.rs:Client.set_expires
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/mini-redis && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip .
+    --output ../../oracle-out/mini-redis.full.scip > ../../oracle-out/mini-redis.full.log 2>&1 (lang-native STATUS.md READY-TO-RUN,
+    run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/mini-redis.full.scip --repo $SRC/mini-redis) (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES
+    the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code: 2 direct,
+    4 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/bin/cli.rs:114 client.set(&key, value).await?; (main -> Client.set)
+  - src/clients/blocking_client.rs:125 self.rt.block_on(self.inner.set(key, value)) (BlockingClient.set -> Client.set)
+  - src/clients/blocking_client.rs:172 .block_on(self.inner.set_expires(key, value, expiration)) (BlockingClient.set_expires
+    -> Client.set_expires)
+  - src/clients/buffered_client.rs:34 Command::Set(key, value) => client.set(&key, value).await.map(|_| None), (run -> Client.set)
+  - src/clients/client.rs:198 self.set_cmd(Set::new(key, value, None)).await (Client.set -> Set.new)
+  - src/clients/client.rs:251 self.set_cmd(Set::new(key, value, Some(expiration))).await (Client.set_expires -> Set.new)

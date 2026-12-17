@@ -1,0 +1,65 @@
+id: a11-java-asciidoctor-maven-plugin-936
+repo: asciidoctor-maven-plugin-9a528ac
+class: localization
+tier: a11
+split: dev
+language: java
+strata:
+- H2
+- H3
+source: rebench-v2 asciidoctor__asciidoctor-maven-plugin-936
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Support Code blocks titles in asciidoctor-parser-doxia-module
+  **What is this issue about?**
+  <!-- Update "[ ]" to "[x]" to check a box -->
+
+  - [ ] Bug report 🪲
+  - [x] Feature request 🏎
+  - [ ] Question ❓ Consider dropping it first in the [Project Chat](https://asciidoctor.zulipchat.com/#narrow/stream/users)
+
+
+  **Description**
+
+  Add support for titles in code blocks:
+
+  ![image](https://github.com/user-attachments/assets/b0d7849a-ddf2-4dd0-8417-27c998f4e52c)
+
+  This is not supported in `maven-fluido-skin` (https://maven.apache.org/skins/maven-fluido-skin/sample.html) but I was experimenting and I could add this really easily embedding some styles.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java:ListingNodeProcessor.process
+  files:
+  - asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java
+  hunks:
+  - path: asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java
+    start: 6
+    end: 6
+  - path: asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java
+    start: 44
+    end: 44
+  - path: asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java
+    start: 52
+    end: 52
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-java==0.23.5, from the gold patch''s base-side hunks:'
+  - asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java:6-6
+  - asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java:44-44
+  - asciidoctor-parser-doxia-module/src/main/java/org/asciidoctor/maven/site/parser/processors/ListingNodeProcessor.java:52-52
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

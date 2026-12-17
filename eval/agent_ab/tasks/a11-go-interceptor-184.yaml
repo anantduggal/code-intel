@@ -1,0 +1,99 @@
+id: a11-go-interceptor-184
+repo: interceptor-71346d6
+class: localization
+tier: a11
+split: dev
+language: go
+strata:
+- H2
+source: rebench-v2 pion__interceptor-184
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Stats recorder SSRC handling for PLI/NACK/FIR/...
+  The stats recorder handles incoming receiver report blocks by filtering them by SSRC. The same should be done for PLI/NACK/FIR (and maybe SRs?). See also these code lines:
+
+  Correct RR handling:
+  https://github.com/pion/interceptor/blob/master/pkg/stats/stats_recorder.go#L190
+
+  Incorrect handling for PLI/NACK/FIR (includes RTCP packets from other SSRCs in the same stats):
+  https://github.com/pion/interceptor/blob/master/pkg/stats/stats_recorder.go#L241
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - pkg/stats/stats_recorder.go:recorder.recordIncomingRR
+  - pkg/stats/stats_recorder.go:recorder.recordIncomingRTCP
+  - pkg/stats/stats_recorder.go:recorder.recordIncomingRTP
+  - pkg/stats/stats_recorder.go:recorder.recordOutgoingRTCP
+  - pkg/stats/stats_recorder.go:recorder.recordOutgoingRTP
+  files:
+  - pkg/stats/stats_recorder.go
+  hunks:
+  - path: pkg/stats/stats_recorder.go
+    start: 116
+    end: 116
+  - path: pkg/stats/stats_recorder.go
+    start: 152
+    end: 152
+  - path: pkg/stats/stats_recorder.go
+    start: 154
+    end: 154
+  - path: pkg/stats/stats_recorder.go
+    start: 156
+    end: 156
+  - path: pkg/stats/stats_recorder.go
+    start: 158
+    end: 158
+  - path: pkg/stats/stats_recorder.go
+    start: 160
+    end: 160
+  - path: pkg/stats/stats_recorder.go
+    start: 179
+    end: 179
+  - path: pkg/stats/stats_recorder.go
+    start: 192
+    end: 211
+  - path: pkg/stats/stats_recorder.go
+    start: 214
+    end: 214
+  - path: pkg/stats/stats_recorder.go
+    start: 216
+    end: 216
+  - path: pkg/stats/stats_recorder.go
+    start: 241
+    end: 241
+  - path: pkg/stats/stats_recorder.go
+    start: 243
+    end: 243
+  - path: pkg/stats/stats_recorder.go
+    start: 251
+    end: 251
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-go==0.25.0, from the gold patch''s base-side hunks:'
+  - pkg/stats/stats_recorder.go:116-116
+  - pkg/stats/stats_recorder.go:152-152
+  - pkg/stats/stats_recorder.go:154-154
+  - pkg/stats/stats_recorder.go:156-156
+  - pkg/stats/stats_recorder.go:158-158
+  - pkg/stats/stats_recorder.go:160-160
+  - pkg/stats/stats_recorder.go:179-179
+  - pkg/stats/stats_recorder.go:192-211
+  - pkg/stats/stats_recorder.go:214-214
+  - pkg/stats/stats_recorder.go:216-216
+  - pkg/stats/stats_recorder.go:241-241
+  - pkg/stats/stats_recorder.go:243-243
+  - pkg/stats/stats_recorder.go:251-251
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

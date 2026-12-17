@@ -1,0 +1,61 @@
+id: fd-deep3-strip-current-dir
+repo: fd
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `strip_current_dir` (defined in `src/filesystem.rs`) changed, which functions and methods
+  in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls,
+  up to three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that
+  call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves it; a
+  trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl). Do not
+  count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 15
+truth:
+  items:
+  - src/dir_entry.rs:DirEntry.stripped_path
+  - src/dir_entry.rs:DirEntry.into_stripped_path
+  - src/exec/job.rs:job
+  - src/exec/job.rs:batch
+  - src/exec/mod.rs:CommandBuilder.new
+  - src/exec/mod.rs:CommandBuilder.push
+  - src/exec/mod.rs:CommandTemplate.generate
+  - src/fmt/input.rs:remove_extension
+  - src/fmt/mod.rs:FormatTemplate.generate
+  - src/output.rs:print_entry
+  - src/output.rs:print_entry_format
+  - src/output.rs:print_entry_colorized
+  - src/output.rs:print_entry_uncolorized_base
+  - src/output.rs:print_entry_uncolorized
+  - src/walk.rs:WorkerState.receive
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/fd-10.2.0 && rust-analyzer scip . --output ../../oracle-out/fd-10.2.0.scip, run by the lang-native lane
+    2026-12-16 01:54 (exact command line not recorded; oracle-out/fd-10.2.0.log shows cargo metadata failed offline (crates.io
+    blocked) and rust-analyzer fell back to cargo metadata --no-deps, so this is a no-deps index); converted by python -m
+    eval.agent_ab.callgraph_scip --index $INDEXES/fd-10.2.0.scip --repo $SRC/fd-10.2.0 (placeholders: $WORK a work dir;
+    $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers
+    in the non-test code: 2 direct, 7 at level 2, 6 at level 3. Target chosen by the pre-registered rule in impact_tasks.py;
+    no hand edits.'
+  evidence:
+  - src/dir_entry.rs:59 strip_current_dir(self.path()) (DirEntry.stripped_path -> strip_current_dir)
+  - src/dir_entry.rs:68 self.stripped_path(config).to_path_buf() (DirEntry.into_stripped_path -> DirEntry.stripped_path)
+  - src/exec/job.rs:38 dir_entry.stripped_path(config), (job -> DirEntry.stripped_path)
+  - src/exec/job.rs:57 WorkerResult::Entry(dir_entry) => Some(dir_entry.into_stripped_path(config)), (batch -> DirEntry.into_stripped_path)
+  - src/exec/mod.rs:148 pre_args.push(arg.generate("", None)); (CommandBuilder.new -> FormatTemplate.generate)
+  - src/exec/mod.rs:181 let arg = self.path_arg.generate(path, separator); (CommandBuilder.push -> FormatTemplate.generate)
+  - src/exec/mod.rs:265 let mut cmd = Command::new(self.args[0].generate(input, path_separator)); (CommandTemplate.generate
+    -> FormatTemplate.generate)
+  - src/fmt/input.rs:18 strip_current_dir(&path).to_owned().into_os_string() (remove_extension -> strip_current_dir)
+  - src/fmt/mod.rs:123 &remove_extension(basename(path).as_ref()), (FormatTemplate.generate -> remove_extension)
+  - src/output.rs:26 print_entry_format(stdout, entry, config, format)?; (print_entry -> print_entry_format)
+  - src/output.rs:75 entry.stripped_path(config), (print_entry_format -> DirEntry.stripped_path)
+  - src/output.rs:91 let path = entry.stripped_path(config); (print_entry_colorized -> DirEntry.stripped_path)
+  - src/output.rs:140 let path = entry.stripped_path(config); (print_entry_uncolorized_base -> DirEntry.stripped_path)
+  - src/output.rs:172 stdout.write_all(entry.stripped_path(config).as_os_str().as_bytes())?; (print_entry_uncolorized ->
+    DirEntry.stripped_path)
+  - src/walk.rs:430 .spawn(|| exec::job(rx.into_iter().flatten(), cmd, &out_perm, config)); (WorkerState.receive -> job)

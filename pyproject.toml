@@ -262,7 +262,6 @@ exclude = [
     "code_intel/tests/test_ts_parser.py",
     "code_intel/tests/test_type_analyzer_scope.py",
     "code_intel/tests/test_workspace_config.py",
-    "eval/agent_ab/check_tasks.py",
     "eval/agent_ab/oracle_truth.py",
     "eval/agent_ab/reparse.py",
     "eval/agent_ab/report.py",

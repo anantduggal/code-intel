@@ -1,0 +1,62 @@
+id: graphql-js-impact2-is-name-continue
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `isNameContinue` (defined in `src/language/characterClasses.ts`) changed, which functions
+  and methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to
+  two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls
+  in the source code (a call, `new` or JSX use that the TypeScript checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 16
+truth:
+  items:
+  - src/language/lexer.ts:readNextToken
+  - src/language/lexer.ts:readName
+  - src/language/schemaCoordinateLexer.ts:readNextToken
+  - src/type/assertName.ts:assertName
+  - src/type/assertName.ts:assertEnumValueName
+  - src/type/definition.ts:GraphQLScalarType.constructor
+  - src/type/definition.ts:GraphQLObjectType.constructor
+  - src/type/definition.ts:defineFieldMap
+  - src/type/definition.ts:defineArguments
+  - src/type/definition.ts:GraphQLInterfaceType.constructor
+  - src/type/definition.ts:GraphQLUnionType.constructor
+  - src/type/definition.ts:GraphQLEnumType.constructor
+  - src/type/definition.ts:GraphQLInputObjectType.constructor
+  - src/type/definition.ts:defineInputFieldMap
+  - src/type/directives.ts:GraphQLDirective.constructor
+  - src/utilities/assertValidName.ts:isValidNameError
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-2 callers in the
+    non-test code: 2 direct, 14 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand
+    edits.'
+  evidence:
+  - src/language/lexer.ts:376 return readName(lexer, position); (readNextToken -> readName)
+  - src/language/lexer.ts:945 if (isNameContinue(code)) { (readName -> isNameContinue)
+  - src/language/schemaCoordinateLexer.ts:113 return readName(lexer, position); (readNextToken -> readName)
+  - src/type/assertName.ts:30 if (!isNameContinue(name.charCodeAt(i))) { (assertName -> isNameContinue)
+  - src/type/assertName.ts:62 return assertName(name); (assertEnumValueName -> assertName)
+  - src/type/definition.ts:1819 this.name = assertName(config.name); (GraphQLScalarType.constructor -> assertName)
+  - src/type/definition.ts:2170 this.name = assertName(config.name); (GraphQLObjectType.constructor -> assertName)
+  - 'src/type/definition.ts:2386 name: assertName(fieldName), (defineFieldMap -> assertName)'
+  - 'src/type/definition.ts:2404 name: assertName(argName), (defineArguments -> assertName)'
+  - src/type/definition.ts:2830 this.name = assertName(config.name); (GraphQLInterfaceType.constructor -> assertName)
+  - src/type/definition.ts:3166 this.name = assertName(config.name); (GraphQLUnionType.constructor -> assertName)
+  - src/type/definition.ts:3479 this.name = assertName(config.name); (GraphQLEnumType.constructor -> assertName)
+  - src/type/definition.ts:4018 this.name = assertName(config.name); (GraphQLInputObjectType.constructor -> assertName)
+  - 'src/type/definition.ts:4180 name: assertName(fieldName), (defineInputFieldMap -> assertName)'
+  - src/type/directives.ts:171 this.name = assertName(config.name); (GraphQLDirective.constructor -> assertName)
+  - src/utilities/assertValidName.ts:60 assertName(name); (isValidNameError -> assertName)

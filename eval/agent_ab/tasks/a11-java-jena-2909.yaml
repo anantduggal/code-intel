@@ -1,0 +1,282 @@
+id: a11-java-jena-2909
+repo: jena-d131057
+class: localization
+tier: a11
+split: dev
+language: java
+strata:
+- H2
+- H3
+source: rebench-v2 apache__jena-2909
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  XSD DataTime with T24:00:00 not adjusted
+  ### Version
+
+  5.2.0
+
+  ### What happened?
+
+  ```sh
+  qexpr '"1999-12-31T24:00:00"^^xsd:dateTime = "2000-01-01T00:00:00"^^xsd:dateTime'
+  ```
+  should be true.
+
+
+
+  ### Relevant output and stacktrace
+
+  _No response_
+
+  ### Are you interested in making a pull request?
+
+  Yes
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:Table1
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:Table1.Table1
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:Table1.getVarNames
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:Table1.getVars
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:Table1.iterator
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:Table1.rows
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:Table1.toString
+  - jena-arq/src/main/java/org/apache/jena/sparql/core/Substitute.java:Substitute
+  - jena-arq/src/main/java/org/apache/jena/sparql/core/Substitute.java:Substitute.inject
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:QueryIterLateral.TransformInject
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:QueryIterLateral.TransformInject.TransformInject
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/NodeFunctions.java:NodeFunctions
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/NodeFunctions.java:NodeFunctions.duration
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java:XSDFuncOp
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java:XSDFuncOp.getXMLGregorianCalendarFO
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java:XSDFuncOp.getXMLGregorianCalendarXSD
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:ModEngine.checkCommandLine
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:ModEngine.processArgs
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:ModEngine.registerWith
+  - jena-cmds/src/main/java/arq/query.java:query.exec
+  - jena-cmds/src/main/java/arq/query.java:query.main
+  - jena-cmds/src/main/java/arq/query.java:query.query
+  - jena-cmds/src/main/java/arq/query.java:query.queryExec
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java:UnionGraphImpl.remove
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java:OntSimpleClassImpl.findRootStatement
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/model/MutableModel.java:MutableModel
+  files:
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+  - jena-arq/src/main/java/org/apache/jena/sparql/core/Substitute.java
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/NodeFunctions.java
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java
+  - jena-cmds/src/main/java/arq/query.java
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/OntGraphModelImpl.java
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/model/MutableModel.java
+  hunks:
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 27
+    end: 27
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 37
+    end: 38
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 41
+    end: 42
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 47
+    end: 48
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 53
+    end: 55
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 64
+    end: 66
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 72
+    end: 72
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java
+    start: 88
+    end: 88
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/core/Substitute.java
+    start: 52
+    end: 52
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/core/Substitute.java
+    start: 74
+    end: 74
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 21
+    end: 21
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 30
+    end: 30
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 32
+    end: 32
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 77
+    end: 77
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 79
+    end: 81
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 84
+    end: 84
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 218
+    end: 218
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java
+    start: 273
+    end: 273
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/NodeFunctions.java
+    start: 506
+    end: 506
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/NodeFunctions.java
+    start: 509
+    end: 509
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java
+    start: 1145
+    end: 1145
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java
+    start: 1172
+    end: 1172
+  - path: jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java
+    start: 1614
+    end: 1614
+  - path: jena-cmds/src/main/java/arq/cmdline/ModEngine.java
+    start: 47
+    end: 51
+  - path: jena-cmds/src/main/java/arq/cmdline/ModEngine.java
+    start: 54
+    end: 55
+  - path: jena-cmds/src/main/java/arq/cmdline/ModEngine.java
+    start: 58
+    end: 59
+  - path: jena-cmds/src/main/java/arq/cmdline/ModEngine.java
+    start: 61
+    end: 61
+  - path: jena-cmds/src/main/java/arq/cmdline/ModEngine.java
+    start: 63
+    end: 64
+  - path: jena-cmds/src/main/java/arq/cmdline/ModEngine.java
+    start: 78
+    end: 78
+  - path: jena-cmds/src/main/java/arq/query.java
+    start: 64
+    end: 66
+  - path: jena-cmds/src/main/java/arq/query.java
+    start: 69
+    end: 73
+  - path: jena-cmds/src/main/java/arq/query.java
+    start: 76
+    end: 80
+  - path: jena-cmds/src/main/java/arq/query.java
+    start: 82
+    end: 85
+  - path: jena-cmds/src/main/java/arq/query.java
+    start: 166
+    end: 166
+  - path: jena-cmds/src/main/java/arq/query.java
+    start: 214
+    end: 215
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/OntGraphModelImpl.java
+    start: 71
+    end: 71
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/OntGraphModelImpl.java
+    start: 358
+    end: 358
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java
+    start: 21
+    end: 23
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java
+    start: 28
+    end: 28
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java
+    start: 32
+    end: 32
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java
+    start: 226
+    end: 226
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java
+    start: 25
+    end: 25
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java
+    start: 37
+    end: 37
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java
+    start: 45
+    end: 48
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java
+    start: 59
+    end: 59
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/model/MutableModel.java
+    start: 24
+    end: 24
+  - path: jena-ontapi/src/main/java/org/apache/jena/ontapi/model/MutableModel.java
+    start: 112
+    end: 112
+  added_files: []
+  file_level_only:
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/OntGraphModelImpl.java
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-java==0.23.5, from the gold patch''s base-side hunks:'
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:27-27
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:37-38
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:41-42
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:47-48
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:53-55
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:64-66
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:72-72
+  - jena-arq/src/main/java/org/apache/jena/sparql/algebra/table/Table1.java:88-88
+  - jena-arq/src/main/java/org/apache/jena/sparql/core/Substitute.java:52-52
+  - jena-arq/src/main/java/org/apache/jena/sparql/core/Substitute.java:74-74
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:21-21
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:30-30
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:32-32
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:77-77
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:79-81
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:84-84
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:218-218
+  - jena-arq/src/main/java/org/apache/jena/sparql/engine/iterator/QueryIterLateral.java:273-273
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/NodeFunctions.java:506-506
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/NodeFunctions.java:509-509
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java:1145-1145
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java:1172-1172
+  - jena-arq/src/main/java/org/apache/jena/sparql/expr/nodevalue/XSDFuncOp.java:1614-1614
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:47-51
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:54-55
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:58-59
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:61-61
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:63-64
+  - jena-cmds/src/main/java/arq/cmdline/ModEngine.java:78-78
+  - jena-cmds/src/main/java/arq/query.java:64-66
+  - jena-cmds/src/main/java/arq/query.java:69-73
+  - jena-cmds/src/main/java/arq/query.java:76-80
+  - jena-cmds/src/main/java/arq/query.java:82-85
+  - jena-cmds/src/main/java/arq/query.java:166-166
+  - jena-cmds/src/main/java/arq/query.java:214-215
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/OntGraphModelImpl.java:71-71
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/OntGraphModelImpl.java:358-358
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java:21-23
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java:28-28
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java:32-32
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/UnionGraphImpl.java:226-226
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java:25-25
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java:37-37
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java:45-48
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/impl/objects/OntSimpleClassImpl.java:59-59
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/model/MutableModel.java:24-24
+  - jena-ontapi/src/main/java/org/apache/jena/ontapi/model/MutableModel.java:112-112
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

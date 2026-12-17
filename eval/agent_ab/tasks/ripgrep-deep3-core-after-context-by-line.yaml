@@ -1,0 +1,69 @@
+id: ripgrep-deep3-core-after-context-by-line
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Core.after_context_by_line` (defined in `crates/searcher/src/searcher/core.rs`) changed,
+  which functions and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could
+  be affected through calls, up to three levels: the ones that call it directly, the ones that call one of those direct
+  callers, and the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer
+  resolves it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of
+  an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 17
+truth:
+  items:
+  - crates/core/search.rs:search_reader
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast_invert
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.run
+  - crates/searcher/src/searcher/glue.rs:SliceByLine.run
+  - crates/searcher/src/searcher/glue.rs:MultiLine.run
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink_matched_inverted
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink_context
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_path
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_file
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_file_maybe_path
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_reader
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_slice
+  - crates/searcher/src/testutil.rs:TesterConfig.search_reader
+  - crates/searcher/src/testutil.rs:TesterConfig.search_slice
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    4 direct, 6 at level 2, 7 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/core/search.rs:426 searcher.search_reader(&matcher, &mut rdr, &mut sink)?; (search_reader -> Searcher.search_reader)
+  - crates/searcher/src/searcher/core.rs:175 match self.match_by_line_fast(buf)? { (Core.match_by_line -> Core.match_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:404 if !self.after_context_by_line(buf, line.start())? { (Core.match_by_line_fast
+    -> Core.after_context_by_line)
+  - crates/searcher/src/searcher/core.rs:452 if !self.after_context_by_line(buf, invert_match.start())? { (Core.match_by_line_fast_invert
+    -> Core.after_context_by_line)
+  - crates/searcher/src/searcher/glue.rs:41 if !self.core.match_by_line(self.rdr.buffer())? { (ReadByLine.run -> Core.match_by_line)
+  - crates/searcher/src/searcher/glue.rs:124 && self.core.match_by_line(self.slice)? (SliceByLine.run -> Core.match_by_line)
+  - crates/searcher/src/searcher/glue.rs:195 self.core.after_context_by_line( (MultiLine.run -> Core.after_context_by_line)
+  - crates/searcher/src/searcher/glue.rs:251 if !self.sink_context(&last_match)? { (MultiLine.sink -> MultiLine.sink_context)
+  - crates/searcher/src/searcher/glue.rs:283 if !self.sink_context(&invert_match)? { (MultiLine.sink_matched_inverted ->
+    MultiLine.sink_context)
+  - crates/searcher/src/searcher/glue.rs:317 if !self.core.after_context_by_line(self.slice, range.start())? { (MultiLine.sink_context
+    -> Core.after_context_by_line)
+  - crates/searcher/src/searcher/mod.rs:656 self.search_file_maybe_path(matcher, Some(path), &file, write_to) (Searcher.search_path
+    -> Searcher.search_file_maybe_path)
+  - crates/searcher/src/searcher/mod.rs:675 self.search_file_maybe_path(matcher, None, file, write_to) (Searcher.search_file
+    -> Searcher.search_file_maybe_path)
+  - crates/searcher/src/searcher/mod.rs:709 .run() (Searcher.search_file_maybe_path -> MultiLine.run)
+  - crates/searcher/src/searcher/mod.rs:758 .run() (Searcher.search_reader -> MultiLine.run)
+  - crates/searcher/src/searcher/mod.rs:790 MultiLine::new(self, matcher, slice, write_to).run() (Searcher.search_slice
+    -> MultiLine.run)
+  - crates/searcher/src/testutil.rs:696 let result = searcher.search_reader( (TesterConfig.search_reader -> Searcher.search_reader)
+  - crates/searcher/src/testutil.rs:713 let result = searcher.search_slice( (TesterConfig.search_slice -> Searcher.search_slice)

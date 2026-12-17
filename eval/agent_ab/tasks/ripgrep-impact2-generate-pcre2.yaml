@@ -1,0 +1,33 @@
+id: ripgrep-impact2-generate-pcre2
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `generate_pcre2` (defined in `crates/core/flags/doc/version.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count
+  only explicit calls in the source code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn`
+  value counts as a call of the trait''s method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - crates/core/flags/doc/version.rs:generate_long
+  - crates/core/main.rs:run
+  - crates/core/main.rs:special
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code:
+    2 direct, 1 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/core/flags/doc/version.rs:44 let (pcre2_version, _) = generate_pcre2(); (generate_long -> generate_pcre2)
+  - crates/core/main.rs:82 ParseResult::Special(mode) => return special(mode), (run -> special)
+  - crates/core/main.rs:395 let (output, available) = flags::generate_version_pcre2(); (special -> generate_pcre2)

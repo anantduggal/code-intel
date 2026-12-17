@@ -1,0 +1,55 @@
+id: a11-python-modin-7229
+repo: modin-c48bb30
+class: localization
+tier: a11
+split: dev
+language: python
+strata: []
+source: frozen-python modin-project__modin-7229
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Don't preserve bad partition for `merge`
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - modin/core/storage_formats/pandas/merge.py:MergeImpl.row_axis_merge
+  files:
+  - modin/core/storage_formats/pandas/merge.py
+  hunks:
+  - path: modin/core/storage_formats/pandas/merge.py
+    start: 16
+    end: 16
+  - path: modin/core/storage_formats/pandas/merge.py
+    start: 20
+    end: 20
+  - path: modin/core/storage_formats/pandas/merge.py
+    start: 25
+    end: 25
+  - path: modin/core/storage_formats/pandas/merge.py
+    start: 96
+    end: 96
+  - path: modin/core/storage_formats/pandas/merge.py
+    start: 167
+    end: 167
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-python==0.25.0, from the gold patch''s base-side hunks:'
+  - modin/core/storage_formats/pandas/merge.py:16-16
+  - modin/core/storage_formats/pandas/merge.py:20-20
+  - modin/core/storage_formats/pandas/merge.py:25-25
+  - modin/core/storage_formats/pandas/merge.py:96-96
+  - modin/core/storage_formats/pandas/merge.py:167-167
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

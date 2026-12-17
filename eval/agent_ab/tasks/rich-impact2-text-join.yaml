@@ -1,0 +1,67 @@
+id: rich-impact2-text-join
+repo: rich
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Text.join` (defined in `rich/text.py`) changed, which functions and methods in the non-test
+  code (not tests or examples) could be affected through calls, up to two levels: the ones that call it directly, and the
+  ones that call one of those direct callers? Count only explicit calls in the source code (a call that resolves to that
+  function or method, including through `self.`). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 18
+truth:
+  items:
+  - benchmarks/benchmarks.py:TextSuite.time_indent_guides
+  - rich/console.py:Console.render
+  - rich/console.py:Console._collect_renderables
+  - rich/console.py:Console.print
+  - rich/console.py:Console.log
+  - rich/containers.py:Lines.justify
+  - rich/file_proxy.py:FileProxy.write
+  - rich/panel.py:Panel._title
+  - rich/panel.py:Panel._subtitle
+  - rich/pretty.py:Pretty.__rich_console__
+  - rich/rule.py:Rule.__rich_console__
+  - rich/syntax.py:Syntax.__rich_console__
+  - rich/syntax.py:Syntax._get_syntax
+  - rich/text.py:Text.from_ansi
+  - rich/text.py:Text.__rich_console__
+  - rich/text.py:Text.expand_tabs
+  - rich/text.py:Text.wrap
+  - rich/text.py:Text.with_indent_guides
+  source: oracle
+  method: 'scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth, made by: PATH=$TOOLS/py312-empty/bin:$PATH
+    node $TOOLS/scip-python/node_modules/@sourcegraph/scip-python/index.js index --cwd $SRC/rich --project-name rich --project-version
+    13.9.4 --environment $TOOLS/scip-python-env-empty.json --output $INDEXES/rich-13.9.4.scip --show-progress-rate-limit
+    60 (scip-python 0.6.8, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab
+    lane) that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then
+    installs the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the
+    registry sha512 integrity; Node v24.20.0; python3 is an empty venv of CPython 3.12.14 and the environment file is [],
+    so no third-party package is resolved; the repo''s own pyproject.toml settings apply: it has no [tool.pyright], so every
+    .py file is indexed; index sha256 64c4c61ede365eb33bddf09547f1abd598e8e8bc9a9f7542d19bb63741e62412); converted by python
+    -m eval.agent_ab.callgraph_scip --index $INDEXES/rich-13.9.4.scip --repo $SRC/rich (placeholders: $SRC the checkouts;
+    $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-2 callers in the non-test code: 8 direct, 10 more
+    one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - benchmarks/benchmarks.py:26 Text(snippets.PYTHON_SNIPPET).with_indent_guides() (TextSuite.time_indent_guides -> Text.with_indent_guides)
+  - rich/console.py:1311 render_iterable = text_renderable.__rich_console__(self, _options) (Console.render -> Text.__rich_console__)
+  - rich/console.py:1532 append(sep_text.join(text)) (Console._collect_renderables -> Text.join)
+  - rich/console.py:1679 renderables = self._collect_renderables( (Console.print -> Console._collect_renderables)
+  - rich/console.py:1947 renderables = self._collect_renderables( (Console.log -> Console._collect_renderables)
+  - rich/containers.py:167 self[line_index] = Text("").join(tokens) (Lines.justify -> Text.join)
+  - rich/file_proxy.py:44 output = Text("\n").join( (FileProxy.write -> Text.join)
+  - rich/panel.py:120 title_text.expand_tabs() (Panel._title -> Text.expand_tabs)
+  - rich/panel.py:136 subtitle_text.expand_tabs() (Panel._subtitle -> Text.expand_tabs)
+  - rich/pretty.py:316 pretty_text = Text.from_ansi( (Pretty.__rich_console__ -> Text.from_ansi)
+  - rich/rule.py:71 title_text.expand_tabs() (Rule.__rich_console__ -> Text.expand_tabs)
+  - rich/syntax.py:628 segments = Segments(self._get_syntax(console, options)) (Syntax.__rich_console__ -> Syntax._get_syntax)
+  - rich/syntax.py:704 .join(lines) (Syntax._get_syntax -> Text.join)
+  - rich/text.py:328 result = joiner.join(line for line in decoder.decode(text)) (Text.from_ansi -> Text.join)
+  - rich/text.py:705 all_lines = Text("\n").join(lines) (Text.__rich_console__ -> Text.join)
+  - rich/text.py:854 result = Text("").join(new_text) (Text.expand_tabs -> Text.join)
+  - rich/text.py:1242 new_lines.justify( (Text.wrap -> Lines.justify)
+  - rich/text.py:1332 new_text = text.blank_copy("\n").join(new_lines) (Text.with_indent_guides -> Text.join)

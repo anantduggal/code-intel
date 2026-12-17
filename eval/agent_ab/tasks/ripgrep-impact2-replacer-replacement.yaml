@@ -1,0 +1,43 @@
+id: ripgrep-impact2-replacer-replacement
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+split_note: moved from held-out 2026-12-16 before any held-out run; the Rust graph was tuned on this repo against this oracle (ci-lang-native)
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Replacer.replacement` (defined in `crates/printer/src/util.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count
+  only explicit calls in the source code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn`
+  value counts as a call of the trait''s method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - crates/printer/src/json.rs:JSONSink.matched
+  - crates/printer/src/json.rs:JSONSink.context
+  - crates/printer/src/standard.rs:StandardSink.matched
+  - crates/printer/src/standard.rs:StandardSink.context
+  - crates/printer/src/standard.rs:StandardImpl.from_match
+  - crates/printer/src/standard.rs:StandardImpl.from_context
+  - crates/printer/src/util.rs:Replacer.fmt
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code:
+    5 direct, 2 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/printer/src/json.rs:742 self.replacer.replacement(), (JSONSink.matched -> Replacer.replacement)
+  - crates/printer/src/json.rs:769 self.replacer.replacement(), (JSONSink.context -> Replacer.replacement)
+  - crates/printer/src/standard.rs:789 StandardImpl::from_match(searcher, self, mat).sink()?; (StandardSink.matched -> StandardImpl.from_match)
+  - crates/printer/src/standard.rs:811 StandardImpl::from_context(searcher, self, ctx).sink()?; (StandardSink.context ->
+    StandardImpl.from_context)
+  - crates/printer/src/standard.rs:908 sink.replacer.replacement(), (StandardImpl.from_match -> Replacer.replacement)
+  - crates/printer/src/standard.rs:923 sink.replacer.replacement(), (StandardImpl.from_context -> Replacer.replacement)
+  - crates/printer/src/util.rs:29 let (dst, matches) = self.replacement().unwrap_or((&[], &[])); (Replacer.fmt -> Replacer.replacement)

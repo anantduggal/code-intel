@@ -1,0 +1,94 @@
+id: a11-java-scoreboard-632
+repo: scoreboard-3be009b
+class: localization
+tier: a11
+split: dev
+language: java
+strata:
+- H2
+- H3
+source: rebench-v2 rollerderby__scoreboard-632
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Edit Key Control --> Click --> Spacebar fails silently
+  Spacebar is not a valid key control for reasons I do not fully understand; accordingly, if someone attempts to "set" it as a key control, the interface should provide this information to the user so they don't end up in a cycle of click, space, switch, attempt, fail, etc. -- the issue here is to tell the user if/when they try to set "spacebar" as a key control, that it is invalid.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:GameImpl
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:GameImpl.clockUndo
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:GameImpl.finishReplace
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:GameImpl.startJam
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:GameImpl.stopJamTO
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:GameImpl.timeout
+  - src/com/carolinarollergirls/scoreboard/core/game/JamImpl.java:JamImpl.execute
+  files:
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+  - src/com/carolinarollergirls/scoreboard/core/game/JamImpl.java
+  hunks:
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 553
+    end: 553
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 564
+    end: 586
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 593
+    end: 598
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 600
+    end: 602
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 604
+    end: 606
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 843
+    end: 843
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 859
+    end: 859
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 864
+    end: 864
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 1011
+    end: 1011
+  - path: src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java
+    start: 1019
+    end: 1019
+  - path: src/com/carolinarollergirls/scoreboard/core/game/JamImpl.java
+    start: 91
+    end: 91
+  - path: src/com/carolinarollergirls/scoreboard/core/game/JamImpl.java
+    start: 95
+    end: 98
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-java==0.23.5, from the gold patch''s base-side hunks:'
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:553-553
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:564-586
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:593-598
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:600-602
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:604-606
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:843-843
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:859-859
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:864-864
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:1011-1011
+  - src/com/carolinarollergirls/scoreboard/core/game/GameImpl.java:1019-1019
+  - src/com/carolinarollergirls/scoreboard/core/game/JamImpl.java:91-91
+  - src/com/carolinarollergirls/scoreboard/core/game/JamImpl.java:95-98
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

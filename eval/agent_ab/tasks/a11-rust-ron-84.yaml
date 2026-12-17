@@ -1,0 +1,298 @@
+id: a11-rust-ron-84
+repo: ron-d77cc5b
+class: localization
+tier: a11
+split: dev
+language: rust
+strata:
+- H2
+- H3
+source: rebench-v2 ron-rs__ron-84
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Serialization of Control Characters
+  Currently ASCII control characters like  `'\x07'` are directly serialized. I expect them to be escaped like in Rust Code.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - examples/encode.rs:Config
+  - examples/encode.rs:main
+  - src/de/error.rs:Error.description
+  - src/de/error.rs:ParseError
+  - src/parse.rs:Bytes.char
+  - src/parse.rs:Bytes.decode_hex_escape
+  - src/parse.rs:Bytes.parse_str_escape
+  - src/parse.rs:Bytes.string
+  - src/ser/mod.rs:Pretty
+  - src/ser/mod.rs:PrettyConfig
+  - src/ser/mod.rs:PrettyConfig.default
+  - src/ser/mod.rs:Serializer.end()
+  - src/ser/mod.rs:Serializer.end_indent
+  - src/ser/mod.rs:Serializer.indent
+  - src/ser/mod.rs:Serializer.is_pretty
+  - src/ser/mod.rs:Serializer.new
+  - src/ser/mod.rs:Serializer.serialize_bytes
+  - src/ser/mod.rs:Serializer.serialize_element(&T)
+  - src/ser/mod.rs:Serializer.serialize_field(&'staticstr,&T)
+  - src/ser/mod.rs:Serializer.serialize_seq
+  - src/ser/mod.rs:Serializer.serialize_str
+  - src/ser/mod.rs:Serializer.serialize_value
+  - src/ser/mod.rs:Serializer.start_indent
+  - src/ser/mod.rs:to_string_pretty
+  files:
+  - examples/encode.rs
+  - src/de/error.rs
+  - src/parse.rs
+  - src/ser/mod.rs
+  hunks:
+  - path: examples/encode.rs
+    start: 7
+    end: 7
+  - path: examples/encode.rs
+    start: 17
+    end: 17
+  - path: examples/encode.rs
+    start: 35
+    end: 35
+  - path: examples/encode.rs
+    start: 37
+    end: 37
+  - path: examples/encode.rs
+    start: 46
+    end: 46
+  - path: examples/encode.rs
+    start: 50
+    end: 50
+  - path: examples/encode.rs
+    start: 52
+    end: 52
+  - path: examples/encode.rs
+    start: 57
+    end: 57
+  - path: src/de/error.rs
+    start: 47
+    end: 47
+  - path: src/de/error.rs
+    start: 106
+    end: 106
+  - path: src/parse.rs
+    start: 1
+    end: 1
+  - path: src/parse.rs
+    start: 94
+    end: 94
+  - path: src/parse.rs
+    start: 96
+    end: 100
+  - path: src/parse.rs
+    start: 214
+    end: 214
+  - path: src/parse.rs
+    start: 338
+    end: 338
+  - path: src/parse.rs
+    start: 362
+    end: 362
+  - path: src/parse.rs
+    start: 424
+    end: 424
+  - path: src/parse.rs
+    start: 426
+    end: 438
+  - path: src/parse.rs
+    start: 444
+    end: 445
+  - path: src/parse.rs
+    start: 447
+    end: 454
+  - path: src/parse.rs
+    start: 456
+    end: 459
+  - path: src/parse.rs
+    start: 461
+    end: 464
+  - path: src/parse.rs
+    start: 466
+    end: 468
+  - path: src/parse.rs
+    start: 470
+    end: 470
+  - path: src/parse.rs
+    start: 472
+    end: 474
+  - path: src/parse.rs
+    start: 476
+    end: 476
+  - path: src/parse.rs
+    start: 478
+    end: 484
+  - path: src/parse.rs
+    start: 486
+    end: 496
+  - path: src/parse.rs
+    start: 499
+    end: 499
+  - path: src/parse.rs
+    start: 501
+    end: 501
+  - path: src/parse.rs
+    start: 503
+    end: 503
+  - path: src/parse.rs
+    start: 573
+    end: 573
+  - path: src/ser/mod.rs
+    start: 2
+    end: 2
+  - path: src/ser/mod.rs
+    start: 7
+    end: 7
+  - path: src/ser/mod.rs
+    start: 33
+    end: 33
+  - path: src/ser/mod.rs
+    start: 75
+    end: 75
+  - path: src/ser/mod.rs
+    start: 81
+    end: 82
+  - path: src/ser/mod.rs
+    start: 89
+    end: 90
+  - path: src/ser/mod.rs
+    start: 96
+    end: 96
+  - path: src/ser/mod.rs
+    start: 103
+    end: 103
+  - path: src/ser/mod.rs
+    start: 125
+    end: 125
+  - path: src/ser/mod.rs
+    start: 135
+    end: 141
+  - path: src/ser/mod.rs
+    start: 152
+    end: 154
+  - path: src/ser/mod.rs
+    start: 160
+    end: 163
+  - path: src/ser/mod.rs
+    start: 169
+    end: 172
+  - path: src/ser/mod.rs
+    start: 174
+    end: 174
+  - path: src/ser/mod.rs
+    start: 176
+    end: 176
+  - path: src/ser/mod.rs
+    start: 251
+    end: 258
+  - path: src/ser/mod.rs
+    start: 264
+    end: 264
+  - path: src/ser/mod.rs
+    start: 349
+    end: 352
+  - path: src/ser/mod.rs
+    start: 443
+    end: 454
+  - path: src/ser/mod.rs
+    start: 463
+    end: 466
+  - path: src/ser/mod.rs
+    start: 487
+    end: 494
+  - path: src/ser/mod.rs
+    start: 501
+    end: 505
+  - path: src/ser/mod.rs
+    start: 566
+    end: 566
+  - path: src/ser/mod.rs
+    start: 573
+    end: 576
+  - path: src/ser/mod.rs
+    start: 603
+    end: 603
+  - path: src/ser/mod.rs
+    start: 610
+    end: 613
+  added_files:
+  - src/ser/pretty.rs
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-rust==0.24.2, from the gold patch''s base-side hunks:'
+  - examples/encode.rs:7-7
+  - examples/encode.rs:17-17
+  - examples/encode.rs:35-35
+  - examples/encode.rs:37-37
+  - examples/encode.rs:46-46
+  - examples/encode.rs:50-50
+  - examples/encode.rs:52-52
+  - examples/encode.rs:57-57
+  - src/de/error.rs:47-47
+  - src/de/error.rs:106-106
+  - src/parse.rs:1-1
+  - src/parse.rs:94-94
+  - src/parse.rs:96-100
+  - src/parse.rs:214-214
+  - src/parse.rs:338-338
+  - src/parse.rs:362-362
+  - src/parse.rs:424-424
+  - src/parse.rs:426-438
+  - src/parse.rs:444-445
+  - src/parse.rs:447-454
+  - src/parse.rs:456-459
+  - src/parse.rs:461-464
+  - src/parse.rs:466-468
+  - src/parse.rs:470-470
+  - src/parse.rs:472-474
+  - src/parse.rs:476-476
+  - src/parse.rs:478-484
+  - src/parse.rs:486-496
+  - src/parse.rs:499-499
+  - src/parse.rs:501-501
+  - src/parse.rs:503-503
+  - src/parse.rs:573-573
+  - src/ser/mod.rs:2-2
+  - src/ser/mod.rs:7-7
+  - src/ser/mod.rs:33-33
+  - src/ser/mod.rs:75-75
+  - src/ser/mod.rs:81-82
+  - src/ser/mod.rs:89-90
+  - src/ser/mod.rs:96-96
+  - src/ser/mod.rs:103-103
+  - src/ser/mod.rs:125-125
+  - src/ser/mod.rs:135-141
+  - src/ser/mod.rs:152-154
+  - src/ser/mod.rs:160-163
+  - src/ser/mod.rs:169-172
+  - src/ser/mod.rs:174-174
+  - src/ser/mod.rs:176-176
+  - src/ser/mod.rs:251-258
+  - src/ser/mod.rs:264-264
+  - src/ser/mod.rs:349-352
+  - src/ser/mod.rs:443-454
+  - src/ser/mod.rs:463-466
+  - src/ser/mod.rs:487-494
+  - src/ser/mod.rs:501-505
+  - src/ser/mod.rs:566-566
+  - src/ser/mod.rs:573-576
+  - src/ser/mod.rs:603-603
+  - src/ser/mod.rs:610-613
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

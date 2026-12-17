@@ -1,0 +1,60 @@
+id: django-swe-15781
+repo: django-8d160f1
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-15781
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  Customizable management command formatters.
+  Description
+
+  With code like:
+  class Command(BaseCommand):
+      help = '''
+      Import a contract from tzkt.
+      Example usage:
+          ./manage.py tzkt_import 'Tezos Mainnet' KT1HTDtMBRCKoNHjfWEEvXneGQpCfPAt6BRe
+      '''
+  Help output is:
+  $ ./manage.py help tzkt_import
+  usage: manage.py tzkt_import [-h] [--api API] [--version] [-v {0,1,2,3}] [--settings SETTINGS]
+                               [--pythonpath PYTHONPATH] [--traceback] [--no-color] [--force-color]
+                               [--skip-checks]
+                               blockchain target
+  Import a contract from tzkt Example usage: ./manage.py tzkt_import 'Tezos Mainnet'
+  KT1HTDtMBRCKoNHjfWEEvXneGQpCfPAt6BRe
+  positional arguments:
+   blockchain         Name of the blockchain to import into
+   target             Id of the contract to import
+  When that was expected:
+  $ ./manage.py help tzkt_import
+  usage: manage.py tzkt_import [-h] [--api API] [--version] [-v {0,1,2,3}] [--settings SETTINGS]
+                               [--pythonpath PYTHONPATH] [--traceback] [--no-color] [--force-color]
+                               [--skip-checks]
+                               blockchain target
+  Import a contract from tzkt
+  Example usage:
+      ./manage.py tzkt_import 'Tezos Mainnet' KT1HTDtMBRCKoNHjfWEEvXneGQpCfPAt6BRe
+  positional arguments:
+   blockchain         Name of the blockchain to import into
+   target             Id of the contract to import
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/core/management/base.py:BaseCommand.create_parser
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/core/management/base.py:292 formatter_class=DjangoHelpFormatter, (BaseCommand.create_parser: a line the gold
+    patch removes or rewrites)'

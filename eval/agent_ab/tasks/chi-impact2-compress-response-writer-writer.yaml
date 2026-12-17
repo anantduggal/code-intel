@@ -1,0 +1,43 @@
+id: chi-impact2-compress-response-writer-writer
+repo: chi
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit
+  840f0b128bba02bc898c33841327542134e2b421, built with go1.27.5 darwin/arm64)
+question: 'If the behaviour of `compressResponseWriter.writer` (defined in `middleware/compress.go`) changed, which functions
+  and methods in the non-test code (not `_test.go` files, `_examples/` or `examples/`) could be affected through calls,
+  up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only explicit
+  calls in the source code (a direct call, or a method call on a concrete type; a call through an interface or a function
+  value does not count). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - middleware/compress.go:compressResponseWriter.Write
+  - middleware/compress.go:compressResponseWriter.Flush
+  - middleware/compress.go:compressResponseWriter.Hijack
+  - middleware/compress.go:compressResponseWriter.Push
+  - middleware/compress.go:compressResponseWriter.Close
+  source: oracle
+  method: 'golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit 840f0b128bba02bc898c33841327542134e2b421,
+    built with go1.27.5 darwin/arm64), made by: CG=$WORK; git fetch --depth 1 https://github.com/go-chi/chi refs/tags/v5.5.0
+    into $CG/src/chi; cd $CG/src/chi && GOPATH=$CG/go-home/gopath GOCACHE=$CG/go-home/gocache GOMODCACHE=$CG/go-home/gomodcache
+    GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOWORK=off GOMAXPROCS=2 GOPROXY=off taskpolicy -c background $CG/go-home/bin/callgraph
+    -algo=static -test -format=''{{.Caller}}\t{{.Callee}}\t{{.Filename}}:{{.Line}}:{{.Column}}\t{{.Description}}'' ./...
+    > $CG/oracle/chi.static.tsv; callgraph built offline: go build -trimpath golang.org/x/tools/cmd/callgraph in a go.work
+    of github.com/golang/tools@v0.54.0 (840f0b128bba02bc898c33841327542134e2b421), github.com/golang/mod@v0.44.0 (5097a7c7d4e56671daf2fc200ed9faac2986c2b5),
+    github.com/golang/sync@v0.25.0 (1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105) (proxy.golang.org is blocked here; the three
+    trees equal the proxy module zips of those versions); converted by python -m eval.agent_ab.callgraph_go --repo $CG/src/chi
+    --tsv $CG/oracle/chi.static.tsv (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR
+    and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code: 5 direct, 0 more one level up. Target chosen
+    by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - middleware/compress.go:343 return cw.writer().Write(p) (compressResponseWriter.Write -> compressResponseWriter.writer)
+  - middleware/compress.go:358 if f, ok := cw.writer().(http.Flusher); ok { (compressResponseWriter.Flush -> compressResponseWriter.writer)
+  - middleware/compress.go:374 if hj, ok := cw.writer().(http.Hijacker); ok { (compressResponseWriter.Hijack -> compressResponseWriter.writer)
+  - middleware/compress.go:381 if ps, ok := cw.writer().(http.Pusher); ok { (compressResponseWriter.Push -> compressResponseWriter.writer)
+  - middleware/compress.go:388 if c, ok := cw.writer().(io.WriteCloser); ok { (compressResponseWriter.Close -> compressResponseWriter.writer)

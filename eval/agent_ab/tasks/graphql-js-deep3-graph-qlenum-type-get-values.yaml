@@ -1,0 +1,105 @@
+id: graphql-js-deep3-graph-qlenum-type-get-values
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `GraphQLEnumType.getValues` (defined in `src/type/definition.ts`) changed, which functions
+  and methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to
+  three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one
+  of those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript
+  checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 32
+truth:
+  items:
+  - src/execution/execute.ts:completeValue
+  - src/execution/execute.ts:completeLeafValue
+  - src/type/definition.ts:GraphQLEnumType.getValue
+  - src/type/definition.ts:GraphQLEnumType.serialize
+  - src/type/definition.ts:GraphQLEnumType.parseValue
+  - src/type/definition.ts:GraphQLEnumType.parseLiteral
+  - src/type/definition.ts:GraphQLEnumType.toConfig
+  - src/type/definition.ts:didYouMeanEnumValue
+  - src/type/validate.ts:validateSchema
+  - src/type/validate.ts:validateTypes
+  - src/type/validate.ts:validateEnumValues
+  - src/utilities/TypeInfo.ts:TypeInfo.enter
+  - src/utilities/TypeInfo.ts:visitWithTypeInfo
+  - src/utilities/astFromValue.ts:astFromValue
+  - src/utilities/buildASTSchema.ts:buildASTSchema
+  - src/utilities/coerceInputValue.ts:coerceInputValueImpl
+  - src/utilities/extendSchema.ts:extendSchema
+  - src/utilities/extendSchema.ts:extendSchemaImpl
+  - src/utilities/findBreakingChanges.ts:findSchemaChanges
+  - src/utilities/findBreakingChanges.ts:findTypeChanges
+  - src/utilities/findBreakingChanges.ts:findEnumTypeChanges
+  - src/utilities/findBreakingChanges.ts:stringifyValue
+  - src/utilities/lexicographicSortSchema.ts:lexicographicSortSchema
+  - src/utilities/printSchema.ts:printFilteredSchema
+  - src/utilities/printSchema.ts:printType
+  - src/utilities/printSchema.ts:printEnum
+  - src/utilities/printSchema.ts:printInputValue
+  - src/utilities/resolveSchemaCoordinate.ts:resolveMemberCoordinate
+  - src/utilities/resolveSchemaCoordinate.ts:resolveASTSchemaCoordinate
+  - src/utilities/valueFromAST.ts:valueFromAST
+  - src/validation/rules/UniqueEnumValueNamesRule.ts:UniqueEnumValueNamesRule
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:isValidValueNode
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 7 direct, 12 at level 2, 13 at level 3. Target chosen by the pre-registered rule in impact_tasks.py;
+    no hand edits.'
+  evidence:
+  - src/execution/execute.ts:933 return completeLeafValue(returnType, result); (completeValue -> completeLeafValue)
+  - src/execution/execute.ts:1053 const serializedResult = returnType.serialize(result); (completeLeafValue -> GraphQLEnumType.serialize)
+  - src/type/definition.ts:3561 this._nameLookup = keyMap(this.getValues(), (value) => value.name); (GraphQLEnumType.getValue
+    -> GraphQLEnumType.getValues)
+  - src/type/definition.ts:3590 this.getValues().map((enumValue) => [enumValue.value, enumValue]), (GraphQLEnumType.serialize
+    -> GraphQLEnumType.getValues)
+  - src/type/definition.ts:3637 const enumValue = this.getValue(inputValue); (GraphQLEnumType.parseValue -> GraphQLEnumType.getValue)
+  - src/type/definition.ts:3686 const enumValue = this.getValue(valueNode.value); (GraphQLEnumType.parseLiteral -> GraphQLEnumType.getValue)
+  - src/type/definition.ts:3723 this.getValues(), (GraphQLEnumType.toConfig -> GraphQLEnumType.getValues)
+  - src/type/definition.ts:3798 const allNames = enumType.getValues().map((value) => value.name); (didYouMeanEnumValue ->
+    GraphQLEnumType.getValues)
+  - src/type/validate.ts:85 validateTypes(context); (validateSchema -> validateTypes)
+  - src/type/validate.ts:285 validateEnumValues(context, type); (validateTypes -> validateEnumValues)
+  - src/type/validate.ts:521 const enumValues = enumType.getValues(); (validateEnumValues -> GraphQLEnumType.getValues)
+  - src/utilities/TypeInfo.ts:628 enumValue = enumType.getValue(node.value); (TypeInfo.enter -> GraphQLEnumType.getValue)
+  - src/utilities/TypeInfo.ts:786 typeInfo.enter(node); (visitWithTypeInfo -> TypeInfo.enter)
+  - src/utilities/astFromValue.ts:136 const serialized = type.serialize(value); (astFromValue -> GraphQLEnumType.serialize)
+  - src/utilities/buildASTSchema.ts:87 const config = extendSchemaImpl(emptySchemaConfig, documentAST, options); (buildASTSchema
+    -> extendSchemaImpl)
+  - src/utilities/coerceInputValue.ts:261 ? type.parseValue(inputValue, hideSuggestions) (coerceInputValueImpl -> GraphQLEnumType.parseValue)
+  - src/utilities/extendSchema.ts:184 const extendedConfig = extendSchemaImpl(schemaConfig, documentAST, options); (extendSchema
+    -> extendSchemaImpl)
+  - src/utilities/extendSchema.ts:372 const config = type.toConfig(); (extendSchemaImpl -> GraphQLEnumType.toConfig)
+  - src/utilities/findBreakingChanges.ts:206 ...findTypeChanges(oldSchema, newSchema), (findSchemaChanges -> findTypeChanges)
+  - src/utilities/findBreakingChanges.ts:290 schemaChanges.push(...findEnumTypeChanges(oldType, newType)); (findTypeChanges
+    -> findEnumTypeChanges)
+  - src/utilities/findBreakingChanges.ts:396 const valuesDiff = diff(oldType.getValues(), newType.getValues()); (findEnumTypeChanges
+    -> GraphQLEnumType.getValues)
+  - src/utilities/findBreakingChanges.ts:634 const ast = astFromValue(value, type); (stringifyValue -> astFromValue)
+  - src/utilities/lexicographicSortSchema.ts:185 const config = type.toConfig(); (lexicographicSortSchema -> GraphQLEnumType.toConfig)
+  - src/utilities/printSchema.ts:108 ...types.map((type) => printType(type)), (printFilteredSchema -> printType)
+  - src/utilities/printSchema.ts:214 return printEnum(type); (printType -> printEnum)
+  - src/utilities/printSchema.ts:265 .getValues() (printEnum -> GraphQLEnumType.getValues)
+  - src/utilities/printSchema.ts:338 const defaultAST = astFromValue(arg.defaultValue, arg.type); (printInputValue -> astFromValue)
+  - src/utilities/resolveSchemaCoordinate.ts:208 const enumValue = type.getValue(enumValueName); (resolveMemberCoordinate
+    -> GraphQLEnumType.getValue)
+  - src/utilities/resolveSchemaCoordinate.ts:391 return resolveMemberCoordinate(schema, schemaCoordinate); (resolveASTSchemaCoordinate
+    -> resolveMemberCoordinate)
+  - src/utilities/valueFromAST.ts:192 result = type.parseLiteral(valueNode, variables); (valueFromAST -> GraphQLEnumType.parseLiteral)
+  - src/validation/rules/UniqueEnumValueNamesRule.ts:70 if (isEnumType(existingType) && existingType.getValue(valueName))
+    { (UniqueEnumValueNamesRule -> GraphQLEnumType.getValue)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:180 ? type.parseLiteral( (isValidValueNode -> GraphQLEnumType.parseLiteral)

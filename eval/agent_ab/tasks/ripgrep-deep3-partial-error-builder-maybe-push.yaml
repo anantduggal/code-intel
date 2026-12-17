@@ -1,0 +1,59 @@
+id: ripgrep-deep3-partial-error-builder-maybe-push
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `PartialErrorBuilder.maybe_push` (defined in `crates/ignore/src/lib.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 15
+truth:
+  items:
+  - crates/core/flags/hiargs.rs:HiArgs.walk_builder
+  - crates/core/main.rs:search
+  - crates/core/main.rs:search_parallel
+  - crates/core/main.rs:files
+  - crates/core/main.rs:files_parallel
+  - crates/ignore/src/dir.rs:Ignore.add_parents
+  - crates/ignore/src/dir.rs:Ignore.add_child
+  - crates/ignore/src/dir.rs:Ignore.add_child_with_entries
+  - crates/ignore/src/dir.rs:Ignore.add_child_path
+  - crates/ignore/src/dir.rs:Ignore.add_child_path_with_found_ignore_files
+  - crates/ignore/src/walk.rs:WalkBuilder.add_ignore
+  - crates/ignore/src/walk.rs:Walk.next
+  - crates/ignore/src/walk.rs:Work.add_parents
+  - crates/ignore/src/walk.rs:Work.read_dir
+  - crates/ignore/src/walk.rs:Worker.run_one
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    3 direct, 5 at level 2, 7 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/core/flags/hiargs.rs:881 if let Some(err) = builder.add_ignore(path) { (HiArgs.walk_builder -> WalkBuilder.add_ignore)
+  - crates/core/main.rs:111 .walk_builder()? (search -> HiArgs.walk_builder)
+  - crates/core/main.rs:175 args.walk_builder()?.build_parallel().run(|| { (search_parallel -> HiArgs.walk_builder)
+  - crates/core/main.rs:238 .walk_builder()? (files -> HiArgs.walk_builder)
+  - crates/core/main.rs:295 args.walk_builder()?.build_parallel().run(|| { (files_parallel -> HiArgs.walk_builder)
+  - crates/ignore/src/dir.rs:239 errs.maybe_push(err); (Ignore.add_parents -> PartialErrorBuilder.maybe_push)
+  - crates/ignore/src/dir.rs:272 let (ig, err) = self.add_child_path(dir.as_ref()); (Ignore.add_child -> Ignore.add_child_path)
+  - crates/ignore/src/dir.rs:290 let (ig, err) = self.add_child_path_with_found_ignore_files( (Ignore.add_child_with_entries
+    -> Ignore.add_child_path_with_found_ignore_files)
+  - crates/ignore/src/dir.rs:305 self.add_child_path_with_found_ignore_files(dir, None) (Ignore.add_child_path -> Ignore.add_child_path_with_found_ignore_files)
+  - crates/ignore/src/dir.rs:387 errs.maybe_push(err); (Ignore.add_child_path_with_found_ignore_files -> PartialErrorBuilder.maybe_push)
+  - crates/ignore/src/walk.rs:756 errs.maybe_push(builder.add(path)); (WalkBuilder.add_ignore -> PartialErrorBuilder.maybe_push)
+  - crates/ignore/src/walk.rs:1149 let (ig, err) = self.ig_root.add_parents(path); (Walk.next -> Ignore.add_parents)
+  - crates/ignore/src/walk.rs:1531 let (ig, err) = self.ignore.add_parents(self.dent.path()); (Work.add_parents -> Ignore.add_parents)
+  - crates/ignore/src/walk.rs:1574 .add_child_with_entries(self.dent.path(), &result.entries); (Work.read_dir -> Ignore.add_child_with_entries)
+  - crates/ignore/src/walk.rs:1718 if let Some(err) = work.add_parents() { (Worker.run_one -> Work.add_parents)

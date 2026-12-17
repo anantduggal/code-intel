@@ -1,0 +1,55 @@
+id: graphql-js-impact2-did-you-mean
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `didYouMean` (defined in `src/jsutils/didYouMean.ts`) changed, which functions and methods
+  in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call, `new` or JSX use that the TypeScript checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 11
+truth:
+  items:
+  - src/type/definition.ts:GraphQLEnumType.parseValue
+  - src/type/definition.ts:GraphQLEnumType.parseLiteral
+  - src/type/definition.ts:didYouMeanEnumValue
+  - src/utilities/coerceInputValue.ts:coerceInputValue
+  - src/utilities/coerceInputValue.ts:coerceInputValueImpl
+  - src/validation/rules/FieldsOnCorrectTypeRule.ts:FieldsOnCorrectTypeRule
+  - src/validation/rules/KnownArgumentNamesRule.ts:KnownArgumentNamesRule
+  - src/validation/rules/KnownArgumentNamesRule.ts:KnownArgumentNamesOnDirectivesRule
+  - src/validation/rules/KnownTypeNamesRule.ts:KnownTypeNamesRule
+  - src/validation/rules/PossibleTypeExtensionsRule.ts:PossibleTypeExtensionsRule
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:ValuesOfCorrectTypeRule
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-2 callers in the
+    non-test code: 8 direct, 3 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - 'src/type/definition.ts:3633 (hideSuggestions ? '''' : didYouMeanEnumValue(this, valueStr)), (GraphQLEnumType.parseValue
+    -> didYouMeanEnumValue)'
+  - 'src/type/definition.ts:3681 (hideSuggestions ? '''' : didYouMeanEnumValue(this, valueStr)), (GraphQLEnumType.parseLiteral
+    -> didYouMeanEnumValue)'
+  - src/type/definition.ts:3801 return didYouMean('the enum value', suggestedValues); (didYouMeanEnumValue -> didYouMean)
+  - src/utilities/coerceInputValue.ts:89 return coerceInputValueImpl( (coerceInputValue -> coerceInputValueImpl)
+  - src/utilities/coerceInputValue.ts:221 didYouMean(suggestions), (coerceInputValueImpl -> didYouMean)
+  - src/validation/rules/FieldsOnCorrectTypeRule.ts:75 let suggestion = didYouMean( (FieldsOnCorrectTypeRule -> didYouMean)
+  - src/validation/rules/KnownArgumentNamesRule.ts:74 didYouMean(suggestions), (KnownArgumentNamesRule -> didYouMean)
+  - 'src/validation/rules/KnownArgumentNamesRule.ts:127 (context.hideSuggestions ? '''' : didYouMean(suggestions)), (KnownArgumentNamesOnDirectivesRule
+    -> didYouMean)'
+  - src/validation/rules/KnownTypeNamesRule.ts:93 `Unknown type "${typeName}".` + didYouMean(suggestedTypes), (KnownTypeNamesRule
+    -> didYouMean)
+  - src/validation/rules/PossibleTypeExtensionsRule.ts:105 didYouMean(suggestedTypes), (PossibleTypeExtensionsRule -> didYouMean)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:120 didYouMean(suggestions), (ValuesOfCorrectTypeRule -> didYouMean)

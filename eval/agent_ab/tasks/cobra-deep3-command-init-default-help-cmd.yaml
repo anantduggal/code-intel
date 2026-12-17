@@ -1,0 +1,72 @@
+id: cobra-deep3-command-init-default-help-cmd
+repo: cobra
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit
+  840f0b128bba02bc898c33841327542134e2b421, built with go1.27.5 darwin/arm64)
+question: 'If the behaviour of `Command.InitDefaultHelpCmd` (defined in `command.go`) changed, which functions and methods
+  in the non-test code (not `_test.go` files, `_examples/` or `examples/`) could be affected through calls, up to three
+  levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of
+  those second-level callers? Count only explicit calls in the source code (a direct call, or a method call on a concrete
+  type; a call through an interface or a function value does not count). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 19
+truth:
+  items:
+  - command.go:Command.ExecuteContext
+  - command.go:Command.Execute
+  - command.go:Command.ExecuteContextC
+  - command.go:Command.ExecuteC
+  - doc/man_docs.go:GenManTreeFromOpts
+  - doc/man_docs.go:GenMan
+  - doc/man_docs.go:genMan
+  - doc/md_docs.go:GenMarkdown
+  - doc/md_docs.go:GenMarkdownCustom
+  - doc/md_docs.go:GenMarkdownTree
+  - doc/md_docs.go:GenMarkdownTreeCustom
+  - doc/rest_docs.go:GenReST
+  - doc/rest_docs.go:GenReSTCustom
+  - doc/rest_docs.go:GenReSTTree
+  - doc/rest_docs.go:GenReSTTreeCustom
+  - doc/yaml_docs.go:GenYamlTree
+  - doc/yaml_docs.go:GenYamlTreeCustom
+  - doc/yaml_docs.go:GenYaml
+  - doc/yaml_docs.go:GenYamlCustom
+  source: oracle
+  method: 'golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit 840f0b128bba02bc898c33841327542134e2b421,
+    built with go1.27.5 darwin/arm64), made by: CG=$WORK; git fetch --depth 1 https://github.com/spf13/cobra refs/tags/v1.10.2
+    into $CG/src/cobra; cd $CG/src/cobra && GOPATH=$CG/go-home/gopath GOCACHE=$CG/go-home/gocache GOMODCACHE=$CG/go-home/gomodcache
+    GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOWORK=off GOMAXPROCS=2 GOPROXY=file://$LOCAL_GOMODCACHE/cache/download GOSUMDB=off
+    taskpolicy -c background $CG/go-home/bin/callgraph -algo=static -test -format=''{{.Caller}}\t{{.Callee}}\t{{.Filename}}:{{.Line}}:{{.Column}}\t{{.Description}}''
+    ./... > $CG/oracle/cobra.static.tsv (dependencies from a local module cache, each checked against cobra''s go.sum under
+    -mod=readonly); callgraph built offline: go build -trimpath golang.org/x/tools/cmd/callgraph in a go.work of github.com/golang/tools@v0.54.0
+    (840f0b128bba02bc898c33841327542134e2b421), github.com/golang/mod@v0.44.0 (5097a7c7d4e56671daf2fc200ed9faac2986c2b5),
+    github.com/golang/sync@v0.25.0 (1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105) (proxy.golang.org is blocked here; the three
+    trees equal the proxy module zips of those versions); converted by python -m eval.agent_ab.callgraph_go --repo $CG/src/cobra
+    --tsv $CG/oracle/cobra.static.tsv (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR
+    and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code: 5 direct, 9 at level 2, 5 at level 3. Target
+    chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - command.go:1064 return c.Execute() (Command.ExecuteContext -> Command.Execute)
+  - command.go:1071 _, err := c.ExecuteC() (Command.Execute -> Command.ExecuteC)
+  - command.go:1080 return c.ExecuteC() (Command.ExecuteContextC -> Command.ExecuteC)
+  - command.go:1100 c.InitDefaultHelpCmd() (Command.ExecuteC -> Command.InitDefaultHelpCmd)
+  - doc/man_docs.go:79 return GenMan(cmd, &headerCopy, f) (GenManTreeFromOpts -> GenMan)
+  - doc/man_docs.go:113 b := genMan(cmd, header) (GenMan -> genMan)
+  - doc/man_docs.go:203 cmd.InitDefaultHelpCmd() (genMan -> Command.InitDefaultHelpCmd)
+  - doc/md_docs.go:53 return GenMarkdownCustom(cmd, w, func(s string) string { return s }) (GenMarkdown -> GenMarkdownCustom)
+  - doc/md_docs.go:58 cmd.InitDefaultHelpCmd() (GenMarkdownCustom -> Command.InitDefaultHelpCmd)
+  - doc/md_docs.go:128 return GenMarkdownTreeCustom(cmd, dir, emptyStr, identity) (GenMarkdownTree -> GenMarkdownTreeCustom)
+  - doc/md_docs.go:154 if err := GenMarkdownCustom(cmd, f, linkHandler); err != nil { (GenMarkdownTreeCustom -> GenMarkdownCustom)
+  - doc/rest_docs.go:58 return GenReSTCustom(cmd, w, defaultLinkHandler) (GenReST -> GenReSTCustom)
+  - doc/rest_docs.go:63 cmd.InitDefaultHelpCmd() (GenReSTCustom -> Command.InitDefaultHelpCmd)
+  - doc/rest_docs.go:140 return GenReSTTreeCustom(cmd, dir, emptyStr, defaultLinkHandler) (GenReSTTree -> GenReSTTreeCustom)
+  - doc/rest_docs.go:166 if err := GenReSTCustom(cmd, f, linkHandler); err != nil { (GenReSTTreeCustom -> GenReSTCustom)
+  - doc/yaml_docs.go:56 return GenYamlTreeCustom(cmd, dir, emptyStr, identity) (GenYamlTree -> GenYamlTreeCustom)
+  - doc/yaml_docs.go:81 if err := GenYamlCustom(cmd, f, linkHandler); err != nil { (GenYamlTreeCustom -> GenYamlCustom)
+  - doc/yaml_docs.go:89 return GenYamlCustom(cmd, w, func(s string) string { return s }) (GenYaml -> GenYamlCustom)
+  - doc/yaml_docs.go:94 cmd.InitDefaultHelpCmd() (GenYamlCustom -> Command.InitDefaultHelpCmd)

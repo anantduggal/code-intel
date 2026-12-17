@@ -1,0 +1,79 @@
+id: ripgrep-deep3-strip-prefix
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `strip_prefix` (defined in `crates/ignore/src/pathutil.rs`) changed, which functions and
+  methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through
+  calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones
+  that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves it;
+  a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl). Do
+  not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 23
+truth:
+  items:
+  - crates/core/flags/hiargs.rs:HiArgs.walk_builder
+  - crates/core/flags/hiargs.rs:globs
+  - crates/core/flags/hiargs.rs:preprocessor_globs
+  - crates/ignore/src/dir.rs:Ignore.add_child_path_with_found_ignore_files
+  - crates/ignore/src/dir.rs:Ignore.matched_dir_entry
+  - crates/ignore/src/dir.rs:Ignore.matched
+  - crates/ignore/src/dir.rs:Ignore.matched_ignore
+  - crates/ignore/src/dir.rs:IgnoreBuilder.build
+  - crates/ignore/src/dir.rs:IgnoreBuilder.build_with_cwd
+  - crates/ignore/src/dir.rs:create_gitignore
+  - crates/ignore/src/dir.rs:strip_if_is_prefix
+  - crates/ignore/src/gitignore.rs:Gitignore.new
+  - crates/ignore/src/gitignore.rs:Gitignore.global
+  - crates/ignore/src/gitignore.rs:Gitignore.matched
+  - crates/ignore/src/gitignore.rs:Gitignore.matched_path_or_any_parents
+  - crates/ignore/src/gitignore.rs:Gitignore.strip
+  - crates/ignore/src/gitignore.rs:GitignoreBuilder.new
+  - crates/ignore/src/overrides.rs:Override.matched
+  - crates/ignore/src/overrides.rs:OverrideBuilder.new
+  - crates/ignore/src/walk.rs:WalkBuilder.build
+  - crates/ignore/src/walk.rs:WalkBuilder.build_parallel
+  - crates/ignore/src/walk.rs:WalkBuilder.add_ignore
+  - crates/ignore/src/walk.rs:should_skip_entry
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    4 direct, 10 at level 2, 9 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/core/flags/hiargs.rs:881 if let Some(err) = builder.add_ignore(path) { (HiArgs.walk_builder -> WalkBuilder.add_ignore)
+  - crates/core/flags/hiargs.rs:1217 let mut builder = ignore::overrides::OverrideBuilder::new(&state.cwd); (globs -> OverrideBuilder.new)
+  - crates/core/flags/hiargs.rs:1241 let mut builder = ignore::overrides::OverrideBuilder::new(&state.cwd); (preprocessor_globs
+    -> OverrideBuilder.new)
+  - crates/ignore/src/dir.rs:381 let (m, err) = create_gitignore( (Ignore.add_child_path_with_found_ignore_files -> create_gitignore)
+  - crates/ignore/src/dir.rs:489 let m = self.matched(dent.path(), dent.is_dir()); (Ignore.matched_dir_entry -> Ignore.matched)
+  - crates/ignore/src/dir.rs:508 if let Some(p) = strip_prefix("./", path) { (Ignore.matched -> strip_prefix)
+  - crates/ignore/src/dir.rs:618 let without_dot_slash = strip_if_is_prefix( (Ignore.matched_ignore -> strip_if_is_prefix)
+  - crates/ignore/src/dir.rs:810 self.build_with_cwd(None) (IgnoreBuilder.build -> IgnoreBuilder.build_with_cwd)
+  - crates/ignore/src/dir.rs:823 let mut builder = GitignoreBuilder::new(cwd); (IgnoreBuilder.build_with_cwd -> GitignoreBuilder.new)
+  - crates/ignore/src/dir.rs:1017 let mut builder = GitignoreBuilder::new(dir); (create_gitignore -> GitignoreBuilder.new)
+  - crates/ignore/src/dir.rs:1108 strip_prefix(prefix, path).map_or(path, |p| p) (strip_if_is_prefix -> strip_prefix)
+  - crates/ignore/src/gitignore.rs:108 let mut builder = GitignoreBuilder::new(parent); (Gitignore.new -> GitignoreBuilder.new)
+  - crates/ignore/src/gitignore.rs:143 Ok(cwd) => GitignoreBuilder::new(cwd).build_global(), (Gitignore.global -> GitignoreBuilder.new)
+  - crates/ignore/src/gitignore.rs:210 self.matched_stripped(self.strip(path.as_ref()), is_dir) (Gitignore.matched -> Gitignore.strip)
+  - crates/ignore/src/gitignore.rs:242 let mut path = self.strip(path.as_ref()); (Gitignore.matched_path_or_any_parents
+    -> Gitignore.strip)
+  - crates/ignore/src/gitignore.rs:294 if let Some(p) = strip_prefix("./", path) { (Gitignore.strip -> strip_prefix)
+  - 'crates/ignore/src/gitignore.rs:339 root: strip_prefix("./", root).unwrap_or(root).to_path_buf(), (GitignoreBuilder.new
+    -> strip_prefix)'
+  - crates/ignore/src/overrides.rs:105 let mat = self.0.matched(path, is_dir).invert(); (Override.matched -> Gitignore.matched)
+  - crates/ignore/src/overrides.rs:124 let mut builder = GitignoreBuilder::new(path); (OverrideBuilder.new -> GitignoreBuilder.new)
+  - crates/ignore/src/walk.rs:634 .map(|cwd| self.ig_builder.build_with_cwd(Some(cwd.to_path_buf()))) (WalkBuilder.build
+    -> IgnoreBuilder.build_with_cwd)
+  - crates/ignore/src/walk.rs:655 .map(|cwd| self.ig_builder.build_with_cwd(Some(cwd.to_path_buf()))) (WalkBuilder.build_parallel
+    -> IgnoreBuilder.build_with_cwd)
+  - crates/ignore/src/walk.rs:754 let mut builder = GitignoreBuilder::new(cwd); (WalkBuilder.add_ignore -> GitignoreBuilder.new)
+  - crates/ignore/src/walk.rs:2009 let m = ig.matched_dir_entry(dent); (should_skip_entry -> Ignore.matched_dir_entry)

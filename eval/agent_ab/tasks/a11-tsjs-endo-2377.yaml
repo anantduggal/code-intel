@@ -1,0 +1,82 @@
+id: a11-tsjs-endo-2377
+repo: endo-f4ab4da
+class: localization
+tier: a11
+split: dev
+language: tsjs
+strata:
+- H2
+- H3
+source: rebench-v2 endojs__endo-2377
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  import-bundle: allow symbol-named properties in inescapableGlobalProperties
+  ## What is the Problem Being Solved?
+
+  As discussed in the comments on #1676, we'd like to convey `passStyleOf` into vat environments via a symbol-named property on the global, rather than a string-named property on VatData.
+
+  To support this, we need to change `import-bundle` to pay attention to symbol-named properties of `inescapableGlobalProperties`, because currently it uses `Object.keys`, which ignores symbols and only copies the string-named properties into the child Compartment's global. We'll accomplish this by using `Reflect.ownKeys`
+
+  While we're at it, we'll change `import-bundle` to look for *all* own properties of `inescapableGlobalProperties`, not just the enumerable ones (which matches the change from `Object.keys` to `Reflect.ownKeys`).
+
+  ## Description of the Design
+
+  Add tests. Change it to use `Reflect.ownKeys`.
+
+  ## Security Considerations
+
+  None I can think of, whoever is calling `importBundle` is in control of what properties they put on `inescapableGlobalProperties`, so if they want to make those properties unenumerable or Symbols, that's their business. And that party is in complete control over the guest/Compartment code's world.
+
+  ## Scaling Considerations
+
+  none
+
+  ## Test Plan
+
+  unit tests
+
+  ## Compatibility Considerations
+
+  In the unlikely event that someone was already using Symbol-named properties, or unenumerable ones, in their `inescapableGlobalProperties` call, their guest code will start getting access to new properties, perhaps suprisingly. But that seems quite unlikely.
+
+
+  ## Upgrade Considerations
+
+  To benefit from this, the host code must start using a new version of `import-bundle`. For the Agoric chain, that means a new version of `swingset-xsnap-supervisor`, so the process is:
+
+  * do a chain-halting upgrade that includes the new supervisor
+  * create a new vat, or upgrade an existing vat, both of which will then use the new supervisor code
+  * (also use a new liveslots, to get the `passStyleOf` endowment, and a new/current `@endo/pass-style`, which pulls that endowment)
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - packages/import-bundle/src/compartment-wrapper.js:wrapInescapableCompartment
+  files:
+  - packages/import-bundle/src/compartment-wrapper.js
+  hunks:
+  - path: packages/import-bundle/src/compartment-wrapper.js
+    start: 45
+    end: 45
+  - path: packages/import-bundle/src/compartment-wrapper.js
+    start: 49
+    end: 49
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-typescript==0.23.2, from the gold patch''s base-side
+    hunks:'
+  - packages/import-bundle/src/compartment-wrapper.js:45-45
+  - packages/import-bundle/src/compartment-wrapper.js:49-49
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

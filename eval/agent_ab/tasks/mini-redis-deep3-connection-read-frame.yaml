@@ -1,0 +1,81 @@
+id: mini-redis-deep3-connection-read-frame
+repo: mini-redis
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Connection.read_frame` (defined in `src/connection.rs`) changed, which functions and methods
+  in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls,
+  up to three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that
+  call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves it; a
+  trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl). Do not
+  count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 25
+truth:
+  items:
+  - src/bin/cli.rs:main
+  - src/clients/blocking_client.rs:BlockingClient.get
+  - src/clients/blocking_client.rs:BlockingClient.publish
+  - src/clients/blocking_client.rs:BlockingSubscriber.next_message
+  - src/clients/blocking_client.rs:BlockingSubscriber.unsubscribe
+  - src/clients/blocking_client.rs:SubscriberIterator.next
+  - src/clients/buffered_client.rs:run
+  - src/clients/client.rs:Client.ping
+  - src/clients/client.rs:Client.get
+  - src/clients/client.rs:Client.set
+  - src/clients/client.rs:Client.set_expires
+  - src/clients/client.rs:Client.set_cmd
+  - src/clients/client.rs:Client.publish
+  - src/clients/client.rs:Client.subscribe
+  - src/clients/client.rs:Client.subscribe_cmd
+  - src/clients/client.rs:Client.read_response
+  - src/clients/client.rs:Subscriber.next_message
+  - src/clients/client.rs:Subscriber.into_stream
+  - src/clients/client.rs:Subscriber.subscribe
+  - src/clients/client.rs:Subscriber.unsubscribe
+  - src/cmd/mod.rs:Command.apply
+  - src/cmd/subscribe.rs:Subscribe.apply
+  - src/server.rs:run
+  - src/server.rs:Listener.run
+  - src/server.rs:Handler.run
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/mini-redis && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip .
+    --output ../../oracle-out/mini-redis.full.scip > ../../oracle-out/mini-redis.full.log 2>&1 (lang-native STATUS.md READY-TO-RUN,
+    run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/mini-redis.full.scip --repo $SRC/mini-redis) (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES
+    the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code: 4 direct,
+    12 at level 2, 9 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/bin/cli.rs:136 while let Some(msg) = subscriber.next_message().await? { (main -> Subscriber.next_message)
+  - src/clients/blocking_client.rs:98 self.rt.block_on(self.inner.get(key)) (BlockingClient.get -> Client.get)
+  - src/clients/blocking_client.rs:194 self.rt.block_on(self.inner.publish(channel, message)) (BlockingClient.publish ->
+    Client.publish)
+  - src/clients/blocking_client.rs:225 self.rt.block_on(self.inner.next_message()) (BlockingSubscriber.next_message -> Subscriber.next_message)
+  - src/clients/blocking_client.rs:244 self.rt.block_on(self.inner.unsubscribe(channels)) (BlockingSubscriber.unsubscribe
+    -> Subscriber.unsubscribe)
+  - src/clients/blocking_client.rs:252 self.rt.block_on(self.inner.next_message()).transpose() (SubscriberIterator.next
+    -> Subscriber.next_message)
+  - src/clients/buffered_client.rs:33 Command::Get(key) => client.get(&key).await, (run -> Client.get)
+  - src/clients/client.rs:118 match self.read_response().await? { (Client.ping -> Client.read_response)
+  - src/clients/client.rs:159 match self.read_response().await? { (Client.get -> Client.read_response)
+  - src/clients/client.rs:198 self.set_cmd(Set::new(key, value, None)).await (Client.set -> Client.set_cmd)
+  - src/clients/client.rs:251 self.set_cmd(Set::new(key, value, Some(expiration))).await (Client.set_expires -> Client.set_cmd)
+  - src/clients/client.rs:267 match self.read_response().await? { (Client.set_cmd -> Client.read_response)
+  - src/clients/client.rs:305 match self.read_response().await? { (Client.publish -> Client.read_response)
+  - src/clients/client.rs:323 self.subscribe_cmd(&channels).await?; (Client.subscribe -> Client.subscribe_cmd)
+  - src/clients/client.rs:346 let response = self.read_response().await?; (Client.subscribe_cmd -> Client.read_response)
+  - src/clients/client.rs:375 let response = self.connection.read_frame().await?; (Client.read_response -> Connection.read_frame)
+  - src/clients/client.rs:406 match self.client.connection.read_frame().await? { (Subscriber.next_message -> Connection.read_frame)
+  - src/clients/client.rs:439 while let Some(message) = self.next_message().await? { (Subscriber.into_stream -> Subscriber.next_message)
+  - src/clients/client.rs:449 self.client.subscribe_cmd(channels).await?; (Subscriber.subscribe -> Client.subscribe_cmd)
+  - src/clients/client.rs:479 let response = self.client.read_response().await?; (Subscriber.unsubscribe -> Client.read_response)
+  - src/cmd/mod.rs:102 Subscribe(cmd) => cmd.apply(db, dst, shutdown).await, (Command.apply -> Subscribe.apply)
+  - src/cmd/subscribe.rs:135 res = dst.read_frame() => { (Subscribe.apply -> Connection.read_frame)
+  - src/server.rs:161 res = server.run() => { (run -> Listener.run)
+  - src/server.rs:261 if let Err(err) = handler.run().await { (Listener.run -> Handler.run)
+  - src/server.rs:325 res = self.connection.read_frame() => res?, (Handler.run -> Connection.read_frame)

@@ -1,0 +1,82 @@
+id: mini-redis-deep3-frame-to-error
+repo: mini-redis
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Frame.to_error` (defined in `src/frame.rs`) changed, which functions and methods in the
+  library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls, up to
+  three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one
+  of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves it; a trait method
+  called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl). Do not count the function
+  itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 24
+truth:
+  items:
+  - src/bin/cli.rs:main
+  - src/clients/blocking_client.rs:BlockingClient.get
+  - src/clients/blocking_client.rs:BlockingClient.set
+  - src/clients/blocking_client.rs:BlockingClient.set_expires
+  - src/clients/blocking_client.rs:BlockingClient.publish
+  - src/clients/blocking_client.rs:BlockingClient.subscribe
+  - src/clients/blocking_client.rs:BlockingSubscriber.next_message
+  - src/clients/blocking_client.rs:BlockingSubscriber.subscribe
+  - src/clients/blocking_client.rs:BlockingSubscriber.unsubscribe
+  - src/clients/blocking_client.rs:SubscriberIterator.next
+  - src/clients/buffered_client.rs:run
+  - src/clients/buffered_client.rs:BufferedClient.buffer
+  - src/clients/client.rs:Client.ping
+  - src/clients/client.rs:Client.get
+  - src/clients/client.rs:Client.set
+  - src/clients/client.rs:Client.set_expires
+  - src/clients/client.rs:Client.set_cmd
+  - src/clients/client.rs:Client.publish
+  - src/clients/client.rs:Client.subscribe
+  - src/clients/client.rs:Client.subscribe_cmd
+  - src/clients/client.rs:Subscriber.next_message
+  - src/clients/client.rs:Subscriber.into_stream
+  - src/clients/client.rs:Subscriber.subscribe
+  - src/clients/client.rs:Subscriber.unsubscribe
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/mini-redis && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip .
+    --output ../../oracle-out/mini-redis.full.scip > ../../oracle-out/mini-redis.full.log 2>&1 (lang-native STATUS.md READY-TO-RUN,
+    run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/mini-redis.full.scip --repo $SRC/mini-redis) (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES
+    the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code: 7 direct,
+    12 at level 2, 5 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/bin/cli.rs:91 let value = client.ping(msg).await?; (main -> Client.ping)
+  - src/clients/blocking_client.rs:98 self.rt.block_on(self.inner.get(key)) (BlockingClient.get -> Client.get)
+  - src/clients/blocking_client.rs:125 self.rt.block_on(self.inner.set(key, value)) (BlockingClient.set -> Client.set)
+  - src/clients/blocking_client.rs:172 .block_on(self.inner.set_expires(key, value, expiration)) (BlockingClient.set_expires
+    -> Client.set_expires)
+  - src/clients/blocking_client.rs:194 self.rt.block_on(self.inner.publish(channel, message)) (BlockingClient.publish ->
+    Client.publish)
+  - src/clients/blocking_client.rs:206 let subscriber = self.rt.block_on(self.inner.subscribe(channels))?; (BlockingClient.subscribe
+    -> Client.subscribe)
+  - src/clients/blocking_client.rs:225 self.rt.block_on(self.inner.next_message()) (BlockingSubscriber.next_message -> Subscriber.next_message)
+  - src/clients/blocking_client.rs:239 self.rt.block_on(self.inner.subscribe(channels)) (BlockingSubscriber.subscribe ->
+    Subscriber.subscribe)
+  - src/clients/blocking_client.rs:244 self.rt.block_on(self.inner.unsubscribe(channels)) (BlockingSubscriber.unsubscribe
+    -> Subscriber.unsubscribe)
+  - src/clients/blocking_client.rs:252 self.rt.block_on(self.inner.next_message()).transpose() (SubscriberIterator.next
+    -> Subscriber.next_message)
+  - src/clients/buffered_client.rs:33 Command::Get(key) => client.get(&key).await, (run -> Client.get)
+  - src/clients/buffered_client.rs:73 tokio::spawn(async move { run(client, rx).await }); (BufferedClient.buffer -> run)
+  - src/clients/client.rs:121 frame => Err(frame.to_error()), (Client.ping -> Frame.to_error)
+  - src/clients/client.rs:163 frame => Err(frame.to_error()), (Client.get -> Frame.to_error)
+  - src/clients/client.rs:198 self.set_cmd(Set::new(key, value, None)).await (Client.set -> Client.set_cmd)
+  - src/clients/client.rs:251 self.set_cmd(Set::new(key, value, Some(expiration))).await (Client.set_expires -> Client.set_cmd)
+  - src/clients/client.rs:269 frame => Err(frame.to_error()), (Client.set_cmd -> Frame.to_error)
+  - src/clients/client.rs:307 frame => Err(frame.to_error()), (Client.publish -> Frame.to_error)
+  - src/clients/client.rs:323 self.subscribe_cmd(&channels).await?; (Client.subscribe -> Client.subscribe_cmd)
+  - src/clients/client.rs:362 _ => return Err(response.to_error()), (Client.subscribe_cmd -> Frame.to_error)
+  - src/clients/client.rs:416 _ => Err(mframe.to_error()), (Subscriber.next_message -> Frame.to_error)
+  - src/clients/client.rs:439 while let Some(message) = self.next_message().await? { (Subscriber.into_stream -> Subscriber.next_message)
+  - src/clients/client.rs:449 self.client.subscribe_cmd(channels).await?; (Subscriber.subscribe -> Client.subscribe_cmd)
+  - src/clients/client.rs:488 return Err(response.to_error()); (Subscriber.unsubscribe -> Frame.to_error)

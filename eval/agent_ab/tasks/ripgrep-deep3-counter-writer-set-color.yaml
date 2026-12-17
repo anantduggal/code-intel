@@ -1,0 +1,85 @@
+id: ripgrep-deep3-counter-writer-set-color
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `CounterWriter.set_color` (defined in `crates/printer/src/counter.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 23
+truth:
+  items:
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_line
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_line_only_matching
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_per_match
+  - crates/printer/src/standard.rs:StandardImpl.write_prelude
+  - crates/printer/src/standard.rs:StandardImpl.write_colored_line
+  - crates/printer/src/standard.rs:StandardImpl.write_colored_matches
+  - crates/printer/src/standard.rs:StandardImpl.write_exceeded_line
+  - crates/printer/src/standard.rs:StandardImpl.write_path_line
+  - crates/printer/src/standard.rs:StandardImpl.write_binary_message
+  - crates/printer/src/standard.rs:StandardImpl.write_spec
+  - crates/printer/src/standard.rs:StandardImpl.write_path
+  - crates/printer/src/standard.rs:StandardImpl.write_path_hyperlink
+  - crates/printer/src/standard.rs:StandardImpl.start_color_match
+  - crates/printer/src/standard.rs:StandardImpl.end_color_match
+  - crates/printer/src/standard.rs:StandardImpl.start_line_highlight
+  - crates/printer/src/standard.rs:PreludeWriter.write_path
+  - crates/printer/src/standard.rs:PreludeWriter.write_line_number
+  - crates/printer/src/standard.rs:PreludeWriter.write_column_number
+  - crates/printer/src/standard.rs:PreludeWriter.write_byte_offset
+  - crates/printer/src/summary.rs:SummarySink.write_path_line
+  - crates/printer/src/summary.rs:SummarySink.write_path_field
+  - crates/printer/src/summary.rs:SummarySink.write_path
+  - crates/printer/src/summary.rs:SummarySink.write_spec
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    6 direct, 9 at level 2, 8 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/printer/src/standard.rs:1034 return self.sink_slow_multi_line_only_matching(); (StandardImpl.sink_slow_multi_line
+    -> StandardImpl.sink_slow_multi_line_only_matching)
+  - crates/printer/src/standard.rs:1105 self.write_spec(spec, &bytes[this_line])?; (StandardImpl.sink_slow_multi_line_only_matching
+    -> StandardImpl.write_spec)
+  - crates/printer/src/standard.rs:1153 self.write_spec(spec, &bytes[line.with_end(upto)])?; (StandardImpl.sink_slow_multi_per_match
+    -> StandardImpl.write_spec)
+  - crates/printer/src/standard.rs:1184 prelude.write_path()?; (StandardImpl.write_prelude -> PreludeWriter.write_path)
+  - crates/printer/src/standard.rs:1235 self.write_colored_matches(bytes, line, matches, &mut 0)?; (StandardImpl.write_colored_line
+    -> StandardImpl.write_colored_matches)
+  - crates/printer/src/standard.rs:1280 self.start_color_match()?; (StandardImpl.write_colored_matches -> StandardImpl.start_color_match)
+  - crates/printer/src/standard.rs:1307 self.write_colored_matches(bytes, line, matches, match_index)?; (StandardImpl.write_exceeded_line
+    -> StandardImpl.write_colored_matches)
+  - crates/printer/src/standard.rs:1360 self.write_path_hyperlink(path)?; (StandardImpl.write_path_line -> StandardImpl.write_path_hyperlink)
+  - crates/printer/src/standard.rs:1396 self.write_path_hyperlink(path)?; (StandardImpl.write_binary_message -> StandardImpl.write_path_hyperlink)
+  - crates/printer/src/standard.rs:1435 wtr.set_color(spec)?; (StandardImpl.write_spec -> CounterWriter.set_color)
+  - crates/printer/src/standard.rs:1443 wtr.set_color(self.config().colors.path())?; (StandardImpl.write_path -> CounterWriter.set_color)
+  - crates/printer/src/standard.rs:1450 self.write_path(path)?; (StandardImpl.write_path_hyperlink -> StandardImpl.write_path)
+  - crates/printer/src/standard.rs:1479 self.wtr().borrow_mut().set_color(self.config().colors.matched())?; (StandardImpl.start_color_match
+    -> CounterWriter.set_color)
+  - crates/printer/src/standard.rs:1491 .set_color(self.config().colors.highlight())?; (StandardImpl.end_color_match ->
+    CounterWriter.set_color)
+  - crates/printer/src/standard.rs:1507 .set_color(self.config().colors.highlight())?; (StandardImpl.start_line_highlight
+    -> CounterWriter.set_color)
+  - crates/printer/src/standard.rs:1669 self.std.write_path(path)?; (PreludeWriter.write_path -> StandardImpl.write_path)
+  - crates/printer/src/standard.rs:1685 self.std.write_spec(self.config().colors.line(), n.as_bytes())?; (PreludeWriter.write_line_number
+    -> StandardImpl.write_spec)
+  - crates/printer/src/standard.rs:1699 self.std.write_spec(self.config().colors.column(), n.as_bytes())?; (PreludeWriter.write_column_number
+    -> StandardImpl.write_spec)
+  - crates/printer/src/standard.rs:1712 self.std.write_spec(self.config().colors.column(), n.as_bytes())?; (PreludeWriter.write_byte_offset
+    -> StandardImpl.write_spec)
+  - crates/printer/src/summary.rs:550 self.write_path()?; (SummarySink.write_path_line -> SummarySink.write_path)
+  - crates/printer/src/summary.rs:566 self.write_path()?; (SummarySink.write_path_field -> SummarySink.write_path)
+  - crates/printer/src/summary.rs:582 self.write_spec( (SummarySink.write_path -> SummarySink.write_spec)
+  - crates/printer/src/summary.rs:618 self.summary.wtr.borrow_mut().set_color(spec)?; (SummarySink.write_spec -> CounterWriter.set_color)

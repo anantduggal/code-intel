@@ -1,0 +1,76 @@
+id: graphql-js-deep3-get-named-type
+repo: graphql-js
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `getNamedType` (defined in `src/type/definition.ts`) changed, which functions and methods
+  in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three levels:
+  the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level
+  callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript checker resolves to
+  it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 19
+truth:
+  items:
+  - src/type/schema.ts:GraphQLSchema.constructor
+  - src/type/schema.ts:collectReferencedTypes
+  - src/utilities/TypeInfo.ts:TypeInfo.enter
+  - src/utilities/TypeInfo.ts:visitWithTypeInfo
+  - src/utilities/buildASTSchema.ts:buildASTSchema
+  - src/utilities/buildClientSchema.ts:buildClientSchema
+  - src/utilities/extendSchema.ts:extendSchema
+  - src/utilities/lexicographicSortSchema.ts:lexicographicSortSchema
+  - src/validation/ValidationContext.ts:ValidationContext.getVariableUsages
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:collectConflictsWithin
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:collectConflictsBetween
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:findConflict
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:getFieldInfo
+  - src/validation/rules/ScalarLeafsRule.ts:ScalarLeafsRule
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:ValuesOfCorrectTypeRule
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:isValidValueNode
+  - src/validation/rules/custom/NoDeprecatedCustomRule.ts:NoDeprecatedCustomRule
+  - src/validation/rules/custom/NoSchemaIntrospectionCustomRule.ts:NoSchemaIntrospectionCustomRule
+  - src/validation/validate.ts:validate
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 8 direct, 3 at level 2, 8 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/type/schema.ts:362 collectReferencedTypes(type, allReferencedTypes); (GraphQLSchema.constructor -> collectReferencedTypes)
+  - src/type/schema.ts:897 const namedType = getNamedType(type); (collectReferencedTypes -> getNamedType)
+  - 'src/utilities/TypeInfo.ts:535 const namedType: unknown = getNamedType(this.getType()); (TypeInfo.enter -> getNamedType)'
+  - src/utilities/TypeInfo.ts:786 typeInfo.enter(node); (visitWithTypeInfo -> TypeInfo.enter)
+  - src/utilities/buildASTSchema.ts:121 return new GraphQLSchema({ ...config, directives }); (buildASTSchema -> GraphQLSchema.constructor)
+  - src/utilities/buildClientSchema.ts:132 return new GraphQLSchema({ (buildClientSchema -> GraphQLSchema.constructor)
+  - 'src/utilities/extendSchema.ts:187 : new GraphQLSchema(extendedConfig); (extendSchema -> GraphQLSchema.constructor)'
+  - src/utilities/lexicographicSortSchema.ts:89 return new GraphQLSchema({ (lexicographicSortSchema -> GraphQLSchema.constructor)
+  - src/validation/ValidationContext.ts:345 visitWithTypeInfo(typeInfo, { (ValidationContext.getVariableUsages -> visitWithTypeInfo)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:562 const conflict = findConflict( (collectConflictsWithin
+    -> findConflict)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:611 const conflict = findConflict( (collectConflictsBetween
+    -> findConflict)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:698 const fieldInfo1 = getFieldInfo(fieldDetails1); (findConflict
+    -> getFieldInfo)
+  - 'src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:772 namedType: getNamedType(fieldDetails.definition?.type),
+    (getFieldInfo -> getNamedType)'
+  - src/validation/rules/ScalarLeafsRule.ts:51 if (isLeafType(getNamedType(type))) { (ScalarLeafsRule -> getNamedType)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:83 const type = getNamedType(context.getInputType()); (ValuesOfCorrectTypeRule
+    -> getNamedType)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:163 const type = getNamedType(locationType); (isValidValueNode -> getNamedType)
+  - src/validation/rules/custom/NoDeprecatedCustomRule.ts:105 const inputObjectDef = getNamedType(context.getParentInputType());
+    (NoDeprecatedCustomRule -> getNamedType)
+  - src/validation/rules/custom/NoSchemaIntrospectionCustomRule.ts:57 const type = getNamedType(context.getType()); (NoSchemaIntrospectionCustomRule
+    -> getNamedType)
+  - src/validation/validate.ts:162 visitWithTypeInfo(typeInfo, visitor), (validate -> visitWithTypeInfo)

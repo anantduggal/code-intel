@@ -1,0 +1,250 @@
+id: a11-java-avaje-inject-650
+repo: avaje-inject-4102421
+class: localization
+tier: a11
+split: dev
+language: java
+strata:
+- H2
+- H3
+- V2hard
+source: rebench-v2 avaje__avaje-inject-650
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Replace Avaje Lang with Jspecify?
+  It seems [Jspecify has released `1.0.0`](https://github.com/jspecify/jspecify/releases/tag/v1.0.0), I'm thinking we should replace all of our custom nullable annotations with the ones from jspecify.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java:EventPublisherWriter.EventPublisherWriter
+  - inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java:EventPublisherWriter.getUniqueClassName
+  - inject-generator/src/main/java/io/avaje/inject/generator/FieldReader.java:FieldReader.FieldReader
+  - inject-generator/src/main/java/io/avaje/inject/generator/InjectProcessor.java:InjectProcessor.process
+  - inject-generator/src/main/java/io/avaje/inject/generator/MethodReader.java:MethodReader.MethodParam.MethodParam
+  - inject-generator/src/main/java/io/avaje/inject/generator/MethodReader.java:MethodReader.MethodParam.addImports
+  - inject-generator/src/main/java/io/avaje/inject/generator/ProcessingContext.java:ProcessingContext.addOptionalType
+  - inject-generator/src/main/java/io/avaje/inject/generator/TypeExtendsInjection.java:TypeExtendsInjection.addFactoryMethod
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:Util.getNamed
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:Util.getNullableAnnotation
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:Util.isNullable
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:Util.trimExtends
+  - inject/src/main/java/io/avaje/inject/BeanEntry.java:BeanEntry
+  - inject/src/main/java/io/avaje/inject/BeanScope.java:BeanScope
+  - inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java:BeanScopeBuilder
+  - inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java:DBeanScopeBuilder
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:ConfigPropertyPlugin
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:ConfigPropertyPlugin.contains
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:ConfigPropertyPlugin.equalTo
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:ConfigPropertyPlugin.get
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:ConfigPropertyPlugin.missing
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:ConfigPropertyPlugin.notEqualTo
+  - inject/src/main/java/io/avaje/inject/spi/DBeanScope.java:DBeanScope
+  - inject/src/main/java/io/avaje/inject/spi/DEntry.java:DEntry
+  - inject/src/main/java/io/avaje/inject/spi/PropertyRequiresPlugin.java:PropertyRequiresPlugin
+  files:
+  - inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java
+  - inject-generator/src/main/java/io/avaje/inject/generator/FieldReader.java
+  - inject-generator/src/main/java/io/avaje/inject/generator/InjectProcessor.java
+  - inject-generator/src/main/java/io/avaje/inject/generator/MethodReader.java
+  - inject-generator/src/main/java/io/avaje/inject/generator/ProcessingContext.java
+  - inject-generator/src/main/java/io/avaje/inject/generator/TypeExtendsInjection.java
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java
+  - inject/src/main/java/io/avaje/inject/BeanEntry.java
+  - inject/src/main/java/io/avaje/inject/BeanScope.java
+  - inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java
+  - inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java
+  - inject/src/main/java/io/avaje/inject/package-info.java
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+  - inject/src/main/java/io/avaje/inject/spi/DBeanScope.java
+  - inject/src/main/java/io/avaje/inject/spi/DEntry.java
+  - inject/src/main/java/io/avaje/inject/spi/PropertyRequiresPlugin.java
+  - inject/src/main/java/module-info.java
+  hunks:
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java
+    start: 55
+    end: 55
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java
+    start: 68
+    end: 68
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java
+    start: 80
+    end: 80
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/FieldReader.java
+    start: 22
+    end: 22
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/InjectProcessor.java
+    start: 158
+    end: 158
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/MethodReader.java
+    start: 495
+    end: 495
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/MethodReader.java
+    start: 575
+    end: 575
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/ProcessingContext.java
+    start: 132
+    end: 132
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/TypeExtendsInjection.java
+    start: 168
+    end: 168
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/Util.java
+    start: 186
+    end: 195
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/Util.java
+    start: 301
+    end: 301
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/Util.java
+    start: 323
+    end: 324
+  - path: inject-generator/src/main/java/io/avaje/inject/generator/Util.java
+    start: 332
+    end: 333
+  - path: inject/src/main/java/io/avaje/inject/BeanEntry.java
+    start: 3
+    end: 4
+  - path: inject/src/main/java/io/avaje/inject/BeanEntry.java
+    start: 12
+    end: 12
+  - path: inject/src/main/java/io/avaje/inject/BeanScope.java
+    start: 9
+    end: 10
+  - path: inject/src/main/java/io/avaje/inject/BeanScope.java
+    start: 70
+    end: 70
+  - path: inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java
+    start: 3
+    end: 8
+  - path: inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java
+    start: 13
+    end: 13
+  - path: inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java
+    start: 33
+    end: 33
+  - path: inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java
+    start: 6
+    end: 6
+  - path: inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java
+    start: 17
+    end: 20
+  - path: inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java
+    start: 24
+    end: 24
+  - path: inject/src/main/java/io/avaje/inject/package-info.java
+    start: 29
+    end: 29
+  - path: inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+    start: 5
+    end: 5
+  - path: inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+    start: 14
+    end: 14
+  - path: inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+    start: 20
+    end: 20
+  - path: inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+    start: 25
+    end: 25
+  - path: inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+    start: 28
+    end: 28
+  - path: inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+    start: 33
+    end: 33
+  - path: inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java
+    start: 36
+    end: 36
+  - path: inject/src/main/java/io/avaje/inject/spi/DBeanScope.java
+    start: 3
+    end: 8
+  - path: inject/src/main/java/io/avaje/inject/spi/DBeanScope.java
+    start: 13
+    end: 13
+  - path: inject/src/main/java/io/avaje/inject/spi/DBeanScope.java
+    start: 18
+    end: 19
+  - path: inject/src/main/java/io/avaje/inject/spi/DBeanScope.java
+    start: 21
+    end: 21
+  - path: inject/src/main/java/io/avaje/inject/spi/DEntry.java
+    start: 3
+    end: 5
+  - path: inject/src/main/java/io/avaje/inject/spi/DEntry.java
+    start: 9
+    end: 9
+  - path: inject/src/main/java/io/avaje/inject/spi/PropertyRequiresPlugin.java
+    start: 5
+    end: 5
+  - path: inject/src/main/java/io/avaje/inject/spi/PropertyRequiresPlugin.java
+    start: 16
+    end: 16
+  - path: inject/src/main/java/module-info.java
+    start: 6
+    end: 6
+  - path: inject/src/main/java/module-info.java
+    start: 8
+    end: 8
+  - path: inject/src/main/java/module-info.java
+    start: 13
+    end: 13
+  added_files: []
+  file_level_only:
+  - inject/src/main/java/io/avaje/inject/package-info.java
+  - inject/src/main/java/module-info.java
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-java==0.23.5, from the gold patch''s base-side hunks:'
+  - inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java:55-55
+  - inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java:68-68
+  - inject-generator/src/main/java/io/avaje/inject/generator/EventPublisherWriter.java:80-80
+  - inject-generator/src/main/java/io/avaje/inject/generator/FieldReader.java:22-22
+  - inject-generator/src/main/java/io/avaje/inject/generator/InjectProcessor.java:158-158
+  - inject-generator/src/main/java/io/avaje/inject/generator/MethodReader.java:495-495
+  - inject-generator/src/main/java/io/avaje/inject/generator/MethodReader.java:575-575
+  - inject-generator/src/main/java/io/avaje/inject/generator/ProcessingContext.java:132-132
+  - inject-generator/src/main/java/io/avaje/inject/generator/TypeExtendsInjection.java:168-168
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:186-195
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:301-301
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:323-324
+  - inject-generator/src/main/java/io/avaje/inject/generator/Util.java:332-333
+  - inject/src/main/java/io/avaje/inject/BeanEntry.java:3-4
+  - inject/src/main/java/io/avaje/inject/BeanEntry.java:12-12
+  - inject/src/main/java/io/avaje/inject/BeanScope.java:9-10
+  - inject/src/main/java/io/avaje/inject/BeanScope.java:70-70
+  - inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java:3-8
+  - inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java:13-13
+  - inject/src/main/java/io/avaje/inject/BeanScopeBuilder.java:33-33
+  - inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java:6-6
+  - inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java:17-20
+  - inject/src/main/java/io/avaje/inject/DBeanScopeBuilder.java:24-24
+  - inject/src/main/java/io/avaje/inject/package-info.java:29-29
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:5-5
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:14-14
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:20-20
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:25-25
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:28-28
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:33-33
+  - inject/src/main/java/io/avaje/inject/spi/ConfigPropertyPlugin.java:36-36
+  - inject/src/main/java/io/avaje/inject/spi/DBeanScope.java:3-8
+  - inject/src/main/java/io/avaje/inject/spi/DBeanScope.java:13-13
+  - inject/src/main/java/io/avaje/inject/spi/DBeanScope.java:18-19
+  - inject/src/main/java/io/avaje/inject/spi/DBeanScope.java:21-21
+  - inject/src/main/java/io/avaje/inject/spi/DEntry.java:3-5
+  - inject/src/main/java/io/avaje/inject/spi/DEntry.java:9-9
+  - inject/src/main/java/io/avaje/inject/spi/PropertyRequiresPlugin.java:5-5
+  - inject/src/main/java/io/avaje/inject/spi/PropertyRequiresPlugin.java:16-16
+  - inject/src/main/java/module-info.java:6-6
+  - inject/src/main/java/module-info.java:8-8
+  - inject/src/main/java/module-info.java:13-13
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

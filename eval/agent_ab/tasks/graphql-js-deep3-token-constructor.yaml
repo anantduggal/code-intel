@@ -1,0 +1,74 @@
+id: graphql-js-deep3-token-constructor
+repo: graphql-js
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Token.constructor` (defined in `src/language/ast.ts`) changed, which functions and methods
+  in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three levels:
+  the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level
+  callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript checker resolves to
+  it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 20
+truth:
+  items:
+  - src/language/lexer.ts:Lexer.constructor
+  - src/language/lexer.ts:Lexer.lookahead
+  - src/language/lexer.ts:createToken
+  - src/language/lexer.ts:readNextToken
+  - src/language/lexer.ts:readComment
+  - src/language/lexer.ts:readNumber
+  - src/language/lexer.ts:readString
+  - src/language/lexer.ts:readBlockString
+  - src/language/lexer.ts:readName
+  - src/language/parser.ts:parse
+  - src/language/parser.ts:parseValue
+  - src/language/parser.ts:parseConstValue
+  - src/language/parser.ts:parseType
+  - src/language/parser.ts:parseSchemaCoordinate
+  - src/language/parser.ts:Parser.constructor
+  - src/language/schemaCoordinateLexer.ts:SchemaCoordinateLexer.constructor
+  - src/language/schemaCoordinateLexer.ts:SchemaCoordinateLexer.lookahead
+  - src/language/schemaCoordinateLexer.ts:readNextToken
+  - src/utilities/resolveSchemaCoordinate.ts:resolveSchemaCoordinate
+  - src/utilities/stripIgnoredCharacters.ts:stripIgnoredCharacters
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 3 direct, 10 at level 2, 7 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/language/lexer.ts:75 const startOfFileToken = new Token(TokenKind.SOF, 0, 0, 0, 0); (Lexer.constructor -> Token.constructor)
+  - src/language/lexer.ts:137 const nextToken = readNextToken(this, token.end); (Lexer.lookahead -> readNextToken)
+  - src/language/lexer.ts:253 return new Token(kind, start, end, line, col, value); (createToken -> Token.constructor)
+  - src/language/lexer.ts:325 return createToken(lexer, TokenKind.BANG, position, position + 1); (readNextToken -> createToken)
+  - src/language/lexer.ts:440 return createToken( (readComment -> createToken)
+  - src/language/lexer.ts:543 return createToken( (readNumber -> createToken)
+  - src/language/lexer.ts:614 return createToken(lexer, TokenKind.STRING, start, position + 1, value); (readString -> createToken)
+  - src/language/lexer.ts:864 const token = createToken( (readBlockString -> createToken)
+  - src/language/lexer.ts:952 return createToken( (readName -> createToken)
+  - src/language/parser.ts:196 const parser = new Parser(source, options); (parse -> Parser.constructor)
+  - src/language/parser.ts:230 const parser = new Parser(source, options); (parseValue -> Parser.constructor)
+  - src/language/parser.ts:257 const parser = new Parser(source, options); (parseConstValue -> Parser.constructor)
+  - src/language/parser.ts:289 const parser = new Parser(source, options); (parseType -> Parser.constructor)
+  - src/language/parser.ts:319 const lexer = new SchemaCoordinateLexer(sourceObj); (parseSchemaCoordinate -> SchemaCoordinateLexer.constructor)
+  - src/language/parser.ts:350 this._lexer = new Lexer(sourceObj); (Parser.constructor -> Lexer.constructor)
+  - src/language/schemaCoordinateLexer.ts:42 const startOfFileToken = new Token(TokenKind.SOF, 0, 0, 0, 0); (SchemaCoordinateLexer.constructor
+    -> Token.constructor)
+  - src/language/schemaCoordinateLexer.ts:74 const nextToken = readNextToken(this, token.end); (SchemaCoordinateLexer.lookahead
+    -> readNextToken)
+  - src/language/schemaCoordinateLexer.ts:100 return createToken(lexer, TokenKind.DOT, position, position + 1); (readNextToken
+    -> createToken)
+  - src/utilities/resolveSchemaCoordinate.ts:146 parseSchemaCoordinate(schemaCoordinate), (resolveSchemaCoordinate -> parseSchemaCoordinate)
+  - src/utilities/stripIgnoredCharacters.ts:92 const lexer = new Lexer(sourceObj); (stripIgnoredCharacters -> Lexer.constructor)

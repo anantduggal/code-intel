@@ -1,0 +1,67 @@
+id: ripgrep-deep3-line-terminator-is-suffix
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `LineTerminator.is_suffix` (defined in `crates/matcher/src/lib.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 17
+truth:
+  items:
+  - crates/printer/src/json.rs:JSONSink.record_matches
+  - crates/printer/src/json.rs:JSONSink.replace
+  - crates/printer/src/standard.rs:StandardSink.record_matches
+  - crates/printer/src/standard.rs:StandardSink.replace
+  - crates/printer/src/standard.rs:StandardImpl.sink_fast
+  - crates/printer/src/standard.rs:StandardImpl.sink_fast_multi_line
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_line_only_matching
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_per_match
+  - crates/printer/src/standard.rs:StandardImpl.write_line
+  - crates/printer/src/standard.rs:StandardImpl.write_colored_line
+  - crates/printer/src/standard.rs:StandardImpl.write_colored_matches
+  - crates/printer/src/standard.rs:StandardImpl.trim_line_terminator
+  - crates/printer/src/standard.rs:StandardImpl.has_line_terminator
+  - crates/printer/src/summary.rs:SummarySink.matched
+  - crates/printer/src/util.rs:Replacer.replace_all
+  - crates/printer/src/util.rs:find_iter_at_in_context
+  - crates/printer/src/util.rs:trim_line_terminator
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    2 direct, 4 at level 2, 11 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/printer/src/json.rs:661 find_iter_at_in_context( (JSONSink.record_matches -> find_iter_at_in_context)
+  - crates/printer/src/json.rs:696 self.replacer.replace_all( (JSONSink.replace -> Replacer.replace_all)
+  - crates/printer/src/standard.rs:716 find_iter_at_in_context( (StandardSink.record_matches -> find_iter_at_in_context)
+  - crates/printer/src/standard.rs:751 self.replacer.replace_all( (StandardSink.replace -> Replacer.replace_all)
+  - crates/printer/src/standard.rs:960 self.write_line(self.sunk.bytes()) (StandardImpl.sink_fast -> StandardImpl.write_line)
+  - crates/printer/src/standard.rs:987 self.write_line(line)?; (StandardImpl.sink_fast_multi_line -> StandardImpl.write_line)
+  - crates/printer/src/standard.rs:1074 self.trim_line_terminator(bytes, &mut line); (StandardImpl.sink_slow_multi_line_only_matching
+    -> StandardImpl.trim_line_terminator)
+  - crates/printer/src/standard.rs:1136 self.trim_line_terminator(bytes, &mut line); (StandardImpl.sink_slow_multi_per_match
+    -> StandardImpl.trim_line_terminator)
+  - crates/printer/src/standard.rs:1212 if !self.has_line_terminator(line) { (StandardImpl.write_line -> StandardImpl.has_line_terminator)
+  - crates/printer/src/standard.rs:1227 return self.write_line(bytes); (StandardImpl.write_colored_line -> StandardImpl.write_line)
+  - crates/printer/src/standard.rs:1254 self.trim_line_terminator(bytes, &mut line); (StandardImpl.write_colored_matches
+    -> StandardImpl.trim_line_terminator)
+  - crates/printer/src/standard.rs:1524 trim_line_terminator(&self.searcher, buf, line); (StandardImpl.trim_line_terminator
+    -> trim_line_terminator)
+  - crates/printer/src/standard.rs:1528 self.searcher.line_terminator().is_suffix(buf) (StandardImpl.has_line_terminator
+    -> LineTerminator.is_suffix)
+  - crates/printer/src/summary.rs:649 find_iter_at_in_context( (SummarySink.matched -> find_iter_at_in_context)
+  - crates/printer/src/util.rs:76 trim_line_terminator(searcher, haystack, &mut m); (Replacer.replace_all -> trim_line_terminator)
+  - crates/printer/src/util.rs:519 trim_line_terminator(searcher, bytes, &mut m); (find_iter_at_in_context -> trim_line_terminator)
+  - crates/printer/src/util.rs:541 if lineterm.is_suffix(&buf[*line]) { (trim_line_terminator -> LineTerminator.is_suffix)

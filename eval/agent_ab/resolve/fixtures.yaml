@@ -1,0 +1,133 @@
+# R7 fixtures (r7_tasks.py): one per SWE-bench base commit.
+django-14d026c:
+  url: https://github.com/django/django
+  sha: 14d026cccb144c6877294ba4cd4e03ebf0842498
+  tag: 14d026c
+  dir: django
+  describe: django/django at commit 14d026c (version 3.0)
+django-c84b91b:
+  url: https://github.com/django/django
+  sha: c84b91b7603e488f7171fdff8f08368ef3d6b856
+  tag: c84b91b
+  dir: django
+  describe: django/django at commit c84b91b (version 3.0)
+django-1f8382d:
+  url: https://github.com/django/django
+  sha: 1f8382d34d54061eddc41df6994e20ee38c60907
+  tag: 1f8382d
+  dir: django
+  describe: django/django at commit 1f8382d (version 3.0)
+django-04ac9b4:
+  url: https://github.com/django/django
+  sha: 04ac9b45a34440fa447feb6ae934687aacbfc5f4
+  tag: 04ac9b4
+  dir: django
+  describe: django/django at commit 04ac9b4 (version 3.1)
+django-29c126b:
+  url: https://github.com/django/django
+  sha: 29c126bb349526b5f1cd78facbe9f25906f18563
+  tag: 29c126b
+  dir: django
+  describe: django/django at commit 29c126b (version 3.1)
+django-447980e:
+  url: https://github.com/django/django
+  sha: 447980e72ac01da1594dd3373a03ba40b7ee6f80
+  tag: 447980e
+  dir: django
+  describe: django/django at commit 447980e (version 3.1)
+django-2d67222:
+  url: https://github.com/django/django
+  sha: 2d67222472f80f251607ae1b720527afceba06ad
+  tag: 2d67222
+  dir: django
+  describe: django/django at commit 2d67222 (version 3.2)
+django-f4e9391:
+  url: https://github.com/django/django
+  sha: f4e93919e4608cfc50849a1f764fd856e0917401
+  tag: f4e9391
+  dir: django
+  describe: django/django at commit f4e9391 (version 3.2)
+django-e39e727:
+  url: https://github.com/django/django
+  sha: e39e727ded673e74016b5d3658d23cbe20234d11
+  tag: e39e727
+  dir: django
+  describe: django/django at commit e39e727 (version 3.2)
+django-2a55431:
+  url: https://github.com/django/django
+  sha: 2a55431a5678af52f669ffe7dff3dd0bd21727f8
+  tag: 2a55431
+  dir: django
+  describe: django/django at commit 2a55431 (version 3.2)
+django-415f502:
+  url: https://github.com/django/django
+  sha: 415f50298f97fb17f841a9df38d995ccf347dfcc
+  tag: 415f502
+  dir: django
+  describe: django/django at commit 415f502 (version 3.2)
+django-619f26d:
+  url: https://github.com/django/django
+  sha: 619f26d2895d121854b1bed1b535d42b722e2eba
+  tag: 619f26d
+  dir: django
+  describe: django/django at commit 619f26d (version 4.0)
+django-e4430f2:
+  url: https://github.com/django/django
+  sha: e4430f22c8e3d29ce5d9d0263fba57121938d06d
+  tag: e4430f2
+  dir: django
+  describe: django/django at commit e4430f2 (version 4.0)
+django-84400d2:
+  url: https://github.com/django/django
+  sha: 84400d2e9db7c51fee4e9bb04c028f665b8e7624
+  tag: 84400d2
+  dir: django
+  describe: django/django at commit 84400d2 (version 4.0)
+django-cb38375:
+  url: https://github.com/django/django
+  sha: cb383753c0e0eb52306e1024d32a782549c27e61
+  tag: cb38375
+  dir: django
+  describe: django/django at commit cb38375 (version 4.1)
+django-0ab58c1:
+  url: https://github.com/django/django
+  sha: 0ab58c120939093fea90822f376e1866fc714d1f
+  tag: 0ab58c1
+  dir: django
+  describe: django/django at commit 0ab58c1 (version 4.1)
+django-859a87d:
+  url: https://github.com/django/django
+  sha: 859a87d873ce7152af73ab851653b4e1c3ffea4c
+  tag: 859a87d
+  dir: django
+  describe: django/django at commit 859a87d (version 4.1)
+django-694cf45:
+  url: https://github.com/django/django
+  sha: 694cf458f16b8d340a3195244196980b2dec34fd
+  tag: 694cf45
+  dir: django
+  describe: django/django at commit 694cf45 (version 4.1)
+django-f387d02:
+  url: https://github.com/django/django
+  sha: f387d024fc75569d2a4a338bfda76cc2f328f627
+  tag: f387d02
+  dir: django
+  describe: django/django at commit f387d02 (version 4.2)
+django-321ecb4:
+  url: https://github.com/django/django
+  sha: 321ecb40f4da842926e1bc07e11df4aabe53ca4b
+  tag: 321ecb4
+  dir: django
+  describe: django/django at commit 321ecb4 (version 4.2)
+django-51c9bb7:
+  url: https://github.com/django/django
+  sha: 51c9bb7cd16081133af4f0ab6d06572660309730
+  tag: 51c9bb7
+  dir: django
+  describe: django/django at commit 51c9bb7 (version 5.0)
+django-9b22457:
+  url: https://github.com/django/django
+  sha: 9b224579875e30203d079cc2fee83b116d98eb78
+  tag: 9b22457
+  dir: django
+  describe: django/django at commit 9b22457 (version 5.0)

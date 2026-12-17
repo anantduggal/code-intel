@@ -1,0 +1,116 @@
+id: ripgrep-deep3-byte-set-contains
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `ByteSet.contains` (defined in `crates/matcher/src/lib.rs`) changed, which functions and
+  methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through
+  calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones
+  that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves it;
+  a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl). Do
+  not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 36
+truth:
+  items:
+  - crates/core/search.rs:search_reader
+  - crates/matcher/src/lib.rs:BitSet.fmt
+  - crates/printer/src/json.rs:JSONSink.record_matches
+  - crates/printer/src/json.rs:JSONSink.replace
+  - crates/printer/src/standard.rs:StandardSink.record_matches
+  - crates/printer/src/standard.rs:StandardSink.replace
+  - crates/printer/src/standard.rs:StandardImpl.sink
+  - crates/printer/src/standard.rs:StandardImpl.sink_fast
+  - crates/printer/src/standard.rs:StandardImpl.sink_fast_multi_line
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_line
+  - crates/printer/src/standard.rs:StandardImpl.multi_line
+  - crates/printer/src/summary.rs:SummarySink.multi_line
+  - crates/printer/src/summary.rs:SummarySink.matched
+  - crates/printer/src/util.rs:Replacer.replace_all
+  - crates/printer/src/util.rs:find_iter_at_in_context
+  - crates/searcher/src/searcher/core.rs:Core.new
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_slow
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast_invert
+  - crates/searcher/src/searcher/core.rs:Core.find_by_line_fast
+  - crates/searcher/src/searcher/core.rs:Core.is_line_by_line_fast
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.new
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.run
+  - crates/searcher/src/searcher/glue.rs:SliceByLine.new
+  - crates/searcher/src/searcher/glue.rs:SliceByLine.run
+  - crates/searcher/src/searcher/glue.rs:MultiLine.new
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_path
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_file
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_file_maybe_path
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_reader
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_slice
+  - crates/searcher/src/searcher/mod.rs:Searcher.multi_line_with_matcher
+  - crates/searcher/src/testutil.rs:TesterConfig.search_reader
+  - crates/searcher/src/testutil.rs:TesterConfig.search_slice
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    3 direct, 14 at level 2, 19 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/core/search.rs:426 searcher.search_reader(&matcher, &mut rdr, &mut sink)?; (search_reader -> Searcher.search_reader)
+  - crates/matcher/src/lib.rs:297 if ByteSet(*self).contains(b) { (BitSet.fmt -> ByteSet.contains)
+  - crates/printer/src/json.rs:661 find_iter_at_in_context( (JSONSink.record_matches -> find_iter_at_in_context)
+  - crates/printer/src/json.rs:696 self.replacer.replace_all( (JSONSink.replace -> Replacer.replace_all)
+  - crates/printer/src/standard.rs:716 find_iter_at_in_context( (StandardSink.record_matches -> find_iter_at_in_context)
+  - crates/printer/src/standard.rs:751 self.replacer.replace_all( (StandardSink.replace -> Replacer.replace_all)
+  - crates/printer/src/standard.rs:931 if self.multi_line() && !self.is_context() { (StandardImpl.sink -> StandardImpl.multi_line)
+  - crates/printer/src/standard.rs:953 debug_assert!(!self.multi_line() || self.is_context()); (StandardImpl.sink_fast ->
+    StandardImpl.multi_line)
+  - crates/printer/src/standard.rs:975 debug_assert!(self.multi_line()); (StandardImpl.sink_fast_multi_line -> StandardImpl.multi_line)
+  - crates/printer/src/standard.rs:996 debug_assert!(!self.multi_line() || self.is_context()); (StandardImpl.sink_slow ->
+    StandardImpl.multi_line)
+  - crates/printer/src/standard.rs:1031 debug_assert!(self.multi_line()); (StandardImpl.sink_slow_multi_line -> StandardImpl.multi_line)
+  - crates/printer/src/standard.rs:1574 self.searcher.multi_line_with_matcher(&self.sink.matcher) (StandardImpl.multi_line
+    -> Searcher.multi_line_with_matcher)
+  - crates/printer/src/summary.rs:541 searcher.multi_line_with_matcher(&self.matcher) (SummarySink.multi_line -> Searcher.multi_line_with_matcher)
+  - crates/printer/src/summary.rs:638 let is_multi_line = self.multi_line(searcher); (SummarySink.matched -> SummarySink.multi_line)
+  - crates/printer/src/util.rs:61 let is_multi_line = searcher.multi_line_with_matcher(&matcher); (Replacer.replace_all
+    -> Searcher.multi_line_with_matcher)
+  - crates/printer/src/util.rs:507 let is_multi_line = searcher.multi_line_with_matcher(&matcher); (find_iter_at_in_context
+    -> Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/core.rs:66 if core.is_line_by_line_fast() { (Core.new -> Core.is_line_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:174 if self.is_line_by_line_fast() { (Core.match_by_line -> Core.is_line_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:331 debug_assert!(!self.searcher.multi_line_with_matcher(&self.matcher)); (Core.match_by_line_slow
+    -> Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/core.rs:400 } else if let Some(line) = self.find_by_line_fast(buf)? { (Core.match_by_line_fast
+    -> Core.find_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:436 let invert_match = match self.find_by_line_fast(buf)? { (Core.match_by_line_fast_invert
+    -> Core.find_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:481 debug_assert!(self.is_line_by_line_fast()); (Core.find_by_line_fast -> Core.is_line_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:703 if non_matching.contains(self.config.line_term.as_byte()) { (Core.is_line_by_line_fast
+    -> ByteSet.contains)
+  - crates/searcher/src/searcher/glue.rs:29 debug_assert!(!searcher.multi_line_with_matcher(&matcher)); (ReadByLine.new
+    -> Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/glue.rs:41 if !self.core.match_by_line(self.rdr.buffer())? { (ReadByLine.run -> Core.match_by_line)
+  - crates/searcher/src/searcher/glue.rs:109 debug_assert!(!searcher.multi_line_with_matcher(&matcher)); (SliceByLine.new
+    -> Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/glue.rs:124 && self.core.match_by_line(self.slice)? (SliceByLine.run -> Core.match_by_line)
+  - crates/searcher/src/searcher/glue.rs:156 debug_assert!(searcher.multi_line_with_matcher(&matcher)); (MultiLine.new ->
+    Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/mod.rs:656 self.search_file_maybe_path(matcher, Some(path), &file, write_to) (Searcher.search_path
+    -> Searcher.search_file_maybe_path)
+  - crates/searcher/src/searcher/mod.rs:675 self.search_file_maybe_path(matcher, None, file, write_to) (Searcher.search_file
+    -> Searcher.search_file_maybe_path)
+  - crates/searcher/src/searcher/mod.rs:696 if self.multi_line_with_matcher(&matcher) { (Searcher.search_file_maybe_path
+    -> Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/mod.rs:746 if self.multi_line_with_matcher(&matcher) { (Searcher.search_reader -> Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/mod.rs:788 if self.multi_line_with_matcher(&matcher) { (Searcher.search_slice -> Searcher.multi_line_with_matcher)
+  - crates/searcher/src/searcher/mod.rs:910 if non_matching.contains(self.line_terminator().as_byte()) { (Searcher.multi_line_with_matcher
+    -> ByteSet.contains)
+  - crates/searcher/src/testutil.rs:696 let result = searcher.search_reader( (TesterConfig.search_reader -> Searcher.search_reader)
+  - crates/searcher/src/testutil.rs:713 let result = searcher.search_slice( (TesterConfig.search_slice -> Searcher.search_slice)

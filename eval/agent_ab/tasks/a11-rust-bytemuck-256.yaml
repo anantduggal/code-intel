@@ -1,0 +1,194 @@
+id: a11-rust-bytemuck-256
+repo: bytemuck-005ee32
+class: localization
+tier: a11
+split: dev
+language: rust
+strata:
+- H2
+- V2hard
+source: rebench-v2 lokathor__bytemuck-256
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Zero-sized type (ZST) handling inconsistency between borrowed and owned slice casts.
+  (For the purposes of this issue, assume `Src`/`Dst`/`Zst`/`NonZst` have the same alignment. Borrowed and owned casts intentionally have different alignment requirements, which are not the issue here.)
+
+  `bytemuck::try_cast_slice<Src, Dst>`[^2] [is documented as](https://docs.rs/bytemuck/1.16.1/bytemuck/fn.try_cast_slice.html) returning an error (specifically `Err(SizeMismatch)`) when `Src` and `Dst` are a ZST and a non-ZST (in either order).
+
+  However, `bytemuck::allocation::try_cast_slice_box<Src, Dst>`[^1]  says nothing in [its documentation](https://docs.rs/bytemuck/1.16.1/bytemuck/allocation/fn.try_cast_slice_box.html) regarding ZSTs, currently always returns `Ok(empty)` when `Src` is a ZST and `Dst` is not, and currently *panics* with a modulo-by-zero error when `Src` is a non-ZST and `Dst` is a ZST. ([playground link](https://play.rust-lang.org/?version=stable&mode=debug&edition=2021&gist=0cda1505fa555be47eb31149dcaeacb0))
+
+  I see three possible overall resolutions to the inconsistency:
+
+  1. Keep (and document?) the inconsistency (but fix the panic).
+      * `try_cast_slice_box` allows `[Zst] -> [NonZst]`, returning an empty slice.
+      * `try_cast_slice` disallows `[Zst] -> [NonZst]` and `[NonZst] -> [Zst]`, returning `Err(SizeMismatch)`
+      * Status quo
+  2. Make `cast_slice` behave like `cast_slice_box` (but fix the panic).
+      * `cast_slice` and `cast_slice_box` allow `[Zst] -> [NonZst]` casts, returning an empty slice.
+      * May break code relying on `cast_slice::<Zst, NonZst>` not succeeding.
+  3. Make `cast_slice_box` behave like `cast_slice`.
+      * Disallow any casting between non-ZST <-> ZST slices, returning `Err(SizeMismatch)`.
+      * May break code relying on `cast_vec::<Zst, NonZst>` succeeding.
+      * (Implies option 2 below)
+
+  and two possible resolutions for the `[NonZst] -> [Zst]` panic:
+
+  1. Allow empty source slices for `[NonZst] -> [Zst]`, return an error[^3] on non-empty source slices.
+      * This matches the existing documentation that the start and end content size must be the same.
+  2. Disallow casting from `[NonZst]` to `[Zst]`, always return an error[^3].
+
+  [^1]: Everything mentioned about `cast_slice_box` also applies to `cast_vec`, `cast_slice_arc`, and `cast_slice_rc`.
+  [^2]: Everything mentioned about `cast_slice` also applies to `cast_slice_mut`)
+  [^3]: On non-empty source slices, could return `Err(SizeMismatch)`, or could return `Err(OutputSliceWouldHaveSlop)` ("If the output slice wouldn’t be a whole number of elements then the conversion fails.") since there is no whole number of ZSTs that would have any non-zero size, and on empty source slices since *any* whole number of ZSTs would have zero size.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - src/allocation.rs:BoxBytes
+  - src/allocation.rs:BoxBytes.drop
+  - src/allocation.rs:[T].try_from_box_bytes
+  - src/allocation.rs:try_cast_slice_arc
+  - src/allocation.rs:try_cast_slice_box
+  - src/allocation.rs:try_cast_slice_rc
+  - src/allocation.rs:try_cast_vec
+  - src/internal.rs:bytes_of
+  - src/internal.rs:bytes_of_mut
+  - src/internal.rs:try_cast_slice
+  - src/internal.rs:try_cast_slice_mut
+  - src/lib.rs:PodCastError
+  - src/must.rs:Cast
+  - src/must.rs:must_cast_slice
+  - src/must.rs:must_cast_slice_mut
+  files:
+  - src/allocation.rs
+  - src/checked.rs
+  - src/internal.rs
+  - src/lib.rs
+  - src/must.rs
+  hunks:
+  - path: src/allocation.rs
+    start: 181
+    end: 181
+  - path: src/allocation.rs
+    start: 242
+    end: 242
+  - path: src/allocation.rs
+    start: 434
+    end: 434
+  - path: src/allocation.rs
+    start: 502
+    end: 502
+  - path: src/allocation.rs
+    start: 745
+    end: 746
+  - path: src/allocation.rs
+    start: 773
+    end: 774
+  - path: src/allocation.rs
+    start: 849
+    end: 851
+  - path: src/allocation.rs
+    start: 855
+    end: 855
+  - path: src/checked.rs
+    start: 371
+    end: 372
+  - path: src/internal.rs
+    start: 54
+    end: 60
+  - path: src/internal.rs
+    start: 70
+    end: 76
+  - path: src/internal.rs
+    start: 350
+    end: 351
+  - path: src/internal.rs
+    start: 356
+    end: 356
+  - path: src/internal.rs
+    start: 364
+    end: 367
+  - path: src/internal.rs
+    start: 382
+    end: 382
+  - path: src/internal.rs
+    start: 392
+    end: 395
+  - path: src/lib.rs
+    start: 201
+    end: 202
+  - path: src/lib.rs
+    start: 204
+    end: 205
+  - path: src/lib.rs
+    start: 208
+    end: 209
+  - path: src/must.rs
+    start: 14
+    end: 16
+  - path: src/must.rs
+    start: 116
+    end: 117
+  - path: src/must.rs
+    start: 125
+    end: 125
+  - path: src/must.rs
+    start: 135
+    end: 135
+  - path: src/must.rs
+    start: 137
+    end: 137
+  - path: src/must.rs
+    start: 159
+    end: 159
+  - path: src/must.rs
+    start: 171
+    end: 171
+  - path: src/must.rs
+    start: 178
+    end: 178
+  added_files: []
+  file_level_only:
+  - src/checked.rs
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-rust==0.24.2, from the gold patch''s base-side hunks:'
+  - src/allocation.rs:181-181
+  - src/allocation.rs:242-242
+  - src/allocation.rs:434-434
+  - src/allocation.rs:502-502
+  - src/allocation.rs:745-746
+  - src/allocation.rs:773-774
+  - src/allocation.rs:849-851
+  - src/allocation.rs:855-855
+  - src/checked.rs:371-372
+  - src/internal.rs:54-60
+  - src/internal.rs:70-76
+  - src/internal.rs:350-351
+  - src/internal.rs:356-356
+  - src/internal.rs:364-367
+  - src/internal.rs:382-382
+  - src/internal.rs:392-395
+  - src/lib.rs:201-202
+  - src/lib.rs:204-205
+  - src/lib.rs:208-209
+  - src/must.rs:14-16
+  - src/must.rs:116-117
+  - src/must.rs:125-125
+  - src/must.rs:135-135
+  - src/must.rs:137-137
+  - src/must.rs:159-159
+  - src/must.rs:171-171
+  - src/must.rs:178-178
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

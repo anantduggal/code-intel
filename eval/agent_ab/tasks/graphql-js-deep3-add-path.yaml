@@ -1,0 +1,65 @@
+id: graphql-js-deep3-add-path
+repo: graphql-js
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `addPath` (defined in `src/jsutils/Path.ts`) changed, which functions and methods in the
+  non-test code (not tests, examples or type declaration files) could be affected through calls, up to three levels: the
+  ones that call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level
+  callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript checker resolves to
+  it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 15
+truth:
+  items:
+  - src/execution/execute.ts:execute
+  - src/execution/execute.ts:executeOperation
+  - src/execution/execute.ts:executeFieldsSerially
+  - src/execution/execute.ts:executeFields
+  - src/execution/execute.ts:executeField
+  - src/execution/execute.ts:completeValue
+  - src/execution/execute.ts:completeListValue
+  - src/execution/execute.ts:completeAbstractValue
+  - src/execution/execute.ts:completeObjectValue
+  - src/execution/subscribe.ts:subscribe
+  - src/execution/subscribe.ts:createSourceEventStream
+  - src/execution/subscribe.ts:executeSubscription
+  - src/execution/values.ts:coerceVariableValues
+  - src/utilities/coerceInputValue.ts:coerceInputValue
+  - src/utilities/coerceInputValue.ts:coerceInputValueImpl
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 5 direct, 5 at level 2, 5 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/execution/execute.ts:388 const result = executeOperation(exeContext, operation, rootValue); (execute -> executeOperation)
+  - src/execution/execute.ts:627 return executeFieldsSerially( (executeOperation -> executeFieldsSerially)
+  - src/execution/execute.ts:657 const fieldPath = addPath(path, responseName, parentType.name); (executeFieldsSerially
+    -> addPath)
+  - src/execution/execute.ts:699 const fieldPath = addPath(path, responseName, parentType.name); (executeFields -> addPath)
+  - src/execution/execute.ts:788 completeValue(exeContext, returnType, fieldNodes, info, path, resolved), (executeField
+    -> completeValue)
+  - src/execution/execute.ts:920 return completeListValue( (completeValue -> completeListValue)
+  - src/execution/execute.ts:995 const itemPath = addPath(path, index, undefined); (completeListValue -> addPath)
+  - src/execution/execute.ts:1083 completeObjectValue( (completeAbstractValue -> completeObjectValue)
+  - src/execution/execute.ts:1200 return executeFields( (completeObjectValue -> executeFields)
+  - src/execution/subscribe.ts:182 const resultOrStream = await createSourceEventStream(args); (subscribe -> createSourceEventStream)
+  - src/execution/subscribe.ts:365 const eventStream = await executeSubscription(exeContext); (createSourceEventStream ->
+    executeSubscription)
+  - src/execution/subscribe.ts:418 const path = addPath(undefined, responseName, rootType.name); (executeSubscription ->
+    addPath)
+  - src/execution/values.ts:208 coercedValues[varName] = coerceInputValue( (coerceVariableValues -> coerceInputValue)
+  - src/utilities/coerceInputValue.ts:89 return coerceInputValueImpl( (coerceInputValue -> coerceInputValueImpl)
+  - src/utilities/coerceInputValue.ts:147 const itemPath = addPath(path, index, undefined); (coerceInputValueImpl -> addPath)

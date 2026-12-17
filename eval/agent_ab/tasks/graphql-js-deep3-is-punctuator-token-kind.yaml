@@ -1,0 +1,93 @@
+id: graphql-js-deep3-is-punctuator-token-kind
+repo: graphql-js
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `isPunctuatorTokenKind` (defined in `src/language/lexer.ts`) changed, which functions and
+  methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three
+  levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of
+  those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript
+  checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 29
+truth:
+  items:
+  - src/language/parser.ts:parseValue
+  - src/language/parser.ts:parseConstValue
+  - src/language/parser.ts:parseType
+  - src/language/parser.ts:parseSchemaCoordinate
+  - src/language/parser.ts:Parser.parseName
+  - src/language/parser.ts:Parser.parseOperationType
+  - src/language/parser.ts:Parser.parseVariableDefinition
+  - src/language/parser.ts:Parser.parseVariable
+  - src/language/parser.ts:Parser.parseArgument
+  - src/language/parser.ts:Parser.parseFragment
+  - src/language/parser.ts:Parser.parseValueLiteral
+  - src/language/parser.ts:Parser.parseObjectField
+  - src/language/parser.ts:Parser.parseDirective
+  - src/language/parser.ts:Parser.parseTypeReference
+  - src/language/parser.ts:Parser.parseOperationTypeDefinition
+  - src/language/parser.ts:Parser.parseFieldDefinition
+  - src/language/parser.ts:Parser.parseInputValueDef
+  - src/language/parser.ts:Parser.parseEnumValueName
+  - src/language/parser.ts:Parser.parseDirectiveDefinitionExtension
+  - src/language/parser.ts:Parser.parseDirectiveDefinition
+  - src/language/parser.ts:Parser.parseSchemaCoordinate
+  - src/language/parser.ts:Parser.expectToken
+  - src/language/parser.ts:Parser.expectKeyword
+  - src/language/parser.ts:Parser.unexpected
+  - src/language/parser.ts:Parser.any
+  - src/language/parser.ts:Parser.many
+  - src/language/parser.ts:getTokenDesc
+  - src/language/parser.ts:getTokenKindDesc
+  - src/utilities/stripIgnoredCharacters.ts:stripIgnoredCharacters
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 2 direct, 2 at level 2, 25 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/language/parser.ts:231 parser.expectToken(TokenKind.SOF); (parseValue -> Parser.expectToken)
+  - src/language/parser.ts:258 parser.expectToken(TokenKind.SOF); (parseConstValue -> Parser.expectToken)
+  - src/language/parser.ts:290 parser.expectToken(TokenKind.SOF); (parseType -> Parser.expectToken)
+  - src/language/parser.ts:321 parser.expectToken(TokenKind.SOF); (parseSchemaCoordinate -> Parser.expectToken)
+  - src/language/parser.ts:382 const token = this.expectToken(TokenKind.NAME); (Parser.parseName -> Parser.expectToken)
+  - src/language/parser.ts:541 const operationToken = this.expectToken(TokenKind.NAME); (Parser.parseOperationType -> Parser.expectToken)
+  - 'src/language/parser.ts:577 type: (this.expectToken(TokenKind.COLON), this.parseTypeReference()), (Parser.parseVariableDefinition
+    -> Parser.expectToken)'
+  - src/language/parser.ts:592 this.expectToken(TokenKind.DOLLAR); (Parser.parseVariable -> Parser.expectToken)
+  - src/language/parser.ts:686 this.expectToken(TokenKind.COLON); (Parser.parseArgument -> Parser.expectToken)
+  - src/language/parser.ts:711 this.expectToken(TokenKind.SPREAD); (Parser.parseFragment -> Parser.expectToken)
+  - src/language/parser.ts:846 this.expectToken(TokenKind.DOLLAR); (Parser.parseValueLiteral -> Parser.expectToken)
+  - src/language/parser.ts:924 this.expectToken(TokenKind.COLON); (Parser.parseObjectField -> Parser.expectToken)
+  - src/language/parser.ts:964 this.expectToken(TokenKind.AT); (Parser.parseDirective -> Parser.expectToken)
+  - src/language/parser.ts:987 this.expectToken(TokenKind.BRACKET_R); (Parser.parseTypeReference -> Parser.expectToken)
+  - src/language/parser.ts:1068 this.expectToken(TokenKind.COLON); (Parser.parseOperationTypeDefinition -> Parser.expectToken)
+  - src/language/parser.ts:1160 this.expectToken(TokenKind.COLON); (Parser.parseFieldDefinition -> Parser.expectToken)
+  - src/language/parser.ts:1196 this.expectToken(TokenKind.COLON); (Parser.parseInputValueDef -> Parser.expectToken)
+  - src/language/parser.ts:1341 `${getTokenDesc( (Parser.parseEnumValueName -> getTokenDesc)
+  - src/language/parser.ts:1626 this.expectToken(TokenKind.AT); (Parser.parseDirectiveDefinitionExtension -> Parser.expectToken)
+  - src/language/parser.ts:1651 this.expectToken(TokenKind.AT); (Parser.parseDirectiveDefinition -> Parser.expectToken)
+  - src/language/parser.ts:1760 this.expectToken(TokenKind.COLON); (Parser.parseSchemaCoordinate -> Parser.expectToken)
+  - src/language/parser.ts:1843 `Expected ${getTokenKindDesc(kind)}, found ${getTokenDesc(token)}.`, (Parser.expectToken
+    -> getTokenKindDesc)
+  - src/language/parser.ts:1876 `Expected "${value}", found ${getTokenDesc(token)}.`, (Parser.expectKeyword -> getTokenDesc)
+  - src/language/parser.ts:1906 `Unexpected ${getTokenDesc(token)}.`, (Parser.unexpected -> getTokenDesc)
+  - src/language/parser.ts:1922 this.expectToken(openKind); (Parser.any -> Parser.expectToken)
+  - src/language/parser.ts:1965 this.expectToken(openKind); (Parser.many -> Parser.expectToken)
+  - 'src/language/parser.ts:2017 return getTokenKindDesc(token.kind) + (value != null ? ` "${value}"` : ''''); (getTokenDesc
+    -> getTokenKindDesc)'
+  - 'src/language/parser.ts:2026 return isPunctuatorTokenKind(kind) ? `"${kind}"` : kind; (getTokenKindDesc -> isPunctuatorTokenKind)'
+  - src/utilities/stripIgnoredCharacters.ts:107 const isNonPunctuator = !isPunctuatorTokenKind(currentToken.kind); (stripIgnoredCharacters
+    -> isPunctuatorTokenKind)

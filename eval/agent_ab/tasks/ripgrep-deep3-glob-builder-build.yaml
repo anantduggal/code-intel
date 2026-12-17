@@ -1,0 +1,62 @@
+id: ripgrep-deep3-glob-builder-build
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `GlobBuilder.build` (defined in `crates/globset/src/glob.rs`) changed, which functions and
+  methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through
+  calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones
+  that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves it;
+  a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl). Do
+  not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 16
+truth:
+  items:
+  - crates/cli/src/decompress.rs:DecompressionMatcherBuilder.build
+  - crates/cli/src/decompress.rs:DecompressionMatcher.new
+  - crates/core/flags/hiargs.rs:HiArgs.from_low_args
+  - crates/core/flags/hiargs.rs:types
+  - crates/core/flags/hiargs.rs:globs
+  - crates/core/flags/hiargs.rs:preprocessor_globs
+  - crates/globset/src/glob.rs:Glob.from_str
+  - crates/globset/src/glob.rs:Glob.new
+  - crates/ignore/src/dir.rs:create_gitignore
+  - crates/ignore/src/gitignore.rs:Gitignore.new
+  - crates/ignore/src/gitignore.rs:GitignoreBuilder.build_global
+  - crates/ignore/src/gitignore.rs:GitignoreBuilder.add
+  - crates/ignore/src/gitignore.rs:GitignoreBuilder.add_line
+  - crates/ignore/src/overrides.rs:OverrideBuilder.add
+  - crates/ignore/src/types.rs:TypesBuilder.build
+  - crates/ignore/src/walk.rs:WalkBuilder.add_ignore
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    3 direct, 5 at level 2, 8 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/cli/src/decompress.rs:59 let glob = Glob::new(&decomp_cmd.glob).map_err(|err| { (DecompressionMatcherBuilder.build
+    -> Glob.new)
+  - crates/cli/src/decompress.rs:169 .build() (DecompressionMatcher.new -> DecompressionMatcherBuilder.build)
+  - crates/core/flags/hiargs.rs:150 let types = types(&low)?; (HiArgs.from_low_args -> types)
+  - crates/core/flags/hiargs.rs:1205 Ok(builder.build()?) (types -> TypesBuilder.build)
+  - crates/core/flags/hiargs.rs:1223 builder.add(glob)?; (globs -> OverrideBuilder.add)
+  - crates/core/flags/hiargs.rs:1243 builder.add(glob)?; (preprocessor_globs -> OverrideBuilder.add)
+  - crates/globset/src/glob.rs:127 Self::new(glob) (Glob.from_str -> Glob.new)
+  - crates/globset/src/glob.rs:284 GlobBuilder::new(glob).build() (Glob.new -> GlobBuilder.build)
+  - crates/ignore/src/dir.rs:1035 errs.maybe_push_ignore_io(builder.add(gipath)); (create_gitignore -> GitignoreBuilder.add)
+  - crates/ignore/src/gitignore.rs:110 errs.maybe_push_ignore_io(builder.add(path)); (Gitignore.new -> GitignoreBuilder.add)
+  - crates/ignore/src/gitignore.rs:383 errs.maybe_push_ignore_io(self.add(path)); (GitignoreBuilder.build_global -> GitignoreBuilder.add)
+  - crates/ignore/src/gitignore.rs:427 if let Err(err) = self.add_line(Some(path.to_path_buf()), &line) { (GitignoreBuilder.add
+    -> GitignoreBuilder.add_line)
+  - crates/ignore/src/gitignore.rs:531 .build() (GitignoreBuilder.add_line -> GlobBuilder.build)
+  - crates/ignore/src/overrides.rs:143 self.builder.add_line(None, glob)?; (OverrideBuilder.add -> GitignoreBuilder.add_line)
+  - crates/ignore/src/types.rs:341 .build() (TypesBuilder.build -> GlobBuilder.build)
+  - crates/ignore/src/walk.rs:756 errs.maybe_push(builder.add(path)); (WalkBuilder.add_ignore -> GitignoreBuilder.add)

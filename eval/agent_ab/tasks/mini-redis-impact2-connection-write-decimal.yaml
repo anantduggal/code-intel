@@ -1,0 +1,59 @@
+id: mini-redis-impact2-connection-write-decimal
+repo: mini-redis
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Connection.write_decimal` (defined in `src/connection.rs`) changed, which functions and
+  methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through
+  calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only
+  explicit calls in the source code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn` value
+  counts as a call of the trait''s method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 16
+truth:
+  items:
+  - src/clients/client.rs:Client.ping
+  - src/clients/client.rs:Client.get
+  - src/clients/client.rs:Client.set_cmd
+  - src/clients/client.rs:Client.publish
+  - src/clients/client.rs:Client.subscribe_cmd
+  - src/clients/client.rs:Subscriber.unsubscribe
+  - src/cmd/get.rs:Get.apply
+  - src/cmd/ping.rs:Ping.apply
+  - src/cmd/publish.rs:Publish.apply
+  - src/cmd/set.rs:Set.apply
+  - src/cmd/subscribe.rs:Subscribe.apply
+  - src/cmd/subscribe.rs:subscribe_to_channel
+  - src/cmd/subscribe.rs:handle_command
+  - src/cmd/unknown.rs:Unknown.apply
+  - src/connection.rs:Connection.write_frame
+  - src/connection.rs:Connection.write_value
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/mini-redis && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip .
+    --output ../../oracle-out/mini-redis.full.scip > ../../oracle-out/mini-redis.full.log 2>&1 (lang-native STATUS.md READY-TO-RUN,
+    run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/mini-redis.full.scip --repo $SRC/mini-redis) (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES
+    the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code: 2 direct,
+    14 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/clients/client.rs:116 self.connection.write_frame(&frame).await?; (Client.ping -> Connection.write_frame)
+  - src/clients/client.rs:153 self.connection.write_frame(&frame).await?; (Client.get -> Connection.write_frame)
+  - src/clients/client.rs:263 self.connection.write_frame(&frame).await?; (Client.set_cmd -> Connection.write_frame)
+  - src/clients/client.rs:302 self.connection.write_frame(&frame).await?; (Client.publish -> Connection.write_frame)
+  - src/clients/client.rs:340 self.connection.write_frame(&frame).await?; (Client.subscribe_cmd -> Connection.write_frame)
+  - src/clients/client.rs:466 self.client.connection.write_frame(&frame).await?; (Subscriber.unsubscribe -> Connection.write_frame)
+  - src/cmd/get.rs:78 dst.write_frame(&response).await?; (Get.apply -> Connection.write_frame)
+  - src/cmd/ping.rs:64 dst.write_frame(&response).await?; (Ping.apply -> Connection.write_frame)
+  - src/cmd/publish.rs:84 dst.write_frame(&response).await?; (Publish.apply -> Connection.write_frame)
+  - src/cmd/set.rs:135 dst.write_frame(&response).await?; (Set.apply -> Connection.write_frame)
+  - src/cmd/subscribe.rs:133 dst.write_frame(&make_message_frame(channel_name, msg)).await?; (Subscribe.apply -> Connection.write_frame)
+  - src/cmd/subscribe.rs:195 dst.write_frame(&response).await?; (subscribe_to_channel -> Connection.write_frame)
+  - src/cmd/subscribe.rs:237 dst.write_frame(&response).await?; (handle_command -> Connection.write_frame)
+  - src/cmd/unknown.rs:34 dst.write_frame(&response).await?; (Unknown.apply -> Connection.write_frame)
+  - src/connection.rs:166 self.write_decimal(val.len() as u64).await?; (Connection.write_frame -> Connection.write_decimal)
+  - src/connection.rs:198 self.write_decimal(*val).await?; (Connection.write_value -> Connection.write_decimal)

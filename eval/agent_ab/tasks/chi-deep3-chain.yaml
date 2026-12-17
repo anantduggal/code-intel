@@ -1,0 +1,75 @@
+id: chi-deep3-chain
+repo: chi
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit
+  840f0b128bba02bc898c33841327542134e2b421, built with go1.27.5 darwin/arm64)
+question: 'If the behaviour of `chain` (defined in `chain.go`) changed, which functions and methods in the non-test code
+  (not `_test.go` files, `_examples/` or `examples/`) could be affected through calls, up to three levels: the ones that
+  call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level callers?
+  Count only explicit calls in the source code (a direct call, or a method call on a concrete type; a call through an interface
+  or a function value does not count). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 21
+truth:
+  items:
+  - chain.go:Middlewares.Handler
+  - chain.go:Middlewares.HandlerFunc
+  - mux.go:Mux.Handle
+  - mux.go:Mux.Method
+  - mux.go:Mux.Connect
+  - mux.go:Mux.Delete
+  - mux.go:Mux.Get
+  - mux.go:Mux.Head
+  - mux.go:Mux.Options
+  - mux.go:Mux.Patch
+  - mux.go:Mux.Post
+  - mux.go:Mux.Put
+  - mux.go:Mux.Query
+  - mux.go:Mux.Trace
+  - mux.go:Mux.NotFound
+  - mux.go:Mux.MethodNotAllowed
+  - mux.go:Mux.With
+  - mux.go:Mux.Group
+  - mux.go:Mux.Mount
+  - mux.go:Mux.handle
+  - mux.go:Mux.updateRouteHandler
+  source: oracle
+  method: 'golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit 840f0b128bba02bc898c33841327542134e2b421,
+    built with go1.27.5 darwin/arm64), made by: CG=$WORK; git fetch --depth 1 https://github.com/go-chi/chi refs/tags/v5.5.0
+    into $CG/src/chi; cd $CG/src/chi && GOPATH=$CG/go-home/gopath GOCACHE=$CG/go-home/gocache GOMODCACHE=$CG/go-home/gomodcache
+    GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOWORK=off GOMAXPROCS=2 GOPROXY=off taskpolicy -c background $CG/go-home/bin/callgraph
+    -algo=static -test -format=''{{.Caller}}\t{{.Callee}}\t{{.Filename}}:{{.Line}}:{{.Column}}\t{{.Description}}'' ./...
+    > $CG/oracle/chi.static.tsv; callgraph built offline: go build -trimpath golang.org/x/tools/cmd/callgraph in a go.work
+    of github.com/golang/tools@v0.54.0 (840f0b128bba02bc898c33841327542134e2b421), github.com/golang/mod@v0.44.0 (5097a7c7d4e56671daf2fc200ed9faac2986c2b5),
+    github.com/golang/sync@v0.25.0 (1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105) (proxy.golang.org is blocked here; the three
+    trees equal the proxy module zips of those versions); converted by python -m eval.agent_ab.callgraph_go --repo $CG/src/chi
+    --tsv $CG/oracle/chi.static.tsv (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR
+    and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code: 3 direct, 4 at level 2, 14 at level 3. Target
+    chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - chain.go:13 return &ChainHandler{h, chain(mws, h), mws} (Middlewares.Handler -> chain)
+  - chain.go:19 return &ChainHandler{h, chain(mws, h), mws} (Middlewares.HandlerFunc -> chain)
+  - mux.go:116 mx.handle(mALL, pattern, handler) (Mux.Handle -> Mux.handle)
+  - mux.go:132 mx.handle(m, pattern, handler) (Mux.Method -> Mux.handle)
+  - mux.go:144 mx.handle(mCONNECT, pattern, handlerFn) (Mux.Connect -> Mux.handle)
+  - mux.go:150 mx.handle(mDELETE, pattern, handlerFn) (Mux.Delete -> Mux.handle)
+  - mux.go:156 mx.handle(mGET, pattern, handlerFn) (Mux.Get -> Mux.handle)
+  - mux.go:162 mx.handle(mHEAD, pattern, handlerFn) (Mux.Head -> Mux.handle)
+  - mux.go:168 mx.handle(mOPTIONS, pattern, handlerFn) (Mux.Options -> Mux.handle)
+  - mux.go:174 mx.handle(mPATCH, pattern, handlerFn) (Mux.Patch -> Mux.handle)
+  - mux.go:180 mx.handle(mPOST, pattern, handlerFn) (Mux.Post -> Mux.handle)
+  - mux.go:186 mx.handle(mPUT, pattern, handlerFn) (Mux.Put -> Mux.handle)
+  - mux.go:192 mx.handle(mQUERY, pattern, handlerFn) (Mux.Query -> Mux.handle)
+  - mux.go:198 mx.handle(mTRACE, pattern, handlerFn) (Mux.Trace -> Mux.handle)
+  - mux.go:209 hFn = Chain(mx.middlewares...).HandlerFunc(hFn).ServeHTTP (Mux.NotFound -> Middlewares.HandlerFunc)
+  - mux.go:229 hFn = Chain(mx.middlewares...).HandlerFunc(hFn).ServeHTTP (Mux.MethodNotAllowed -> Middlewares.HandlerFunc)
+  - mux.go:246 mx.updateRouteHandler() (Mux.With -> Mux.updateRouteHandler)
+  - mux.go:269 im := mx.With() (Mux.Group -> Mux.With)
+  - mux.go:317 subr.NotFound(mx.notFoundHandler) (Mux.Mount -> Mux.NotFound)
+  - mux.go:444 h = Chain(mx.middlewares...).Handler(handler) (Mux.handle -> Middlewares.Handler)
+  - mux.go:526 mx.handler = chain(mx.middlewares, http.HandlerFunc(mx.routeHTTP)) (Mux.updateRouteHandler -> chain)

@@ -1,0 +1,49 @@
+id: a11-python-conan-14185
+repo: conan-f1b9c37
+class: localization
+tier: a11
+split: dev
+language: python
+strata:
+- H3
+source: frozen-python conan-io__conan-14185
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  [bug] Can't call `conan upload --recipe-only` twice with backup sources enabled
+  ### Steps to reproduce
+
+  1. Enable backup sources
+  2. Export a recipe that downloads file
+  3. Call conan upload only recipe for ref
+  4. Do it again, it fails due to KeyError
+
+
+  Found while prepping for https://github.com/conan-io/conan-center-index/pull/18082
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - conans/client/downloaders/download_cache.py:DownloadCache.get_backup_sources_files_to_upload
+  files:
+  - conans/client/downloaders/download_cache.py
+  hunks:
+  - path: conans/client/downloaders/download_cache.py
+    start: 63
+    end: 65
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-python==0.25.0, from the gold patch''s base-side hunks:'
+  - conans/client/downloaders/download_cache.py:63-65
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

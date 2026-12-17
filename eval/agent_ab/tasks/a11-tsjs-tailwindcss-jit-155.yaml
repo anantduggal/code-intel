@@ -1,0 +1,150 @@
+id: a11-tsjs-tailwindcss-jit-155
+repo: tailwindcss-jit-a718c06
+class: localization
+tier: a11
+split: dev
+language: tsjs
+strata:
+- H3
+source: rebench-v2 tailwindlabs__tailwindcss-jit-155
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  `@apply` doesn't respect order of sibling declarations within same rule
+  There are times where you still want to use good old CSS and previously I would add these under my `@apply` statements, and they'd be added to the bottom of the built css file and therefor override tailwind, but with jit they are being added to the top. eg:
+
+  **Disclaimer: I know I can do this manual css using tailwinds `bg-opacity-50`  it's just an example...**
+
+  ## Before JIT
+  ### app.sass
+  ```
+  .some-div
+    @apply bg-blue flex
+    background: rgba(0,0,0,0.5)
+  ```
+  ### app.css (Built)
+  ```
+  .some-div
+    background-color: blue
+    display: flex
+    background-color: rgba(0,0,0,0.5)
+  ```
+
+  ## After JIT
+  ### app.sass
+  ```
+  .some-div
+    @apply bg-blue flex
+    background: rgba(0,0,0,0.5)
+  ```
+  ### app.css (Built)
+  ```
+  .some-div
+    background-color: rgba(0,0,0,0.5)
+    background-color: blue
+    display: flex
+  ```
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - src/lib/expandApplyAtRules.js:expandApplyAtRules
+  files:
+  - src/lib/expandApplyAtRules.js
+  hunks:
+  - path: src/lib/expandApplyAtRules.js
+    start: 43
+    end: 45
+  - path: src/lib/expandApplyAtRules.js
+    start: 47
+    end: 50
+  - path: src/lib/expandApplyAtRules.js
+    start: 52
+    end: 103
+  - path: src/lib/expandApplyAtRules.js
+    start: 105
+    end: 106
+  - path: src/lib/expandApplyAtRules.js
+    start: 108
+    end: 110
+  - path: src/lib/expandApplyAtRules.js
+    start: 112
+    end: 112
+  - path: src/lib/expandApplyAtRules.js
+    start: 114
+    end: 114
+  - path: src/lib/expandApplyAtRules.js
+    start: 116
+    end: 120
+  - path: src/lib/expandApplyAtRules.js
+    start: 122
+    end: 123
+  - path: src/lib/expandApplyAtRules.js
+    start: 125
+    end: 125
+  - path: src/lib/expandApplyAtRules.js
+    start: 127
+    end: 130
+  - path: src/lib/expandApplyAtRules.js
+    start: 132
+    end: 136
+  - path: src/lib/expandApplyAtRules.js
+    start: 138
+    end: 140
+  - path: src/lib/expandApplyAtRules.js
+    start: 142
+    end: 144
+  - path: src/lib/expandApplyAtRules.js
+    start: 146
+    end: 148
+  - path: src/lib/expandApplyAtRules.js
+    start: 150
+    end: 153
+  - path: src/lib/expandApplyAtRules.js
+    start: 155
+    end: 157
+  - path: src/lib/expandApplyAtRules.js
+    start: 159
+    end: 166
+  - path: src/lib/expandApplyAtRules.js
+    start: 168
+    end: 170
+  - path: src/lib/expandApplyAtRules.js
+    start: 172
+    end: 172
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-typescript==0.23.2, from the gold patch''s base-side
+    hunks:'
+  - src/lib/expandApplyAtRules.js:43-45
+  - src/lib/expandApplyAtRules.js:47-50
+  - src/lib/expandApplyAtRules.js:52-103
+  - src/lib/expandApplyAtRules.js:105-106
+  - src/lib/expandApplyAtRules.js:108-110
+  - src/lib/expandApplyAtRules.js:112-112
+  - src/lib/expandApplyAtRules.js:114-114
+  - src/lib/expandApplyAtRules.js:116-120
+  - src/lib/expandApplyAtRules.js:122-123
+  - src/lib/expandApplyAtRules.js:125-125
+  - src/lib/expandApplyAtRules.js:127-130
+  - src/lib/expandApplyAtRules.js:132-136
+  - src/lib/expandApplyAtRules.js:138-140
+  - src/lib/expandApplyAtRules.js:142-144
+  - src/lib/expandApplyAtRules.js:146-148
+  - src/lib/expandApplyAtRules.js:150-153
+  - src/lib/expandApplyAtRules.js:155-157
+  - src/lib/expandApplyAtRules.js:159-166
+  - src/lib/expandApplyAtRules.js:168-170
+  - src/lib/expandApplyAtRules.js:172-172
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

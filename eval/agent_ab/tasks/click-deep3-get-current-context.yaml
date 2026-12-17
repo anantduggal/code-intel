@@ -1,0 +1,87 @@
+id: click-deep3-get-current-context
+repo: click
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `get_current_context` (defined in `src/click/globals.py`) changed, which functions and methods
+  in the non-test code (not tests or examples) could be affected through calls, up to three levels: the ones that call it
+  directly, the ones that call one of those direct callers, and the ones that call one of those second-level callers? Count
+  only explicit calls in the source code (a call that resolves to that function or method, including through `self.`). Do
+  not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 27
+truth:
+  items:
+  - src/click/_termui_impl.py:ProgressBar.render_progress
+  - src/click/core.py:BaseCommand.main
+  - src/click/core.py:Command.parse_args
+  - src/click/core.py:Command.invoke
+  - src/click/core.py:MultiCommand.parse_args
+  - src/click/decorators.py:pass_context
+  - src/click/decorators.py:pass_obj
+  - src/click/decorators.py:make_pass_decorator
+  - src/click/decorators.py:pass_meta_key
+  - src/click/decorators.py:version_option
+  - src/click/decorators.py:HelpOption.show_help
+  - src/click/exceptions.py:ClickException.__init__
+  - src/click/exceptions.py:ClickException.show
+  - src/click/exceptions.py:UsageError.__init__
+  - src/click/exceptions.py:UsageError.show
+  - src/click/exceptions.py:FileError.__init__
+  - src/click/globals.py:resolve_color_default
+  - src/click/shell_completion.py:shell_complete
+  - src/click/shell_completion.py:BashComplete._check_version
+  - src/click/termui.py:prompt
+  - src/click/termui.py:confirm
+  - src/click/termui.py:echo_via_pager
+  - src/click/termui.py:progressbar
+  - src/click/termui.py:clear
+  - src/click/termui.py:secho
+  - src/click/termui.py:pause
+  - src/click/utils.py:echo
+  source: oracle
+  method: 'scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth, made by: PATH=$TOOLS/py312-empty/bin:$PATH
+    node $TOOLS/scip-python/node_modules/@sourcegraph/scip-python/index.js index --cwd $SRC/click --project-name click --project-version
+    8.1.8 --environment $TOOLS/scip-python-env-empty.json --output $INDEXES/click-8.1.8.scip --show-progress-rate-limit
+    60 (scip-python 0.6.8, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab
+    lane) that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then
+    installs the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the
+    registry sha512 integrity; Node v24.20.0; python3 is an empty venv of CPython 3.12.14 and the environment file is [],
+    so no third-party package is resolved; the repo''s own pyproject.toml settings apply: its [tool.pyright] includes only
+    src/click and tests/typing and sets pythonVersion 3.8; index sha256 ae4bf9ae94141d0933e068f80cd250d4306d597ae40c5582cc2d1de2b95d4655);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/click-8.1.8.scip --repo $SRC/click (placeholders:
+    $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the non-test code:
+    5 direct, 4 at level 2, 18 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/click/_termui_impl.py:238 echo(self.label, file=self.file, color=self.color) (ProgressBar.render_progress -> echo)
+  - src/click/core.py:1094 echo(file=sys.stderr) (BaseCommand.main -> echo)
+  - src/click/core.py:1410 echo(ctx.get_help(), color=ctx.color) (Command.parse_args -> echo)
+  - src/click/core.py:1440 echo(style(message, fg="red"), err=True) (Command.invoke -> echo)
+  - src/click/core.py:1650 echo(ctx.get_help(), color=ctx.color) (MultiCommand.parse_args -> echo)
+  - src/click/decorators.py:33 return f(get_current_context(), *args, **kwargs) (pass_context -> get_current_context)
+  - src/click/decorators.py:45 return f(get_current_context().obj, *args, **kwargs) (pass_obj -> get_current_context)
+  - src/click/decorators.py:77 ctx = get_current_context() (make_pass_decorator -> get_current_context)
+  - src/click/decorators.py:116 ctx = get_current_context() (pass_meta_key -> get_current_context)
+  - src/click/decorators.py:508 echo( (version_option -> echo)
+  - src/click/decorators.py:550 echo(ctx.get_help(), color=ctx.color) (HelpOption.show_help -> echo)
+  - 'src/click/exceptions.py:35 self.show_color: t.Optional[bool] = resolve_color_default() (ClickException.__init__ ->
+    resolve_color_default)'
+  - src/click/exceptions.py:48 echo( (ClickException.show -> echo)
+  - src/click/exceptions.py:67 super().__init__(message) (UsageError.__init__ -> ClickException.__init__)
+  - src/click/exceptions.py:86 echo(f"{self.ctx.get_usage()}\n{hint}", file=file, color=color) (UsageError.show -> echo)
+  - src/click/exceptions.py:272 super().__init__(hint) (FileError.__init__ -> ClickException.__init__)
+  - src/click/globals.py:62 ctx = get_current_context(silent=True) (resolve_color_default -> get_current_context)
+  - src/click/shell_completion.py:45 echo(comp.source()) (shell_complete -> echo)
+  - src/click/shell_completion.py:324 echo( (BashComplete._check_version -> echo)
+  - src/click/termui.py:137 echo(text.rstrip(" "), nl=False, err=err) (prompt -> echo)
+  - src/click/termui.py:230 echo(prompt.rstrip(" "), nl=False, err=err) (confirm -> echo)
+  - src/click/termui.py:266 color = resolve_color_default(color) (echo_via_pager -> resolve_color_default)
+  - src/click/termui.py:415 color = resolve_color_default(color) (progressbar -> resolve_color_default)
+  - src/click/termui.py:446 echo("\033[2J\033[1;1H", nl=False) (clear -> echo)
+  - src/click/termui.py:634 return echo(message, file=file, nl=nl, err=err, color=color) (secho -> echo)
+  - src/click/termui.py:777 echo(info, nl=False, err=err) (pause -> echo)
+  - src/click/utils.py:308 color = resolve_color_default(color) (echo -> resolve_color_default)

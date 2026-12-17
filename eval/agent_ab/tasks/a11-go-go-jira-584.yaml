@@ -1,0 +1,84 @@
+id: a11-go-go-jira-584
+repo: go-jira-2671c36
+class: localization
+tier: a11
+split: dev
+language: go
+strata:
+- H2
+- H3
+source: rebench-v2 andygrunwald__go-jira-584
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Review service "Component" in the Cloud Jira client
+  In #473 we split the single Jira client into two: OnPremise and Cloud.
+  We did this by copying the same code into two folders. The reason: The two software products have different APIs.
+  In v1 of this client, we had a bad/dirty mix of OnPremise and Cloud API endpoints.
+
+  ## Goal of this task
+
+  Review service "Component" in the Cloud Jira client and
+
+  1. delete all API endpoints related to the OnPremise Jira version
+  2. update the documentation to match the latest API links
+
+  ## Notes
+
+  This might reduce the functionality of the client, but this lead to a more stable client.
+
+  Missing API endpoints will be documented that we have a clear overview.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - cloud/component.go:ComponentService.Create
+  - cloud/component.go:CreateComponentOptions
+  files:
+  - cloud/component.go
+  hunks:
+  - path: cloud/component.go
+    start: 9
+    end: 10
+  - path: cloud/component.go
+    start: 13
+    end: 18
+  - path: cloud/component.go
+    start: 20
+    end: 22
+  - path: cloud/component.go
+    start: 25
+    end: 25
+  - path: cloud/component.go
+    start: 27
+    end: 30
+  - path: cloud/component.go
+    start: 38
+    end: 38
+  - path: cloud/component.go
+    start: 64
+    end: 64
+  added_files:
+  - cloud/examples/component_create/main.go
+  - cloud/examples/component_get/main.go
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-go==0.25.0, from the gold patch''s base-side hunks:'
+  - cloud/component.go:9-10
+  - cloud/component.go:13-18
+  - cloud/component.go:20-22
+  - cloud/component.go:25-25
+  - cloud/component.go:27-30
+  - cloud/component.go:38-38
+  - cloud/component.go:64-64
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

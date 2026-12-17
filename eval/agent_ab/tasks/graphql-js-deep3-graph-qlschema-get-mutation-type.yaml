@@ -1,0 +1,74 @@
+id: graphql-js-deep3-graph-qlschema-get-mutation-type
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `GraphQLSchema.getMutationType` (defined in `src/type/schema.ts`) changed, which functions
+  and methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to
+  three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one
+  of those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript
+  checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 20
+truth:
+  items:
+  - src/execution/execute.ts:execute
+  - src/execution/execute.ts:executeOperation
+  - src/graphql.ts:graphqlImpl
+  - src/type/schema.ts:GraphQLSchema.getRootType
+  - src/type/schema.ts:GraphQLSchema.toConfig
+  - src/type/validate.ts:validateSchema
+  - src/type/validate.ts:assertValidSchema
+  - src/type/validate.ts:validateRootTypes
+  - src/utilities/TypeInfo.ts:TypeInfo.enter
+  - src/utilities/TypeInfo.ts:visitWithTypeInfo
+  - src/utilities/extendSchema.ts:extendSchema
+  - src/utilities/getOperationRootType.ts:getOperationRootType
+  - src/utilities/lexicographicSortSchema.ts:lexicographicSortSchema
+  - src/utilities/printSchema.ts:printSchema
+  - src/utilities/printSchema.ts:printIntrospectionSchema
+  - src/utilities/printSchema.ts:printFilteredSchema
+  - src/utilities/printSchema.ts:printSchemaDefinition
+  - src/utilities/printSchema.ts:isSchemaOfCommonNames
+  - src/validation/rules/LoneSchemaDefinitionRule.ts:LoneSchemaDefinitionRule
+  - src/validation/rules/UniqueOperationTypesRule.ts:UniqueOperationTypesRule
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 8 direct, 6 at level 2, 6 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/execution/execute.ts:388 const result = executeOperation(exeContext, operation, rootValue); (execute -> executeOperation)
+  - src/execution/execute.ts:606 const rootType = exeContext.schema.getRootType(operation.operation); (executeOperation
+    -> GraphQLSchema.getRootType)
+  - src/graphql.ts:229 const schemaValidationErrors = validateSchema(schema); (graphqlImpl -> validateSchema)
+  - src/type/schema.ts:548 return this.getMutationType(); (GraphQLSchema.getRootType -> GraphQLSchema.getMutationType)
+  - 'src/type/schema.ts:835 mutation: this.getMutationType(), (GraphQLSchema.toConfig -> GraphQLSchema.getMutationType)'
+  - src/type/validate.ts:83 validateRootTypes(context); (validateSchema -> validateRootTypes)
+  - src/type/validate.ts:113 const errors = validateSchema(schema); (assertValidSchema -> validateSchema)
+  - src/type/validate.ts:158 const mutationType = schema.getMutationType(); (validateRootTypes -> GraphQLSchema.getMutationType)
+  - src/utilities/TypeInfo.ts:559 const rootType = schema.getRootType(node.operation); (TypeInfo.enter -> GraphQLSchema.getRootType)
+  - src/utilities/TypeInfo.ts:786 typeInfo.enter(node); (visitWithTypeInfo -> TypeInfo.enter)
+  - src/utilities/extendSchema.ts:183 const schemaConfig = schema.toConfig(); (extendSchema -> GraphQLSchema.toConfig)
+  - src/utilities/getOperationRootType.ts:52 const mutationType = schema.getMutationType(); (getOperationRootType -> GraphQLSchema.getMutationType)
+  - src/utilities/lexicographicSortSchema.ts:82 const schemaConfig = schema.toConfig(); (lexicographicSortSchema -> GraphQLSchema.toConfig)
+  - src/utilities/printSchema.ts:61 return printFilteredSchema( (printSchema -> printFilteredSchema)
+  - src/utilities/printSchema.ts:90 return printFilteredSchema(schema, isSpecifiedDirective, isIntrospectionType); (printIntrospectionSchema
+    -> printFilteredSchema)
+  - src/utilities/printSchema.ts:106 printSchemaDefinition(schema), (printFilteredSchema -> printSchemaDefinition)
+  - src/utilities/printSchema.ts:126 const mutationType = schema.getMutationType(); (printSchemaDefinition -> GraphQLSchema.getMutationType)
+  - src/utilities/printSchema.ts:162 const mutationType = schema.getMutationType(); (isSchemaOfCommonNames -> GraphQLSchema.getMutationType)
+  - src/validation/rules/LoneSchemaDefinitionRule.ts:41 oldSchema?.getMutationType() ?? (LoneSchemaDefinitionRule -> GraphQLSchema.getMutationType)
+  - 'src/validation/rules/UniqueOperationTypesRule.ts:46 mutation: schema.getMutationType(), (UniqueOperationTypesRule ->
+    GraphQLSchema.getMutationType)'

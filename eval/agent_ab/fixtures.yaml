@@ -19,3 +19,464 @@ django:
   sha: 2d4add11fd57b05f7ea48e8b3e89e743c9871aa3
   tag: "5.1.4"
   describe: "django/django 5.1.4, the Python web framework"
+# SWE-bench Lite localization tasks (swe_loc.py): one fixture per base commit.
+django-19fc637:
+  url: https://github.com/django/django
+  sha: 19fc6376ce67d01ca37a91ef2f55ef769f50513a
+  tag: 19fc637
+  dir: django
+  describe: django/django at commit 19fc637 (2019-04), the Python web framework
+django-3346b78:
+  url: https://github.com/django/django
+  sha: 3346b78a8a872286a245d1e77ef4718fc5e6be1a
+  tag: 3346b78
+  dir: django
+  describe: django/django at commit 3346b78 (2019-09), the Python web framework
+django-8463390:
+  url: https://github.com/django/django
+  sha: 84633905273fc916e3d17883810d9969c03f73c2
+  tag: '8463390'
+  dir: django
+  describe: django/django at commit 8463390 (2019-10), the Python web framework
+django-895f28f:
+  url: https://github.com/django/django
+  sha: 895f28f9cbed817c00ab68770433170d83132d90
+  tag: 895f28f
+  dir: django
+  describe: django/django at commit 895f28f (2020-03), the Python web framework
+django-3bc4240:
+  url: https://github.com/django/django
+  sha: 3bc4240d979812bd11365ede04c028ea13fdc8c6
+  tag: 3bc4240
+  dir: django
+  describe: django/django at commit 3bc4240 (2020-05), the Python web framework
+django-7af8f41:
+  url: https://github.com/django/django
+  sha: 7af8f4127397279d19ef7c7899e93018274e2f9b
+  tag: 7af8f41
+  dir: django
+  describe: django/django at commit 7af8f41 (2020-07), the Python web framework
+django-b2b0711:
+  url: https://github.com/django/django
+  sha: b2b0711b555fa292751763c2df4fe577c396f265
+  tag: b2b0711
+  dir: django
+  describe: django/django at commit b2b0711 (2020-08), the Python web framework
+django-755dbf3:
+  url: https://github.com/django/django
+  sha: 755dbf39fcdc491fe9b588358303e259c7750be4
+  tag: 755dbf3
+  dir: django
+  describe: django/django at commit 755dbf3 (2020-10), the Python web framework
+django-3f140dd:
+  url: https://github.com/django/django
+  sha: 3f140dde51c0fe6c350acb7727bbe489a99f0632
+  tag: 3f140dd
+  dir: django
+  describe: django/django at commit 3f140dd (2020-12), the Python web framework
+django-0c42cdf:
+  url: https://github.com/django/django
+  sha: 0c42cdf0d2422f4c080e93594d5d15381d6e955e
+  tag: 0c42cdf
+  dir: django
+  describe: django/django at commit 0c42cdf (2021-01), the Python web framework
+django-f39634f:
+  url: https://github.com/django/django
+  sha: f39634ff229887bf7790c069d0c411b38494ca38
+  tag: f39634f
+  dir: django
+  describe: django/django at commit f39634f (2021-02), the Python web framework
+django-7f33c1e:
+  url: https://github.com/django/django
+  sha: 7f33c1e22dbc34a7afae7967783725b10f1f13b1
+  tag: 7f33c1e
+  dir: django
+  describe: django/django at commit 7f33c1e (2021-07), the Python web framework
+django-6a970a8:
+  url: https://github.com/django/django
+  sha: 6a970a8b4600eb91be25f38caed0a52269d6303d
+  tag: 6a970a8
+  dir: django
+  describe: django/django at commit 6a970a8 (2021-07), the Python web framework
+django-4fe3774:
+  url: https://github.com/django/django
+  sha: 4fe3774c729f3fd5105b3001fe69a70bdca95ac3
+  tag: 4fe3774
+  dir: django
+  describe: django/django at commit 4fe3774 (2021-08), the Python web framework
+django-b64db05:
+  url: https://github.com/django/django
+  sha: b64db05b9cedd96905d637a2d824cbbf428e40e7
+  tag: b64db05
+  dir: django
+  describe: django/django at commit b64db05 (2021-08), the Python web framework
+django-7c4f396:
+  url: https://github.com/django/django
+  sha: 7c4f3965098baad2396e24501e09237425a7bd6f
+  tag: 7c4f396
+  dir: django
+  describe: django/django at commit 7c4f396 (2022-01), the Python web framework
+django-8d160f1:
+  url: https://github.com/django/django
+  sha: 8d160f154f0240a423e83ffe0690e472f837373c
+  tag: 8d160f1
+  dir: django
+  describe: django/django at commit 8d160f1 (2022-06), the Python web framework
+django-191f6a9:
+  url: https://github.com/django/django
+  sha: 191f6a9a4586b5e5f79f4f42f190e7ad4bbacc84
+  tag: 191f6a9
+  dir: django
+  describe: django/django at commit 191f6a9 (2023-04), the Python web framework
+django-c61219a:
+  url: https://github.com/django/django
+  sha: c61219a7ae051d2baab53f041e00592011fc550c
+  tag: c61219a
+  dir: django
+  describe: django/django at commit c61219a (2023-05), the Python web framework
+django-b7a17b0:
+  url: https://github.com/django/django
+  sha: b7a17b0ea0a2061bae752a3a2292007d41825814
+  tag: b7a17b0
+  dir: django
+  describe: django/django at commit b7a17b0 (2023-07), the Python web framework
+chi:
+  url: https://github.com/go-chi/chi
+  sha: 3a33ba578e0dd93444e0ff386cc26e665d92e31e
+  tag: 3a33ba5
+  describe: go-chi/chi v5.5.0, a Go HTTP router
+cobra:
+  url: https://github.com/spf13/cobra
+  sha: 88b30ab89da2d0d0abb153818746c5a2d30eccec
+  tag: 88b30ab
+  describe: spf13/cobra v1.10.2, a Go library for command-line applications
+ripgrep:
+  url: https://github.com/BurntSushi/ripgrep
+  sha: e89fff89ac9af12e8d4ce9d5fd07beb408ca730f
+  tag: e89fff8
+  describe: BurntSushi/ripgrep 15.2.0, a line-oriented search tool written in Rust
+mini-redis:
+  url: https://github.com/tokio-rs/mini-redis
+  sha: 3d93b42bc363220f85af4fc9e1bebd35b588a4a3
+  tag: 3d93b42
+  describe: tokio-rs/mini-redis, a small Redis client and server written in Rust
+gson:
+  url: https://github.com/google/gson
+  sha: 686fad782d969d8f15c7581a5435a208b810caa7
+  tag: 686fad7
+  describe: google/gson gson-parent-2.13.2, a Java library that converts Java objects to and from JSON (main sources, gson/src/main/java)
+commons-lang:
+  url: https://github.com/apache/commons-lang
+  sha: 598dfc163b8b410fb3bb8794521206ec8dcec82a
+  tag: 598dfc1
+  describe: apache/commons-lang rel/commons-lang-3.20.0, Java utility classes for the java.lang API (main sources, src/main/java)
+# BEAT_SOTA A11 localization tasks (a11_tasks.py, a11_r6dev_50.txt): one fixture per base commit.
+monai-e6258c9:
+  url: https://github.com/Project-MONAI/MONAI
+  sha: e6258c9f841a72fd78936378036da220b46be698
+  tag: e6258c9
+  dir: MONAI
+  describe: Project-MONAI/MONAI at commit e6258c9 (2021-05), a Python project
+fescar-47d4009:
+  url: https://github.com/alibaba/fescar
+  sha: 47d40095cd41d7c4258eccf604f04ea59d3a34d1
+  tag: 47d4009
+  dir: fescar
+  describe: alibaba/fescar at commit 47d4009 (2019-02), a Java project
+go-jira-2671c36:
+  url: https://github.com/andygrunwald/go-jira
+  sha: 2671c36f32cfa9fd7b973c581f309ac0be09e8d9
+  tag: 2671c36
+  dir: go-jira
+  describe: andygrunwald/go-jira at commit 2671c36 (2022-10), a Go project
+incubator-shardingsphere-b68153a:
+  url: https://github.com/apache/incubator-shardingsphere
+  sha: b68153a9457f056b3eb7d9685e74b1f251ea8211
+  tag: b68153a
+  dir: incubator-shardingsphere
+  describe: apache/incubator-shardingsphere at commit b68153a (2020-02), a Java project
+jena-d131057:
+  url: https://github.com/apache/jena
+  sha: d131057bfdfd2f215fa16ba9554dd04e73fa9165
+  tag: d131057
+  dir: jena
+  describe: apache/jena at commit d131057 (2024-12), a Java project
+asciidoctor-maven-plugin-9a528ac:
+  url: https://github.com/asciidoctor/asciidoctor-maven-plugin
+  sha: 9a528ac187f93e6888f15f1f8d5fdf01f9d4ed76
+  tag: 9a528ac
+  dir: asciidoctor-maven-plugin
+  describe: asciidoctor/asciidoctor-maven-plugin at commit 9a528ac (2024-10), a Java project
+cargo-generate-ef3a8bd:
+  url: https://github.com/ashleygwilliams/cargo-generate
+  sha: ef3a8bddf455376a9128a5a14f479f81f0d4c80c
+  tag: ef3a8bd
+  dir: cargo-generate
+  describe: ashleygwilliams/cargo-generate at commit ef3a8bd (2020-09), a Rust project
+avaje-inject-4102421:
+  url: https://github.com/avaje/avaje-inject
+  sha: 4102421352912f4625b3860fdd63ba3485db738e
+  tag: '4102421'
+  dir: avaje-inject
+  describe: avaje/avaje-inject at commit 4102421 (2024-07), a Java project
+configure-aws-credentials-b3a87c1:
+  url: https://github.com/aws-actions/configure-aws-credentials
+  sha: b3a87c111431ee55ce3eedf10cacef3aa51bcafc
+  tag: b3a87c1
+  dir: configure-aws-credentials
+  describe: aws-actions/configure-aws-credentials at commit b3a87c1 (2020-07), a TypeScript project
+aws-embedded-metrics-node-eb29054:
+  url: https://github.com/awslabs/aws-embedded-metrics-node
+  sha: eb2905424023ce02f7cd016250e6a494d1e02b94
+  tag: eb29054
+  dir: aws-embedded-metrics-node
+  describe: awslabs/aws-embedded-metrics-node at commit eb29054 (2020-02), a TypeScript project
+kafka-operator-3af3431:
+  url: https://github.com/banzaicloud/kafka-operator
+  sha: 3af3431afbe0377986de43a67eec543b34666793
+  tag: 3af3431
+  dir: kafka-operator
+  describe: banzaicloud/kafka-operator at commit 3af3431 (2021-06), a Go project
+arrayvec-04a3559:
+  url: https://github.com/bluss/arrayvec
+  sha: 04a3559eea31a03f5f2a0061771b4d1ce3d92da9
+  tag: 04a3559
+  dir: arrayvec
+  describe: bluss/arrayvec at commit 04a3559 (2020-05), a Rust project
+cargo-generate-9bdf3ab:
+  url: https://github.com/cargo-generate/cargo-generate
+  sha: 9bdf3ab592e2431309929ff57d7a525a4182a8cf
+  tag: 9bdf3ab
+  dir: cargo-generate
+  describe: cargo-generate/cargo-generate at commit 9bdf3ab (2022-07), a Rust project
+conan-f1b9c37:
+  url: https://github.com/conan-io/conan
+  sha: f1b9c37a65f5b3742eaebc0f3a1e22fe94b194fd
+  tag: f1b9c37
+  dir: conan
+  describe: conan-io/conan at commit f1b9c37 (2023-06), a Python project
+crossbeam-ce31c18:
+  url: https://github.com/crossbeam-rs/crossbeam
+  sha: ce31c18607c44d3d07fc3618f981e858b35e3828
+  tag: ce31c18
+  dir: crossbeam
+  describe: crossbeam-rs/crossbeam at commit ce31c18 (2023-06), a Rust project
+crossplane-0ca7bac:
+  url: https://github.com/crossplane/crossplane
+  sha: 0ca7bac77f761a5a6895d67a16cc0bfa3e7cce2f
+  tag: 0ca7bac
+  dir: crossplane
+  describe: crossplane/crossplane at commit 0ca7bac (2025-07), a Go project
+dask-9fc5777:
+  url: https://github.com/dask/dask
+  sha: 9fc5777f3d83f1084360adf982da301ed4afe13b
+  tag: 9fc5777
+  dir: dask
+  describe: dask/dask at commit 9fc5777 (2021-09), a Python project
+fastexcel-b3ea092:
+  url: https://github.com/dhatim/fastexcel
+  sha: b3ea092db358b0fe7517006f1f65dc3aae6f2cd9
+  tag: b3ea092
+  dir: fastexcel
+  describe: dhatim/fastexcel at commit b3ea092 (2022-12), a Java project
+endo-f4ab4da:
+  url: https://github.com/endojs/endo
+  sha: f4ab4da6dff8b84f654ef094e21f5ac59bd46362
+  tag: f4ab4da
+  dir: endo
+  describe: endojs/endo at commit f4ab4da (2024-07), a JavaScript project
+hydra-600974f:
+  url: https://github.com/facebookresearch/hydra
+  sha: 600974f32f096474495d39ed376bbb3a99ddf99a
+  tag: 600974f
+  dir: hydra
+  describe: facebookresearch/hydra at commit 600974f (2020-08), a Python project
+mongoose-tsgen-b1d9eb5:
+  url: https://github.com/francescov1/mongoose-tsgen
+  sha: b1d9eb5f9958f90c18a81607780660d8caface5a
+  tag: b1d9eb5
+  dir: mongoose-tsgen
+  describe: francescov1/mongoose-tsgen at commit b1d9eb5 (2022-02), a TypeScript project
+moto-ca24f65:
+  url: https://github.com/getmoto/moto
+  sha: ca24f65f2ff415a7eb7eddcea3bd8173e5d5f920
+  tag: ca24f65
+  dir: moto
+  describe: getmoto/moto at commit ca24f65 (2024-04), a Python project
+hibernate-reactive-29d84cd:
+  url: https://github.com/hibernate/hibernate-reactive
+  sha: 29d84cdaeddfca3b3ea007d0baf2d8550156f53f
+  tag: 29d84cd
+  dir: hibernate-reactive
+  describe: hibernate/hibernate-reactive at commit 29d84cd (2025-04), a Java project
+dvc-6f60388:
+  url: https://github.com/iterative/dvc
+  sha: 6f6038888feaf7ad26c8eb6d114659287ea198ff
+  tag: 6f60388
+  dir: dvc
+  describe: iterative/dvc at commit 6f60388 (2024-03), a Python project
+jbake-ac58d7e:
+  url: https://github.com/jbake-org/jbake
+  sha: ac58d7e9fc19016bff5d8f55613a1cbcb33ab4d8
+  tag: ac58d7e
+  dir: jbake
+  describe: jbake-org/jbake at commit ac58d7e (2022-03), a Java project
+cloud-provider-aws-43b808d:
+  url: https://github.com/kubernetes/cloud-provider-aws
+  sha: 43b808d09e5c2eb9eb066486122d2058fef7a6da
+  tag: 43b808d
+  dir: cloud-provider-aws
+  describe: kubernetes/cloud-provider-aws at commit 43b808d (2023-10), a Go project
+bytemuck-005ee32:
+  url: https://github.com/Lokathor/bytemuck
+  sha: 005ee3254fdfa63d67d024cfc598319331dab0cb
+  tag: 005ee32
+  dir: bytemuck
+  describe: Lokathor/bytemuck at commit 005ee32 (2024-07), a Rust project
+arche-fd49398:
+  url: https://github.com/mlange-42/arche
+  sha: fd49398cbf51a6aa1bd6087c163eb2143d7b79ed
+  tag: fd49398
+  dir: arche
+  describe: mlange-42/arche at commit fd49398 (2023-02), a Go project
+modin-c48bb30:
+  url: https://github.com/modin-project/modin
+  sha: c48bb30480f139f08d720171c6107dc74183edb6
+  tag: c48bb30
+  dir: modin
+  describe: modin-project/modin at commit c48bb30 (2024-04), a Python project
+ueli-93234a8:
+  url: https://github.com/oliverschwendener/ueli
+  sha: 93234a8d17ddf2cbf87cfee92d909a4a74e1241a
+  tag: 93234a8
+  dir: ueli
+  describe: oliverschwendener/ueli at commit 93234a8 (2024-10), a TypeScript project
+openmls-95664e4:
+  url: https://github.com/openmls/openmls
+  sha: 95664e491e4a14be66b2d3858438d40b758d5540
+  tag: 95664e4
+  dir: openmls
+  describe: openmls/openmls at commit 95664e4 (2024-02), a Rust project
+umoci-2fba7f8:
+  url: https://github.com/openSUSE/umoci
+  sha: 2fba7f866648def2d9add33e48659952fc6b412e
+  tag: 2fba7f8
+  dir: umoci
+  describe: openSUSE/umoci at commit 2fba7f8 (2018-12), a Go project
+pandas-bf1d008:
+  url: https://github.com/pandas-dev/pandas
+  sha: bf1d0082a3240845f76e697872634c80c8ca6a92
+  tag: bf1d008
+  dir: pandas
+  describe: pandas-dev/pandas at commit bf1d008 (2023-01), a Python project
+parquet-go-1d8828d:
+  url: https://github.com/parquet-go/parquet-go
+  sha: 1d8828d57b6261a61ddb8cc7be0553e7cf6fb592
+  tag: 1d8828d
+  dir: parquet-go
+  describe: parquet-go/parquet-go at commit 1d8828d (2024-12), a Go project
+interceptor-71346d6:
+  url: https://github.com/pion/interceptor
+  sha: 71346d6e09a8db53c45bc50b1b1e7e8eb93d1dfb
+  tag: 71346d6
+  dir: interceptor
+  describe: pion/interceptor at commit 71346d6 (2023-04), a Go project
+polarity-3dbc108:
+  url: https://github.com/polarity-lang/polarity
+  sha: 3dbc1083b683482efff629e728c04f82c820e089
+  tag: 3dbc108
+  dir: polarity
+  describe: polarity-lang/polarity at commit 3dbc108 (2024-12), a Rust project
+mypy-c6e8a0b:
+  url: https://github.com/python/mypy
+  sha: c6e8a0b74c32b99a863153dae55c3ba403a148b5
+  tag: c6e8a0b
+  dir: mypy
+  describe: python/mypy at commit c6e8a0b (2021-09), a Python project
+kots-740ddfe:
+  url: https://github.com/replicatedhq/kots
+  sha: 740ddfe6ed97210690978a97ea7ccbf993435813
+  tag: 740ddfe
+  dir: kots
+  describe: replicatedhq/kots at commit 740ddfe (2020-09), a Go project
+scoreboard-3be009b:
+  url: https://github.com/rollerderby/scoreboard
+  sha: 3be009bd5aebff7e7903f4e3244da2ef3ba655e2
+  tag: 3be009b
+  dir: scoreboard
+  describe: rollerderby/scoreboard at commit 3be009b (2023-05), a Java project
+ron-d77cc5b:
+  url: https://github.com/ron-rs/ron
+  sha: d77cc5b89d92740a30a2c4efea0946491fdfa232
+  tag: d77cc5b
+  dir: ron
+  describe: ron-rs/ron at commit d77cc5b (2018-01), a Rust project
+rust-bitcoin-58bb2b1:
+  url: https://github.com/rust-bitcoin/rust-bitcoin
+  sha: 58bb2b1200f76019fc647fbf4087b489fea89fa4
+  tag: 58bb2b1
+  dir: rust-bitcoin
+  describe: rust-bitcoin/rust-bitcoin at commit 58bb2b1 (2025-02), a Rust project
+normalize-url-6ea4038:
+  url: https://github.com/sindresorhus/normalize-url
+  sha: 6ea4038783d298d499583db07a820e5ca8ff2721
+  tag: 6ea4038
+  dir: normalize-url
+  describe: sindresorhus/normalize-url at commit 6ea4038 (2021-11), a JavaScript project
+stardog-js-9fc818a:
+  url: https://github.com/stardog-union/stardog.js
+  sha: 9fc818aa38cb8863c3064f90b6b121890a923de2
+  tag: 9fc818a
+  dir: stardog.js
+  describe: stardog-union/stardog.js at commit 9fc818a (2018-03), a JavaScript project
+openapi-go-b0eb17d:
+  url: https://github.com/swaggest/openapi-go
+  sha: b0eb17d3a61426446416b3c517b138ed0ddf1d67
+  tag: b0eb17d
+  dir: openapi-go
+  describe: swaggest/openapi-go at commit b0eb17d (2022-11), a Go project
+tailwindcss-jit-a718c06:
+  url: https://github.com/tailwindlabs/tailwindcss-jit
+  sha: a718c0631ec3455de158a994457bf80d31d92631
+  tag: a718c06
+  dir: tailwindcss-jit
+  describe: tailwindlabs/tailwindcss-jit at commit a718c06 (2021-03), a JavaScript project
+hubble-contracts-0e4c749:
+  url: https://github.com/thehubbleproject/hubble-contracts
+  sha: 0e4c7490c2e5dc95e4f39458d4e4667f05bca6a9
+  tag: 0e4c749
+  dir: hubble-contracts
+  describe: thehubbleproject/hubble-contracts at commit 0e4c749 (2020-12), a TypeScript project
+trino-016a722:
+  url: https://github.com/trinodb/trino
+  sha: 016a722127e2c44d22a3aa9b35d56f5714317a90
+  tag: 016a722
+  dir: trino
+  describe: trinodb/trino at commit 016a722 (2019-08), a Java project
+hayagriva-ebfc510:
+  url: https://github.com/typst/hayagriva
+  sha: ebfc510552a1ce31fa612aff5287f33ee16daa74
+  tag: ebfc510
+  dir: hayagriva
+  describe: typst/hayagriva at commit ebfc510 (2025-02), a Rust project
+vue-loader-72aa554:
+  url: https://github.com/vuejs/vue-loader
+  sha: 72aa5546b309446907eb93ce029165e7b89d58b5
+  tag: 72aa554
+  dir: vue-loader
+  describe: vuejs/vue-loader at commit 72aa554 (2017-02), a TypeScript project
+graphql-js:
+  url: https://github.com/graphql/graphql-js
+  sha: 2b4f68feaed36fd3b221764a467c6fa78a0c9797
+  tag: 2b4f68f
+  describe: graphql/graphql-js v16.15.0, the JavaScript reference implementation of GraphQL, written in TypeScript
+chrono:
+  url: https://github.com/wanasit/chrono
+  sha: d4fe7e39015c818b271d74789fb96f74777421d0
+  tag: d4fe7e3
+  describe: wanasit/chrono v2.10.3, a natural-language date parser written in TypeScript
+fd:
+  url: https://github.com/sharkdp/fd
+  sha: b19136871310b01500b4f09eadd7387b8476be47
+  tag: b191368
+  describe: sharkdp/fd v10.2.0, a file finder written in Rust

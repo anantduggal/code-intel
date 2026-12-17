@@ -1,0 +1,44 @@
+id: mini-redis-impact2-parse-next-string
+repo: mini-redis
+class: impact
+tier: generated
+split: dev
+split_note: moved from held-out 2026-12-16 before any held-out run; the Rust graph was tuned on this repo against this oracle (ci-lang-native)
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Parse.next_string` (defined in `src/parse.rs`) changed, which functions and methods in the
+  library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls, up to
+  two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls
+  in the source code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn` value counts as a
+  call of the trait''s method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/cmd/get.rs:Get.parse_frames
+  - src/cmd/mod.rs:Command.from_frame
+  - src/cmd/publish.rs:Publish.parse_frames
+  - src/cmd/set.rs:Set.parse_frames
+  - src/cmd/subscribe.rs:Subscribe.parse_frames
+  - src/cmd/subscribe.rs:handle_command
+  - src/cmd/subscribe.rs:Unsubscribe.parse_frames
+  - src/server.rs:Handler.run
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/mini-redis && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip .
+    --output ../../oracle-out/mini-redis.full.scip > ../../oracle-out/mini-redis.full.log 2>&1 (lang-native STATUS.md READY-TO-RUN,
+    run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/mini-redis.full.scip --repo $SRC/mini-redis) (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES
+    the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code: 6 direct,
+    2 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/cmd/get.rs:54 let key = parse.next_string()?; (Get.parse_frames -> Parse.next_string)
+  - src/cmd/mod.rs:55 let command_name = parse.next_string()?.to_lowercase(); (Command.from_frame -> Parse.next_string)
+  - src/cmd/publish.rs:55 let channel = parse.next_string()?; (Publish.parse_frames -> Parse.next_string)
+  - src/cmd/set.rs:84 let key = parse.next_string()?; (Set.parse_frames -> Parse.next_string)
+  - src/cmd/subscribe.rs:70 let mut channels = vec![parse.next_string()?]; (Subscribe.parse_frames -> Parse.next_string)
+  - src/cmd/subscribe.rs:215 match Command::from_frame(frame)? { (handle_command -> Command.from_frame)
+  - src/cmd/subscribe.rs:319 match parse.next_string() { (Unsubscribe.parse_frames -> Parse.next_string)
+  - src/server.rs:344 let cmd = Command::from_frame(frame)?; (Handler.run -> Command.from_frame)

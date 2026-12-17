@@ -1,0 +1,109 @@
+[
+ {
+  "file": "_examples/demo/main.go",
+  "pkg": "main",
+  "skip": "dir_ignored_by_dot_dot_dot",
+  "defs": [
+   {
+    "recv": "",
+    "name": "main",
+    "line": 5,
+    "col": 1,
+    "end_line": 5,
+    "end_col": 27
+   }
+  ]
+ },
+ {
+  "file": "a.go",
+  "pkg": "mini",
+  "skip": "",
+  "defs": [
+   {
+    "recv": "",
+    "name": "New",
+    "line": 9,
+    "col": 1,
+    "end_line": 11,
+    "end_col": 2
+   },
+   {
+    "recv": "T",
+    "name": "Get",
+    "line": 13,
+    "col": 1,
+    "end_line": 16,
+    "end_col": 2
+   },
+   {
+    "recv": "T",
+    "name": "inc",
+    "line": 18,
+    "col": 1,
+    "end_line": 18,
+    "end_col": 43
+   },
+   {
+    "recv": "",
+    "name": "init",
+    "line": 20,
+    "col": 1,
+    "end_line": 23,
+    "end_col": 2
+   }
+  ]
+ },
+ {
+  "file": "a_test.go",
+  "pkg": "mini",
+  "skip": "",
+  "defs": [
+   {
+    "recv": "",
+    "name": "TestGet",
+    "line": 5,
+    "col": 1,
+    "end_line": 9,
+    "end_col": 2
+   }
+  ]
+ },
+ {
+  "file": "a_windows.go",
+  "pkg": "mini",
+  "skip": "build_constraints",
+  "defs": [
+   {
+    "recv": "",
+    "name": "onlyWindows",
+    "line": 3,
+    "col": 1,
+    "end_line": 3,
+    "end_col": 46
+   }
+  ]
+ },
+ {
+  "file": "sub/b.go",
+  "pkg": "sub",
+  "skip": "",
+  "defs": [
+   {
+    "recv": "",
+    "name": "Helper",
+    "line": 3,
+    "col": 1,
+    "end_line": 3,
+    "end_col": 40
+   },
+   {
+    "recv": "",
+    "name": "Map",
+    "line": 5,
+    "col": 1,
+    "end_line": 11,
+    "end_col": 2
+   }
+  ]
+ }
+]

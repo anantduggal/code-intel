@@ -1,0 +1,56 @@
+id: django-swe-13158
+repo: django-7af8f41
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-13158
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  QuerySet.none() on combined queries returns all results.
+  Description
+
+  I came across this issue on Stack Overflow. I'm not 100% sure it's a bug, but it does seem strange. With this code (excuse the bizarre example filtering):
+  class Publication(models.Model):
+      pass
+  class Article(models.Model):
+      publications = models.ManyToManyField(to=Publication, blank=True, null=True)
+  class ArticleForm(forms.ModelForm):
+      publications = forms.ModelMultipleChoiceField(
+          Publication.objects.filter(id__lt=2) | Publication.objects.filter(id__gt=5),
+          required=False,
+      )
+      class Meta:
+          model = Article
+          fields = ["publications"]
+  class ArticleAdmin(admin.ModelAdmin):
+      form = ArticleForm
+  This works well. However, changing the ModelMultipleChoiceField queryset to use union() breaks things.
+  publications = forms.ModelMultipleChoiceField(
+      Publication.objects.filter(id__lt=2).union(
+          Publication.objects.filter(id__gt=5)
+      ),
+      required=False,
+  )
+  The form correctly shows only the matching objects. However, if you submit this form while empty (i.e. you didn't select any publications), ALL objects matching the queryset will be added. Using the OR query, NO objects are added, as I'd expect.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/db/models/sql/query.py:Query.clone
+  - django/db/models/sql/query.py:Query.set_empty
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/db/models/sql/query.py:307 obj.annotation_select_mask = self.annotation_select_mask.copy() (Query.clone: the
+    line the gold patch inserts after)'
+  - 'django/db/models/sql/query.py:1779 self.where.add(NothingNode(), AND) (Query.set_empty: the line the gold patch inserts
+    after)'

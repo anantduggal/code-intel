@@ -20,7 +20,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run  # noqa: E402
-from score import extract_answer, score_items  # noqa: E402
+from score import extract_answer  # noqa: E402
 
 
 def main() -> int:
@@ -52,14 +52,10 @@ def main() -> int:
         parsed = run.parse_stream(raw.read_text().splitlines())
         final_text = parsed.pop("final_text")
         answer, how = extract_answer(final_text)
-        k = run.task_k(t)
-        sc = score_items(answer or [], t["truth"]["items"], files[repo], k)
-        head = sc["at_k"] if k else sc["lenient"]
         r.update(parsed)
+        r.pop("loc", None)
         r.update({"class": t["class"], "tier": t.get("tier", "hard"), "answer": answer, "answer_parse": how,
-                  "answer_ok": answer is not None, "metric": f"f1@{k}" if k else "set_f1", "f1": head["f1"],
-                  "precision": head["precision"], "recall": head["recall"], "f1_set": sc["lenient"]["f1"],
-                  "f1_strict": sc["strict"]["f1"], "score": sc,
+                  "answer_ok": answer is not None, **run.score_answer(t, answer, files[repo]),
                   "final_text_tail": final_text[-1500:] if final_text else ""})
         r.pop("mcp_warning", None)
         problem = run.mcp_problem(r["arm"], parsed)

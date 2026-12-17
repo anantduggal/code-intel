@@ -1,0 +1,38 @@
+id: gson-impact2-excluder-with-exclusion-strategy
+repo: gson
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Excluder.withExclusionStrategy` (defined in `gson/src/main/java/com/google/gson/internal/Excluder.java`)
+  changed, which functions and methods in the main source tree (not tests) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call the compiler resolves to that method or constructor). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - gson/src/main/java/com/google/gson/GsonBuilder.java:GsonBuilder.setExclusionStrategies
+  - gson/src/main/java/com/google/gson/GsonBuilder.java:GsonBuilder.addSerializationExclusionStrategy
+  - gson/src/main/java/com/google/gson/GsonBuilder.java:GsonBuilder.addDeserializationExclusionStrategy
+  source: oracle
+  method: 'scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth, made by: scip-java 0.14.2 javac plug-in
+    (scip-plugin.jar from the scip-java 0.14.2 jar) under javac 17, no build tool, no network: javac -encoding UTF-8 -proc:none
+    -implicit:none -nowarn -Xlint:none -d $WORK/classes -cp scip-plugin.jar -processorpath scip-plugin.jar ''-Xplugin:scip
+    -sourceroot:$SRC/gson -targetroot:$WORK/shards'' <every .java under gson/src/main/java but module-info.java>; scip-java
+    aggregate --output $INDEXES/gson-main.index.scip $WORK/shards (the lang-jvm lane''s scip_java_local.sh, 2026-12-16;
+    index sha256 ba03376f6881adc9ed3a2d6b65d46ee0e454e3afc07f5ab9aa91dd3ed912d4a0); main sources only: test sources are
+    not indexed, so the graph has no test defs; converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/gson-main.index.scip
+    --repo $SRC/gson (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the pinned tools).
+    Depth-2 callers in the non-test code: 3 direct, 0 more one level up. Target chosen by the pre-registered rule in impact_tasks.py;
+    no hand edits.'
+  evidence:
+  - gson/src/main/java/com/google/gson/GsonBuilder.java:456 excluder = excluder.withExclusionStrategy(strategy, true, true);
+    (GsonBuilder.setExclusionStrategies -> Excluder.withExclusionStrategy)
+  - gson/src/main/java/com/google/gson/GsonBuilder.java:478 excluder = excluder.withExclusionStrategy(strategy, true, false);
+    (GsonBuilder.addSerializationExclusionStrategy -> Excluder.withExclusionStrategy)
+  - gson/src/main/java/com/google/gson/GsonBuilder.java:499 excluder = excluder.withExclusionStrategy(strategy, false, true);
+    (GsonBuilder.addDeserializationExclusionStrategy -> Excluder.withExclusionStrategy)

@@ -1,0 +1,84 @@
+id: graphql-js-deep3-parser-parse-string-literal
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Parser.parseStringLiteral` (defined in `src/language/parser.ts`) changed, which functions
+  and methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to
+  three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one
+  of those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript
+  checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 26
+truth:
+  items:
+  - src/language/parser.ts:parseValue
+  - src/language/parser.ts:parseConstValue
+  - src/language/parser.ts:Parser.parseDefinition
+  - src/language/parser.ts:Parser.parseOperationDefinition
+  - src/language/parser.ts:Parser.parseVariableDefinition
+  - src/language/parser.ts:Parser.parseArgument
+  - src/language/parser.ts:Parser.parseConstArgument
+  - src/language/parser.ts:Parser.parseFragmentDefinition
+  - src/language/parser.ts:Parser.parseValueLiteral
+  - src/language/parser.ts:Parser.parseConstValueLiteral
+  - src/language/parser.ts:Parser.parseList
+  - src/language/parser.ts:Parser.parseObject
+  - src/language/parser.ts:Parser.parseObjectField
+  - src/language/parser.ts:Parser.parseDescription
+  - src/language/parser.ts:Parser.parseSchemaDefinition
+  - src/language/parser.ts:Parser.parseScalarTypeDefinition
+  - src/language/parser.ts:Parser.parseObjectTypeDefinition
+  - src/language/parser.ts:Parser.parseFieldDefinition
+  - src/language/parser.ts:Parser.parseInputValueDef
+  - src/language/parser.ts:Parser.parseInterfaceTypeDefinition
+  - src/language/parser.ts:Parser.parseUnionTypeDefinition
+  - src/language/parser.ts:Parser.parseEnumTypeDefinition
+  - src/language/parser.ts:Parser.parseEnumValueDefinition
+  - src/language/parser.ts:Parser.parseInputObjectTypeDefinition
+  - src/language/parser.ts:Parser.parseDirectiveDefinition
+  - src/utilities/buildClientSchema.ts:buildClientSchema
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 2 direct, 19 at level 2, 5 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/language/parser.ts:232 const value = parser.parseValueLiteral(false); (parseValue -> Parser.parseValueLiteral)
+  - src/language/parser.ts:259 const value = parser.parseConstValueLiteral(); (parseConstValue -> Parser.parseConstValueLiteral)
+  - src/language/parser.ts:434 return this.parseOperationDefinition(); (Parser.parseDefinition -> Parser.parseOperationDefinition)
+  - src/language/parser.ts:518 const description = this.parseDescription(); (Parser.parseOperationDefinition -> Parser.parseDescription)
+  - 'src/language/parser.ts:575 description: this.parseDescription(), (Parser.parseVariableDefinition -> Parser.parseDescription)'
+  - 'src/language/parser.ts:690 value: this.parseValueLiteral(isConst), (Parser.parseArgument -> Parser.parseValueLiteral)'
+  - src/language/parser.ts:695 return this.parseArgument(true); (Parser.parseConstArgument -> Parser.parseArgument)
+  - src/language/parser.ts:739 const description = this.parseDescription(); (Parser.parseFragmentDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:822 return this.parseStringLiteral(); (Parser.parseValueLiteral -> Parser.parseStringLiteral)
+  - src/language/parser.ts:865 return this.parseValueLiteral(true); (Parser.parseConstValueLiteral -> Parser.parseValueLiteral)
+  - src/language/parser.ts:888 const item = () => this.parseValueLiteral(isConst); (Parser.parseList -> Parser.parseValueLiteral)
+  - src/language/parser.ts:907 const item = () => this.parseObjectField(isConst); (Parser.parseObject -> Parser.parseObjectField)
+  - 'src/language/parser.ts:928 value: this.parseValueLiteral(isConst), (Parser.parseObjectField -> Parser.parseValueLiteral)'
+  - src/language/parser.ts:1031 return this.parseStringLiteral(); (Parser.parseDescription -> Parser.parseStringLiteral)
+  - src/language/parser.ts:1044 const description = this.parseDescription(); (Parser.parseSchemaDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1084 const description = this.parseDescription(); (Parser.parseScalarTypeDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1105 const description = this.parseDescription(); (Parser.parseObjectTypeDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1157 const description = this.parseDescription(); (Parser.parseFieldDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1194 const description = this.parseDescription(); (Parser.parseInputValueDef -> Parser.parseDescription)
+  - src/language/parser.ts:1221 const description = this.parseDescription(); (Parser.parseInterfaceTypeDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1245 const description = this.parseDescription(); (Parser.parseUnionTypeDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1280 const description = this.parseDescription(); (Parser.parseEnumTypeDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1316 const description = this.parseDescription(); (Parser.parseEnumValueDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1357 const description = this.parseDescription(); (Parser.parseInputObjectTypeDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1649 const description = this.parseDescription(); (Parser.parseDirectiveDefinition -> Parser.parseDescription)
+  - src/utilities/buildClientSchema.ts:394 ? valueFromAST(parseValue(inputValueIntrospection.defaultValue), type) (buildClientSchema
+    -> parseValue)

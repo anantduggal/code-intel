@@ -1,0 +1,130 @@
+id: a11-go-cloud-provider-aws-673
+repo: cloud-provider-aws-43b808d
+class: localization
+tier: a11
+split: dev
+language: go
+strata: []
+source: rebench-v2 kubernetes__cloud-provider-aws-673
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Allow `ecr-credential-provider` to generate credentials for any registry
+  <!-- Please only use this template for submitting enhancement requests -->
+
+  **What would you like to be added**: Allow `ecr-credential-provider` to generate credentials for any registry (only base restrictions on `CredentialProviderConfig`)
+
+  **Why is this needed**:
+  Today `ecr-credential-provider`, is limited to `public.ecr.aws` , and registry url compliant with [ecrPattern](https://github.com/kubernetes/cloud-provider-aws/blob/master/cmd/ecr-credential-provider/main.go#L45).
+
+  In order to achieve this functionality we need to remove this restriction.
+
+  **End user use case** :
+  Using an EKS Cluster, we need to mirror public registry where SLA aren't garrantee or with some IP Rate limits restrictions.
+
+  In order to achieve that, I've setuped the followings :
+  - ECR Pull through cache to `public.ecr.aws` , `quay.io` and `registry.k8s.io`
+  - Containerd configured to mirror `public.ecr.aws` , `quay.io` and `registry.k8s.io` to my private ECR registry
+  - Private registry is hosted on another account (cross account scenario), on the same aws region
+  - aws-ecr-credential-provider configured to generate credentials for : `public.ecr.aws` , `quay.io` and `registry.k8s.io` with a config file like :
+    ```json
+    {
+      "apiVersion": "kubelet.config.k8s.io/v1alpha1",
+      "kind": "CredentialProviderConfig",
+      "providers": [
+        {
+          "name": "ecr-credential-provider",
+          "matchImages": [
+            "*.dkr.ecr.*.amazonaws.com",
+            "*.dkr.ecr.*.amazonaws.com/*",
+            "*.dkr.ecr.*.amazonaws.com.cn",
+            "*.dkr.ecr-fips.*.amazonaws.com",
+            "*.dkr.ecr.*.c2s.ic.gov",
+            "*.dkr.ecr.*.sc2s.sgov.gov",
+            "quay.io",
+            "public.ecr.aws",
+            "registry.k8s.io"
+          ],
+          "defaultCacheDuration": "12h",
+          "apiVersion": "credentialprovider.kubelet.k8s.io/v1alpha1"
+        }
+      ]
+     }
+    ```
+
+  * Current status : No credentials has been generated, and pull through cache aren't use
+  * Expected status : Credentials should be generated (for the current node , on the same aws region, or an explicit configuration on `CredentialProviderConfig`) , to allow my node to use my private registry mirror for public registry.
+
+
+  **Potential solution**:
+
+  I wonder if it's really needed to _generate an error here_ and not relying on SDK region behavior (and potential user configuration in provider configuration - `AWS_REGION` env variable in `CredentialProviderConfig` for exemple).
+
+  By removing program error [here](https://github.com/kubernetes/cloud-provider-aws/pull/667/files#diff-61e97abee8e39e3bb484acf33a377325f9514a670e1a541c15a8a61eb9343f79R232) , with something like :
+  ```suggestion
+  if len(splitHost) != 6 {
+    return "", nil
+  }
+  ```
+  (further code updates will be probably needed ;-) )
+  this provider will rely on AWS SDK default behaviour, and let opportunity to users to handle more uses cases.
+  Relying on SDK default behavior will still throw an error when no region are configured (Eg. : `E0922 13:04:35.558288   57050 main.go:255] Error running credential provider plugin: MissingRegion: could not find region configuration` )
+
+  Ref.: https://github.com/kubernetes/cloud-provider-aws/pull/667#discussion_r1334174043
+
+  Sample working code modification : https://github.com/jBouyoud/cloud-provider-aws/commit/5a167d0ae233981db3a992dd767b1ff1f60fdcda
+
+  I'll be glad to help on this topic, please let me known how.
+  Regards
+
+  <!-- DO NOT EDIT BELOW THIS LINE -->
+  /kind feature
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - cmd/ecr-credential-provider/main.go:defaultECRProvider
+  - cmd/ecr-credential-provider/main.go:ecrPlugin.getPrivateCredsData
+  - cmd/ecr-credential-provider/main.go:parseRegionFromECRPrivateHost
+  files:
+  - cmd/ecr-credential-provider/main.go
+  hunks:
+  - path: cmd/ecr-credential-provider/main.go
+    start: 63
+    end: 64
+  - path: cmd/ecr-credential-provider/main.go
+    start: 125
+    end: 128
+  - path: cmd/ecr-credential-provider/main.go
+    start: 130
+    end: 130
+  - path: cmd/ecr-credential-provider/main.go
+    start: 230
+    end: 230
+  - path: cmd/ecr-credential-provider/main.go
+    start: 233
+    end: 233
+  - path: cmd/ecr-credential-provider/main.go
+    start: 235
+    end: 235
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-go==0.25.0, from the gold patch''s base-side hunks:'
+  - cmd/ecr-credential-provider/main.go:63-64
+  - cmd/ecr-credential-provider/main.go:125-128
+  - cmd/ecr-credential-provider/main.go:130-130
+  - cmd/ecr-credential-provider/main.go:230-230
+  - cmd/ecr-credential-provider/main.go:233-233
+  - cmd/ecr-credential-provider/main.go:235-235
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

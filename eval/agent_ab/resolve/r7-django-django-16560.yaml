@@ -1,0 +1,49 @@
+id: r7-django-django-16560
+repo: django-51c9bb7
+class: resolve
+tier: r7
+split: dev
+language: python
+strata:
+- H1
+- H2
+source: swe-bench-verified django__django-16560
+issue: "Allow to customize the code attribute of ValidationError raised by BaseConstraint.validate\nDescription\n\t\nIt\
+  \ is currently possible to customize the violation_error_message of a ValidationError raised by a constraint but not the\
+  \ code.\nI'd like to add a new violation_error_message parameter to BaseConstraint to allow to easily add one.\nCurrently,\
+  \ to achieve the same result, you have to subclass the constraint to tweak validate to catch and reraise the ValidationError.\n\
+  Since the documentation recommends to Provide a descriptive error code to the constructor: when raising a ValidationError\
+  \ in ​https://docs.djangoproject.com/en/4.1/ref/forms/validation/#raising-validationerror , I think it would make sense\
+  \ to provide this possibility for errors raised by constraints.\nIf you think it would be a good idea, I'd be happy to\
+  \ work on a PR.\n"
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Fix it: edit the repository's source files so that the issue is resolved. Do not add or change tests; hidden tests will check the fix. You cannot install packages or reach the network.
+
+  Issue:
+
+  Allow to customize the code attribute of ValidationError raised by BaseConstraint.validate
+  Description
+
+  It is currently possible to customize the violation_error_message of a ValidationError raised by a constraint but not the code.
+  I'd like to add a new violation_error_message parameter to BaseConstraint to allow to easily add one.
+  Currently, to achieve the same result, you have to subclass the constraint to tweak validate to catch and reraise the ValidationError.
+  Since the documentation recommends to Provide a descriptive error code to the constructor: when raising a ValidationError in ​https://docs.djangoproject.com/en/4.1/ref/forms/validation/#raising-validationerror , I think it would make sense to provide this possibility for errors raised by constraints.
+  If you think it would be a good idea, I'd be happy to work on a PR.
+answer_spec: Your edits to the files are the answer. When the fix is in place, end with a one-line summary of it.
+scoring:
+  metric: swebench
+truth:
+  items: []
+  instance_id: django__django-16560
+  source: swe-bench-verified
+  evidence:
+  - 'FAIL_TO_PASS: test_custom_violation_code_message (constraints.tests.BaseConstraintTests.test_custom_violation_code_message)'
+  - 'FAIL_TO_PASS: test_deconstruction (constraints.tests.BaseConstraintTests.test_deconstruction)'
+  - 'FAIL_TO_PASS: test_eq (constraints.tests.CheckConstraintTests.test_eq)'
+  - 'FAIL_TO_PASS: test_repr_with_violation_error_code (constraints.tests.CheckConstraintTests.test_repr_with_violation_error_code)'
+  - 'FAIL_TO_PASS: test_validate_custom_error (constraints.tests.CheckConstraintTests.test_validate_custom_error)'
+  - 'FAIL_TO_PASS: test_eq (constraints.tests.UniqueConstraintTests.test_eq)'
+  - 'FAIL_TO_PASS: test_repr_with_violation_error_code (constraints.tests.UniqueConstraintTests.test_repr_with_violation_error_code)'
+  - 'FAIL_TO_PASS: test_validate_conditon_custom_error (constraints.tests.UniqueConstraintTests.test_validate_conditon_custom_error)'
+  method: SWE-bench's own tests grade the patch (swebench 5.0.2, verified.parquet sha256 030cfd7f2a704c4c, h1_dev_django.txt
+    sha256 68f8cf02e4f0e185, a16_strata.jsonl sha256 e521d31798df1b59).

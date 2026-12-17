@@ -1,0 +1,114 @@
+id: a11-rust-cargo-generate-699
+repo: cargo-generate-9bdf3ab
+class: localization
+tier: a11
+split: dev
+language: rust
+strata:
+- H2
+- H3
+source: rebench-v2 cargo-generate__cargo-generate-699
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  `cargo test` shortcut for template authors
+  As a **template author**
+  I want to **have an easy way to test my template code**
+  So that **I save time to manually generate a project, run then cargo test in it and delete the generated project again**
+
+  I imagine something like
+  ```sh
+  cd my-wonderful-template
+  cargo generate --test
+
+  ## will run cargo generate as a template user would do, but just into a temp folder
+  ## maybe with default variables to not run interactively?
+  ## will run cargo test in the final generated project
+  ## will delete the temp folder
+  ```
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - src/args.rs:GenerateArgs
+  - src/args.rs:TemplatePath
+  - src/lib.rs:copy_dir_all
+  - src/lib.rs:internal_generate
+  - src/main.rs:main
+  files:
+  - src/args.rs
+  - src/lib.rs
+  - src/main.rs
+  hunks:
+  - path: src/args.rs
+    start: 46
+    end: 46
+  - path: src/args.rs
+    start: 121
+    end: 121
+  - path: src/args.rs
+    start: 134
+    end: 134
+  - path: src/lib.rs
+    start: 56
+    end: 56
+  - path: src/lib.rs
+    start: 150
+    end: 150
+  - path: src/lib.rs
+    start: 158
+    end: 158
+  - path: src/lib.rs
+    start: 167
+    end: 167
+  - path: src/lib.rs
+    start: 175
+    end: 175
+  - path: src/lib.rs
+    start: 179
+    end: 179
+  - path: src/lib.rs
+    start: 410
+    end: 410
+  - path: src/lib.rs
+    start: 417
+    end: 417
+  - path: src/main.rs
+    start: 1
+    end: 1
+  - path: src/main.rs
+    start: 6
+    end: 6
+  - path: src/main.rs
+    start: 16
+    end: 16
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-rust==0.24.2, from the gold patch''s base-side hunks:'
+  - src/args.rs:46-46
+  - src/args.rs:121-121
+  - src/args.rs:134-134
+  - src/lib.rs:56-56
+  - src/lib.rs:150-150
+  - src/lib.rs:158-158
+  - src/lib.rs:167-167
+  - src/lib.rs:175-175
+  - src/lib.rs:179-179
+  - src/lib.rs:410-410
+  - src/lib.rs:417-417
+  - src/main.rs:1-1
+  - src/main.rs:6-6
+  - src/main.rs:16-16
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

@@ -1,0 +1,68 @@
+id: rich-deep3-console-control
+repo: rich
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Console.control` (defined in `rich/console.py`) changed, which functions and methods in
+  the non-test code (not tests or examples) could be affected through calls, up to three levels: the ones that call it directly,
+  the ones that call one of those direct callers, and the ones that call one of those second-level callers? Count only explicit
+  calls in the source code (a call that resolves to that function or method, including through `self.`). Do not count the
+  function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 18
+truth:
+  items:
+  - rich/console.py:ScreenContext.__enter__
+  - rich/console.py:ScreenContext.__exit__
+  - rich/console.py:Console.bell
+  - rich/console.py:Console.clear
+  - rich/console.py:Console.show_cursor
+  - rich/console.py:Console.set_alt_screen
+  - rich/console.py:Console.set_window_title
+  - rich/live.py:Live.start
+  - rich/live.py:Live.stop
+  - rich/live.py:Live.__enter__
+  - rich/live.py:Live.__exit__
+  - rich/progress.py:_ReadContext.__exit__
+  - rich/progress.py:Progress.start
+  - rich/progress.py:Progress.stop
+  - rich/progress.py:Progress.__exit__
+  - rich/status.py:Status.start
+  - rich/status.py:Status.stop
+  - rich/status.py:Status.__exit__
+  source: oracle
+  method: 'scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth, made by: PATH=$TOOLS/py312-empty/bin:$PATH
+    node $TOOLS/scip-python/node_modules/@sourcegraph/scip-python/index.js index --cwd $SRC/rich --project-name rich --project-version
+    13.9.4 --environment $TOOLS/scip-python-env-empty.json --output $INDEXES/rich-13.9.4.scip --show-progress-rate-limit
+    60 (scip-python 0.6.8, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab
+    lane) that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then
+    installs the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the
+    registry sha512 integrity; Node v24.20.0; python3 is an empty venv of CPython 3.12.14 and the environment file is [],
+    so no third-party package is resolved; the repo''s own pyproject.toml settings apply: it has no [tool.pyright], so every
+    .py file is indexed; index sha256 64c4c61ede365eb33bddf09547f1abd598e8e8bc9a9f7542d19bb63741e62412); converted by python
+    -m eval.agent_ab.callgraph_scip --index $INDEXES/rich-13.9.4.scip --repo $SRC/rich (placeholders: $SRC the checkouts;
+    $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the non-test code: 6 direct, 6 at level
+    2, 6 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - rich/console.py:447 self.console.show_cursor(False) (ScreenContext.__enter__ -> Console.show_cursor)
+  - rich/console.py:459 self.console.show_cursor(True) (ScreenContext.__exit__ -> Console.show_cursor)
+  - rich/console.py:1081 self.control(Control.bell()) (Console.bell -> Console.control)
+  - rich/console.py:1140 self.control(Control.clear(), Control.home()) (Console.clear -> Console.control)
+  - rich/console.py:1184 self.control(Control.show_cursor(show)) (Console.show_cursor -> Console.control)
+  - rich/console.py:1204 self.control(Control.alt_screen(enable)) (Console.set_alt_screen -> Console.control)
+  - rich/console.py:1246 self.control(Control.title(title)) (Console.set_window_title -> Console.control)
+  - rich/live.py:117 self.console.show_cursor(False) (Live.start -> Console.show_cursor)
+  - rich/live.py:161 self.console.control(self._live_render.restore_cursor()) (Live.stop -> Console.control)
+  - rich/live.py:166 self.start(refresh=self._renderable is not None) (Live.__enter__ -> Live.start)
+  - rich/live.py:175 self.stop() (Live.__exit__ -> Live.stop)
+  - rich/progress.py:304 self.progress.stop() (_ReadContext.__exit__ -> Progress.stop)
+  - rich/progress.py:1173 self.live.start(refresh=True) (Progress.start -> Live.start)
+  - rich/progress.py:1177 self.live.stop() (Progress.stop -> Live.stop)
+  - rich/progress.py:1191 self.stop() (Progress.__exit__ -> Progress.stop)
+  - rich/status.py:87 self._live.start() (Status.start -> Live.start)
+  - rich/status.py:91 self._live.stop() (Status.stop -> Live.stop)
+  - rich/status.py:106 self.stop() (Status.__exit__ -> Status.stop)

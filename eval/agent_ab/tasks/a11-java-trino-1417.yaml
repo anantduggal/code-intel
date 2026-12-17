@@ -1,0 +1,250 @@
+id: a11-java-trino-1417
+repo: trino-016a722
+class: localization
+tier: a11
+split: dev
+language: java
+strata:
+- H2
+source: polybench trinodb__trino-1417
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Excessive runtime for parser error reporting
+  The following query takes over ten minutes to fail with a syntax error:
+  ```sql
+  SELECT CASE
+  WHEN orderkey = 1 THEN rand() * rand() * rand() * rand() * rand() * rand() * orderkey
+  WHEN orderkey = 2 THEN rand() * rand() * rand() * rand() * rand() * rand() * orderkey
+  WHEN orderkey = 3 THEN rand() * rand() * rand() * rand() * rand() * rand() * orderkey
+  FROM tpch.tiny.orders
+  ```
+  Example stack trace while it is executing:
+  ```
+  dispatcher-query-1
+      at io.prestosql.sql.parser.ErrorHandler$Analyzer.process(ErrorHandler.java:227)
+      at io.prestosql.sql.parser.ErrorHandler$Analyzer.process(ErrorHandler.java:168)
+      at io.prestosql.sql.parser.ErrorHandler.syntaxError(ErrorHandler.java:94)
+      at org.antlr.v4.runtime.ProxyErrorListener.syntaxError(ProxyErrorListener.java:41)
+      at org.antlr.v4.runtime.Parser.notifyErrorListeners(Parser.java:544)
+      at org.antlr.v4.runtime.DefaultErrorStrategy.reportNoViableAlternative(DefaultErrorStrategy.java:310)
+      at org.antlr.v4.runtime.DefaultErrorStrategy.reportError(DefaultErrorStrategy.java:136)
+      at io.prestosql.sql.parser.SqlBaseParser.selectItem(SqlBaseParser.java:5399)
+      at io.prestosql.sql.parser.SqlBaseParser.querySpecification(SqlBaseParser.java:4639)
+      at io.prestosql.sql.parser.SqlBaseParser.queryPrimary(SqlBaseParser.java:4407)
+      at io.prestosql.sql.parser.SqlBaseParser.queryTerm(SqlBaseParser.java:4212)
+      at io.prestosql.sql.parser.SqlBaseParser.queryNoWith(SqlBaseParser.java:3967)
+      at io.prestosql.sql.parser.SqlBaseParser.query(SqlBaseParser.java:3335)
+      at io.prestosql.sql.parser.SqlBaseParser.statement(SqlBaseParser.java:1702)
+      at io.prestosql.sql.parser.SqlBaseParser.singleStatement(SqlBaseParser.java:241)
+      at io.prestosql.sql.parser.SqlParser$$Lambda$1043/1469548577.apply(Unknown Source)
+      at io.prestosql.sql.parser.SqlParser.invokeParser(SqlParser.java:160)
+      at io.prestosql.sql.parser.SqlParser.createStatement(SqlParser.java:96)
+      at io.prestosql.execution.QueryPreparer.prepareQuery(QueryPreparer.java:55)
+      at io.prestosql.dispatcher.DispatchManager.createQueryInternal(DispatchManager.java:173)
+      at io.prestosql.dispatcher.DispatchManager.lambda$createQuery$0(DispatchManager.java:145)
+      at io.prestosql.dispatcher.DispatchManager$$Lambda$1036/1172325934.run(Unknown Source)
+      at java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1149)
+      at java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:624)
+      at java.lang.Thread.run(Thread.java:748)
+  ```
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.Analyzer
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.Analyzer.Analyzer
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.Analyzer.getTokenNames
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.Analyzer.makeCallStack
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.Analyzer.process(ATNState,int,RuleContext)
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.Analyzer.process(ParsingState)
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.CallerContext
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.CallerContext.CallerContext
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.ParsingState
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.ParsingState.ParsingState
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:ErrorHandler.syntaxError
+  - presto-parser/src/main/java/io/prestosql/sql/parser/SqlParser.java:SqlParser
+  files:
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+  - presto-parser/src/main/java/io/prestosql/sql/parser/SqlParser.java
+  hunks:
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 16
+    end: 17
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 31
+    end: 31
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 38
+    end: 38
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 42
+    end: 42
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 46
+    end: 47
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 93
+    end: 94
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 97
+    end: 100
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 104
+    end: 104
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 118
+    end: 118
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 120
+    end: 120
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 125
+    end: 125
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 127
+    end: 132
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 134
+    end: 134
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 136
+    end: 137
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 143
+    end: 143
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 150
+    end: 152
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 155
+    end: 156
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 158
+    end: 160
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 166
+    end: 166
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 168
+    end: 168
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 171
+    end: 171
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 173
+    end: 173
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 177
+    end: 177
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 181
+    end: 181
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 186
+    end: 186
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 194
+    end: 194
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 199
+    end: 199
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 210
+    end: 217
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 225
+    end: 225
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 228
+    end: 228
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 241
+    end: 241
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 243
+    end: 244
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 250
+    end: 250
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 253
+    end: 253
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 255
+    end: 262
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 265
+    end: 265
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 267
+    end: 268
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 270
+    end: 271
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 273
+    end: 274
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java
+    start: 312
+    end: 312
+  - path: presto-parser/src/main/java/io/prestosql/sql/parser/SqlParser.java
+    start: 61
+    end: 61
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-java==0.23.5, from the gold patch''s base-side hunks:'
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:16-17
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:31-31
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:38-38
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:42-42
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:46-47
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:93-94
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:97-100
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:104-104
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:118-118
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:120-120
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:125-125
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:127-132
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:134-134
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:136-137
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:143-143
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:150-152
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:155-156
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:158-160
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:166-166
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:168-168
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:171-171
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:173-173
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:177-177
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:181-181
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:186-186
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:194-194
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:199-199
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:210-217
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:225-225
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:228-228
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:241-241
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:243-244
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:250-250
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:253-253
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:255-262
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:265-265
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:267-268
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:270-271
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:273-274
+  - presto-parser/src/main/java/io/prestosql/sql/parser/ErrorHandler.java:312-312
+  - presto-parser/src/main/java/io/prestosql/sql/parser/SqlParser.java:61-61
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

@@ -1,0 +1,36 @@
+id: django-swe-13590
+repo: django-755dbf3
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-13590
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  Upgrading 2.2>3.0 causes named tuples used as arguments to __range to error.
+  Description
+
+  I noticed this while upgrading a project from 2.2 to 3.0.
+  This project passes named 2-tuples as arguments to range queryset filters. This works fine on 2.2. On 3.0 it causes the following error: TypeError: __new__() missing 1 required positional argument: 'far'.
+  This happens because django.db.models.sql.query.Query.resolve_lookup_value goes into the tuple elements to resolve lookups and then attempts to reconstitute the tuple with the resolved elements.
+  When it attempts to construct the new tuple it preserves the type (the named tuple) but it passes a iterator to it's constructor.
+  NamedTuples don't have the code path for copying an iterator, and so it errors on insufficient arguments.
+  The fix is to * expand the contents of the iterator into the constructor.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/db/models/sql/query.py:Query.resolve_lookup_value
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/db/models/sql/query.py:1080 return type(value)( (Query.resolve_lookup_value: a line the gold patch removes or
+    rewrites)'

@@ -1,0 +1,44 @@
+id: commons-lang-impact2-str-tokenizer-add-token
+repo: commons-lang
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `StrTokenizer.addToken` (defined in `src/main/java/org/apache/commons/lang3/text/StrTokenizer.java`)
+  changed, which functions and methods in the main source tree (not tests) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call the compiler resolves to that method or constructor). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/main/java/org/apache/commons/lang3/text/StrBuilder.java:StrBuilder.StrBuilderTokenizer.tokenize
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:StrTokenizer.checkTokenized
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:StrTokenizer.readNextToken
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:StrTokenizer.readWithQuotes
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:StrTokenizer.tokenize
+  source: oracle
+  method: 'scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth, made by: scip-java 0.14.2 javac plug-in
+    (scip-plugin.jar from the scip-java 0.14.2 jar) under javac 17, no build tool, no network: javac -encoding UTF-8 -proc:none
+    -implicit:none -nowarn -Xlint:none -d $WORK/classes -cp scip-plugin.jar -processorpath scip-plugin.jar ''-Xplugin:scip
+    -sourceroot:$SRC/commons-lang -targetroot:$WORK/shards'' <every .java under src/main/java but module-info.java>; scip-java
+    aggregate --output $INDEXES/commons-lang-main.index.scip $WORK/shards (the lang-jvm lane''s scip_java_local.sh, 2026-12-16;
+    index sha256 e72a6b666a8ec79ead70bd5022e01b0c2672f78892ad0802e9a630877176853c); main sources only: test sources are
+    not indexed, so the graph has no test defs; converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/commons-lang-main.index.scip
+    --repo $SRC/commons-lang (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the
+    pinned tools). Depth-2 callers in the non-test code: 3 direct, 2 more one level up. Target chosen by the pre-registered
+    rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/main/java/org/apache/commons/lang3/text/StrBuilder.java:202 return super.tokenize(StrBuilder.this.buffer, 0, StrBuilder.this.size());
+    (StrBuilder.StrBuilderTokenizer.tokenize -> StrTokenizer.tokenize)
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:434 final List<String> split = tokenize(null, 0, 0); (StrTokenizer.checkTokenized
+    -> StrTokenizer.tokenize)
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:725 addToken(tokenList, StringUtils.EMPTY); (StrTokenizer.readNextToken
+    -> StrTokenizer.addToken)
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:800 addToken(tokenList, workArea.substring(0, trimStart));
+    (StrTokenizer.readWithQuotes -> StrTokenizer.addToken)
+  - src/main/java/org/apache/commons/lang3/text/StrTokenizer.java:1094 addToken(tokenList, StringUtils.EMPTY); (StrTokenizer.tokenize
+    -> StrTokenizer.addToken)
