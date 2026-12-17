@@ -35,6 +35,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
                    "extra, ANTHROPIC_API_KEY); a model finding is kept only when its path:line is in the change or on "
                    "a site the graph cited")
 @click.option("--llm-model", default="claude-sonnet-5-5", show_default=True, help="Model for --llm")
+@click.option("--llm-findings", type=int, default=None,
+              help="With --llm: ask for at most this many findings, the most likely real one first")
+@click.option("--llm-draws", type=int, default=1, show_default=True,
+              help="With --llm: ask this many times and keep the union; a place more answers report ranks higher")
 @click.option("--context", "with_context", is_flag=True, default=False,
               help="Also print the graph context per changed symbol: signature before/after, callers with their "
                    "lines (marked when outside the diff), tests, the hunk (what a reviewer or a model reads)")
@@ -52,7 +56,8 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   cache: bool, llm: bool, llm_model: str, with_context: bool, with_reach: bool, reach_tokens: int,
+                   cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
+                   with_context: bool, with_reach: bool, reach_tokens: int,
                    description: str | None, with_rules: bool, out_path: Path | None, verbose: bool) -> None:
     """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
     code and untested hub changes, each with path:line evidence from the graph."""
@@ -79,7 +84,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     reach = _reach(report, reach_tokens) if with_reach else None
     if llm:
-        _llm_pass(repo_path, report, llm_model, reach or "", log)
+        _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
+                  draws=llm_draws)
     report = filter_report(report, min_severity, max_findings)
     _emit(report, fmt, out_path, {"context": _context(report) if with_context else None, "reach": reach})
     if fail_on != "never":
@@ -100,12 +106,13 @@ def _context(report: Report) -> str | None:
     return pack_context(report, report.context) if report.context is not None else None
 
 
-def _llm_pass(repo: Path, report: Report, model: str, reach: str, log: Callable[[str], None]) -> None:
+def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: str, reach: str,
+              max_findings: int | None, draws: int) -> None:
     from code_intel.extras import MissingExtraError
     from code_intel.review.llm import llm_pass
 
     try:
-        llm_pass(repo, report, model=model, reach=reach, log=log)
+        llm_pass(repo, report, model=model, reach=reach, max_findings=max_findings, draws=draws, log=log)
     except MissingExtraError as exc:
         click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
