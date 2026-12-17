@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, ClassVar
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
@@ -1267,54 +1268,78 @@ class _ClassResolver:
         depth: int = 0,
     ) -> str | None:
         """The class a hint names, in ``file_path``'s scope. ``ctx_class`` is the enclosing class (for
-        ``self``/``cls``/``Self``); ``scope`` types the head of ``x.m()`` hints. Unknown -> None."""
+        ``self``/``cls``/``Self``); ``scope`` types the head of ``x.m()`` hints. Unknown -> None.
+
+        Each hint kind is one rule in ``_HINT_RULES``; ``self_attr`` is the one-step chain ``attr_of <attr>|self``."""
         if depth > 4:
             return None
-        how, text = hint[0], hint[1]
-        if how == "annotation":
-            if ctx_class is not None and text.strip("'\"") in _SELF_TYPES:
-                return ctx_class
-            return self.class_ref(text, file_path)
-        if how == "classref":  # the class object itself (``_Cart = Cart``)
-            return self.class_ref(text, file_path)
-        if how in ("constructor", "call_attr"):
-            cls_id, fn, owner = self._callee(how, text, file_path, ctx_class, scope, depth)
-            if cls_id is not None:
-                return cls_id
-            return self._returns(fn, owner)
-        if how == "self_attr":  # ``self.<attr>`` is the one-step chain ``attr_of <attr>|self``
-            how, text = "attr_of", f"{text}|{_pack(('name', 'self'))}"
-        if how in _CHAIN_HOWS:
-            return self._chain_class(how, text, file_path, ctx_class, scope, depth)
-        if how == "not_instance":
-            return self._remaining_class(text, file_path, ctx_class, scope, depth)
-        if how == "one_of":
-            found = {self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in text.split(_SEP)}
-            return found.pop() if len(found) == 1 else None
-        if how == "elem":
-            ann, where = self._declared_text(_unpack(text), file_path, ctx_class, scope, depth)
-            item = _element_type(ann) if ann else None
-            return self.class_ref(item, where) if item else None
-        if how == "call_item":
-            index, inner_how, inner_text = text.split("|", 2)
-            cls_id, fn, owner = self._callee(inner_how, inner_text, file_path, ctx_class, scope, depth)
-            if fn is None:
-                return None
-            item = _tuple_item((fn.metadata or {}).get("return_type") or "", int(index))
-            if item is None:
-                return None
-            if owner is not None and item.strip("'\"") in _SELF_TYPES:
-                return owner
-            return self.class_ref(item, fn.file_path)
-        return None
+        if hint[0] == "self_attr":
+            hint = ("attr_of", f"{hint[1]}|{_pack(('name', 'self'))}")
+        rule = self._HINT_RULES.get(hint[0])
+        return rule(self, hint, file_path, ctx_class, scope, depth) if rule is not None else None
 
-    def _remaining_class(
-        self, text: str, file_path: str, ctx_class: str | None,
+    def _annotation_rule(self, hint: tuple[str, str], file_path: str, ctx_class: str | None, *_: Any) -> str | None:
+        """``x: T``: T, the enclosing class for ``Self``."""
+        if ctx_class is not None and hint[1].strip("'\"") in _SELF_TYPES:
+            return ctx_class
+        return self.class_ref(hint[1], file_path)
+
+    def _classref_rule(self, hint: tuple[str, str], file_path: str, *_: Any) -> str | None:
+        """The class object itself (``_Cart = Cart``)."""
+        return self.class_ref(hint[1], file_path)
+
+    def _call_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """``T(...)`` / ``a.f(...)``: the class constructed, else the callee's return type."""
+        cls_id, fn, owner = self._callee(hint[0], hint[1], file_path, ctx_class, scope, depth)
+        return cls_id if cls_id is not None else self._returns(fn, owner)
+
+    def _chain_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        return self._chain_class(hint[0], hint[1], file_path, ctx_class, scope, depth)
+
+    def _one_of_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """Several hints (``x = A() if c else b``): their class when they all name the same one."""
+        found = {self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in hint[1].split(_SEP)}
+        return found.pop() if len(found) == 1 else None
+
+    def _elem_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """``for x in it``: the element type of ``it``'s declared ``list[T]`` / ``Iterator[T]`` / ``tuple[T, ...]``."""
+        ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
+        item = _element_type(ann) if ann else None
+        return self.class_ref(item, where) if item else None
+
+    def _call_item_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """``a, b = f()``: item ``index`` of f's ``tuple[...]`` return type (``Self``: its class)."""
+        index, inner_how, inner_text = hint[1].split("|", 2)
+        _, fn, owner = self._callee(inner_how, inner_text, file_path, ctx_class, scope, depth)
+        item = _tuple_item((fn.metadata or {}).get("return_type") or "", int(index)) if fn is not None else None
+        if item is None or fn is None:
+            return None
+        if owner is not None and item.strip("'\"") in _SELF_TYPES:
+            return owner
+        return self.class_ref(item, fn.file_path)
+
+    def _not_instance_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
         """``not_instance`` ``C1,C2|<receiver>``: the one class the receiver may be that is none of the Ci (nor a
         subclass of one): of its declared type's classes (``type_classes``), else of the class its hint names."""
-        excluded, packed = text.split("|", 1)
+        excluded, packed = hint[1].split("|", 1)
         gone = [c for c in (self.class_ref(x, file_path) for x in excluded.split(",")) if c is not None]
         left = {c for c in self._hint_classes(_unpack(packed), file_path, ctx_class, scope, depth)
                 if not any(self._is_subclass(c, g) for g in gone)}
@@ -1565,6 +1590,18 @@ class _ClassResolver:
                     order.append(bid)
         self._method_cache[key] = found
         return found
+
+    _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
+        "annotation": _annotation_rule,
+        "classref": _classref_rule,
+        "constructor": _call_rule,
+        "call_attr": _call_rule,
+        **dict.fromkeys(_CHAIN_HOWS, _chain_rule),
+        "not_instance": _not_instance_rule,
+        "one_of": _one_of_rule,
+        "elem": _elem_rule,
+        "call_item": _call_item_rule,
+    }
 
 
 def _collect_local_bindings(func_node: Any) -> tuple[frozenset[str], frozenset[str]]:
