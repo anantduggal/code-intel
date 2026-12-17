@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, NamedTuple
 
 from mcp.server.fastmcp import FastMCP
 
@@ -29,6 +29,9 @@ _SCHEMA_TYPE_LABELS: dict[str, str] = {
 
 # Cap on wildcard results to prevent excessive output
 _MAX_FLAGS = 20
+
+# FE gated symbols whose RENDERS children the reply names
+_RENDERING_KINDS = (NodeKind.COMPONENT.value, NodeKind.HOOK.value)
 
 
 def _build_key_match_clause(
@@ -208,133 +211,121 @@ def register_feature_flag_tool(
 
         Related: context (explore a gated symbol) | api_surface (FE-BE endpoint mapping) | query (find flag keys)
         """
-        # Q1: Find FeatureFlag nodes by key
-        match_clause, match_params = _build_key_match_clause(key, "flag", "key_match")
-        cypher_find = (
-            f"MATCH (flag:CodeNode) WHERE flag.kind = '{NodeKind.FEATURE_FLAG.value}' "
-            f"AND {match_clause} "
-            "RETURN flag.id, flag.name, flag.metadata"
-        )
-        try:
-            flag_rows = adapter.query(cypher_find, match_params)
-        except Exception:
-            logger.exception("Failed to query feature flags for key=%s", key)
+        flags = _flags_matching(adapter, key)
+        if flags is None:
             return staleness_header + f"Error: Failed to query feature flags for key '{key}'."
-
-        if not flag_rows:
+        if not flags:
             return staleness_header + f"No feature flags found matching '{key}'."
+        # `scope` is accepted but not applied: the flag query has no repo filter, and a flag's GATES span repos.
+        sections = [_flag_section(adapter, flag_id, name, meta) for flag_id, name, meta in flags[:_MAX_FLAGS]]
 
-        # Cap at max flags
-        if len(flag_rows) > _MAX_FLAGS:
-            flag_rows = flag_rows[:_MAX_FLAGS]
-
-        output_parts: list[str] = []
-        if staleness_header:
-            output_parts.append(staleness_header)
-
-        total_fe_gates = 0
-        total_be_gates = 0
-        has_dead_signal = False
-
-        for flag_id, flag_name, flag_meta_str in flag_rows:
-            flag_meta = _parse_metadata(flag_meta_str)
-
-            # Check dead signals
-            if flag_meta.get("fe_missing") or flag_meta.get("be_missing"):
-                has_dead_signal = True
-
-            # Header
-            output_parts.append(_format_flag_header(flag_name, flag_meta))
-
-            # Q2: GATES edges from flag to gated symbols
-            # No scope filter on gated targets — a flag's GATES always span repos.
-            # The scope param filters which *flags* to find (Q1), not their targets.
-            cypher_gates = (
-                "MATCH (flag:CodeNode)-[g:CodeRelation]->(gated:CodeNode) "
-                f"WHERE flag.id = $fid AND g.type = '{EdgeType.GATES.value}' "
-                "RETURN gated.id, gated.name, gated.kind, gated.file_path, "
-                "gated.start_line, gated.repo, g.metadata"
-            )
-            gates_params: dict[str, Any] = {"fid": flag_id}
-
-            try:
-                gates_rows = adapter.query(cypher_gates, gates_params)
-            except Exception:
-                logger.exception("Failed to query GATES edges for flag=%s", flag_id)
-                gates_rows = []
-
-            # Partition gates into FE and BE
-            fe_gates: list[dict[str, Any]] = []
-            be_gates: list[dict[str, Any]] = []
-            fe_gated_ids: list[str] = []
-
-            for row in gates_rows:
-                gated_id, gated_name, gated_kind, gated_fp, gated_line, gated_repo, gate_meta_str = row
-                gate_meta = _parse_metadata(gate_meta_str)
-
-                gate_info: dict[str, Any] = {
-                    "id": gated_id,
-                    "name": gated_name,
-                    "kind": gated_kind,
-                    "file_path": gated_fp,
-                    "start_line": gated_line,
-                    "repo": gated_repo,
-                    "gate_type": gate_meta.get("gate_type", "unknown"),
-                    "variant": gate_meta.get("variant"),
-                }
-
-                if gated_repo == "fe" and gated_kind in (NodeKind.COMPONENT.value, NodeKind.HOOK.value):
-                    fe_gates.append(gate_info)
-                    fe_gated_ids.append(gated_id)
-                elif gated_repo == "fe":
-                    fe_gates.append(gate_info)
-                else:
-                    be_gates.append(gate_info)
-
-            total_fe_gates += len(fe_gates)
-            total_be_gates += len(be_gates)
-
-            # Q3: 1-hop RENDERS from FE gated components
-            renders_map: dict[str, list[dict[str, Any]]] = {}
-            if fe_gated_ids:
-                cypher_renders = (
-                    "MATCH (parent:CodeNode)-[r:CodeRelation]->(child:CodeNode) "
-                    f"WHERE parent.id IN $gated_ids AND r.type = '{EdgeType.RENDERS.value}' "
-                    "RETURN parent.id, child.name, child.kind"
-                )
-                try:
-                    renders_rows = adapter.query(cypher_renders, {"gated_ids": fe_gated_ids})
-                    for parent_id, child_name, child_kind in renders_rows:
-                        renders_map.setdefault(parent_id, []).append(
-                            {"name": child_name, "kind": child_kind}
-                        )
-                except Exception:
-                    logger.exception("Failed to query RENDERS edges for gated components")
-
-            # Format sections
-            fe_section = _format_fe_section(fe_gates, renders_map)
-            if fe_section:
-                output_parts.append("")
-                output_parts.append(fe_section)
-
-            be_section = _format_be_section(be_gates)
-            if be_section:
-                output_parts.append("")
-                output_parts.append(be_section)
-
-            # Dead signals
-            output_parts.append("")
-            output_parts.append(_format_dead_signals(flag_meta))
-
-        # Hints
+        output_parts = [staleness_header] if staleness_header else []
+        for section in sections:
+            output_parts += section.lines
         if include_hints:
-            output_parts.append(
-                feature_flag_hints(
-                    flag_count=len(flag_rows),
-                    fe_gate_count=total_fe_gates,
-                    be_gate_count=total_be_gates,
-                    has_dead_signal=has_dead_signal,
-                )
-            )
-
+            output_parts.append(_hints(sections))
         return "\n".join(output_parts)
+
+
+class _FlagSection(NamedTuple):
+    """One flag's part of the reply, and what the hints count."""
+
+    lines: list[str]
+    fe_gates: int
+    be_gates: int
+    dead: bool  # the flag is missing on one side
+
+
+def _hints(sections: list[_FlagSection]) -> str:
+    return feature_flag_hints(
+        flag_count=len(sections),
+        fe_gate_count=sum(section.fe_gates for section in sections),
+        be_gate_count=sum(section.be_gates for section in sections),
+        has_dead_signal=any(section.dead for section in sections),
+    )
+
+
+def _flags_matching(adapter: KuzuAdapter, key: str) -> list[Any] | None:
+    """The FeatureFlag rows ``(id, name, metadata)`` whose name matches ``key``; None when the query fails (logged)."""
+    match_clause, match_params = _build_key_match_clause(key, "flag", "key_match")
+    cypher = (
+        f"MATCH (flag:CodeNode) WHERE flag.kind = '{NodeKind.FEATURE_FLAG.value}' "
+        f"AND {match_clause} "
+        "RETURN flag.id, flag.name, flag.metadata"
+    )
+    try:
+        return adapter.query(cypher, match_params)
+    except Exception:
+        logger.exception("Failed to query feature flags for key=%s", key)
+        return None
+
+
+def _flag_section(adapter: KuzuAdapter, flag_id: str, name: str, meta_str: str | None) -> _FlagSection:
+    """The flag's header, its FE gated symbols (components and hooks with what they render), its BE gated symbols, and
+    its dead signals. Built in this order, as the reply always has been: a header that can't be formatted stops before
+    the flag's queries."""
+    meta = _parse_metadata(meta_str)
+    dead = bool(meta.get("fe_missing") or meta.get("be_missing"))
+    lines = [_format_flag_header(name, meta)]
+    fe_gates, be_gates, rendering_ids = _gates(adapter, flag_id)
+    renders = _renders(adapter, rendering_ids) if rendering_ids else {}
+    for section in (_format_fe_section(fe_gates, renders), _format_be_section(be_gates)):
+        if section:
+            lines += ["", section]
+    lines += ["", _format_dead_signals(meta)]
+    return _FlagSection(lines, len(fe_gates), len(be_gates), dead)
+
+
+def _gates(adapter: KuzuAdapter, flag_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """The symbols the flag GATES, split into FE (repo "fe") and BE (every other repo), plus the ids of the FE
+    components and hooks among them. A failed query is logged and gates nothing; a row of the wrong width raises."""
+    cypher = (
+        "MATCH (flag:CodeNode)-[g:CodeRelation]->(gated:CodeNode) "
+        f"WHERE flag.id = $fid AND g.type = '{EdgeType.GATES.value}' "
+        "RETURN gated.id, gated.name, gated.kind, gated.file_path, "
+        "gated.start_line, gated.repo, g.metadata"
+    )
+    try:
+        rows = adapter.query(cypher, {"fid": flag_id})
+    except Exception:
+        logger.exception("Failed to query GATES edges for flag=%s", flag_id)
+        rows = []
+    fe_gates: list[dict[str, Any]] = []
+    be_gates: list[dict[str, Any]] = []
+    rendering_ids: list[str] = []
+    for gated_id, gated_name, gated_kind, gated_fp, gated_line, gated_repo, gate_meta_str in rows:
+        gate_meta = _parse_metadata(gate_meta_str)
+        gate = {
+            "id": gated_id,
+            "name": gated_name,
+            "kind": gated_kind,
+            "file_path": gated_fp,
+            "start_line": gated_line,
+            "repo": gated_repo,
+            "gate_type": gate_meta.get("gate_type", "unknown"),
+            "variant": gate_meta.get("variant"),
+        }
+        if gated_repo != "fe":
+            be_gates.append(gate)
+            continue
+        fe_gates.append(gate)
+        if gated_kind in _RENDERING_KINDS:
+            rendering_ids.append(gated_id)
+    return fe_gates, be_gates, rendering_ids
+
+
+def _renders(adapter: KuzuAdapter, gated_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """What each gated component or hook RENDERS (one hop). A failed query is logged; what it read before failing
+    stays."""
+    cypher = (
+        "MATCH (parent:CodeNode)-[r:CodeRelation]->(child:CodeNode) "
+        f"WHERE parent.id IN $gated_ids AND r.type = '{EdgeType.RENDERS.value}' "
+        "RETURN parent.id, child.name, child.kind"
+    )
+    renders: dict[str, list[dict[str, Any]]] = {}
+    try:
+        for parent_id, child_name, child_kind in adapter.query(cypher, {"gated_ids": gated_ids}):
+            renders.setdefault(parent_id, []).append({"name": child_name, "kind": child_kind})
+    except Exception:
+        logger.exception("Failed to query RENDERS edges for gated components")
+    return renders
