@@ -217,6 +217,12 @@ class Reason:
     past: list[str] = field(default_factory=list)  # formatting commits blame looked past to reach this one
 
     @property
+    def blame_fact(self) -> str:
+        """How the owner was found: plain ``git blame`` names the formatting commits, so say which ones were looked
+        past, and the claim can be checked."""
+        return f"git blame: {self.sha[:8]}" + (f", past formatting {', '.join(p[:8] for p in self.past[:3])}" if self.past else "")
+
+    @property
     def gives_a_reason(self) -> bool:
         """The commit says why: an issue it cites, a sentence that states a reason, or a fix-style subject."""
         return not self.mechanical and bool(self.refs or self.stated or _REASON.search(self.subject))
@@ -581,7 +587,8 @@ def check_description(report: Report, d: Description, repo: str | Path | None = 
 def _why(report: Report, d: Description, repo: Path) -> list[Finding]:
     """``description-why``: lines this change removes were added for a reason the description does not address."""
     out: list[Finding] = []
-    seen: set[str] = set()
+    # a fix that undoes-recent-fix already reports is one comment, not two
+    seen: set[str] = {f.facts["commit"] for f in report.findings if f.rule == "undoes-recent-fix"}
     for sid, node, lines in _removed_lines(report):
         for r in why_of_lines(repo, report.base_sha, node.file_path, lines):
             if r.sha in seen or not r.gives_a_reason:
@@ -612,8 +619,7 @@ def _removed_lines(report: Report) -> Iterator[tuple[str, Node, list[int]]]:
 
 def _why_finding(ctx: Context, sid: str, node: Node, r: Reason) -> Finding:
     ref = f" (#{', #'.join(r.refs)})" if r.refs else ""
-    # plain `git blame` names the formatting commit; say which ones were looked past, so the claim can be checked
-    blame = f"git blame: {r.sha[:8]}" + (f", past formatting {', '.join(p[:8] for p in r.past[:3])}" if r.past else "")
+    blame = r.blame_fact
     return Finding(
         rule="description-why", severity="info", confidence=0.5,
         title=f"`{qual_of(sid)}`: lines this change removes were added in {r.sha[:8]} \"{r.subject[:80]}\"{ref}",

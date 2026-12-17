@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from code_intel.qa.history import check_undoes_recent_fix
 from code_intel.review.checks import (
     ALL_CHECKS,
     Context,
@@ -29,6 +30,8 @@ from code_intel.review.snapshot import (
 )
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
+# The graph checks, then the ones that read the repository's history (they need a git repository behind the snapshots)
+DEFAULT_CHECKS = (*ALL_CHECKS, check_undoes_recent_fix)
 
 
 def parse_range(repo: Path, spec: str | None) -> tuple[str, str]:
@@ -88,7 +91,7 @@ def review(
     base: str | None = None,
     head: str | None = None,
     cache_dir: Path | None = None,
-    checks=ALL_CHECKS,
+    checks=DEFAULT_CHECKS,
     log: Callable[[str], None] = lambda _m: None,
 ) -> Report:
     """Review the change *spec* (or *base* → *head*) of the git repository at *repo*."""
@@ -125,7 +128,7 @@ def review_snapshots(
     hsnap: Snapshot,
     diff: Diff,
     *,
-    checks=ALL_CHECKS,
+    checks=DEFAULT_CHECKS,
     report: Report | None = None,
     timings: dict[str, float] | None = None,
 ) -> Report:

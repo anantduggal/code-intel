@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from code_intel.review.checks import ALL_CHECKS
 from code_intel.review.describe import check_description, parse, sentences, why_of_lines
 from code_intel.review.engine import review
 from code_intel.tests import test_review_checks as base
@@ -144,7 +145,8 @@ def _guard_reformatted(shop, reformat_message: str) -> str:
 
 def _review_removing_the_guard(shop):
     _change(shop, "shop/pricing.py", GUARD, "")
-    return review(shop.path, "HEAD~1..HEAD")
+    # the graph checks only: undoes-recent-fix would take over a recent fix (test_qa_history checks that hand-over)
+    return review(shop.path, "HEAD~1..HEAD", checks=ALL_CHECKS)
 
 
 def _why_findings(report, shop, description: str = "Simplify `round_price`."):

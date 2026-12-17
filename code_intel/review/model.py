@@ -22,6 +22,7 @@ RULES: dict[str, str] = {
     "override-drift": "an override and the method it overrides no longer agree",
     "untested-hub-change": "a widely used symbol changed and code-intel's test selection finds no test for it (a note)",
     "logic-flip": "a condition was inverted in a symbol with callers",
+    "undoes-recent-fix": "lines this change rewrites or removes were written by a code fix less than a year ago",
     "new-dead-code": "new or changed code that nothing reaches",
     "description-contradiction": "a claim of the description (no behaviour change, non-breaking, docs/tests only, "
                                  "does not change X) that the diff and the graph contradict",
