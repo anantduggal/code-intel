@@ -204,3 +204,25 @@ def test_an_unchecked_use_on_a_line_the_change_did_not_add_is_not_this_changes_f
     )
     repo.commit("a constant")
     assert [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.rule == "unchecked-none"] == []
+
+
+def test_the_section_is_capped_with_the_most_notable_callees_first(git_repo):
+    helpers = "".join(f"def raises_{i}():\n    raise ValueError({i})\n\n\n" for i in range(5))
+    helpers += "def weak():\n    # FIXME: wrong for empty input\n    return 1\n\n\n"
+    helpers += "def maybe(x):\n    if x:\n        return x\n    return None\n"
+    calls = "".join(f"    raises_{i}()\n" for i in range(5)) + "    weak()\n    maybe(1)\n"
+    repo = git_repo("cap")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/__init__.py", "")
+    repo.write("app/helpers.py", helpers)
+    repo.write("app/main.py", "def run():\n    return 0\n")
+    repo.commit("base")
+    names = ", ".join([*(f"raises_{i}" for i in range(5)), "weak", "maybe"])
+    repo.write("app/main.py", f"from app.helpers import {names}\n\n\ndef run():\n{calls}    return 0\n")
+    repo.commit("run everything")
+    report = review(repo.path, "HEAD~1..HEAD")
+    sid = next(c.id for c in report.changed if c.id.endswith(":run:Function"))
+    lines = contract_lines(report.context, sid)
+    assert len(lines) == 6  # the header and five of the seven callees
+    assert "`weak`" in lines[1] or "`maybe`" in lines[1]  # a weak spot or a None return before a plain raise
+    assert {"`weak`", "`maybe`"} <= {w for ln in lines[1:3] for w in ("`weak`", "`maybe`") if w in ln}
