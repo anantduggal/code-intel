@@ -118,9 +118,34 @@ FILES = {
 }
 
 
-def _repo(root: Path) -> Path:
+# shapes tree-sitter-kotlin 1.1.0 misreads without a syntax error
+MISREAD = {
+    f"{MAIN}/Api.kt": """
+        package shop
+
+        @Target(AnnotationTarget.CLASS)
+        @Retention(AnnotationRetention.BINARY)
+        annotation class Audited
+
+        annotation class Plain
+
+        object `-Legacy` {
+            fun size(): Int = 0
+        }
+        """,
+    f"{MAIN}/Wrapped.kt": """
+        package shop
+
+        class Wrapped(private val inner: Store) : Store by inner {
+            fun extra() {}
+        }
+        """,
+}
+
+
+def _repo(root: Path, files: dict[str, str] = FILES) -> Path:
     repo = root / "shop"
-    for rel, src in FILES.items():
+    for rel, src in files.items():
         p = repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(textwrap.dedent(src).lstrip("\n"))
@@ -274,3 +299,18 @@ def test_build_without_the_grammar_skips_kotlin(tmp_path: Path, monkeypatch: pyt
     assert res.exit_code == 0, res.output
     assert "Language kotlin skipped: its grammar is not installed" in res.output
     assert not any(n.file_path.endswith(".kt") for n in load_graph(db.parent).iter_nodes())
+
+
+@needs_grammar
+def test_shapes_the_grammar_misreads_are_still_symbols(tmp_path: Path) -> None:
+    """The grammar reads an annotation class with annotations before it as an expression (the next bare
+    `annotation class` too), and a delegating class's body as a lambda passed to its delegate. A name in backticks
+    is the compiler's name without them."""
+    db = tmp_path / "o" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(_repo(tmp_path, MISREAD)), "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    nodes = _kotlin(load_graph(db.parent))
+    api, wrapped = f"{MAIN}/Api.kt", f"{MAIN}/Wrapped.kt"
+    assert _meta(nodes[f"{api}:Audited:Interface"])["annotation_type"] is True
+    assert _meta(nodes[f"{api}:Plain:Interface"])["annotation_type"] is True
+    assert {f"{api}:-Legacy:Class", f"{api}:-Legacy.size:Method", f"{wrapped}:Wrapped.extra:Method"} <= set(nodes)
