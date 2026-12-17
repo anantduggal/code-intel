@@ -171,7 +171,9 @@ def answer(
     issues, notes = from_graph(report, with_model=claims is not None)
     out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model)
     if claims is not None and report.context is not None:
-        found, unfound, out.dropped = ground(claims, report)
+        trail: list[dict[str, Any]] = []
+        found, unfound, out.dropped = ground(claims, report, trail)
+        report.stats["pre_gate_issues"] = [_pre_gate(raw, verdict) for raw, verdict in zip(claims, trail, strict=True)]
         out.claims, out.notes = len(claims), out.notes + unfound
         issues = _joined(issues, _distinct(found, out))
     if design is not None and report.context is not None:
@@ -278,9 +280,19 @@ def _graph_issue(f: Finding) -> Issue:
     )
 
 
-def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], list[str], Counter[str]]:
+def _pre_gate(raw: dict[str, Any], verdict: dict[str, Any]) -> dict[str, Any]:
+    """One model claim as the model gave it, before grounding, and what grounding did with it: so a run can be scored
+    on what the model found as well as on what the review kept."""
+    keep = ("path", "line", "what", "symbol", "fix")
+    return {k: raw.get(k) for k in keep} | {"gate": "kept" if verdict["kept"] else f"not grounded: {verdict['reason']}"}
+
+
+def ground(
+    claims: list[dict[str, Any]], report: Report, trail: list[dict[str, Any]] | None = None
+) -> tuple[list[Issue], list[str], Counter[str]]:
     """The model's claims the graph supports, each graded by its evidence; the others DEMOTED to notes with the
-    graph's reason (never dropped: a reader can still see them), and counted by reason."""
+    graph's reason (never dropped: a reader can still see them), and counted by reason. *trail*, when given, gets
+    each claim's verdict in order."""
     ctx = report.context
     verifier, facts = Verifier(ctx, report), Facts(ctx, report)
     kept, notes, demoted = [], [], Counter()
@@ -288,6 +300,8 @@ def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], l
         verdict = verifier(
             claim_of({"path": raw.get("path"), "line": raw.get("line"), "title": raw.get("what", ""), "symbol": raw.get("symbol", "")})
         )
+        if trail is not None:
+            trail.append(verdict)
         if not verdict["kept"]:
             demoted[_reason(verdict["reason"])] += 1
             notes.append(f"not grounded ({verdict['reason']}): {raw.get('what', '')}")
