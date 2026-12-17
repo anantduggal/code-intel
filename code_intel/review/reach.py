@@ -17,7 +17,7 @@ symbol's code carries its line numbers, so a finding about it can name ``path:li
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from code_intel.advanced.budget import Budget, estimate_tokens
@@ -72,12 +72,14 @@ def _neighbours(ix: Index, sid: str, direction: str) -> list[str]:
     return sorted(n for n in ends if n in ix.symbols and not ix.is_test(ix.symbols[n]))
 
 
-def reach_context(ctx: Context, max_tokens: int) -> str:
+def reach_context(ctx: Context, max_tokens: int, *, rank: Callable[[Reached], tuple[int, ...]] | None = None) -> str:
     """The code of the symbols :func:`walk` reaches from the change, nearest first: the longest run of their blocks
-    that fits *max_tokens*."""
+    that fits *max_tokens*. *rank*: a key that orders them before that (``--evidence slices``:
+    :func:`code_intel.review.slices.fact_rank`)."""
     ix = ctx.hix
     found = walk(ix, changed_symbols(ctx))
-    ranked = sorted(found, key=lambda r: (r.hop, list(_WALK).index(r.direction), _size(ix, r.sid), r.sid))
+    first = rank or (lambda _r: ())
+    ranked = sorted(found, key=lambda r: (*first(r), r.hop, list(_WALK).index(r.direction), _size(ix, r.sid), r.sid))
     budget = Budget(max_tokens)
     count = 0
     for block in _blocks(ctx, ranked):
@@ -88,7 +90,8 @@ def reach_context(ctx: Context, max_tokens: int) -> str:
         return ""
     body = budget.text()
     head = (
-        f"Code outside the diff, nearest first: callers {CALLER_HOPS} hop up, callees {CALLEE_HOPS} hops down. "
+        f"Code outside the diff, {'the symbols graph findings point at first, then ' if rank else ''}nearest first: "
+        f"callers {CALLER_HOPS} hop up, callees {CALLEE_HOPS} hops down. "
         f"{count} of {len(found)} symbols, ~{estimate_tokens(body)} tokens"
         + (f"; the rest did not fit the {max_tokens}-token budget." if budget.cut else ".")
     )
