@@ -10,6 +10,11 @@
 - **The shape of an area.** `code-intel overview TARGET` and the opt-in MCP tool `overview` describe a folder, a
   file or a community: its size, entry points, the symbols that do the work, what it depends on, what depends on
   it, and the packages it imports. Every line is counted from the graph, with no model and no network.
+- **What changed lately.** `code-intel changes [TARGET] [--since POINT]` and the opt-in MCP tool `changes` list what
+  changed in and around a symbol, file or folder (or, with no target, the repository) since a ref or a date (30 days
+  by default): the commits that touched it (PRs and stated reasons by the `why` tool's rules, mechanical commits
+  folded), the symbols changed with lines added and removed, counted on today's lines, and a symbol's callers and
+  callees that changed too. It reads local git history only (design decision 0125).
 - **Module pages say why each change was made.** The history on a `code-intel docs` page gives each change its PR,
   issues and the reason its message states, by the `why` tool's rules. Mechanical commits are left out, and the
   commit that added the module is named when the full history was read. Each cited commit is a `history` fact
