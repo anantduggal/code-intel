@@ -26,6 +26,7 @@ from code_intel.review.exception_flow import check_exception_flow
 from code_intel.review.facts import changed_symbol_facts
 from code_intel.review.fields import check_field_contracts
 from code_intel.review.fix_history import check_readds_fixed_code
+from code_intel.review.latency import together
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
 from code_intel.review.snapshot import (
@@ -159,7 +160,12 @@ def review_snapshots(
     t = time.perf_counter()
     ctx = build_context(bsnap, hsnap, diff)
     report.context = ctx
-    report.findings = _merge(run_checks(ctx, checks))
+    if checks is DEFAULT_CHECKS and checks[-1] is check_undoes_recent_fix and bsnap.repo is not None:
+        # Git history reads can block. Keep graph-index caches on the calling thread.
+        graph, history = together(lambda: run_checks(ctx, checks[:-1]), lambda: check_undoes_recent_fix(ctx))
+        report.findings = _merge(graph + history)
+    else:
+        report.findings = _merge(run_checks(ctx, checks))
     report.changed = changed_symbols(ctx)
     selected = _tests_to_run(ctx, report.changed)
     report.tests_to_run = selected[:40]

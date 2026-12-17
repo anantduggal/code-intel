@@ -56,7 +56,14 @@ def api_complete(prompt: str, model: str) -> str:
     from code_intel.extras import require
 
     sdk = require("synthesis", "anthropic")
-    msg = sdk.Anthropic().messages.create(model=model, max_tokens=8000, messages=[{"role": "user", "content": prompt}])
+    with (
+        sdk.Anthropic() as client,
+        client.messages.stream(model=model, max_tokens=8000, messages=[{"role": "user", "content": prompt}]) as stream,
+    ):
+        msg = stream.get_final_message()
+    # Partial JSON must never look like a clean review.
+    if msg.stop_reason == "max_tokens":
+        raise RuntimeError("the review reached its output token limit")
     return "".join(getattr(b, "text", "") for b in msg.content)
 
 

@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from code_intel.review.latency import together
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
 from code_intel.review.snapshot import WORKTREE, git
@@ -210,8 +212,10 @@ def llm_pass(
 
 def _ask(complete: Callable[[str, str], str], prompt: str, model: str, draws: int) -> list[str]:
     """The answers of *draws* parallel calls. A failed call is left out; if every call fails, the first error is raised."""
-    with ThreadPoolExecutor(max_workers=max(1, draws)) as pool:
-        futures = [pool.submit(complete, prompt, model) for _ in range(max(1, draws))]
+    if draws <= 1:
+        return [complete(prompt, model)]
+    with ThreadPoolExecutor(max_workers=draws) as pool:
+        futures = [pool.submit(complete, prompt, model) for _ in range(draws)]
     errors = [e for f in futures if (e := f.exception()) is not None]
     answers = [f.result() for f in futures if f.exception() is None]
     if not answers:
@@ -417,8 +421,12 @@ def issues_pass(
     if facts and report.context is None:
         return Drafts()
     design = design and facts
-    context = pack_context(report, report.context) if facts else None
-    diff = diff_text(repo, report.base_sha, report.head_sha)
+    timings = report.stats.setdefault("timings", {})
+    start = time.perf_counter()
+    if facts:
+        diff, context = together(lambda: diff_text(repo, report.base_sha, report.head_sha), lambda: pack_context(report, report.context))
+    else:
+        diff, context = diff_text(repo, report.base_sha, report.head_sha), None
     prompt = build_prompt(
         diff,
         context,
@@ -433,7 +441,13 @@ def issues_pass(
     report.stats["model_prompt"] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
     out = Drafts()
     walked: list[list[str]] = []
-    for answer in _ask(complete, prompt, model, draws):
+    timings["prompt_s"] = time.perf_counter() - start
+    start = time.perf_counter()
+    try:
+        answers = _ask(complete, prompt, model, draws)
+    finally:
+        timings["model_s"] = time.perf_counter() - start
+    for answer in answers:
         out.issues += [c for c in parse_issues(answer) if not any(_near(c, d) for d in out.issues)]
         out.design += parse_design(answer) if design else []
         walk = parse_walk(answer)
