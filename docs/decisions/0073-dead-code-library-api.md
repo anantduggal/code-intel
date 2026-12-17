@@ -24,19 +24,25 @@ scripts make it an application, which is what Django's git-history oracle needs)
 
 1. **Library directories.** The repository root, when it is a library, and each subproject directory that is one:
    a directory that holds `pyproject.toml`, `setup.py` or `setup.cfg` above Python files, declares no console or GUI
-   scripts, and is not under `tests`, `examples`, `docs`, `tools`, `scripts` and the like. `[tool.code-intel.dead-code]
+   scripts, and is not under `tests`, `examples`, `docs`, `tools`, `scripts` and the like, nor under a private
+   (`_vendor`, `.cache`) or vendored (`vendor`, `third_party`) directory: a copy of another project is not this
+   repository's API. `[tool.code-intel.dead-code]
    public-api = true | false` in the root `pyproject.toml` still decides for the whole repository.
 2. **Public API.** Public names (no `_` component) in public modules of the packages under a library directory, with
    module paths taken from the deepest library directory (a leading `src` or `lib` that is not a package is dropped),
    and the public names a public package's `__init__` imports.
-3. **A module the repository's own launchers run is a program, not API.** A shell script, Makefile, Dockerfile,
-   Procfile, justfile or YAML file that names `path/to/x.py` or runs `-m a.b` makes that module an entry point.
-   Matching errs toward keeping API status:
-   - a path of one part names only a module beside its launcher;
-   - a longer path names every module whose path ends with it;
-   - `-m` needs two or more dotted parts (`-m build` is a tool, not the repository's `build.py`).
+3. **A module the repository's own launchers run is a program, not API.** A tracked shell script, Makefile,
+   Dockerfile, Procfile, justfile or YAML file whose command runs a script makes that module an entry point. Only
+   the script a runner starts counts: the first `.py` argument of `python` (before any `-m` or `-c`), `torchrun`,
+   `deepspeed` or `accelerate launch`, with continuation lines joined and comments dropped. Matching errs toward
+   keeping API status:
+   - a path a command only mentions is not a launch: a linter's argument, a coverage setting, a `COPY` line;
+   - `python -m pkg.mod` is not a launch: it is how a library module with a `__main__` block runs, and a dotted name
+     cannot tell the repository's `http/server.py` from the standard library's `http.server`;
+   - a path of one part names only a module beside its launcher; a longer path names every module whose path ends
+     with it.
 
-   Code: `pipeline/launchers.py`. At most 2,000 launcher files of 256 KiB each are read.
+   Code: `pipeline/launchers.py`. At most 2,000 tracked launcher files, regular files of 256 KiB at most, are read.
 
 ## Alternatives
 
@@ -45,6 +51,9 @@ scripts make it an application, which is what Django's git-history oracle needs)
   application by the same rule as the root, so one rule answers both.
 - **A module with an `if __name__ == "__main__":` block is a program.** 46 of rich's 78 library modules have such a
   block, for demos. Each would lose its API status. A launcher in the repository is a narrower signal of a program.
+- **Any mention of a `.py` path, and `-m`, is a launch** (this rule's first version). A review found lint targets,
+  coverage settings, `COPY` lines and `python -m http.server` turning library modules into programs, and a library
+  module run with `-m` losing its API.
 - **Count a launched module's names as dead whatever else holds.** A launched module can still export helpers that
   other modules import: those keep their callers and imports, as any symbol does. Rule 3 only withdraws the API
   exemption.
@@ -52,8 +61,9 @@ scripts make it an application, which is what Django's git-history oracle needs)
 ## Evidence
 
 - Tests: `code_intel/tests/test_dead_code_public_api.py`. A subproject library, a subproject that declares scripts,
-  packaging under `examples/`, and launched modules (a shell path, `-m` in a Makefile, a one-part path in another
-  directory). The subproject and launcher tests fail without their rule.
+  packaging under `examples/`, private and vendored subprojects, and launched modules (`torchrun` across
+  continuation lines, a Dockerfile `CMD`, a one-part path in another directory). Paths only mentioned (a linter, a
+  coverage setting, `COPY`, a comment) and `-m` runs are not launches. Each test fails without its rule.
 - DEV, definitions (labels as published). Before this change: P 0.71 (22/31), R 0.96, F1 0.815.
   - With rule 1 alone: P 0.79 (19/24), R 0.83, F1 0.809. The COCO false positives go; three reward functions of the
     launched script are lost.

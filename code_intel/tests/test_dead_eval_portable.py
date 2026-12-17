@@ -22,8 +22,8 @@ def test_background_falls_back_to_nice_without_taskpolicy(monkeypatch: pytest.Mo
 
 def test_a_checkout_runs_in_its_own_environment_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DEAD_EVAL_PYTHON", raising=False)
-    cmd, _ = tools.checkout_command(Path("/w/lane"), ["code-intel", "build", "--repo", "r"])
-    assert cmd == ["uv", "run", "-q", "--project", "/w/lane", "--python", "3.12", "code-intel", "build", "--repo", "r"]
+    cmd, _ = tools.checkout_command(Path("/w/tree"), ["code-intel", "build", "--repo", "r"])
+    assert cmd == ["uv", "run", "-q", "--project", "/w/tree", "--python", "3.12", "code-intel", "build", "--repo", "r"]
 
 
 def test_a_shared_interpreter_runs_the_checkout_from_pythonpath(monkeypatch: pytest.MonkeyPatch) -> None:

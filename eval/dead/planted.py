@@ -1041,7 +1041,7 @@ def rescore(repo: str, rerun: tuple[str, ...] = ("vulture-60", "vulture-100")) -
 
     For a change to a runner (e.g. vulture's exclude list) without re-planting or rebuilding graphs.
     """
-    from eval.dead.tools import Flag, run_tool
+    from eval.dead.tools import current_names, flags_cache, load_flags, run_tool
 
     fx = FIXTURES[repo]
     copy = COPIES / f"{repo}-planted"
@@ -1051,9 +1051,10 @@ def rescore(repo: str, rerun: tuple[str, ...] = ("vulture-60", "vulture-100")) -
     res_file = RESULTS / f"planted-{repo}.json"
     # every default tool whose flags are cached for this copy: a run stopped part-way (Django under load) or a
     # later `run --tools code-intel-base code-intel-proto8` adds tools without losing the ones already scored
-    tools_now = [t for t in DEFAULT_TOOLS if (WORK / "flags" / f"{tag}.{t}.json").exists()]
+    tools_now = [t for t in DEFAULT_TOOLS if flags_cache(tag, t).exists()]
     if res_file.exists():
         result = json.loads(res_file.read_text())
+        result["per_tool"] = current_names(result["per_tool"])
         tools_now += [t for t in result["per_tool"] if t not in tools_now]
     else:
         result = {
@@ -1070,8 +1071,7 @@ def rescore(repo: str, rerun: tuple[str, ...] = ("vulture-60", "vulture-100")) -
         if tool in rerun:
             flags_by_tool[tool] = run_tool(tool, copy, tag, index, cache=False)
         else:
-            cached = json.loads((WORK / "flags" / f"{tag}.{tool}.json").read_text())
-            flags_by_tool[tool] = [Flag(**d) for d in cached]
+            flags_by_tool[tool] = load_flags(flags_cache(tag, tool), tool)
     result["per_tool"] = score(plants, flags_by_tool)
     RESULTS.mkdir(parents=True, exist_ok=True)
     res_file.write_text(json.dumps(result, indent=1))
@@ -1079,6 +1079,8 @@ def rescore(repo: str, rerun: tuple[str, ...] = ("vulture-60", "vulture-100")) -
 
 
 def report() -> str:
+    from eval.dead.tools import current_names
+
     rows = [
         "| repo | tool | dead recall (confirmed) | dead recall (any tier) | controls flagged conf / any | "
         "test-only found / wrongly dead | unused import | unused export flagged |",
@@ -1087,7 +1089,7 @@ def report() -> str:
     shape_rows = []
     for path in sorted(RESULTS.glob("planted-*.json")):
         r = json.loads(path.read_text())
-        for tool, t in r["per_tool"].items():
+        for tool, t in current_names(r["per_tool"]).items():
             c = t["controls"]
             to = t["test_only"]
             rows.append(

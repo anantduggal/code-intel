@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from eval.dead import groundtruth
+from eval.dead import groundtruth, tools
 
 
 def _cache(runs: Path, rnd: str, name: str, digest_key: str) -> None:
@@ -47,3 +47,20 @@ def test_a_run_under_the_new_name_wins_and_old_names_still_select_arms(tmp_path:
         "code-intel",
         "code-intel+unreachable",
     ]
+
+
+def test_the_oracles_read_results_cached_under_the_old_tool_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tools, "WORK", tmp_path)
+    (tmp_path / "flags").mkdir()
+    flag = {"tool": "ci-main", "key": "a.py::f", "file": "a.py", "line": 1, "name": "f", "kind": "function"}
+    (tmp_path / "flags" / "click@1.ci-main.json").write_text(json.dumps([{**flag, "tier": "confirmed", "reason": ""}]))
+    cached = tools.flags_cache("click@1", "code-intel-main")
+    assert cached.name == "click@1.ci-main.json"
+    assert [f.tool for f in tools.load_flags(cached, "code-intel-main")] == ["code-intel-main"]
+    assert tools.flags_cache("click@1", "code-intel-base").name == "click@1.code-intel-base.json"  # nothing cached
+    old = {"ci-lane": {"tier": "confirmed"}, "vulture-60": {"tier": None}, "code-intel-now": {"tier": "x"}}
+    assert tools.current_names({**old, "ci-now": {"tier": "old"}}) == {
+        "code-intel": {"tier": "confirmed"},
+        "code-intel-now": {"tier": "x"},
+        "vulture-60": {"tier": None},
+    }

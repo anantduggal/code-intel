@@ -8,7 +8,8 @@ A name is such a root only when all of these hold, so a doubtful case keeps its 
 
 - every statement that binds it in the file is a plain ``import a`` / ``import a.b`` / ``import a.b as name``;
 - the top-level name of each of those modules is no repository module's, matched as inclusively as
-  pipeline/py_imports.py matches modules (``src/shop/cart.py`` claims ``src``, ``shop`` and ``cart``);
+  pipeline/py_imports.py matches modules (``src/shop/cart.py`` claims ``src``, ``shop`` and ``cart``), and is no
+  name the repository's packaging declares (pipeline/package_names.py: ``package_dir={"shop": "src"}``);
 - the file never binds the name another way: every identifier with that text outside import statements is a load
   (no assignment, parameter, ``def``, loop target, ``global`` or ``from`` import).
 """
@@ -18,16 +19,21 @@ from __future__ import annotations
 import functools
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
+from pathlib import Path
 from typing import Any
 
+from pipeline.package_names import declared_import_names
 from pipeline.py_imports import module_keys
 
 _IMPORTS = ("import_statement", "import_from_statement", "future_import_statement")
 
 
-def repo_tops(file_paths: Iterable[str]) -> frozenset[str]:
-    """Every top-level name a repository module can be imported by."""
-    return frozenset(key.split(".", 1)[0] for path in file_paths if path.endswith((".py", ".pyi")) for key in module_keys(path))
+def repo_tops(file_paths: Iterable[str], repo_path: Path | None = None) -> frozenset[str]:
+    """Every top-level name a repository module can be imported by: from its path, and (given *repo_path*) from the
+    repository's packaging metadata and its root directory's name when the root is a package."""
+    paths = [p for p in file_paths if p.endswith((".py", ".pyi"))]
+    tops = {key.split(".", 1)[0] for path in paths for key in module_keys(path)}
+    return frozenset(tops | (declared_import_names(repo_path, paths) if repo_path is not None else frozenset()))
 
 
 def foreign_roots(tree: Any, tops: frozenset[str], loads: Mapping[str, int]) -> frozenset[str]:

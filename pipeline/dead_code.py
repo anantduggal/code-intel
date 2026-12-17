@@ -1553,9 +1553,13 @@ def _setup_declares_scripts(project_dir: Path) -> bool:
     return False
 
 
+_VENDORED_DIRS = frozenset({"vendor", "vendored", "third_party", "thirdparty", "site-packages"})
+
+
 def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     """Directories below the root that hold Python files and their own packaging metadata, outside tests, docs,
-    examples and the other non-package directories."""
+    examples and the other non-package directories, and outside private (``_vendor``) and vendored ones: a copy of
+    someone else's library is not this repository's API."""
     dirs: set[str] = set()
     for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and node.file_path.endswith(".py"):
@@ -1564,9 +1568,13 @@ def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     return sorted(
         d
         for d in dirs
-        if not _NON_PACKAGE_DIRS.intersection(Path(d).parts)
+        if not _NON_PACKAGE_DIRS.intersection(Path(d).parts) and not _private_or_vendored(Path(d).parts)
         and any((repo_path / d / name).is_file() for name in _PACKAGING_FILES)
     )
+
+
+def _private_or_vendored(parts: tuple[str, ...]) -> bool:
+    return any(p.startswith(("_", ".")) or p in _VENDORED_DIRS for p in parts)
 
 
 def _public_api_roots(

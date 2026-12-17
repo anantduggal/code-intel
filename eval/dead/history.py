@@ -666,7 +666,7 @@ def evaluate(
     repos: list[str] | None, tools: tuple[str, ...], max_django_parents: int = 4, scored_name: str = "history-cases-scored.jsonl"
 ) -> list[dict]:
     from eval.dead.symbols import Index, inventory
-    from eval.dead.tools import run_tool
+    from eval.dead.tools import current_names, run_tool
 
     cases = [c for c in load_cases() if repos is None or c["repo"] in repos]
     by_parent: dict[tuple[str, str], list[dict]] = defaultdict(list)
@@ -680,6 +680,7 @@ def evaluate(
     if scored_file.exists():
         for line in scored_file.read_text().splitlines():
             r = json.loads(line)
+            r["per_tool"] = current_names(r["per_tool"])
             prior[(r["repo"], r["commit"], r["key"])] = r
     django_done = 0
     scored: list[dict] = []
@@ -742,11 +743,14 @@ def _score_row(c: dict, status: dict[str, str], verdicts: dict[str, dict[str, st
 
 
 def report(tools: tuple[str, ...] = (*EVAL_TOOLS, "code-intel-now", "code-intel")) -> str:
+    from eval.dead.tools import current_names
+
     merged: dict[tuple[str, str, str], dict] = {}
     for scored_file in sorted(RESULTS.glob("history-cases-scored*.jsonl")):
         for line in scored_file.read_text().splitlines():
             if line.strip():
                 r = json.loads(line)
+                r["per_tool"] = current_names(r["per_tool"])
                 k = (r["repo"], r["commit"], r["key"])
                 if k in merged:
                     merged[k]["per_tool"].update(r["per_tool"])

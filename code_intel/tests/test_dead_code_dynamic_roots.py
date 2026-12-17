@@ -185,7 +185,49 @@ def stray():
 
 
 def run():
-    return DateFormat().format("I"), Cache().get("x"), make_getter("x")
+    return DateFormat().format("I"), Cache().get("x"), make_getter("x"), Unrelated()
+"""
+
+TWO_STEP = """\
+import re
+
+
+class View:
+    def dispatch(self, method):
+        handler = getattr(self, method.lower(), self.not_allowed)
+        return handler()
+
+    def not_allowed(self):
+        return 405
+
+
+class Detail(View):
+    def get(self):
+        return 200
+
+
+class Store:
+    def read(self, name):
+        value = getattr(self, name)
+        return value
+
+    def compute(self):
+        return 3
+
+
+class Other:
+    def get(self):
+        return 1
+
+    def I(self):
+        return 2
+
+
+FLAGS = re.I
+
+
+def run():
+    return Detail().dispatch("GET"), Store().read("x"), Other(), FLAGS
 """
 
 
@@ -199,6 +241,17 @@ def test_a_computed_getattr_on_self_that_is_called_reaches_the_class_family(tmp_
     assert _status(graph, "shop/fmt.py:Unrelated.I:Method") == "dead"
     assert _status(graph, "shop/fmt.py:Cache.compute:Method") == "dead"  # getattr(self, name) not called: data
     assert _status(graph, "shop/fmt.py:stray:Function") == "dead"
+
+
+def test_a_computed_getattr_on_self_assigned_and_then_called_reaches_the_class_family(tmp_path: Path) -> None:
+    # Django's View.dispatch: handler = getattr(self, method, ...); return handler(...). Assigned but never called,
+    # it reads data; and re.I reads the re module, not Other.I
+    graph = build_python_graph(tmp_path, {"shop/views.py": TWO_STEP, "main.py": "from shop.views import run\nrun()\n"})
+    assert _status(graph, "shop/views.py:Detail.get:Method") == "alive"
+    assert "computed getattr on self" in _reason(graph, "shop/views.py:Detail.get:Method")
+    assert _status(graph, "shop/views.py:Store.compute:Method") == "dead"
+    assert _status(graph, "shop/views.py:Other.get:Method") == "dead"
+    assert _status(graph, "shop/views.py:Other.I:Method") == "dead"
 
 
 def test_setattr_with_a_prefix_keeps_nothing_alive(tmp_path: Path) -> None:
