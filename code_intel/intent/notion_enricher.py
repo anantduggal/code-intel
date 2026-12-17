@@ -12,8 +12,10 @@ from __future__ import annotations
 import functools
 import hashlib
 import logging
+from collections import Counter
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 import backoff
 
@@ -137,6 +139,84 @@ def _extract_notion_content(notion: NotionClient, page_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Linking one PR
+# ---------------------------------------------------------------------------
+
+# What became of one PR; each outcome is one of EnrichmentResult's counts.
+_Outcome = Literal["high", "medium", "none", "error"]
+
+
+@dataclass(frozen=True)
+class _LinkedPr:
+    """One PR's saved link, as the Notion tiers read it."""
+
+    key: str  # the PR number as the state file keys it
+    linear_issue_id: str
+    title: str
+    commit_sha: str
+
+
+def _find_notion_page(
+    notion: NotionClient, pr: _LinkedPr, link: dict[str, str]
+) -> tuple[dict[str, Any] | None, Literal["high", "medium", "none"]]:
+    """Search Notion for the PR's design doc: by its Linear issue's title ("high"), else by its own title ("medium")."""
+    page: dict[str, Any] | None = None
+    confidence: Literal["high", "medium", "none"] = "none"
+    if pr.linear_issue_id:
+        linear_title = link.get("linear_issue_title", "")
+        if linear_title:
+            pages = _notion_search(notion, linear_title)
+            if pages:
+                page, confidence = pages[0], "high"
+    if page is None and pr.title:
+        pages = _notion_search(notion, pr.title)
+        if pages:
+            page, confidence = pages[0], "medium"
+    return page, confidence
+
+
+def _page_record(page: dict[str, Any], page_id: str, content: str, confidence: str, pr: _LinkedPr) -> IntentRecord:
+    """The intent record for a Notion page linked to a PR, its id the first 16 hex digits of the page id's SHA-256."""
+    page_title = _extract_page_title(page)
+    raw_text = _smart_truncate(f"{page_title} {content}", _MAX_CONTENT_BYTES)
+    page_id_hash = hashlib.sha256(page_id.encode()).hexdigest()[:16]
+    return IntentRecord(
+        _id=f"notion:{page_id_hash}",
+        content=content,
+        source_type=SOURCE_TYPE_NOTION,
+        commit_sha=pr.commit_sha,
+        pr_number=int(pr.key) if pr.key.isdigit() else None,
+        author="",
+        date="",
+        file_paths=[],
+        symbol_ids=[],
+        annotation_type="",
+        raw_text=raw_text,
+        match_confidence=confidence,
+        linear_issue_id=pr.linear_issue_id,
+        notion_page_id=page_id,
+    )
+
+
+def _link_page(notion: NotionClient, pr: _LinkedPr, link: dict[str, str]) -> tuple[_Outcome, IntentRecord | None]:
+    """Find the Notion page behind one PR: the outcome and, on a match, the record to upsert.
+
+    A page without an id, or one that yields no content, is the "error" outcome; any other failure raises.
+    """
+    page, confidence = _find_notion_page(notion, pr, link)
+    if page is None:
+        logger.debug("No Notion page found for PR #%s: %s", pr.key, pr.title or pr.linear_issue_id)
+        return "none", None
+    page_id = page.get("id", "")
+    if not page_id:
+        return "error", None
+    content = _extract_notion_content(notion, page_id)
+    if not content:
+        return "error", None
+    return confidence, _page_record(page, page_id, content, confidence, pr)
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -183,96 +263,28 @@ def enrich_with_notion_docs(
         return EnrichmentResult(0, 0, 0, 0, 0)
 
     records: list[IntentRecord] = []
-    high = 0
-    medium = 0
-    no_match = 0
-    errors = 0
-
-    for pr_key, link_data in links.items():
-        # Skip PRs that already have a Notion page linked (incremental mode)
-        if not full_enrichment and link_data.get("notion_page_id"):
-            continue
-
-        linear_issue_id = link_data.get("linear_issue_id", "")
-        pr_title = link_data.get("pr_title", "")
-        commit_sha = link_data.get("commit_sha", "")
-
+    outcomes: Counter[_Outcome] = Counter()
+    for pr_key, link in links.items():
+        if not full_enrichment and link.get("notion_page_id"):
+            continue  # incremental mode: this PR already has its page
+        pr = _LinkedPr(
+            key=pr_key,
+            linear_issue_id=link.get("linear_issue_id", ""),
+            title=link.get("pr_title", ""),
+            commit_sha=link.get("commit_sha", ""),
+        )
+        # The guard covers the search, the record and the saved page id: one bad PR counts as an error.
         try:
-            page: dict[str, Any] | None = None
-            confidence = "none"
-
-            # Tier 1: Search by Linear issue title (high confidence)
-            if linear_issue_id:
-                linear_title = link_data.get("linear_issue_title", "")
-                if linear_title:
-                    pages = _notion_search(notion, linear_title)
-                    if pages:
-                        page = pages[0]
-                        confidence = "high"
-
-            # Tier 2: Search by PR title (medium confidence)
-            if page is None and pr_title:
-                pages = _notion_search(notion, pr_title)
-                if pages:
-                    page = pages[0]
-                    confidence = "medium"
-
-            if page is not None:
-                page_id = page.get("id", "")
-                if not page_id:
-                    errors += 1
-                    continue
-
-                # Extract content
-                content = _extract_notion_content(notion, page_id)
-                if not content:
-                    errors += 1
-                    continue
-
-                page_title = _extract_page_title(page)
-                raw_text = _smart_truncate(f"{page_title} {content}", _MAX_CONTENT_BYTES)
-
-                # Build record ID: notion:{sha256(page_id)[:16]}
-                page_id_hash = hashlib.sha256(page_id.encode()).hexdigest()[:16]
-
-                pr_number: int | None = None
-                if pr_key.isdigit():
-                    pr_number = int(pr_key)
-
-                record = IntentRecord(
-                    _id=f"notion:{page_id_hash}",
-                    content=content,
-                    source_type=SOURCE_TYPE_NOTION,
-                    commit_sha=commit_sha,
-                    pr_number=pr_number,
-                    author="",
-                    date="",
-                    file_paths=[],
-                    symbol_ids=[],
-                    annotation_type="",
-                    raw_text=raw_text,
-                    match_confidence=confidence,
-                    linear_issue_id=linear_issue_id,
-                    notion_page_id=page_id,
-                )
+            outcome, record = _link_page(notion, pr, link)
+            if record is not None:
                 records.append(record)
-
-                # Update enrichment state for cross-reference backfill
-                link_data["notion_page_id"] = page_id
-
-                if confidence == "high":
-                    high += 1
-                else:
-                    medium += 1
-            else:
-                no_match += 1
-                logger.debug("No Notion page found for PR #%s: %s", pr_key, pr_title or linear_issue_id)
-
-        except Exception:  # noqa: BLE001 - one PR must not stop the batch; it is counted in `errors`
+                # Read back by the cross-reference backfill, and by the next incremental run.
+                link["notion_page_id"] = record.notion_page_id
+        except Exception:  # noqa: BLE001 - one PR must not stop the batch; it counts as an error
             logger.warning("Error processing PR #%s for Notion enrichment", pr_key, exc_info=True)
-            errors += 1
+            outcome = "error"
+        outcomes[outcome] += 1
 
-    # Batch upsert
     upserted = 0
     if records:
         upserted = store.upsert_batch(records)
@@ -280,8 +292,8 @@ def enrich_with_notion_docs(
 
     return EnrichmentResult(
         records_upserted=upserted,
-        high_confidence=high,
-        medium_confidence=medium,
-        no_match=no_match,
-        errors=errors,
+        high_confidence=outcomes["high"],
+        medium_confidence=outcomes["medium"],
+        no_match=outcomes["none"],
+        errors=outcomes["error"],
     )
