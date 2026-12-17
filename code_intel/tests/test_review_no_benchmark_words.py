@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import re
+import sys
 import tokenize
 from pathlib import Path
 
@@ -50,13 +51,46 @@ def _texts(path: Path) -> list[tuple[int, str]]:
     return out
 
 
+#: The one module allowed to name libraries, as facts about them (an import name, a dotted call prefix); prose there
+#: is checked like anywhere else, and so are item ids, benchmark words and calibration claims.
+LIBRARY_FACTS = "code_intel/review/libraries.py"
+_REPO_RULES = ("an evaluation repository", "a common-word repository named as a repository")
+_DOTTED = re.compile(r"[A-Za-z_]\w*(\.\w+)*\.?")
+
+
+def _library_fact(path: Path, why: str, text: str) -> bool:
+    """In the library-facts module, a repository-name hit on a string that is only an import name or a dotted prefix
+    (``"httpx"``, ``"httpx."``, ``"httpx.Client"``): a fact about a library, not a benchmark reference."""
+    inner = text.strip().strip("\"'").strip()
+    return path.relative_to(ROOT).as_posix() == LIBRARY_FACTS and why in _REPO_RULES and bool(_DOTTED.fullmatch(inner))
+
+
 def hits(path: Path) -> list[str]:
     return [
         f"{path.relative_to(ROOT)}:{n}: {why}: {m.group(0)!r}"
         for n, text in _texts(path)
         for why, rx in RULES.items()
-        if (m := rx.search(text))
+        if (m := rx.search(text)) and not _library_fact(path, why, text)
     ]
+
+
+def test_every_library_fact_cites_its_source():
+    """Each entry of the library-facts module (when it exists) rests on the library's public docs, never an item."""
+    if not (ROOT / LIBRARY_FACTS).exists():
+        pytest.skip("no library-facts module yet")
+    from code_intel.review import libraries  # pyright: ignore[reportAttributeAccessIssue]
+
+    entries = list(libraries.LIBRARIES)
+    assert entries and all(str(getattr(e, "source", "")).strip() for e in entries)
+
+
+def test_only_library_names_and_prefixes_are_exempt_in_the_library_facts_module(tmp_path, monkeypatch):
+    fake = tmp_path / "code_intel" / "review" / "libraries.py"
+    fake.parent.mkdir(parents=True)
+    fake.write_text('PREFIX = "httpx."\nNAME = "flask"\nPROSE = "a Flask app context"\n# see b7-002c38d4c5\n')
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    found = hits(fake)
+    assert [h.split(": ")[1] for h in found] == ["an evaluation repository", "an item id"]  # the prose and the id only
 
 
 def test_the_scan_covers_the_review_prompts_and_not_this_file():
