@@ -64,6 +64,38 @@ FILES = {
         }
         }  // namespace kv
     """,
+    "cc/types.h": """
+        #pragma once
+        namespace kv {
+        class MutexLock {
+         public:
+          explicit MutexLock(int* mu) {}
+        };
+        class Slice {
+         public:
+          Slice(const char* d) {}
+          Slice(const Slice& other) {}
+          void clear() {}
+        };
+        class Maker {
+         public:
+          Maker(int n) {}
+        };
+        }  // namespace kv
+    """,
+    "cc/open.cc": """
+        #include <string>
+        #include "types.h"
+        namespace kv {
+        void Open(int* mu) {
+          MutexLock l(mu);
+          Slice("tmp");
+          Maker* m = new Maker(3);
+          std::string s;
+          s.clear();
+        }
+        }  // namespace kv
+    """,
 }
 
 
@@ -118,3 +150,18 @@ def test_an_inherited_method_is_found_in_the_base_class(calls) -> None:
 
 def test_a_receiver_of_unknown_type_with_a_name_no_class_has_gets_no_edge(calls) -> None:
     assert not any("Run" in callee for callee in callees(calls, "kv::DB::Scan()"))
+
+
+def test_a_construction_calls_the_constructor_and_a_copy_constructor_comes_last(calls) -> None:
+    """`T x(..)`, `T(..)` and `new T(..)` call T's constructor; of two taking one argument, `Slice("tmp")` converts a
+    string rather than copying a Slice."""
+    assert callees(calls, "kv::Open(int* mu)") == {
+        "kv::MutexLock::MutexLock(int* mu)",
+        "kv::Slice::Slice(const char* d)",
+        "kv::Maker::Maker(int n)",
+    }
+
+
+def test_a_receiver_declared_with_a_type_from_outside_the_repository_gets_no_edge(calls) -> None:
+    """`s.clear()` on a std::string is not `Slice::clear`, though Slice is the one repository class with a clear."""
+    assert not any("clear" in callee for callee in callees(calls, "kv::Open(int* mu)"))

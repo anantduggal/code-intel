@@ -51,6 +51,7 @@ _TIER = {
     "scope": "import_resolved",
     "overload": "import_resolved",
     "receiver": "receiver_method",
+    "constructor": "import_resolved",
     "unique_method": "global_fuzzy",
 }
 _CONFIDENCE = {
@@ -63,6 +64,7 @@ _CONFIDENCE = {
     "scope": 1.0,
     "overload": 0.9,
     "receiver": 0.9,
+    "constructor": 1.0,
     "unique_method": 0.7,
 }
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")

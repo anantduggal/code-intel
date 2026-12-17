@@ -7,10 +7,12 @@ already holds (`leveldb::DBImpl::Get`):
   receiver   `x.f()`, `x->f()`: a member of `x`'s declared type, as written for a parameter, a local (`auto x = new
              T` is a T), a field of the calling class, or `this`. A smart pointer (`std::unique_ptr<T>`) is its T. A
              virtual call reaches the method of the declared type, as the compiler resolves it;
-  unique     a call on a receiver of unknown type, when one class alone has a method of that name.
+  constructor  `T x(..)`, `T(..)` and `new T(..)` call T's constructor;
+  unique     a call on a receiver of unknown type, when one class alone has a method of that name. A receiver
+             declared with a type from outside the repository (`std::string s`) gets no edge.
 Of overloads (one qualified name defined several times), the one whose parameters fit the number of arguments.
-A macro the file sees is called as in C (cfamily_calls.py), and so are the calls its body makes. Constructors, calls
-of operators and calls through a function pointer get no edge.
+A macro the file sees is called as in C (cfamily_calls.py), and so are the calls its body makes. Calls of operators,
+implicit conversions and calls through a function pointer get no edge.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ _RECORDS = frozenset({"class_specifier", "struct_specifier", "union_specifier"})
 _TYPE_WORDS = re.compile(r"\b(?:const|volatile|struct|class|union|typename|mutable|static|constexpr)\b|[*&]")
 _SMART = re.compile(r"^(?:std::)?(?:unique_ptr|shared_ptr|weak_ptr)\s*<(.+)>$")
 _TEMPLATE_ARGS = re.compile(r"<[^<>]*>")
+_OUTSIDE = ""  # the class of a value declared with a type from outside the repository (`std::string s`)
 _TWIN = re.compile(r"#\d+$")  # a second definition of one name carries its line: `kv::DB::Get#5`
 
 
@@ -114,11 +117,15 @@ class _Members:
             return found or []
         return next((m for b in self.layout(cls)[1] if (m := self.member(b, name, depth + 1))), [])
 
+    def constructors(self, cls: str) -> list[Node]:
+        return self.by_qual.get(f"{cls}::{cls.rsplit('::', 1)[-1]}", [])
+
     def field_type(self, cls: str, name: str, depth: int = 0) -> str | None:
-        """The class a field of ``cls`` (or of a base) holds, by its declared type."""
+        """The class a field of ``cls`` (or of a base) holds, by its declared type; _OUTSIDE for a type from outside
+        the repository, None for no such field."""
         fields, bases = self.layout(cls)
         if name in fields:
-            return self.class_named(fields[name], _scopes(f"{cls}::x"))
+            return self.class_named(fields[name], _scopes(f"{cls}::x")) or _OUTSIDE
         return next((t for b in bases if depth < 8 and (t := self.field_type(b, name, depth + 1))), None)
 
     def layout(self, cls: str) -> tuple[dict[str, str], list[str]]:
@@ -211,13 +218,13 @@ class _Caller:
         if expr.type == "field_expression":
             inner, field = expr.child_by_field_name("argument"), expr.child_by_field_name("field")
             cls = self.type_of(inner) if inner is not None else None
-            return self.members.field_type(cls, self.text(field)) if cls and field is not None else None
+            return self.members.field_type(cls, self.text(field)) if cls and field is not None else cls and None
         return None
 
     def _name_type(self, name: str) -> str | None:
         """A parameter's or local's declared class, else a field's of the calling class."""
         if name in self.locals:
-            return self.members.class_named(self.locals[name], self.scopes)
+            return self.members.class_named(self.locals[name], self.scopes) or _OUTSIDE
         return self.members.field_type(self.cls, name) if self.cls else None
 
 
@@ -228,10 +235,11 @@ class _CppResolver:
         self.members, self.functions = members, functions
 
     def resolve(self, call, caller: _Caller) -> tuple[Node | None, str, str]:
-        """(target, rule, the name as written) for one call expression."""
+        """(target, rule, the name as written) for a call, a `new T(..)`, or a declaration constructing `T x(..)`."""
+        if call.type != "call_expression":
+            return self._construction(call, caller)
         callee = call.child_by_field_name("function")
-        arguments = call.child_by_field_name("arguments")
-        argc = len([a for a in arguments.named_children if a.type != "comment"]) if arguments is not None else 0
+        argc = _argc(call.child_by_field_name("arguments"))
         if callee is None:
             return None, "unread", ""
         if callee.type in _SCOPED:
@@ -242,13 +250,30 @@ class _CppResolver:
 
     def _scoped(self, callee, caller: _Caller, argc: int) -> tuple[Node | None, str, str]:
         written = _bare(caller.text(callee.child_by_field_name("name") if callee.type == "template_function" else callee))
-        if callee.type == "identifier":
-            macro, rule = self.functions.resolve(written, caller.path)
-            if macro is not None and (macro.metadata or {}).get("macro"):
-                return macro, rule, written
+        macro, rule = self._macro(written, caller) if callee.type == "identifier" else (None, "")
+        if macro is not None:
+            return macro, rule, written
         found = self.members.member(caller.cls, written) if caller.cls and "::" not in written else []
         found = found or self.members.lookup(written, caller.scopes)
+        if not found and (cls := self.members.class_named(written, caller.scopes)):  # `Slice(x)`: a temporary
+            return (*_fitting(self.members.constructors(cls), argc, "constructor"), written)
         return (*_fitting(found, argc, "scope"), written)
+
+    def _macro(self, written: str, caller: _Caller) -> tuple[Node | None, str]:
+        """The macro a bare name calls, when the file sees one: the preprocessor replaces it before lookup."""
+        found, rule = self.functions.resolve(written, caller.path)
+        return (found, rule) if found is not None and (found.metadata or {}).get("macro") else (None, "")
+
+    def _construction(self, node, caller: _Caller) -> tuple[Node | None, str, str]:
+        """`new T(..)`, and `T x(..)`: T's constructor. `T x(a)` with a bare name for an argument reads to the grammar
+        as a function `x` taking a parameter of type `a` (C++'s most vexing parse); in a body, it constructs a T."""
+        kind, arguments = _constructed(node)
+        if kind is None or arguments is None or arguments.type not in ("argument_list", "parameter_list"):
+            return None, "not_a_construction", ""
+        cls = self.members.class_named(caller.text(kind), caller.scopes)
+        if cls is None:
+            return None, "not_a_repository_class", ""
+        return (*_fitting(self.members.constructors(cls), _argc(arguments), "constructor"), cls)
 
     def _on_receiver(self, callee, caller: _Caller, argc: int) -> tuple[Node | None, str, str]:
         receiver, field = callee.child_by_field_name("argument"), callee.child_by_field_name("field")
@@ -256,22 +281,43 @@ class _CppResolver:
             return None, "unread", ""
         name = _bare(caller.text(field.child_by_field_name("name") if field.type == "template_method" else field))
         cls = caller.type_of(receiver) if receiver is not None else None
-        if cls is not None:
+        if cls:
             return (*_fitting(self.members.member(cls, name), argc, "receiver"), name)
+        if cls == _OUTSIDE:  # `s.clear()` on a std::string is not the one repository class with a `clear`
+            return None, "receiver_outside_the_repository", name
         owners = {_qual(m).rsplit("::", 1)[0] for m in self.members.methods_named.get(name, [])}
         if len(owners) == 1:
             return (*_fitting(self.members.methods_named[name], argc, "unique_method"), name)
         return None, "receiver_unknown", name
 
 
+def _constructed(node):
+    """(the type written, the arguments) of a `new T(..)` or of a declarator in a declaration `T x(..)`."""
+    if node.type == "new_expression":
+        return node.child_by_field_name("type"), node.child_by_field_name("arguments")
+    field = "value" if node.type == "init_declarator" else "parameters"
+    return node.parent.child_by_field_name("type"), node.child_by_field_name(field)
+
+
+def _argc(arguments) -> int:
+    return len([a for a in arguments.named_children if a.type != "comment"]) if arguments is not None else 0
+
+
 def _fitting(found: list[Node], argc: int, rule: str) -> tuple[Node | None, str]:
-    """Of the definitions under one name, the one whose parameters take ``argc`` arguments (overloads), or the only one."""
+    """Of the definitions under one name, the one whose parameters take ``argc`` arguments (overloads), or the only one.
+    A copy or move constructor comes last: `FilePath(name)` written out converts a name, it does not copy a path."""
     if not found:
         return None, "not_a_repository_function"
     if len(found) == 1:
         return found[0], rule
-    fit = [n for n in found if _arity(n.parameters)[0] <= argc <= _arity(n.parameters)[1]]
-    return (fit[0], "overload") if fit else (found[0], "overload")
+    fit = [n for n in found if _arity(n.parameters)[0] <= argc <= _arity(n.parameters)[1]] or found
+    return sorted(fit, key=_copies)[0], "overload"
+
+
+def _copies(n: Node) -> bool:
+    """Whether a method is a copy or move constructor: its one parameter is its own class, by reference."""
+    params = (n.parameters or "").strip()[1:-1]
+    return bool(re.fullmatch(rf"\s*(?:const\s+)?{re.escape(n.name)}\s*&{{1,2}}\s*\w*\s*", params))
 
 
 def _caller_node(members: _Members, f: ParsedFile, definition) -> Node | None:
@@ -303,10 +349,11 @@ def trace_calls(graph, files: list[ParsedFile], language: str = "cpp") -> dict[s
 
 
 def _calls(body):
-    """Each call expression in a body, in source order; those inside arguments and lambdas included."""
+    """Each call, `new T(..)` and `T x(..)` in a body, in source order; those inside arguments and lambdas included."""
     stack = [body]
     while stack:
         node = stack.pop()
-        if node.type == "call_expression":
+        declarator = node.type in ("init_declarator", "function_declarator")
+        if node.type in ("call_expression", "new_expression") or (declarator and node.parent.type == "declaration"):
             yield node
         stack.extend(reversed(node.named_children))
