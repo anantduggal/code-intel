@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import multiprocessing
 import pickle
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -207,13 +210,39 @@ class SnapshotBuilder:
             files = sorted(set(tracked_worktree(self.repo)))
             return Snapshot(ref, WORKTREE, self.repo, build_graph(self.repo, files, self.log), files)
         sha = resolve_ref(self.repo, ref)
-        root = self._scratch / sha
-        if not root.exists():
-            root.mkdir(parents=True)
-            extract(self.repo, sha, root)
-        files = [f for f in tracked_at(self.repo, sha) if (root / f).is_file()]  # export-ignore'd files are absent
-        graph = self._cached(sha, root, files)
-        return Snapshot(ref, sha, root, graph, files, repo=self.repo)
+        graph, files, _ = commit_side(self.repo, sha, self._scratch / sha, self.cache_dir, self._version, self.log)
+        return Snapshot(ref, sha, self._scratch / sha, graph, files, repo=self.repo)
+
+    def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
+        """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
+
+        Two commits build at once, in two worker processes: the builds are independent and CPU-bound, so a large
+        repository's review waits about one build instead of two, for the graphs :meth:`at` builds. A working tree,
+        one commit twice, or a machine that cannot start worker processes (no POSIX semaphores, as in some sandboxes)
+        builds here, in turn."""
+        shas = [ref if ref == WORKTREE else resolve_ref(self.repo, ref) for ref in (base, head)]
+        try:
+            pool = None if WORKTREE in shas or shas[0] == shas[1] else ProcessPoolExecutor(2, multiprocessing.get_context("spawn"))
+        except (OSError, NotImplementedError):
+            pool = None
+        if pool is None:
+            return self._in_turn(base, head)
+        with pool:
+            jobs = [pool.submit(commit_side, self.repo, sha, self._scratch / sha, self.cache_dir, self._version)
+                    for sha in shas]
+            (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (job.result() for job in jobs)
+        return (Snapshot(base, shas[0], self._scratch / shas[0], bgraph, bfiles, repo=self.repo),
+                Snapshot(head, shas[1], self._scratch / shas[1], hgraph, hfiles, repo=self.repo),
+                {"base_graph_s": bsecs, "head_graph_s": hsecs, "graphs_at_once": 1})
+
+    def _in_turn(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
+        sides: list[Snapshot] = []
+        secs: dict[str, float] = {"graphs_at_once": 0}
+        for name, ref in (("base", base), ("head", head)):
+            t = time.perf_counter()
+            sides.append(self.at(ref))
+            secs[f"{name}_graph_s"] = round(time.perf_counter() - t, 3)
+        return sides[0], sides[1], secs
 
     def from_dir(self, root: Path, files: list[str], label: str = "TREE") -> Snapshot:
         """A snapshot of a folder that is not a commit (a mutated copy of a tree, for tests and evaluations)."""
@@ -222,28 +251,47 @@ class SnapshotBuilder:
     def scratch(self) -> Path:
         return self._scratch
 
-    def _cached(self, sha: str, root: Path, files: list[str]) -> KnowledgeGraph:
-        if self.cache_dir is None:
-            return build_graph(root, files, self.log)
-        key = f"{tree_id(self.repo, sha)}-{self._version}"
-        path = self.cache_dir / f"{key}.pickle"
-        if path.exists():
-            try:
-                with open(path, "rb") as f:
-                    return pickle.load(f)
-            except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError) as exc:
-                # a corrupt cache file, or one written by code whose classes changed: rebuild it
-                logger.info("review cache %s unreadable (%s); rebuilding", path, exc)
-        graph = build_graph(root, files, self.log)
+
+
+def _quiet(_message: str) -> None:
+    pass
+
+
+def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
+                log: Callable[[str], None] = _quiet) -> tuple[KnowledgeGraph, list[str], float]:
+    """One commit of *repo*, extracted into *root*: its files, its graph (built, or read from *cache_dir*) and the
+    seconds that took. A module function, so a worker process can run it for one side of a review."""
+    t = time.perf_counter()
+    if not root.exists():
+        root.mkdir(parents=True)
+        extract(repo, sha, root)
+    files = [f for f in tracked_at(repo, sha) if (root / f).is_file()]  # export-ignore'd files are absent
+    return _cached(repo, sha, root, files, cache_dir, version, log), files, round(time.perf_counter() - t, 3)
+
+
+def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path | None, version: str,
+            log: Callable[[str], None]) -> KnowledgeGraph:
+    if cache_dir is None:
+        return build_graph(root, files, log)
+    key = f"{tree_id(repo, sha)}-{version}"
+    path = cache_dir / f"{key}.pickle"
+    if path.exists():
         try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            with open(tmp, "wb") as f:
-                pickle.dump(graph, f, protocol=5)
-            tmp.replace(path)
-        except OSError as exc:
-            logger.info("review cache not written (%s)", exc)
-        return graph
+            with open(path, "rb") as f:
+                return pickle.load(f)
+        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError) as exc:
+            # a corrupt cache file, or one written by code whose classes changed: rebuild it
+            logger.info("review cache %s unreadable (%s); rebuilding", path, exc)
+    graph = build_graph(root, files, log)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump(graph, f, protocol=5)
+        tmp.replace(path)
+    except OSError as exc:
+        logger.info("review cache not written (%s)", exc)
+    return graph
 
 
 def tracked_worktree(repo: Path) -> list[str]:
