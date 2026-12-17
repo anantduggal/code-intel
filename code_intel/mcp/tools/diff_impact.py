@@ -123,7 +123,7 @@ def _rank_symbols_by_callers(
 
 
 # ---------------------------------------------------------------------------
-# Main format function
+# The reply: format_diff_impact, then its steps in the order it takes them
 # ---------------------------------------------------------------------------
 
 
@@ -173,14 +173,14 @@ def format_diff_impact(
     logger.info(f"diff_impact completed in {time.perf_counter() - start:.3f}s")
     parts += _report_lines(radius, include)
     if include_hints:
-        parts.append(diff_impact_hints(radius.total, len(radius.symbols), radius.capped))
+        parts.append(diff_impact_hints(_tier_total(radius.merged), len(radius.symbols), radius.capped))
     return "\n".join(parts)
 
 
 @dataclass(frozen=True)
 class _BlastRadius:
-    """What the traversal found: the changed symbols analysed (at most ``_MAX_CHANGED_SYMBOLS``), each one's own
-    tiers, and the tiers merged across them (filtered by the scope) with the processes they reach."""
+    """What the traversal found: the changed symbols analysed (``_cap_changed``), each one's own tiers, and the tiers
+    merged across them, with the processes those reach. Only the merged tiers are filtered by the scope."""
 
     symbols: list[dict[str, Any]]
     capped: bool
@@ -188,15 +188,11 @@ class _BlastRadius:
     merged: dict[str, list[dict[str, Any]]]
     processes: dict[str, list[str]]
 
-    @property
-    def total(self) -> int:
-        """How many symbols the merged tiers hold."""
-        return sum(len(self.merged[t]) for t in _TIER_ORDER)
-
 
 def _blast_radius(adapter: KuzuAdapter, symbols: list[dict[str, Any]], max_depth: int, scope: ScopeType) -> _BlastRadius:
-    """Traverse from every changed symbol across all repositories; the scope only filters what is shown."""
-    symbols, capped = _capped(adapter, symbols)
+    """Traverse from every changed symbol across all repositories. The scope then filters the merged tiers, and so the
+    summary and the tier lists; each changed symbol's own tiers, in the per-symbol section, stay unfiltered."""
+    symbols, capped = _cap_changed(adapter, symbols)
     per_symbol = {sym["id"]: _batch_bfs(adapter, sym["id"], max_depth) for sym in symbols}
     merged, _root_map = _merge_bfs_results(per_symbol)
     if scope is not None:
@@ -204,22 +200,10 @@ def _blast_radius(adapter: KuzuAdapter, symbols: list[dict[str, Any]], max_depth
     return _BlastRadius(symbols, capped, per_symbol, merged, _batch_process_lookup(adapter, merged))
 
 
-def _report_lines(radius: _BlastRadius, include: list[str] | None) -> list[str]:
-    """The title, the one-line summary, then the sections ``include`` expands, in a fixed order."""
-    shown = _expanded(include)
-    lines = [*_header_lines(len(radius.symbols), radius.capped), _summary_line(radius.total, radius.merged, radius.processes), ""]
-    if "summary" in shown:
-        lines += _tier_lists(radius.merged)
-    if "processes" in shown:
-        lines += _process_lines(radius.processes)
-    if "per_symbol" in shown:
-        lines += _per_symbol_lines(radius.symbols, radius.per_symbol, list_affected="all" in shown)
-    return lines
-
-
-def _capped(adapter: KuzuAdapter, symbols: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    """At most ``_MAX_CHANGED_SYMBOLS`` changed symbols, the most called first kept in their own order, and whether
-    any were dropped."""
+def _cap_changed(adapter: KuzuAdapter, symbols: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """The changed symbols to traverse from, and whether the cap applied. Up to ``_MAX_CHANGED_SYMBOLS`` symbols are
+    all kept. Beyond that, only those whose ids rank among the ``_MAX_CHANGED_SYMBOLS`` most called are kept, in their
+    original order."""
     if len(symbols) <= _MAX_CHANGED_SYMBOLS:
         return symbols, False
     ranked = _rank_symbols_by_callers(adapter, [s["id"] for s in symbols])
@@ -227,18 +211,36 @@ def _capped(adapter: KuzuAdapter, symbols: list[dict[str, Any]]) -> tuple[list[d
     return [s for s in symbols if s["id"] in top_ids], True
 
 
-def _expanded(include: list[str] | None) -> frozenset[str]:
-    """The sections ``include`` expands: "summary", "processes", "per_symbol". "all" expands every one, and also
-    lists each changed symbol's affected symbols."""
-    if include is not None and "all" in include:
-        return frozenset({"summary", "processes", "per_symbol", "all"})
-    return frozenset(include or [])
+def _report_lines(radius: _BlastRadius, include: list[str] | None) -> list[str]:
+    """The title, the one-line summary, then the sections ``include`` expands, in a fixed order."""
+    sections, list_affected = _expanded(include)
+    process_names = _process_names(radius.processes)
+    lines = [*_header_lines(len(radius.symbols), radius.capped), _summary_line(radius.merged, process_names), ""]
+    if "summary" in sections:
+        lines += _tier_lists(radius.merged)
+    if "processes" in sections:
+        lines += _process_lines(radius.processes, process_names)
+    if "per_symbol" in sections:
+        lines += _per_symbol_lines(radius.symbols, radius.per_symbol, list_affected)
+    return lines
+
+
+def _expanded(include: list[str] | None) -> tuple[frozenset[str], bool]:
+    """The sections ``include`` expands ("summary", "processes", "per_symbol"), and whether the per-symbol section
+    lists each changed symbol's affected symbols. "all" turns on everything."""
+    expand_all = include is not None and "all" in include
+    tags = frozenset(include or [])
+    if expand_all:
+        return frozenset({"summary", "processes", "per_symbol"}), True
+    return tags, False
 
 
 def _header_lines(changed_count: int, capped: bool) -> list[str]:
     """The title, and the cap warning when the changed symbols were capped."""
     if not capped:
         return [f"# Diff Impact ({changed_count} changed symbols)\n"]
+    # Known wording bug, kept as it is: both counts are taken after the cap, so they repeat it ("25 of 25"), and the
+    # number of symbols the diff changed is lost.
     return [
         f"# Diff Impact ({changed_count} of {changed_count} symbols, capped at {_MAX_CHANGED_SYMBOLS})\n",
         f"*{changed_count} changed symbols (showing top {_MAX_CHANGED_SYMBOLS} by caller count). "
@@ -246,9 +248,14 @@ def _header_lines(changed_count: int, capped: bool) -> list[str]:
     ]
 
 
+def _tier_total(tiers: dict[str, list[dict[str, Any]]]) -> int:
+    """How many symbols the tiers hold."""
+    return sum(len(tiers[t]) for t in _TIER_ORDER)
+
+
 def _tier_counts(tiers: dict[str, list[dict[str, Any]]]) -> list[str]:
-    """``"3 direct"``, ``"1 indirect"``, …: the non-empty tiers' sizes, in tier order."""
-    return [f"{len(tiers[t])} {t}" for t in _TIER_ORDER if tiers[t]]
+    """``"3 WILL BREAK"``, ``"1 LIKELY AFFECTED"``, …: the size of each tier that holds a symbol, in tier order."""
+    return [f"{len(tiers[t])} {t}" for t in _TIER_ORDER if len(tiers[t]) > 0]
 
 
 def _process_names(tier_processes: dict[str, list[str]]) -> set[str]:
@@ -259,10 +266,10 @@ def _process_names(tier_processes: dict[str, list[str]]) -> set[str]:
     return names
 
 
-def _summary_line(total: int, merged_tiers: dict[str, list[dict[str, Any]]], tier_processes: dict[str, list[str]]) -> str:
+def _summary_line(merged_tiers: dict[str, list[dict[str, Any]]], process_names: set[str]) -> str:
     """The merged blast radius in one line, always shown: the total, each tier's size, and the processes reached."""
-    return " -- ".join([f"**{total} symbols affected**", *_tier_counts(merged_tiers),
-                        f"{len(_process_names(tier_processes))} processes impacted"])
+    parts = [f"**{_tier_total(merged_tiers)} symbols affected**", *_tier_counts(merged_tiers)]
+    return " -- ".join([*parts, f"{len(process_names)} processes impacted"])
 
 
 def _affected_line(sym: dict[str, Any]) -> str:
@@ -276,13 +283,14 @@ def _tier_lists(merged_tiers: dict[str, list[dict[str, Any]]]) -> list[str]:
     lines: list[str] = []
     for tier_name in _TIER_ORDER:
         if tier_syms := merged_tiers[tier_name]:
-            lines += [f"## {tier_name} ({len(tier_syms)})\n", *map(_affected_line, tier_syms), ""]
+            lines += [f"## {tier_name} ({len(tier_syms)})\n", *[_affected_line(s) for s in tier_syms], ""]
     return lines
 
 
-def _process_lines(tier_processes: dict[str, list[str]]) -> list[str]:
-    """The processes each tier reaches, when any tier reaches one."""
-    if not _process_names(tier_processes):
+def _process_lines(tier_processes: dict[str, list[str]], process_names: set[str]) -> list[str]:
+    """The processes each tier reaches. Nothing at all, not even the closing blank line, when no tier reaches one
+    (and then a tier missing from ``tier_processes`` is never looked up)."""
+    if not process_names:
         return []
     lines = [f"**Affected processes ({t}):** {', '.join(tier_processes[t])}" for t in _TIER_ORDER if tier_processes[t]]
     return [*lines, ""]
@@ -296,12 +304,14 @@ def _per_symbol_lines(
     lines = ["## Per-Symbol Breakdown\n"]
     for sym in symbols:
         sym_tiers = per_symbol_tiers[sym["id"]]
+        counts = _tier_counts(sym_tiers)
         ref_str = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
-        if counts := _tier_counts(sym_tiers):
-            total = sum(len(sym_tiers[t]) for t in _TIER_ORDER)
-            lines.append(f"### {ref_str}: {total} affected ({', '.join(counts)})\n")
+        if counts:
+            lines.append(f"### {ref_str}: {_tier_total(sym_tiers)} affected ({', '.join(counts)})\n")
         else:
             lines.append(f"### {ref_str}: 0 affected\n")
         if list_affected:
-            lines += [*(_affected_line(s) for t in _TIER_ORDER for s in sym_tiers[t]), ""]
+            for tier_name in _TIER_ORDER:
+                lines += [_affected_line(s) for s in sym_tiers[tier_name]]
+            lines.append("")
     return [*lines, ""]
