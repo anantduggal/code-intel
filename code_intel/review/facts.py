@@ -37,7 +37,6 @@ from code_intel.review.snapshot import git
 KINDS = ("caller", "callee", "test", "history", "doc")
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
 MAX_TESTS = 5  # per changed symbol, closest first
-MAX_CALLEES = 10  # per changed symbol: what the changed code relies on, for judging its own lines
 BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the model reads instead of the change
 CODE_ENTRIES = 12  # of those, the ones shown with their code; the rest are one line each
 CODE_BUDGET = 12_000  # characters of code in the block, so the diff stays the bulk of what the model reads
@@ -69,11 +68,14 @@ def changed_symbol_facts(ctx: Context, changed: list[ChangedSymbol], findings: l
     broken = {(e.path, e.line) for f in findings if f.rule == "broken-call" for e in f.evidence}
     out: dict[str, Fact] = {}
     for c in changed:
-        node = ctx.hix.symbols.get(c.id)
+        sid = ctx.renamed.get(c.id, ctx.moved.get(c.id, c.id))
+        node = ctx.hix.symbols.get(sid)
         if node is None or ctx.hix.is_test(node):
             continue  # removed symbols: removed-still-referenced already lists what still uses them
-        for fact in [*caller_facts(ctx, c.id, broken), *callee_facts(ctx, c.id), *test_facts(ctx.hix, c.id)]:
-            out.setdefault(fact.id, fact)
+        for fact in [*caller_facts(ctx, sid, broken), *callee_facts(ctx, sid), *test_facts(ctx.hix, sid)]:
+            # A shared target reached indirectly first can be another changed symbol's direct dependency.
+            if fact.id not in out or _tier(fact) < _tier(out[fact.id]):
+                out[fact.id] = fact
     return list(out.values())
 
 
@@ -119,7 +121,7 @@ def _caller(ctx: Context, sid: str, path: str, line: int | None, depth: int, in_
     return Fact(f"caller:{path}:{line}", "caller", sid, path, line, text, fact, proof=broken)
 
 
-def callee_facts(ctx: Context, sid: str, limit: int = MAX_CALLEES) -> list[Fact]:
+def callee_facts(ctx: Context, sid: str, limit: int | None = None) -> list[Fact]:
     """The functions *sid* calls, to depth 2, outside test code, at their definitions: depth 1 first."""
     ix, seen, out = ctx.hix, {sid}, []
     level = [(sid, "")]
@@ -140,7 +142,7 @@ def callee_facts(ctx: Context, sid: str, limit: int = MAX_CALLEES) -> list[Fact]
                     )
                 )
         level = nxt
-    return out[:limit]
+    return sorted(out, key=_tier)[:limit]
 
 
 def test_facts(ix: Index, sid: str, limit: int = MAX_TESTS) -> list[Fact]:
@@ -161,11 +163,15 @@ def merge(facts: list[Fact], more: list[Fact]) -> list[Fact]:
 
 
 def _tier(f: Fact) -> int:
-    """Prompt order: proofs, direct callers, direct callees, second-hop callers, tests, second-hop callees. Tests come
-    after the callers: the selection reaches some through many hops, and a caller that breaks is the likelier miss."""
+    """Protect proofs and direct cross-file calls before spending slots on local or indirect sites."""
+    if f.proof:
+        return 0
+    if f.kind == "callee" and f.fact == "callee, 1 hop" and f.path != f.symbol.rsplit(":", 2)[0]:
+        return 1
     near = ", 2 hops" not in f.fact
-    order = {("caller", True): 1, ("history", True): 1, ("callee", True): 2, ("caller", False): 3, ("test", True): 4, ("callee", False): 5}
-    return 0 if f.proof else order.get((f.kind, near), 4)
+    order = {("caller", True): 2, ("history", True): 2, ("callee", True): 3, ("caller", False): 4, ("test", True): 5, ("callee", False): 6}
+    return order.get((f.kind, near), 5)
+
 
 
 def evidence_block(
