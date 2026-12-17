@@ -1123,6 +1123,9 @@ def _return_text(fn: Node | None, file_path: str) -> tuple[str | None, str]:
     return (ret, fn.file_path) if fn is not None and ret else (None, file_path)
 
 
+_ATTR_NESTING = 8  # attribute types typed through other attributes' types, at most this deep
+
+
 class _ClassResolver:
     """Resolve type text to class node ids and look methods up through base classes."""
 
@@ -1139,6 +1142,7 @@ class _ClassResolver:
         self.methods = class_method_index
         self._method_cache: dict[tuple[str, str], str | None] = {}
         self._attr_cache: dict[tuple[str, str], str | None] = {}
+        self._attr_nesting = 0  # attr_type calls in progress (see _ATTR_NESTING)
 
     def class_ref(self, ann: str, file_path: str) -> str | None:
         name = _normalize_annotation(ann)
@@ -1221,7 +1225,7 @@ class _ClassResolver:
         if owner is None:
             return None
         if how == "attr_of":
-            return self.attr_type(owner, step, depth + 1)
+            return self.attr_type(owner, step)
         return self._returns(self._method(owner, step), owner)
 
     def _item_class(
@@ -1389,18 +1393,23 @@ class _ClassResolver:
             return ["annotation", ret], prop.file_path
         return None, class_id.rsplit(":", 2)[0]
 
-    def attr_type(self, class_id: str, attr: str, depth: int = 0) -> str | None:
-        """The class of ``self.<attr>`` on ``class_id``: its attribute table, a base's, or a typed property."""
+    def attr_type(self, class_id: str, attr: str) -> str | None:
+        """The class of ``self.<attr>`` on ``class_id``: its attribute table, a base's, or a typed property.
+
+        A fact about the class, so it is cached, and worked out with a fresh depth budget: never cut short by how deep
+        the chain that first asks for it is (``a.b.c.d`` must not hide ``a.b`` from a later ``a.b.m()``). Attribute
+        types made of attribute types nest ``_ATTR_NESTING`` deep at most; past that the answer is unknown, uncached."""
         key = (class_id, attr)
         if key in self._attr_cache:
             return self._attr_cache[key]
+        if self._attr_nesting >= _ATTR_NESTING:
+            return None
         self._attr_cache[key] = None  # cycle guard
-        found = None
-        if depth <= 4:
-            hint, where = self.attr_hint(class_id, attr)
-            if hint:
-                owner = next((c for c in [class_id] if c.rsplit(":", 2)[0] == where), class_id)
-                found = self.from_hint((hint[0], hint[1]), where, ctx_class=owner, depth=depth + 1)
+        self._attr_nesting += 1
+        hint, where = self.attr_hint(class_id, attr)
+        owner = next((c for c in [class_id] if c.rsplit(":", 2)[0] == where), class_id)
+        found = self.from_hint((hint[0], hint[1]), where, ctx_class=owner, depth=1) if hint else None
+        self._attr_nesting -= 1
         self._attr_cache[key] = found
         return found
 

@@ -118,3 +118,15 @@ def test_a_name_assigned_from_a_chain_is_typed_where_it_is_bound(tmp_path: Path)
     graph = build_python_graph(tmp_path, {**SHOP, "app.py": app}, dead_code=False)
     calls = {e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id == "app.py:checkout.inner:Function"}
     assert TOTAL in calls
+
+
+@pytest.mark.parametrize("first", ["price.amount.strip()", "price.amount.digits.strip()"])
+def test_an_attribute_type_does_not_depend_on_how_deep_it_was_first_looked_up(tmp_path: Path, first: str) -> None:
+    # ``first`` asks for Till.line's type several steps deep before ``price.rounded()`` asks for it shallowly
+    app = (
+        "from shop.cart import Line\n\n\nclass Till:\n    def __init__(self, line: Line):\n        self.line = line\n\n"
+        f"    def ring(self):\n        price = self.line.price\n        {first}\n        return price.rounded()\n"
+    )
+    graph = build_python_graph(tmp_path, {**SHOP, "app.py": app}, dead_code=False)
+    calls = {e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id == "app.py:Till.ring:Method"}
+    assert ROUNDED in calls
