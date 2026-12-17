@@ -26,6 +26,7 @@ out instead of calling every function dead.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -41,6 +42,19 @@ from pipeline.languages.java_calls import erase
 SPEC = LanguageSpec(id="kotlin", extensions=frozenset({".kt"}), grammar_module="tree_sitter_kotlin", queries=())
 
 _BODIES = frozenset({"class_body", "enum_class_body"})
+# Layouts tree-sitter-kotlin 1.1.0 fails to parse, with the words to blank before parsing (the group named `w`), and
+# the words in it to keep. Blanking keeps every byte offset and line, and loses only modifiers and annotations:
+# - a primary constructor alone on the line after its class name with two or more modifiers or annotations before it
+#   (`class ByteString` / `internal actual constructor(`); with one it parses. Its visibility is kept;
+# - an annotation alone on the line before a property's accessor (`val size` / `@JvmName("size")` / `get() = ..`),
+#   which the grammar fails on when the property has no declared type.
+_GRAMMAR_TRAPS = (
+    (
+        re.compile(rb"\b(?:class|object)[ \t]+[^\n{(]*\n[ \t]*(?P<w>(?:@[\w.]+(?:\([^()\n]*\))?[ \t]+|\w+[ \t]+){2,})constructor\b"),
+        re.compile(rb"\b(?:public|protected|internal|private)\b"),
+    ),
+    (re.compile(rb"^[ \t]*(?P<w>@[\w.:]+(?:\([^()\n]*\))?)[ \t]*\n[ \t]*(?:get|set)\b", re.MULTILINE), None),
+)
 _OBJECTS: dict[str, tuple[NodeKind, str]] = {
     "object_declaration": (NodeKind.CLASS, "object"),
     "companion_object": (NodeKind.CLASS, "companion"),
@@ -79,6 +93,18 @@ class Facts:
     package: str
     defs: list[_Def]
     has_error: bool
+
+
+def _mask_grammar_traps(source: bytes) -> bytes:
+    """``source`` with the words of ``_GRAMMAR_TRAPS`` blanked to spaces."""
+    out = bytearray(source)
+    for trap, keep in _GRAMMAR_TRAPS:
+        for m in trap.finditer(source):
+            start, end = m.span("w")
+            out[start:end] = b" " * (end - start)
+            for k in keep.finditer(source, start, end) if keep is not None else ():
+                out[k.start() : k.end()] = k.group()
+    return bytes(out)
 
 
 def _first(node, types) -> Any:
@@ -269,7 +295,7 @@ class KotlinPlugin(BaseLanguagePlugin):
         self.stats = Counter()
         for fnode in sorted(files, key=lambda n: n.file_path):
             try:
-                source = (ctx.root / fnode.file_path[len(mount) :]).read_bytes().replace(b"\x00", b" ")
+                source = _mask_grammar_traps((ctx.root / fnode.file_path[len(mount) :]).read_bytes().replace(b"\x00", b" "))
             except OSError:
                 self.stats["unreadable"] += 1
                 continue

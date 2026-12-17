@@ -26,8 +26,20 @@ extension properties, type aliases and declarations inside function bodies, lamb
 bodies are not symbols. An `expect` declaration and its `actual` are two nodes with one qualified name; their
 `modifiers` say which is which. Files whose header says "DO NOT EDIT" are skipped.
 
-Known gap: the grammar (1.1.0) does not parse the body of a `fun interface`. The interface is a node, but its method
-is not.
+The grammar, tree-sitter-kotlin 1.1.0, misreads some Kotlin. The plug-in works around what it can:
+- **Read wrongly, with no syntax error, and recovered from the tree:**
+  - an annotation class with annotations before it, read as an expression;
+  - the body of `class C : I by d { .. }`, read as a lambda passed to `d`;
+  - a name in backticks, which keeps its backticks in the tree.
+- **Fails to parse, so the words that trip it are blanked before parsing.** Blanking keeps every byte offset and line:
+  - two or more modifiers or annotations before a primary constructor alone on the line after its class name
+    (`class ByteString` / `internal actual constructor(`). The constructor keeps its visibility and loses the rest;
+  - an annotation alone on the line before the getter of a property with no declared type.
+
+Known gaps, where the grammar fails and nothing is recovered: the body of a `fun interface` (the interface is a node,
+its method is not), and a soft keyword used as a name: an assignment to a variable named `final`, an argument named
+`suspend` (`suspend = { .. }`), or a call to `get(..)` on the line after a local `val`. The rest of the enclosing
+declaration's symbols are then lost.
 
 ## Accuracy
 

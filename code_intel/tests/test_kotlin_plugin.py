@@ -140,6 +140,26 @@ MISREAD = {
             fun extra() {}
         }
         """,
+    # the grammar fails on these: masked before parsing
+    f"{MAIN}/Ledger.kt": """
+        package shop
+
+        class Ledger
+        @PublishedApi internal constructor(val id: Int) {
+            fun balance(): Int = 0
+        }
+        """,
+    f"{MAIN}/Meter.kt": """
+        package shop
+
+        class Meter {
+            val size
+                @JvmName("size")
+                get() = 1
+
+            fun read(): Int = 0
+        }
+        """,
 }
 
 
@@ -314,3 +334,17 @@ def test_shapes_the_grammar_misreads_are_still_symbols(tmp_path: Path) -> None:
     assert _meta(nodes[f"{api}:Audited:Interface"])["annotation_type"] is True
     assert _meta(nodes[f"{api}:Plain:Interface"])["annotation_type"] is True
     assert {f"{api}:-Legacy:Class", f"{api}:-Legacy.size:Method", f"{wrapped}:Wrapped.extra:Method"} <= set(nodes)
+
+
+@needs_grammar
+def test_layouts_the_grammar_fails_on_are_masked_and_keep_their_lines(tmp_path: Path) -> None:
+    """A primary constructor alone on the line after its class name with two words before it, and an annotation
+    alone on the line before an untyped property's getter, fail to parse. Their extra words are blanked to spaces,
+    so every line stays where it was, and the constructor keeps its visibility."""
+    db = tmp_path / "o" / "graph.db"
+    res = CliRunner().invoke(cli, ["build", "--repo", str(_repo(tmp_path, MISREAD)), "--db", str(db)])
+    assert res.exit_code == 0, res.output
+    nodes = _kotlin(load_graph(db.parent))
+    ledger, meter = f"{MAIN}/Ledger.kt", f"{MAIN}/Meter.kt"
+    assert (nodes[f"{ledger}:Ledger.balance:Method"].start_line, nodes[f"{meter}:Meter.read:Method"].start_line) == (5, 8)
+    assert _meta(nodes[f"{ledger}:Ledger.Ledger:Method"])["visibility"] == "internal"
