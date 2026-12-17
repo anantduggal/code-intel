@@ -1,19 +1,24 @@
 """C calls (L3): every `name(args)` written in a function body, linked to the repository function the name resolves to.
 
-C has one namespace for functions and a call names its callee directly, so a call resolves by name, the way the
-linker reaches a definition from the calling file:
-  file      a function defined in the calling file (a `static` one is visible nowhere else);
-  unique    the one function of that name another file offers: a non-`static` definition, or a `static` one in a
-            header (`static inline` helpers are defined in the headers that callers include);
-  sibling   when several files offer one, the one in the calling file's directory. Otherwise none: two programs of
+C has one namespace for functions and a call names its callee directly, so a call resolves by name, as the
+preprocessor and then the linker reach a definition from the calling file. What the file sees comes first: itself
+and every header it includes, directly or through other headers (the include edges):
+  file      a macro or function of the calling file (a `static` function is visible nowhere else);
+  included  the one macro, or else `static inline` function, of a header the file includes. A macro the file sees
+            wins over a function of the same name, since the name is replaced before the compiler sees it
+            (`#define sdsfree hi_sdsfree`); a macro in a header the file does not include is never called. Two that
+            the file sees (one macro in two `#if` branches) give no edge.
+Else the linker's choice among other files' non-`static` functions:
+  unique    the only one of that name;
+  sibling   when several files define it, the one in the calling file's directory. Otherwise none: two programs of
             one repository (a server and its command-line client) may each define the name, and a guess would link
             the wrong one.
-A function-like macro is a function node named `NAME!`, and an invocation `M(x)` is a call of it, resolved the same
-way. Its expansion runs in the calling function, so the calls written in its body are calls of that function too,
-resolved from the calling file, as the preprocessor pastes them there (`luaC_barrierback(L, p, v)` calls
-`luaC_barrierback_`, through `luaC_objbarrierback`). Such an edge records the invoked macro as `via_macro`. A macro
-invoked inside another's body is followed, but it is that body's call: the caller gets no edge to it (clang, too, puts
-that reference at the outer macro's definition).
+A macro is a node named `NAME!`, and `M(x)` is a call of it. Its expansion runs in the calling function, so the calls
+its body makes are calls of that function too, resolved from the calling file, as the preprocessor pastes them there
+(`luaC_barrierback(L, p, v)` calls `luaC_barrierback_`, through `luaC_objbarrierback`; `sdsfree(s)` calls
+`hi_sdsfree`). Such an edge records the invoked macro as `via_macro`. A macro invoked inside another's body is
+followed, but it is that body's call: the caller gets no edge to it (clang, too, puts that reference at the outer
+macro's definition).
 A name no repository function has (libc, a local function pointer) gets no edge, nor does a call through a pointer
 (`L->f(x)`, `(*fp)(x)`): which function it reaches is decided at run time.
 """
@@ -31,8 +36,9 @@ from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile
 _HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".h++", ".inl"})
 # each rule as the graph's shared resolution tiers name it (pipeline/invariants.py), and how sure a link by it is: the
 # one definition a linker would reach is certain; one picked from several by folder is not
-_TIER = {"file": "same_file", "unique": "import_resolved", "sibling": "global_fuzzy"}
-_CONFIDENCE = {"file": 1.0, "unique": 1.0, "sibling": 0.8}
+_TIER = {"file": "same_file", "included": "import_resolved", "unique": "import_resolved", "sibling": "global_fuzzy"}
+_CONFIDENCE = {"file": 1.0, "included": 1.0, "unique": 1.0, "sibling": 0.8}
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 # a macro body's text: strings, characters and comments are blanked first; a call there is `name(` not written after
 # `.`, `->` or `##` (a member through a pointer; a pasted name: `luaV_##op(`)
 _LITERALS = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?\*/|//[^\n]*', re.DOTALL)
@@ -43,28 +49,62 @@ _NOT_CALLED = frozenset(
 )
 
 
+def _is_macro(n: Node) -> bool:
+    return bool((n.metadata or {}).get("macro"))
+
+
+class _Includes:
+    """What a file sees: itself and each header it includes, directly or through other headers (the include edges)."""
+
+    def __init__(self, graph) -> None:
+        files = {n.id: n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
+        self._direct: dict[str, list[str]] = defaultdict(list)
+        for e in graph.get_edges(edge_type=EdgeType.IMPORTS):
+            if e.source_id in files and e.target_id in files:
+                self._direct[files[e.source_id]].append(files[e.target_id])
+        self._closures: dict[str, frozenset[str]] = {}
+
+    def closure(self, path: str) -> frozenset[str]:
+        if path not in self._closures:
+            seen, stack = {path}, [path]
+            while stack:
+                for header in self._direct.get(stack.pop(), ()):
+                    if header not in seen:
+                        seen.add(header)
+                        stack.append(header)
+            self._closures[path] = frozenset(seen)
+        return self._closures[path]
+
+
 class _Functions:
-    """The repository's functions of one language, by name, and which of them other files can call."""
+    """The repository's functions and macros of one language, by name, and which of them a file can call."""
 
     def __init__(self, graph, language: str) -> None:
         self.by_name: dict[str, list[Node]] = defaultdict(list)
         self.by_start: dict[tuple[str, int], str] = {}
         for n in graph.iter_nodes():
-            if n.kind == NodeKind.FUNCTION and (n.metadata or {}).get("language") == language:
+            if (n.metadata or {}).get("language") != language:
+                continue
+            if n.kind == NodeKind.FUNCTION or (n.kind == NodeKind.CONSTANT and _is_macro(n)):
                 self.by_name[n.name].append(n)
+            if n.kind == NodeKind.FUNCTION:
                 self.by_start[(n.file_path, n.start_line or 0)] = n.id
+        self.includes = _Includes(graph)
         self._expansions: dict[tuple[str, str], list[tuple[Node, str]]] = {}
 
     @staticmethod
     def body_calls(n: Node) -> list[str]:
-        """The names a function-like macro's body calls, in order; none for a function, whose calls are traced."""
-        if not (n.metadata or {}).get("macro") or not n.source:
+        """The names a macro's body calls, in order: a function-like macro's `name(..)`s, or the one name an object-like
+        macro stands for (`#define sdsfree hi_sdsfree`: `sdsfree(s)` calls `hi_sdsfree`). None for a function."""
+        if not _is_macro(n) or not n.source:
             return []
         head = _DEFINE_HEAD.match(n.source.lstrip())
         if head is None:
             return []
-        params = set(re.findall(r"\w+", head.group(2) or ""))
-        body = _LITERALS.sub(" ", n.source.lstrip()[head.end() :])
+        body = _LITERALS.sub(" ", n.source.lstrip()[head.end() :]).strip()
+        if head.group(2) is None:
+            return [body] if _IDENTIFIER.fullmatch(body) else []
+        params = set(re.findall(r"\w+", head.group(2)))
         return [m for m in _BODY_CALL.findall(body) if m not in params and m not in _NOT_CALLED]
 
     def expansion(self, macro: Node, path: str) -> list[tuple[Node, str]]:
@@ -85,19 +125,36 @@ class _Functions:
         return self._expansions[key]
 
     @staticmethod
-    def _offered(n: Node) -> bool:
-        """Whether a file other than its own can call it: not `static`, or `static` in a header."""
-        return bool((n.metadata or {}).get("exported")) or PurePosixPath(n.file_path).suffix in _HEADER_SUFFIXES
+    def _linkable(n: Node) -> bool:
+        """Whether a file that does not see it can still reach it: a function, not `static` (or `static` in a header,
+        for a header whose includes the edges miss)."""
+        exported = bool((n.metadata or {}).get("exported"))
+        return not _is_macro(n) and (exported or PurePosixPath(n.file_path).suffix in _HEADER_SUFFIXES)
 
     def resolve(self, name: str, path: str) -> tuple[Node, str] | tuple[None, str]:
         """The function a call of ``name`` in ``path`` reaches, and the rule that found it (or why none did)."""
         candidates = self.by_name.get(name)
         if not candidates:
             return None, "not_a_repository_function"
-        own = [n for n in candidates if n.file_path == path]
+        seen = self._seen(candidates, path)
+        if seen:
+            return self._one_seen(seen, path)
+        return self._from_another_file(path, [n for n in candidates if self._linkable(n)])
+
+    def _seen(self, candidates: list[Node], path: str) -> list[Node]:
+        """The definitions under one name that a file sees; only the macros, if it sees one: the name is replaced
+        before the compiler, and so the linker, sees it."""
+        sees = self.includes.closure(path)
+        seen = [n for n in candidates if n.file_path in sees]
+        return [n for n in seen if _is_macro(n)] or seen
+
+    @staticmethod
+    def _one_seen(found: list[Node], path: str) -> tuple[Node, str] | tuple[None, str]:
+        """Of the definitions under one name that a file sees: its own, else the one in a header it includes."""
+        own = [n for n in found if n.file_path == path]
         if own:
             return own[0], "file"
-        return self._from_another_file(path, [n for n in candidates if self._offered(n)])
+        return (found[0], "included") if len(found) == 1 else (None, "twins")
 
     @staticmethod
     def _from_another_file(path: str, offered: list[Node]) -> tuple[Node, str] | tuple[None, str]:
