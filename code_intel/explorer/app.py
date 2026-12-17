@@ -62,7 +62,7 @@ from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
 from code_intel.mcp.tools.feature_flag import register_feature_flag_tool
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees
-from code_intel.mcp.tools.impact_answer import format_impact_answer
+from code_intel.mcp.tools.impact_answer import format_callees, format_impact_answer
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
 from code_intel.mcp.tools.query import format_query_results
@@ -369,14 +369,23 @@ def register_tools(
         )
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
-    async def impact(symbol: str, max_depth: int = 3, include: list[str] | None = None) -> str | CallToolResult:
+    async def impact(
+        symbol: str, max_depth: int = 3, include: list[str] | None = None, direction: str = "callers"
+    ) -> str | CallToolResult:
+        if direction not in ("callers", "callees", "both"):
+            return tool_error(Status.BAD_INPUT, f"direction is callers, callees or both, not {direction!r}")
         r = _resolve(symbol)
         if r.node_id is None:
             return _unresolved(r)
-        return r.message + format_impact_answer(
-            r.node_id, graph, max_depth, staleness_header,
-            symbols=search_engine.symbols if search_engine is not None else None, include=include,
-        )
+        parts = []
+        if direction != "callees":
+            parts.append(format_impact_answer(
+                r.node_id, graph, max_depth, staleness_header,
+                symbols=search_engine.symbols if search_engine is not None else None, include=include,
+            ))
+        if direction != "callers":
+            parts.append(format_callees(r.node_id, graph, max_depth, "" if parts else staleness_header, roots=roots))
+        return r.message + "\n\n".join(parts)
 
     @mcp.tool(structured_output=False)
     async def detect_changes(

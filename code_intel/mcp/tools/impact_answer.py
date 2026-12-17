@@ -12,17 +12,22 @@ The traversal is ``impact._batch_bfs`` (reverse CALLS, confidence tiers); this m
 from __future__ import annotations
 
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from code_intel.mcp.formatting import qualified_name_of, stable_key
 from code_intel.mcp.serving import ServingGraph
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, callees_by_depth
 from search.symbols import looks_like_test_path
 
 #: Production symbols listed by default (all of them, up to ``_MAX_ALL``, with include=["all"]).
 _DEFAULT_SHOWN = 15
 _MAX_ALL = 200
 _MAX_TEST_FILES = 10
+#: Callees by depth: deepest walk, most listed, and lines of each callee's code shown.
+MAX_CALLEE_DEPTH = 3
+_CALLEES_SHOWN = 30
+_CODE_LINES = 3
 
 def _n(count: int, word: str) -> str:
     return f"{count} {word}" + ("" if count == 1 else "s")
@@ -114,4 +119,52 @@ def format_impact_answer(
     if _more_callers_beyond(adapter, deepest, {s["id"] for s in affected} | {node_id}):
         parts.append(f"\nLower bound: the search stopped at {max_depth} hops and there are callers beyond; "
                      f"max_depth={max_depth + 2} goes further.")
+    return "\n".join(parts)
+
+
+def _code_lines(roots: dict[str, Path], file_path: str, start_line: int | None, cache: dict[str, list[str]]) -> list[str]:
+    """The first :data:`_CODE_LINES` lines of a definition, from the source the graph was built from (the longest
+    source-root prefix of its path); none when the file is not on disk."""
+    if start_line is None or not roots:
+        return []
+    if file_path not in cache:
+        prefix = max((p for p in roots if file_path.startswith(p)), key=len, default=None)
+        path = roots[prefix] / file_path[len(prefix):] if prefix is not None else None
+        try:
+            cache[file_path] = path.read_text(errors="replace").splitlines() if path is not None else []
+        except OSError:
+            cache[file_path] = []
+    return [line.rstrip() for line in cache[file_path][start_line - 1 : start_line - 1 + _CODE_LINES]]
+
+
+def format_callees(
+    node_id: str,
+    adapter: Any,
+    max_depth: int = 2,
+    staleness_header: str = "",
+    roots: dict[str, Path] | None = None,
+) -> str:
+    """What X calls, and what those call, up to *max_depth* (1 to :data:`MAX_CALLEE_DEPTH`) calls away, nearest
+    first, each with file:line and the first lines of its code: the downstream half of a change's reach."""
+    row = adapter.find_node(node_id)
+    if row is None:
+        return staleness_header + f"No symbol with id `{node_id}`."
+    target = qualified_name_of(node_id, row[1])
+    loc = f"{row[3]}:{row[4]}" if row[4] is not None else row[3]
+    depth = max(1, min(int(max_depth), MAX_CALLEE_DEPTH))
+    found = callees_by_depth(adapter, node_id, depth)
+    parts: list[str] = [staleness_header] if staleness_header else []
+    if not found:
+        parts.append(f"## `{target}` [{loc}] calls nothing in this index\n")
+        parts.append("Calls through dynamic dispatch, callbacks, strings or code outside this index are not seen.")
+        return "\n".join(parts)
+    per_depth = ", ".join(f"{sum(c['depth'] == d for c in found)} at depth {d}" for d in range(1, depth + 1))
+    parts.append(f"## `{target}` [{loc}] calls {_n(len(found), 'symbol')} within {depth} calls ({per_depth})\n")
+    cache: dict[str, list[str]] = {}
+    for c in found[:_CALLEES_SHOWN]:
+        line = f":{c['start_line']}" if c["start_line"] is not None else ""
+        parts.append(f"- depth {c['depth']}: `{qualified_name_of(c['id'], c['name'])}` {c['file_path']}{line}")
+        parts += [f"    | {code}" for code in _code_lines(roots or {}, c["file_path"] or "", c["start_line"], cache)]
+    if len(found) > _CALLEES_SHOWN:
+        parts.append(f"\n+{len(found) - _CALLEES_SHOWN} more callees: a smaller max_depth, or impact on one of them.")
     return "\n".join(parts)

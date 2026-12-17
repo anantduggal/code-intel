@@ -11,7 +11,9 @@ SEARCH_DESCRIPTION = 'Where is X defined or handled? Find code by name, error te
 
 CALLERS_DESCRIPTION = "Who calls X? Direct callers with file:line. X: a name (Cart.add_item) or an id."
 
-IMPACT_DESCRIPTION = "What breaks if I change X? Dependent production code by file, then the tests to run."
+#: The default surface has room for the ``direction`` argument (callers, callees or both) but not for prose about it;
+#: the argument and its default ("callers") name it, and the reply says which way it walked.
+IMPACT_DESCRIPTION = "What breaks if I change X? Dependents, then tests."
 
 CONTEXT_DESCRIPTION = "Tell me about X: signature, docstring, callers, callees. include: heritage, types, processes, skills, all."
 
