@@ -25,6 +25,9 @@ RULES: dict[str, str] = {
     "undoes-recent-fix": "lines this change rewrites or removes were written by a code fix less than a year ago",
     "field-contract": "a data-model field (dataclass, pydantic, attrs, TypedDict, NamedTuple, Enum) was removed, "
                       "renamed or retyped and code in other files still uses it",
+    "required-field": "a data model now requires a field (added without a default, or its default taken away) that "
+                      "calls building it do not pass; for a Django model, a NOT NULL column with no default and no "
+                      "migration",
     "new-dead-code": "new or changed code that nothing reaches",
     "description-contradiction": "a claim of the description (no behaviour change, non-breaking, docs/tests only, "
                                  "does not change X) that the diff and the graph contradict",
