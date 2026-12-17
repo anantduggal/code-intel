@@ -20,9 +20,13 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from code_intel.graph import KnowledgeGraph
+
+if TYPE_CHECKING:
+    from pipeline.build import RepoPlan
+    from pipeline.ts_real_paths import TsSource
 
 logger = logging.getLogger(__name__)
 
@@ -129,23 +133,12 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
     """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
     TS/JS at its real paths, as ``code-intel build --repo`` builds it."""
-    from pipeline.build import legacy_plans
     from pipeline.dead_code import detect_dead_code
     from pipeline.entry_points import detect_entry_points
     from pipeline.heritage import analyze_heritage
-    from pipeline.languages import load_plugins
-    from pipeline.scan import build_scan_context
-    from pipeline.ts_real_paths import ts_source
     from pipeline.type_analyzer import analyze_types
 
-    scan = build_scan_context(root)
-    if files is not None:
-        scan.scanner._cache[root.resolve()] = list(files)
-    plugins = load_plugins()
-    cfg = scan.config
-    disabled: set[str] = set(getattr(cfg, "languages_disabled", ()) or ())
-    ts, scan = ts_source(root, None, plugins, disabled, scan)
-    plans = legacy_plans(root, ts.root, plugins, disabled=disabled, scan=scan, log=log)
+    ts, plans = _plans(root, files, log)
     lang = ts.build_languages(plans)
     graph, symtab = lang.graph, lang.symtab
     graph = detect_entry_points(graph, root)
@@ -153,6 +146,30 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     graph = analyze_types(graph, symtab, root)
     graph = detect_dead_code(graph, root)
     return graph
+
+
+def parsed_languages(snap: Snapshot) -> frozenset[str]:
+    """The language plug-ins that parsed *snap*: installed, enabled, and run where its files are. Planned the way
+    :func:`build_graph` plans, without parsing anything."""
+    return frozenset(p.id for plan in _plans(snap.root, snap.files)[1] for p in plan.plugins)
+
+
+def _plans(
+    root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None
+) -> tuple[TsSource, list[RepoPlan]]:
+    """Where the build reads TS/JS, and every language's plan: the one choice build_graph and parsed_languages share."""
+    from pipeline.build import legacy_plans
+    from pipeline.languages import load_plugins
+    from pipeline.scan import build_scan_context
+    from pipeline.ts_real_paths import ts_source
+
+    scan = build_scan_context(root)
+    if files is not None:
+        scan.scanner._cache[root.resolve()] = list(files)
+    plugins = load_plugins()
+    disabled: set[str] = set(getattr(scan.config, "languages_disabled", ()) or ())
+    ts, scan = ts_source(root, None, plugins, disabled, scan)
+    return ts, legacy_plans(root, ts.root, plugins, disabled=disabled, scan=scan, log=log)
 
 
 def _code_version() -> str:

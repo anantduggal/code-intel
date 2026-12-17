@@ -1,0 +1,79 @@
+"""Did the review see the change? A changed source file that the graphs lack is code no check can read.
+
+A review that missed one is incomplete, and must say so: it must never pass as a clean change with no findings.
+A file can be walked (it has a File node) and still never be parsed, so what decides is which language plug-ins
+parsed the snapshot. There are three ways a changed source file goes unread:
+
+- its language's grammar is not installed (the plug-in is unavailable): the review is INCOMPLETE;
+- its language is not parsed in this repository (not run at the root, or disabled in .code-intel.toml): INCOMPLETE;
+- its language is parsed, but a path rule (an exclude pattern, a dist/ or vendor/ folder) leaves this file out:
+  a deliberate choice, so a note, not a failure.
+
+An explicit range with no changes is INCOMPLETE too: base and head are the same tree, which in a replay or CI job
+means a wrong base or head (for example the base branch after the change was merged into it), not a clean change.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
+
+from code_intel.constants import NodeKind
+from code_intel.review.snapshot import parsed_languages
+
+if TYPE_CHECKING:
+    from code_intel.review.linemap import Diff
+    from code_intel.review.snapshot import Snapshot
+    from pipeline.languages.base import LanguagePlugin
+
+
+def coverage(diff: Diff, bsnap: Snapshot, hsnap: Snapshot) -> tuple[list[str], list[str]]:
+    """(problems, notes): one line per side and cause, with how many changed source files went unread and one of
+    them. A problem makes the review incomplete; a note records a file left out on purpose."""
+    languages = _languages()
+    gaps: dict[tuple[str, str, bool], list[str]] = defaultdict(list)
+    for side, snap, paths in (("head", hsnap, [f.new_path for f in diff.files]), ("base", bsnap, [f.old_path for f in diff.files])):
+        for path, why, fatal in _unread(snap, [p for p in paths if p], languages):
+            gaps[(side, why, fatal)].append(path)
+    lines = {fatal: [_line(side, why, ps) for (side, why, f), ps in sorted(gaps.items()) if f == fatal] for fatal in (True, False)}
+    return lines[True], lines[False]
+
+
+def _unread(snap: Snapshot, paths: list[str], languages: dict[str, LanguagePlugin]) -> list[tuple[str, str, bool]]:
+    """(path, why, fatal) for each source file of *paths* present in *snap* that its graph did not parse."""
+    parsed, present = parsed_languages(snap), set(snap.files)
+    walked = {n.file_path for n in snap.graph.iter_nodes() if n.kind == NodeKind.FILE}
+    out = []
+    for path in paths:
+        plugin = languages.get(PurePosixPath(path).suffix.lower())
+        if plugin is not None and path in present and (plugin.id not in parsed or path not in walked):
+            out.append((path, *_why(plugin, parsed)))
+    return out
+
+
+def empty_range(spec: str) -> str:
+    return (
+        f"the range {spec} has no changes: base and head hold the same tree (a wrong base or head? a base branch "
+        "that already contains the change?)"
+    )
+
+
+def _why(plugin: LanguagePlugin, parsed: frozenset[str]) -> tuple[str, bool]:
+    """Why a changed file of *plugin*'s language went unread, and whether that makes the review incomplete."""
+    if not plugin.available():
+        return f"the {plugin.id} grammar is not installed", True
+    if plugin.id not in parsed:
+        return f"{plugin.id} is not parsed in this repository (not run at its root, or disabled in .code-intel.toml)", True
+    return f"a path rule leaves them out of the {plugin.id} index (an exclude pattern, or a build/vendor folder)", False
+
+
+def _line(side: str, why: str, paths: list[str]) -> str:
+    return f"{len(paths)} changed source file(s) not in the {side} graph, so not reviewed: {why} (e.g. {paths[0]})"
+
+
+def _languages() -> dict[str, LanguagePlugin]:
+    """Every source extension a language plug-in reads, installed or not, mapped to its plug-in."""
+    from pipeline.languages import discover
+
+    return {ext.lower(): i.plugin for i in discover() if i.plugin is not None for ext in i.plugin.extensions}

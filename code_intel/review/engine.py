@@ -19,6 +19,7 @@ from code_intel.review.checks import (
     is_test_path,
     run_checks,
 )
+from code_intel.review.coverage import coverage, empty_range
 from code_intel.review.fields import check_field_contracts
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
@@ -112,6 +113,8 @@ def review(
         report.files = _files(diff)
         if not diff.files:
             report.notes.append("no changes in range")
+            if head_sha != WORKTREE:  # a clean working tree is a normal state; an explicit empty range is not
+                report.problems.append(empty_range(spec or f"{base}..{head}"))
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
         t = time.perf_counter()
@@ -149,6 +152,9 @@ def review_snapshots(
     report.units = units(ctx, report)
     timings["checks_s"] = round(time.perf_counter() - t, 3)
     report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
+    problems, notes = coverage(diff, bsnap, hsnap)
+    report.problems += problems
+    report.notes += notes
     if _has_non_python_code(report):
         report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
                             "indexed language")

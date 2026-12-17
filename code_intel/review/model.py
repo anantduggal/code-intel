@@ -115,6 +115,7 @@ class Report:
     tests_to_run: list[str] = field(default_factory=list)
     units: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)  # why the review is incomplete (code it could not see)
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
 
     def ranked(self) -> list[Finding]:
@@ -147,10 +148,13 @@ class Report:
             "units": self.units,
             "stats": self.stats,
             "notes": self.notes,
+            "problems": self.problems,
         }
 
     def verdict(self) -> str:
         c = self.counts()
+        if self.problems:
+            return "incomplete"  # before any finding count: no findings in code the review could not see means nothing
         if c["error"]:
             return "changes-requested"
         if c["warning"]:
@@ -161,7 +165,10 @@ class Report:
 REPORT_SCHEMA: dict[str, Any] = {
     "schema": "const 'code-intel.review/1'",
     "base / head": "{ref, sha}; head.sha is 'WORKTREE' for uncommitted changes",
-    "summary": "{findings, by_severity{error,warning,info}, changed_symbols, files, verdict}",
+    "summary": "{findings, by_severity{error,warning,info}, changed_symbols, files, verdict}; verdict is "
+               "'incomplete' whenever problems[] is not empty",
+    "problems[]": "why the review is incomplete: changed source files the graphs lack, or an empty explicit range; "
+                  "the CLI then exits 2",
     "findings[]": (
         "{id (stable across runs: rule+symbol), rule, severity, confidence 0-1, title, message, "
         "path, line, side (RIGHT=head / LEFT=base; the anchor is on a changed line when one exists), symbol, "
