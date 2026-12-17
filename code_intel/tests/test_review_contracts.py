@@ -1,0 +1,136 @@
+"""Inbound contracts (code_intel/review/contracts.py): a change that starts calling a function gets that function's
+contract in the review context, read from the callee's own code; callees it already called on lines it did not touch,
+and callees with nothing notable, stay out of it.
+"""
+
+from __future__ import annotations
+
+from code_intel.review.contracts import contract_lines
+from code_intel.review.engine import review
+from code_intel.review.pack import pack_context
+
+PYPROJECT = '[project]\nname = "shop"\nversion = "0"\n'
+
+DB = '''import warnings
+
+
+def find_user(session, user_id):
+    """Look a user up. Must be called inside an open transaction."""
+    row = session.get(user_id)
+    if row is None:
+        return None
+    return row
+
+
+def old_total(items):
+    warnings.warn("use cart_total()", DeprecationWarning)
+    return sum(items)
+
+
+def save(session, user):
+    session.add(user)
+    session.commit()
+
+
+def parse_amount(text: str) -> int:
+    # FIXME: a negative amount is read as positive
+    try:
+        return abs(int(text))
+    except Exception:
+        pass
+    return None
+
+
+async def fetch_rate(code):
+    if not code:
+        raise ValueError("no currency code")
+    return 1.0
+
+
+def plain(x):
+    return x + 1
+'''
+
+API_BASE = """from shop.db import find_user, plain
+
+
+def handler(session, user_id):
+    user = find_user(session, user_id)
+    return plain(user_id), user
+"""
+
+API_HEAD = """from shop.db import fetch_rate, find_user, old_total, parse_amount, plain, save
+
+
+def handler(session, user_id):
+    user = find_user(session, user_id)
+    total = old_total([1, 2]) + parse_amount("3")
+    save(session, user)
+    return plain(user_id), user, total
+
+
+async def convert(code):
+    return await fetch_rate(code)
+"""
+
+
+def _repo(git_repo):
+    repo = git_repo("contracts")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/db.py", DB)
+    repo.write("shop/api.py", API_BASE)
+    repo.commit("base")
+    repo.write("shop/api.py", API_HEAD)
+    repo.commit("the handler starts saving and totals; a converter")
+    return repo
+
+
+def _lines(report, qual: str) -> list[str]:
+    sid = next(c.id for c in report.changed if c.id.endswith(f":{qual}:Function"))
+    return contract_lines(report.context, sid)
+
+
+def test_each_new_callee_brings_its_contract_from_its_own_code(git_repo):
+    report = review(_repo(git_repo).path, "HEAD~1..HEAD")
+    text = "\n".join(_lines(report, "handler"))
+    # the four functions handler starts calling, each with what its own code says
+    assert "returns None at line" in text.split("`parse_amount`")[1]
+    assert "deprecated (warns DeprecationWarning at line 13)" in text
+    assert "side effect: commits a transaction (line 19)" in text
+    assert "needs the caller's DB session or connection (`session`)" in text
+    assert "known weak: FIXME at line 23: a negative amount is read as positive" in text
+    assert "known weak: swallows exceptions at line 26" in text
+    assert "known weak: annotated `-> int` but returns None at line 28" in text
+    # find_user is called as before, on a line the change did not touch: not newly relied on, so not listed;
+    # plain is called again on a changed line but promises nothing notable
+    assert "`find_user`" not in text and "`plain`" not in text
+
+
+def test_an_async_callee_needs_awaiting_and_names_what_it_raises(git_repo):
+    report = review(_repo(git_repo).path, "HEAD~1..HEAD")
+    text = "\n".join(_lines(report, "convert"))
+    assert "`fetch_rate`" in text
+    assert "raises ValueError" in text and "needs to be awaited in a running event loop (async def)" in text
+
+
+def test_the_review_context_carries_the_contracts(git_repo):
+    report = review(_repo(git_repo).path, "HEAD~1..HEAD")
+    context = pack_context(report, report.context)
+    assert "callees it newly relies on (their contracts):" in context
+    assert "`old_total`" in context
+
+
+def test_a_change_that_calls_nothing_new_gets_no_contract_section(git_repo):
+    repo = git_repo("quiet")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/db.py", DB)
+    repo.write("shop/api.py", API_BASE)
+    repo.commit("base")
+    repo.write("shop/api.py", API_BASE.replace("return plain(user_id), user", "result = plain(user_id), user\n    return result"))
+    repo.commit("a local rewrite")
+    report = review(repo.path, "HEAD~1..HEAD")
+    # find_user's call line is untouched; plain's line changed but plain promises nothing notable
+    assert _lines(report, "handler") == []
+    assert "callees it newly relies on" not in pack_context(report, report.context)

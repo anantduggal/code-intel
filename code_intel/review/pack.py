@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from code_intel.models import Node
 from code_intel.review.checks import Context, entry_point, qual_of
+from code_intel.review.contracts import contract_lines
 from code_intel.review.evidence import SymbolBlock, pack_evidence
 from code_intel.review.model import ChangedSymbol, Finding, Report
 
@@ -108,6 +109,9 @@ def pack_context(report: Report, ctx: Context, max_chars: int = 24_000, callers_
 def _details(ctx: Context, c: ChangedSymbol, node: Node, removed: bool, findings: list[str]) -> list[str]:
     lines = _signature(ctx, c, node)
     lines.extend(_coverage(ctx, c, removed))
+    contracts = contract_lines(ctx, c.id) if not removed else []  # what the functions it newly calls promise
+    if contracts:
+        lines.append("\n".join(contracts))
     metadata = node.metadata or {}
     dead = metadata.get("dead_status")
     if dead and dead != "alive":
