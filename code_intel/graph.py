@@ -42,6 +42,15 @@ class KnowledgeGraph:
 
     _nodes: dict[str, Node] = field(default_factory=dict)
     _edges: list[Edge] = field(default_factory=list)
+    # File -> the other files whose declarations typed its calls (an attribute's or a return's annotation, a base
+    # class, a re-export): what an incremental build must re-trace it for. Build state: pickled, never stored.
+    _type_sources: dict[str, frozenset[str]] = field(default_factory=dict)
+    _type_sources_kept: bool = True  # False: unpickled from a build made before type sources were kept
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        if "_type_sources" not in state:  # a pickle written before type sources were kept
+            state.update(_type_sources={}, _type_sources_kept=False)
+        self.__dict__.update(state)
 
     def add_node(self, node: Node) -> None:
         """Store node by ID. Last-write-wins for dedup (same ID overwrites)."""
@@ -98,8 +107,29 @@ class KnowledgeGraph:
     # Graph mutation (Phase 46 — incremental pipeline)
     # ------------------------------------------------------------------
 
+    def set_type_sources(self, file_path: str, sources: Iterable[str]) -> None:
+        """Record the other files whose declarations typed ``file_path``'s calls (replacing what was recorded)."""
+        found = frozenset(sources) - {file_path}
+        if found:
+            self._type_sources[file_path] = found
+        else:
+            self._type_sources.pop(file_path, None)
+
+    @property
+    def type_sources_kept(self) -> bool:
+        """False for a graph unpickled from a build made before type sources were kept: ``files_typed_by`` cannot
+        tell, so it is no base for an incremental build."""
+        return self._type_sources_kept
+
+    def files_typed_by(self, file_paths: set[str]) -> set[str]:
+        """Files whose calls were typed with a declaration in one of ``file_paths``."""
+        return {f for f, sources in self._type_sources.items() if not sources.isdisjoint(file_paths)}
+
     def remove_nodes_for_files(self, file_paths: set[str]) -> list[str]:
-        """Remove all nodes whose file_path is in file_paths. Returns removed node IDs."""
+        """Remove all nodes whose file_path is in file_paths, and what was recorded for those files. Returns removed
+        node IDs."""
+        for path in file_paths:
+            self._type_sources.pop(path, None)
         removed_ids: list[str] = []
         for nid in list(self._nodes.keys()):
             if self._nodes[nid].file_path in file_paths:

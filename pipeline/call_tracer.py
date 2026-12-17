@@ -98,18 +98,21 @@ def trace_calls(
     # Pass 1b: Extract raw calls from all files
     parser = Parser(PY_LANGUAGE)
     raw_calls: list[RawCall] = []
+    type_sources: dict[str, set[str]] = {}  # traced file -> the files whose declarations its calls read
 
     for file_node in graph.iter_nodes():
         if file_node.kind != NodeKind.FILE or not file_node.file_path.endswith(".py"):
             continue
         if changed_files is not None and file_node.file_path not in changed_files:
             continue
+        type_sources[file_node.file_path] = set()
         calls = _extract_calls_from_file(file_node.file_path, graph, repo_path, parser)
         raw_calls.extend(calls)
 
     # Pass 2: Resolve each call through 4 tiers
     stats = _ResolutionStats()
     for call in raw_calls:
+        classes.reads = type_sources.setdefault(call.caller_file, set())
         edge = _resolve_call(
             call,
             same_file_index,
@@ -123,6 +126,9 @@ def trace_calls(
         )
         if edge is not None:
             graph.add_edge(edge)
+    classes.reads = None
+    for path, read in type_sources.items():
+        graph.set_type_sources(path, read)
 
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
 
@@ -1217,12 +1223,45 @@ class _ClassResolver:
         self.same_file = same_file_index
         self.methods = class_method_index
         self.repo_path = repo_path  # module type aliases are read from source: None, none are expanded
-        self._method_cache: dict[tuple[str, str], str | None] = {}
-        self._attr_cache: dict[tuple[str, str], str | None] = {}
+        # The type sources of the file whose call is being resolved (trace_calls sets it): every file whose
+        # declarations the resolution reads, so an incremental build re-traces the caller when one changes.
+        self.reads: set[str] | None = None
+        # Each answer is cached with the files read to work it out (see _memo).
+        self._method_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
+        self._attr_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
         self._attr_nesting = 0  # attr_type calls in progress (see _ATTR_NESTING)
-        self._type_cache: dict[tuple[str, str], frozenset[str]] = {}
+        self._type_cache: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
+
+    def _note(self, path: str) -> None:
+        """The declarations in ``path`` are being read: a type source of the call being resolved."""
+        if self.reads is not None:
+            self.reads.add(path)
+
+    def _memo(
+        self,
+        cache: dict[Any, tuple[Any, frozenset[str]]],
+        key: Any,
+        pending: Any,
+        work: Callable[..., Any],
+        *args: Any,
+    ) -> Any:
+        """``work(*args)``, worked out once per ``key``. The files it read are kept with the answer and noted again on
+        every use, so each caller records them although the answer comes from the cache. ``pending`` answers a
+        cycle back to ``key`` while it is worked out."""
+        hit = cache.get(key)
+        if hit is None:
+            cache[key] = (pending, frozenset())
+            outer, self.reads = self.reads, set()
+            try:
+                value = work(*args)
+            finally:
+                read, self.reads = self.reads, outer
+            hit = cache[key] = (value, frozenset(read))
+        if self.reads is not None:
+            self.reads |= hit[1]
+        return hit[0]
 
     def class_ref(self, ann: str, file_path: str) -> str | None:
         """The one project class type text ``ann`` names in ``file_path``'s scope: a class, or a union's only
@@ -1234,12 +1273,10 @@ class _ClassResolver:
         """Every project class a value of type ``ann`` may be: the class it names, or each union member's, a module
         type alias expanded (``str`` and other classes outside the repository add none). Cached as a whole: a
         member's answer cut short at the depth limit is never cached as its own."""
-        key = (ann, file_path)
-        if key not in self._type_cache:
-            self._type_cache[key] = self._type_classes(ann, file_path, 0)
-        return self._type_cache[key]
+        return self._memo(self._type_cache, (ann, file_path), frozenset(), self._type_classes, ann, file_path, 0)
 
     def _type_classes(self, ann: str, file_path: str, depth: int) -> frozenset[str]:
+        self._note(file_path)  # the names in ``ann`` are bound by its imports and definitions
         members = _union_members(ann)
         if depth > 4:
             return frozenset()
@@ -1256,6 +1293,7 @@ class _ClassResolver:
         imported from the module that defines it or re-exports it."""
         if not name.isidentifier() or self.repo_path is None or depth > 3:
             return None
+        self._note(file_path)
         text = self._file_aliases(file_path).get(name)
         if text is not None:
             return text, file_path
@@ -1303,7 +1341,7 @@ class _ClassResolver:
             head, _, tail = name.rpartition(".")
             if "." in head:
                 return None
-            member = self._module_member(self.imports.get((file_path, head)), tail)
+            member = self.module_member(self.imports.get((file_path, head)), tail)
             return member if member is not None and member.endswith(f":{NodeKind.CLASS}") else None
         target = self.imports.get((file_path, name)) or self.same_file.get((file_path, name))
         if target is not None and target.endswith(f":{NodeKind.CLASS}"):
@@ -1453,8 +1491,12 @@ class _ClassResolver:
         item = _subscript_type(ann) if ann else None
         return self.class_ref(item, where) if item else None
 
-    def _module_member(self, module_id: str | None, name: str) -> str | None:
-        return _module_member(module_id, name, self.same_file, self.imports) if module_id is not None else None
+    def module_member(self, module_id: str | None, name: str) -> str | None:
+        """``m.<name>`` for the module ``module_id`` (``_module_member``), its file noted: a re-export there decides."""
+        if module_id is None:
+            return None
+        self._note(module_id.rsplit(":", 2)[0])
+        return _module_member(module_id, name, self.same_file, self.imports)
 
     def _method(self, owner: str, name: str) -> Node | None:
         return self.graph.get_node(self.lookup(owner, name) or "")
@@ -1544,7 +1586,7 @@ class _ClassResolver:
                 if raw is not None and raw[0] == "annotation" and _is_type_of(raw[1]):
                     return self.class_ref(raw[1], where), None, None
             return None, method, owner
-        member = self._module_member(self.imports.get((file_path, head)), attr) if "." not in head else None
+        member = self.module_member(self.imports.get((file_path, head)), attr) if "." not in head else None
         node = self.graph.get_node(member) if member is not None and member.endswith(f":{NodeKind.FUNCTION}") else None
         return None, node, None
 
@@ -1552,6 +1594,7 @@ class _ClassResolver:
         """The class ``fn(...)`` returns: its return annotation; ``Self``/the owner; an unannotated classmethod."""
         if fn is None:
             return None
+        self._note(fn.file_path)
         ret = (fn.metadata or {}).get("return_type")
         if ret:
             name = _normalize_annotation(ret)
@@ -1565,6 +1608,7 @@ class _ClassResolver:
         return None
 
     def _bases(self, class_id: str) -> list[str]:
+        self._note(class_id.rsplit(":", 2)[0])
         node = self.graph.get_node(class_id)
         out = []
         for base in ((node.metadata or {}).get("base_classes") if node is not None else None) or ():
@@ -1589,6 +1633,7 @@ class _ClassResolver:
         while i < len(order) and i < 32:
             cid = order[i]
             i += 1
+            self._note(cid.rsplit(":", 2)[0])
             node = self.graph.get_node(cid)
             hint = ((node.metadata or {}).get("attr_types") or {}).get(attr) if node is not None else None
             if hint:
@@ -1612,30 +1657,30 @@ class _ClassResolver:
         the chain that first asks for it is (``a.b.c.d`` must not hide ``a.b`` from a later ``a.b.m()``). Attribute
         types made of attribute types nest ``_ATTR_NESTING`` deep at most; past that the answer is unknown, uncached."""
         key = (class_id, attr)
-        if key in self._attr_cache:
-            return self._attr_cache[key]
-        if self._attr_nesting >= _ATTR_NESTING:
+        if key not in self._attr_cache and self._attr_nesting >= _ATTR_NESTING:
             return None
-        self._attr_cache[key] = None  # cycle guard
+        return self._memo(self._attr_cache, key, None, self._attr_class, class_id, attr)
+
+    def _attr_class(self, class_id: str, attr: str) -> str | None:
         self._attr_nesting += 1
         hint, where = self.attr_hint(class_id, attr)
         owner = next((c for c in [class_id] if c.rsplit(":", 2)[0] == where), class_id)
         found = self.from_hint((hint[0], hint[1]), where, ctx_class=owner, depth=1) if hint else None
         self._attr_nesting -= 1
-        self._attr_cache[key] = found
         return found
 
     def lookup(self, class_id: str, method_name: str) -> str | None:
         """Method ``method_name`` on ``class_id`` or its bases (breadth-first, depth-bounded)."""
-        key = (class_id, method_name)
-        if key in self._method_cache:
-            return self._method_cache[key]
+        return self._memo(self._method_cache, (class_id, method_name), None, self._lookup, class_id, method_name)
+
+    def _lookup(self, class_id: str, method_name: str) -> str | None:
         found = None
         order, seen = [class_id], {class_id}
         i = 0
         while i < len(order) and i < 32:
             cid = order[i]
             i += 1
+            self._note(cid.rsplit(":", 2)[0])  # each class searched: a method added there would be found first
             found = self.methods.get((cid, method_name))
             if found is not None:
                 break
@@ -1643,7 +1688,6 @@ class _ClassResolver:
                 if bid not in seen:
                     seen.add(bid)
                     order.append(bid)
-        self._method_cache[key] = found
         return found
 
     _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
@@ -2213,7 +2257,7 @@ def _resolve_call(
     # Tier 2: Import-resolved (confidence 1.0)
     # ``x.m()`` where x is bound in the caller's scope is not the imported x
     receiver_local = call.call_type == "attribute" and (call.receiver or "").split(".", 1)[0] in call.local_names
-    edge = None if receiver_local else _resolve_tier2(call, import_name_index, class_method_index, same_file_index)
+    edge = None if receiver_local else _resolve_tier2(call, import_name_index, class_method_index, classes)
     if edge is not None:
         stats.resolved += 1
         stats.import_resolved += 1
@@ -2281,7 +2325,7 @@ def _resolve_tier2(
     call: RawCall,
     import_name_index: dict[tuple[str, str], str],
     class_method_index: dict[tuple[str, str], str],
-    same_file_index: dict[tuple[str, str], str] | None = None,
+    classes: _ClassResolver | None = None,
 ) -> Edge | None:
     """Tier 2: Import-resolved (confidence 1.0)."""
     if call.call_type == "simple":
@@ -2302,8 +2346,8 @@ def _resolve_tier2(
             # The import resolves to a class -- look up the method on it -- or to a
             # module: a name it defines at top level, else one it imports (re-export).
             method_id = class_method_index.get((target_id, call.call_name))
-            if method_id is None and same_file_index is not None:
-                method_id = _module_member(target_id, call.call_name, same_file_index, import_name_index)
+            if method_id is None and classes is not None:
+                method_id = classes.module_member(target_id, call.call_name)
             if method_id is not None:
                 return Edge(
                     source_id=call.caller_node_id,
