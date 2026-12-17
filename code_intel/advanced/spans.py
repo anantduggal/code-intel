@@ -29,7 +29,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.resolve import NodeInfo, node_infos
@@ -96,11 +96,15 @@ class SpanMatch:
         }
 
 
+How = Literal["exact", "pattern", "exact + pattern", "glob", "case-insensitive", "none", "list", ""]
+"""How a query matched (see ``_hits``); ``none`` when nothing did, ``list`` for an empty query, ``""`` before lookup."""
+
+
 @dataclass
 class SpanResult:
     query: str
     matches: list[SpanMatch] = field(default_factory=list)
-    how: str = ""  # exact / pattern / glob / case-insensitive / list
+    how: How = ""
     suggestions: list[str] = field(default_factory=list)
     total_names: int = 0
     total_sites: int = 0
@@ -134,26 +138,24 @@ def extract_spans(text: str, file_path: str) -> list[SpanSite]:
         return []
     ext = os.path.splitext(file_path)[1].lower()
     lines = _Lines(text)
-    seen: set[tuple[int, str]] = set()  # (offset, name): a name two forms find at one offset is one site
     out: list[SpanSite] = []
     for label, rx, exts, need in _COMPILED:
         if (exts is None or ext in exts) and any(n in text for n in need):
-            out.extend(_form_sites(label, rx, lines, file_path, seen))
-    # The same call matched by two forms (``Effect.withSpan`` and bare ``withSpan``) is one site.
-    unique: dict[tuple[str, int, str], SpanSite] = {}
+            out.extend(_form_sites(label, rx, lines, file_path))
+    # One name on one line is one site, from the first form in _FORMS that found it: a call two forms both match
+    # (``start_span(name="x")``), or the same name twice on a line.
+    unique: dict[tuple[str, int], SpanSite] = {}
     for site in out:
-        unique.setdefault((site.name, site.line, site.file_path), site)
+        unique.setdefault((site.name, site.line), site)
     return sorted(unique.values(), key=lambda site: site.line)
 
 
-def _form_sites(label: str, rx: re.Pattern[str], lines: _Lines, file_path: str, seen: set[tuple[int, str]]) -> Iterator[SpanSite]:
-    """The sites one span form finds, skipping an empty name and one already found at the same offset."""
+def _form_sites(label: str, rx: re.Pattern[str], lines: _Lines, file_path: str) -> Iterator[SpanSite]:
+    """The sites one span form finds, skipping a name with nothing literal in it (only ``*`` and spaces)."""
     for m in rx.finditer(lines.text):
         name, dynamic = _pattern(m.group("prefix") or "", m.group("q"), m.group("name"))
-        key = (m.start("name"), name)
-        if not name.strip("* ") or key in seen:
+        if not name.strip("* "):
             continue
-        seen.add(key)
         line = lines.line_of(m.start())
         binding = _binding(lines.text[lines.starts[line - 1] : m.start()]) if label == "effect" else None
         yield SpanSite(name=name, dynamic=dynamic, file_path=file_path, line=line, form=label, binding=binding)
@@ -219,12 +221,7 @@ class SpanIndex:
                 old = self._state.get(gp)
                 if old is not None and old[:2] == key:
                     continue
-                sites: list[SpanSite] = []
-                if st.st_size <= _MAX_FILE_BYTES:
-                    try:
-                        sites = extract_spans(disk.read_text(encoding="utf-8", errors="replace"), gp)
-                    except OSError:
-                        sites = []
+                sites = extract_spans(_read_text(disk), gp) if st.st_size <= _MAX_FILE_BYTES else []
                 self._state[gp] = (*key, sites)
                 read += 1
         return read
@@ -258,12 +255,12 @@ class _Def(NamedTuple):
 
     node: NodeInfo
     start: int
-    end: int  # the start line, when the graph has no end line
+    end: int  # the start line, when the graph has no end line (or 0)
 
 
 def _attribute(adapter: KuzuAdapter, sites: list[SpanSite], texts: dict[str, list[str]]) -> dict[SpanSite, NodeInfo]:
-    """The symbol each site belongs to: the definition a decorator names, else the innermost definition around the line,
-    else its file."""
+    """The symbol each site belongs to: for a span in a decorator, the callable it decorates; else the innermost
+    definition around the line; else its file. A site with none of these is left out."""
     files = sorted({s.file_path for s in sites})
     if not files:
         return {}
@@ -291,14 +288,14 @@ def _definitions_by_file(adapter: KuzuAdapter, files: list[str]) -> dict[str, li
     )
     by_file: dict[str, list[_Def]] = {}
     for info in node_infos(adapter, [r[0] for r in rows]).values():
-        if info.start_line is not None:
+        if info.start_line is not None:  # the query already drops these: this tells the type checker
             by_file.setdefault(info.file_path, []).append(_Def(info, info.start_line, info.end_line or info.start_line))
     return by_file
 
 
 def _decorated(site: SpanSite, defs: list[_Def], lines: list[str]) -> NodeInfo | None:
-    """For a span named in a decorator (its line starts with ``@``): the callable it decorates, the first to start
-    within 20 lines below (the shortest on a tie)."""
+    """For a span named in a decorator (its line starts with ``@``): the callable it decorates, the first to start on
+    that line or up to 20 lines below (the shortest on a tie)."""
     text_line = lines[site.line - 1].lstrip() if 0 < site.line <= len(lines) else ""
     if not text_line.startswith("@"):
         return None
@@ -363,12 +360,13 @@ def _listing(sites: list[SpanSite]) -> list[tuple[str, int]]:
     return sorted(Counter(s.name for s in sites).items(), key=lambda kv: (-kv[1], kv[0]))
 
 
-def _hits(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], str]:
+def _hits(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], How]:
     """The sites a query names, and how they matched (``SpanResult.how``).
 
-    A query with ``*`` or ``?`` is a glob over the names, anything else an exact name; then the dynamic sites whose
-    pattern matches the query are added. (A dynamic site that a glob query matches is therefore listed twice.) With no
-    hit, the literal names equal to the query but for case.
+    A query with ``*`` or ``?`` is a glob over the names, anything else an exact literal name. Then the dynamic sites
+    whose pattern fits the query are added: ``how`` becomes "pattern", or "exact + pattern" when the first step found
+    any (for a glob too). A dynamic site both steps find (``orders.*`` for the glob ``orders.*``) is listed twice. With
+    no hit, the literal names equal to the query but for case.
     """
     hits, how = _named(sites, q)
     patterns = [s for s in sites if s.dynamic and s.matches(q)]
@@ -380,7 +378,7 @@ def _hits(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], str]:
     return hits, how
 
 
-def _named(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], str]:
+def _named(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], How]:
     if "*" in q or "?" in q:
         return [s for s in sites if fnmatch.fnmatchcase(s.name, q)], "glob"
     return [s for s in sites if not s.dynamic and s.name == q], "exact"
@@ -402,8 +400,9 @@ def _add_matches(
     result: SpanResult, adapter: KuzuAdapter, hits: list[SpanSite], roots: dict[str, Path], *, max_sites: int,
     with_impact: bool,
 ) -> None:
-    """The first ``max_sites`` hits (literal names first, then by file and line), each with the symbol it belongs to
-    and, with ``with_impact``, that symbol's callers and tests."""
+    """Sort ``hits`` (literal names first, then by file and line) and add the first ``max_sites`` of them (at least
+    one) to ``result``, each with the symbol it belongs to and, with ``with_impact``, that symbol's callers and tests.
+    ``result.total_sites`` becomes the number of hits."""
     hits.sort(key=lambda s: (s.dynamic, s.file_path, s.line))
     owners = _attribute(adapter, hits, _source_lines({s.file_path for s in hits}, roots))
     for site in hits[: max(1, max_sites)]:
@@ -419,11 +418,16 @@ def _source_lines(file_paths: set[str], roots: dict[str, Path]) -> dict[str, lis
     texts: dict[str, list[str]] = {}
     for file_path in file_paths:
         disk = _disk_path(file_path, roots)
-        try:
-            texts[file_path] = disk.read_text(encoding="utf-8", errors="replace").splitlines() if disk else []
-        except OSError:
-            texts[file_path] = []
+        texts[file_path] = _read_text(disk).splitlines() if disk else []
     return texts
+
+
+def _read_text(disk: Path) -> str:
+    """A source file's text ("" if it can't be read); undecodable bytes are replaced."""
+    try:
+        return disk.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -431,13 +435,19 @@ def _source_lines(file_paths: set[str], roots: dict[str, Path]) -> dict[str, lis
 # ---------------------------------------------------------------------------
 
 
-_HOW_NOTES = {"exact": "", "pattern": " (matched a dynamic name pattern)", "exact + pattern": " (incl. dynamic patterns)",
-              "glob": " (glob)", "case-insensitive": " (case-insensitive)"}
+_HOW_NOTES: dict[How, str] = {
+    "exact": "",
+    "pattern": " (matched a dynamic name pattern)",
+    "exact + pattern": " (incl. dynamic patterns)",
+    "glob": " (glob)",
+    "case-insensitive": " (case-insensitive)",
+}
 
 
 def format_span(result: SpanResult, *, token_budget: int = DEFAULT_TOKEN_BUDGET) -> str:
-    """The reply for a ``find_span`` result within ``token_budget``: the span names (an empty query), why nothing
-    matched, or each matching site with its symbol, callers and tests."""
+    """The reply for a ``find_span`` result, fitted to ``token_budget`` (a closing note on what was cut may go a little
+    over): the span names (an empty query), why nothing matched, or each matching site with its symbol, callers and
+    tests."""
     budget = Budget(token_budget)
     if result.how == "list":
         _format_listing(result, budget)
