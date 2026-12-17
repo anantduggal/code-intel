@@ -735,6 +735,32 @@ def _walk_for_calls(
 _SCOPE_NODES = frozenset({"function_definition", "class_definition", "lambda"})
 
 
+def _decorated_def(node: Any) -> tuple[Any | None, tuple[str, str] | None]:
+    """(name node, hint) of a decorated ``def``: the name holds what the outermost decorator returns (decorators apply
+    from the bottom up). (None, None) for a decorated class, which stays the class."""
+    fn = node.child_by_field_name("definition")
+    if fn is None or fn.type != "function_definition":
+        return None, None
+    decorator = next((c for c in node.children if c.type == "decorator"), None)
+    expr = _unparenthesized(decorator.named_children[0]) if decorator is not None and decorator.named_children else None
+    return fn.child_by_field_name("name"), _decorator_result_hint(expr)
+
+
+def _decorator_result_hint(expr: Any | None) -> tuple[str, str] | None:
+    """The hint of what decorator ``expr`` makes of a def: ``d(...)`` -> ``applied`` (``d(...)(f)``); a name ``d`` or
+    ``m.d`` -> the hint of ``d(f)``; anything else -> None."""
+    if expr is None:
+        return None
+    if expr.type == "call":
+        inner = _chain_value_hint(expr)
+        return ("applied", _pack(inner)) if inner is not None else None
+    name = expr.text.decode("utf-8", errors="replace")
+    if expr.type == "identifier":
+        return ("constructor", name)
+    obj = expr.child_by_field_name("object") if expr.type == "attribute" else None
+    return ("call_attr", name) if obj is not None and obj.type == "identifier" else None
+
+
 def _value_alternatives(value: Any | None) -> list[Any]:
     """The values an assigned expression may be: each branch of ``a if c else b``, each operand of ``a or b`` (``a``
     when it is truthy, else ``b``), ``None`` aside; the expression itself otherwise. Parentheses are looked through."""
@@ -997,6 +1023,13 @@ def _collect_receiver_hints(
             for c in n.named_children:
                 unknown_targets(c)
 
+    def bind_target(target: Any | None, hint: tuple[str, str] | None) -> None:
+        """A known hint for the target's one name; else every name the target binds is unknown."""
+        if hint is not None:
+            note(target, hint)
+        else:
+            unknown_targets(target)
+
     params = scope_node.child_by_field_name("parameters") if scope_node.type == "function_definition" else None
     param_names: set[str] = set()
     if params is not None:
@@ -1039,12 +1072,9 @@ def _collect_receiver_hints(
                 else:
                     unknown_targets(left)
             elif t == "for_statement":
-                left = child.child_by_field_name("left")
-                hint = _loop_variable_hint(child)
-                if hint is not None:
-                    note(left, hint)
-                else:
-                    unknown_targets(left)
+                bind_target(child.child_by_field_name("left"), _loop_variable_hint(child))
+            elif t == "decorated_definition":
+                note(*_decorated_def(child))
             elif t == "augmented_assignment":
                 unknown_targets(child.child_by_field_name("left"))
             elif t == "named_expression":
@@ -1096,9 +1126,9 @@ def _collect_receiver_hints(
         if how == "one_of":
             parts = [deref(_unpack(x), depth + 1) for x in text.split(_SEP)]
             return None if None in parts else ("one_of", _SEP.join(_pack(x) for x in parts if x is not None))
-        if how == "elem":
+        if how in ("elem", "applied"):
             inner = deref_iterable(_unpack(text), depth)
-            return ("elem", _pack(inner)) if inner is not None else None
+            return (how, _pack(inner)) if inner is not None else None
         if how in _CHAIN_HOWS:  # ``x = cart.first``: type ``cart`` here, where x is bound
             return bind_chain(hint, depth)
         return hint
@@ -1525,6 +1555,17 @@ class _ClassResolver:
         found = {self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in hint[1].split(_SEP)}
         return found.pop() if len(found) == 1 else None
 
+    def _applied_rule(
+        self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> str | None:
+        """``d(...)(f)``, what a decorator factory's result makes of a def: the ``R`` of the ``Callable[..., R]``
+        ``d(...)`` is declared to return, a union's one callable member (click's ``Union[Group, Callable[[F],
+        Group]]``)."""
+        ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
+        returns = [r for m in (_union_members(ann) if ann else ()) if (r := _callable_return(m))]
+        return self.class_ref(returns[0], where) if len(returns) == 1 else None
+
     def _elem_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
@@ -1821,6 +1862,7 @@ class _ClassResolver:
         "not_instance": _not_instance_rule,
         "one_of": _one_of_rule,
         "elem": _elem_rule,
+        "applied": _applied_rule,
         "call_item": _call_item_rule,
     }
 
