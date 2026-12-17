@@ -7,8 +7,8 @@ detection for unmatched FE calls and uncalled BE endpoints.
 
 from __future__ import annotations
 
-import json
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -17,7 +17,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import api_surface_hints
-from code_intel.mcp.scope import build_scope_clause
+from code_intel.mcp.scope import ScopeType, build_scope_clause
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,9 @@ _FE_MODULE_PREFIX = "frontend/packages/app/src/api/modules/"
 
 # Cap on results to prevent excessive output
 _MAX_ENDPOINTS = 50
+
+# The tool's free-text scope as ScopeType. Anything else means no filter, which is how build_scope_clause reads it too.
+_SCOPES: dict[str | None, ScopeType] = {"fe": "fe", "be": "be", "cross": "cross"}
 
 
 def _build_path_match_clause(
@@ -49,11 +52,7 @@ def _build_path_match_clause(
     Returns:
         Tuple of (clause_string, params_dict).
     """
-    if path.endswith("*"):
-        stripped = path.rstrip("*")
-        return (f"{node_alias}.name CONTAINS ${param_name}", {param_name: stripped})
-
-    return (f"{node_alias}.name CONTAINS ${param_name}", {param_name: path})
+    return (f"{node_alias}.name CONTAINS ${param_name}", {param_name: path.rstrip("*")})
 
 
 def _resolve_module_path(module: str) -> str:
@@ -66,16 +65,6 @@ def _resolve_module_path(module: str) -> str:
         Full path like ``"frontend/packages/app/src/api/modules/invoice.ts"``.
     """
     return f"{_FE_MODULE_PREFIX}{module}.ts"
-
-
-def _parse_metadata(metadata_str: str | None) -> dict[str, Any]:
-    """Parse JSON metadata string, returning empty dict on failure."""
-    if not metadata_str:
-        return {}
-    try:
-        return json.loads(metadata_str)
-    except (json.JSONDecodeError, TypeError):
-        return {}
 
 
 def _format_matched_endpoints(
@@ -187,187 +176,182 @@ def register_api_surface_tool(
 
         Related: context (explore a handler) | feature_flag (check endpoint feature gates) | query (find endpoints)
         """
-        if not path and not module:
-            return staleness_header + "Error: Provide at least one of `path` or `module`."
+        try:
+            if path:
+                surface = _path_surface(adapter, path, _SCOPES.get(scope))
+            elif module:
+                surface = _module_surface(adapter, module, _SCOPES.get(scope))
+            else:
+                return staleness_header + "Error: Provide at least one of `path` or `module`."
+        except _QueryFailed as failed:
+            return staleness_header + str(failed)
+        return _render(surface, staleness_header, include_hints)
 
-        output_parts: list[str] = []
-        if staleness_header:
-            output_parts.append(staleness_header)
 
-        matched_endpoints: list[dict[str, Any]] = []
-        caller_map: dict[str, list[dict[str, Any]]] = {}
-        unmatched_fe: list[dict[str, Any]] = []
-        uncalled_be: list[dict[str, Any]] = []
+class _QueryFailed(Exception):
+    """A query the reply can't do without failed; the message is the reply (it is logged where it is raised)."""
 
-        if path:
-            # -- Path-based query --
-            output_parts.append(f"## API Surface: {path}")
 
-            # Q1: Find BE Endpoint nodes matching the path
-            match_clause, match_params = _build_path_match_clause(path, "ep", "path_match")
-            scope_clause, scope_params = build_scope_clause("ep", scope, param_name="scope_ep")
+@dataclass
+class _Surface:
+    """What one api_surface question found. Endpoints and FE calls are ``{name, file_path, start_line}`` dicts
+    (endpoints also carry ``id``), in the order the queries returned them."""
 
-            cypher_endpoints = (
-                f"MATCH (ep:CodeNode) WHERE ep.kind = '{NodeKind.ENDPOINT.value}' "
-                f"AND {match_clause}{scope_clause} "
-                f"RETURN ep.id, ep.name, ep.file_path, ep.start_line LIMIT {_MAX_ENDPOINTS}"
+    title: str
+    endpoints: list[dict[str, Any]] = field(default_factory=list)  # BE endpoints
+    callers: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # endpoint id -> its FE callers
+    unmatched_fe: list[dict[str, Any]] = field(default_factory=list)  # FE calls with no endpoint
+    uncalled_be: list[dict[str, Any]] = field(default_factory=list)  # endpoints no FE call reaches
+
+
+def _path_surface(adapter: KuzuAdapter, path: str, scope: ScopeType) -> _Surface:
+    """The BE endpoints whose name contains ``path`` (in ``scope``), the FE calls that reach them, the FE calls whose
+    name matches ``path`` but reach none (in any repo), and the endpoints no FE call reaches."""
+    surface = _Surface(f"## API Surface: {path}")
+    surface.endpoints = _endpoints_matching(adapter, path, scope)
+    ids = [ep["id"] for ep in surface.endpoints]
+    callers = _add_fe_callers(adapter, ids, surface.callers) if ids else set()
+    surface.unmatched_fe = _fe_calls_not_in(adapter, path, callers)
+    surface.uncalled_be = [ep for ep in surface.endpoints if ep["id"] not in surface.callers]
+    return surface
+
+
+def _endpoints_matching(adapter: KuzuAdapter, path: str, scope: ScopeType) -> list[dict[str, Any]]:
+    """At most ``_MAX_ENDPOINTS`` Endpoint nodes; a failed query fails the reply."""
+    match_clause, match_params = _build_path_match_clause(path, "ep", "path_match")
+    scope_clause, scope_params = build_scope_clause("ep", scope, param_name="scope_ep")
+    cypher = (
+        f"MATCH (ep:CodeNode) WHERE ep.kind = '{NodeKind.ENDPOINT.value}' "
+        f"AND {match_clause}{scope_clause} "
+        f"RETURN ep.id, ep.name, ep.file_path, ep.start_line LIMIT {_MAX_ENDPOINTS}"
+    )
+    try:
+        rows = adapter.query(cypher, {**match_params, **scope_params})
+    except Exception:
+        logger.exception("Failed to query endpoints for path=%s", path)
+        raise _QueryFailed(f"Error: Failed to query endpoints for path '{path}'.") from None
+    return [{"id": ep_id, "name": name, "file_path": fp, "start_line": line} for ep_id, name, fp, line in rows]
+
+
+def _add_fe_callers(
+    adapter: KuzuAdapter, endpoint_ids: list[str], callers: dict[str, list[dict[str, Any]]]
+) -> set[str]:
+    """Add each endpoint's FE callers (CALLS_ENDPOINT) to ``callers``, and return the ids of those calls. If the query
+    fails partway, the callers added so far stay, and no call counts as reaching an endpoint."""
+    cypher = (
+        "MATCH (api:CodeNode)-[r:CodeRelation]->(ep:CodeNode) "
+        f"WHERE ep.id IN $ep_ids AND r.type = '{EdgeType.CALLS_ENDPOINT.value}' "
+        "RETURN api.id, api.name, api.file_path, api.start_line, ep.id"
+    )
+    called: set[str] = set()
+    try:
+        for api_id, name, fp, line, ep_id in adapter.query(cypher, {"ep_ids": endpoint_ids}):
+            callers.setdefault(ep_id, []).append({"name": name, "file_path": fp, "start_line": line})
+            called.add(api_id)
+    except Exception:
+        logger.exception("Failed to query FE callers for endpoints")
+        return set()
+    return called
+
+
+def _fe_calls_not_in(adapter: KuzuAdapter, path: str, called: set[str]) -> list[dict[str, Any]]:
+    """The APICall nodes whose name contains ``path`` and that are not in ``called``. A failed query is logged; the
+    calls found before it stay."""
+    match_clause, match_params = _build_path_match_clause(path, "api", "api_path_match")
+    cypher = (
+        f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
+        f"AND {match_clause} "
+        "RETURN api.id, api.name, api.file_path, api.start_line"
+    )
+    unmatched: list[dict[str, Any]] = []
+    try:
+        for api_id, name, fp, line in adapter.query(cypher, match_params):
+            if api_id not in called:
+                unmatched.append({"name": name, "file_path": fp, "start_line": line})
+    except Exception:
+        logger.exception("Failed to query unmatched FE API calls")
+    return unmatched
+
+
+def _module_surface(adapter: KuzuAdapter, module: str, scope: ScopeType) -> _Surface:
+    """The APICall nodes in the FE module's file, the endpoints (in ``scope``) they reach, and the calls that reach
+    none. A module question has no "uncalled endpoints": it starts from the calls."""
+    module_path = _resolve_module_path(module)
+    surface = _Surface(f"## API Surface: {module} ({module_path})")
+    ids, calls = _module_calls(adapter, module, module_path)
+    reached = _add_endpoint_targets(adapter, module, ids, calls, scope, surface) if ids else set()
+    surface.unmatched_fe = [call for api_id, call in calls.items() if api_id not in reached]
+    return surface
+
+
+def _module_calls(adapter: KuzuAdapter, module: str, module_path: str) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """The module's APICall ids as returned (repeats kept), and each id's call; a failed query fails the reply."""
+    cypher = (
+        f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
+        "AND api.file_path = $module_path "
+        "RETURN api.id, api.name, api.file_path, api.start_line"
+    )
+    try:
+        rows = adapter.query(cypher, {"module_path": module_path})
+    except Exception:
+        logger.exception("Failed to query API calls in module=%s", module)
+        raise _QueryFailed(f"Error: Failed to query API calls in module '{module}'.") from None
+    ids: list[str] = [row[0] for row in rows]
+    calls = {api_id: {"name": name, "file_path": fp, "start_line": line} for api_id, name, fp, line in rows}
+    return ids, calls
+
+
+def _add_endpoint_targets(
+    adapter: KuzuAdapter,
+    module: str,
+    ids: list[str],
+    calls: dict[str, dict[str, Any]],
+    scope: ScopeType,
+    surface: _Surface,
+) -> set[str]:
+    """Add the endpoints the calls reach (each once, in the order first reached) and their callers to ``surface``, and
+    return the ids of the calls that reach one. If the query fails partway, what was added so far stays."""
+    scope_clause, scope_params = build_scope_clause("ep", scope, param_name="scope_m")
+    cypher = (
+        "MATCH (api:CodeNode)-[r:CodeRelation]->(ep:CodeNode) "
+        f"WHERE api.id IN $api_ids AND r.type = '{EdgeType.CALLS_ENDPOINT.value}'"
+        f"{scope_clause} "
+        "RETURN api.id, ep.id, ep.name, ep.file_path, ep.start_line"
+    )
+    reached: set[str] = set()
+    try:
+        seen: set[str] = set()
+        for api_id, ep_id, name, fp, line in adapter.query(cypher, {"api_ids": ids, **scope_params}):
+            reached.add(api_id)
+            if ep_id not in seen:
+                surface.endpoints.append({"id": ep_id, "name": name, "file_path": fp, "start_line": line})
+                seen.add(ep_id)
+            call = calls.get(api_id, {})
+            caller = {
+                "name": call.get("name", ""),
+                "file_path": call.get("file_path", ""),
+                "start_line": call.get("start_line"),
+            }
+            surface.callers.setdefault(ep_id, []).append(caller)
+    except Exception:
+        logger.exception("Failed to query CALLS_ENDPOINT targets for module=%s", module)
+    return reached
+
+
+def _render(surface: _Surface, staleness_header: str, include_hints: bool) -> str:
+    """The reply: the title, the matched endpoints with their FE callers (when there are any), both orphan sections,
+    then the next steps."""
+    parts = [staleness_header] if staleness_header else []
+    parts.append(surface.title)
+    if matched := _format_matched_endpoints(surface.endpoints, surface.callers):
+        parts += ["", matched]
+    parts += ["", _format_orphan_section(surface.unmatched_fe, surface.uncalled_be)]
+    if include_hints:
+        parts.append(
+            api_surface_hints(
+                match_count=len(surface.endpoints),
+                unmatched_fe_count=len(surface.unmatched_fe),
+                uncalled_be_count=len(surface.uncalled_be),
             )
-            ep_params: dict[str, Any] = {}
-            ep_params.update(match_params)
-            ep_params.update(scope_params)
-
-            try:
-                ep_rows = adapter.query(cypher_endpoints, ep_params)
-            except Exception:
-                logger.exception("Failed to query endpoints for path=%s", path)
-                return staleness_header + f"Error: Failed to query endpoints for path '{path}'."
-
-            ep_ids: list[str] = []
-            for row in ep_rows:
-                ep_id, ep_name, ep_fp, ep_line = row
-                matched_endpoints.append({
-                    "id": ep_id,
-                    "name": ep_name,
-                    "file_path": ep_fp,
-                    "start_line": ep_line,
-                })
-                ep_ids.append(ep_id)
-
-            # Q2: Find FE APICall nodes that call matched endpoints via CALLS_ENDPOINT
-            if ep_ids:
-                cypher_callers = (
-                    "MATCH (api:CodeNode)-[r:CodeRelation]->(ep:CodeNode) "
-                    f"WHERE ep.id IN $ep_ids AND r.type = '{EdgeType.CALLS_ENDPOINT.value}' "
-                    "RETURN api.id, api.name, api.file_path, api.start_line, ep.id"
-                )
-                try:
-                    caller_rows = adapter.query(cypher_callers, {"ep_ids": ep_ids})
-                    matched_caller_ids: set[str] = set()
-                    for row in caller_rows:
-                        api_id, api_name, api_fp, api_line, target_ep_id = row
-                        caller_map.setdefault(target_ep_id, []).append({
-                            "name": api_name,
-                            "file_path": api_fp,
-                            "start_line": api_line,
-                        })
-                        matched_caller_ids.add(api_id)
-                except Exception:
-                    logger.exception("Failed to query FE callers for endpoints")
-                    matched_caller_ids = set()
-
-            # Q3: Find unmatched FE APICall nodes (match path but no CALLS_ENDPOINT target)
-            api_match_clause, api_match_params = _build_path_match_clause(path, "api", "api_path_match")
-            cypher_all_api = (
-                f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
-                f"AND {api_match_clause} "
-                "RETURN api.id, api.name, api.file_path, api.start_line"
-            )
-            try:
-                all_api_rows = adapter.query(cypher_all_api, api_match_params)
-                matched_caller_ids_set = matched_caller_ids if ep_ids else set()
-                for row in all_api_rows:
-                    api_id, api_name, api_fp, api_line = row
-                    if api_id not in matched_caller_ids_set:
-                        unmatched_fe.append({
-                            "name": api_name,
-                            "file_path": api_fp,
-                            "start_line": api_line,
-                        })
-            except Exception:
-                logger.exception("Failed to query unmatched FE API calls")
-
-            # Compute uncalled BE endpoints (matched endpoints with zero callers)
-            for ep in matched_endpoints:
-                if ep["id"] not in caller_map:
-                    uncalled_be.append(ep)
-
-        elif module:
-            # -- Module-based query --
-            module_path = _resolve_module_path(module)
-            output_parts.append(f"## API Surface: {module} ({module_path})")
-
-            # Q1: Find all FE APICall nodes in the module file
-            cypher_module_calls = (
-                f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
-                "AND api.file_path = $module_path "
-                "RETURN api.id, api.name, api.file_path, api.start_line"
-            )
-            try:
-                module_api_rows = adapter.query(cypher_module_calls, {"module_path": module_path})
-            except Exception:
-                logger.exception("Failed to query API calls in module=%s", module)
-                return staleness_header + f"Error: Failed to query API calls in module '{module}'."
-
-            module_api_ids: list[str] = [row[0] for row in module_api_rows]
-            module_api_map: dict[str, dict[str, Any]] = {}
-            for row in module_api_rows:
-                api_id, api_name, api_fp, api_line = row
-                module_api_map[api_id] = {
-                    "name": api_name,
-                    "file_path": api_fp,
-                    "start_line": api_line,
-                }
-
-            # Q2: Find CALLS_ENDPOINT targets for module API calls
-            matched_api_ids: set[str] = set()
-            if module_api_ids:
-                scope_clause_m, scope_params_m = build_scope_clause("ep", scope, param_name="scope_m")
-                cypher_targets = (
-                    "MATCH (api:CodeNode)-[r:CodeRelation]->(ep:CodeNode) "
-                    f"WHERE api.id IN $api_ids AND r.type = '{EdgeType.CALLS_ENDPOINT.value}'"
-                    f"{scope_clause_m} "
-                    "RETURN api.id, ep.id, ep.name, ep.file_path, ep.start_line"
-                )
-                target_params: dict[str, Any] = {"api_ids": module_api_ids}
-                target_params.update(scope_params_m)
-
-                try:
-                    target_rows = adapter.query(cypher_targets, target_params)
-                    ep_seen: set[str] = set()
-                    for row in target_rows:
-                        api_id, ep_id, ep_name, ep_fp, ep_line = row
-                        matched_api_ids.add(api_id)
-
-                        if ep_id not in ep_seen:
-                            matched_endpoints.append({
-                                "id": ep_id,
-                                "name": ep_name,
-                                "file_path": ep_fp,
-                                "start_line": ep_line,
-                            })
-                            ep_seen.add(ep_id)
-
-                        api_info = module_api_map.get(api_id, {})
-                        caller_map.setdefault(ep_id, []).append({
-                            "name": api_info.get("name", ""),
-                            "file_path": api_info.get("file_path", ""),
-                            "start_line": api_info.get("start_line"),
-                        })
-                except Exception:
-                    logger.exception("Failed to query CALLS_ENDPOINT targets for module=%s", module)
-
-            # Unmatched FE calls = module API calls not in matched set
-            for api_id, api_info in module_api_map.items():
-                if api_id not in matched_api_ids:
-                    unmatched_fe.append(api_info)
-
-        # -- Format output --
-        matched_section = _format_matched_endpoints(matched_endpoints, caller_map)
-        if matched_section:
-            output_parts.append("")
-            output_parts.append(matched_section)
-
-        output_parts.append("")
-        output_parts.append(_format_orphan_section(unmatched_fe, uncalled_be))
-
-        # Hints
-        if include_hints:
-            output_parts.append(
-                api_surface_hints(
-                    match_count=len(matched_endpoints),
-                    unmatched_fe_count=len(unmatched_fe),
-                    uncalled_be_count=len(uncalled_be),
-                )
-            )
-
-        return "\n".join(output_parts)
+        )
+    return "\n".join(parts)
