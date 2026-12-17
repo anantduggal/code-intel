@@ -38,6 +38,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Types come from the code around the call:** `self`, parameter and `let` types, struct literals, return types
   (through `?`, `.await`, `unwrap`, Option/Result combinators), fields, and `for` / `if let` / `match` / closure
   bindings. References, `Box`/`Rc`/`Arc`, lock guards and `impl Deref` are followed to the inner type.
+- **An empty container takes its types from what is put in it:** after `let mut v = vec![]` (or `Vec::new()`,
+  `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
+  value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
+  A type written on the `let` is never replaced.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
   the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
   those callers.

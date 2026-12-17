@@ -544,6 +544,78 @@ def test_a_call_in_a_chain_is_on_the_line_that_names_its_method(tmp_path: Path) 
     assert sites == [("Builder.new", 8), ("Builder.quiet", 10), ("Builder.verbose", 9)]
 
 
+def test_an_empty_container_takes_its_types_from_the_first_values_put_in_it(tmp_path: Path) -> None:
+    """`vec![]`, `Vec::new()` and `BTreeMap::new()` name no element type; rust-analyzer infers it from the values put in
+    later (`push`, `insert`, `entry`), and so does the plug-in, so calls on the elements read afterwards resolve. A value
+    of a type outside the workspace fills nothing that could resolve, and a written type is never replaced."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        use std::collections::{BTreeMap, HashMap, HashSet};
+        pub struct Def;
+        impl Def { pub fn name(&self) -> u8 { 0 } }
+        pub struct Other;
+        impl Other { pub fn name(&self) -> u8 { 1 } }
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Cat { A }
+        impl Cat { pub fn as_str(&self) -> &str { "a" } }
+        pub fn sorted() -> Vec<Def> {
+            let mut defs = vec![];
+            defs.push(Def);
+            defs.sort_by(|a, b| a.name().cmp(&b.name()));
+            defs
+        }
+        pub fn grown() -> u8 {
+            let mut v = Vec::new();
+            v.push(Def);
+            v.iter().map(|d| d.name()).sum()
+        }
+        pub fn by_cat() -> usize {
+            let mut cats = BTreeMap::new();
+            cats.entry(Cat::A).or_insert(1);
+            cats.iter().map(|(cat, _n)| cat.as_str().len()).sum()
+        }
+        pub fn by_key() -> u8 {
+            let mut m = HashMap::new();
+            m.insert(1, Def);
+            let mut n = 0;
+            for (_k, d) in m.iter() { n += d.name(); }
+            n
+        }
+        pub fn unique() -> usize {
+            let mut seen = HashSet::new();
+            seen.insert(Cat::A);
+            seen.iter().map(|c| c.as_str().len()).sum()
+        }
+        pub fn written() -> u8 {
+            let mut v: Vec<Other> = Vec::new();
+            v.push(Other);
+            v[0].name()
+        }
+        pub fn numbers() -> usize {
+            let mut v = Vec::new();
+            v.push(1u8);
+            v.len()
+        }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "fill"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = sorted(
+        (e.source_id.split(":")[1], e.target_id.split(":")[1])
+        for e in load_graph(db.parent).get_edges(edge_type=EdgeType.CALLS)
+    )
+    assert calls == [
+        ("by_cat", "Cat.as_str"),
+        ("by_key", "Def.name"),
+        ("grown", "Def.name"),
+        ("sorted", "Def.name"),
+        ("unique", "Cat.as_str"),
+        ("written", "Other.name"),
+    ]
+
+
 def test_macro_calls_and_table_macros(built) -> None:
     _repo_path, _db, g = built
     calls = _calls(g)
