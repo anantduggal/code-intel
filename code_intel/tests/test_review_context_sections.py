@@ -208,3 +208,14 @@ def test_a_section_that_does_not_fit_is_named_and_the_code_is_not_called_cut(sho
     text = reach_context(ctx, 8_000, sections=[huge])
     assert not huge.shown and text.split("\n\n", 1)[1] == plain.split("\n\n", 1)[1]  # the same code, all of it
     assert "history did not fit." in text and "the rest did not fit" not in text
+
+
+def test_sections_and_a_rank_work_together(shop):
+    ctx = _report(*shop).context
+    plain = reach_context(ctx, 8_000)
+    assert _code(plain) and plain.index("of `total`: `price`") < plain.index("of `total`: `checkout`")  # nearest: callee first
+    sections = cs.build(ctx, cs.SECTIONS)
+    text = reach_context(ctx, 8_000, sections=sections, rank=lambda r: (0 if r.sid.endswith(":checkout:Function") else 1,))
+    assert text.index("#### Tests that") < text.index("#### hop")  # the sections still go first
+    assert text.index("of `total`: `checkout`") < text.index("of `total`: `price`")  # then the code in rank's order
+    assert "the symbols graph findings point at first" in text and "Before the code: history, cochange, tests." in text
