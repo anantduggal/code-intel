@@ -1,6 +1,5 @@
-"""A field-contract finding reaches the model's graph context. Its symbol is the data model's class, and a modified
-class is never a listed changed symbol (its methods are listed instead), so the finding rides in the pack's block
-for findings on code no block lists."""
+"""A field-contract finding reaches the model's graph context. Its symbol is the data model's class: a renamed field
+is a change to the class's own lines, so the class is a listed changed symbol and the finding rides in its block."""
 
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ def test_a_field_contract_on_a_class_reaches_the_model_with_its_use_sites(git_re
     repo.write("shop/models.py", MODELS.replace("    subtotal: int\n", "    net_total: int\n"))
     repo.commit("rename Order.subtotal")
     rep = review(repo.path, "HEAD~1..HEAD")
-    assert [c.id for c in rep.changed] == []  # the class alone changed: no changed symbol lists it
+    assert [c.id for c in rep.changed] == ["shop/models.py:Order:Class"]
     pack = pack_context(rep, rep.context)
     assert "graph finding: field-contract (error, 0.90): dataclass field `Order.subtotal` renamed to `net_total`" in pack
     assert "shop/report.py:5" in pack  # the use the diff does not show

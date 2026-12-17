@@ -224,6 +224,29 @@ def test_body_only_change_has_no_blocking_findings(shop):
     assert quote.change == "modified"
 
 
+def test_class_level_change_lists_the_class_and_its_tests(shop):
+    # Only a class attribute changes: no method of Cart is touched, so the class itself is the changed symbol.
+    _change(shop, "shop/pricing.py", "class Cart:\n", "class Cart:\n    currency = \"EUR\"\n\n")
+    report = review(shop.path, "HEAD~1..HEAD")
+    [cart] = [c for c in report.changed if c.name == "Cart"]
+    assert cart.change == "modified" and cart.kind == "Class"
+    assert "tests/test_orders.py::test_order_total" in report.tests_to_run
+
+
+def test_method_change_lists_the_method_not_its_class(shop):
+    _change(shop, "shop/pricing.py", "        return round_price(sum(self.items))", "        return round_price(sum(self.items), )")
+    report = review(shop.path, "HEAD~1..HEAD")
+    assert [c.name for c in report.changed if c.path == "shop/pricing.py"] == ["total"]
+
+
+def test_new_method_lists_the_method_not_its_class(shop):
+    # The blank line and comment between methods sit outside every member, but they change nothing in the class.
+    _change(shop, "shop/pricing.py", "        return round_price(sum(self.items))\n",
+            "        return round_price(sum(self.items))\n\n    # sizes\n    def size(self):\n        return len(self.items)\n")
+    report = review(shop.path, "HEAD~1..HEAD")
+    assert [(c.name, c.change) for c in report.changed if c.path == "shop/pricing.py"] == [("size", "added")]
+
+
 def test_blast_radius_counts_every_selected_test_not_the_five_it_lists(shop):
     # The changed symbol lists the first 5 tests to run; its count is every test the selection finds.
     tests = "".join(f"\n\ndef test_quote_{i}():\n    assert quote([{i}]) >= 0\n" for i in range(7))
