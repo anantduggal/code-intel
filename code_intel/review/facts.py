@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -41,9 +42,7 @@ MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest a
 MAX_TESTS = 5  # per changed symbol, closest first
 BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the model reads instead of the change
 CODE_ENTRIES = 12  # of those, the ones shown with their code; the rest are one line each
-CODE_BUDGET = (
-    12_000  # characters in the graph section, including citations and instructions, so the diff stays the bulk of what the model reads
-)
+CODE_BUDGET = 12_000  # total graph characters, including citations and instructions
 SNIPPET_LINES = 8  # either side of a call: enough to see what the caller does with the result
 DOC_ENTRIES = 5  # passages in the block's docs section: the stated intent, not a second reading list
 DOC_BUDGET = 4_000  # characters of passages, apart from the code budget, so docs never push a caller out
@@ -158,20 +157,35 @@ def merge(facts: list[Fact], more: list[Fact]) -> list[Fact]:
 
 
 def _tier(f: Fact) -> tuple[int, int, int]:
-    """Proofs and direct cross-file targets first, then downstream operations before incidental helpers."""
+    """A definition outside the diff needs context even when it lives in the changed file."""
     if f.proof:
         return 0, 0, 0
     if f.route:
         depth = len(f.route.calls)
         effect = f.route.behavior.priority if f.route.behavior else 6
-        if f.path == f.symbol.rsplit(":", 2)[0]:
+        if f.route.definition_in_diff:
             return 6, depth, effect
         if depth == 1:
-            return 1, depth, effect
+            return 1, int(f.path == f.symbol.rsplit(":", 2)[0]), effect
         return (2 if effect <= 2 else 5), depth, effect
     if f.kind == "caller":
-        return (4 if ", 2 hops" in f.fact else 3), 0, 0
+        return (4 if ", 2 hops" in f.fact else 1), 0, 0
     return (3 if f.kind == "history" else 5), 0, 0
+
+
+def _block_order(facts: list[Fact]) -> list[Fact]:
+    """Share both citation and excerpt slots between direct callees and callers after proofs."""
+    proofs, callers, callees, rest = [], [], [], []
+    for fact in sorted(facts, key=_tier):
+        tier = _tier(fact)[0]
+        if tier == 0:
+            proofs.append(fact)
+        elif tier == 1:
+            (callers if fact.kind == "caller" else callees).append(fact)
+        else:
+            rest.append(fact)
+    direct = [fact for pair in zip_longest(callees, callers) for fact in pair if fact is not None]
+    return [*proofs, *direct, *rest]
 
 
 def evidence_block(
@@ -190,7 +204,7 @@ def evidence_block(
 def _heading(shown: int, total: int) -> str:
     return (
         f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {shown} of {total} "
-        "entries, proofs and cross-file callees first; PROOF = code-intel proved it):"
+        "entries, proofs and direct calls first; PROOF = code-intel proved it):"
     )
 
 
@@ -269,7 +283,7 @@ def _cost(lines: Sequence[str]) -> int:
 
 def block_layout(report: Report, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET, *, cap: int = BLOCK_CAP) -> list[Placed]:
     """Spend the graph budget on whole citations first, then optional numbered context within *budget*."""
-    facts = sorted(_graph_facts(report), key=_tier)
+    facts = _block_order(_graph_facts(report))
     room = CODE_BUDGET - len(_heading(len(facts), len(facts))) - max(len(RULE), len(RULE_NO_TOOLS)) - 2
     placements: list[Placed] = []
     shown = 0
@@ -330,8 +344,7 @@ def cited_code(report: Report, ids: list[str]) -> str:
 
 
 def _code(ctx: Context | None, f: Fact) -> list[str]:
-    """A doc fact's passage; a caller's code SNIPPET_LINES either side of the call, or a callee's definition and the
-    lines after it."""
+    """Mark the call, the selected operation in the callee, or the definition if no operation is known."""
     if f.passage:
         return _numbered(f.passage, f.line)
     if ctx is None or not f.line or f.kind == "test":
@@ -342,7 +355,8 @@ def _code(ctx: Context | None, f: Fact) -> list[str]:
         lo = max(f.line, mark - SNIPPET_LINES)
         return _numbered(list(enumerate(src[lo - 1 : mark], lo)), mark)
     lo = f.line - SNIPPET_LINES if f.kind == "caller" else f.line
-    return _numbered([(n, src[n - 1]) for n in range(max(1, lo), min(len(src), f.line + SNIPPET_LINES) + 1)], f.line)
+    start = max(1, lo)
+    return _numbered(list(enumerate(src[start - 1 : f.line + SNIPPET_LINES], start)), f.line)
 
 
 def _numbered(lines: Sequence[tuple[int, str]], mark: int | None) -> list[str]:
