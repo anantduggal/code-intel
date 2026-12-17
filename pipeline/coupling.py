@@ -17,6 +17,7 @@ import logging
 import re
 import subprocess
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +26,10 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 
 logger = logging.getLogger(__name__)
+
+#: The ``git log`` format parse_log reads: a COMMIT line of NUL-separated sha, author date and author name, then (with
+#: ``--name-only``) the commit's files, one per line.
+LOG_FORMAT = "--format=COMMIT%x00%H%x00%aI%x00%aN"
 
 # Bot author patterns to filter out
 _BOT_AUTHOR_RE = re.compile(r"dependabot|renovate|github-actions|ci-bot", re.IGNORECASE)
@@ -145,7 +150,7 @@ def _parse_git_log(repo_path: Path, max_commits: int) -> list[_CommitRecord]:
         "git",
         "log",
         "--no-merges",
-        "--format=COMMIT%x00%H%x00%aI%x00%aN",
+        LOG_FORMAT,
         "--name-only",
         "--relative",  # paths relative to repo_path (a monorepo sub-root); no change at a git top level
         f"-n{max_commits}",
@@ -162,50 +167,38 @@ def _parse_git_log(repo_path: Path, max_commits: int) -> list[_CommitRecord]:
     except (subprocess.CalledProcessError, FileNotFoundError):
         logger.warning("Failed to run git log in %s; skipping coupling detection", repo_path)
         return []
+    return parse_log(result.stdout)
 
+
+def parse_log(text: str) -> list[_CommitRecord]:
+    """The commits in ``git log`` output written with ``LOG_FORMAT`` and ``--name-only``, in the order git printed them.
+
+    A record keeps its ``.py`` files and counts all of them. File lines are stripped and blank ones skipped. A commit
+    whose sha is empty is dropped with its files, and so are lines before the first COMMIT line; a field the line lacks
+    is ``""``.
+    """
     commits: list[_CommitRecord] = []
-    current_sha = ""
-    current_date = ""
-    current_author = ""
-    all_files: list[str] = []
-
-    for line in result.stdout.splitlines():
-        if line.startswith("COMMIT\x00"):
-            # Flush previous commit
-            if current_sha:
-                py_files = [f for f in all_files if f.endswith(".py")]
-                commits.append(
-                    _CommitRecord(
-                        sha=current_sha,
-                        date=current_date,
-                        author=current_author,
-                        files=py_files,
-                        total_file_count=len(all_files),
-                    )
-                )
-
-            parts = line.split("\x00")
-            current_sha = parts[1] if len(parts) > 1 else ""
-            current_date = parts[2] if len(parts) > 2 else ""
-            current_author = parts[3] if len(parts) > 3 else ""
-            all_files = []
-        elif line.strip():
-            all_files.append(line.strip())
-
-    # Flush last commit
-    if current_sha:
-        py_files = [f for f in all_files if f.endswith(".py")]
-        commits.append(
-            _CommitRecord(
-                sha=current_sha,
-                date=current_date,
-                author=current_author,
-                files=py_files,
-                total_file_count=len(all_files),
-            )
-        )
-
+    for fields, files in _commit_blocks(text):
+        sha, date, author = [*fields[1:4], "", "", ""][:3]
+        if sha:
+            py_files = [f for f in files if f.endswith(".py")]
+            commits.append(_CommitRecord(sha=sha, date=date, author=author, files=py_files, total_file_count=len(files)))
     return commits
+
+
+def _commit_blocks(text: str) -> Iterator[tuple[list[str], list[str]]]:
+    """Each COMMIT line split on NUL, with the non-blank lines after it, stripped."""
+    fields: list[str] | None = None
+    files: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("COMMIT\x00"):
+            if fields is not None:
+                yield fields, files
+            fields, files = line.split("\x00"), []
+        elif name := line.strip():
+            files.append(name)
+    if fields is not None:
+        yield fields, files
 
 
 def _filter_commits(commits: list[_CommitRecord], max_files_per_commit: int) -> list[_CommitRecord]:
