@@ -65,9 +65,28 @@ def test_a_clause_word_after_anything_else_is_rejected():
     assert validate_read_query("MATCH (n)SET n.a = 1") == "contains `SET`: only reading clauses are allowed"
 
 
+#: Every clause word outside the reading set, written out here rather than read from the module, so that a word
+#: dropped from the validator fails a test.
+_NOT_READING = (
+    "LOAD COPY CALL ATTACH DETACH INSTALL UNINSTALL EXTENSION EXPORT IMPORT USE CREATE MERGE SET DELETE REMOVE DROP"
+    " ALTER TRUNCATE FOREACH BEGIN COMMIT ROLLBACK CHECKPOINT TRANSACTION PROJECT YIELD FROM EXPLAIN PROFILE"
+).split()
+
+
+@pytest.mark.parametrize("word", _NOT_READING)
+def test_every_clause_outside_the_reading_set_is_rejected_anywhere(word):
+    assert validate_read_query(f"MATCH (n) {word.lower()} x") == f"contains `{word}`: only reading clauses are allowed"
+
+
 @pytest.mark.parametrize(
     ("query", "first"),
-    [("", "(nothing)"), ("  ;", "(nothing)"), ("'MATCH'", "(nothing)"), ("SET x", "SET"), ("profile MATCH (n)", "PROFILE")],
+    [
+        ("", "(nothing)"),
+        ("  ;", "(nothing)"),
+        ("'MATCH'", "(nothing)"),
+        ("SET x", "SET"),
+        ("profile MATCH (n)", "PROFILE"),
+    ],
 )
 def test_a_query_must_start_with_a_reading_clause(query, first):
     reason = validate_read_query(query)
@@ -144,9 +163,16 @@ def test_no_rows_says_so_and_hints_at_the_syntax():
     assert "Check your query syntax" in out
 
 
-def test_a_failing_query_returns_its_error_with_suggestions():
-    out = format_cypher(_Adapter(RuntimeError("Binder exception: no n.nme")), "MATCH (n) RETURN n.nme", "")  # type: ignore[arg-type]
-    assert "**Query error:** Binder exception: no n.nme\n" in out
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("Binder exception: no n.nme"),  # what Kuzu raises
+        TypeError("Multiple statements not supported."),  # what KuzuAdapter.query_read_only raises itself
+    ],
+)
+def test_a_failing_query_returns_its_error_with_suggestions(error):
+    out = format_cypher(_Adapter(error), "MATCH (n) RETURN n.nme", "")  # type: ignore[arg-type]
+    assert f"**Query error:** {error}\n" in out
     assert "**Suggestions:**" in out and "repo://schema" in out
     assert out.index("**Query error:**") < out.index("**Suggestions:**") < out.index("## Next Steps")
     assert "Check your query syntax" in out  # the hints for a query that found nothing
