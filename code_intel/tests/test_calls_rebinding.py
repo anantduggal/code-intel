@@ -3,7 +3,8 @@
 ``price = self`` types ``price`` as the enclosing class, as ``self`` is. ``price = price.with_tax()`` is typed from the
 assignment it follows: when every assignment to ``price`` then agrees on one class, ``price.total()`` resolves. A
 rebinding to another class leaves the name untyped, so nothing is guessed (rich's ``Measurement.clamp`` rebinds
-``measurement = measurement.with_minimum(...)`` this way).
+``measurement = measurement.with_minimum(...)`` this way). ``a or b`` is either operand, as ``a if c else b`` is either
+branch (rich's ``Console.render``: ``_options = options or self.options``, then ``_options = _options.reset_height()``).
 """
 
 from __future__ import annotations
@@ -13,7 +14,10 @@ from pathlib import Path
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_python_graph
 
-PRICING = """class Coupon:
+PRICING = """from typing import Optional
+
+
+class Coupon:
     def apply(self):
         return 0
 
@@ -90,3 +94,32 @@ def test_a_rebinding_that_may_keep_the_old_value_keeps_its_class(tmp_path: Path)
         "        return price.total()\n"
     )
     assert {_method("rounded"), _method("total")} <= _callees(tmp_path, method)
+
+
+def test_either_operand_of_or_when_both_are_the_same_class(tmp_path: Path) -> None:
+    method = (
+        "    def final(self, given: Optional[Price] = None):\n"
+        "        price = given or self\n"
+        "        price = price.rounded()\n"
+        "        return price.total()\n"
+    )
+    assert {_method("rounded"), _method("total")} <= _callees(tmp_path, method)
+
+
+def test_an_or_of_two_classes_leaves_the_name_untyped(tmp_path: Path) -> None:
+    method = "    def final(self, coupon: Coupon):\n        price = coupon or self\n        return price.total()\n"
+    assert _method("total") not in _callees(tmp_path, method)
+
+
+def test_a_rebinding_seeded_by_two_classes_leaves_the_name_untyped(tmp_path: Path) -> None:
+    # before ``price.rounded()`` the name may hold a Price or a Coupon: nothing after it is guessed
+    method = (
+        "    def final(self, used):\n"
+        "        price = self\n"
+        "        if used:\n"
+        "            price = Coupon()\n"
+        "        price = price.rounded()\n"
+        "        return price.total()\n"
+    )
+    callees = _callees(tmp_path, method)
+    assert _method("rounded") not in callees and _method("total") not in callees
