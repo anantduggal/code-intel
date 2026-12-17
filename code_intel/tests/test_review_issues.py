@@ -36,7 +36,7 @@ ON_CHANGE = {
 MADE_UP = {
     "path": "shop/cart.py",
     "line": 2,
-    "symbol": "total",
+    "symbol": "ghost_total",  # placed in the repository by the finding itself, and the code has no such name
     "what": "`ghost_total()` is called but never defined.",
     "evidence": [],
     "fix": "",
@@ -104,7 +104,7 @@ def test_the_evidence_not_the_model_decides_severity_and_made_up_claims_are_drop
         ("minor", "shop/cart.py", 3),  # on the change, but no code-intel fact cited
     ]
     assert (data["claims"], sum(data["dropped"].values()), data["verdict"]) == (3, 1, "changes-requested")
-    assert any(n.startswith("not grounded (names `ghost_total`") for n in data["notes"])  # demoted, never dropped
+    assert any(n.startswith("not grounded (places `ghost_total` in the repository") for n in data["notes"])  # demoted
     assert data["headline"] == "2 issues: 0 blocker, 1 major, 1 minor" and "findings" in data and "schema" in data
 
 

@@ -71,7 +71,7 @@ def test_a_finding_the_graph_cannot_support_is_dropped_with_the_reason(shop):
             _at("shop/nowhere.py", 1, "no such file"),
             _at("shop/cart.py", 99, "past the end"),
             _at("shop/api.py", 9, "two callers up"),
-            _at("shop/cart.py", 5, "`apply_coupon` is skipped"),
+            _at("shop/cart.py", 5, "`shop.cart.apply_coupon` is skipped"),
             _at("shop/cart.py", 5, "called from `vacuum` with no items"),
             {"title": "no place at all"},
         ],
@@ -81,8 +81,8 @@ def test_a_finding_the_graph_cannot_support_is_dropped_with_the_reason(shop):
         "no such file": "no file shop/nowhere.py at either side",
         "past the end": "shop/cart.py has no line 99 at either side",
         "two callers up": "line 9 of shop/api.py is not in the change, near it, or in code it reaches (callers 1 hop up, callees 2 down)",
-        "`apply_coupon` is skipped": "names `apply_coupon`, which is not in the code at either side",
-        "called from `vacuum` with no items": "says `vacuum` calls the changed code, but `vacuum` neither calls nor names a changed symbol",
+        "`shop.cart.apply_coupon` is skipped": "places `apply_coupon` in the repository, and the code has no such name at either side",
+        "called from `vacuum` with no items": "says `vacuum` calls the changed code, but `vacuum` reaches no changed symbol within 3 calls",
         "no place at all": "no line, and its file is not in the change",
     }
 
@@ -95,6 +95,26 @@ def test_real_names_callers_and_literals_pass(shop):
         ],
     )
     assert list(kept) == ["`checkout` calls `total`, which now drops `None` and `0` items via `items`"]
+
+
+def test_names_from_outside_the_repo_or_a_cut_off_summary_are_unknown_not_missing(shop):
+    """A name only mentioned in the text may come from the standard library, a dependency or another language, and a
+    summary cut off mid-span ends in a fragment: none of them is evidence that the finding is made up."""
+    kept, dropped = _verdicts(
+        shop,
+        [
+            _at("shop/cart.py", 5, "`super().find_class` walks a dotted name through `_getattribute` in pickle.py"),
+            _at("shop/cart.py", 5, "on Node's `http.ServerResponse` `statusCode` is a number"),
+            _at("shop/cart.py", 5, "a query argument such as a `$var` reference replaces the default"),
+            _at("shop/cart.py", 5, "`mergeDeep([[1, 2], [undefined, 3]])` keeps `1` while `{ a: undefi"),
+        ],
+    )
+    assert dropped == {} and len(kept) == 4
+
+
+def test_a_caller_claimed_two_calls_away_holds_and_its_path_is_given(shop):
+    kept, _ = _verdicts(shop, [_at("shop/cart.py", 5, "`admin_checkout` calls the changed code with an empty cart")])
+    assert kept == {"`admin_checkout` calls the changed code with an empty cart": "on a changed line; admin_checkout → checkout → total"}
 
 
 @pytest.mark.parametrize("shape", ["list", "comments", "bot-style keys"])

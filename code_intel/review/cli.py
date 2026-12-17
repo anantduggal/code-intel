@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -94,6 +95,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
     from code_intel.review.engine import filter_report
 
+    started = time.perf_counter()
     repo_path = Path(repo).resolve()
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     report = _review(repo_path, range_spec, cache=cache, graphs=not plain, log=log)
@@ -113,6 +115,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                      max_issues=max_issues, draws=draws, plain=plain, log=log)
     _check(repo_path, report, answer, None if no_model else checker)
+    report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
     report = filter_report(report, min_severity, max_findings)
     _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
                                           "reach": reach if with_reach else None})

@@ -160,7 +160,7 @@ def issue_comment(issue: Issue) -> str:
 
 
 def _header(report: Report, answer: Answer) -> str:
-    who = f"{answer.model} + code-intel" if answer.model else "code-intel checks only (no model)"
+    who = answer.model if "plain" in answer.model else f"{answer.model} + code-intel" if answer.model else "code-intel checks only (no model)"
     return (f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
             f"    {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · {who}")
 
@@ -183,5 +183,5 @@ def _summary(report: Report, answer: Answer) -> str:
                      + (f" ({drops})" if drops else ""))
         parts.append(f"{answer.checked_by} rejected {answer.rejected}, left {answer.unverified} unverified" if answer.checked_by
                      else "UNVERIFIED by a second model family")
-    el = report.stats.get("elapsed_s")
+    el = report.stats.get("total_s", report.stats.get("elapsed_s"))  # the whole review, model and checker included
     return " · ".join(parts + ([f"{el:.0f} s"] if el is not None else []))

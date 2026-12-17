@@ -9,9 +9,12 @@ changed code. ``code-intel review RANGE --verify FINDINGS.json`` keeps a finding
    the change reaches is a caller one hop up or a callee two hops down (:mod:`code_intel.review.reach`). The line may
    also be a site the graph's own checks cited, or in a test that names a changed symbol. A finding with a file but no
    line is kept when its file is in the change.
-3. Every code name it puts in backticks exists: as a symbol at either side, or as a word in the files the change
-   touches or the file it cites. Keywords, builtins and literals such as ``None`` are not checked.
-4. Every caller it claims ("called from `x`", "`x` calls it") calls, or at least names, a changed symbol.
+3. A name it places IN THE REPO exists: its own ``symbol`` field, or a dotted name that starts with one of the repo's
+   top-level packages (``shop.cart.total``). A name only mentioned in its text is UNKNOWN, never missing: it may come
+   from the standard library, a dependency or another language (``ServerResponse``, ``$var``), and a cut-off summary
+   ends in a fragment (`undefi`). Only complete backtick spans are read.
+4. Every caller it claims ("called from `x`", "`x` calls it") reaches a changed symbol within ``CLAIM_HOPS`` calls, or
+   at least names one; the reason gives the path. A claimed caller the graph does not have is unknown, not false.
 
 The input is a JSON list of findings, or an object holding one under ``findings``, ``comments``, ``issues`` or
 ``results``. Keys are read loosely (``path`` or ``file``, ``line`` or ``start_line``, ``title`` or ``body`` ...), so
@@ -49,6 +52,7 @@ _CALLER = re.compile(
     re.IGNORECASE,
 )
 _REACH = f"callers {CALLER_HOPS} hop up, callees {CALLEE_HOPS} down"
+CLAIM_HOPS = 3  # a claimed caller may reach the change through wrappers: `a` calls `b` calls the changed `c`
 _UNCHECKED = frozenset(keyword.kwlist) | frozenset(dir(builtins)) | {"null", "undefined", "this", "nil", "true", "false"}
 
 
@@ -110,9 +114,11 @@ class Verifier:
         self.changed |= set(ctx.renamed.values()) | set(ctx.moved.values())
         self.changed_names = {qual_of(i).split(".")[-1] for i in self.changed}
         self.reached = walk(ctx.hix, changed_symbols(ctx))
+        self.callers = {r.sid: r for r in walk(ctx.hix, changed_symbols(ctx), CLAIM_HOPS, 0)}
         self.known = set(ctx.hix.by_name) | set(ctx.bix.by_name)
         for path in ctx.diff.changed_paths():
             self.known |= self._words(path)
+        self.packages = {p.split("/")[0].removesuffix(".py") for ix in (ctx.hix, ctx.bix) for p in ix.by_file}
 
     def __call__(self, c: Claim) -> dict[str, Any]:
         """``{kept, reason}``: the first check that fails, or else where the finding sits."""
@@ -122,7 +128,7 @@ class Verifier:
             if not kept:
                 return {"kept": False, "reason": why}
             reasons.append(why)
-        return {"kept": True, "reason": reasons[0]}
+        return {"kept": True, "reason": "; ".join(r for r in reasons if r)}
 
     # -- 1 and 2: the place ----------------------------------------------------------------------------------------
 
@@ -175,19 +181,41 @@ class Verifier:
 
     def _names(self, c: Claim) -> tuple[bool, str]:
         known = self.known | self._words(c.path)
-        missing = [n for n in _ticked_names(f"{c.text} `{c.symbol}`") if n not in known]
+        missing = [n for n in self._placed(c) if len(n) >= 3 and n not in _UNCHECKED and n not in known]
         if missing:
-            return False, f"names `{missing[0]}`, which is not in the code at either side"
+            return False, f"places `{missing[0]}` in the repository, and the code has no such name at either side"
         return True, ""
+
+    def _placed(self, c: Claim) -> list[str]:
+        """The names the finding itself places in the repo: its symbol, and dotted names under a repo package."""
+        placed = [_last(c.symbol)] if _NAME.fullmatch(c.symbol or "") else []
+        return placed + [_last(n) for n in _ticked_spans(c.text) if "." in n and n.split(".")[0] in self.packages]
 
     # -- 4: the callers --------------------------------------------------------------------------------------------
 
     def _callers(self, c: Claim) -> tuple[bool, str]:
-        for name in {_last(a or b) for a, b in _CALLER.findall(c.text)}:
-            nodes = [*self.ctx.hix.by_name.get(name, []), *self.ctx.bix.by_name.get(name, [])]
-            if nodes and not any(self._reaches_change(n.id, ix) for n in nodes for ix in (self.ctx.hix, self.ctx.bix)):
-                return False, f"says `{name}` calls the changed code, but `{name}` neither calls nor names a changed symbol"
-        return True, ""
+        paths = []
+        for name in {_last(a or b) for a, b in _CALLER.findall(_complete(c.text))}:
+            holds, path = self._caller(name)
+            if not holds:
+                return False, f"says `{name}` calls the changed code, but `{name}` reaches no changed symbol within {CLAIM_HOPS} calls"
+            paths += [path] if path else []
+        return True, "; ".join(paths)
+
+    def _caller(self, name: str) -> tuple[bool, str]:
+        """Whether a claimed caller *name* holds, and its path to the change. A name the graph lacks is unknown: it holds."""
+        nodes = [*self.ctx.hix.by_name.get(name, []), *self.ctx.bix.by_name.get(name, [])]
+        path = next((p for n in nodes if (p := self._path(n.id))), "")
+        named = any(self._reaches_change(n.id, ix) for n in nodes for ix in (self.ctx.hix, self.ctx.bix))
+        return not nodes or bool(path) or named, path
+
+    def _path(self, sid: str) -> str:
+        """``a → b → changed``: how *sid* reaches the change through callers, within ``CLAIM_HOPS`` ("" if it does not)."""
+        chain = []
+        while (r := self.callers.get(sid)) is not None and len(chain) <= CLAIM_HOPS:
+            chain.append(qual_of(sid))
+            sid = r.via
+        return " → ".join([*chain, qual_of(sid)]) if chain else ""
 
     def _reaches_change(self, sid: str, ix: Index) -> bool:
         node = ix.symbols.get(sid)
@@ -207,11 +235,12 @@ def _last(name: str) -> str:
     return name.strip().removesuffix("()").split(".")[-1]
 
 
-def _ticked_names(text: str) -> list[str]:
-    """The code names a finding puts in backticks, last part only (`Cart.total()` -> total), worth checking."""
-    out = []
-    for t in _TICKED.findall(text):
-        t = t.strip().removesuffix("()")
-        if _NAME.fullmatch(t) and len(name := _last(t)) >= 3 and name not in _UNCHECKED and name not in out:
-            out.append(name)
-    return out
+def _complete(text: str) -> str:
+    """*text* without a backtick span left open at its end (a cut-off summary): only whole spans are read."""
+    return text if text.count("`") % 2 == 0 else text[: text.rfind("`")]
+
+
+def _ticked_spans(text: str) -> list[str]:
+    """The dotted code names in *text*'s complete backtick spans (`shop.cart.total()` -> shop.cart.total)."""
+    spans = (t.strip().removesuffix("()") for t in _TICKED.findall(_complete(text)))
+    return [t for t in spans if _NAME.fullmatch(t)]
