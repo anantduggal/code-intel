@@ -5,11 +5,8 @@ command and tool, and no number is typed by hand."""
 from __future__ import annotations
 
 import importlib.util
-import os
 import re
 import shlex
-import subprocess
-import textwrap
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,6 +228,32 @@ def test_mcp_reference_covers_every_registered_tool(monkeypatch: pytest.MonkeyPa
         assert f"`{name}`" in page, name
 
 
+# What each core tool's example reply must name, so an error or an empty answer fails the build of the MCP page.
+EXAMPLE_REPLY_NAMES = {
+    "search": "format_price",
+    "callers": "quick_buy",
+    "impact": "quick_buy",
+    "context": "shop/cart.py",
+    "cypher": "bulk_discount",
+}
+
+
+def test_every_core_tool_shows_a_real_reply_on_the_mcp_page() -> None:
+    """Each core tool's section ends with one call on the terminal page's shop and the reply a server gave to it."""
+    from code_intel.mcp.surface import CORE_TOOLS
+
+    gen = _docs_gen()
+    assert set(gen.TOOL_EXAMPLES) == set(CORE_TOOLS) == set(EXAMPLE_REPLY_NAMES)
+    replies = gen.tool_examples()
+    for name in CORE_TOOLS:
+        assert EXAMPLE_REPLY_NAMES[name] in replies[name], (name, replies[name])
+    page = gen.mcp_reference()
+    # A tool's section runs to the next tool's header (a bare lowercase name): a reply may hold "## " headings itself.
+    sections = dict(re.findall(r"^## ([a-z_]+)\n(.*?)(?=^## [a-z_]+\n|\Z)", page, re.MULTILINE | re.DOTALL))
+    for name in CORE_TOOLS:
+        assert f"````text\n{replies[name]}\n````" in sections[name], name
+
+
 def test_languages_reference_lists_every_plugin_and_level() -> None:
     from pipeline.languages import discover
 
@@ -282,20 +305,9 @@ def _on_fixture(word: str, repo: Path, tmp: Path) -> str:
 
 
 def _committed_repo(root: Path, files: dict[str, str]) -> Path:
-    """A git repo at ``root`` holding ``files`` in one commit by a fixed author, so output read from history is the
-    same on every machine."""
-    from code_intel.tests.graph_fixture import write_repo
-
-    repo = write_repo(root, files)
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Dana Shop",
-        "GIT_AUTHOR_EMAIL": "dana@example.com",
-        "GIT_COMMITTER_NAME": "Dana Shop",
-        "GIT_COMMITTER_EMAIL": "dana@example.com",
-    }
-    subprocess.run(["git", "commit", "-q", "-m", "shop"], cwd=repo, check=True, env=env)
-    return repo
+    """The generator's committed repository (one commit, fixed author and time), so the tests and the MCP page's
+    examples build the same thing."""
+    return _docs_gen().committed_repo(root, files)
 
 
 def test_the_quickstart_runs_in_order_on_a_fixture_repo(tmp_path: Path) -> None:
@@ -348,8 +360,7 @@ def _worked_example(text: str) -> tuple[dict[str, str], list[_Run | _Edit]]:
     """The terminal page's worked example: its files (```python fences titled with a path, indented in a collapsed
     block), then its steps in page order: each ```console fence runs one `$ code-intel ...` line, and each ```diff fence
     titled with a path edits that file."""
-    fences = re.findall(r'^( *)```python title="([^"]+)"\n(.*?)^\1```', text, re.MULTILINE | re.DOTALL)
-    files = {path: textwrap.dedent(body) for _, path, body in fences}
+    files = _docs_gen().example_files(text)
     steps: list[_Run | _Edit] = []
     for kind, path, body in re.findall(r'^```(console|diff title="([^"]+)")\n(.*?)^```', text, re.MULTILINE | re.DOTALL):
         if kind == "console":
