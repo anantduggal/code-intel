@@ -43,6 +43,8 @@ from pipeline.languages.java_jdk import (
     OBJECT_METHODS,
     UNBOX,
     generic_return,
+    type_arguments,
+    upper_bound,
 )
 
 TypeKey = tuple[str, str]  # (package, "Outer.Inner")
@@ -50,6 +52,7 @@ TypeKey = tuple[str, str]  # (package, "Outer.Inner")
 _Declared = tuple[str, str, "TypeKey | None", frozenset[str]]
 
 PRIMITIVES = frozenset(["boolean", "byte", "char", "short", "int", "long", "float", "double", "void", "var"])
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*")  # a Java name, as a return type's text spells its parts
 _SELF = "\x00self"  # field marker: an enum constant, typed as its own enum
 _UNKNOWN: tuple = ("unknown",)
 
@@ -124,6 +127,7 @@ class TypeInfo:
     fields: dict[str, str] = field(default_factory=dict)  # name -> raw declared type (or _SELF)
     methods: dict[str, list[MethodInfo]] = field(default_factory=lambda: defaultdict(list))
     ctors: list[MethodInfo] = field(default_factory=list)
+    params: tuple[str, ...] = ()  # its own type variables, in declaration order
 
 
 @dataclass
@@ -222,12 +226,13 @@ class JavaIndex:
             ifaces = d.decl.child_by_field_name("interfaces") or next(
                 (c for c in d.decl.children if c.type == "extends_interfaces"), None)
             tl = next((c for c in ifaces.named_children if c.type == "type_list"), None) if ifaces is not None else None
-            bounds = {**(chain_bounds.get(d.owners[-1].start_byte, {}) if d.owners else {}), **_type_params(d.decl, source)}
+            own = _type_params(d.decl, source)
+            bounds = {**(chain_bounds.get(d.owners[-1].start_byte, {}) if d.owners else {}), **own}
             info = TypeInfo(
                 key=(package, local), node_id=nid, path=path, flavour=d.flavour,
                 superclass=_text(sup.named_children[0], source) if sup is not None and sup.named_children else None,
                 interfaces=[_text(t, source) for t in tl.named_children] if tl is not None else [],
-                tparams=frozenset(bounds), bounds=bounds,
+                tparams=frozenset(bounds), bounds=bounds, params=tuple(own),
             )
             self.types[info.key].append(info)
             infos[d.decl.start_byte] = info
@@ -894,12 +899,9 @@ class JavaIndex:
             return self._field_text(base, ir[2], site) if base is not None else None
         if kind == "call":
             targets, _how = self.resolve_call(ir[1], ir[2], ir[3], ir[4], site)
-            if targets:
-                text = self._return_text(targets[0], ir[1], site)
-                return erase(text) if text is not None else None
-            generic = self._generic_value(ir, site)
-            if generic is not None:
-                return erase(generic[0])
+            value = self._declared_call(ir, site)
+            if targets or value is not None:
+                return erase(value[0]) if value is not None else None
             recv, name = ir[1], ir[2]
             if recv is not None and recv[0] == "name" and (recv[1], name) in JDK_STATIC_RETURNS:
                 return JDK_STATIC_RETURNS[(recv[1], name)]
@@ -971,8 +973,38 @@ class JavaIndex:
         targets, _how = self.resolve_call(call[1], call[2], call[3], call[4], site)
         if not targets:
             return self._generic_value(call, site)
-        text = self._return_text(targets[0], call[1], site)
-        return (text, targets[0].path, targets[0].owner, targets[0].tparams) if text is not None else None
+        m = targets[0]
+        substituted = self._substituted_return(m, call[1], site)
+        if substituted is not None:
+            return substituted
+        text = self._return_text(m, call[1], site)
+        return (text, m.path, m.owner, m.tparams) if text is not None else None
+
+    def _substituted_return(self, m: MethodInfo, recv: tuple | None, site: CallSite) -> _Declared | None:
+        """A return type written with the method's class's type variables, seen through the receiver's type arguments:
+        ``get()`` returning ``T`` on a ``Box<Cart>`` is a Cart, and ``List<T> all()`` a ``List<Cart>``, written where the
+        receiver was declared. Only for a return that names one of those variables: any other return type resolves
+        where the method was written."""
+        found = self._receiver_arguments(m, recv, site)
+        if found is None:
+            return None
+        bounds, declared = found
+        names = set(_IDENT.findall(m.returns or ""))
+        if not names & bounds.keys() or names & m.own_tparams or any(bounds.get(n, "") is None for n in names):
+            return None  # no class variable, the method's own variable, or a wildcard with no upper bound
+        return _IDENT.sub(lambda w: bounds.get(w.group()) or w.group(), m.returns or ""), *declared[1:]
+
+    def _receiver_arguments(self, m: MethodInfo, recv: tuple | None, site: CallSite) -> tuple[dict[str, str | None], _Declared] | None:
+        """The upper bound of each type variable of ``m``'s class, from the receiver's declared type arguments; None
+        unless the receiver is declared as that class (a subclass that fixes the arguments is not followed)."""
+        info = self.info(m.owner)
+        declared = self.declared(recv, site) if info is not None and info.params and m.returns and recv not in (None, _UNKNOWN) else None
+        if info is None or declared is None:
+            return None
+        _name, args = type_arguments(declared[0])
+        if len(args) != len(info.params) or self.resolve_type(*declared) != m.owner:
+            return None
+        return dict(zip(info.params, map(upper_bound, args))), declared
 
     def _declared_name(self, name: str, site: CallSite) -> _Declared | None:
         """A field named bare: of the call's type, or of a type around it."""
@@ -1042,12 +1074,8 @@ class JavaIndex:
             base, _ = self.eval(ir[1], site)
             return (self.field_type(base, ir[2], site) if base is not None else None), False
         if kind == "call":
-            targets, _tier = self.resolve_call(ir[1], ir[2], ir[3], ir[4], site)
-            if not targets:
-                generic = self._generic_value(ir, site)
-                return (self.resolve_type(*generic) if generic is not None else None), False
-            text = self._return_text(targets[0], ir[1], site)
-            return (self.resolve_type(text, targets[0].path, targets[0].owner) if text is not None else None), False
+            value = self._declared_call(ir, site)
+            return (self.resolve_type(*value) if value is not None else None), False
         return None, False
 
     def resolve_call(self, recv: tuple | None, name: str, arity: int, hints: tuple,

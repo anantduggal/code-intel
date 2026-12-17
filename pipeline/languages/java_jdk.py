@@ -461,11 +461,19 @@ def generic_return(type_text: str, method: str, arity: int) -> str | None:
         return None
     out = template
     for i, arg in enumerate(args):
-        bound = arg.removeprefix("? extends ").strip() if arg.startswith("? extends ") else None if arg.startswith("?") else arg
+        bound = upper_bound(arg)
         if f"${i}" in out and bound is None:
             return None
         out = out.replace(f"${i}", bound or "")
     return None if "$" in out else out
+
+
+def upper_bound(arg: str) -> str | None:
+    """What a type argument guarantees a value is: ``Cart`` for ``Cart`` and ``? extends Cart``; None for ``?`` and
+    ``? super Cart``, which promise only Object."""
+    if arg.startswith("? extends "):
+        return arg.removeprefix("? extends ").strip()
+    return None if arg.startswith("?") else arg
 
 
 def _generic_bases(name: str) -> list[str]:
