@@ -63,8 +63,8 @@ LONG_TEST_PENALTY = 0.0
 EXPAND_MEMBERS = True
 #: A pasted traceback's frames are linked exactly (the function of that name in the frame's file), innermost first.
 #: Linked by name alone, the outer frames filled the 10 links before the one that failed, and a frame's ``handle``
-#: linked a namesake elsewhere or nothing. SWE-bench Lite Django, n=102: func@10 0.54 -> 0.57 (3 tasks won, none
-#: lost), file@5 0.72 -> 0.73.
+#: linked a namesake elsewhere or nothing. SWE-bench Lite Django, n=102: func@10 55 -> 58 (3 tasks won, none lost),
+#: file@5 74 -> 75.
 LINK_TRACEBACK = True
 KEY_TERMS = 0
 KEY_TERMS_WEIGHT = 1.0
