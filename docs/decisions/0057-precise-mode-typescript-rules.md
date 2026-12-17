@@ -77,6 +77,9 @@ from the `--frontend` repository. Function-to-function calls, recall / precision
 - held out, jotai v2.10.0: 0.926 (75/81) / 1.000 → 0.938 (76/81) / 1.000;
 - zustand v5.0.3: 1.000 (17/17) / 1.000, unchanged.
 
+Re-measured on d66eb46, which walks TypeScript test files too (8f484af), with the table written by the walker
+above, TanStack query gives the same before → after row: 0.978 (435/445) / 1.000 → 0.984 (438/445) / 1.000.
+
 The checker is the one scip-typescript runs, so this shows the index's answers reach the graph intact. On query-core
 the index confirms 383 of 386 call sites and adds 3 edges; all 3 are in the truth (`python eval/precise_mode.py index
 --repo empty --frontend query --scip query-core.scip --out query-core.json`). Pairs with more than one call edge: 35
