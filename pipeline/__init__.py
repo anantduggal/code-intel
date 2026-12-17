@@ -8,6 +8,7 @@
 # without a node binds nothing to its module's File; receivers typed through unannotated returns and unpacked
 # declared tuples; a function-local import alias binds next to a module-level import (2026-12-17). 5: a slice of a
 # declared list or sequence keeps its declared type; an item taken out of a declared dict, list or set (``get``,
-# ``pop``, ``setdefault``, ``values()``, ``copy()``) has the declared item type; an element of a class that declares
-# its ``__iter__``, or of a union whose members' elements agree, has that type (2026-12-17).
+# ``pop``, ``setdefault``, ``values()``, ``items()``, ``copy()``) has the declared item type; an element of a class
+# that declares its ``__iter__``, or of a union whose members' elements agree, has that type; ``for a, b in it``
+# unpacks the declared element of ``it`` (2026-12-17).
 GRAPH_FORMAT = 5
