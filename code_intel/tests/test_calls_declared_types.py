@@ -342,3 +342,37 @@ def test_properties_conditionals_and_self_attribute_reads(tmp_path: Path) -> Non
         if s == "shop/flow.py:Store.run:Method" and t == SHIP
     ]
     assert len(rows) == 1  # only self.order.ship(): ``mixed`` is Cart or Order, so it has no type
+
+
+def test_an_attribute_assigned_a_parenthesized_value(tmp_path: Path) -> None:
+    # ``self.x = (a if c else b)``, wrapped over lines as formatters do, is the conditional itself
+    flow = (
+        "from typing import Optional\n"
+        "from shop.models import Cart, get_cart\n\n\n"
+        "class Store:\n"
+        "    def __init__(self, cart: Optional[Cart] = None):\n"
+        "        self.cart = (\n"
+        "            cart\n"
+        "            if cart is not None\n"
+        "            else get_cart()\n"
+        "        )\n\n"
+        "    def run(self):\n"
+        "        return self.cart.total()\n"
+    )
+    assert TOTAL in _targets(_graph(tmp_path, flow), "shop/flow.py:Store.run:Method")
+
+
+def test_an_attribute_s_own_annotation_is_its_type(tmp_path: Path) -> None:
+    # ``self.cart: Cart`` decides, though a later assignment takes a ``Union[Cart, str]`` parameter (rich's Layout.split)
+    flow = (
+        "from typing import Union\n"
+        "from shop.models import Cart, get_cart\n\n\n"
+        "class Store:\n"
+        "    def __init__(self):\n"
+        "        self.cart: Cart = get_cart()\n\n"
+        "    def swap(self, cart: Union[Cart, str]):\n"
+        "        self.cart = (cart if isinstance(cart, Cart) else get_cart())\n\n"
+        "    def run(self):\n"
+        "        return self.cart.total()\n"
+    )
+    assert TOTAL in _targets(_graph(tmp_path, flow), "shop/flow.py:Store.run:Method")

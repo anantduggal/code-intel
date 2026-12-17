@@ -11,7 +11,9 @@ A fact is a hint ``[how, text]`` that the tracer resolves in the declaring file'
   * ``annotation``: type text;
   * ``constructor``: ``T(...)``, which may also call a function and use its return type;
   * ``call_attr``: ``a.b(...)``, a module function, a classmethod factory or a method with a return type.
-An attribute assigned hints that disagree gets no entry (pyright's rule: unknown means no edge).
+An attribute's own annotation (``x: T`` in the class body, ``self.x: T = ...``) is its type, as a type checker
+holds every assignment to it; otherwise an attribute assigned hints that disagree gets no entry (pyright's rule:
+unknown means no edge).
 """
 
 from __future__ import annotations
@@ -29,6 +31,13 @@ def return_annotation(func_node: Any) -> str | None:
     """The ``-> T`` text of a function_definition, if any."""
     ret = func_node.child_by_field_name("return_type")
     return _text(ret) if ret is not None else None
+
+
+def unparenthesized(node: Any | None) -> Any | None:
+    """The expression inside any parentheses around ``node`` (``(a if c else b)``), else ``node``."""
+    while node is not None and node.type == "parenthesized_expression" and node.named_children:
+        node = node.named_children[0]
+    return node
 
 
 def call_hint(value: Any | None) -> list[str] | None:
@@ -70,6 +79,7 @@ def _param_annotations(func_node: Any) -> tuple[str | None, dict[str, str]]:
 
 
 def _value_hints(value: Any | None, params: dict[str, str], self_name: str | None) -> list[list[str]]:
+    value = unparenthesized(value)  # ``self.x = (a if c else b)``, wrapped over lines
     if value is None:
         return []
     if value.type in ("boolean_operator", "conditional_expression"):  # ``a or b``, ``a if c else b``: either side
@@ -93,10 +103,13 @@ def _value_hints(value: Any | None, params: dict[str, str], self_name: str | Non
 def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
     """Attribute name -> hint for one class (its own body and methods; bases are the tracer's job)."""
     found: dict[str, list[list[str]]] = {}
+    own: dict[str, list[list[str]]] = {}  # the attribute's own annotations: ``x: T`` in the body, ``self.x: T = ...``
 
-    def add(name: str, hints: list[list[str]]) -> None:
+    def add(name: str, hints: list[list[str]], declared: bool = False) -> None:
         if hints:
             found.setdefault(name, []).extend(hints)
+            if declared:
+                own.setdefault(name, []).extend(hints)
 
     body = cls_node.child_by_field_name("body")
     for stmt in body.named_children if body is not None else ():
@@ -109,7 +122,7 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
                 left, ann = assign.child_by_field_name("left"), assign.child_by_field_name("type")
                 if left is not None and left.type == "identifier":
                     if ann is not None:
-                        add(_text(left), [["annotation", _text(ann)]])
+                        add(_text(left), [["annotation", _text(ann)]], declared=True)
                     else:
                         right = assign.child_by_field_name("right")
                         if right is not None and right.type in ("identifier", "attribute"):
@@ -140,20 +153,23 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
                     ):
                         ann = node.child_by_field_name("type")
                         if ann is not None:
-                            add(_text(attr), [["annotation", _text(ann)]])
+                            add(_text(attr), [["annotation", _text(ann)]], declared=True)
                         else:
                             add(_text(attr), _value_hints(node.child_by_field_name("right"), params, self_name))
                 for child in node.children:
                     if child.type not in _SCOPES:
                         stack.append(child)
 
-    table: dict[str, list[str]] = {}
-    for name, hints in found.items():
-        annotated = [h for h in hints if h[0] == "annotation"]
-        distinct = {tuple(h) for h in (annotated or hints)}  # a declared type wins over inferred ones
-        if len(distinct) == 1:
-            table[name] = list(next(iter(distinct)))
-    return table
+    agreed = {name: _agreed(own.get(name) or hints) for name, hints in found.items()}
+    return {name: hint for name, hint in agreed.items() if hint is not None}
+
+
+def _agreed(hints: list[list[str]]) -> list[str] | None:
+    """The one hint an attribute's assignments agree on, annotations (a parameter's type assigned to it) winning over
+    inferred ones; None when they differ. Given the attribute's own annotations, those alone decide."""
+    annotated = [h for h in hints if h[0] == "annotation"]
+    distinct = {tuple(h) for h in (annotated or hints)}
+    return list(next(iter(distinct))) if len(distinct) == 1 else None
 
 
 _UNION_HEADS = frozenset({"Union", "Optional"})
