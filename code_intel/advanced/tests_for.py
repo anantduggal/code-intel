@@ -818,14 +818,19 @@ class Selector:
                         score = conf * _FIXTURE_FACTOR * _HOP_DECAY**depth
                         yield SelectedTest(test, score, "fixture call", depth + 1, f"{pname}.{called}", may)
 
+    @cached_property
+    def _normalized_names(self) -> list[str]:
+        """Test names in the same order as _tests, shared by all targets on this snapshot."""
+        return [_snake(t.qualified.rsplit(".", 1)[-1]) for t in self._tests]
+
     def _name_guesses(self, targets: list[NodeInfo], hits: _Hits) -> None:
         """Name and file heuristics: tests named after a target, among those the graph did not already select."""
         for target in targets:
             pattern = _name_pattern(target.qualified if target.kind != "File" else _module_stem(target.file_path))
             if pattern is None:
                 continue
-            for t in self._tests:
-                if t.id not in hits.best and pattern.search(_snake(t.qualified.rsplit(".", 1)[-1])):
+            for t, name in zip(self._tests, self._normalized_names, strict=True):
+                if t.id not in hits.best and pattern.search(name):
                     hits.offer(SelectedTest(t, _NAME_SCORE, "name", None, target.qualified))
 
 
