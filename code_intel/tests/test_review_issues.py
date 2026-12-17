@@ -834,3 +834,32 @@ def test_with_the_graph_tools_the_prompt_leaves_the_steps_to_their_note(shop):
         for tools in (False, True):
             issues_pass(shop.path, report, complete, template=template, graph_tools=tools)
             assert (USE_CODE_INTEL.strip() in prompts[-1]) is not tools  # one set of steps: the graph tools' note has them
+
+
+def test_a_claim_about_deleted_code_is_placed_by_the_bases_line_numbers(git_repo):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import ground
+
+    repo = git_repo("shim")
+    core = "import io\n\ntry:\n    any = any\nexcept NameError:\n    def any(vals):\n        return bool([v for v in vals if v])\n\n\ndef reader(rows):\n    return io, rows\n\n\n\n\n\n\ndef other():\n    return 1\n"
+    for path, text in {"pkg/__init__.py": "", "pkg/core.py": core, "pkg/basic.py": "from .core import io, any\n"}.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write(
+        "pkg/core.py",
+        core.replace("try:\n    any = any\nexcept NameError:\n    def any(vals):\n        return bool([v for v in vals if v])\n\n\n", ""),
+    )
+    repo.commit("drop the any shim")
+    report = review(repo.path, "HEAD~1..HEAD")
+    claims = [
+        {"path": "pkg/core.py", "line": 4, "what": "Removing the module-level any breaks basic.py's import.", "evidence": []},
+        {"path": "pkg/core.py", "line": 11, "what": "The any fallback's removal leaves importers without it.", "evidence": []},
+        {"path": "pkg/core.py", "line": 12, "what": "Something unrelated in the head's line twelve.", "evidence": []},
+        {"path": "pkg/core.py", "line": 5, "what": "The reader returns a tuple.", "evidence": []},  # a deleted line's number
+    ]
+    trail: list[dict[str, Any]] = []
+    kept, notes, _ = ground(claims, report, trail)
+    assert [(i.line, i.side) for i in kept] == [(4, "LEFT"), (11, "LEFT")]  # a removed line; near ones, naming `any`
+    assert "naming `any`" in trail[1]["reason"]
+    assert [v["kept"] for v in trail] == [True, True, False, False] and "base side" in trail[0]["reason"]  # names nothing deleted
+    assert kept[0].to_dict()["side"] == "LEFT" and "side" not in kept[0].__class__("minor", "p", 1, "w").to_dict()

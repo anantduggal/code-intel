@@ -50,6 +50,9 @@ _KEYS = {
 _TICKED = re.compile(r"`([^`\n]{1,120})`")
 _NAME = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
 _WORD = re.compile(r"[A-Za-z_$][\w$]*")
+#: how a place on deleted code begins: its issue is reported on the base side (a review comment's LEFT side)
+BASE_SIDE = "on the base side"
+_NOT_NAMES = frozenset({*keyword.kwlist, "self", "cls", "None", "True", "False", "return", "pass"})
 _CALLER = re.compile(
     r"(?:called (?:by|from|in)|callers? (?:such as |like |in )?)\s*`([^`]+)`|`([^`]+)`\s+(?:still )?(?:calls|invokes)",
     re.IGNORECASE,
@@ -148,7 +151,10 @@ class Verifier:
             if not kept:
                 return {"kept": False, "reason": why}
             reasons.append(why)
-        return {"kept": True, "reason": "; ".join(r for r in reasons if r)}
+        out = {"kept": True, "reason": "; ".join(r for r in reasons if r)}
+        if reasons and reasons[0].startswith(BASE_SIDE):
+            out["side"] = "LEFT"
+        return out
 
     # -- 1 and 2: the place ----------------------------------------------------------------------------------------
 
@@ -163,6 +169,8 @@ class Verifier:
         if missing:
             return False, missing
         why = self._near_change(c.path, c.line, side) or self._in_symbol(c.path, c.line, side) or self._cited_or_test(c)
+        if not why and side == "RIGHT":
+            why = self._on_removed(c)  # the line is the BASE's number of code the change deleted
         if why:
             return True, why
         return False, f"line {c.line} of {c.path} is not in the change, near it, or in code it reaches ({_REACH})"
@@ -182,6 +190,26 @@ class Verifier:
         if gap == 0:
             return "on a changed line"
         return f"{gap} line(s) from a changed line" if gap <= NEAR_LINES else ""
+
+    def _on_removed(self, c: Claim) -> str:
+        """A claim about code the change DELETED cites it by the base's line numbers, and the head's line of that number
+        is other code. Placed when its line is on, or within ``NEAR_LINES`` of, a deleted block whose code it names an
+        identifier of (the base side: the issue is reported with side LEFT). A head claim whose number only happens to
+        be a deleted line's, and which names nothing deleted, stays unplaced."""
+        removed = self.ctx.removed_by_file.get(c.path, set())
+        if not removed or c.line is None:
+            return ""
+        line = c.line
+        blocks = [b for b in _blocks(removed) if min(abs(ln - line) for ln in b) <= NEAR_LINES]
+        words = {
+            w for b in blocks for ln in b for w in _WORD.findall(self.ctx.base.line(c.path, ln)) if len(w) >= 3 and w not in _NOT_NAMES
+        }
+        named = sorted(w for w in words if re.search(rf"(?<![\w$]){re.escape(w)}(?![\w$])", c.text))
+        if not named:
+            return ""
+        gap = min(abs(ln - line) for b in blocks for ln in b)
+        where = f"line {line} of the base, which the change removed" if gap == 0 else f"{gap} line(s) from base lines the change removed"
+        return f"{BASE_SIDE}: {where}, naming `{named[0]}`"
 
     def _in_symbol(self, path: str, line: int, side: str) -> str:
         """Inside a changed symbol (either side), or inside one the change reaches (head side)."""
@@ -258,6 +286,17 @@ class Verifier:
 
     def _words(self, path: str) -> set[str]:
         return {w for snap in (self.ctx.head, self.ctx.base) for w in _WORD.findall("\n".join(snap.lines(path)))}
+
+
+def _blocks(lines: set[int]) -> list[list[int]]:
+    """*lines* as runs of consecutive numbers: the deleted blocks of a file."""
+    runs: list[list[int]] = []
+    for ln in sorted(lines):
+        if runs and ln == runs[-1][-1] + 1:
+            runs[-1].append(ln)
+        else:
+            runs.append([ln])
+    return runs
 
 
 def _last(name: str) -> str:

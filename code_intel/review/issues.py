@@ -77,6 +77,7 @@ class Issue:
     source: str = "model"  # model | graph | model+graph
     why: str = ""  # why this severity
     confidence: int | None = None  # the model's own 0-10 (None: a graph finding); it orders issues, never sets severity
+    side: str = ""  # "LEFT": the line is the base's (code the change deleted); "" the head's
 
     input_claim: object = field(default=None, repr=False, compare=False)
 
@@ -84,6 +85,8 @@ class Issue:
         row = asdict(self)
         if self.input_claim is None:
             row.pop("input_claim")
+        if not self.side:
+            row.pop("side")  # the head's line, as every issue had before
         return row
 
 
@@ -316,6 +319,7 @@ def ground(
             str(raw.get("symbol", "")),
             confidence=confidence_of(raw),
             input_claim=raw.get("input_claim"),
+            side=verdict.get("side", ""),
         )
         issue = facts.grade(issue, verdict["reason"])
         if facts.unverified(issue):
