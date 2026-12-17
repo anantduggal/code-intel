@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from itertools import islice
+from itertools import islice, pairwise
 
 # code a scan or a rewrite must not touch: comments, string and character literals, preprocessor lines
 SKIP = rb"//[^\n]*|/\*.*?\*/|R\"(?P<d>[^(\s]{0,16})\(.*?\)(?P=d)\"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|^[ \t]*#(?:\\\n|[^\n])*"
@@ -107,8 +107,16 @@ def namespace_at(spans: Namespaces, offset: int) -> tuple[str, ...]:
 
 
 def better_namespace(tree_ns: tuple[str, ...], text_ns: tuple[str, ...]) -> tuple[str, ...]:
-    """The textual namespace when it extends the tree's (recovery dropped one), else the tree's."""
-    return text_ns if len(text_ns) > len(tree_ns) and text_ns[: len(tree_ns)] == tree_ns else tree_ns
+    """The textual namespace when it extends the tree's (recovery dropped one); else the tree's, less a namespace it
+    nested inside its namesake where the text shows the two one after the other (recovery missed the first's `}`:
+    fmt's `fmt::detail::detail`, gtest's `testing::testing`)."""
+    if len(text_ns) > len(tree_ns) and text_ns[: len(tree_ns)] == tree_ns:
+        return text_ns
+    out = [tree_ns[0]] if tree_ns else []
+    for seg in tree_ns[1:]:
+        if seg != out[-1] or (seg, seg) in pairwise(text_ns):
+            out.append(seg)
+    return tuple(out)
 
 
 def overrun_end(src: bytes, body_start: int, body_end: int) -> int | None:

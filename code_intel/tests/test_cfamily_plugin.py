@@ -16,7 +16,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from pipeline.languages.cfamily import CPlugin, CppPlugin, is_test_path, source_language
-from pipeline.languages.cfamily_text import namespace_at, text_guard, text_namespaces
+from pipeline.languages.cfamily_text import better_namespace, namespace_at, text_guard, text_namespaces
 
 FILES = {
     "src/cart.h": """
@@ -523,6 +523,16 @@ def test_text_namespaces_survive_what_the_grammar_cannot_read() -> None:
     assert namespace_at(spans, src.index(b"int g")) == ("shop",)
     assert namespace_at(spans, src.index(b"int h")) == ("shop", "a", "b")
     assert namespace_at(spans, src.index(b"int tail")) == ()
+
+
+def test_a_namespace_the_grammar_nests_inside_its_namesake_is_folded_back_by_the_text() -> None:
+    """Recovery that misses `}  // namespace detail` nests the next `namespace detail {` inside it (fmt's format.h,
+    gtest.h): the text shows them one after the other, so the doubled segment goes. The text adds what the tree lost,
+    and a namespace really nested in its namesake stays."""
+    assert better_namespace(("fmt", "detail", "detail"), ("fmt", "detail")) == ("fmt", "detail")
+    assert better_namespace(("testing", "testing", "internal"), ("testing", "internal")) == ("testing", "internal")
+    assert better_namespace(("fmt",), ("fmt", "detail")) == ("fmt", "detail")
+    assert better_namespace(("a", "a"), ("a", "a")) == ("a", "a")
 
 
 def test_a_body_the_grammar_cannot_read_ends_at_its_own_brace(graph) -> None:
