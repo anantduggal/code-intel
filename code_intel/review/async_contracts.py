@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
+from code_intel.review.libraries import IMPLICIT_CALLS, LIBRARIES, active
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.signatures import decorator_base
 
@@ -18,24 +19,21 @@ if TYPE_CHECKING:
 
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp)
-_BLOCKING = {
-    "time.sleep",
-    "builtins.open",
-    "io.open",
-    "urllib.request.urlopen",
-    "urllib.request.urlretrieve",
-    "subprocess.run",
-    "subprocess.call",
-    "subprocess.check_call",
-    "subprocess.check_output",
-    "subprocess.getoutput",
-    "subprocess.getstatusoutput",
-    "os.system",
-    "pathlib.Path.read_text",
-    "pathlib.Path.read_bytes",
-    "pathlib.Path.write_text",
-    "pathlib.Path.write_bytes",
-} | {f"requests.{verb}" for verb in ("request", "get", "post", "put", "delete", "patch", "head", "options")}
+
+
+def _provided(index: Index, name: str) -> bool:
+    """Probe the graph directly for a checkout's own module or package, including src layouts."""
+    for root in ("", "src/"):
+        for suffix in (".py", "/__init__.py"):
+            path = f"{root}{name}{suffix}"
+            if f"{path}:{path.rsplit('/', 1)[-1]}:{NodeKind.FILE}" in index.nodes:
+                return True
+    return False
+
+
+def _blocking_calls(index: Index) -> frozenset[str]:
+    own = (lib.name for lib in LIBRARIES if lib.blocking and _provided(index, lib.name))
+    return frozenset(f"{lib.name}.{operation}" for lib in active(own) for operation in lib.blocking)
 
 
 def _scope(root: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
@@ -56,9 +54,10 @@ def _imports(nodes: Iterable[ast.AST]) -> dict[str, str]:
             for item in node.names:
                 top = item.name.partition(".")[0]
                 names[item.asname or top] = item.name if item.asname else top
-        elif isinstance(node, ast.ImportFrom) and not node.level:
+        elif isinstance(node, ast.ImportFrom):
+            module = "." * node.level + (node.module or "")
             for item in node.names:
-                names[item.asname or item.name] = f"{node.module}.{item.name}"
+                names[item.asname or item.name] = f"{module}.{item.name}"
     return names
 
 
@@ -80,8 +79,8 @@ def _qualified(expr: ast.expr, names: dict[str, str]) -> str:
         return names.get(expr.id, "")
     if isinstance(expr, ast.Attribute):
         return f"{_qualified(expr.value, names)}.{expr.attr}"
-    if isinstance(expr, ast.Call) and _qualified(expr.func, names) == "pathlib.Path":
-        return "pathlib.Path"
+    if isinstance(expr, ast.Call):
+        return f"{_qualified(expr.func, names)}()"
     return ""
 
 
@@ -90,12 +89,22 @@ class _Body:
     definition: _Function
     parents: dict[ast.AST, ast.AST]
     names: dict[str, str]
+    blocking: frozenset[str]
+
+    @classmethod
+    def from_definition(cls, definition: _Function, names: dict[str, str], blocking: frozenset[str]) -> _Body:
+        # Defaults, annotations and decorators are evaluated at definition time.
+        parents = dict(_scope(ast.Module(body=definition.body, type_ignores=[])))
+        args = (n for n in ast.walk(definition.args) if isinstance(n, ast.arg))
+        return cls(definition, parents, _bindings([*parents, *args], names), blocking)
 
     def calls(self) -> Iterator[ast.Call]:
         return (node for node in self.parents if isinstance(node, ast.Call))
 
     def blockers(self) -> list[tuple[str, int]]:
-        return sorted(((name, c.lineno) for c in self.calls() if (name := _qualified(c.func, self.names)) in _BLOCKING), key=lambda x: x[1])
+        return sorted(
+            ((name, c.lineno) for c in self.calls() if (name := _qualified(c.func, self.names)) in self.blocking), key=lambda x: x[1]
+        )
 
     def is_generator(self) -> bool:
         return any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in self.parents)
@@ -106,6 +115,7 @@ class _Sources:
 
     def __init__(self, index: Index):
         self.index = index
+        self.blocking = _blocking_calls(index)
         self.files: dict[str, tuple[dict[int, _Function], dict[str, str]]] = {}
         self.bodies: dict[str, _Body] = {}
 
@@ -114,7 +124,7 @@ class _Sources:
             module = ast.parse("\n".join(self.index.snap.lines(path)))
         except (SyntaxError, ValueError, RecursionError):
             return {}, {}
-        names = _bindings((n for n, _ in _scope(module)), {"open": "builtins.open"})
+        names = _bindings((n for n, _ in _scope(module)), IMPLICIT_CALLS)
         return {n.lineno: n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}, names
 
     def body(self, sid: str) -> _Body | None:
@@ -129,10 +139,7 @@ class _Sources:
         definition = defs.get(node.start_line or 0)
         if not definition or definition.name != node.name:
             return None
-        # Defaults, annotations and decorators are evaluated at definition time.
-        parents = dict(_scope(ast.Module(body=definition.body, type_ignores=[])))
-        args = (n for n in ast.walk(definition.args) if isinstance(n, ast.arg))
-        self.bodies[sid] = _Body(definition, parents, _bindings([*parents, *args], names))
+        self.bodies[sid] = _Body.from_definition(definition, names, self.blocking)
         return self.bodies[sid]
 
 

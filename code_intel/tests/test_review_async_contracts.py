@@ -109,9 +109,10 @@ def test_other_contracts_are_silent(git_repo, before, after, use):
     [
         ("from time import sleep as pause", "pause(1)", "time.sleep"),
         ("import requests as http", "http.get(url)", "requests.get"),
+        ("import httpx as http", "http.post(url)", "httpx.post"),
         ("from urllib.request import urlopen", "urlopen(url)", "urllib.request.urlopen"),
         ("import subprocess", "subprocess.run(args)", "subprocess.run"),
-        ("from pathlib import Path", "Path('data').read_text()", "pathlib.Path.read_text"),
+        ("from pathlib import Path", "Path('data').read_text()", "pathlib.Path().read_text"),
         ("", "open('data').read()", "builtins.open"),
     ],
 )
@@ -147,6 +148,7 @@ def test_direct_blocking_operation_in_async_code(git_repo):
         (_ASYNC, "import time\nasync def price():\n    await asyncio.to_thread(time.sleep, 1)\n", ""),
         (_ASYNC, "import time\nasync def price():\n    await asyncio.to_thread(lambda: time.sleep(1))\n", ""),
         (_ASYNC, "import asyncio\nasync def price():\n    await asyncio.sleep(1)\n", ""),
+        (_ASYNC, "import requests\nasync def price():\n    from . import requests\n    return requests.get('k')\n", ""),
         (_ASYNC, "import requests\nasync def price(requests):\n    return requests.get('k')\n", ""),
         (_ASYNC, "async def price():\n    def inner():\n        open('data')\n    return inner\n", ""),
         ("import time\nasync def price():\n    time.sleep(1)\n", "import time\nasync def price():\n    time.sleep(2)\n", ""),
@@ -170,8 +172,9 @@ async def total():
     after = "import time\ndef price():\n    time.sleep(1)\n    return 12\n"
     [finding] = _async_findings(_review(git_repo, _SYNC, after, client))
     assert finding.rule == "blocking-in-async"
-    assert [(e.path, e.line) for e in finding.evidence] == [("shop/catalog.py", 3), ("shop/cart.py", 6), ("shop/cart.py", 3)]
-    assert "shop/catalog.py:3" in finding.title and "shop/cart.py:6" in finding.title
+    assert [(e.path, e.line) for e in finding.evidence] == [("shop/catalog.py", 3), ("shop/cart.py", 7), ("shop/cart.py", 4)]
+    assert [e.snippet for e in finding.evidence] == ["time.sleep(1)", "return subtotal()", "return price()"]
+    assert "shop/catalog.py:3" in finding.title and "shop/cart.py:7" in finding.title
 
 
 def test_worker_decorator_stops_the_blocking_path(git_repo):
@@ -192,3 +195,14 @@ def test_an_async_conversion_exposes_existing_io(git_repo):
     [finding] = _async_findings(_review(git_repo, before, before.replace("def price", "async def price"), ""))
     assert finding.rule == "blocking-in-async" and finding.line == 2
     assert finding.evidence[0].line == 3 and not finding.evidence[0].in_diff
+
+
+@pytest.mark.parametrize("provider", ["requests/__init__.py", "src/requests/__init__.py", "requests.py", "src/requests.py"])
+def test_library_provider_does_not_inherit_its_own_consumer_rules(git_repo, provider):
+    repo = git_repo("provider")
+    repo.write(provider, "def get(key):\n    return key\n")
+    repo.write("worker.py", _ASYNC)
+    repo.commit("base")
+    repo.write("worker.py", "import requests as local\nasync def price():\n    return local.get('value')\n")
+    repo.commit("use local implementation")
+    assert not _async_findings(review(repo.path, "HEAD~1..HEAD"))

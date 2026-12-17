@@ -25,17 +25,40 @@ class Library:
     effects: Mapping[str, str] = field(default_factory=dict)  # attribute path under the module ("" = any) -> effect
     context_names: frozenset[str] = frozenset()  # names that only work inside a context
     context: str = ""  # that context
+    blocking: frozenset[str] = frozenset()  # exact operations under the module, including any constructor step
 
+
+_HTTP_METHODS = frozenset({"request", "get", "post", "put", "delete", "patch", "head", "options"})
+IMPLICIT_CALLS = {"open": "builtins.open"}
 
 LIBRARIES: tuple[Library, ...] = (
-    Library("requests", "https://requests.readthedocs.io/en/latest/api/", {"": "calls the network"}),
-    Library("httpx", "https://www.python-httpx.org/api/", {"": "calls the network"}),
-    Library("urllib", "https://docs.python.org/3/library/urllib.request.html", {"request.urlopen": "calls the network"}),
-    Library("subprocess", "https://docs.python.org/3/library/subprocess.html", {"": "runs a process"}),
+    Library("builtins", "https://docs.python.org/3/library/functions.html#open", blocking=frozenset({"open"})),
+    Library("io", "https://docs.python.org/3/library/io.html#io.open", blocking=frozenset({"open"})),
+    Library("time", "https://docs.python.org/3/library/time.html#time.sleep", blocking=frozenset({"sleep"})),
+    Library(
+        "pathlib",
+        "https://docs.python.org/3/library/pathlib.html#pathlib.Path.read_text",
+        blocking=frozenset({"Path().read_text", "Path().read_bytes", "Path().write_text", "Path().write_bytes"}),
+    ),
+    Library("requests", "https://requests.readthedocs.io/en/latest/api/", {"": "calls the network"}, blocking=_HTTP_METHODS),
+    Library("httpx", "https://www.python-httpx.org/api/", {"": "calls the network"}, blocking=_HTTP_METHODS),
+    Library(
+        "urllib",
+        "https://docs.python.org/3/library/urllib.request.html",
+        {"request.urlopen": "calls the network"},
+        blocking=frozenset({"request.urlopen", "request.urlretrieve"}),
+    ),
+    Library(
+        "subprocess",
+        "https://docs.python.org/3/library/subprocess.html",
+        {"": "runs a process"},
+        blocking=frozenset({"run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}),
+    ),
     Library(
         "os",
-        "https://docs.python.org/3/library/os.html#files-and-directories",
+        "https://docs.python.org/3/library/os.html",
         dict.fromkeys(("remove", "unlink", "rename", "replace", "makedirs", "rmdir"), "changes the filesystem"),
+        blocking=frozenset({"system"}),
     ),
     Library("shutil", "https://docs.python.org/3/library/shutil.html", {"": "changes the filesystem"}),
     Library("sys", "https://docs.python.org/3/library/sys.html#sys.exit", {"exit": "exits the process"}),
