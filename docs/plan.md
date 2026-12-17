@@ -6,8 +6,11 @@ from that checkout.
 ```sh
 code-intel build
 code-intel plan "get_parameter_source should return None for parameters with no source"
-code-intel plan --limit 3 --json -- "$(cat issue.txt)"
+code-intel plan --limit 3 --json "get_parameter_source should return None for parameters with no source"
 ```
+
+For a report saved in a file, replace the quoted issue with
+`-- "$(cat issue.txt)"`. The separator protects text beginning with a dash.
 
 Use `--repo DIR` for another checkout. The default database is
 `DIR/.code-intel/graph.db`. Use `--db PATH` for a graph elsewhere. Its search
