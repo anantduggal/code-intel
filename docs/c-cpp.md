@@ -9,12 +9,13 @@ headers. `code-intel languages` shows their maturity. Turn either off with `--no
 | Level | Graph content |
 |---|---|
 | L1 symbols | One File node per source file and header. Functions; C++ methods, constructors, destructors, operators and conversion operators, in the class body or out of line (`void DBImpl::Get()` is a method of `DBImpl`, with its DEFINES edge from the class); pure virtual methods (`abstract`); classes, structs, unions and enums (scoped enums marked); typedefs and `using` aliases; variables at file or namespace scope and `static` data members (`Constant`, marked `variable`, `const`, `static`); macros (`NAME!`, function-like ones as `Function` with their parameters); test cases a macro defines (`TEST(Suite, Name) { }` → `Suite.Name`, marked `macro_made`). Each has line spans, the comment above it as its docstring, `access` for class members, `template` for templates, `cfg` for the `#if` branches around it, and `is_test`. |
+| L2 imports | Each `#include` with a literal path, in every `#if` branch, as an IMPORTS edge from the including file: to the repository file it lands on, or to one ExternalModule per header from outside the repository (`<external>:stdio.h`). The edge keeps the path as written, its line, and `angle` for `<...>`. |
 
 Names: C symbols are their plain names; a struct, union or enum tag's node id says which (`struct line`). C++
 symbols are qualified (`leveldb::DBImpl::Get`); an inline namespace adds no segment, and an anonymous one adds none
 either. `typedef struct X {..} X;` is one symbol, the struct, marked `typedef`.
 
-Not indexed yet: `#include` edges (L2), calls (L3), and the uses dead code needs. C and C++ symbols are marked
+Not indexed yet: calls (L3), and the uses dead code needs. C and C++ symbols are marked
 `calls_traced: false`, so `code-intel dead` and the communities skip them rather than call them all unused.
 
 ## How a file is read
@@ -49,7 +50,22 @@ it costs, and what is done about it:
   (`f(MACRO("=") " or ")`) can swallow the definitions after it, sometimes a thousand lines. When the brace that
   closes the body by count comes first, the function ends there and the rest is read again.
 
+## How an include is resolved
+
+A build's include paths live in its build system, which code-intel does not run, so an include is looked up the way
+most builds set them up:
+
+1. A quoted include (`"sds.h"`) first looks beside the including file, as every compiler does.
+2. A C standard or POSIX header (`<stdint.h>`, `<sys/types.h>`) is the platform's. A repository file of that name is
+   a shim for another platform or a test helper, such as jemalloc's `msvc_compat/C99/stdint.h`.
+3. Otherwise the include lands on the repository file whose path ends with what is written (`"leveldb/db.h"` is
+   `include/leveldb/db.h`). Among several, the nearest to the includer wins. An angle include takes a file outside
+   its includer's directory first, because the compiler does not look there for `<...>`: redis-cli.c's `<sds.h>` is
+   hiredis's.
+4. An include that matches no repository file is external. So is `#include MACRO`, which has no literal path.
+
 ## What to expect
+
 
 Measured against scip-clang 0.4.3 (Apache-2.0), which indexes each translation unit
 of a compile database as the compiler sees it. The oracle counts only what a reader of the code would call a symbol:
@@ -67,9 +83,28 @@ block, for which scip-clang 0.4.3 records nothing.
 | leveldb 1.23 (C++, 39 translation units) | 0.999 (1127 / 1128) | 1.000 |
 | leveldb 1.23 (its C API header and test) | 1.000 (20 / 20) | 1.000 |
 
-The misses are code the grammar cannot read even after the rewrites: top-level macro calls such as
+Imports, graded against clang's own record of each include directive in each file it entered
+(`eval/oracle/clang_includes.py`). Precision counts only the files and branches the build compiled, because every `#if`
+branch is read: the edges from the branches it skipped are extra by design.
+
+| Repository | Imports recall | Precision on the branches built |
+|---|---|---|
+| lua 5.4.7 | 1.000 (450 / 450) | 1.000 |
+| redis 7.2.17 | 0.997 (1217 / 1221) | 0.998 |
+| fmt 12.1.0 | 1.000 (372 / 372) | 1.000 |
+| leveldb 1.23 (C++) | 1.000 (463 / 463) | 1.000 |
+| leveldb 1.23 (C API) | 1.000 (6 / 6) | 1.000 |
+
+redis's misses are an include through a macro (`#include RAX_MALLOC_INCLUDE`) and three targets the graph has no file
+for: `commands.def`, and a `release.h` the build generates.
+
+The symbol misses are code the grammar cannot read even after the rewrites: top-level macro calls such as
 `BIT_OP(bit_band, &=)` that take the definitions after them, and a few template corners in googletest's headers.
 
 To score a build of your own: write a compile database (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, or
 `bear -- make`), index it with `scip-clang --compdb-path compile_commands.json`, build the graph, then run
 `python -m eval.oracle.cfamily_scip --index index.scip --repo <repo> --graph <graph dir> --language c` (or `cpp`).
+
+Imports: `python -m eval.oracle.clang_includes collect --compdb compile_commands.json --repo <repo> --out truth.json`
+records what clang opens for each include (clang 17 or later, Apple clang 15 or later). Then
+`python -m eval.oracle.clang_includes score --truth truth.json --graph <graph dir> --language c` (or `cpp`).
