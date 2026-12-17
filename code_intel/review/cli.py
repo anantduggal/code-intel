@@ -38,12 +38,16 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
                    "lines (marked when outside the diff), tests, the hunk (what a reviewer or a model reads)")
 @click.option("--description", default=None, metavar="FILE",
               help="Also check this pull-request description against the diff ('-' reads stdin)")
+@click.option("--rules", "with_rules", is_flag=True, default=False,
+              help="Also note what the repository's own contributor rules (AGENTS.md, CONTRIBUTING, the PR template...; "
+                   "read from the base side) ask for and the change does not do: tests, a changelog entry, "
+                   "versionadded / versionchanged")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   cache: bool, llm: bool, llm_model: str, with_context: bool, description: str | None, out_path: Path | None,
-                   verbose: bool) -> None:
+                   cache: bool, llm: bool, llm_model: str, with_context: bool, description: str | None, with_rules: bool,
+                   out_path: Path | None, verbose: bool) -> None:
     """Review a change: broken callers, removed-but-used symbols, signature drift, public API breaks, new dead
     code and untested hub changes, each with path:line evidence from the graph."""
     from code_intel.review.engine import filter_report, review
@@ -66,6 +70,11 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
         desc = parse(click.open_file(description).read(), description)
         report.findings = _merge(report.findings + check_description(report, desc, repo=repo_path))
+    if with_rules and report.context is not None:
+        from code_intel.qa.rules import check_rule_requirements
+        from code_intel.review.engine import _merge
+
+        report.findings = _merge(report.findings + check_rule_requirements(report.context))
     if llm:
         from code_intel.extras import MissingExtraError
         from code_intel.review.llm import llm_pass
