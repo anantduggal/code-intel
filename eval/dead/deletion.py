@@ -729,6 +729,10 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
     before_undefined = _pyflakes_undefined(target)
     failures: list[str] = []
     test_failures: list[str] = []
+    # the baseline runs on the pristine tree, before the deletion: measured lazily inside it, the first symbol of
+    # each selection was compared with its own broken run and could never show a new failure
+    targets = ws.test_selection(sym) if run_tests else ()
+    baseline = ws.test_baseline(targets) if run_tests else set()
     try:
         delete_symbol(target, sym)
         # in-process compile: the oracle and every fixture run CPython 3.12, so the grammar is the same
@@ -750,10 +754,9 @@ def grade(ws: Workspace, scanner: Scanner, sym: Symbol, index: Index, run_tests:
                 mod, err = next(iter(new_imp.items()))
                 failures.append(f"import {mod}: {err}")
             if run_tests and not failures:
-                targets = ws.test_selection(sym)
                 checks["test_targets"] = list(targets)
                 fails, tail = ws.run_tests(targets)
-                new_fails = sorted(fails - ws.test_baseline(targets))
+                new_fails = sorted(fails - baseline)
                 checks["tests_new_failures"] = new_fails[:10]
                 checks["tests_tail"] = tail
                 if new_fails:
