@@ -8,8 +8,9 @@ changed code. ``code-intel review RANGE --verify FINDINGS.json`` keeps a finding
 2. Its line is in the change, within ``NEAR_LINES`` of it, inside a changed symbol, or in code the change reaches. Code
    the change reaches is a caller one hop up or a callee two hops down (:mod:`code_intel.review.reach`). The line may
    also be a cited third-hop behavior, a graph check site, or in a test naming a changed symbol. A finding with a file but no
-   line is kept when its file is in the change. With or without a line, a finding is placed in a file the reach
-   context's sections named (a co-change partner, a test that reaches the change: :mod:`code_intel.review.context_sections`).
+   line is kept when its file is in the change, or when the reach context's sections named its file ("this file should
+   change too": a co-change partner, a test that reaches the change; :mod:`code_intel.review.context_sections`). With a
+   line, only a test file the tests section named counts: the sections show a partner's name, not its code.
 3. A name it places IN THE REPO exists: its own ``symbol`` field, or a dotted name that starts with one of the repo's
    top-level packages (``shop.cart.total``). A name only mentioned in its text is UNKNOWN, never missing: it may come
    from the standard library, a dependency or another language (``ServerResponse``, ``$var``), and a cut-off summary
@@ -197,7 +198,7 @@ class Verifier:
             return "on the cited behavior of a callee of the change (3 hop)"
         if (c.path, c.line) in self.cited:
             return "on a site the graph's checks cited"
-        if c.path in self.context_files:
+        if self.context_files.get(c.path) == "tests":  # with a line: only a test file; a partner's code was not shown
             return self._context_file(c.path)
         named = sorted(self.changed_names & self._words(c.path)) if is_test_path(c.path) else []
         return f"in a test that names changed `{named[0]}`" if named else ""
