@@ -21,7 +21,7 @@ from pathlib import PurePosixPath
 from code_intel.constants import NodeKind
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.cfamily_emit import ClassIndex, Emitter, ParsedFile, Scope, collect_classes
-from pipeline.languages.cfamily_includes import add_include_edges
+from pipeline.languages.cfamily_includes import add_include_edges, include_macros
 from pipeline.languages.cfamily_macros import macro_rewriter
 from pipeline.languages.cfamily_text import outside_cplusplus, text_guard
 from pipeline.languages.engine import Grammar, LanguageSpec
@@ -170,7 +170,9 @@ class _CFamilyPlugin(BaseLanguagePlugin):
         sources = _Sources(graph, ctx)
         paths = sources.of_language(self.id)
         if paths:
-            stats = add_include_edges(graph, sources.file_ids, sources.read, paths, self.id)
+            # `#include RAX_MALLOC_INCLUDE` lands where the macro's default path does
+            named = include_macros(n for n in graph.iter_nodes() if (n.metadata or {}).get("macro"))
+            stats = add_include_edges(graph, sources.file_ids, sources.read, paths, self.id, named.get)
             ctx.log(f"{self.display_name} includes: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         return graph
 
