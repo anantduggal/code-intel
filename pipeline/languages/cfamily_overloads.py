@@ -11,6 +11,7 @@ constructor comes last, since `FilePath(name)` written out converts a name and d
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from code_intel.models import Node
 
@@ -24,6 +25,7 @@ _TEMPLATE_PARAM = re.compile(r"\b(?:typename|class)\s*(?:\.\.\.)?\s*([A-Za-z_]\w
 _TYPE_SCORE, _NAME_SCORE = 3, 1
 
 
+@lru_cache(maxsize=1 << 16)  # the same written names and parameter lists recur across a repository's calls
 def plain(text: str) -> str:
     """A written name or type without template arguments, qualifiers, `*` or `&`, a smart pointer as what it holds."""
     text = _QUALIFIERS.sub(" ", text).strip()
@@ -48,7 +50,7 @@ def choose(found: list[Node], args: list[Hint], rule: str) -> tuple[Node | None,
 
 def _score(n: Node, args: list[Hint]) -> int:
     """How well an overload's parameters match what is known of the arguments."""
-    held = set(_TEMPLATE_PARAM.findall(template_header(n.source or "")))
+    held = _held(n.source or "")
     score = 0
     for (arg_type, arg_name), (param_type, param_name) in zip(args, _params(n.parameters), strict=False):
         score += _NAME_SCORE if arg_name and arg_name == param_name else 0
@@ -56,7 +58,7 @@ def _score(n: Node, args: list[Hint]) -> int:
     return score
 
 
-def _same(arg_type: str, param_type: str, held: set[str]) -> bool:
+def _same(arg_type: str, param_type: str, held: frozenset[str]) -> bool:
     """Whether two written types name the same type, a pointer only matching a pointer; never a template parameter."""
     a, p = _shape(arg_type), _shape(param_type)
     return p[0] not in held and bool(p[0]) and a == p
@@ -67,11 +69,18 @@ def _shape(text: str) -> tuple[str, bool]:
     return plain(text).rsplit("::", 1)[-1], "*" in text or text.rstrip().endswith("]")
 
 
-def _split(parameters: str | None) -> list[str]:
+@lru_cache(maxsize=1 << 14)
+def _held(source: str) -> frozenset[str]:
+    """The template parameters a definition's `template <..>` header declares."""
+    return frozenset(_TEMPLATE_PARAM.findall(template_header(source)))
+
+
+@lru_cache(maxsize=1 << 14)
+def _split(parameters: str | None) -> tuple[str, ...]:
     """A parameter list's parameters as written, split at its top-level commas (defaults kept)."""
     inner = (parameters or "()").strip()[1:-1].strip()
     if inner in ("", "void"):
-        return []
+        return ()
     parts, depth, start = [], 0, 0
     for i, ch in enumerate(inner):
         depth += (ch in "(<[{") - (ch in ")>]}")
@@ -79,7 +88,7 @@ def _split(parameters: str | None) -> list[str]:
             parts.append(inner[start:i])
             start = i + 1
     parts.append(inner[start:])
-    return [p.strip() for p in parts]
+    return tuple(p.strip() for p in parts)
 
 
 def _default(part: str) -> bool:
@@ -92,16 +101,18 @@ def _default(part: str) -> bool:
     return False
 
 
-def _params(parameters: str | None) -> list[tuple[str, str]]:
+@lru_cache(maxsize=1 << 14)
+def _params(parameters: str | None) -> tuple[tuple[str, str], ...]:
     """Each parameter's (type as written, name); a parameter written without a name has an empty one."""
     out = []
     for part in _split(parameters):
         p = part.split("=", 1)[0].strip() if _default(part) else part
         m = _PARAM.match(p)
         out.append((m.group("type").strip(), m.group("name")) if m and m.group("type").strip() else (p, ""))
-    return out
+    return tuple(out)
 
 
+@lru_cache(maxsize=1 << 14)
 def _arity(parameters: str | None) -> tuple[int, int]:
     """How many arguments a parameter list takes: at least, at most (`(int a, int b = 2)` is 1, 2)."""
     parts = _split(parameters)

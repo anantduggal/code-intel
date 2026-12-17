@@ -413,8 +413,17 @@ class _Expansions:
         self.resolver = resolver
         self._grammar: Grammar | None = None
         self._bodies: dict[str, tuple[bytes, object] | None] = {}
+        self._reached: dict[tuple, list[tuple[Node, str]]] = {}
 
     def calls(self, macro: Node, caller: _Caller) -> list[tuple[Node, str]]:
+        """What invoking ``macro`` in ``caller`` calls; the same for every invocation in one file, scope and class
+        (a macro body rarely names the caller's own locals)."""
+        key = (macro.id, caller.path, caller.cls, tuple(caller.scopes))
+        if key not in self._reached:
+            self._reached[key] = self._resolve(macro, caller)
+        return self._reached[key]
+
+    def _resolve(self, macro: Node, caller: _Caller) -> list[tuple[Node, str]]:
         out: list[tuple[Node, str]] = []
         queue, seen = [macro], {macro.id}
         while queue:
