@@ -154,3 +154,41 @@ def test_direct_blocking_operation_in_async_code(git_repo):
 )
 def test_no_new_blocking_path(git_repo, before, after, use):
     assert not _async_findings(_review(git_repo, before, after, _IMPORT + "import asyncio\n" + use + "\n"))
+
+
+def test_blocking_path_through_sync_wrappers_cites_each_call_once(git_repo):
+    client = (
+        _IMPORT
+        + """
+def subtotal():
+    return price()
+
+async def total():
+    return subtotal()
+"""
+    )
+    after = "import time\ndef price():\n    time.sleep(1)\n    return 12\n"
+    [finding] = _async_findings(_review(git_repo, _SYNC, after, client))
+    assert finding.rule == "blocking-in-async"
+    assert [(e.path, e.line) for e in finding.evidence] == [("shop/catalog.py", 3), ("shop/cart.py", 6), ("shop/cart.py", 3)]
+    assert "shop/catalog.py:3" in finding.title and "shop/cart.py:6" in finding.title
+
+
+def test_worker_decorator_stops_the_blocking_path(git_repo):
+    client = _IMPORT + "async def total():\n    return await price()\n"
+    before = "from asgiref.sync import sync_to_async\n@sync_to_async\n" + _SYNC
+    after = "import time\n" + before.replace("return 12", "time.sleep(1)\n    return 12")
+    assert not _async_findings(_review(git_repo, before, after, client))
+
+
+def test_sync_call_cycle_without_an_async_entry_is_silent(git_repo):
+    before = "def price():\n    return total()\ndef total():\n    return price()\n"
+    after = "import time\n" + before.replace("return total()", "time.sleep(1)\n    return total()")
+    assert not _async_findings(_review(git_repo, before, after, ""))
+
+
+def test_an_async_conversion_exposes_existing_io(git_repo):
+    before = "import time\ndef price():\n    time.sleep(1)\n    return 12\n"
+    [finding] = _async_findings(_review(git_repo, before, before.replace("def price", "async def price"), ""))
+    assert finding.rule == "blocking-in-async" and finding.line == 2
+    assert finding.evidence[0].line == 3 and not finding.evidence[0].in_diff

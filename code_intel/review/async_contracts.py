@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -35,11 +35,7 @@ _BLOCKING = {
     "pathlib.Path.read_bytes",
     "pathlib.Path.write_text",
     "pathlib.Path.write_bytes",
-} | {
-    f"{client}.{verb}"
-    for client in ("requests", "httpx")
-    for verb in ("request", "get", "post", "put", "delete", "patch", "head", "options")
-}
+} | {f"requests.{verb}" for verb in ("request", "get", "post", "put", "delete", "patch", "head", "options")}
 
 
 def _scope(root: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
@@ -204,14 +200,17 @@ def _evidence(ctx: Context, edge: Edge, line: int, note: str) -> Evidence:
     return Evidence(path, line, note, ctx.head.line(path, line).strip(), fact=fact, in_diff=ctx.in_diff(path, line))
 
 
-def _transition(ctx: Context, head: _Sources, node: Node, became_async: bool) -> Finding | None:
-    sites: list[Evidence] = []
+def _mismatches(ctx: Context, head: _Sources, node: Node, became_async: bool) -> Iterator[Evidence]:
     for edge in ctx.hix.callers(node.id):
         body = head.body(edge.source_id)
         if not body or not (call := _site(edge, body, node.name)):
             continue
         if note := _mismatch(body, call, became_async):
-            sites.append(_evidence(ctx, edge, call.lineno, note))
+            yield _evidence(ctx, edge, call.lineno, note)
+
+
+def _transition(ctx: Context, head: _Sources, node: Node, became_async: bool) -> Finding | None:
+    sites = list(_mismatches(ctx, head, node, became_async))
     if not sites:
         return None
     sites.sort(key=lambda e: (ctx.changed_file(e.path), e.path, e.line or 0))
@@ -219,7 +218,9 @@ def _transition(ctx: Context, head: _Sources, node: Node, became_async: bool) ->
     mismatch = "missing await" if became_async else "caller still awaits the result"
     change = "became async" if became_async else "became synchronous"
     risk = (
-        "The function body will not run until the coroutine runs." if became_async else "Awaiting a non-awaitable value raises TypeError."
+        "Calling the function now produces a coroutine instead of the result."
+        if became_async
+        else "Awaiting a non-awaitable value raises TypeError."
     )
     return Finding(
         "async-contract",
@@ -254,9 +255,7 @@ def _plain_function(node: Node, body: _Body) -> bool:
 def _new_operations(ctx: Context, node: Node, after: _Body, before: _Body | None) -> Iterator[tuple[str, int]]:
     """A rewritten line alone does not make an existing blocking operation new."""
     ops = after.blockers()
-    if not ops:
-        return
-    if before and node.is_async and isinstance(before.definition, ast.FunctionDef):
+    if node.is_async and before is not None and isinstance(before.definition, ast.FunctionDef):
         yield from ops
         return
     new = Counter(name for name, _ in ops)
@@ -268,14 +267,38 @@ def _new_operations(ctx: Context, node: Node, after: _Body, before: _Body | None
             new[name] -= 1
 
 
-def _async_callers(ctx: Context, head: _Sources, node: Node) -> Iterator[Evidence]:
+def _direct_callers(ctx: Context, head: _Sources, node: Node) -> Iterator[tuple[Node, Evidence]]:
     for edge in ctx.hix.callers(node.id):
         caller = ctx.hix.symbols.get(edge.source_id)
-        if not caller or not caller.is_async:
+        body = head.body(edge.source_id)
+        if not caller or not body or not (call := _site(edge, body, node.name)):
             continue
-        body = head.body(caller.id)
-        if body and (call := _site(edge, body, node.name)):
-            yield _evidence(ctx, edge, call.lineno, f"async caller invokes {node.name} directly")
+        # A decorator on a synchronous wrapper may move the work to another thread.
+        if not caller.is_async and not _plain_function(caller, body):
+            continue
+        scope = "async" if caller.is_async else "sync"
+        yield caller, _evidence(ctx, edge, call.lineno, f"{scope} caller invokes {node.name} directly")
+
+
+def _async_path(ctx: Context, head: _Sources, node: Node) -> list[Evidence]:
+    """Return one shortest synchronous path to an async caller, even through recursive helpers."""
+    pending = deque([node])
+    toward_io: dict[str, tuple[str, Evidence]] = {}
+    while pending:
+        target = pending.popleft()
+        for caller, site in _direct_callers(ctx, head, target):
+            if caller.id == node.id or caller.id in toward_io:
+                continue
+            toward_io[caller.id] = (target.id, site)
+            if caller.is_async:
+                path = []
+                sid = caller.id
+                while sid != node.id:
+                    sid, evidence = toward_io[sid]
+                    path.append(evidence)
+                return path
+            pending.append(caller)
+    return []
 
 
 def _io_site(ctx: Context, node: Node, name: str, line: int) -> Evidence:
@@ -297,8 +320,9 @@ def _blocking_finding(ctx: Context, node: Node, operation: Evidence, callers: li
         "blocking-in-async",
         "warning",
         0.9,
-        f"{operation.note} in {node.name} can block the event loop at {site.path}:{site.line}",
-        f"{operation.path}:{operation.line} runs on the async path without a worker boundary.",
+        f"{operation.note} at {operation.path}:{operation.line} can block the event loop"
+        + (f" from {site.path}:{site.line}" if callers else ""),
+        f"The path through {node.name} reaches {operation.note} without a worker boundary.",
         node.file_path,
         anchor.line if anchor.in_diff else ctx.anchor_head(node),
         symbol=node.id,
@@ -325,7 +349,7 @@ def _helper_io(ctx: Context, head: _Sources, node: Node, body: _Body, converted:
         if not call or not (converted or ctx.in_diff(node.file_path, call.lineno)):
             continue
         helper = head.body(target.id)
-        if not helper or helper.is_generator():
+        if not helper or not _plain_function(target, helper):
             continue
         for name, line in helper.blockers():
             if ctx.in_diff(target.file_path, line):
@@ -344,11 +368,11 @@ def _changed_contract(ctx: Context, node: Node, before: _Body | None, after: _Bo
 
 
 def _blocking(ctx: Context, head: _Sources, node: Node, before: _Body | None, after: _Body) -> Iterator[Finding]:
-    if after.is_generator():
+    if not node.is_async and not _plain_function(node, after):
         return
     ops = list(_new_operations(ctx, node, after, before))
     if ops:
-        callers = [] if node.is_async else list(_async_callers(ctx, head, node))
+        callers = [] if node.is_async else _async_path(ctx, head, node)
         if node.is_async or callers:
             yield _blocking_finding(ctx, node, _io_site(ctx, node, *ops[0]), callers)
     if node.is_async:
@@ -360,7 +384,8 @@ def check_async_contracts(ctx: Context) -> list[Finding]:
     """Trace async contract changes to their callers and new blocking calls to their async entry points."""
     base, head = _Sources(ctx.bix), _Sources(ctx.hix)
     findings = []
-    for sid in sorted(ctx.modified_ids | ctx.added_ids):
+    added = ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())
+    for sid in sorted(ctx.modified_ids | added):
         after = head.body(sid)
         if not after:
             continue
