@@ -26,6 +26,7 @@ SEES = frozenset({"lapi.c", "llimits.h", "luaconf.h"})
         ("__GNUC__ >= 3", True),  # and GCC-compatible
         ("__STDC_VERSION__ >= 201112L", True),  # C17; integer suffixes are read
         ("defined _WIN32", False),  # and not Windows
+        ("!(defined(NDEBUG))", True),  # and passes no -DNDEBUG: assertions are on
         ("defined(RAX_DEBUG_MSG)", False),  # a build option: in the repository's namespace, never defined
         ("defined LUAI_ASSERT", False),  # defined only in a header the file does not include
         ("defined(lua_assert)", None),  # defined in one it does: whether depends on where
