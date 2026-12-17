@@ -124,29 +124,45 @@ class Grade:
         linker_dead = {nid for nid, c in matched.items() if c.dead}
         return cls(sorted(graded & linker_dead), sorted(graded - linker_dead), sorted(linker_dead - flagged), sorted(flagged - graded))
 
+    def report(self, judged: dict[str, Judged]) -> dict:
+        return {
+            "linker_dead_matched": len(self.tp) + len(self.missed),
+            "flagged_dead": len(self.tp) + len(self.fp) + len(self.ungraded),
+            "true_positives": len(self.tp),
+            "false_positives": len(self.fp),
+            "precision": _ratio(len(self.tp), len(self.tp) + len(self.fp)),
+            "recall": _ratio(len(self.tp), len(self.tp) + len(self.missed)),
+            "missed_by_status": dict(Counter(judged[nid].status for nid in self.missed)),
+            "flagged_ungraded_by_dir": dict(Counter(posixpath.dirname(judged[n].file) or "." for n in self.ungraded).most_common()),
+        }
 
-def score(functions: Path, graph, variant: str = "roots", mount: str = "", detail: Path | None = None, language: str = "c") -> dict:
+
+def score(
+    functions: Path,
+    graph,
+    variant: str = "roots",
+    mount: str = "",
+    detail: Path | None = None,
+    language: str = "c",
+    skip: tuple[str, ...] = (),
+) -> dict:
     """The grade of a loaded graph's dead code in ``language`` (c, cpp) against the job's verdicts for ``variant``. A
-    C++ function copy is named by the last part of its demangled name (`bare`: `SetFrom`)."""
+    C++ function copy is named by the last part of its demangled name (`bare`: `SetFrom`). Functions under the folders
+    in ``skip`` are not graded: a vendored library linked as an archive the job does not scan (redis's deps/), whose
+    header functions would show only their unused copies in the program's own objects."""
     judged = _judged(graph, mount, language)
-    matched = _match(judged, load_truth(functions, variant))
+    skipped = {nid for nid, j in judged.items() if _under(j.file, skip)}
+    matched = {nid: c for nid, c in _match(judged, load_truth(functions, variant)).items() if nid not in skipped}
     g = Grade.of(judged, matched)
     if detail is not None:
         rows = {"false_positives": g.fp, "missed": g.missed, "true_positives": g.tp}
         detail.write_text(json.dumps({k: [list(vars(judged[n]).values()) for n in v] for k, v in rows.items()}, indent=1))
-    return {
-        "variant": variant,
-        "judged": len(judged),
-        "compiled_and_matched": len(matched),
-        "linker_dead_matched": len(g.tp) + len(g.missed),
-        "flagged_dead": len(g.tp) + len(g.fp) + len(g.ungraded),
-        "true_positives": len(g.tp),
-        "false_positives": len(g.fp),
-        "precision": _ratio(len(g.tp), len(g.tp) + len(g.fp)),
-        "recall": _ratio(len(g.tp), len(g.tp) + len(g.missed)),
-        "missed_by_status": dict(Counter(judged[nid].status for nid in g.missed)),
-        "flagged_ungraded_by_dir": dict(Counter(posixpath.dirname(judged[n].file) or "." for n in g.ungraded).most_common()),
-    }
+    counts = {"judged": len(judged), "compiled_and_matched": len(matched), "skipped": len(skipped)}
+    return {"variant": variant, **counts, **g.report(judged)}
+
+
+def _under(path: str, folders: tuple[str, ...]) -> bool:
+    return any(path.startswith(f.rstrip("/") + "/") for f in folders)
 
 
 # -- planted dead code (decision 0007): each shape is dead by construction; the linker confirms every plant ---------
@@ -249,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--mount", default="", help="the graph's path prefix for the repository, if any")
     sc.add_argument("--language", default="c", choices=("c", "cpp"))
     sc.add_argument("--detail", type=Path, help="write the false positives, misses and true positives here")
+    sc.add_argument("--skip-dir", action="append", default=[], help="a folder whose functions are not graded (repeatable)")
     pl = sub.add_parser("plant", help="copy a repository with dead C functions planted (decision 0007)")
     pl.add_argument("--repo", type=Path, required=True)
     pl.add_argument("--dest", type=Path, required=True, help="the planted copy: plants.json and plants.patch beside it")
@@ -257,7 +274,10 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--count", type=int, default=56)
     args = ap.parse_args(argv)
     if args.cmd == "score":
-        print(json.dumps(score(args.functions, load_graph(args.graph), args.variant, args.mount, args.detail, args.language), indent=1))
+        graph = load_graph(args.graph)
+        print(
+            json.dumps(score(args.functions, graph, args.variant, args.mount, args.detail, args.language, tuple(args.skip_dir)), indent=1)
+        )
     elif args.cmd == "plant":
         found = plant(args.repo, args.dest, _compiled(args.compdb, args.repo, args.under), args.count)
         print(json.dumps({"plants": len(found), "files": len({p["file"] for p in found}), "dest": str(args.dest)}))
