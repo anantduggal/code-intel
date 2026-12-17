@@ -190,13 +190,22 @@ BY_CODEX = _at("shop/api.py", 5, "by codex: [caller:shop/api.py:5] adds 1 to Non
 NO_FAMILY = _at("shop/cart.py", 4, "no family")
 
 
-def test_each_finding_is_checked_by_the_family_that_did_not_write_it_and_a_no_drops_it(shop, tmp_path, checkers):
+def test_each_finding_is_checked_by_the_family_that_did_not_write_it_and_a_no_only_ranks_it_last(shop, tmp_path, checkers):
     out = _verify(shop, tmp_path, [BY_CLAUDE, BY_CODEX, NO_FAMILY])
-    assert [f["title"] for f in out["kept"]] == [BY_CODEX["title"]] and out["kept"][0]["check"]["by"] == "claude-opus-5-5"
-    dropped = {f["title"]: f["verify"]["reason"] for f in out["dropped"]}
-    why = "rejected by gpt-6.3-astra: sum(price(i) for i in items if i)"
-    assert dropped == {"by claude": why, "no family": why}
-    assert out["counts"] == {"findings": 3, "grounded": 3, "rejected": 2, "unverified": 0, "kept": 1, "dropped": 2}
+    assert [f["title"] for f in out["kept"]] == [BY_CODEX["title"], "by claude", "no family"]  # disputed after, never dropped
+    assert out["kept"][0]["check"]["by"] == "claude-opus-5-5" and out["dropped"] == []
+    disputed = [f for f in out["kept"] if f["disputed"]]
+    assert [f["check"]["proof"] for f in disputed] == ["sum(price(i) for i in items if i)"] * 2
+    assert out["counts"] == {
+        "findings": 3,
+        "grounded": 3,
+        "rejected": 2,
+        "unverified": 0,
+        "pre_existing": 0,
+        "unreachable": 0,
+        "kept": 3,
+        "dropped": 0,
+    }
     (codex,), (claude,) = checkers["codex"], checkers["claude"]  # one batched call per checking model
     assert "by claude" in codex and "no family" in codex and "by codex" not in codex
     assert "by codex" in claude and "by claude" not in claude
@@ -220,14 +229,22 @@ def test_a_named_checker_checks_every_finding_and_the_kept_keep_their_order(shop
     assert {f["check"]["by"] for f in out["kept"]} == {"claude-opus-5-5"} and checkers["codex"] == []
 
 
-def test_a_true_claim_the_base_already_had_is_kept_and_the_base_answer_recorded(shop, tmp_path, checkers, monkeypatch):
+def test_a_true_claim_the_base_already_had_is_kept_and_flagged_pre_existing(shop, tmp_path, checkers, monkeypatch):
     from code_intel.review import backend
 
-    old = {"verdicts": [{"id": 1, "real": "yes", "base": "yes", "proof": "return total(items) + 1"}]}
+    old = {"verdicts": [{"id": 1, "real": "yes", "new": "no", "severity": "minor", "proof": "return total(items) + 1"}]}
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", lambda _p, _m: json.dumps(old)))
     out = _verify(shop, tmp_path, [BY_CODEX])
-    assert [f["title"] for f in out["kept"]] == [BY_CODEX["title"]]
-    assert out["kept"][0]["check"] == {"verdict": "yes", "by": "claude-opus-5-5", "proof": "return total(items) + 1", "base": "yes"}
+    (f,) = out["kept"]
+    assert f["title"] == BY_CODEX["title"] and f["pre_existing"] and not f["disputed"]
+    assert f["check"] == {
+        "verdict": "yes",
+        "by": "claude-opus-5-5",
+        "proof": "return total(items) + 1",
+        "severity": "minor",
+        "new": "no",
+        "reachable": "",
+    }
 
 
 def test_a_review_by_claude_is_never_checked_by_claude(shop, checkers):

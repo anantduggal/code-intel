@@ -12,7 +12,9 @@ model-scored severity "nearly random", and one false blocker costs more trust th
 - major: a graph error from a rule not yet measured, or a model claim that cites a code-intel fact (a caller or callee
   to depth 2, or a test that reaches the change).
 - minor: any other claim that survives grounding.
-- pre-existing: a claim away from the change that names no changed symbol. Never a blocker; listed last.
+- pre-existing: a claim away from the change that names no changed symbol, or one the other family found the base
+  already had. Never a blocker, never dropped: it is listed apart, under BUGS ALREADY THERE (a real defect no one
+  caught is worth fixing).
 
 Graph warnings and notes go to the model as candidates. Without a model (``--no-model``, for CI), the graph's errors
 and warnings are the issues.
@@ -81,7 +83,8 @@ class Issue:
 
 @dataclass
 class Answer:
-    """The issues, the notes, what the model claimed, what the grounding dropped and what the other family rejected."""
+    """The review's three sections (the change's issues, the bugs already there, the design notes), the notes, what
+    the model claimed, what the grounding dropped and what the other family disputed."""
 
     issues: list[Issue] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -89,10 +92,12 @@ class Answer:
     claims: int = 0
     dropped: Counter[str] = field(default_factory=Counter)
     checked_by: str = ""  # the other family's model that confirmed the issues (stage 4), "" when none did
-    rejected: int = 0  # candidates the other family said no to (now notes)
+    rejected: int = 0  # candidates the other family said no to: kept, marked DISPUTED, ranked after the others
     unverified: int = 0  # candidates kept without a verdict
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
     repeats: int = 0  # claims that repeated another issue (folded into it; each is a note)
+    pre_existing: list[Issue] = field(default_factory=list)  # BUGS ALREADY THERE: real, not from this change
+    unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
 
     def counts(self) -> dict[str, int]:
@@ -112,10 +117,12 @@ class Answer:
         return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] else "no-issues"
 
     def checked(self, done: Checked) -> None:
-        """Stage 4's outcome: the issues kept, the rejected as notes; when the check could not run, every issue kept
-        and marked unverified, with a note that says so first."""
+        """Stage 4's outcome: every issue kept, the disputed and the unreachable after the others, and the ones the
+        base already had among the bugs already there; when the check could not run, every issue kept and marked
+        unverified, with a note that says so first."""
         self.issues, self.checked_by, self.unchecked = done.kept, done.by, done.error
         self.rejected, self.unverified, self.notes = done.rejected, done.unverified, self.notes + done.notes
+        self.pre_existing, self.unreachable = self.pre_existing + done.pre_existing, done.unreachable
         error = done.error
         if error:
             self.notes.insert(0, f"UNVERIFIED: the second model family did not check these issues ({error})")
@@ -135,6 +142,8 @@ class Answer:
             "unverified": self.unverified,
             "unchecked": self.unchecked,
             "repeats": self.repeats,
+            "pre_existing": [i.to_dict() for i in self.pre_existing],
+            "unreachable": self.unreachable,
             "design": [d.to_dict() for d in self.design],
         }
 
@@ -149,7 +158,7 @@ def answer(
 ) -> Answer:
     """The review's answer. *claims* are the model's issues (``None``: no model ran, the graph's checks alone).
     ``plain``: the plain-model control of an evaluation, the claims as the model gave them, with no graph. A claim
-    away from the change (pre-existing) becomes a note: it is not this change's issue. *design*: the design notes the
+    away from the change (pre-existing) goes to the bugs already there: not this change's issue, still reported. *design*: the design notes the
     model named, grounded by :func:`code_intel.review.design.ground_design`."""
     if plain:
         return _plain_answer(report, claims or [], model, diff)
@@ -164,8 +173,7 @@ def answer(
 
         out.design, unfound = ground_design(design, report)
         out.notes += unfound
-    out.issues, early = _ranked(issues)
-    out.notes += [f"pre-existing, not from this change: {i.what} ({_place(i)})" for i in early]
+    out.issues, out.pre_existing = _ranked(issues)
     return out
 
 
@@ -219,7 +227,7 @@ def _on_diff(diff: Diff, path: str, line: int | None) -> bool:
 
 
 def _ranked(issues: list[Issue]) -> tuple[list[Issue], list[Issue]]:
-    """The change's issues, most severe first, and the pre-existing ones apart (they become notes)."""
+    """The change's issues, most severe first, and the pre-existing ones apart (the bugs already there)."""
     mine = [i for i in issues if i.severity != "pre-existing"]
     early = [i for i in issues if i.severity == "pre-existing"]
     return sorted(mine, key=lambda i: (SEVERITIES.index(i.severity), i.path, i.line or 0)), early

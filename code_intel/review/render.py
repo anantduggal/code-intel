@@ -123,17 +123,23 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
 
 def render_answer(report: Report, answer: Answer) -> str:
     """Terminal text: the header, the count line, each issue (severity, place, one sentence, code-intel's evidence,
-    the fix), then NOTES and SUMMARY. The count line is first, whatever the review found."""
+    the fix), then the BUGS ALREADY THERE, the DESIGN NOTES, NOTES and SUMMARY. The count line is first, whatever the
+    review found."""
     out = [_header(report, answer), "", answer.headline(), *_prefixed("INCOMPLETE REVIEW: ", report.problems)]
-    for n, issue in enumerate(answer.issues, 1):
-        out += ["", f"{n}  {issue.severity.upper():12} {_loc(issue.path, issue.line)}" + _sym(issue.symbol),
-                f"   {_flat(issue.what)}"]
-        out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
-        out += [f"   fix        {issue.fix}"] if issue.fix else []
-        out += [f"   severity   {issue.why}"] if issue.why else []
+    out += [line for n, issue in enumerate(answer.issues, 1) for line in _issue_text(n, issue)]
+    if answer.pre_existing:
+        out += ["", "BUGS ALREADY THERE (not from this change; real, and worth fixing)"]
+        out += [line for n, issue in enumerate(answer.pre_existing, 1) for line in _issue_text(n, issue)]
     out += _design_text(answer)
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
     return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}"]) + "\n"
+
+
+def _issue_text(n: int, issue: Issue) -> list[str]:
+    out = ["", f"{n}  {issue.severity.upper():12} {_loc(issue.path, issue.line)}" + _sym(issue.symbol), f"   {_flat(issue.what)}"]
+    out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
+    out += [f"   fix        {issue.fix}"] if issue.fix else []
+    return out + ([f"   severity   {issue.why}"] if issue.why else [])
 
 
 def render_answer_markdown(report: Report, answer: Answer) -> str:
@@ -146,6 +152,9 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
         lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
     for n, issue in enumerate(answer.issues, 1):
         lines += ["", f"#### {n}. {issue.severity.upper()} · `{_loc(issue.path, issue.line)}`", "", issue_comment(issue)]
+    if answer.pre_existing:
+        lines += ["", "**Bugs already there** (not from this change; real, and worth fixing)"]
+        lines += [part for i in answer.pre_existing for part in ("", f"- `{_loc(i.path, i.line)}` {issue_comment(i)}")]
     lines += _design_markdown(answer)
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
     counts = {s: answer.counts()[s] for s in ("blocker", "major", "minor")}
@@ -233,7 +242,9 @@ def _summary(report: Report, answer: Answer) -> str:
         parts.append(f"the model made {answer.claims} claim(s); {sum(answer.dropped.values())} moved to NOTES as not grounded"
                      + (f" ({drops})" if drops else "")
                      + (f", {answer.repeats} folded into the issue they repeat" if answer.repeats else ""))
-        parts.append(f"{answer.checked_by} rejected {answer.rejected}, left {answer.unverified} unverified" if answer.checked_by
-                     else "UNVERIFIED by a second model family")
+        parts.append(f"{answer.checked_by} disputed {answer.rejected} (kept, last), left {answer.unverified} unverified"
+                     if answer.checked_by else "UNVERIFIED by a second model family")
+    if answer.pre_existing:
+        parts.append(f"{len(answer.pre_existing)} bug(s) already there")
     el = report.stats.get("total_s", report.stats.get("elapsed_s"))  # the whole review, model and checker included
     return " · ".join(parts + ([f"{el:.0f} s"] if el is not None else []))

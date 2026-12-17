@@ -71,15 +71,25 @@ SUMMARY
    - a name from outside the repository, or one in a cut-off sentence, is unknown, not wrong;
    - a claimed caller holds when it reaches a changed symbol within 3 calls.
 
-   A claim away from the change that names no changed symbol is pre-existing, and goes to NOTES.
-4. **The other model family.** A second model (`--checker`: codex) checks every remaining candidate. It gets the code
-   the candidate's cited facts point at, 12 lines either side of its place at the base and the head, and the diff.
+   A claim away from the change that names no changed symbol is pre-existing, and goes to BUGS ALREADY THERE.
+4. **The other model family.** A second model (`--checker`: codex) checks every remaining candidate. It gets what
+   the reviewer was shown (code-intel's facts about the change), the code the candidate's cited facts point at, every
+   call site of the function it is about, 12 lines either side of its place at the base and the head, and the diff.
+   For each candidate it answers, quoting the code: is the claim true (yes / no / unsure), how bad (major / minor), is
+   it new or did the base already have it, and can a listed call site pass the input it needs. A model's answer is
+   not evidence, so it never removes a candidate:
    - Confirmed: it stays an issue.
-   - Rejected: it becomes a NOTE with the reason. A rejection must quote code the checker was shown; one that
-     cannot, because the claim rests on code that was not shown, counts as unsure.
-   - Unsure, or no verdict: it is kept, marked UNVERIFIED and counted.
+   - No, quoting code it was shown: it stays, marked DISPUTED with the quote, after the undisputed issues. A no
+     without such a quote counts as unsure.
+   - Minor: a major issue becomes minor. The checker can lower a severity, never raise one.
+   - The base already had it: it moves to BUGS ALREADY THERE, a section of its own. A real defect no one caught is
+     worth fixing.
+   - No listed call site can pass its input, about a function that is not public and not an entry point, whose every
+     call site the graph knows: it stays, minor and last, marked UNREACHABLE INPUT with those call sites as evidence.
+   - Unsure, or no verdict: it stays, marked UNVERIFIED and counted.
 
-   Without the codex CLI, every issue says UNVERIFIED.
+   Without the codex CLI, every issue says UNVERIFIED. Only evidence removes a candidate, and that happens in
+   grounding (step 3).
 5. **Severity from the evidence**, never from the model's own score:
    - **blocker:** code-intel proved it (a test that reaches the change passes at the base and fails at the head);
    - **major:** the issue cites a code-intel fact (a caller, callee or test of the change);
@@ -130,17 +140,19 @@ such as `findings`, `issues` or `comments`. It runs the same last two stages on 
    - the family is read from the finding's `family`, `reviewer`, `model` or `arm` field;
    - a finding that names no family is checked by Codex.
 
-   Each checking model gets its findings in one call, with:
-   - the code around each finding's place at the base and the head;
-   - the code behind any code-intel fact id the finding quotes (`[caller:path:line]`);
-   - the diff.
+   Each checking model gets its findings in one call, with the same material as the review's own check (step 4
+   above): code-intel's facts about the change, the code around each finding's place at the base and the head, the
+   code behind any code-intel fact id the finding quotes (`[caller:path:line]`), the call sites of its function, and
+   the diff.
 
-   A no that quotes code the checker was shown drops the finding, with the checker's reason. An unsure, a no with no
-   such quote, or no verdict keeps it, marked unverified. Kept findings keep the reviewer's order.
+   Nothing is dropped at this stage. Each finding is flagged: `disputed` (a no quoting shown code), `pre_existing` (the
+   base already had it) or `unreachable` (no listed call site passes its input, where the graph knows every caller).
+   Kept findings keep the reviewer's order, except that disputed and unreachable ones move after the others.
 
 `--checker codex` or `--checker claude` sends every finding to that model. `--checker none` or `--no-model` stops
 after grounding. The JSON lists `kept` and `dropped`, each finding whole with its `verify` reason and its `check`
-(`verdict`, `by`, `proof`). Its `counts` cover each stage: findings, grounded, rejected, unverified, kept, dropped. A
+(`verdict`, `by`, `proof`, `severity`, `new`, `reachable`). Its `counts` cover each stage: findings, grounded, rejected
+(disputed), unverified, pre_existing, unreachable, kept, dropped. A
 union of two families' findings can be passed as one file, and each side is then checked by the other family.
 
 ## Rules

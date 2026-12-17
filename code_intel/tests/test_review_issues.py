@@ -67,15 +67,11 @@ def model(monkeypatch):
     def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
         state["checks"].append(prompt)
         n = prompt.count("### candidate ")
-        return json.dumps(
-            {
-                "verdicts": [
-                    {"id": k, "real": state["real"](k), "proof": state["proof"](k), "base": state["base"](k)} for k in range(1, n + 1)
-                ]
-            }
-        )
+        keys = ("real", "proof", "severity", "new", "reachable")
+        return json.dumps({"verdicts": [{"id": k} | {key: state[key](k) for key in keys} for k in range(1, n + 1)]})
 
-    state |= {"checks": [], "real": lambda _k: "yes", "proof": lambda _k: "shown", "base": lambda _k: "no"}
+    state |= {"checks": [], "real": lambda _k: "yes", "proof": lambda _k: "shown", "severity": lambda _k: "major"}
+    state |= {"new": lambda _k: "yes", "reachable": lambda _k: "unknown"}
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
     monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
     return state
@@ -211,17 +207,28 @@ def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_cont
 # -- review v2: the other family checks, pre-existing claims are notes, entry points are honest, text-only says so ------
 
 
-def test_the_other_family_keeps_what_it_confirms_and_rejects_the_rest(shop, model):
-    model["issues"] = [CALLER, ON_CHANGE]
-    model["real"] = lambda k: "yes" if k == 1 else "no"
+def test_a_checkers_no_never_removes_an_issue_it_marks_it_disputed_and_ranks_it_after_the_others(shop, model):
+    model["issues"] = [CALLER, ON_CHANGE]  # ranked: the caller issue (major) is candidate 1
+    model["real"] = lambda k: "no" if k == 1 else "yes"
     model["proof"] = lambda k: "return total(items) + 1" if k == 1 else "return None"  # lines each was shown
     data = json.loads(run(shop, "--format", "json")[1])
-    assert [i["path"] for i in data["issues"]] == ["shop/api.py"]
+    assert [i["path"] for i in data["issues"]] == ["shop/cart.py", "shop/api.py"]  # the disputed one last, still there
     assert (data["checked_by"], data["rejected"], data["unverified"], data["unchecked"]) == ("checker-x", 1, 0, "")
-    assert data["issues"][0]["why"].endswith("; confirmed by checker-x: return total(items) + 1")
-    assert "rejected by checker-x (return None): The empty-cart branch returns None, not 0. (shop/cart.py:3)" in data["notes"]
+    assert data["issues"][0]["why"].endswith("; confirmed by checker-x: return None")
+    assert data["issues"][1]["why"].endswith("; DISPUTED by checker-x: return total(items) + 1")
+    assert not any("rejected" in n for n in data["notes"])
     asked = model["checks"][0]
     assert "### candidate 1: shop/api.py:5" in asked and "base:" in asked and "head:" in asked and "return None" in asked
+    assert "What the reviewer was shown" in asked  # the reviewer's code-intel facts, so nothing is unproven for want of them
+    assert "call sites of `total` (every one the graph knows):\n  shop/api.py:5: return total(items) + 1" in asked
+
+
+def test_the_checker_can_lower_a_severity_but_never_raise_one(shop, model):
+    model["issues"] = [CALLER, ON_CHANGE]
+    model["severity"] = lambda k: "minor" if k == 1 else "major"
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert [(i["path"], i["severity"]) for i in data["issues"]] == [("shop/api.py", "minor"), ("shop/cart.py", "minor")]
+    assert data["issues"][0]["why"].endswith("; minor, by checker-x")
 
 
 @pytest.mark.parametrize("real, proof", [("no", "the services file is not shown"), ("unsure", "return None")])
@@ -233,14 +240,17 @@ def test_a_no_without_code_it_was_shown_or_an_unsure_keeps_the_issue_unverified(
     assert (data["rejected"], data["unverified"]) == (0, 1) and "UNVERIFIED" in data["issues"][0]["why"]
 
 
-def test_the_checker_is_asked_only_whether_a_claim_is_true_and_an_old_defect_stays_an_issue(shop, model):
+def test_a_real_defect_the_base_already_had_is_kept_among_the_bugs_already_there(shop, model):
     model["issues"] = [ON_CHANGE]
-    model["real"], model["proof"], model["base"] = (lambda _k: "yes"), (lambda _k: "return None"), (lambda _k: "yes")
+    model["real"], model["proof"], model["new"] = (lambda _k: "yes"), (lambda _k: "return None"), (lambda _k: "no")
     data = json.loads(run(shop, "--format", "json")[1])
-    assert [i["path"] for i in data["issues"]] == ["shop/cart.py"] and data["rejected"] == 0  # the base having it is no refutation
-    assert data["issues"][0]["why"].endswith("; confirmed by checker-x: return None; the checker says the base already had it")
+    assert data["issues"] == [] and data["rejected"] == 0  # the base having it is no refutation, and no drop
+    (old,) = data["pre_existing"]
+    assert (old["path"], old["severity"]) == ("shop/cart.py", "pre-existing") and "the base already had it" in old["why"]
+    text = run(shop)[1]
+    assert "BUGS ALREADY THERE (not from this change; real, and worth fixing)\n\n1  PRE-EXISTING" in text
     asked = model["checks"][0]
-    assert "whether its claim is TRUE" in asked and "worth fixing" not in asked
+    assert "is the claim TRUE" in asked and "worth fixing before merge" not in asked
 
 
 def test_a_check_that_cannot_run_keeps_the_issues_and_says_they_are_unverified(shop, model, monkeypatch):
@@ -251,13 +261,13 @@ def test_a_check_that_cannot_run_keeps_the_issues_and_says_they_are_unverified(s
     assert data["notes"][0].startswith("UNVERIFIED: the second model family did not check these issues (no second")
 
 
-def test_a_claim_away_from_the_change_is_a_note_not_an_issue(shop, model):
+def test_a_claim_away_from_the_change_is_listed_apart_not_as_this_changes_issue(shop, model):
     model["issues"] = [
         {"path": "shop/cart.py", "line": None, "symbol": "", "what": "The module has no docstring.", "evidence": [], "fix": ""}
     ]  # kept (its file is in the change), but about nothing that changed
     data = json.loads(run(shop, "--format", "json")[1])
     assert data["issues"] == [] and data["headline"] == "No issues found"
-    assert "pre-existing, not from this change: The module has no docstring. (shop/cart.py)" in data["notes"]
+    assert [i["what"] for i in data["pre_existing"]] == ["The module has no docstring."]
 
 
 def test_a_text_only_change_says_the_graph_checks_do_not_apply(git_repo, model):
@@ -431,3 +441,12 @@ def test_without_docs_context_no_design_is_asked_or_shown(documented, model):
     data = json.loads(run(documented, "--format", "json")[1])
     assert data["design"] == [] and "design" not in data["stats"]
     assert all('"design"' not in p for p in model["prompts"])
+
+
+def test_no_listed_caller_passing_the_input_is_evidence_only_where_the_graph_knows_every_caller(shop, model):
+    model["issues"] = [CALLER, ON_CHANGE]  # candidate 1 sits in `checkout` (no caller in the graph), 2 in `total` (one)
+    model["reachable"] = lambda _k: "no"
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert [i["path"] for i in data["issues"]] == ["shop/api.py", "shop/cart.py"] and data["unreachable"] == 1
+    assert "UNREACHABLE INPUT" not in data["issues"][0]["why"]  # nothing calls `checkout` here: unknown, not none
+    assert "UNREACHABLE INPUT" in data["issues"][1]["why"] and data["issues"][1]["severity"] == "minor"
