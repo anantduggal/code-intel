@@ -1,6 +1,6 @@
 ---
 name: code-intel-why
-description: Explains why a function, class or line is written the way it is - the commits, pull requests, issues and stated reasons behind it. Use it before changing or deleting code whose purpose is unclear, and whenever asked why X does this, why it was added, or whether a workaround is still needed.
+description: Explains why code is written the way it is, from the commits, PRs and issues behind it. Use before changing code whose purpose is unclear, or to check a workaround is still needed.
 ---
 
 # Why is X this way: cited history first, then the code

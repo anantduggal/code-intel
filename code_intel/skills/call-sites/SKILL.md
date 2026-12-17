@@ -1,6 +1,6 @@
 ---
 name: code-intel-call-sites
-description: Finds every caller or use of a function, method or class - who calls X, where X is used, all call sites, usages or references. Use it before renaming X, changing its signature or removing a parameter, and whenever an answer must list callers. Joins the code graph with a word search, so same-name methods are told apart and nothing is silently missed. Literal text (an error message, a config key) needs plain Grep instead.
+description: Finds every caller or use of a function, method or class (who calls X, all call sites, usages). Use before renaming X or changing its signature, and whenever an answer lists callers.
 ---
 
 # Every call site of a symbol: graph ∪ grep, reconciled
