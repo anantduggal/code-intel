@@ -72,3 +72,30 @@ def test_the_cli_prints_the_review_context_as_json_or_markdown(git_repo):
     assert data["schema"] == review_context.SCHEMA and any(f["rule"] == "contract-change" for f in data["flags"])
     res = CliRunner().invoke(cli, ["review-context", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--format", "markdown"])
     assert res.exit_code == 0 and res.stdout.startswith("## CODE-INTEL FLAGS: ")
+
+
+def test_a_generator_adds_flags_and_folds_into_a_flag_by_id_without_repeating_its_proof(git_repo, monkeypatch):
+    report = _report(git_repo)
+    checks = review_context.build(report, generators=())["flags"]
+    base = next(f for f in checks if f["rule"] == "contract-change")
+
+    def wraps(_report):  # a flag that wraps the finding: its own proof again, plus one more context item
+        extra = {"kind": "caller", "path": "shop/web.py", "line": 9, "end_line": 9, "symbol": "", "in_pr": False, "why": "w", "code": "x"}
+        return [base | {"proof": list(base["proof"]), "context": [*base["context"][:1], extra]}]
+
+    def new(_report):
+        return [base | {"id": "f" * 12, "rule": "skill:demo", "kind": "demo", "severity": "info", "proof": [], "context": []}]
+
+    def broken(_report):
+        raise RuntimeError("boom")
+
+    out = review_context.build(report, generators=(wraps, new, broken))
+    merged = next(f for f in out["flags"] if f["id"] == base["id"])
+    assert merged["proof"] == base["proof"] and merged["context"][-1]["path"] == "shop/web.py"
+    assert len(merged["context"]) == len(base["context"]) + 1 and "f" * 12 in {f["id"] for f in out["flags"]}
+    assert any("flag generator" in n and "RuntimeError: boom" in n for n in out["notes"])  # named, never silent
+    monkeypatch.setattr(review_context, "DEFAULT_GENERATORS", ("code_intel.no_such_module:flags",))
+    assert review_context.default_generators() == []  # a code-intel without the module still builds the checks' flags
+    monkeypatch.setattr(review_context, "default_generators", lambda: [new])
+    assert "f" * 12 in {f["id"] for f in review_context.build(report)["flags"]}  # no generators named: the defaults run
+    assert "f" * 12 not in {f["id"] for f in review_context.build(report, generators=())["flags"]}
