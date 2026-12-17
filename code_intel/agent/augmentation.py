@@ -251,81 +251,91 @@ def augment_tool_call(event: dict[str, Any], project_dir: str) -> str | None:
         Formatted context string to inject, or None if nothing to inject.
     """
     try:
-        from code_intel.freshness.revisions import resolve_graph
-
-        db_path = resolve_graph(Path(project_dir) / ".code-intel" / "graph.db")  # the published revision
-        bm25_path = db_path.parent / "bm25_index.json"
-
-        # Graceful degradation: missing index -> one-time setup prompt (AGENT-004)
-        if not bm25_path.exists() or not db_path.exists():
-            marker = Path(project_dir) / ".code-intel" / ".hook_prompted"
-            if not marker.exists():
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.touch()
-                return "Code intelligence graph not found. Run `code-intel build` to enable."
-            return None
-
-        # Extract query from tool input
-        query = extract_query(event.get("tool_name", ""), event.get("tool_input", {}))
-        if not query:
-            return None
-
-        # Gate: only commands that mention a symbol get context (no index or database is loaded otherwise)
-        names = load_names(bm25_path.parent)
-        if names is not None:
-            words = symbol_words(query, names, plain_words=event.get("tool_name") != "Bash")
-            if not words:
-                return None
-            query = " ".join(words)
-            wanted = {w.rsplit(".", 1)[-1].lower() for w in words}
-        else:
-            wanted = set()
-
-        # BM25 search (AGENT-002)
-        from search.bm25 import BM25Index
-
-        index = BM25Index.load(bm25_path)
-        results = index.search(query, top_k=10)
-
-        # Score threshold filtering; definitions of the named symbols first
-        relevant = [(doc_id, score) for doc_id, score in results if score >= _MIN_SCORE]
-        if not relevant:
-            return None
-
-        def _named(doc_id: str) -> bool:
-            parts = doc_id.rsplit(":", 2)
-            return len(parts) == 3 and parts[1].rsplit(".", 1)[-1].lower() in wanted
-
-        relevant.sort(key=lambda r: not _named(r[0]))
-        relevant = relevant[:_MAX_RESULTS]
-
-        # Staleness check (AGENT-005)
-        staleness_banner = ""
-        is_stale, commits_behind = check_staleness(project_dir, db_path)
-        if is_stale:
-            warned_marker = Path(project_dir) / ".code-intel" / ".staleness_warned"
-            if not warned_marker.exists():
-                warned_marker.touch()
-                if commits_behind <= 20:
-                    staleness_banner = f"Warning: Graph is {commits_behind} commits behind HEAD.\n\n"
-                else:
-                    staleness_banner = f"Warning: Graph is {commits_behind} commits behind HEAD. Consider running `code-intel build` to refresh.\n\n"
-
-        # Graph enrichment (AGENT-003)
-        from code_intel.db import KuzuAdapter
-
-        adapter = KuzuAdapter(db_path)
-        adapter.init_db(read_only=True)
-        symbol_ids = [doc_id for doc_id, _ in relevant]
-        enriched = enrich_symbols(adapter, symbol_ids)
-        context = format_augmented_context(enriched)
-
-        if not context:
-            return None
-
-        return staleness_banner + context
-
+        return _augment(event, project_dir)
     except Exception:
         # Graceful degradation: never crash the hook
         logger.debug("augment_tool_call failed", exc_info=True)
         return None
+
+
+def _augment(event: dict[str, Any], project_dir: str) -> str | None:
+    """The pipeline, in order; each step that finds nothing to say ends it with None."""
+    from code_intel.freshness.revisions import resolve_graph
+
+    state = Path(project_dir) / ".code-intel"
+    db_path = resolve_graph(state / "graph.db")  # the published revision
+    bm25_path = db_path.parent / "bm25_index.json"
+    if not bm25_path.exists() or not db_path.exists():
+        return _setup_prompt_once(state)  # AGENT-004
+    query = extract_query(event.get("tool_name", ""), event.get("tool_input", {}))
+    gated = _gate(query, event.get("tool_name"), load_names(bm25_path.parent)) if query else None
+    if gated is None:
+        return None
+    hits = _top_hits(bm25_path, *gated)  # AGENT-002
+    if not hits:
+        return None
+    banner = _staleness_banner(project_dir, db_path)  # AGENT-005, before the graph is read
+    context = _graph_context(db_path, [doc_id for doc_id, _ in hits])  # AGENT-003
+    return banner + context if context else None
+
+
+def _setup_prompt_once(state: Path) -> str | None:
+    """The one-time "run code-intel build" prompt when there is no index; None once it has been shown."""
+    marker = state / ".hook_prompted"
+    if marker.exists():
+        return None
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    return "Code intelligence graph not found. Run `code-intel build` to enable."
+
+
+def _gate(query: str, tool_name: str | None, names: dict[str, int] | None) -> tuple[str, set[str]] | None:
+    """The query to search and the lower-cased names it asks for; None when no word of it names a defined symbol.
+
+    Only commands that mention a symbol get context, so nothing heavy is imported for the rest. An index built before
+    ``names.json`` has no gate: the whole query is searched, with no name preferred.
+    """
+    if names is None:
+        return query, set()
+    words = symbol_words(query, names, plain_words=tool_name != "Bash")
+    if not words:
+        return None
+    return " ".join(words), {w.rsplit(".", 1)[-1].lower() for w in words}
+
+
+def _top_hits(bm25_path: Path, query: str, wanted: set[str]) -> list[tuple[str, float]]:
+    """The BM25 hits scoring at least ``_MIN_SCORE``, definitions of a wanted name first, at most ``_MAX_RESULTS``."""
+    from search.bm25 import BM25Index
+
+    results = BM25Index.load(bm25_path).search(query, top_k=10)
+    hits = [(doc_id, score) for doc_id, score in results if score >= _MIN_SCORE]
+    hits.sort(key=lambda hit: not _defines_one_of(hit[0], wanted))
+    return hits[:_MAX_RESULTS]
+
+
+def _defines_one_of(doc_id: str, wanted: set[str]) -> bool:
+    """``doc_id`` is a symbol id (``path:Class.method:Kind``) whose name's last part is in ``wanted``."""
+    parts = doc_id.rsplit(":", 2)
+    return len(parts) == 3 and parts[1].rsplit(".", 1)[-1].lower() in wanted
+
+
+def _staleness_banner(project_dir: str, db_path: Path) -> str:
+    """A warning that the graph is behind HEAD, shown once per project (a marker file remembers it); else ``""``."""
+    is_stale, commits_behind = check_staleness(project_dir, db_path)
+    if not is_stale:
+        return ""
+    warned_marker = Path(project_dir) / ".code-intel" / ".staleness_warned"
+    if warned_marker.exists():
+        return ""
+    warned_marker.touch()
+    advice = "" if commits_behind <= 20 else " Consider running `code-intel build` to refresh."
+    return f"Warning: Graph is {commits_behind} commits behind HEAD.{advice}\n\n"
+
+
+def _graph_context(db_path: Path, symbol_ids: list[str]) -> str:
+    """The symbols' graph context as markdown, read from the database at ``db_path``; ``""`` when none is found."""
+    from code_intel.db import KuzuAdapter
+
+    adapter = KuzuAdapter(db_path)
+    adapter.init_db(read_only=True)
+    return format_augmented_context(enrich_symbols(adapter, symbol_ids))
