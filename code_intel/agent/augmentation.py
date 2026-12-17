@@ -262,13 +262,12 @@ def _augment(event: dict[str, Any], project_dir: str) -> str | None:
     """The pipeline, in order; each step that finds nothing to say ends it with None."""
     from code_intel.freshness.revisions import resolve_graph
 
-    state = Path(project_dir) / ".code-intel"
-    db_path = resolve_graph(state / "graph.db")  # the published revision
+    db_path = resolve_graph(Path(project_dir) / ".code-intel" / "graph.db")  # the published revision
     bm25_path = db_path.parent / "bm25_index.json"
     if not bm25_path.exists() or not db_path.exists():
-        return _setup_prompt_once(state)  # AGENT-004
+        return _setup_prompt_once(project_dir)  # AGENT-004
     query = extract_query(event.get("tool_name", ""), event.get("tool_input", {}))
-    gated = _gate(query, event.get("tool_name"), load_names(bm25_path.parent)) if query else None
+    gated = _gate(query, load_names(bm25_path.parent), event) if query else None
     if gated is None:
         return None
     hits = _top_hits(bm25_path, *gated)  # AGENT-002
@@ -279,9 +278,9 @@ def _augment(event: dict[str, Any], project_dir: str) -> str | None:
     return banner + context if context else None
 
 
-def _setup_prompt_once(state: Path) -> str | None:
+def _setup_prompt_once(project_dir: str) -> str | None:
     """The one-time "run code-intel build" prompt when there is no index; None once it has been shown."""
-    marker = state / ".hook_prompted"
+    marker = Path(project_dir) / ".code-intel" / ".hook_prompted"
     if marker.exists():
         return None
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -289,7 +288,7 @@ def _setup_prompt_once(state: Path) -> str | None:
     return "Code intelligence graph not found. Run `code-intel build` to enable."
 
 
-def _gate(query: str, tool_name: str | None, names: dict[str, int] | None) -> tuple[str, set[str]] | None:
+def _gate(query: str, names: dict[str, int] | None, event: dict[str, Any]) -> tuple[str, set[str]] | None:
     """The query to search and the lower-cased names it asks for; None when no word of it names a defined symbol.
 
     Only commands that mention a symbol get context, so nothing heavy is imported for the rest. An index built before
@@ -297,7 +296,7 @@ def _gate(query: str, tool_name: str | None, names: dict[str, int] | None) -> tu
     """
     if names is None:
         return query, set()
-    words = symbol_words(query, names, plain_words=tool_name != "Bash")
+    words = symbol_words(query, names, plain_words=event.get("tool_name") != "Bash")  # shell words are subcommands
     if not words:
         return None
     return " ".join(words), {w.rsplit(".", 1)[-1].lower() for w in words}
