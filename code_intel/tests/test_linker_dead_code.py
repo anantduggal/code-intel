@@ -86,6 +86,16 @@ def test_flags_are_graded_against_the_compiled_functions_and_the_rest_counted_ap
     assert report["flagged_ungraded_by_dir"] == {"vendor": 1}
 
 
+def test_a_vendored_library_is_left_ungraded_when_its_own_objects_are_not_scanned(tmp_path) -> None:
+    # redis links deps/hiredis as an archive the job does not scan, so a hiredis header's static inline function shows
+    # only its copies in redis's own objects, removed there, while hiredis's own code calls it
+    rows = [_row("elsewhere", 1, "a.o", {"p.roots": "removed"}, file="vendor/x.c"), _row("dead_found", 3, "a.o", {"p.roots": "removed"})]
+    graph = _graph({"elsewhere": (1, "alive"), "dead_found": (3, "dead")})
+    assert score(_functions(tmp_path, rows), graph)["missed_by_status"] == {"alive": 1}
+    report = score(_functions(tmp_path, rows), graph, skip=("vendor",))
+    assert (report["recall"], report["missed_by_status"], report["skipped"]) == (1.0, {}, 1)
+
+
 def test_plants_go_into_compiled_files_and_make_a_patch_the_build_applies(tmp_path) -> None:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
