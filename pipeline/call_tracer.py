@@ -734,6 +734,21 @@ def _walk_for_calls(
 _SCOPE_NODES = frozenset({"function_definition", "class_definition", "lambda"})
 
 
+def _value_alternatives(value: Any | None) -> list[Any]:
+    """The values an assigned expression may be: each branch of ``a if c else b``, each operand of ``a or b`` (``a``
+    when it is truthy, else ``b``), ``None`` aside; the expression itself otherwise. Parentheses are looked through."""
+    value = _unparenthesized(value)
+    if value is None or value.type == "none":
+        return []
+    if value.type == "conditional_expression":
+        branches = [value.named_children[0], value.named_children[-1]]
+    elif value.type == "boolean_operator" and getattr(value.child_by_field_name("operator"), "type", None) == "or":
+        branches = [value.child_by_field_name("left"), value.child_by_field_name("right")]
+    else:
+        return [value]
+    return [v for branch in branches for v in _value_alternatives(branch)]
+
+
 def _loop_variable_hint(loop: Any) -> tuple[str, str] | None:
     """``for x in it`` (a statement or a comprehension's clause): x is an element of ``it``, a name, ``self.<attr>``
     or a chain (``f(...)``, ``a.f(...)``, ``a.items``, ``a.b.f(...)``). None for a target that is not one name."""
@@ -904,18 +919,24 @@ def _assignments_hint(name: str, found: set[tuple[str, str] | None]) -> tuple[st
 
 
 def _seeded_rebindings(name: str, hints: set[tuple[str, str]]) -> set[tuple[str, str] | None]:
-    """``x = seed`` and ``x = x.f(...)``: each rebinding typed from the one other assignment (its ``x`` := seed), so
-    the ``one_of`` check sees what every assignment holds; when they all agree on one class, x is that class after any
-    of them. ``x = x`` (``x.f() if c else x``) adds no type and is left out. With no rebinding, or several other
-    assignments, the hints stay as they are."""
+    """``x = seed`` and ``x = x.f(...)``: each rebinding typed from the other assignments (its ``x`` := any of them),
+    so the ``one_of`` check sees what every assignment holds; when they all agree on one class, x is that class after
+    any of them. ``x = x`` (``x.f() if c else x``) adds no type and is left out. With no rebinding, or no other
+    assignment, the hints stay as they are."""
     hints = hints - {("alias", name)}
     own = {_rebinding(name, h) for h in hints} - {None}
     rest = {h for h in hints if _rebinding(name, h) is None}
-    if not own or len(rest) != 1:
+    if not own or not rest:
         return set(hints)
-    seed = next(iter(rest))
-    head = ("name", seed[1]) if seed[0] == "alias" else seed  # ``x = y``: y as a chain head is typed where x is bound
-    return {seed} | {_bind_chain_names(h, lambda _: head) for h in own if h is not None}
+    head = _seed_head(rest)
+    return set(rest) | {_bind_chain_names(h, lambda _: head) for h in own if h is not None}
+
+
+def _seed_head(seeds: set[tuple[str, str]]) -> tuple[str, str]:
+    """What ``x`` holds before ``x = x.f()``, as that chain's head: any of x's other assignments (``x = y``: y,
+    typed where x is bound)."""
+    heads = [("name", h[1]) if h[0] == "alias" else h for h in sorted(seeds)]
+    return heads[0] if len(heads) == 1 else ("one_of", _SEP.join(_pack(h) for h in heads))
 
 
 def _rebinding(name: str, hint: tuple[str, str]) -> tuple[str, str] | None:
@@ -1003,15 +1024,9 @@ def _collect_receiver_hints(
                 if left is not None and left.type == "identifier":
                     if ann is not None:
                         declared[text(left)] = ("annotation", text(ann))
-                    elif right is not None and right.type == "none":
-                        pass
-                    elif right is not None and right.type == "conditional_expression":
-                        # ``a if c else b``: both branches (None aside) must agree on a class
-                        for branch in (right.named_children[0], right.named_children[-1]):
-                            if branch.type != "none":
-                                note(left, value_hint(branch))
-                    else:
-                        note(left, value_hint(right))
+                    else:  # every value it may take (``a if c else b``, ``a or b``) must agree on a class
+                        for value in _value_alternatives(right):
+                            note(left, value_hint(value))
                 elif (left is not None and left.type in ("pattern_list", "tuple_pattern")
                         and (inner := call_hint(right)) is not None):
                     # ``a, b = f()``: element i of f's ``tuple[...]`` return type
