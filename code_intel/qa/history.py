@@ -42,6 +42,22 @@ def is_code_fix(reason: Reason) -> bool:
 
 def check_undoes_recent_fix(ctx: Context, window_days: int = WINDOW_DAYS) -> list[Finding]:
     """Findings for the lines this change removes or rewrites whose last real author is a recent code fix."""
+    findings = recent_fix_findings(ctx, window_days)
+    attach_fix_tests(ctx, findings)
+    return findings
+
+
+def attach_fix_tests(ctx: Context, findings: list[Finding]) -> None:
+    """Resolve tests on the thread that owns the graph's lazy selection caches."""
+    for finding in findings:
+        sid = finding.symbol
+        ix = ctx.hix if sid in ctx.hix.symbols else ctx.bix
+        paths = finding.facts["fix_tests"]
+        finding.tests = [t for t in ix.tests_reaching(sid, limit=50) if t.split("::", 1)[0] in paths]
+
+
+def recent_fix_findings(ctx: Context, window_days: int = WINDOW_DAYS) -> list[Finding]:
+    """Read git history and immutable graph facts before resolving tests."""
     repo = ctx.base.repo
     if repo is None:
         return []  # a benchmark's folder snapshot: no history to read
@@ -127,7 +143,6 @@ def _finding(ctx: Context, sid: str, node: Node, r: Reason, age_days: float) -> 
     ref = f" (#{', #'.join(r.refs)})" if r.refs else ""
     days = max(0, round(age_days))
     fix_tests = _fix_tests(repo, r.sha)
-    ix = ctx.hix if sid in ctx.hix.symbols else ctx.bix
     return Finding(
         rule=RULE,
         severity="warning",
@@ -161,5 +176,4 @@ def _finding(ctx: Context, sid: str, node: Node, r: Reason, age_days: float) -> 
             "fix_tests": fix_tests,
             "callers": len(ctx.bix.callers(sid)),
         },
-        tests=[t for t in ix.tests_reaching(sid, limit=50) if t.split("::", 1)[0] in fix_tests],
     )

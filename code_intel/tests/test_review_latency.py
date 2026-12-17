@@ -74,3 +74,66 @@ def test_stream_respects_output_cap_and_rejects_truncated_json(monkeypatch, trun
             api_complete("prompt", "model")
     else:
         assert api_complete("prompt", "model") == "ok"
+
+
+def test_both_history_rules_overlap_later_config_checks_and_preserve_order(git_repo, monkeypatch):
+    from threading import Barrier, get_ident
+
+    from code_intel.qa import history
+    from code_intel.review import config_keys, engine, fix_history
+    from code_intel.review.checks import Index
+
+    repo = git_repo("discount")
+    original = (
+        "def price(total, percent):\n"
+        "    rate_from_percent = percent / 100.0\n"
+        "    total = total - total * rate_from_percent\n"
+        "    return total * (1 - percent / 100.0)\n"
+    )
+    repo.write("pricing.py", original)
+    repo.commit("Apply the rate")
+    repo.write("pricing.py", "def price(total, percent):\n    return round(total * (1 - percent / 100.0), 2)\n")
+    repo.write("tests/test_price.py", "from pricing import price\n\ndef test_price():\n    assert price(100, 5) == 95\n")
+    repo.commit("Fix double discount on carts")
+    repo.write("pricing.py", original)
+    repo.commit("Simplify the discount")
+
+    serial = engine.review(repo.path, "HEAD~1..HEAD", checks=list(engine.DEFAULT_CHECKS))
+    expected = [f for f in serial.findings if f.rule in (history.RULE, fix_history.RULE)]
+    assert [f.rule for f in expected] == [history.RULE, fix_history.RULE]
+    assert expected[0].tests
+
+    gate = Barrier(2, timeout=10)
+    caller = get_ident()
+    workers = []
+
+    def synchronized(fn):
+        def read(*args):
+            workers.append(get_ident())
+            gate.wait()
+            return fn(*args)
+
+        return read
+
+    sites = config_keys.find_sites
+
+    def config(*args):
+        assert get_ident() == caller
+        gate.wait()
+        gate.wait()
+        return sites(*args)
+
+    reaching = Index.tests_reaching
+
+    def on_caller(*args, **kwargs):
+        assert get_ident() == caller
+        return reaching(*args, **kwargs)
+
+    monkeypatch.setattr(history, "_only_reformats", synchronized(history._only_reformats))
+    monkeypatch.setattr(fix_history, "_candidates", synchronized(fix_history._candidates))
+    monkeypatch.setattr(config_keys, "find_sites", config)
+    monkeypatch.setattr(Index, "tests_reaching", on_caller)
+    report = engine.review(repo.path, "HEAD~1..HEAD")
+    assert len(workers) == 2 and workers[0] == workers[1] != caller
+    assert report.findings == serial.findings
+    assert report.tests_to_run == serial.tests_to_run
