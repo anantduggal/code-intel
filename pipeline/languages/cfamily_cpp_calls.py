@@ -2,17 +2,19 @@
 
 A C++ name is looked up from where it is written, the way the compiler does, by the qualified names the graph
 already holds (`leveldb::DBImpl::Get`):
-  scope      `f(x)` and `A::f(x)`: a member of the calling method's class or of a class it derives from, else the
-             innermost enclosing namespace that has the name (`Free` in `ns::Run` is `ns::Free`, else `::Free`);
-  receiver   `x.f()`, `x->f()`: a member of `x`'s declared type, as written for a parameter, a local (`auto x = new
-             T` is a T), a field of the calling class, or `this`. A smart pointer (`std::unique_ptr<T>`) is its T. A
-             virtual call reaches the method of the declared type, as the compiler resolves it;
-  constructor  `T x(..)`, `T(..)` and `new T(..)` call T's constructor;
-  unique     a call on a receiver of unknown type, when one class alone has a method of that name. A receiver
-             declared with a type from outside the repository (`std::string s`) gets no edge.
-Of overloads (one qualified name defined several times), the one whose parameters fit the number of arguments.
-A macro the file sees is called as in C (cfamily_calls.py), and so are the calls its body makes. Calls of operators,
-implicit conversions and calls through a function pointer get no edge.
+  scope        `f(x)` and `A::f(x)`: a member of the calling method's class or of a class it derives from, else the
+               innermost enclosing namespace that has the name (`Free` in `ns::Run` is `ns::Free`, else `::Free`);
+  receiver     `x.f()`, `x->f()`: a member of `x`'s declared type, read from a parameter, a local (`auto x = new T`
+               is a T), a field of the calling class or its bases, `this`, or a call's result by the return type its
+               signature writes. A smart pointer (`std::unique_ptr<T>`) is its T, an alias the class it names. A
+               virtual call reaches the method of the declared type, as the compiler resolves it;
+  constructor  `T x(..)` (the most vexing parse `T x(a)` included), `T(..)`, `new T(..)` and a constructor's
+               initializer `: Base(..)` call T's constructor;
+  unique       a call on a receiver of unknown type, when one class alone has a method of that name. A receiver
+               declared with a type from outside the repository (`std::string s`) gets no edge.
+Of overloads (one qualified name defined several times), cfamily_overloads.py chooses. A macro the file sees is called
+as in C (cfamily_calls.py), and so are the calls its body makes. Calls of operators, implicit conversions and calls
+through a function pointer get no edge.
 """
 
 from __future__ import annotations
