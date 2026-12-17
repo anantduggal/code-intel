@@ -3,8 +3,10 @@
 A linker that puts each function in a section of its own and removes the unused ones (`-ffunction-sections`,
 `--gc-sections`) decides reachability itself, from the program's entry and the symbols it must export, through every
 reference, by call or by address. Its `--print-gc-sections` log is therefore an oracle that never reads the graph.
-gcc and GNU ld run on Linux, so the build is a separate job: `out/devbox/native-c-linker-dead.sh` in this repository's
-history writes, per program, one JSON line per function copy:
+gcc and GNU ld run on Linux, so the build is a separate step. It compiles each translation unit with `-O0 -g
+-ffunction-sections -fdata-sections -fkeep-static-functions -fkeep-inline-functions -fno-inline`, links each program
+with `-Wl,--gc-sections -Wl,--print-gc-sections`, reads each function's section from `objdump -t` and its file and
+line from `nm -l`, and writes, per program, one JSON line per function copy:
 `{"object", "name", "binding", "file", "line", "section", "per_function_section", "links": {link: kept|removed|absent}}`
 (`file` and `line` from the debug info, `links` one verdict per program linked).
 
