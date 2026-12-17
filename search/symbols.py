@@ -64,11 +64,15 @@ _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__)/|(^|/)test_[^/]*$|_test\.[a-z]
 
 
 def looks_like_test_path(file_path: str) -> bool:
+    """A test file by its path alone: under a ``test``, ``tests`` or ``__tests__`` folder, named ``test_*``, or ending
+    in ``_test.<ext>``, ``.test.<ext>`` or ``.spec.<ext>`` (a lower-case extension)."""
     return bool(_TEST_PATH.search(file_path))
 
 
 @dataclass(frozen=True)
 class SymbolEntry:
+    """One graph node as the index keeps it; saved as a row of its fields, in this order."""
+
     id: str
     name: str
     key: str  # "Class.method" for methods, the bare name otherwise (the middle part of the composite id)
@@ -101,6 +105,9 @@ def normalize_name_query(query: str) -> str:
 
 
 class SymbolIndex:
+    """Every node's entry by id, and the definitions (the kinds in ``_PIN_PRIORITY``) by lower-cased name and
+    ``Class.method`` key, for `exact`."""
+
     def __init__(self, entries: Iterable[SymbolEntry]):
         self.entries: dict[str, SymbolEntry] = {e.id: e for e in entries}
         self._by_name: dict[str, list[str]] = {}
@@ -117,6 +124,8 @@ class SymbolIndex:
     # -- construction / persistence --
     @classmethod
     def from_graph(cls, graph: KnowledgeGraph) -> SymbolIndex:
+        """One entry per graph node. ``is_test`` is the node's own flag when it has one, else its path's
+        (`looks_like_test_path`); ``repo`` follows the rule that fills the database's repo column."""
         entries = []
         for n in graph.iter_nodes():
             is_test = n.is_test if n.is_test is not None else looks_like_test_path(n.file_path)
@@ -129,6 +138,7 @@ class SymbolIndex:
         return cls(entries)
 
     def save(self, path: str | Path) -> None:
+        """Write ``path`` (replacing it) as JSON: the format version and one row per entry, its fields in order."""
         # SymbolEntry is flat. Preserve field order without recursive copies.
         from operator import attrgetter
 
@@ -139,6 +149,8 @@ class SymbolIndex:
 
     @classmethod
     def load(cls, path: str | Path) -> SymbolIndex:
+        """Read what `save` wrote. ValueError when the file has another format version; read and JSON errors
+        propagate."""
         data = json.loads(Path(path).read_text())
         if data.get("format") != _FORMAT:
             raise ValueError(f"unsupported symbol index format {data.get('format')!r} in {path}")
@@ -149,6 +161,7 @@ class SymbolIndex:
         return len(self.entries)
 
     def get(self, node_id: str) -> SymbolEntry | None:
+        """The entry for ``node_id``, or None."""
         return self.entries.get(node_id)
 
     def exact(self, query: str) -> list[str]:

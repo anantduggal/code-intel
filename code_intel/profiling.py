@@ -23,6 +23,9 @@ def peak_rss_bytes() -> int | None:
 
 
 class BuildProfile:
+    """One profiled build, stage by stage: each stage's wall time, the process's peak RSS so far when it ended, and the
+    work counted during it. ``mode`` starts as full or incremental; the build may set it to fallback, noop or reuse."""
+
     def __init__(self, incremental: bool):
         self.started = self.last = perf_counter()
         self.stage = "setup"
@@ -31,6 +34,8 @@ class BuildProfile:
         self.work: dict[str, int] = {}
 
     def mark(self, name: str) -> None:
+        """Close the stage in progress and start ``name``. The closed stage records its wall time, the peak RSS so far
+        and, when anything was counted, its work counters."""
         now = perf_counter()
         self.stages.append({
             "stage": self.stage,
@@ -44,6 +49,8 @@ class BuildProfile:
         self.last = now
 
     def finish(self, success: bool) -> dict:
+        """Close the stage in progress and return the report: format version 1, the mode, ``success``, the total wall
+        time, the peak RSS and the stages in order."""
         self.mark("end")
         return {
             "version": 1, "mode": self.mode, "success": success,
@@ -73,6 +80,7 @@ def count_work(name: str, amount: int = 1) -> None:
 
 
 def full_fallback() -> None:
+    """Mark the build as an incremental one that fell back to a full build."""
     profile = _current.get()
     if profile is not None:
         profile.mode = "fallback"
@@ -93,6 +101,10 @@ def reused() -> None:
 
 
 def profile_build(build):
+    """Give a click build command a ``--profile NEW_FILE`` option. Without it the command runs as before. With it, the
+    build runs with a `BuildProfile` active, and its report is written to that file as JSON even when the build
+    raises; a file that cannot be created (one that exists, say) is a click error before the build starts."""
+
     @click.option("--profile", type=click.Path(path_type=Path, dir_okay=False), metavar="NEW_FILE",
                   help="Write stage times and peak RSS as JSON to a new file.")
     @wraps(build)

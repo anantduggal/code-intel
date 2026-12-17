@@ -76,6 +76,9 @@ DEFINITION, IMPORT = 0x1, 0x2
 
 @dataclass
 class Occurrence:
+    """One occurrence of a symbol in a document: its range (0-based lines and columns; a one-line range has
+    ``end_line == line``), the symbol, and its role bits (``DEFINITION``, ``IMPORT``, ...)."""
+
     line: int  # 0-based
     col: int
     end_line: int
@@ -86,11 +89,15 @@ class Occurrence:
 
     @property
     def is_definition(self) -> bool:
+        """The ``DEFINITION`` role bit is set: this occurrence defines its symbol."""
         return bool(self.roles & DEFINITION)
 
 
 @dataclass
 class SymbolInfo:
+    """What the index says about one symbol: its kind (SCIP's enum value; 0 when not given), display name, enclosing
+    symbol and relationships."""
+
     symbol: str
     kind: int = 0
     display_name: str = ""
@@ -100,6 +107,9 @@ class SymbolInfo:
 
 @dataclass
 class Document:
+    """One source file of the index: its path as the index gives it, its language, and its occurrences and symbols in
+    the index's order."""
+
     path: str
     language: str = ""
     occurrences: list[Occurrence] = field(default_factory=list)
@@ -108,6 +118,9 @@ class Document:
 
 @dataclass
 class ScipIndex:
+    """A whole index: the indexer's name and version, the project root as the index gives it, the documents, and the
+    external symbols (symbols the documents use that are defined in other packages)."""
+
     tool: str = ""
     version: str = ""
     project_root: str = ""
@@ -194,6 +207,10 @@ def _document(buf: bytes) -> Document:
 
 
 def load_index(path: str | Path) -> ScipIndex:
+    """Decode the SCIP file at ``path``, reading only the fields the classes above hold and skipping the rest.
+
+    Raises ValueError on a wire type SCIP does not use, an occurrence whose range is not 3 or 4 numbers, or a tool
+    name, version or project root that is not UTF-8; a file cut short inside a number raises IndexError."""
     data = Path(path).read_bytes()
     index = ScipIndex()
     for num, _wt, v in _fields(data):
@@ -218,6 +235,7 @@ def load_index(path: str | Path) -> ScipIndex:
 
 
 def is_local(symbol: str) -> bool:
+    """A document-local symbol (``local <id>``): it means nothing outside its document."""
     return symbol.startswith("local ")
 
 
