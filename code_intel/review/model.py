@@ -26,7 +26,6 @@ RULES: dict[str, str] = {
     "field-contract": "a data-model field (dataclass, pydantic, attrs, TypedDict, NamedTuple, Enum) was removed, "
                       "renamed or retyped and code in other files still uses it",
     "new-dead-code": "new or changed code that nothing reaches",
-    "design-drift": "a changed function leaves out or drops a practice most of its sibling functions share (a note)",
     "description-contradiction": "a claim of the description (no behaviour change, non-breaking, docs/tests only, "
                                  "does not change X) that the diff and the graph contradict",
     "description-unclaimed-change": "a change with callers outside the diff, public reach or hub fan-in that the "
@@ -42,6 +41,7 @@ RULES: dict[str, str] = {
     "async-contract": "a caller still uses the previous await contract",
     "blocking-in-async": "a new synchronous operation can block the event loop",
     "swallowed-exception": "a new call can raise an exception that a broad handler silently consumes",
+    "design-drift": "a changed function leaves out or drops a practice most of its sibling functions share (a note)",
 }
 
 
