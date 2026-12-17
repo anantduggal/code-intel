@@ -52,6 +52,27 @@ def test_module_level_import_wins_over_a_function_local_one(tmp_path: Path) -> N
     assert call_edge(graph, "shop/checkout.py:total:Function", "shop/legacy_tax.py:rate:Function") is None
 
 
+def test_a_function_local_alias_of_a_name_the_module_imports_binds_the_alias(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "shop/__init__.py": "",
+            "shop/tax.py": TAX,
+            "shop/checkout.py": (
+                "from shop.tax import rate\n"
+                "\n\n"
+                "def total(order):\n"
+                "    from shop.tax import rate as tax_rate\n"
+                "    return tax_rate('eu')\n"
+            ),
+        },
+        dead_code=False,
+    )
+    edge = call_edge(graph, "shop/checkout.py:total:Function", "shop/tax.py:rate:Function")
+    assert edge is not None
+    assert edge.metadata["resolution_tier"] == "import_resolved"
+
+
 def test_conditional_module_level_import_resolves(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,

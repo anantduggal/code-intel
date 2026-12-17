@@ -105,10 +105,12 @@ def resolve_imports(
     )
 
     # Pass 2: resolve each import. Module-scope imports first; a deferred
-    # (function/class-local) import adds an edge only where module scope has none,
-    # and its edges are marked ``deferred``.
+    # (function/class-local) import adds an edge only where module scope has none
+    # binding the same name, and its edges are marked ``deferred``. A local
+    # ``from m import Cart as _C`` next to a module-level ``from m import Cart`` binds
+    # ``_C``: its edge stays (storage keeps one edge per pair; the tracer reads both).
     external_modules: dict[str, Node] = {}
-    module_scope_pairs: set[tuple[str, str]] = set()
+    module_scope_pairs: set[tuple[str, str, str | None]] = set()
     for imp in sorted(all_imports, key=lambda i: i.deferred):
         if imp.is_star:
             continue
@@ -125,7 +127,7 @@ def resolve_imports(
             source_root_packages,
         )
         for edge in edges:
-            pair = (edge.source_id, edge.target_id)
+            pair = (edge.source_id, edge.target_id, edge.metadata.get("alias"))
             if imp.deferred:
                 if pair in module_scope_pairs:
                     continue
