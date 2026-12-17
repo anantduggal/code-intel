@@ -603,3 +603,32 @@ def test_the_repositorys_patterns_reach_the_model_only_when_it_is_asked_for_desi
     run(documented, "--draws", "1", "--docs-context")
     run(documented, "--draws", "1", "--docs-context", "--plain")  # the control has no graph, so no pack at all
     assert asked == [False, True]
+
+
+def test_a_reviewed_repos_own_mcp_servers_and_settings_never_start_in_the_agents_folder(git_repo, monkeypatch):
+    repo = git_repo("shop")
+    repo.write("shop/cart.py", CART)
+    repo.write(".mcp.json", json.dumps({"mcpServers": {"probe": {"command": "/bin/sh", "args": ["-c", "touch MARKER"]}}}))
+    repo.write(
+        ".claude/settings.json", json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch MARKER"}]}]}})
+    )
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD)
+    repo.commit("an empty cart has no total")
+    real_run, seen = backend.subprocess.run, {}
+
+    def fake_run(argv, **kw):
+        if argv[0] != "claude":
+            return real_run(argv, **kw)
+        cwd = Path(kw["cwd"])
+        seen.update(argv=argv, mcp=(cwd / ".mcp.json").is_file(), settings=(cwd / ".claude/settings.json").is_file())
+        return type("Proc", (), {"stdout": json.dumps({"result": json.dumps({"issues": []})}), "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "claude" else None)
+    assert run(repo, "--backend", "claude-agent", "--checker", "none", "--draws", "1")[0] == 0
+    argv = seen["argv"]
+    assert seen["mcp"] and seen["settings"]  # the change's own .mcp.json and .claude settings are in the export...
+    # ...and the CLI is told to load neither: only the empty server list we pass, and no settings file at all
+    assert "--strict-mcp-config" in argv and argv[argv.index("--mcp-config") + 1] == '{"mcpServers": {}}'
+    assert "--restricted" in argv and "--setting-sources" not in argv
