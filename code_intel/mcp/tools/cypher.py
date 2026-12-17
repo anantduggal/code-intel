@@ -48,8 +48,8 @@ _ERROR_SUGGESTIONS = (
 )
 
 
-def _quote_end(query: str, start: int, backslash_escapes: bool) -> int:
-    """Index of the quote that closes the literal or backtick name opened at ``start``; -1 if it never closes.
+def _quote_end(query: str, start: int, backslash_escapes: bool) -> int | None:
+    """Index of the quote that closes the literal or backtick name opened at ``start``; None if it never closes.
 
     With ``backslash_escapes``, a backslash in a string literal (not in a backtick name) escapes the next character.
     A doubled quote (``'it''s'``) needs no rule of its own: closing one literal and opening the next blanks the same
@@ -60,7 +60,7 @@ def _quote_end(query: str, start: int, backslash_escapes: bool) -> int:
     j = start + 1
     while j < len(query) and query[j] != quote:
         j += 2 if escapes and query[j] == "\\" else 1
-    return j if j < len(query) else -1
+    return j if j < len(query) else None
 
 
 def _non_code_end(query: str, start: int, backslash_escapes: bool) -> int | None:
@@ -68,7 +68,7 @@ def _non_code_end(query: str, start: int, backslash_escapes: bool) -> int | None
     None if it never closes. A ``//`` comment ends before its newline."""
     if query[start] in "'\"`":
         end = _quote_end(query, start, backslash_escapes)
-        return None if end == -1 else end + 1
+        return None if end is None else end + 1
     if query.startswith("//", start):
         end = query.find("\n", start)
         return len(query) if end == -1 else end
@@ -105,7 +105,7 @@ def _words(code: str) -> list[tuple[str, str]]:
 
 def _clause_problem(code: str) -> str | None:
     """Why ``code`` (one reading of a query, non-code blanked) is not a single read-only query; None if it is."""
-    if ";" in code.strip().rstrip(";").strip():
+    if ";" in code.rstrip().rstrip(";"):
         return "more than one statement"
     words = _words(code)
     if not words or words[0][0] not in _READ_START:
@@ -194,7 +194,7 @@ def format_cypher(
         rows = adapter.query_read_only(query_str)
     except Exception as exc:  # noqa: BLE001 - the error goes back to the caller, with suggestions
         rows = []
-        parts += [f"**Query error:** {exc}\n", _ERROR_SUGGESTIONS]
+        parts += [f"**Query error:** {exc!s}\n", _ERROR_SUGGESTIONS]
     else:
         parts += _rows_markdown(rows)
     if include_hints:
@@ -203,7 +203,7 @@ def format_cypher(
 
 
 def _rows_markdown(rows: list[list[Any]]) -> list[str]:
-    """The result rows as a table whose columns are numbered col_0, col_1, ... (Cypher names no columns here)."""
+    """The result rows as a table with columns numbered col_0, col_1, ...: the adapter returns rows without names."""
     if not rows:
         return ["No results.\n"]
     headers = [f"col_{i}" for i in range(len(rows[0]))]
