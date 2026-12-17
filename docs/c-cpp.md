@@ -251,6 +251,21 @@ through macros the default build does not settle.
 The symbol misses are code the grammar cannot read even after the rewrites: top-level macro calls such as
 `BIT_OP(bit_band, &=)` that take the definitions after them, and a few template corners in googletest's headers.
 
+Dead code, graded against gcc's linker (`eval/linker_dead_code.py`): each repository's programs are compiled with
+each function in a section of its own and linked with `--gc-sections` from their true roots only (each `main`, lua's
+API from its installed headers, leveldb's exported symbols). A function is dead when every link holding it removed it.
+
+| Repository, programs linked | Functions graded | Linker removes | Flagged dead | Precision | Recall |
+|---|---|---|---|---|---|
+| lua 5.4.7, `lua` | 1,073 | 0 | 0 | none to judge | none to judge |
+| redis 7.2.17, `redis-server` (vendored `deps/` not graded) | 3,878 | 139 | 67 | 0.970 (65 / 67) | 0.468 (65 / 139) |
+| leveldb 1.23, `libleveldb.so` and `leveldbutil` | 497 | 6 | 3 | 0 / 3 | 0 / 6 |
+
+56 functions of 7 dead shapes planted in each repository are all flagged, and the linker removes each of them.
+redis's misses are kept alive by a caller: mostly code the grading build does not compile (redis's in-file tests under
+`#ifdef REDIS_TEST`, the jemalloc-only defrag code), since a call in any `#if` branch is a use. leveldb's 3 flags are
+inline functions in internal headers that nothing in the repository calls, which both links keep anyway.
+
 To score a build of your own: write a compile database (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, or
 `bear -- make`), index it with `scip-clang --compdb-path compile_commands.json`, build the graph, then run
 `python -m eval.oracle.cfamily_scip --index index.scip --repo <repo> --graph <graph dir> --language c` (or `cpp`).
@@ -259,3 +274,8 @@ Its report has `definitions` and `calls`; `--detail out.json` lists the missed a
 Imports: `python -m eval.oracle.clang_includes collect --compdb compile_commands.json --repo <repo> --out truth.json`
 records what clang opens for each include (clang 17 or later, Apple clang 15 or later). Then
 `python -m eval.oracle.clang_includes score --truth truth.json --graph <graph dir> --language c` (or `cpp`).
+
+Dead code: build the programs on Linux as `eval/linker_dead_code.py` describes, then
+`python -m eval.linker_dead_code score --functions <repo>-functions.jsonl --graph <graph dir> --language c` (or
+`cpp`; `--skip-dir deps` leaves a vendored folder ungraded). `python -m eval.linker_dead_code plant` plants dead code in
+a copy.
