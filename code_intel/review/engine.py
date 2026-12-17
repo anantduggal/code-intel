@@ -32,6 +32,7 @@ from code_intel.review.fix_history import check_readds_fixed_code
 from code_intel.review.latency import together
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
+from code_intel.review.rulepacks import check_framework_rules
 from code_intel.review.snapshot import (
     WORKTREE,
     Snapshot,
@@ -49,6 +50,7 @@ DEFAULT_CHECKS = (
     check_exception_flow,
     check_design_drift,  # design notes: the practice a changed function's siblings share
     check_unchecked_none,
+    check_framework_rules,
     *HISTORY_CHECKS,
     check_config_keys,  # Also reads config files and documentation in the head tree.
 )

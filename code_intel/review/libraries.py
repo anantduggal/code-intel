@@ -167,3 +167,96 @@ TRANSACTION_METHODS: Mapping[str, str] = {
     "flush": "flushes a session",
 }
 DEPRECATION_WARNINGS: frozenset[str] = frozenset({"DeprecationWarning", "PendingDeprecationWarning", "FutureWarning"})
+
+
+# -- framework rule packs: each a framework's own documented rule, checked by code_intel/review/rulepacks.py ------
+
+
+@dataclass(frozen=True)
+class RulePack:
+    """One documented rule of a framework, on only when the repository imports ``library`` and is not it.
+
+    ``key`` names the check that applies it. ``names`` maps a fully resolved dotted name the rule is about to what
+    the docs say to use instead ("" when there is nothing to swap in); ``marker`` is the name that puts code under
+    the rule (a decorator, a scope); ``methods`` are method names the rule is about.
+    """
+
+    key: str
+    library: str
+    source: str
+    names: Mapping[str, str] = field(default_factory=dict)
+    marker: str = ""
+    methods: frozenset[str] = frozenset()
+
+
+RULE_PACKS: tuple[RulePack, ...] = (
+    RulePack(
+        "workflow-determinism",
+        "temporalio",
+        "https://docs.temporal.io/develop/python/core-application#workflow-logic-requirements",
+        names={
+            "datetime.datetime.now": "workflow.now()",
+            "datetime.datetime.utcnow": "workflow.now()",
+            "datetime.datetime.today": "workflow.now()",
+            "datetime.date.today": "workflow.now()",
+            "time.time": "workflow.now()",
+            "time.time_ns": "workflow.now()",
+            "time.monotonic": "workflow.now()",
+            "time.sleep": "asyncio.sleep() (a durable timer)",
+            "random.": "workflow.random()",
+            "uuid.uuid1": "workflow.uuid4()",
+            "uuid.uuid4": "workflow.uuid4()",
+            "os.urandom": "workflow.random()",
+            "secrets.": "workflow.random()",
+        },
+        marker="temporalio.workflow.defn",
+    ),
+    RulePack(
+        "lifespan-events",
+        "fastapi",
+        "https://fastapi.tiangolo.com/advanced/events/",
+        names={"on_event": "the lifespan parameter of the app"},
+        methods=frozenset({"on_event"}),
+    ),
+    RulePack(
+        "yield-dependency-cleanup",
+        "fastapi",
+        "https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/",
+        marker="fastapi.Depends",
+    ),
+    RulePack(
+        "enqueue-in-transaction",
+        "celery",
+        "https://docs.celeryq.dev/en/stable/userguide/tasks.html#database-transactions",
+        marker="django.db.transaction.atomic",
+        methods=frozenset({"delay", "apply_async"}),
+    ),
+    RulePack(
+        "enqueue-in-transaction",
+        "rq",
+        "https://python-rq.org/docs/#enqueueing-jobs",
+        marker="django.db.transaction.atomic",
+        methods=frozenset({"enqueue", "enqueue_call", "enqueue_at", "enqueue_in"}),
+    ),
+    RulePack(
+        "pydantic-major",
+        "pydantic",
+        "https://docs.pydantic.dev/latest/migration/",
+        names={
+            "pydantic.validator": "field_validator",
+            "pydantic.root_validator": "model_validator",
+            "pydantic.field_validator": "",
+            "pydantic.model_validator": "",
+            "pydantic.ConfigDict": "",
+            "pydantic.computed_field": "",
+        },
+    ),
+    RulePack(
+        "session-scope",
+        "sqlalchemy",
+        "https://docs.sqlalchemy.org/en/20/orm/session_basics.html#opening-and-closing-a-session",
+        names={"sqlalchemy.orm.Session": ""},
+        marker="sqlalchemy.orm.sessionmaker",
+        methods=frozenset({"close"}),
+    ),
+)

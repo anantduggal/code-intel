@@ -43,6 +43,8 @@ RULES: dict[str, str] = {
     "swallowed-exception": "a new call can raise an exception that a broad handler silently consumes",
     "design-drift": "a changed function leaves out or drops a practice most of its sibling functions share (a note)",
     "unchecked-none": "a function the change newly calls can return None, and the change uses its result unchecked",
+    "framework-rule": "an added line breaks a rule a framework the repository uses documents (rule packs, on only "
+                      "for frameworks the repository imports)",
 }
 
 
