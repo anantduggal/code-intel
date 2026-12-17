@@ -137,6 +137,7 @@ def test_the_plain_control_differs_from_the_review_in_code_intel_alone(shop, mod
     assert json.loads(ours)["issues"] == []  # grounded: the made-up claim is dropped
     assert [i["what"] for i in json.loads(plain)["issues"]] == [MADE_UP["what"]]  # the control keeps what it says
     assert "graphs_s" not in json.loads(plain)["stats"].get("timings", {})  # no graph is built for the control
+    assert json.loads(ours)["stats"]["model_prompt"]["facts"] >= 1 and json.loads(plain)["stats"]["model_prompt"]["facts"] == 0
 
 
 def test_an_issue_as_a_pull_request_comment():

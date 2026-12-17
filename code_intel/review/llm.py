@@ -345,6 +345,8 @@ def issues_pass(
         diff, context, reach=reach if facts else "", instructions=issues_prompt(max_issues, facts), depends=_depends(repo, report, diff)
     )
     log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
+    # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
+    report.stats["model_prompt"] = {"chars": len(prompt), "facts": len(report.facts) if facts else 0, "draws": draws}
     claims: list[dict[str, Any]] = []
     for answer in _ask(complete, prompt, model, draws):
         claims += [c for c in parse_issues(answer) if not any(_near(c, d) for d in claims)]
