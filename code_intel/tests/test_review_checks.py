@@ -247,6 +247,31 @@ def test_new_method_lists_the_method_not_its_class(shop):
     assert [(c.name, c.change) for c in report.changed if c.path == "shop/pricing.py"] == [("size", "added")]
 
 
+def test_decorator_change_lists_the_function(git_repo):
+    # Only the decorator's argument changes; the def line and body are untouched.
+    repo = git_repo("deco")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/__init__.py", "")
+    repo.write("app/cache.py", "import functools\n\n\n@functools.lru_cache(maxsize=8)\ndef rate(x):\n    return x * 2\n")
+    repo.write("app/use.py", "from app.cache import rate\n\n\ndef total(x):\n    return rate(x) + 1\n")
+    repo.commit("deco")
+    _change(repo, "app/cache.py", "maxsize=8", "maxsize=None")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert [(c.name, c.change) for c in report.changed] == [("rate", "modified")]
+
+
+def test_class_decorator_change_lists_the_class(git_repo):
+    repo = git_repo("dc")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/__init__.py", "")
+    repo.write("app/state.py", "import dataclasses\n\n\n@dataclasses.dataclass\nclass State:\n    n: int = 0\n\n"
+               "    def reset(self):\n        self.n = 0\n")
+    repo.commit("dc")
+    _change(repo, "app/state.py", "@dataclasses.dataclass\n", "@dataclasses.dataclass(slots=True)\n")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert [(c.name, c.change) for c in report.changed] == [("State", "modified")]
+
+
 def test_blast_radius_counts_every_selected_test_not_the_five_it_lists(shop):
     # The changed symbol lists the first 5 tests to run; its count is every test the selection finds.
     tests = "".join(f"\n\ndef test_quote_{i}():\n    assert quote([{i}]) >= 0\n" for i in range(7))

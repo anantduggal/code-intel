@@ -282,8 +282,17 @@ def span(n: Node) -> tuple[int, int]:
     return a, max(a, n.end_line or a)
 
 
-def _touches(n: Node, lines: set[int]) -> bool:
+def own_span(n: Node, snap: Snapshot) -> tuple[int, int]:
+    """:func:`span` widened to the symbol's decorators: they are its lines too (a node starts at its def line)."""
     a, b = span(n)
+    k = sum(d.count("\n") + 1 for d in (n.decorators or []))
+    if k and a > k and snap.line(n.file_path, a - k).lstrip().startswith("@"):
+        return a - k, b
+    return a, b
+
+
+def _touches(n: Node, lines: set[int], snap: Snapshot) -> bool:
+    a, b = own_span(n, snap)
     return any(a <= ln <= b for ln in lines)
 
 
@@ -390,7 +399,8 @@ def build_context(base: Snapshot, head: Snapshot, diff: Diff) -> Context:
     modified: set[str] = set()
     for sid in bids & hids:
         hn, bn = hix.symbols[sid], bix.symbols[sid]
-        if _touches(hn, added_by_file.get(hn.file_path, set())) or _touches(bn, removed_by_file.get(bn.file_path, set())):
+        if (_touches(hn, added_by_file.get(hn.file_path, set()), head)
+                or _touches(bn, removed_by_file.get(bn.file_path, set()), base)):
             modified.add(sid)
     moved: dict[str, str] = {}
     for sid in removed:
@@ -444,8 +454,8 @@ def _class_level_change(ctx: Context, cls: Node) -> bool:
     for ix, snap, by_file, n in sides:
         if n is None:
             continue
-        a, b = span(n)
-        members = [span(m) for m in ix.by_file.get(n.file_path, []) if m is not n and a <= span(m)[0] and span(m)[1] <= b]
+        a, b = own_span(n, snap)
+        members = [own_span(m, snap) for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
         changed = by_file.get(n.file_path, set())
         for ln in range(a, b + 1):
             text = snap.line(n.file_path, ln).strip() if ln in changed else ""
