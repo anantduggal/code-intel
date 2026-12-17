@@ -28,7 +28,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from eval.dead.fixtures import HOME, ORACLE_PYTHON, WORK, git_env
+from eval.dead.fixtures import HOME, ORACLE_PYTHON, WORK, background, git_env
 from eval.dead.symbols import Index, inventory
 
 LANE_CLONE = Path(__file__).resolve().parents[2]
@@ -90,24 +90,23 @@ def build_code_intel(tool: str, repo: Path, db: Path, log: Path | None = None, t
     for side in (Path(str(db) + ".wal"), Path(str(db) + ".lock")):
         side.unlink(missing_ok=True)
     t0 = time.monotonic()
-    cmd = [
-        "taskpolicy",
-        "-c",
-        "background",
-        "uv",
-        "run",
-        "-q",
-        "--project",
-        str(checkout),
-        "--python",
-        "3.12",
-        "code-intel",
-        "build",
-        "--repo",
-        str(repo),
-        "--db",
-        str(db),
-    ]
+    cmd = background(
+        [
+            "uv",
+            "run",
+            "-q",
+            "--project",
+            str(checkout),
+            "--python",
+            "3.12",
+            "code-intel",
+            "build",
+            "--repo",
+            str(repo),
+            "--db",
+            str(db),
+        ]
+    )
     proc = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, env=tool_env(), timeout=timeout)
     if log is not None:
         log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr)

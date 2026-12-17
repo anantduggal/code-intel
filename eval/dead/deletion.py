@@ -46,7 +46,7 @@ from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from eval.dead.fixtures import FIXTURES, WORK, Fixture, git_env
+from eval.dead.fixtures import FIXTURES, WORK, Fixture, background, git_env
 from eval.dead.symbols import Index, Symbol, inventory
 
 IMPORT_ALL = Path(__file__).resolve().parent / "_import_all.py"
@@ -558,7 +558,7 @@ class Workspace:
         subprocess.run(["git", "checkout", "--", "."], cwd=self.root, env=git_env(), check=True)
 
     def import_failures(self, modules: list[str] | None = None) -> dict[str, str]:
-        cmd = ["taskpolicy", "-c", "background", str(self.fx.python), str(IMPORT_ALL), str(self.root), *self.fx.packages]
+        cmd = background([str(self.fx.python), str(IMPORT_ALL), str(self.root), *self.fx.packages])
         if self.fx.runner == "django":
             cmd.append("--django")
         if modules is not None:
@@ -633,9 +633,7 @@ class Workspace:
         else:
             cmd = [str(self.fx.python), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", "-x" if False else "--maxfail=50", *targets]
             fail_re = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
-        proc = subprocess.run(
-            ["taskpolicy", "-c", "background", *cmd], cwd=self.root, capture_output=True, text=True, env=self.env, timeout=1800
-        )
+        proc = subprocess.run(background(cmd), cwd=self.root, capture_output=True, text=True, env=self.env, timeout=1800)
         out = proc.stdout + "\n" + proc.stderr
         fails = {" ".join(m) if isinstance(m, tuple) else m for m in fail_re.findall(out)}
         if proc.returncode not in (0, 1) and not fails:

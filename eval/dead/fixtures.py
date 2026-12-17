@@ -13,6 +13,7 @@ Layout (override the root with DEAD_EVAL_HOME):
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -105,6 +106,14 @@ def git_env() -> dict[str, str]:
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
+
+
+def background(cmd: list[str]) -> list[str]:
+    """*cmd* at background priority, so a long oracle run yields to interactive work: ``taskpolicy -c background`` on
+    macOS, ``nice -n 10`` elsewhere (the Linux worker has no taskpolicy)."""
+    if shutil.which("taskpolicy"):
+        return ["taskpolicy", "-c", "background", *cmd]
+    return ["nice", "-n", "10", *cmd]
 
 
 ORACLE_PYTHON = HOME / "venvs" / "oracle" / "bin" / "python"
