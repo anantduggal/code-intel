@@ -63,7 +63,7 @@ _CONTEXT_ORDER = {"site": 0, "definition": 1, "caller": 3}  # a generator's own 
 Generator = Callable[[Report], list[dict[str, Any]]]
 #: the generators :func:`build` runs when its caller names none, as ``module:function``: each loaded on first use, so a
 #: code-intel without that module still builds the checks' flags
-DEFAULT_GENERATORS = ("code_intel.review.skills.flags:flags",)
+DEFAULT_GENERATORS = ("code_intel.review.skills.flags:flags", "code_intel.review.text_links:flags")
 
 
 def default_generators() -> list[Generator]:
