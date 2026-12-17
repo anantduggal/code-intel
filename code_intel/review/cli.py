@@ -104,10 +104,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     if run_tests and report.context is not None:
-        from code_intel.qa.test_runs import check_test_regressions
-
-        found = check_test_regressions(report, repo_path, python=test_python or sys.executable)
-        report.findings = _merge(report.findings + found)
+        _run_tests(repo_path, report, test_python)
     reach = _reach(report, reach_tokens) if with_reach or not no_model else None
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
@@ -134,6 +131,17 @@ def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Cal
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
+
+
+def _run_tests(repo: Path, report: Report, python: str | None) -> None:
+    """The selected tests at base and head: a new failure is a finding, and its fact carries the proof."""
+    from code_intel.qa.test_runs import run_selected_tests
+    from code_intel.review.facts import merge
+
+    runs = run_selected_tests(report, repo, python=python or sys.executable)
+    report.findings = _merge(report.findings + runs.findings)
+    report.facts = merge(report.facts, runs.facts)
+    report.notes += runs.notes
 
 
 def _describe(repo: Path, report: Report, description: str) -> None:

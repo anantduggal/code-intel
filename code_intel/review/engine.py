@@ -20,6 +20,7 @@ from code_intel.review.checks import (
     run_checks,
 )
 from code_intel.review.coverage import coverage, empty_range
+from code_intel.review.facts import changed_symbol_facts
 from code_intel.review.fields import check_field_contracts
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
@@ -152,6 +153,7 @@ def review_snapshots(
     selected = _tests_to_run(ctx, report.changed)
     report.tests_to_run = selected[:40]
     report.units = units(ctx, report)
+    report.facts = changed_symbol_facts(ctx, report.changed, report.findings)
     timings["checks_s"] = round(time.perf_counter() - t, 3)
     report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
     problems, notes = coverage(diff, bsnap, hsnap)

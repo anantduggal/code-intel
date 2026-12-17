@@ -5,8 +5,9 @@ is grounded first: one that names a file, line, symbol or caller the graph does 
 counted, never shown). Then the EVIDENCE decides the severity, never the model's own score (a competitor found a
 model-scored severity "nearly random", and one false blocker costs more trust than ten misses):
 
-- blocker: code-intel PROVED it. A graph rule in ``PROVEN_RULES`` fired: a rule joins only with a measured precision
-  of 0.9 or more on DEV, over 20 or more findings.
+- blocker: code-intel PROVED it. The claim cites a proved fact (:mod:`code_intel.review.facts`: a test that passes
+  at the base and fails at the head, a call that no longer binds), or a graph rule in ``PROVEN_RULES`` fired (a rule
+  joins only with a measured precision of 0.9 or more on DEV, over 20 or more findings).
 - major: a graph error from a rule not yet measured, or a model claim that cites a code-intel fact (a caller or callee
   to depth 2, or a test that reaches the change).
 - minor: any other claim that survives grounding.
@@ -55,6 +56,7 @@ class Cite:
     line: int | None = None
     symbol: str = ""
     fact: str = ""
+    proof: bool = False  # the fact is proved (a test run, a call that no longer binds): what makes an issue a blocker
 
 
 @dataclass
@@ -184,11 +186,17 @@ class Facts:
         self.changed_names = {_short(qual_of(i)) for i in changed | ctx.removed_ids}
         self.near = {_short(qual_of(r.sid)): r for r in walk(ctx.hix, changed, DEPTH, DEPTH)}
         self.tests = list(report.tests_to_run) + [t for c in report.changed for t in c.tests]
+        self.by_id = {f.id: f for f in report.facts}
+        self.by_place = {(f.path, f.line): f for f in report.facts if f.line}
 
     def cite(self, e: dict[str, Any]) -> Cite:
         kind, symbol = str(e.get("kind", "diff")), _short(str(e.get("symbol", "")))
         line = e.get("line") if isinstance(e.get("line"), int) else None
         c = Cite(kind, str(e.get("text", ""))[:300], str(e.get("path", "")), line, symbol)
+        known = self.by_id.get(str(e.get("fact", "")).strip("[]")) or self.by_place.get((c.path, line))
+        if known is not None:  # a fact code-intel listed: its words, and its proof
+            c.fact, c.proof = f"[{known.id}] {known.fact}", known.proof
+            return c
         reached = self.near.get(symbol)
         if kind in ("caller", "callee") and reached is not None and reached.direction == kind:
             c.fact = f"{kind} of `{_short(qual_of(reached.via))}`, {reached.hop} hop{'s' * (reached.hop > 1)}"
@@ -201,6 +209,8 @@ class Facts:
         named = {issue.symbol and _short(issue.symbol)} | {c.symbol for c in issue.evidence}
         if not any(p in place for p in _ABOUT_CHANGE) and not named & self.changed_names:
             issue.severity, issue.why = "pre-existing", "away from the change, and names no changed symbol"
+        elif proved := [c.fact for c in issue.evidence if c.proof]:
+            issue.severity, issue.why = "blocker", "proved by code-intel: " + "; ".join(proved[:2])
         elif cited := [c.fact for c in issue.evidence if c.fact]:
             issue.severity, issue.why = "major", "cites code-intel: " + "; ".join(cited[:3])
         else:

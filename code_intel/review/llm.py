@@ -283,7 +283,8 @@ Answer with one JSON object and nothing else:
 {{"issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
 "symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
 "evidence": [{{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", \
-"text": "<the line of code or test that shows it>"}}], "fix": "<one sentence>"}}]}}
+"text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}}], \
+"fix": "<one sentence>"}}]}}
 Copy evidence from {source}, with their paths and lines. Report at most {n} issues, the most likely real first. \
 If nothing is wrong, answer {{"issues": []}}."""
 
@@ -363,7 +364,7 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
     from code_intel.review.reach import DEPENDENTS, DEPENDENTS_NOTE, dependents
 
     if report.context is not None:
-        rows = dependents(report.context, {c.name: c.tests for c in report.changed})
+        rows = dependents(report)
         return f"{DEPENDENTS_NOTE}\n{rows}" if rows else ""
     names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
     rows = [row for name in names for row in _grep(repo, report.head_sha, name)][:DEPENDENTS]
