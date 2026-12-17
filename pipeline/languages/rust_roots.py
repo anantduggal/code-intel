@@ -198,9 +198,10 @@ class _PublicReach:
             resolver = self.st.resolver
             assert resolver is not None
             scope = resolver.resolve(module, tuple(prefix), ns="type")
-            if not scope or not isinstance(scope[1], Module):
+            owner = scope[1] if scope else None
+            if not isinstance(owner, Module):
                 return
-            module = scope[1]
+            module = owner
         # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
         for use in module.uses:
             target = use.target
