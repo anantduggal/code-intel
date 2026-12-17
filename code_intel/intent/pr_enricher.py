@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 from code_intel.intent.models import IntentRecord
@@ -222,49 +223,26 @@ def _build_pr_description_record(
 ) -> IntentRecord | None:
     """Build an IntentRecord for a PR description.
 
-    Returns None if the PR has no meaningful body.
+    Returns None if the PR has neither a title nor a body.
     """
     title = str(pr.get("title", ""))
     body = str(pr.get("body", ""))
-    merged_at = str(pr.get("mergedAt", ""))
-
-    author_data = pr.get("author", {})
-    author = ""
-    if isinstance(author_data, dict):
-        author = str(author_data.get("login", ""))
-
-    file_paths: list[str] = []
-    files_data = pr.get("files", [])
-    if isinstance(files_data, list):
-        for f in files_data:
-            if isinstance(f, dict):
-                path = f.get("path", "") or f.get("filename", "")
-                if path:
-                    file_paths.append(str(path))
-
     if not body.strip() and not title.strip():
         return None
 
-    # Build content for embedding: title + body
-    content_parts = [title]
-    if body:
-        content_parts.append(body)
-    content = "\n\n".join(content_parts)
-    if len(content) > _MAX_CONTENT_CHARS:
-        content = content[:_MAX_CONTENT_CHARS]
-
+    content = "\n\n".join([title, body] if body else [title])  # embedded: title + body
     return IntentRecord(
         _id=f"pr_desc:{pr_number}",
-        content=content,
+        content=content[:_MAX_CONTENT_CHARS],
         source_type="pr_description",
         commit_sha=sha,
         pr_number=pr_number,
-        author=author,
-        date=merged_at,
-        file_paths=file_paths,
+        author=_login(pr),
+        date=str(pr.get("mergedAt", "")),
+        file_paths=_file_paths(pr.get("files", [])),
         symbol_ids=[],
         annotation_type="",
-        raw_text=body[:2048] if body else title[:2048],
+        raw_text=(body or title)[:2048],
     )
 
 
@@ -273,76 +251,52 @@ def _build_pr_review_records(
     pr_number: int,
     sha: str,
 ) -> list[IntentRecord]:
-    """Build IntentRecords for non-trivial PR review comments.
+    """Build IntentRecords for non-trivial PR review comments: issue-level comments first, then review submissions.
 
-    Combines comments and reviews into a single list, filtering trivial ones.
+    Records are numbered across both, in order.
     """
     merged_at = str(pr.get("mergedAt", ""))
-    records: list[IntentRecord] = []
-    index = 0
+    return [
+        IntentRecord(
+            _id=f"pr_review:{pr_number}:{index}",
+            content=body[:_MAX_CONTENT_CHARS],
+            source_type="pr_review",
+            commit_sha=sha,
+            pr_number=pr_number,
+            author=author,
+            date=merged_at,
+            file_paths=[],
+            symbol_ids=[],
+            annotation_type="",
+            raw_text=body[:2048],
+        )
+        for index, (body, author) in enumerate(_review_texts(pr))
+    ]
 
-    # Process comments (issue-level comments on the PR)
-    comments = pr.get("comments", [])
-    if isinstance(comments, list):
-        for comment in comments:
-            if not isinstance(comment, dict):
+
+def _review_texts(pr: dict[str, object]) -> Iterator[tuple[str, str]]:
+    """Each non-trivial comment, then review, body of the PR with its author's login."""
+    for kind in ("comments", "reviews"):
+        items = pr.get(kind, [])
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
                 continue
-            body = str(comment.get("body", ""))
-            if not body.strip() or _is_trivial_pr_comment(body):
-                continue
+            body = str(item.get("body", ""))
+            if not _is_trivial_pr_comment(body):  # an empty body is trivial too: it is under 20 characters
+                yield body, _login(item)
 
-            author_data = comment.get("author", {})
-            author = ""
-            if isinstance(author_data, dict):
-                author = str(author_data.get("login", ""))
 
-            records.append(
-                IntentRecord(
-                    _id=f"pr_review:{pr_number}:{index}",
-                    content=body[:_MAX_CONTENT_CHARS],
-                    source_type="pr_review",
-                    commit_sha=sha,
-                    pr_number=pr_number,
-                    author=author,
-                    date=merged_at,
-                    file_paths=[],
-                    symbol_ids=[],
-                    annotation_type="",
-                    raw_text=body[:2048],
-                )
-            )
-            index += 1
+def _login(item: dict[str, object]) -> str:
+    """The login of a PR's or comment's author, or "" when ``gh`` gave none."""
+    author = item.get("author", {})
+    return str(author.get("login", "")) if isinstance(author, dict) else ""
 
-    # Process reviews (code review submissions with body text)
-    reviews = pr.get("reviews", [])
-    if isinstance(reviews, list):
-        for review in reviews:
-            if not isinstance(review, dict):
-                continue
-            body = str(review.get("body", ""))
-            if not body.strip() or _is_trivial_pr_comment(body):
-                continue
 
-            author_data = review.get("author", {})
-            author = ""
-            if isinstance(author_data, dict):
-                author = str(author_data.get("login", ""))
-
-            records.append(
-                IntentRecord(
-                    _id=f"pr_review:{pr_number}:{index}",
-                    content=body[:_MAX_CONTENT_CHARS],
-                    source_type="pr_review",
-                    commit_sha=sha,
-                    pr_number=pr_number,
-                    author=author,
-                    date=merged_at,
-                    file_paths=[],
-                    symbol_ids=[],
-                    annotation_type="",
-                    raw_text=body[:2048],
-                )
-            )
-            index += 1
-
-    return records
+def _file_paths(files: object) -> list[str]:
+    """The paths in ``gh pr view --json files`` output: each entry's ``path``, else its ``filename``."""
+    if not isinstance(files, list):
+        return []
+    paths = (entry.get("path", "") or entry.get("filename", "") for entry in files if isinstance(entry, dict))
+    return [str(path) for path in paths if path]
