@@ -27,8 +27,8 @@ from eval.dead.symbols import Index, inventory
 from eval.dead.tools import ALL_TOOLS, CODE_INTEL_TOOLS, graded, run_tool
 
 SAMPLE = 50
-BASELINE_TOOLS = ("ci-base", "ci-main", "ci-proto8", "vulture-60", "vulture-100")
-TABLE_ORDER = ("ci-base", "ci-main", "ci-proto8", "ci-now", "ci-lane", "vulture-60", "vulture-100")
+BASELINE_TOOLS = ("code-intel-base", "code-intel-main", "code-intel-proto8", "vulture-60", "vulture-100")
+TABLE_ORDER = ("code-intel-base", "code-intel-main", "code-intel-proto8", "code-intel-now", "code-intel", "vulture-60", "vulture-100")
 MCP_KINDS = frozenset({"function", "method", "class"})  # the dead_code tool's query (code_intel/mcp/tools/dead_code.py:37)
 
 
@@ -105,7 +105,7 @@ def grade_repo(repo: str, tools: tuple[str, ...] = BASELINE_TOOLS, run_tests: bo
 
 def _mcp_kinds(tool: str) -> frozenset[str]:
     # the branch under test lists constants too (main's query left them out: code_intel/mcp/tools/dead_code.py:37 at 81a8c9a)
-    return MCP_KINDS | {"constant"} if tool == "ci-lane" else MCP_KINDS
+    return MCP_KINDS | {"constant"} if tool == "code-intel" else MCP_KINDS
 
 
 def _pool(repo: str) -> list[str]:

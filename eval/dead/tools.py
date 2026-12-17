@@ -1,16 +1,18 @@
 """Run each dead-code tool under test on a checkout and normalise its verdicts onto the symbol inventory.
 
 Tools:
-    ci-main     code-intel at main 81a8c9a  (frozen copy at $DEAD_EVAL_HOME/tools/main)
-    ci-base     code-intel at base d5d1d2c  ($DEAD_EVAL_HOME/tools/base)
-    ci-proto8   main 81a8c9a + the call-graph resolver prototypes (protos 1-8 + value references;
-                work/arms/proto8-fullstack.diff): "the call graph after the resolver work lands", which separates how
-                much of dead-code quality is call-graph recall and how much is classification
-    ci-now      code-intel at the current main ($DEAD_EVAL_HOME/tools/main-now, a worktree moved to origin/main):
-                "main before this change" when main has moved since 81a8c9a; cached by its commit
-    ci-lane     code-intel in this working tree (the change under test)
+    code-intel          code-intel in this working tree (the change under test)
+    code-intel-main     code-intel at main 81a8c9a  (frozen copy at $DEAD_EVAL_HOME/tools/main)
+    code-intel-base     code-intel at base d5d1d2c  ($DEAD_EVAL_HOME/tools/base)
+    code-intel-proto8   main 81a8c9a + the call-graph resolver prototypes (protos 1-8 + value references;
+                        work/arms/proto8-fullstack.diff): "the call graph after the resolver work lands", which
+                        separates how much of dead-code quality is call-graph recall and how much is classification
+    code-intel-now      code-intel at the current main ($DEAD_EVAL_HOME/tools/main-now, a worktree moved to
+                        origin/main): "main before this change" when main has moved since 81a8c9a; cached by its commit
     vulture-60 / vulture-100   vulture 2.x at --min-confidence 60 / 100
-    skylos      Skylos at the release the groundtruth harness pins and installs (groundtruth.SKYLOS_VERSION)
+    skylos              Skylos at the release the groundtruth harness pins and installs (groundtruth.SKYLOS_VERSION)
+
+The code-intel arms were named ci-lane, ci-main, ci-base, ci-proto8 and ci-now before 2026-12-16.
 
 Every tool's output becomes ``Flag`` rows keyed by the stdlib-ast inventory (symbols.py), so the oracles compare
 like with like. code-intel tiers: ``confirmed`` (dead_status "dead") and ``possibly`` ("suspected"); vulture and Skylos
@@ -32,13 +34,13 @@ from pathlib import Path
 from eval.dead.fixtures import HOME, ORACLE_PYTHON, WORK, background, git_env
 from eval.dead.symbols import Index, Symbol, inventory
 
-LANE_CLONE = Path(__file__).resolve().parents[2]
+WORKING_TREE = Path(__file__).resolve().parents[2]
 CODE_INTEL_TOOLS = {
-    "ci-main": HOME / "tools" / "main",
-    "ci-base": HOME / "tools" / "base",
-    "ci-proto8": HOME / "tools" / "proto8",
-    "ci-now": HOME / "tools" / "main-now",
-    "ci-lane": LANE_CLONE,
+    "code-intel-main": HOME / "tools" / "main",
+    "code-intel-base": HOME / "tools" / "base",
+    "code-intel-proto8": HOME / "tools" / "proto8",
+    "code-intel-now": HOME / "tools" / "main-now",
+    "code-intel": WORKING_TREE,
 }
 VULTURE_TOOLS = {"vulture-60": 60, "vulture-100": 100}
 SKYLOS_TOOLS = ("skylos",)
@@ -283,11 +285,11 @@ def skylos_flags(rows: list[dict], index: Index) -> list[Flag]:
 # ---------------------------------------------------------------- one call for every tool
 
 
-def lane_digest() -> str:
+def tree_digest() -> str:
     """Short digest of this working tree's code as it stands, tracked or not: git's tree hash of pipeline/,
     code_intel/ and search/, built in a scratch index. It is content-addressed, so committing the same code keeps it.
 
-    ci-lane builds from the working tree, so its cached flags are only valid for the code that produced them; the
+    code-intel builds from the working tree, so its cached flags are only valid for the code that produced them; the
     other arms are frozen checkouts and need no digest.
     """
     code = ["pipeline", "code_intel", "search"]
@@ -295,7 +297,7 @@ def lane_digest() -> str:
         env = git_env() | {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
 
         def git(*args: str) -> str:
-            return subprocess.run(["git", *args], cwd=LANE_CLONE, capture_output=True, text=True, env=env, check=True).stdout.strip()
+            return subprocess.run(["git", *args], cwd=WORKING_TREE, capture_output=True, text=True, env=env, check=True).stdout.strip()
 
         git("read-tree", "HEAD")
         git("add", "-A", "--", *code)
@@ -306,9 +308,9 @@ def lane_digest() -> str:
 def run_tool(tool: str, repo: Path, tag: str, index: Index | None = None, cache: bool = True) -> list[Flag]:
     """Flags of *tool* on checkout *repo*. ``tag`` names the run's cache entry under work/flags/."""
     index = index or Index(inventory(repo))
-    if tool == "ci-lane":
-        tag = f"{tag}.{lane_digest()}"
-    elif tool == "ci-now":  # the checkout moves with main: its flags are valid only for the commit that made them
+    if tool == "code-intel":
+        tag = f"{tag}.{tree_digest()}"
+    elif tool == "code-intel-now":  # the checkout moves with main: its flags are valid only for the commit that made them
         head = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"], cwd=CODE_INTEL_TOOLS[tool], capture_output=True, text=True, env=git_env()
         )

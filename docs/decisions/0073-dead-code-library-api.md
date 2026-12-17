@@ -54,7 +54,7 @@ scripts make it an application, which is what Django's git-history oracle needs)
 - Tests: `code_intel/tests/test_dead_code_public_api.py`. A subproject library, a subproject that declares scripts,
   packaging under `examples/`, and launched modules (a shell path, `-m` in a Makefile, a one-part path in another
   directory). The subproject and launcher tests fail without their rule.
-- DEV, definitions (labels as published; devbox runs). Before this change: P 0.71 (22/31), R 0.96, F1 0.815.
+- DEV, definitions (labels as published). Before this change: P 0.71 (22/31), R 0.96, F1 0.815.
   - With rule 1 alone: P 0.79 (19/24), R 0.83, F1 0.809. The COCO false positives go; three reward functions of the
     launched script are lost.
   - With rules 1 to 3: P 0.82 (23/28), R 1.00, F1 0.902. This includes ADR 0071's rule 6, which adds one true

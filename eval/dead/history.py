@@ -621,7 +621,7 @@ def curate(repos: list[str], per_repo_cap: int = 14) -> list[dict]:
 
 # ---------------------------------------------------------------- evaluate
 
-EVAL_TOOLS = ("vulture-60", "vulture-100", "ci-main", "ci-base", "ci-proto8")
+EVAL_TOOLS = ("vulture-60", "vulture-100", "code-intel-main", "code-intel-base", "code-intel-proto8")
 
 
 def rescrub_cases() -> int:
@@ -741,7 +741,7 @@ def _score_row(c: dict, status: dict[str, str], verdicts: dict[str, dict[str, st
     }
 
 
-def report(tools: tuple[str, ...] = (*EVAL_TOOLS, "ci-now", "ci-lane")) -> str:
+def report(tools: tuple[str, ...] = (*EVAL_TOOLS, "code-intel-now", "code-intel")) -> str:
     merged: dict[tuple[str, str, str], dict] = {}
     for scored_file in sorted(RESULTS.glob("history-cases-scored*.jsonl")):
         for line in scored_file.read_text().splitlines():

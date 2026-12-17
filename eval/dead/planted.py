@@ -20,7 +20,7 @@ imports (or failed at baseline too), and afterwards the name occurs nowhere outs
 plants break its import is restored and its plants dropped (reported).
 
 Usage (from the code-intel clone; GIT_CONFIG_GLOBAL=/dev/null):
-    PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.planted run --repo click [--tools ci-main vulture-60 ...]
+    PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.planted run --repo click [--tools code-intel-main vulture-60 ...]
     PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.planted report
 """
 
@@ -44,7 +44,7 @@ from eval.dead.fixtures import FIXTURES, WORK, Fixture, git_env
 from eval.dead.symbols import Index, inventory, tracked_py_files
 
 SEED = 20261216
-DEFAULT_TOOLS = ("vulture-60", "vulture-100", "ci-main", "ci-base", "ci-proto8")
+DEFAULT_TOOLS = ("vulture-60", "vulture-100", "code-intel-main", "code-intel-base", "code-intel-proto8")
 DEAD_SHAPES = (
     "private_helper",
     "public_function",
@@ -1050,7 +1050,7 @@ def rescore(repo: str, rerun: tuple[str, ...] = ("vulture-60", "vulture-100")) -
     tag = f"{repo}-planted@{fx.sha}"
     res_file = RESULTS / f"planted-{repo}.json"
     # every default tool whose flags are cached for this copy: a run stopped part-way (Django under load) or a
-    # later `run --tools ci-base ci-proto8` adds tools without losing the ones already scored
+    # later `run --tools code-intel-base code-intel-proto8` adds tools without losing the ones already scored
     tools_now = [t for t in DEFAULT_TOOLS if (WORK / "flags" / f"{tag}.{t}.json").exists()]
     if res_file.exists():
         result = json.loads(res_file.read_text())
