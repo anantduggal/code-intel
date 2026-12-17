@@ -34,7 +34,7 @@ _LAUNCHERS = frozenset({"torchrun", "deepspeed"})
 _COMMENT = re.compile(r"(?:^|\s)#.*$", re.MULTILINE)
 _SEGMENT = re.compile(r"&&|\|\||[;|`]|\$\(")
 _TOKEN = re.compile(r"[^\s\"',\[\]()]+")
-_OPTION_VALUE = re.compile(r"[\w.:,+@-]+")  # ``8``, ``localhost:29500``, ``bf16``: no ``/``, no ``$``
+_OPTION_VALUE = re.compile(r"[\w.:,+@${}-]+")  # ``8``, ``localhost:29500``, ``${NUM_GPUS}``: no ``/``
 
 
 def launched_modules(repo_path: Path, py_files: Iterable[str]) -> set[str]:
@@ -99,14 +99,15 @@ def _python_script(args: list[str]) -> str | None:
 
 def _launcher_script(args: list[str]) -> str | None:
     """``torchrun [options] x.py``: the first argument that is neither an option nor a plain option value (``8`` in
-    ``--nproc_per_node 8``), if it is a script. Arguments after it are the script's own (``--data x.py``), and
-    ``-m`` / ``--module`` / ``--no_python`` run no script file."""
+    ``--nproc_per_node 8``; ``${NUM_GPUS}`` in ``--nproc_per_node="${NUM_GPUS}"``, which quoting splits off), if it
+    is a script. Arguments after it are the script's own (``--data x.py``), and ``-m`` / ``--module`` /
+    ``--no_python`` run no script file."""
     after_option = False
     for arg in args:
         if arg in ("--module", "--no_python") or (arg.startswith("-m") and not arg.startswith("--")):
             return None
         if arg.startswith("-"):
-            after_option = "=" not in arg
+            after_option = "=" not in arg or arg.endswith("=")
             continue
         if arg.endswith(".py"):
             return arg

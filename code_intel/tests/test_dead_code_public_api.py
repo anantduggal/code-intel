@@ -164,7 +164,9 @@ def test_a_module_the_repository_launches_is_a_program_not_api(tmp_path: Path) -
         "src/vision/src/vision/train.py": TRAIN,
         "src/vision/src/vision/evaluate.py": TRAIN,
         "src/vision/src/vision/serve.py": TRAIN,
-        "src/vision/run_scripts/train.sh": "cd src/vision\ntorchrun --nproc_per_node=8 \\\n  src/vision/train.py --lr 1e-5\n",
+        "src/vision/run_scripts/train.sh": (
+            'cd src/vision\nFORCE_TORCHRUN=1 torchrun --nproc_per_node="${NUM_GPUS}" --nnodes=1 \\\n  src/vision/train.py --lr 1e-5\n'
+        ),
         # -m runs a library module that has a __main__ block: still API
         "Makefile": "eval:\n\tcd src/vision && python -m vision.evaluate\n",
         "Dockerfile": 'CMD ["python", "-u", "src/vision/src/vision/serve.py"]\n',
