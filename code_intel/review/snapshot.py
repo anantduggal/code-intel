@@ -11,16 +11,17 @@ Built snapshots are cached by tree id under ``<cache_dir>/<tree>.pickle``: the b
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
-import multiprocessing
+import os
 import pickle
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -216,24 +217,37 @@ class SnapshotBuilder:
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
 
-        Two commits build at once, in two worker processes: the builds are independent and CPU-bound, so a large
-        repository's review waits about one build instead of two, for the graphs :meth:`at` builds. A working tree,
-        one commit twice, or a machine that cannot start worker processes (no POSIX semaphores, as in some sandboxes)
-        builds here, in turn."""
+        Two commits build at once, each in its own ``python -m code_intel.review.side`` process: the builds are
+        independent and CPU-bound, so a large repository's review waits about one build instead of two, for the
+        graphs :meth:`at` builds. A working tree, or one commit twice, builds here, in turn. A side that fails raises
+        with its process's reason."""
         shas = [ref if ref == WORKTREE else resolve_ref(self.repo, ref) for ref in (base, head)]
-        try:
-            pool = None if WORKTREE in shas or shas[0] == shas[1] else ProcessPoolExecutor(2, multiprocessing.get_context("spawn"))
-        except (OSError, NotImplementedError):
-            pool = None
-        if pool is None:
+        if WORKTREE in shas or shas[0] == shas[1]:
             return self._in_turn(base, head)
-        with pool:
-            jobs = [pool.submit(commit_side, self.repo, sha, self._scratch / sha, self.cache_dir, self._version)
-                    for sha in shas]
-            (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (job.result() for job in jobs)
+        procs = [self._start_side(sha) for sha in shas]
+        (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (self._finish_side(*p) for p in procs)
         return (Snapshot(base, shas[0], self._scratch / shas[0], bgraph, bfiles, repo=self.repo),
                 Snapshot(head, shas[1], self._scratch / shas[1], hgraph, hfiles, repo=self.repo),
                 {"base_graph_s": bsecs, "head_graph_s": hsecs, "graphs_at_once": 1})
+
+    def _start_side(self, sha: str) -> tuple[str, subprocess.Popen[bytes], Path]:
+        work = self._scratch / f"side-{sha}"
+        work.mkdir(parents=True, exist_ok=True)
+        args = {"repo": str(self.repo), "sha": sha, "root": str(self._scratch / sha),
+                "cache_dir": str(self.cache_dir) if self.cache_dir else "", "version": self._version}
+        (work / "args.json").write_text(json.dumps(args))
+        here = str(Path(__file__).resolve().parents[2])  # this code-intel, first on the worker's path
+        env = os.environ | {"PYTHONPATH": os.pathsep.join(filter(None, [here, os.environ.get("PYTHONPATH", "")]))}
+        argv = [sys.executable, "-m", "code_intel.review.side", str(work / "args.json"), str(work / "side.pickle")]
+        return sha, subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE), work
+
+    def _finish_side(self, sha: str, proc: subprocess.Popen[bytes], work: Path) -> tuple[KnowledgeGraph, list[str], float]:
+        _, err = proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(f"building the graph of {sha[:12]} failed (rc {proc.returncode}): "
+                               f"{err.decode(errors='replace').strip()[-400:]}")
+        with open(work / "side.pickle", "rb") as f:
+            return pickle.load(f)
 
     def _in_turn(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         sides: list[Snapshot] = []

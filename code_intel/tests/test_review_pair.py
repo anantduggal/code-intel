@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from code_intel.review import snapshot
 from code_intel.review.engine import review
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder
 
@@ -54,14 +62,24 @@ def test_the_working_tree_side_builds_here_in_turn(git_repo):
     assert secs["graphs_at_once"] == 0
 
 
-def test_without_worker_processes_the_pair_builds_in_turn(git_repo, monkeypatch):
-    from code_intel.review import snapshot
-
-    def no_semaphores(*_a, **_k):
-        raise PermissionError(1, "Operation not permitted")  # what a sandbox without POSIX semaphores raises
-
-    monkeypatch.setattr(snapshot, "ProcessPoolExecutor", no_semaphores)
+def test_a_side_that_fails_raises_with_its_reason(git_repo, monkeypatch, tmp_path):
     repo, base, head = _shop(git_repo)
-    with SnapshotBuilder(repo.path) as sb:
-        bsnap, hsnap, secs = sb.pair(base, head)
-    assert (bsnap.sha, hsnap.sha, secs["graphs_at_once"]) == (base, head, 0)
+    broken = tmp_path / "python"
+    broken.write_text("#!/bin/sh\necho 'out of memory' >&2\nexit 1\n")
+    broken.chmod(0o755)
+    monkeypatch.setattr(snapshot.sys, "executable", str(broken))  # each side's process fails as an OOM kill would
+    with SnapshotBuilder(repo.path) as sb, pytest.raises(RuntimeError, match=r"failed \(rc 1\): out of memory"):
+        sb.pair(base, head)
+
+
+def test_a_caller_reading_its_code_from_stdin_still_builds_at_once(git_repo, tmp_path):
+    """multiprocessing's spawn re-runs the caller's main script; one read from stdin made every worker die at start."""
+    repo, base, head = _shop(git_repo)
+    code = (
+        f"from pathlib import Path\nfrom code_intel.review.snapshot import SnapshotBuilder\n"
+        f"with SnapshotBuilder(Path({str(repo.path)!r})) as sb:\n"
+        f"    print(sb.pair({base!r}, {head!r})[2]['graphs_at_once'])\n"
+    )
+    env = os.environ | {"PYTHONPATH": str(Path(snapshot.__file__).resolve().parents[2])}
+    done = subprocess.run([sys.executable, "-"], input=code, capture_output=True, text=True, env=env, check=False)
+    assert (done.returncode, done.stdout.strip()) == (0, "1"), done.stderr[-500:]
