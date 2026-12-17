@@ -260,23 +260,24 @@ def codex_review_argv(model: str, answer: str) -> list[str]:
     return [*argv, "-o", answer, "-"]
 
 
-def pick_codex(tree: Path) -> tuple[str, Complete]:
+def pick_codex(tree: Path, *, note: bool = True) -> tuple[str, Complete]:
     """``(backend name, complete)`` for ``codex``, reading *tree* (the change's head: :func:`export_tree`)."""
     if shutil.which("codex") is None:
         raise NoBackend("the codex backend needs the codex CLI on PATH")
-    return "codex", codex_review_complete(tree)
+    return "codex", codex_review_complete(tree, note=note)
 
 
-def codex_review_complete(tree: Path) -> Complete:
-    """``complete`` for ``--backend codex``: the review's prompt, plus :data:`CODEX_NOTE`, to ``codex exec`` working in
-    *tree* with :func:`codex_review_argv`. The answer file is written outside *tree*, so the model never sees it."""
+def codex_review_complete(tree: Path, *, note: bool = True) -> Complete:
+    """``complete`` for ``--backend codex``: the review's prompt, plus :data:`CODEX_NOTE` (*note*; a prompt of the
+    user's own goes as it is), to ``codex exec`` working in *tree* with :func:`codex_review_argv`. The answer file is
+    written outside *tree*, so the model never sees it."""
 
     def complete(prompt: str, model: str) -> str:
         with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out:
             answer = os.path.join(out, "answer.txt")
             proc = subprocess.run(
                 codex_review_argv(model, answer),
-                input=prompt + CODEX_NOTE,
+                input=prompt + (CODEX_NOTE if note else ""),
                 cwd=tree,
                 capture_output=True,
                 text=True,
@@ -284,6 +285,8 @@ def codex_review_complete(tree: Path) -> Complete:
                 check=False,
             )
             text = open(answer).read() if os.path.exists(answer) else ""
+        if not text and proc.returncode == 0:
+            text = proc.stdout.strip()  # a sandbox that hides the answer file's folder: the final message is on stdout
         if not text:
             raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
         return text

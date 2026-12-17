@@ -54,6 +54,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--model", "review_model", default=None,
               help="Model for the review [default: claude-opus-5-5; with --backend codex, the codex model]")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
+@click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              help="Ask the model with this prompt instead of the review's own: its {diff}, {evidence}, {base}, {head} "
+                   "and {description} are filled in (code-intel's evidence block follows the text when it has no "
+                   "{evidence}); the answer may list issues, or findings with path, line, title and body")
 @click.option("--draws", type=int, default=2, show_default=True,
               help="Ask the model this many times; every place any answer reports is kept once")
 @click.option("--checker", type=click.Choice(["auto", "codex", "claude", "none"]), default="auto", show_default=True,
@@ -122,7 +126,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
-                   out_path: Path | None, verbose: bool) -> None:
+                   out_path: Path | None, verbose: bool, prompt_file: Path | None = None) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -157,7 +161,9 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                      max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
-                     checks=routed.checks if routed else "")
+                     checks=routed.checks if routed else "",
+                     template=prompt_file.read_text() if prompt_file else None,
+                     description=Path(description).read_text() if description and description != "-" else "")
     if routed is None or _admit(report, answer, routed, started):
         checking = time.perf_counter()
         _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude")
@@ -249,7 +255,8 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
 
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
-            plain: bool, design: bool, log: Callable[[str], None], checks: str = "") -> Answer:
+            plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
+            description: str = "") -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes)."""
@@ -265,11 +272,12 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
             if backend == "claude-agent":
                 name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head)))
             elif backend == "codex":
-                name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)))
+                name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=template is None)
             else:
                 name, complete = pick(backend)
             drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
-                                 facts=not plain, design=design, checks=checks, log=log)
+                                 facts=not plain, design=design, checks=checks, template=template, description=description,
+                                 log=log)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
