@@ -193,7 +193,7 @@ RULE_PACKS: tuple[RulePack, ...] = (
     RulePack(
         "workflow-determinism",
         "temporalio",
-        "https://docs.temporal.io/develop/python/core-application#workflow-logic-requirements",
+        "https://docs.temporal.io/develop/python/workflows/basics#develop-workflow-logic",
         names={
             "datetime.datetime.now": "workflow.now()",
             "datetime.datetime.utcnow": "workflow.now()",
@@ -202,7 +202,6 @@ RULE_PACKS: tuple[RulePack, ...] = (
             "time.time": "workflow.now()",
             "time.time_ns": "workflow.now()",
             "time.monotonic": "workflow.now()",
-            "time.sleep": "asyncio.sleep() (a durable timer)",
             "random.": "workflow.random()",
             "uuid.uuid1": "workflow.uuid4()",
             "uuid.uuid4": "workflow.uuid4()",
@@ -214,8 +213,8 @@ RULE_PACKS: tuple[RulePack, ...] = (
     RulePack(
         "lifespan-events",
         "fastapi",
-        "https://fastapi.tiangolo.com/advanced/events/",
-        names={"on_event": "the lifespan parameter of the app"},
+        "https://fastapi.tiangolo.com/advanced/lifespan/",
+        names={"on_event": "a lifespan"},
         methods=frozenset({"on_event"}),
     ),
     RulePack(
@@ -232,16 +231,9 @@ RULE_PACKS: tuple[RulePack, ...] = (
         methods=frozenset({"delay", "apply_async"}),
     ),
     RulePack(
-        "enqueue-in-transaction",
-        "rq",
-        "https://python-rq.org/docs/#enqueueing-jobs",
-        marker="django.db.transaction.atomic",
-        methods=frozenset({"enqueue", "enqueue_call", "enqueue_at", "enqueue_in"}),
-    ),
-    RulePack(
         "pydantic-major",
         "pydantic",
-        "https://docs.pydantic.dev/latest/migration/",
+        "https://pydantic.dev/docs/validation/latest/get-started/migration/",
         names={
             "pydantic.validator": "field_validator",
             "pydantic.root_validator": "model_validator",

@@ -165,7 +165,7 @@ def _lifespan_events(ctx: Context, pack: RulePack, files: list[_File]) -> list[F
             f,
             dec.lineno,
             f"`{method}` is deprecated",
-            f"`{method}` handlers are deprecated; startup and shutdown belong in one lifespan.",
+            f"`{method}` handlers are deprecated; startup and shutdown code belongs in a lifespan.",
             f"Move this into {pack.names.get(method, 'a lifespan')}.",
         )
         for f in files
@@ -202,7 +202,7 @@ def _yield_dependency_cleanup(ctx: Context, pack: RulePack, files: list[_File]) 
                     f,
                     y.lineno,
                     f"dependency `{fn.name}` yields outside try/finally",
-                    "Code after the yield is its cleanup; it is skipped when the request raises.",
+                    "Only a `finally` makes sure the exit code after the yield runs whether or not the request raised.",
                     "Wrap the yield in try: ... finally: and do the cleanup in finally.",
                 )
                 for y in _unprotected_yields(fn)
