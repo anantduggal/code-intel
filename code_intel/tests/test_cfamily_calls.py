@@ -48,6 +48,14 @@ FILES = {
         void barrier_(int *p) { (void)p; }
         void touch(int *p) { barrier(p); }
     """,
+    "lib/compat.h": "#define sdsfree hi_sdsfree\n",
+    "lib/sds.c": "void hi_sdsfree(char *s) { (void)s; }\n",
+    "lib/client.c": '#include "compat.h"\nvoid drop(char *s) { sdsfree(s); }\n',
+    "src/sds.c": "void sdsfree(char *s) { (void)s; }\n",
+    "src/server.c": "void sdsfree(char *s);\nvoid release(char *s) { sdsfree(s); }\n",
+    "src/limits.h": "#define lock(l) ((void)(l))\n",
+    "src/ltests.h": "#define lock(l) check(l)\nint check(int l);\n",
+    "src/state.c": '#include "limits.h"\nvoid enter(int l) { lock(l); }\n',
     "tools/a/main.c": "int start(void) { return 1; }\nint main(void) { return start(); }\n",
     "tools/a/extra.c": "int start(void);\nint more(void) { return start(); }\n",
     "tools/b/main.c": "int start(void) { return 2; }\nint go(void) { return start(); }\n",
@@ -115,3 +123,17 @@ def test_the_functions_a_macro_s_body_calls_are_called_by_the_function_invoking_
     assert ("src/gc.c:touch", "src/gc.h:barrier!") in edges
     assert ("src/gc.c:touch", "src/gc.h:marked!") not in edges
     assert ("src/gc.c:touch", "src/gc.h:objbarrier!") not in edges
+
+
+def test_a_macro_the_calling_file_includes_comes_before_a_function_of_that_name(edges) -> None:
+    """The preprocessor replaces the name before the linker sees it: `sdsfree(s)` in a file including compat.h is the
+    macro, and calls what the macro stands for. A file without compat.h calls the function."""
+    assert ("lib/client.c:drop", "lib/compat.h:sdsfree!") in edges
+    assert edges[("lib/client.c:drop", "lib/sds.c:hi_sdsfree")]["via_macro"] == "sdsfree"
+    assert ("lib/client.c:drop", "src/sds.c:sdsfree") not in edges
+    assert ("src/server.c:release", "src/sds.c:sdsfree") in edges
+
+
+def test_a_macro_in_a_header_the_caller_does_not_include_is_not_called(edges) -> None:
+    """Two headers of one folder define `lock`; state.c includes limits.h only, so its `lock` is that one."""
+    assert {callee for caller, callee in edges if caller == "src/state.c:enter"} == {"src/limits.h:lock!"}
