@@ -11,10 +11,9 @@ An out-of-line definition ``void Cart::size() {}`` is a method of ``Cart`` when 
 name, else a function in namespace ``Cart``: the syntax alone cannot tell, so `collect_classes` reads every C++ file
 before any symbol is emitted.
 
-C symbols carry ``calls_traced: True`` and ``dead_code_roots: False``; once the calls are traced, cfamily_roots.py lifts
-the second from functions, with their roots and the uses that are not calls (a callback in a table), so dead code judges
-C functions and nothing else. C++ symbols still carry ``calls_traced: False``: their roots (virtual methods,
-constructors, templates) are not modelled yet, so dead code and communities skip them.
+Symbols carry ``calls_traced: True`` and ``dead_code_roots: False``. Once the calls are traced, cfamily_roots.py (C)
+and cfamily_cpp_roots.py (C++) lift the second from the functions and methods dead code can judge, with their roots and
+the uses that are not calls (a callback in a table), so dead code judges those and nothing else.
 """
 
 from __future__ import annotations
@@ -39,7 +38,10 @@ from pipeline.languages.engine import text
 
 _SOURCE_CAP = 4000
 # what dead code and communities may read from a symbol, per language (decision 0060; cfamily_roots.py)
-_TRACED: dict[str, dict[str, bool]] = {"c": {"calls_traced": True, "dead_code_roots": False}, "cpp": {"calls_traced": False}}
+_TRACED: dict[str, dict[str, bool]] = {
+    "c": {"calls_traced": True, "dead_code_roots": False},
+    "cpp": {"calls_traced": True, "dead_code_roots": False},
+}
 _DEFERRED = "\0deferred"  # parent_id of an out-of-line member: its DEFINES edge is added once its class is known
 
 # declarator wrappers around a declared name, outermost first in the tree

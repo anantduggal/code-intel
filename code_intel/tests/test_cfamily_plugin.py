@@ -586,22 +586,21 @@ def test_test_files_are_found_by_directory_and_name(graph) -> None:
     assert is_test_path("test/util.c") and is_test_path("db/version_set_test.cc") and not is_test_path("src/testing.c")
 
 
-def test_dead_code_judges_c_functions_and_skips_cpp_and_macros(graph) -> None:
-    """C's calls are traced and its roots modelled (cfamily_roots.py, test_cfamily_roots.py), so a C function a default
-    build compiles is judged; one under `#if defined(_WIN32)` is not. C++'s roots are not modelled yet, and a macro is
-    never judged: a macro use is not a CALLS edge."""
+def test_dead_code_judges_c_and_cpp_functions_but_not_macros(graph) -> None:
+    """Calls are traced and roots modelled for both languages (cfamily_roots.py, cfamily_cpp_roots.py), so a function a
+    default build compiles is judged: one under `#if defined(_WIN32)` is not. A macro is never judged: a macro use is
+    not a CALLS edge. What C++ calls where no name is written (constructors, operators) is not judged either."""
     syms = [
         n
         for n in graph.iter_nodes()
         if (n.metadata or {}).get("language") in ("c", "cpp") and n.kind in (NodeKind.FUNCTION, NodeKind.METHOD)
     ]
-    cpp = [n for n in syms if n.metadata["language"] == "cpp"]
+    assert syms and all(n.metadata["calls_traced"] is True for n in syms)
+    macros = [n for n in syms if n.metadata.get("macro")]
+    assert macros and all("dead_status" not in n.metadata for n in macros)
     c_functions = [n for n in syms if n.metadata["language"] == "c" and not n.metadata.get("macro")]
-    c_macros = [n for n in syms if n.metadata["language"] == "c" and n.metadata.get("macro")]
-    assert cpp and all(n.metadata["calls_traced"] is False and "dead_status" not in n.metadata for n in cpp)
-    assert c_functions and all(n.metadata["calls_traced"] is True for n in c_functions)
     assert [n.metadata.get("cfg") for n in c_functions if "dead_status" not in n.metadata] == [["defined(_WIN32)"]]
-    assert c_macros and all("dead_status" not in n.metadata for n in c_macros)
+    assert any("dead_status" in n.metadata for n in syms if n.metadata["language"] == "cpp")
 
 
 def _imports(g) -> set[tuple[str, str]]:
