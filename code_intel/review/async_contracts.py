@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ast
 from collections import Counter, deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
@@ -21,19 +22,21 @@ _Function = ast.FunctionDef | ast.AsyncFunctionDef
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp)
 
 
-def _provided(index: Index, name: str) -> bool:
-    """Probe the graph directly for a checkout's own module or package, including src layouts."""
-    for root in ("", "src/"):
-        for suffix in (".py", "/__init__.py"):
-            path = f"{root}{name}{suffix}"
-            if f"{path}:{path.rsplit('/', 1)[-1]}:{NodeKind.FILE}" in index.nodes:
-                return True
-    return False
+def _provided(paths: Iterable[str]) -> Iterator[str]:
+    """Exclude local modules and packages, including namespace packages under nested src directories."""
+    for path in paths:
+        if not path.endswith(".py"):
+            continue
+        _, src, rel = ("/" + path).rpartition("/src/")
+        if src:
+            yield rel.partition("/")[0].removesuffix(".py")
+        elif "/" not in path:
+            yield path.removesuffix(".py")
+        elif path.endswith("/__init__.py") and path.count("/") == 1:
+            yield path.partition("/")[0]
 
 
-def _blocking_calls(index: Index) -> frozenset[str]:
-    own = (lib.name for lib in LIBRARIES if lib.blocking and _provided(index, lib.name))
-    return frozenset(f"{lib.name}.{operation}" for lib in active(own) for operation in lib.blocking)
+_BLOCKING_CALLS = frozenset(f"{lib.name}.{operation}" for lib in LIBRARIES for operation in lib.blocking)
 
 
 def _scope(root: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
@@ -89,21 +92,21 @@ class _Body:
     definition: _Function
     parents: dict[ast.AST, ast.AST]
     names: dict[str, str]
-    blocking: frozenset[str]
+    is_blocking: Callable[[str], bool]
 
     @classmethod
-    def from_definition(cls, definition: _Function, names: dict[str, str], blocking: frozenset[str]) -> _Body:
+    def from_definition(cls, definition: _Function, names: dict[str, str], is_blocking: Callable[[str], bool]) -> _Body:
         # Defaults, annotations and decorators are evaluated at definition time.
         parents = dict(_scope(ast.Module(body=definition.body, type_ignores=[])))
         args = (n for n in ast.walk(definition.args) if isinstance(n, ast.arg))
-        return cls(definition, parents, _bindings([*parents, *args], names), blocking)
+        return cls(definition, parents, _bindings([*parents, *args], names), is_blocking)
 
     def calls(self) -> Iterator[ast.Call]:
         return (node for node in self.parents if isinstance(node, ast.Call))
 
     def blockers(self) -> list[tuple[str, int]]:
         return sorted(
-            ((name, c.lineno) for c in self.calls() if (name := _qualified(c.func, self.names)) in self.blocking), key=lambda x: x[1]
+            ((name, c.lineno) for c in self.calls() if self.is_blocking(name := _qualified(c.func, self.names))), key=lambda x: x[1]
         )
 
     def is_generator(self) -> bool:
@@ -115,9 +118,17 @@ class _Sources:
 
     def __init__(self, index: Index):
         self.index = index
-        self.blocking = _blocking_calls(index)
         self.files: dict[str, tuple[dict[int, _Function], dict[str, str]]] = {}
         self.bodies: dict[str, _Body] = {}
+
+    @cached_property
+    def _consumer_calls(self) -> frozenset[str]:
+        files = self.index.snap.files or (n.file_path for n in self.index.nodes.values() if n.kind == NodeKind.FILE)
+        return frozenset(f"{lib.name}.{op}" for lib in active(_provided(files)) for op in lib.blocking)
+
+    def is_blocking(self, name: str) -> bool:
+        """Only inspect package layouts when a resolved call could block."""
+        return name in _BLOCKING_CALLS and name in self._consumer_calls
 
     def _parse(self, path: str) -> tuple[dict[int, _Function], dict[str, str]]:
         try:
@@ -139,7 +150,7 @@ class _Sources:
         definition = defs.get(node.start_line or 0)
         if not definition or definition.name != node.name:
             return None
-        self.bodies[sid] = _Body.from_definition(definition, names, self.blocking)
+        self.bodies[sid] = _Body.from_definition(definition, names, self.is_blocking)
         return self.bodies[sid]
 
 

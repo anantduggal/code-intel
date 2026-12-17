@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from code_intel.review.engine import review
+from code_intel.review.model import Finding, Report
 from code_intel.review.pack import pack_context
 
 _SYNC = "def price():\n    return 12\n"
@@ -197,7 +198,17 @@ def test_an_async_conversion_exposes_existing_io(git_repo):
     assert finding.evidence[0].line == 3 and not finding.evidence[0].in_diff
 
 
-@pytest.mark.parametrize("provider", ["requests/__init__.py", "src/requests/__init__.py", "requests.py", "src/requests.py"])
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "requests/__init__.py",
+        "src/requests/__init__.py",
+        "requests.py",
+        "src/requests.py",
+        "packages/service/src/requests.py",
+        "packages/service/src/requests/client.py",
+    ],
+)
 def test_library_provider_does_not_inherit_its_own_consumer_rules(git_repo, provider):
     repo = git_repo("provider")
     repo.write(provider, "def get(key):\n    return key\n")
@@ -206,3 +217,10 @@ def test_library_provider_does_not_inherit_its_own_consumer_rules(git_repo, prov
     repo.write("worker.py", "import requests as local\nasync def price():\n    return local.get('value')\n")
     repo.commit("use local implementation")
     assert not _async_findings(review(repo.path, "HEAD~1..HEAD"))
+
+
+def test_established_rules_win_ties_with_async_warnings():
+    report = Report("base", "head", "", "")
+    rules = ["blocking-in-async", "async-contract", "broken-call"]
+    report.findings = [Finding(rule, "warning", 0.9, rule, "", "worker.py", 1) for rule in rules]
+    assert [f.rule for f in report.ranked()] == ["broken-call", "async-contract", "blocking-in-async"]

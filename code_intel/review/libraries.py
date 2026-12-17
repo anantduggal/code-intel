@@ -18,11 +18,12 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class Library:
-    """One library, by its top-level import name."""
+    """Facts one page of a library's documentation states, by the library's top-level import name (a library may
+    have several entries, one per page)."""
 
     name: str  # the top-level import name
     source: str  # the public documentation the facts come from
-    effects: Mapping[str, str] = field(default_factory=dict)  # attribute path under the module ("" = any) -> effect
+    effects: Mapping[str, str] = field(default_factory=dict)  # a documented function's path under the module -> effect
     context_names: frozenset[str] = frozenset()  # names that only work inside a context
     context: str = ""  # that context
     blocking: frozenset[str] = frozenset()  # exact operations under the module, including any constructor step
@@ -31,6 +32,10 @@ class Library:
 _HTTP_METHODS = frozenset({"request", "get", "post", "put", "delete", "patch", "head", "options"})
 IMPLICIT_CALLS = {"open": "builtins.open"}
 
+
+# Each entry names the functions its documentation describes as having the effect: never a whole module, since a
+# module also holds classes, exceptions and helpers that do nothing outside the process (a session object, a timeout,
+# `which`).
 LIBRARIES: tuple[Library, ...] = (
     Library("builtins", "https://docs.python.org/3/library/functions.html#open", blocking=frozenset({"open"})),
     Library("io", "https://docs.python.org/3/library/io.html#io.open", blocking=frozenset({"open"})),
@@ -40,8 +45,18 @@ LIBRARIES: tuple[Library, ...] = (
         "https://docs.python.org/3/library/pathlib.html#pathlib.Path.read_text",
         blocking=frozenset({"Path().read_text", "Path().read_bytes", "Path().write_text", "Path().write_bytes"}),
     ),
-    Library("requests", "https://requests.readthedocs.io/en/latest/api/", {"": "calls the network"}, blocking=_HTTP_METHODS),
-    Library("httpx", "https://www.python-httpx.org/api/", {"": "calls the network"}, blocking=_HTTP_METHODS),
+    Library(
+        "requests",
+        "https://requests.readthedocs.io/en/latest/api/",
+        dict.fromkeys(("request", "head", "get", "post", "put", "patch", "delete"), "calls the network"),
+        blocking=_HTTP_METHODS,
+    ),
+    Library(
+        "httpx",
+        "https://www.python-httpx.org/api/",
+        dict.fromkeys(("request", "get", "options", "head", "post", "put", "patch", "delete", "stream"), "calls the network"),
+        blocking=_HTTP_METHODS,
+    ),
     Library(
         "urllib",
         "https://docs.python.org/3/library/urllib.request.html",
@@ -51,28 +66,47 @@ LIBRARIES: tuple[Library, ...] = (
     Library(
         "subprocess",
         "https://docs.python.org/3/library/subprocess.html",
-        {"": "runs a process"},
+        dict.fromkeys(("run", "call", "check_call", "check_output", "getoutput", "getstatusoutput", "Popen"), "runs a process"),
         blocking=frozenset({"run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}),
     ),
     Library(
         "os",
-        "https://docs.python.org/3/library/os.html",
+        "https://docs.python.org/3/library/os.html#files-and-directories",
         dict.fromkeys(("remove", "unlink", "rename", "replace", "makedirs", "rmdir"), "changes the filesystem"),
-        blocking=frozenset({"system"}),
     ),
-    Library("shutil", "https://docs.python.org/3/library/shutil.html", {"": "changes the filesystem"}),
+    Library("os", "https://docs.python.org/3/library/os.html#os.system", blocking=frozenset({"system"})),
+    Library(
+        "shutil",
+        "https://docs.python.org/3/library/shutil.html",
+        dict.fromkeys(
+            (
+                "copyfile",
+                "copymode",
+                "copystat",
+                "copy",
+                "copy2",
+                "copytree",
+                "rmtree",
+                "move",
+                "chown",
+                "make_archive",
+                "unpack_archive",
+            ),
+            "changes the filesystem",
+        ),
+    ),
     Library("sys", "https://docs.python.org/3/library/sys.html#sys.exit", {"exit": "exits the process"}),
     Library(
         "flask",
         "https://flask.palletsprojects.com/en/stable/appcontext/",
-        context_names=frozenset({"request", "current_app", "g", "session"}),
-        context="an app or request context",
+        context_names=frozenset({"current_app", "g"}),
+        context="an app context",
     ),
     Library(
-        "quart",
-        "https://quart.palletsprojects.com/en/latest/reference/api.html",
-        context_names=frozenset({"request", "current_app", "g", "session", "websocket"}),
-        context="an app or request context",
+        "flask",
+        "https://flask.palletsprojects.com/en/stable/reqcontext/",
+        context_names=frozenset({"request", "session"}),
+        context="a request context",
     ),
 )
 
@@ -91,7 +125,7 @@ def effect(libraries: Iterable[Library], resolved: str) -> str:
         if lib.name != head:
             continue
         for path, what in lib.effects.items():
-            if path == "" or rest == path or rest.startswith(path + "."):
+            if rest == path or rest.startswith(path + "."):
                 return what
     return ""
 
