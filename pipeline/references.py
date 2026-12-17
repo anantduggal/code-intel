@@ -68,7 +68,7 @@ def collect_name_reads(
         if node.metadata is None:
             node.metadata = {}
         node.metadata["name_reads"] = reads
-        _set_or_drop(node.metadata, "unread_imports", [list(u) for u in unread_imports(tree, import_uses, source)])
+        _set_or_drop(node.metadata, "unread_imports", [u.row() for u in unread_imports(tree, import_uses, source)])
         _set_or_drop(node.metadata, "unread_nested", unread_nested(tree.root_node, import_uses))
         _set_or_drop(node.metadata, "dunder_all", module_dunder_all(tree.root_node))
         files += 1
