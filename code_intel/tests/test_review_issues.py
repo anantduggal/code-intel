@@ -450,3 +450,14 @@ def test_no_listed_caller_passing_the_input_is_evidence_only_where_the_graph_kno
     assert [i["path"] for i in data["issues"]] == ["shop/api.py", "shop/cart.py"] and data["unreachable"] == 1
     assert "UNREACHABLE INPUT" not in data["issues"][0]["why"]  # nothing calls `checkout` here: unknown, not none
     assert "UNREACHABLE INPUT" in data["issues"][1]["why"] and data["issues"][1]["severity"] == "minor"
+
+
+def test_the_review_asks_for_every_problem_with_a_calibrated_confidence_and_ranks_by_it_within_a_severity(shop, model):
+    sure = ON_CHANGE | {"what": "The empty-cart branch returns None.", "confidence": 9}
+    guess = ON_CHANGE | {"line": 4, "what": "A negative price is summed as it is.", "confidence": 3}
+    model["issues"] = [guess, sure]  # the model listed the guess first
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert [(i["what"], i["confidence"]) for i in data["issues"]] == [(sure["what"], 9), (guess["what"], 3)]
+    asked = model["prompts"][0]
+    assert "Do not stop at the first problem" in asked and "until you have 5" in asked and '"confidence": <0-10>' in asked
+    assert "below 5 = a suspicion the code shown cannot settle" in asked

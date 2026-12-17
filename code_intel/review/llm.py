@@ -268,25 +268,46 @@ def _anthropic_complete(prompt: str, model: str) -> str:
 
 REVIEW_MODEL = "claude-opus-5-5"
 
-ISSUES = """You are reviewing a code change before it merges{intro}
+#: Issues the review asks for at least, each with an honest confidence: a reviewer that stops at its first problem
+#: misses the second. The low-confidence ones are listed last.
+FILL_TO = 5
+
+ISSUES = """You are reviewing a code change before it merges{intro} Find the bugs this change introduces: code that \
+will fail, or behaviour that is now wrong for some input, caller or state.
 
 For each changed function: compare the old and the new code, and ask whether its contract changed. Does the return \
 value change (type, None, empty, units)? The exceptions it raises? The meaning or order of its arguments? Its side \
 effects (writes, I/O, state)? What it requires of its inputs? On a yes, check every caller {callers} against the \
-new behaviour, and the tests that pin the old one. Report a problem only with a call site, a test, or the changed \
-line that shows it.
+new behaviour, and the tests that pin the old one.
 
-Report only real problems this change introduces: a crash, a wrong result, a broken caller, a security hole, lost \
-data. No style, naming, praise, "consider" remarks or missing tests.{graph}
+Report a problem only when all of these hold:
+1. This change introduced it, or made an existing problem reachable (pre-existing problems are not reported).
+2. You can name what goes wrong and where: the input, caller or state that triggers it, and the wrong result (an \
+exception, a wrong value, lost data, a security hole). "This might affect other code" is not an issue: name the \
+affected code, or drop it.
+3. A change in behaviour that callers can see (a default, an order, a precedence, a return value, an accepted input, \
+an exception) is reported, naming the caller or user that sees the difference, unless the change's description says \
+that difference is intended.
+4. The author would fix it if told.
+
+Do not report: style, naming, formatting, docstrings, comments, type hints, missing tests, unused imports, logging, \
+"consider adding validation / error handling" without a concrete failing input, performance without a measurable hot \
+path, or anything a linter or type checker catches. Do not stop at the first problem: report every one that passes \
+the bar, each separately (one defect per issue). Then, if you have fewer than {fill}, add the next most likely \
+problems in this change until you have {fill}, each with its honest confidence (it may be below 5). Report fewer \
+than {fill} only if the change cannot fail in more ways.{graph}
 
 Answer with one JSON object and nothing else:
 {{"issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
 "symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
+"confidence": <0-10>, \
 "evidence": [{{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", \
 "text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}}], \
 "fix": "<one sentence>"}}]{design_schema}}}
-Copy evidence from {source}, with their paths and lines. Report at most {n} issues, the most likely real first.{design_ask} \
-{empty}"""
+Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable assumption \
+about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it; \
+it is listed last). Copy evidence from {source}, with their paths and lines. List the issues most severe and most \
+certain first, at most {n}.{design_ask} {empty}"""
 
 #: The prompt's parts that name code-intel; the plain-model control of an evaluation gets the other column, so the two
 #: arms differ in code-intel alone.
@@ -316,7 +337,7 @@ def issues_prompt(max_issues: int, facts: bool = True, design: bool = False) -> 
         "design_ask": notes.ASK.format(n=notes.MAX_NOTES),
         "empty": 'If nothing is wrong, "issues" is [].',
     }
-    return ISSUES.format(n=max_issues, **_WITH[facts], **(asked if design else _NO_DESIGN))
+    return ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), **_WITH[facts], **(asked if design else _NO_DESIGN))
 
 
 @dataclass

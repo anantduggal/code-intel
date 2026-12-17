@@ -76,6 +76,7 @@ class Issue:
     symbol: str = ""
     source: str = "model"  # model | graph | model+graph
     why: str = ""  # why this severity
+    confidence: int | None = None  # the model's own 0-10 (None: a graph finding); it orders issues, never sets severity
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -230,7 +231,13 @@ def _ranked(issues: list[Issue]) -> tuple[list[Issue], list[Issue]]:
     """The change's issues, most severe first, and the pre-existing ones apart (the bugs already there)."""
     mine = [i for i in issues if i.severity != "pre-existing"]
     early = [i for i in issues if i.severity == "pre-existing"]
-    return sorted(mine, key=lambda i: (SEVERITIES.index(i.severity), i.path, i.line or 0)), early
+    return sorted(mine, key=_rank), early
+
+
+def _rank(i: Issue) -> tuple[int, int, str, int]:
+    """Most severe first (severity from evidence); within a severity, the model's most certain first; a graph finding
+    (no confidence) counts as certain."""
+    return SEVERITIES.index(i.severity), -(10 if i.confidence is None else i.confidence), i.path, i.line or 0
 
 
 def _place(i: Issue) -> str:
@@ -288,6 +295,7 @@ def ground(claims: list[dict[str, Any]], report: Report) -> tuple[list[Issue], l
             [facts.cite(e) for e in raw.get("evidence") or [] if isinstance(e, dict)],
             str(raw.get("fix", "")),
             str(raw.get("symbol", "")),
+            confidence=confidence_of(raw),
         )
         kept.append(facts.grade(issue, verdict["reason"]))
     return kept, notes, demoted
@@ -366,7 +374,17 @@ def _plain(raw: dict[str, Any]) -> Issue:
         str(raw.get("fix", "")),
         str(raw.get("symbol", "")),
         why="plain-model control: no code-intel",
+        confidence=confidence_of(raw),
     )
+
+
+def confidence_of(raw: dict[str, Any]) -> int | None:
+    """The model's 0-10 confidence in a claim, or None when it gave none."""
+    v = raw.get("confidence")
+    try:
+        return max(0, min(10, round(float(v)))) if v is not None and not isinstance(v, bool) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _joined(graph: list[Issue], model: list[Issue]) -> list[Issue]:
