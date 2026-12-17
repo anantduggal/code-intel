@@ -1,6 +1,6 @@
 # 0047. A pasted traceback links its frames exactly, innermost first
 
-**Status:** Proposed (`50d711b`, on a branch not yet merged).
+**Status:** Proposed (not yet merged).
 Extends [0046](0046-issue-length-queries.md).
 
 ## Context
@@ -15,8 +15,8 @@ links. Two things went wrong on real reports.
   namesake in another file, or nothing at all, because it names too many definitions.
 
 A frame is more precise than that: it gives the file and the line. In SWE-bench Lite's Django tasks, 18 of 102
-issues paste traceback frames (15 a whole traceback, 3 a few frames without its header), and three of them missed the gold function at func@10 only because of the two problems
-above.
+issues paste traceback frames (15 a whole traceback, 3 a few frames without its header), and three of them missed
+the gold function at func@10 only because of the two problems above.
 
 ## Decision
 
@@ -70,8 +70,8 @@ holds 20 of the 27 file@5 misses, and is where the next ranking work goes.
 - func@10 is 55 -> 58: 3 won, none lost, sign test p = 0.25. It is kept as a targeted fix that loses nothing, not
   claimed as a gain.
 - Linking cost: a median of 0.42 ms per issue with frames, 0.61 ms without, over the 18 issues with frames
-  (`EntityLinker.link`, each issue's median of 50 warm calls; an 18-core arm64 Mac, alone in a timing slot). Either way it is
-  well under a millisecond, a negligible part of a search.
+  (`EntityLinker.link`, each issue's median of 50 warm calls; an 18-core arm64 Mac, alone in a timing slot). Either
+  way it is well under a millisecond, a negligible part of a search.
 
 ## Consequences
 
