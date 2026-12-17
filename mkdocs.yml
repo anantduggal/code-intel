@@ -57,6 +57,7 @@ nav:
   - Why code is the way it is (why): why.md
   - Tests for a symbol (tests_for): tests-for.md
   - The shape of an area (overview): overview.md
+  - What changed lately (changes): changes.md
   - Configuration: configuration.md
   - Frameworks, flags and API calls: frameworks.md
   - Intent layer (optional): intent.md

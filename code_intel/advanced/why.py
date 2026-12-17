@@ -58,7 +58,8 @@ _MAX_WALKED = 8  # per-commit merge lookups on a detached HEAD
 _ABOVE = 6  # comment lines directly above a definition belong to it
 _NULL_SHA = "0" * 40
 _REC, _SEP = "\x1e", "\x1f"
-_LOG_FORMAT = f"{_REC}%H{_SEP}%an{_SEP}%at{_SEP}%s{_SEP}%b"
+#: The ``git log --format`` that ``parse_log`` reads: sha, author, author time, subject, body.
+LOG_FORMAT = f"{_REC}%H{_SEP}%an{_SEP}%at{_SEP}%s{_SEP}%b"
 
 _SQUASH_PR = re.compile(r"\(#(\d+)\)\s*$")
 _MERGE_PR = re.compile(r"^Merge pull request #(\d+)")
@@ -240,7 +241,9 @@ def _commit(sha: str, author: str, epoch: str, subject: str, body: str) -> Commi
     return c
 
 
-def _parse_log(out: str) -> list[CommitWhy]:
+def parse_log(out: str) -> list[CommitWhy]:
+    """The commits in ``git log --format=LOG_FORMAT`` output, each with its PR, issue refs, reasons and whether it is
+    mechanical (one reading of a commit for every tool that lists commits)."""
     commits = []
     for rec in out.split(_REC):
         fields = rec.split(_SEP)
@@ -305,15 +308,15 @@ def _ignored_revs(repo: _Repo) -> set[str]:
 
 
 def _history(repo: _Repo, path: str, start: int, end: int, timeout: float) -> list[CommitWhy]:
-    out = repo.git("log", f"-L{start},{end}:{path}", "-s", f"--format={_LOG_FORMAT}", *(repo.at or ["HEAD"]),
+    out = repo.git("log", f"-L{start},{end}:{path}", "-s", f"--format={LOG_FORMAT}", *(repo.at or ["HEAD"]),
                    timeout=timeout)
-    return _parse_log(out)
+    return parse_log(out)
 
 
 def _file_history(repo: _Repo, path: str, timeout: float, limit: int = 200) -> list[CommitWhy]:
-    out = repo.git("log", "--follow", f"-n{limit}", f"--format={_LOG_FORMAT}", *(repo.at or ["HEAD"]), "--", path,
+    out = repo.git("log", "--follow", f"-n{limit}", f"--format={LOG_FORMAT}", *(repo.at or ["HEAD"]), "--", path,
                    timeout=timeout)
-    return _parse_log(out)
+    return parse_log(out)
 
 
 def _blame(repo: _Repo, path: str, start: int, end: int, ignored: set[str], timeout: float):
@@ -326,8 +329,8 @@ def _blame(repo: _Repo, path: str, start: int, end: int, ignored: set[str], time
 def _bodies(repo: _Repo, shas: list[str]) -> dict[str, CommitWhy]:
     if not shas:
         return {}
-    out = repo.git("log", "--no-walk=unsorted", f"--format={_LOG_FORMAT}", *shas, timeout=15)
-    return {c.sha: c for c in _parse_log(out)}
+    out = repo.git("log", "--no-walk=unsorted", f"--format={LOG_FORMAT}", *shas, timeout=15)
+    return {c.sha: c for c in parse_log(out)}
 
 
 def _uses_merge_prs(repo: _Repo) -> bool:

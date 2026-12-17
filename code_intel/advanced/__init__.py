@@ -9,9 +9,10 @@ small; the CLI commands are always available.
 - ``why``: why a symbol is the way it is: the commits, PRs, issues and stated reasons behind its current lines.
 - ``tests_for``: which tests exercise a symbol, a file or a diff, ranked, with the command to run them.
 - ``overview``: the shape of a folder, a file or a community: entry points, hubs, dependencies both ways.
+- ``changes``: what changed in and around a symbol, a file or a folder since a date or a ref.
 """
 
 from __future__ import annotations
 
 #: Every advanced tool, in the order the server registers them.
-ADVANCED_TOOLS: tuple[str, ...] = ("trace", "span", "why", "tests_for", "overview")
+ADVANCED_TOOLS: tuple[str, ...] = ("trace", "span", "why", "tests_for", "overview", "changes")
