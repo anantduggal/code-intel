@@ -818,6 +818,48 @@ def _bind_chain_names(hint: tuple[str, str], bind: Any) -> tuple[str, str] | Non
     return (how, _pack(bound) if how == "item_of" else f"{step}|{_pack(bound)}")
 
 
+def _chain_head(hint: tuple[str, str]) -> str | None:
+    """The name a chain hint starts from (``cart`` in ``cart.first.total()``), or None."""
+    while hint[0] in _CHAIN_HOWS and hint[0] != "name":
+        hint = _chain_parts(*hint)[1]
+    return hint[1] if hint[0] == "name" else None
+
+
+def _assignments_hint(name: str, found: set[tuple[str, str] | None]) -> tuple[str, str] | None:
+    """The hint of a name from every assignment to it: one hint, or several packed as ``one_of`` that must resolve
+    to one class. An unknown assignment drops the name; so does a rebinding ``x = x.f()`` that cannot be seeded."""
+    known = {h for h in found if h is not None}
+    if not known or len(known) < len(found):
+        return None
+    seeded = _seeded_rebindings(name, known)  # ``x = self`` then ``x = x.f()``
+    if None in seeded:
+        return None
+    hints = sorted(h for h in seeded if h is not None)
+    return hints[0] if len(hints) == 1 else ("one_of", _SEP.join(_pack(h) for h in hints))
+
+
+def _seeded_rebindings(name: str, hints: set[tuple[str, str]]) -> set[tuple[str, str] | None]:
+    """``x = seed`` and ``x = x.f(...)``: each rebinding typed from the one other assignment (its ``x`` := seed), so
+    the ``one_of`` check sees what every assignment holds; when they all agree on one class, x is that class after any
+    of them. With no rebinding, or several other assignments, the hints stay as they are."""
+    own = {_rebinding(name, h) for h in hints} - {None}
+    rest = {h for h in hints if _rebinding(name, h) is None}
+    if not own or len(rest) != 1:
+        return set(hints)
+    seed = next(iter(rest))
+    head = ("name", seed[1]) if seed[0] == "alias" else seed  # ``x = y``: y as a chain head is typed where x is bound
+    return {seed} | {_bind_chain_names(h, lambda _: head) for h in own if h is not None}
+
+
+def _rebinding(name: str, hint: tuple[str, str]) -> tuple[str, str] | None:
+    """``hint`` as a chain on ``name`` when it is a value computed from ``name`` itself (``x.f(...)``, which the
+    collector records as ``call_attr`` ``x.f``; ``x.b``; ``x[k]``), else None."""
+    how, text = hint
+    if how == "call_attr" and text.count(".") == 1 and text.split(".", 1)[0] == name:
+        return ("returns_of", f"{text.split('.', 1)[1]}|{_pack(('name', name))}")
+    return hint if how in _CHAIN_HOWS and _chain_head(hint) == name else None
+
+
 def _collect_receiver_hints(
     scope_node: Any, outer: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, tuple[str, str]]:
@@ -950,13 +992,8 @@ def _collect_receiver_hints(
         visit(body)
     hints = dict(declared)
     for name, found in seen.items():
-        known = {h for h in found if h is not None}
-        if name in hints or not known or len(known) < len(found):  # an unknown assignment drops the name
-            continue
-        if len(known) == 1:
-            hints[name] = next(iter(known))
-        else:  # several assignments: kept only if they all resolve to one class
-            hints[name] = ("one_of", _SEP.join(_pack(h) for h in sorted(known)))
+        if name not in hints and (hint := _assignments_hint(name, found)) is not None:
+            hints[name] = hint
     bound = set(declared) | set(seen) | param_names
 
     def bind(name: str, depth: int) -> tuple[str, str] | None:
@@ -978,6 +1015,8 @@ def _collect_receiver_hints(
         """Resolve ``x = y`` (one_of members too); unknown y -> None."""
         how, text = hint
         if how == "alias":  # y bound nowhere here is a class alias (``_Cart = Cart``)
+            if text in ("self", "cls") and text not in hints:
+                return ("name", text)  # ``x = self``: typed as ``self`` is, from the enclosing class
             return bind(text, depth) if text in bound or text in (outer or {}) else ("classref", text)
         if how == "one_of":
             parts = [deref(_unpack(x), depth + 1) for x in text.split(_SEP)]
