@@ -196,7 +196,25 @@ def test_the_relay_offers_only_the_allowed_tools_and_logs_its_start_and_each_tim
     four, five = tools.draw(4), tools.draw(5)
     assert four["started"] and four["calls"] == {"callers": 1, "impact": 1} and len(four["ms"]["callers"]) == 1
     assert five["started"] and five["calls"] == {"context": 1}  # draws count apart
-    assert tools.draw(99) == {"started": False, "calls": {}, "ms": {}, "sites": []}  # a relay that never came up
+    assert (four["first"], five["first"]) == ("callers", "context")  # the first call, in the order made
+    assert tools.draw(99) == {"started": False, "calls": {}, "ms": {}, "first": None, "sites": []}  # never came up
+
+
+def test_the_stats_count_draws_that_never_called_and_draws_that_did_not_start_with_review_context(change, tmp_path):
+    repo, report = change
+    tools = gt.GraphTools(report, repo.path)
+    tools.folder = tmp_path
+    tools.log.write_text(
+        "1 started\n1 call review_context 3.0\n1 call callers 1.0\n"  # as asked
+        "2 started\n2 call context 2.0\n2 call review_context 4.0\n"  # review_context, but not first
+        "3 started\n"  # came up, never called, even when asked again
+    )
+    for draw in (1, 2, 3):
+        tools.record(draw, reprompted=draw == 3)
+    stats = tools.stats()
+    assert stats["graph_tool_first"] == ["review_context", "context", None]
+    assert (stats["graph_tools_idle"], stats["graph_tools_not_first"], stats["graph_tools_reprompts"]) == (1, 1, 1)
+    assert "FIRST action, before any shell command" in gt.GRAPH_NOTE
 
 
 def test_the_review_side_answers_a_forwarded_call_and_keeps_the_sites_it_showed_by_draw(change):

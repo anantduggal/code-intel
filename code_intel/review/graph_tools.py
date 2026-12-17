@@ -100,7 +100,8 @@ Worked example. The diff makes `def total(items)` in shop/cart.py raise ValueErr
 GRAPH_NOTE = (
     "\n\nYou can query code-intel's graph of the change's head with its tools: review_context (every flag code-intel "
     "raises, with its code; call it FIRST), context, callers, impact (direction callers, callees or both; max_depth "
-    "up to 3), coupling and why. 1. Before judging, call review_context. 2. Confirm every claim about code outside "
+    "up to 3), coupling and why. 1. Your FIRST action, before any shell command or file read: call review_context. "
+    "2. Confirm every claim about code outside "
     "the diff with callers, impact or context, and cite what the tool returned (its path and line) in the evidence. "
     "A claim about code outside the diff that cites no code-intel result is marked UNVERIFIED."
 )
@@ -438,9 +439,9 @@ class GraphTools:
         ]
 
     def draw(self, draw: int) -> dict[str, Any]:
-        """What the relay of *draw* logged (whether it started, its calls by tool, each call's milliseconds) and the
-        sites its replies showed."""
-        started, calls, ms = False, Counter(), {}
+        """What the relay of *draw* logged (whether it started, its calls by tool, each call's milliseconds, the tool it
+        called first) and the sites its replies showed."""
+        started, calls, ms, first = False, Counter(), {}, None
         if self.folder is not None and self.log.exists():
             for line in self.log.read_text().splitlines():
                 tag, event, *rest = line.split(" ")
@@ -449,11 +450,18 @@ class GraphTools:
                 if event == "started":
                     started = True
                 elif event == "call" and len(rest) == 2:
+                    first = first or rest[0]
                     calls[rest[0]] += 1
                     ms.setdefault(rest[0], []).append(float(rest[1]))
         with self._lock:
             seen = sorted(self._sites.get(draw, ()))
-        return {"started": started, "calls": dict(sorted(calls.items())), "ms": dict(sorted(ms.items())), "sites": seen}
+        return {
+            "started": started,
+            "calls": dict(sorted(calls.items())),
+            "ms": dict(sorted(ms.items())),
+            "first": first,
+            "sites": seen,
+        }
 
     def needs_reprompt(self, draw: int) -> bool:
         """A draw whose relay came up and was never called: say once that the tools are there."""
@@ -467,7 +475,9 @@ class GraphTools:
             self.records.append(entry)
 
     def stats(self) -> dict[str, Any]:
-        """The JSON report's ``stats`` keys, one entry per draw in draw order."""
+        """The JSON report's ``stats`` keys, one entry per draw in draw order, and two counts over the draws: the ones
+        whose relay came up and that never called a tool, even when asked again (``graph_tools_idle``), and the ones
+        whose first call was not review_context (``graph_tools_not_first``)."""
         records = sorted(self.records, key=lambda r: r["draw"])
         return {
             "graph_tool_calls": [r["calls"] for r in records],
@@ -475,6 +485,9 @@ class GraphTools:
             "graph_tool_sites": [r["sites"] for r in records],
             "graph_tools_started": [r["started"] for r in records],
             "graph_tools_reprompts": sum(r["reprompted"] for r in records),
+            "graph_tool_first": [r["first"] for r in records],
+            "graph_tools_idle": sum(r["started"] and not r["calls"] for r in records),
+            "graph_tools_not_first": sum(r["first"] not in (None, "review_context") for r in records),
         }
 
 
