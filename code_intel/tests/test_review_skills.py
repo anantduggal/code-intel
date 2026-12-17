@@ -166,8 +166,9 @@ def test_a_malformed_skill_fails_at_load_not_mid_review(tmp_path: Path, frontmat
 # -- tags: each on the planted symbol that shows it, none on a plain one ----------------------------------------------
 
 PLANTED = """import os
-import requests
-from fastapi import APIRouter
+from urllib.request import urlopen
+
+from web import APIRouter
 
 router = APIRouter()
 
@@ -186,7 +187,7 @@ async def caller(client):
 
 
 def blocking():
-    return requests.get("http://example.invalid", timeout=1)
+    return urlopen("http://example.invalid", timeout=1)
 
 
 @router.get("/items")
@@ -242,8 +243,7 @@ def test_the_section_loads_a_skill_in_place_of_the_checklist_it_replaces_and_kee
     )
     svc.commit("field and a broad handler")
     text, record = skills.section(review(svc.path, "HEAD~1..HEAD"))
-    assert [s["name"] for s in record["skills"]] == ["model-fields"]
-    assert record["checklists"] == ["exceptions"]  # no skill replaces it yet
+    assert [s["name"] for s in record["loaded"]] == ["skill:model-fields", "checklist:exceptions"]  # none replaces it yet
     assert "### model-fields: " in text and "(on Order (svc/orders.py))" in text
     assert "### Data-model fields" not in text  # the skill replaced the checklist: one kind, one set of checks
     assert text.index("### model-fields") < text.index("### Exception handling") and record["chars"] == len(text)
@@ -253,4 +253,4 @@ def test_nothing_matched_means_no_section(svc):
     p = svc.path / "svc/orders.py"
     p.write_text(ORDERS.replace("return order.total * 1", "return order.total * 2"))
     svc.commit("plain logic")
-    assert skills.section(review(svc.path, "HEAD~1..HEAD")) == ("", {"skills": [], "checklists": [], "chars": 0})
+    assert skills.section(review(svc.path, "HEAD~1..HEAD")) == ("", {"loaded": [], "chars": 0})

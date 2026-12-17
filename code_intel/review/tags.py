@@ -27,7 +27,9 @@ _BODY: dict[str, re.Pattern[str]] = {
     "awaits": re.compile(r"\bawait\b|\basync\s+(?:with|for)\b"),
     "raises": re.compile(r"^\s*raise\b", re.M),
     "exception-boundary": re.compile(r"^\s*except\s*(?::|\(?\s*(?:Exception|BaseException)\b)", re.M),
-    "http-client": re.compile(r"\b(?:requests|httpx|aiohttp|urllib3)\.|\burlopen\s*\(|\bClientSession\s*\("),
+    # Generic call shapes only: library names live in one data module (libraries.py, ci-frameworks' #10), which this
+    # category moves to when it lands.
+    "http-client": re.compile(r"\burlopen\s*\(|\bClientSession\s*\("),
     "config-reader": _KIND_LINE["config"],
     "db": _KIND_LINE["database"],
 }
