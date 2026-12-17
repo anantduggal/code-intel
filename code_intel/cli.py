@@ -673,8 +673,7 @@ def _try_incremental_build(
         _log("Recomputing graph-global stages (communities, processes, dead code)...")
         stage("layer2_prep")
         graph.clear_layer2()
-        graph.normalize_for_storage()  # Layer 2 sees the stored graph (no duplicate/dangling edges)
-        graph.canonicalize_order()
+        graph.canonicalize_order(normalize=True)
         stage("communities")
         graph = detect_communities(graph, repo_path)
         stage("processes")
@@ -1020,8 +1019,7 @@ def _build_into(
 
     _log("Detecting communities...")
     stage("layer2_prep")
-    graph.normalize_for_storage()  # Layer 2 sees the stored graph (no duplicate/dangling edges)
-    graph.canonicalize_order()  # same Leiden input as an incremental build of the same content
+    graph.canonicalize_order(normalize=True)  # same Leiden input as an incremental build of the same content
     stage("communities")
     graph = detect_communities(graph, repo_path)
 

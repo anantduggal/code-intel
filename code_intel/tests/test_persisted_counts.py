@@ -37,6 +37,33 @@ def test_normalize_for_storage_matches_bulk_load_rule() -> None:
     assert g.normalize_for_storage() == (0, 0, 0)  # idempotent
 
 
+def test_normalized_order_keeps_first_winner_without_encoding_metadata(monkeypatch) -> None:
+    graph = KnowledgeGraph()
+    for name in ("b", "a"):
+        graph.add_node(Node(id=name, name=name, kind=NodeKind.FUNCTION, file_path="shop.py"))
+    first = Edge("a", "b", EdgeType.CALLS, 0.9, {"line": 9})
+    tied = Edge("a", "b", EdgeType.CALLS, 0.9, {"line": 1})
+    weak = Edge("a", "b", EdgeType.CALLS, 0.5)
+    other = Edge("a", "b", EdgeType.USES_TYPE)
+    reverse = Edge("b", "a", EdgeType.CALLS)
+    for edge in (reverse, other, weak, first, tied):
+        graph.add_edge(edge)
+
+    raw = KnowledgeGraph()
+    for edge in graph.iter_edges():
+        raw.add_edge(edge)
+    raw.canonicalize_order()
+    assert raw.edges() == [tied, first, weak, other, reverse]
+
+    def unexpected_dump(*args, **kwargs):
+        raise AssertionError("Normalized triples are unique")
+
+    monkeypatch.setattr("code_intel.graph.json.dumps", unexpected_dump)
+    graph.canonicalize_order(normalize=True)
+    assert [n.id for n in graph.iter_nodes()] == ["a", "b"]
+    assert graph.edges() == [first, other, reverse]
+
+
 def _summary_edges(output: str) -> dict[str, int]:
     block = output.split("Edges by type:\n", 1)[1]
     out = {}
