@@ -16,6 +16,7 @@ from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.test_clients import TIER, link_test_clients
 from pipeline.frameworks.wrapped_calls import TIER as UNWRAP
+from pipeline.invariants import check_invariants
 
 SHOP = {
     "shop/__init__.py": "",
@@ -296,3 +297,11 @@ def test_a_route_whose_prefix_is_not_readable_is_reached_by_the_end_of_the_path(
     }
     graph = build_python_graph(tmp_path, files)
     assert _links(graph) == {("test_read", "read_item")}  # /items/3/notes ends in no route the router declares
+
+
+def test_graphs_with_test_client_and_unwrap_links_pass_code_intel_check(tmp_path: Path) -> None:
+    """A graph built with these links passes the invariant `code-intel check` runs (CI's dogfood job failed on it)."""
+    for name, files, tier in (("shop", SHOP, TIER), ("wrapped", WRAPPED, UNWRAP)):
+        graph = build_python_graph(tmp_path / name, files)
+        assert any((e.metadata or {}).get("resolution_tier") == tier for e in graph.get_edges(EdgeType.CALLS)), name
+        assert "calls_have_known_tier" not in {v.check for v in check_invariants(graph)}, name

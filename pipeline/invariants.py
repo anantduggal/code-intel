@@ -23,9 +23,13 @@ from pathlib import Path
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 
-# "scip": an edge an external compiler-grade index resolved (precise mode, `code-intel build --scip`; code_intel/scip)
+# "scip": an edge an external compiler-grade index resolved (precise mode, `code-intel build --scip`; code_intel/scip).
+# "test_client": a test's request to the route handler it names (pipeline/frameworks/test_clients.py).
+# "unwrap": a call past a decorator, through __wrapped__ or inspect.unwrap (pipeline/frameworks/wrapped_calls.py).
+# A step that adds a new tier registers it here, or `code-intel check` fails every graph that has one.
 CALL_RESOLUTION_TIERS = frozenset(
-    {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip"}
+    {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip", "test_client",
+     "unwrap"}
 )
 
 # Node kinds that are not tied to a source file.
