@@ -139,7 +139,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                   draws=llm_draws)
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                      max_issues=max_issues, draws=draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
-                     checks=_skills(report, with_skills and not plain and not no_model))
+                     checks=_skills(repo_path, report, with_skills and not plain and not no_model, draws))
     _check(repo_path, report, answer, None if no_model else checker)
     report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
     report = filter_report(report, min_severity, max_findings)
@@ -192,16 +192,18 @@ def _docs(repo: Path, report: Report, roots: tuple[Path, ...] | None) -> None:
                                     "roots": len(roots)}
 
 
-def _skills(report: Report, on: bool) -> str:
-    """With ``--skills``: the review skills and checklists routed to the change (:mod:`code_intel.review.skills`). What
-    loaded and why goes to ``stats.plan`` for the cost ledger, never to the notes a user reads."""
+def _skills(repo: Path, report: Report, on: bool, draws: int) -> str:
+    """With ``--skills``: the review skills and checklists the router loads for the change (:mod:`code_intel.review.
+    router`): none for a docs-, tests- or generated-only change. Its plan record (tier, every part with its value,
+    estimated cost and why it ran or not) goes to ``stats.plan`` for the cost ledger, never to the notes a user reads."""
     if not on:
         return ""
-    from code_intel.review.skills import section
+    from code_intel.review.llm import diff_text
+    from code_intel.review.router import loaded, plan
 
-    text, record = section(report)
-    report.stats.setdefault("plan", {}).update(record)
-    return text
+    routed = plan(report, len(diff_text(repo, report.base_sha, report.head_sha)), draws=draws)
+    report.stats.setdefault("plan", {}).update(routed.to_dict(), loaded=loaded(routed))
+    return routed.checks
 
 
 def _describe(repo: Path, report: Report, description: str | None) -> None:
