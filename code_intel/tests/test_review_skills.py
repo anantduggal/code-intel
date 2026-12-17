@@ -321,6 +321,53 @@ def test_a_field_the_model_now_requires_points_the_fields_skill_at_the_required_
     assert "### model-fields" in text and "graph finding `required-field`" in text
 
 
+# -- the skills as flags for review_context ----------------------------------------------------------------------------
+
+
+def _flags(repo, path: str, old: str, new: str):
+    from code_intel.review.skills.flags import flags
+
+    p = repo.path / path
+    p.write_text(p.read_text().replace(old, new, 1))
+    repo.commit(f"edit {path}")
+    report = review(repo.path, "HEAD~1..HEAD")
+    return report, flags(report)
+
+
+def test_a_function_that_becomes_async_is_one_async_flag_with_its_sync_caller_as_context(svc):
+    report, out = _flags(
+        svc,
+        "svc/orders.py",
+        "def fetch(client, order_id):\n    return client.get(order_id)",
+        "async def fetch(client, order_id):\n    return await client.get(order_id)",
+    )
+    (flag,) = out
+    assert (flag["kind"], _name(flag["symbol"]), flag["section"]) == ("async", "fetch", "in-pr")
+    assert {"kind": "caller", "path": "svc/api.py", "line": 5, "why": "calls `fetch` from a sync function"}.items() <= next(
+        c for c in flag["context"] if c["kind"] == "caller"
+    ).items()
+    assert flag["rule"].startswith("skill:") or flag["id"] in {f.id for f in report.findings}
+
+
+def test_a_required_field_is_a_field_flag_that_merges_into_the_finding_and_carries_its_proof(svc):
+    report, out = _flags(svc, "svc/orders.py", "    total: float\n", "    total: float\n    currency: str\n")
+    (flag,) = out
+    finding = next(f for f in report.findings if f.rule == "required-field")
+    assert (flag["kind"], flag["rule"], flag["id"], flag["severity"]) == ("field", "required-field", finding.id, finding.severity)
+    assert ("svc/api.py", 6) in {(p["path"], p["line"]) for p in flag["proof"]}
+
+
+def test_a_no_op_in_a_model_method_raises_no_flag(svc):
+    assert _flags(svc, "svc/orders.py", "        return self.total\n", "        _ = None\n        return self.total\n")[1] == []
+
+
+def test_every_view_a_skill_may_read_gives_flag_context():
+    from code_intel.review.skills.flags import _CONTEXT
+    from code_intel.review.views import REGISTRY
+
+    assert set(_CONTEXT) == set(REGISTRY)
+
+
 def test_one_fact_is_cited_once_in_a_run_however_many_skills_read_it(svc):
     from code_intel.review.views import Views
 

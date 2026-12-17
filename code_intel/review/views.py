@@ -57,19 +57,24 @@ def _fact_id(line: str) -> str:
 
 def _callers(report, ctx, target: str) -> list[str]:
     """Each call site of *target* by its fact id, and whether the function it sits in is async."""
+    return [_caller_line(ctx, f) for f in caller_facts_of(report, ctx, target)]
+
+
+def caller_facts_of(report, ctx, target: str) -> list[Fact]:
+    """The caller facts of *target*: the report's, or, for a modified class (not a changed symbol), facts.py's."""
     facts = [f for f in report.facts if f.kind == "caller" and f.symbol == target]
-    if not facts and target in ctx.hix.symbols:  # a modified class is not a changed symbol: ask facts.py directly
+    if not facts and target in ctx.hix.symbols:
         facts = caller_facts(ctx, target, set())
-    return [_caller_line(ctx, f) for f in facts]
+    return facts
 
 
 def _caller_line(ctx, f: Fact) -> str:
-    fn = _enclosing(ctx.hix, f.path, f.line)
+    fn = enclosing(ctx.hix, f.path, f.line)
     where = f"in `{fn.name}`, {'an async' if fn.is_async else 'a sync'} function" if fn is not None else "at module level"
     return f"[{f.id}] {where}; {f.fact}"
 
 
-def _enclosing(ix, path: str, line: int | None):
+def enclosing(ix, path: str, line: int | None):
     """The innermost function of *path* whose lines hold *line*."""
     if line is None:
         return None
