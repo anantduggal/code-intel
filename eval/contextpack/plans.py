@@ -16,10 +16,12 @@ import sys
 import time
 from pathlib import Path
 
+from code_intel.freshness.revisions import resolve_graph
+
 
 def predict(row: dict) -> dict:
     """Run one cold CLI query at a verified base. Include startup and shutdown in the elapsed time."""
-    db = Path(row["db"])
+    db = resolve_graph(row["db"])
     base = row["base_commit"]
     manifest = json.loads((db.parent / "manifest.json").read_text())
     mount = row.get("mount", "")
