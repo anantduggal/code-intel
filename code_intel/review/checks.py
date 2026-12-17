@@ -927,8 +927,21 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 
+def _base_with_same_break(ctx: Context, hn: Node, breaking: dict[str, list[str]]) -> str | None:
+    """The furthest ancestor method that *hn* overrides and that breaks the same way, if any."""
+    cid = class_id_of(hn)
+    if hn.kind != NodeKind.METHOD or cid is None or cid not in ctx.hix.symbols:
+        return None
+    same = [m for anc in ctx.hix.ancestors(cid)
+            if breaking.get(m := f"{anc.rsplit(':', 1)[0]}.{hn.name}:{NodeKind.METHOD}") == breaking[hn.id]]
+    return same[-1] if same else None
+
+
 def check_public_api(ctx: Context) -> list[Finding]:
+    """One finding per break: a removed class carries the members removed with it, and a base method carries the
+    overrides that change the same way."""
     out: list[Finding] = []
+    removed = []
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if not ctx.bix.is_public(bn) or bn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
@@ -937,17 +950,32 @@ def check_public_api(ctx: Context) -> list[Finding]:
             continue
         if _inherited_in_head(ctx, bn):
             continue
+        removed.append(bn)
+    classes = {bn.id for bn in removed if bn.kind == NodeKind.CLASS}
+    members: dict[str, int] = defaultdict(int)
+    for bn in removed:
+        cid = class_id_of(bn)
+        if cid is not None and cid in classes:
+            members[cid] += 1
+    for bn in removed:
+        sid = bn.id
+        if class_id_of(bn) in classes:
+            continue  # it goes with its class
         what = f"renamed to `{ctx.hix.symbols[ctx.renamed[sid]].name}`" if sid in ctx.renamed else "removed"
+        with_it = f" Its {members[sid]} public member(s) go with it." if members[sid] else ""
         out.append(Finding(
             rule="public-api-break", severity="warning", confidence=0.8,
             title=f"public `{qual_of(sid)}` was {what}",
             message=(f"`{qual_of(sid)}` is public API ({(bn.metadata or {}).get('alive_reason', '')}); code outside this "
-                     "repository that uses it breaks."),
+                     f"repository that uses it breaks.{with_it}"),
             path=bn.file_path, line=bn.start_line, side="LEFT", symbol=sid,
-            facts={"callers": ctx.bix.fan_in(sid), "public_reason": (bn.metadata or {}).get("alive_reason")},
+            facts={"callers": ctx.bix.fan_in(sid), "public_reason": (bn.metadata or {}).get("alive_reason"),
+                   "members": members[sid]},
             suggestion="Keep a deprecated alias for a release, and note the break in the changelog.",
             tags=["breaking"],
         ))
+    sigs: dict[str, tuple[Signature, Signature]] = {}
+    breaking: dict[str, list[str]] = {}
     for sid in sorted(ctx.modified_ids):
         hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
         if not (ctx.bix.is_public(bn) or ctx.hix.is_public(hn)) or (hn.parameters or "") == (bn.parameters or ""):
@@ -957,15 +985,27 @@ def check_public_api(ctx: Context) -> list[Finding]:
         old, new = Signature.parse(bn.parameters), Signature.parse(hn.parameters)
         if old is None or new is None:
             continue
-        breaks = breaking_changes(old, new)
-        if not breaks:
-            continue
+        if breaks := breaking_changes(old, new):
+            sigs[sid], breaking[sid] = (old, new), breaks
+    overrides: dict[str, list[str]] = defaultdict(list)
+    for sid in breaking:
+        if base := _base_with_same_break(ctx, ctx.hix.symbols[sid], breaking):
+            overrides[base].append(sid)
+    folded = {sid for ids in overrides.values() for sid in ids}
+    for sid, breaks in breaking.items():
+        if sid in folded:
+            continue  # its base method's finding names it
+        hn, (old, new) = ctx.hix.symbols[sid], sigs[sid]
+        same = overrides.get(sid, [])
+        also = (f" {len(same)} override(s) change the same way: " + ", ".join(f"`{qual_of(o)}`" for o in same[:5])
+                + ("…" if len(same) > 5 else "") + ".") if same else ""
         out.append(Finding(
             rule="public-api-break", severity="warning", confidence=0.85,
             title=f"public `{qual_of(sid)}` changed incompatibly: {breaks[0]}",
-            message=f"`{qual_of(sid)}{old.render()}` → `{new.render()}`: " + "; ".join(breaks) + ".",
+            message=f"`{qual_of(sid)}{old.render()}` → `{new.render()}`: " + "; ".join(breaks) + "." + also,
             path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid,
-            facts={"callers": ctx.hix.fan_in(sid), "breaks": breaks, "old": old.render(), "new": new.render()},
+            facts={"callers": ctx.hix.fan_in(sid), "breaks": breaks, "old": old.render(), "new": new.render(),
+                   "overrides": same},
             suggestion="Give new parameters defaults and keep old names working (accept and warn), or note the break.",
             tags=["breaking"],
         ))

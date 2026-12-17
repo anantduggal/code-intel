@@ -180,6 +180,71 @@ def test_removed_public_function_still_imported(shop):
     assert not _by_rule(report, "public-api-break")
 
 
+LIB = '[project]\nname = "lib"\nversion = "0"\n'
+TZ = "class UTC:\n    def utcoffset(self, dt):\n        return 0\n\n    def tzname(self, dt):\n        return 'UTC'\n\n\ndef now():\n    return 1\n"
+PAY = """class Base:
+    def pay(self, cart, method):
+        return method
+
+
+class Card(Base):
+    def pay(self, cart, method):
+        return "card"
+
+
+class Visa(Card):
+    def pay(self, cart, method):
+        return "visa"
+
+
+class Cash(Base):
+    def pay(self, cart, method):
+        return "cash"
+"""
+
+
+def test_a_removed_public_class_is_one_break_with_its_members(git_repo):
+    repo = git_repo("lib")
+    repo.write("pyproject.toml", LIB)
+    repo.write("lib/__init__.py", "")
+    repo.write("lib/tz.py", TZ)
+    repo.commit("lib")
+    _change(repo, "lib/tz.py", TZ.split("def now")[0], "")
+    [f] = _by_rule(review(repo.path, "HEAD~1..HEAD"), "public-api-break")
+    assert f.title == "public `UTC` was removed"
+    assert f.facts["members"] == 2 and "Its 2 public member(s) go with it." in f.message
+
+
+def test_overrides_that_break_like_their_base_are_one_break(git_repo):
+    repo = git_repo("lib")
+    repo.write("pyproject.toml", LIB)
+    repo.write("lib/__init__.py", "")
+    repo.write("lib/pay.py", PAY)
+    repo.commit("lib")
+    (repo.path / "lib/pay.py").write_text(PAY.replace("(self, cart, method)", "(self, cart)").replace("return method", "return cart"))
+    repo.commit("drop method")
+    [f] = _by_rule(review(repo.path, "HEAD~1..HEAD"), "public-api-break")
+    assert f.symbol == "lib/pay.py:Base.pay:Method"
+    assert sorted(f.facts["overrides"]) == ["lib/pay.py:Card.pay:Method", "lib/pay.py:Cash.pay:Method",
+                                            "lib/pay.py:Visa.pay:Method"]
+    assert "3 override(s) change the same way" in f.message
+
+
+def test_an_override_that_breaks_differently_keeps_its_own_finding(git_repo):
+    repo = git_repo("lib")
+    repo.write("pyproject.toml", LIB)
+    repo.write("lib/__init__.py", "")
+    repo.write("lib/pay.py", PAY)
+    repo.commit("lib")
+    new = PAY.replace("(self, cart, method)", "(self, cart)").replace("return method", "return cart")
+    (repo.path / "lib/pay.py").write_text(new.replace("class Cash(Base):\n    def pay(self, cart)", "class Cash(Base):\n    def pay(self)"))
+    repo.commit("drop method, and cart from Cash.pay")
+    found = {f.symbol: f for f in _by_rule(review(repo.path, "HEAD~1..HEAD"), "public-api-break")}
+    assert sorted(found) == ["lib/pay.py:Base.pay:Method", "lib/pay.py:Cash.pay:Method"]
+    assert sorted(found["lib/pay.py:Base.pay:Method"].facts["overrides"]) == ["lib/pay.py:Card.pay:Method",
+                                                                               "lib/pay.py:Visa.pay:Method"]
+
+
 def test_removed_override_of_an_external_base_is_not_flagged(git_repo):
     repo = git_repo("wrap")
     repo.write("wrap.py", "import textwrap\n\n\nclass Wrapper(textwrap.TextWrapper):\n"
