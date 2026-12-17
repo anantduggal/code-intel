@@ -1,0 +1,175 @@
+id: a11-java-hibernate-reactive-2228
+repo: hibernate-reactive-29d84cd
+class: localization
+tier: a11
+split: dev
+language: java
+strata:
+- H2
+source: rebench-v2 hibernate__hibernate-reactive-2228
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Allow (and test) offline startup + on-demand DB version checks
+  Hibernate ORM allows starting up without access to the DB ("offline") by specifying `hibernate.boot.allow_jdbc_metadata_access = false`. When using this setting, Hibernate ORM will not try to reach out to the DB on startup to determine the dialect/version. Instead, it will assume a dialect configured explicitly (e.g. inferred from `jakarta.persistence.database-product-name`), and either a default version (minimum supported one) or an explicitly configured one (through `jakarta.persistence.database-product-version`).
+
+  This feature is useful in particular for applications that start up before the DB becomes accessible. It can also be useful for Quarkus, where (part of) startup happens at build time.
+
+  When this feature is used, it can be useful to check the DB version matches the one that was explicitly configured. Quarkus executes such checks automatically.
+  However, in some cases, that DB version is not very easy to get, and might require vendor-specific "hacks". That's why Hibernate ORM 7+ exposes [`Dialect#determineDatabaseVersion`](https://github.com/hibernate/hibernate-orm/blob/ae5e5b23681108fc6772b332e5999038512ee8d5/hibernate-core/src/main/java/org/hibernate/dialect/Dialect.java#L344): it allows anyone to use the dialect of an already-started-up application to retrieve the version of the DB it's currently connected to, and then do any check they want.
+
+  We should check that these features work well in Hibernate Reactive. Copying `org.hibernate.orm.test.boot.database.metadata.MetadataAccessTests` into the Reactive test suite might be enough for that.
+
+  Related: https://github.com/quarkusio/quarkus/pull/43764
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java:ReactiveStandardDialectResolver.resolveDialect
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.CockroachDatabaseMetadata
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.CockroachDatabaseMetadata.CockroachDatabaseMetadata
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.CockroachDatabaseMetadata.fullVersion
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.CockroachDatabaseMetadata.majorVersion
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.CockroachDatabaseMetadata.minorVersion
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.CockroachDatabaseMetadata.productName
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.DialectBuilder
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.DialectBuilder.build
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.DialectBuilder.buildResolutionInfo
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.DialectBuilder.dialectResolutionInfo
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.DialectBuilder.resolutionInfoStage
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.ReactiveDialectResolutionInfo
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.ReactiveDialectResolutionInfo.getSQLKeywords
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:NoJdbcEnvironmentInitiator.initiateService
+  files:
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+  hunks:
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java
+    start: 14
+    end: 14
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java
+    start: 20
+    end: 21
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java
+    start: 23
+    end: 23
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java
+    start: 25
+    end: 25
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java
+    start: 31
+    end: 31
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 8
+    end: 10
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 13
+    end: 13
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 16
+    end: 16
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 20
+    end: 20
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 26
+    end: 27
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 35
+    end: 35
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 45
+    end: 50
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 52
+    end: 52
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 65
+    end: 66
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 70
+    end: 72
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 76
+    end: 76
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 81
+    end: 82
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 99
+    end: 102
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 106
+    end: 111
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 125
+    end: 125
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 127
+    end: 127
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 129
+    end: 130
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 135
+    end: 135
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 140
+    end: 140
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 145
+    end: 145
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 150
+    end: 150
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 182
+    end: 182
+  - path: hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java
+    start: 199
+    end: 199
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-java==0.23.5, from the gold patch''s base-side hunks:'
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java:14-14
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java:20-21
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java:23-23
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java:25-25
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/engine/jdbc/dialect/internal/ReactiveStandardDialectResolver.java:31-31
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:8-10
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:13-13
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:16-16
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:20-20
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:26-27
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:35-35
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:45-50
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:52-52
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:65-66
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:70-72
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:76-76
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:81-82
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:99-102
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:106-111
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:125-125
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:127-127
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:129-130
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:135-135
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:140-140
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:145-145
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:150-150
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:182-182
+  - hibernate-reactive-core/src/main/java/org/hibernate/reactive/provider/service/NoJdbcEnvironmentInitiator.java:199-199
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

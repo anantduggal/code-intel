@@ -1,0 +1,97 @@
+id: graphql-js-deep3-astvalidation-context-get-document
+repo: graphql-js
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `ASTValidationContext.getDocument` (defined in `src/validation/ValidationContext.ts`) changed,
+  which functions and methods in the non-test code (not tests, examples or type declaration files) could be affected through
+  calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones
+  that call one of those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that
+  the TypeScript checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 22
+truth:
+  items:
+  - src/validation/ValidationContext.ts:ASTValidationContext.getFragment
+  - src/validation/ValidationContext.ts:ASTValidationContext.getRecursivelyReferencedFragments
+  - src/validation/ValidationContext.ts:ASTValidationContext.getRecursivelyReferencedFragmentsForOperations
+  - src/validation/rules/KnownArgumentNamesRule.ts:KnownArgumentNamesRule
+  - src/validation/rules/KnownArgumentNamesRule.ts:KnownArgumentNamesOnDirectivesRule
+  - src/validation/rules/KnownDirectivesRule.ts:KnownDirectivesRule
+  - src/validation/rules/KnownFragmentNamesRule.ts:KnownFragmentNamesRule
+  - src/validation/rules/KnownTypeNamesRule.ts:KnownTypeNamesRule
+  - src/validation/rules/MaxIntrospectionDepthRule.ts:MaxIntrospectionDepthRule
+  - src/validation/rules/NoFragmentCyclesRule.ts:NoFragmentCyclesRule
+  - src/validation/rules/NoUnusedFragmentsRule.ts:NoUnusedFragmentsRule
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:findConflictsWithinSelectionSet
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:collectConflictsBetweenFieldsAndFragment
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:collectConflictsBetweenFragments
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:findConflictsBetweenSubSelectionSets
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:PossibleFragmentSpreadsRule
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:getFragmentType
+  - src/validation/rules/PossibleTypeExtensionsRule.ts:PossibleTypeExtensionsRule
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:ProvidedRequiredArgumentsRule
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:ProvidedRequiredArgumentsOnDirectivesRule
+  - src/validation/rules/SingleFieldSubscriptionsRule.ts:SingleFieldSubscriptionsRule
+  - src/validation/rules/UniqueDirectivesPerLocationRule.ts:UniqueDirectivesPerLocationRule
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 8 direct, 9 at level 2, 5 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/validation/ValidationContext.ts:87 for (const defNode of this.getDocument().definitions) { (ASTValidationContext.getFragment
+    -> ASTValidationContext.getDocument)
+  - src/validation/ValidationContext.ts:124 return this.getRecursivelyReferencedFragmentsForOperations([operation]); (ASTValidationContext.getRecursivelyReferencedFragments
+    -> ASTValidationContext.getRecursivelyReferencedFragmentsForOperations)
+  - src/validation/ValidationContext.ts:141 const fragment = this.getFragment(fragName); (ASTValidationContext.getRecursivelyReferencedFragmentsForOperations
+    -> ASTValidationContext.getFragment)
+  - src/validation/rules/KnownArgumentNamesRule.ts:57 ...KnownArgumentNamesOnDirectivesRule(context), (KnownArgumentNamesRule
+    -> KnownArgumentNamesOnDirectivesRule)
+  - src/validation/rules/KnownArgumentNamesRule.ts:99 const astDefinitions = context.getDocument().definitions; (KnownArgumentNamesOnDirectivesRule
+    -> ASTValidationContext.getDocument)
+  - src/validation/rules/KnownDirectivesRule.ts:67 const astDefinitions = context.getDocument().definitions; (KnownDirectivesRule
+    -> ASTValidationContext.getDocument)
+  - src/validation/rules/KnownFragmentNamesRule.ts:48 const fragment = context.getFragment(fragmentName); (KnownFragmentNamesRule
+    -> ASTValidationContext.getFragment)
+  - src/validation/rules/KnownTypeNamesRule.ts:64 for (const def of context.getDocument().definitions) { (KnownTypeNamesRule
+    -> ASTValidationContext.getDocument)
+  - src/validation/rules/MaxIntrospectionDepthRule.ts:90 const fragment = context.getFragment(fragmentName); (MaxIntrospectionDepthRule
+    -> ASTValidationContext.getFragment)
+  - src/validation/rules/NoFragmentCyclesRule.ts:93 const spreadFragment = context.getFragment(spreadName); (NoFragmentCyclesRule
+    -> ASTValidationContext.getFragment)
+  - src/validation/rules/NoUnusedFragmentsRule.ts:67 .getRecursivelyReferencedFragmentsForOperations(operationDefs) (NoUnusedFragmentsRule
+    -> ASTValidationContext.getRecursivelyReferencedFragmentsForOperations)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:280 collectConflictsBetweenFieldsAndFragment( (findConflictsWithinSelectionSet
+    -> collectConflictsBetweenFieldsAndFragment)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:336 const fragment = validationContext.getFragment(fragmentName);
+    (collectConflictsBetweenFieldsAndFragment -> ASTValidationContext.getFragment)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:408 const fragment1 = validationContext.getFragment(fragmentName1);
+    (collectConflictsBetweenFragments -> ASTValidationContext.getFragment)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:503 collectConflictsBetweenFieldsAndFragment( (findConflictsBetweenSubSelectionSets
+    -> collectConflictsBetweenFieldsAndFragment)
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:86 const fragType = getFragmentType(context, fragName); (PossibleFragmentSpreadsRule
+    -> getFragmentType)
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:110 const frag = context.getFragment(name); (getFragmentType ->
+    ASTValidationContext.getFragment)
+  - src/validation/rules/PossibleTypeExtensionsRule.ts:59 for (const def of context.getDocument().definitions) { (PossibleTypeExtensionsRule
+    -> ASTValidationContext.getDocument)
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:63 ...ProvidedRequiredArgumentsOnDirectivesRule(context), (ProvidedRequiredArgumentsRule
+    -> ProvidedRequiredArgumentsOnDirectivesRule)
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:110 const astDefinitions = context.getDocument().definitions;
+    (ProvidedRequiredArgumentsOnDirectivesRule -> ASTValidationContext.getDocument)
+  - src/validation/rules/SingleFieldSubscriptionsRule.ts:94 const definitions = context.getDocument().definitions; (SingleFieldSubscriptionsRule
+    -> ASTValidationContext.getDocument)
+  - src/validation/rules/UniqueDirectivesPerLocationRule.ts:69 const astDefinitions = context.getDocument().definitions;
+    (UniqueDirectivesPerLocationRule -> ASTValidationContext.getDocument)

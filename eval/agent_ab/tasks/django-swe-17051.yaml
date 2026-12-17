@@ -1,0 +1,42 @@
+id: django-swe-17051
+repo: django-b7a17b0
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-17051
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  Allow returning IDs in QuerySet.bulk_create() when updating conflicts.
+  Description
+
+  Currently, when using bulk_create with a conflict handling flag turned on (e.g. ignore_conflicts or update_conflicts), the primary keys are not set in the returned queryset, as documented in bulk_create.
+  While I understand using ignore_conflicts can lead to PostgreSQL not returning the IDs when a row is ignored (see ​this SO thread), I don't understand why we don't return the IDs in the case of update_conflicts.
+  For instance:
+  MyModel.objects.bulk_create([MyModel(...)], update_conflicts=True, update_fields=[...], unique_fields=[...])
+  generates a query without a RETURNING my_model.id part:
+  INSERT INTO "my_model" (...)
+  VALUES (...)
+      ON CONFLICT(...) DO UPDATE ...
+  If I append the RETURNING my_model.id clause, the query is indeed valid and the ID is returned (checked with PostgreSQL).
+  I investigated a bit and ​this in Django source is where the returning_fields gets removed.
+  I believe we could discriminate the cases differently so as to keep those returning_fields in the case of update_conflicts.
+  This would be highly helpful when using bulk_create as a bulk upsert feature.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/db/models/query.py:QuerySet._batched_insert
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/db/models/query.py:1840 if bulk_return and on_conflict is None: (QuerySet._batched_insert: a line the gold patch
+    removes or rewrites)'

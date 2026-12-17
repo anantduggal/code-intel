@@ -1,0 +1,73 @@
+id: fd-deep3-dir-entry-path
+repo: fd
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `DirEntry.path` (defined in `src/dir_entry.rs`) changed, which functions and methods in the
+  library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls, up to
+  three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one
+  of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves it; a trait method
+  called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl). Do not count the function
+  itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 21
+truth:
+  items:
+  - src/dir_entry.rs:DirEntry.stripped_path
+  - src/dir_entry.rs:DirEntry.into_stripped_path
+  - src/dir_entry.rs:DirEntry.eq
+  - src/dir_entry.rs:DirEntry.partial_cmp
+  - src/dir_entry.rs:DirEntry.cmp
+  - src/exec/job.rs:job
+  - src/exec/job.rs:batch
+  - src/filesystem.rs:is_empty
+  - src/filetypes.rs:FileTypes.should_ignore
+  - src/output.rs:print_entry
+  - src/output.rs:print_entry_format
+  - src/output.rs:print_entry_colorized
+  - src/output.rs:print_entry_uncolorized_base
+  - src/output.rs:print_entry_uncolorized
+  - src/walk.rs:ReceiverBuffer.poll
+  - src/walk.rs:ReceiverBuffer.print
+  - src/walk.rs:ReceiverBuffer.stream
+  - src/walk.rs:WorkerState.receive
+  - src/walk.rs:WorkerState.spawn_senders
+  - src/walk.rs:WorkerState.scan
+  - src/walk.rs:scan
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/fd-10.2.0 && rust-analyzer scip . --output ../../oracle-out/fd-10.2.0.scip, run by the lang-native lane
+    2026-12-16 01:54 (exact command line not recorded; oracle-out/fd-10.2.0.log shows cargo metadata failed offline (crates.io
+    blocked) and rust-analyzer fell back to cargo metadata --no-deps, so this is a no-deps index); converted by python -m
+    eval.agent_ab.callgraph_scip --index $INDEXES/fd-10.2.0.scip --repo $SRC/fd-10.2.0 (placeholders: $WORK a work dir;
+    $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers
+    in the non-test code: 7 direct, 9 at level 2, 5 at level 3. Target chosen by the pre-registered rule in impact_tasks.py;
+    no hand edits.'
+  evidence:
+  - src/dir_entry.rs:59 strip_current_dir(self.path()) (DirEntry.stripped_path -> DirEntry.path)
+  - src/dir_entry.rs:68 self.stripped_path(config).to_path_buf() (DirEntry.into_stripped_path -> DirEntry.stripped_path)
+  - src/dir_entry.rs:107 self.path() == other.path() (DirEntry.eq -> DirEntry.path)
+  - src/dir_entry.rs:116 Some(self.cmp(other)) (DirEntry.partial_cmp -> DirEntry.cmp)
+  - src/dir_entry.rs:123 self.path().cmp(other.path()) (DirEntry.cmp -> DirEntry.path)
+  - src/exec/job.rs:38 dir_entry.stripped_path(config), (job -> DirEntry.stripped_path)
+  - src/exec/job.rs:57 WorkerResult::Entry(dir_entry) => Some(dir_entry.into_stripped_path(config)), (batch -> DirEntry.into_stripped_path)
+  - src/filesystem.rs:47 if let Ok(mut entries) = fs::read_dir(entry.path()) { (is_empty -> DirEntry.path)
+  - src/filetypes.rs:30 || (self.executables_only && !entry.path().executable()) (FileTypes.should_ignore -> DirEntry.path)
+  - src/output.rs:19 if let Some(url) = PathUrl::new(entry.path()) { (print_entry -> DirEntry.path)
+  - src/output.rs:75 entry.stripped_path(config), (print_entry_format -> DirEntry.stripped_path)
+  - src/output.rs:91 let path = entry.stripped_path(config); (print_entry_colorized -> DirEntry.stripped_path)
+  - src/output.rs:140 let path = entry.stripped_path(config); (print_entry_uncolorized_base -> DirEntry.stripped_path)
+  - src/output.rs:172 stdout.write_all(entry.stripped_path(config).as_os_str().as_bytes())?; (print_entry_uncolorized ->
+    DirEntry.stripped_path)
+  - src/walk.rs:216 self.print(&dir_entry)?; (ReceiverBuffer.poll -> ReceiverBuffer.print)
+  - src/walk.rs:253 if let Err(e) = output::print_entry(&mut self.stdout, entry, self.config) { (ReceiverBuffer.print ->
+    print_entry)
+  - src/walk.rs:275 self.print(&path)?; (ReceiverBuffer.stream -> ReceiverBuffer.print)
+  - src/walk.rs:430 .spawn(|| exec::job(rx.into_iter().flatten(), cmd, &out_perm, config)); (WorkerState.receive -> job)
+  - src/walk.rs:512 let entry_path = entry.path(); (WorkerState.spawn_senders -> DirEntry.path)
+  - src/walk.rs:653 self.spawn_senders(walker, tx); (WorkerState.scan -> WorkerState.spawn_senders)
+  - src/walk.rs:672 WorkerState::new(patterns, config).scan(paths) (scan -> WorkerState.scan)

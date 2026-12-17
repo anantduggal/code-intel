@@ -1,0 +1,69 @@
+id: click-deep3-term-len
+repo: click
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `term_len` (defined in `src/click/_compat.py`) changed, which functions and methods in the
+  non-test code (not tests or examples) could be affected through calls, up to three levels: the ones that call it directly,
+  the ones that call one of those direct callers, and the ones that call one of those second-level callers? Count only explicit
+  calls in the source code (a call that resolves to that function or method, including through `self.`). Do not count the
+  function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 18
+truth:
+  items:
+  - src/click/_termui_impl.py:ProgressBar.__enter__
+  - src/click/_termui_impl.py:ProgressBar.__iter__
+  - src/click/_termui_impl.py:ProgressBar.render_progress
+  - src/click/_termui_impl.py:ProgressBar.update
+  - src/click/_termui_impl.py:ProgressBar.generator
+  - src/click/core.py:Command.get_usage
+  - src/click/core.py:Command.format_usage
+  - src/click/core.py:Command.format_help
+  - src/click/core.py:Command.format_help_text
+  - src/click/core.py:Command.format_options
+  - src/click/core.py:Command.format_epilog
+  - src/click/core.py:MultiCommand.format_options
+  - src/click/core.py:MultiCommand.format_commands
+  - src/click/formatting.py:measure_table
+  - src/click/formatting.py:wrap_text
+  - src/click/formatting.py:HelpFormatter.write_usage
+  - src/click/formatting.py:HelpFormatter.write_text
+  - src/click/formatting.py:HelpFormatter.write_dl
+  source: oracle
+  method: 'scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth, made by: PATH=$TOOLS/py312-empty/bin:$PATH
+    node $TOOLS/scip-python/node_modules/@sourcegraph/scip-python/index.js index --cwd $SRC/click --project-name click --project-version
+    8.1.8 --environment $TOOLS/scip-python-env-empty.json --output $INDEXES/click-8.1.8.scip --show-progress-rate-limit
+    60 (scip-python 0.6.8, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab
+    lane) that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then
+    installs the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the
+    registry sha512 integrity; Node v24.20.0; python3 is an empty venv of CPython 3.12.14 and the environment file is [],
+    so no third-party package is resolved; the repo''s own pyproject.toml settings apply: its [tool.pyright] includes only
+    src/click and tests/typing and sets pythonVersion 3.8; index sha256 ae4bf9ae94141d0933e068f80cd250d4306d597ae40c5582cc2d1de2b95d4655);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/click-8.1.8.scip --repo $SRC/click (placeholders:
+    $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the non-test code:
+    5 direct, 8 at level 2, 5 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/click/_termui_impl.py:111 self.render_progress() (ProgressBar.__enter__ -> ProgressBar.render_progress)
+  - src/click/_termui_impl.py:125 self.render_progress() (ProgressBar.__iter__ -> ProgressBar.render_progress)
+  - src/click/_termui_impl.py:247 clutter_length = term_len(self.format_progress_line()) (ProgressBar.render_progress ->
+    term_len)
+  - src/click/_termui_impl.py:320 self.render_progress() (ProgressBar.update -> ProgressBar.render_progress)
+  - src/click/_termui_impl.py:353 self.render_progress() (ProgressBar.generator -> ProgressBar.render_progress)
+  - src/click/core.py:1257 self.format_usage(ctx, formatter) (Command.get_usage -> Command.format_usage)
+  - src/click/core.py:1275 formatter.write_usage(ctx.command_path, " ".join(pieces)) (Command.format_usage -> HelpFormatter.write_usage)
+  - src/click/core.py:1365 self.format_usage(ctx, formatter) (Command.format_help -> Command.format_usage)
+  - src/click/core.py:1385 formatter.write_text(text) (Command.format_help_text -> HelpFormatter.write_text)
+  - src/click/core.py:1397 formatter.write_dl(opts) (Command.format_options -> HelpFormatter.write_dl)
+  - src/click/core.py:1406 formatter.write_text(epilog) (Command.format_epilog -> HelpFormatter.write_text)
+  - src/click/core.py:1572 super().format_options(ctx, formatter) (MultiCommand.format_options -> Command.format_options)
+  - src/click/core.py:1646 formatter.write_dl(rows) (MultiCommand.format_commands -> HelpFormatter.write_dl)
+  - src/click/formatting.py:17 widths[idx] = max(widths.get(idx, 0), term_len(col)) (measure_table -> term_len)
+  - src/click/formatting.py:85 orig_len = term_len(line) (wrap_text -> term_len)
+  - 'src/click/formatting.py:161 if text_width >= (term_len(usage_prefix) + 20): (HelpFormatter.write_usage -> term_len)'
+  - src/click/formatting.py:200 wrap_text( (HelpFormatter.write_text -> wrap_text)
+  - 'src/click/formatting.py:236 if term_len(first) <= first_col - col_spacing: (HelpFormatter.write_dl -> term_len)'

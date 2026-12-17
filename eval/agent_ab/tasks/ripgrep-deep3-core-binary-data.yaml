@@ -1,0 +1,74 @@
+id: ripgrep-deep3-core-binary-data
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Core.binary_data` (defined in `crates/searcher/src/searcher/core.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 19
+truth:
+  items:
+  - crates/searcher/src/searcher/core.rs:Core.matched
+  - crates/searcher/src/searcher/core.rs:Core.detect_binary
+  - crates/searcher/src/searcher/core.rs:Core.before_context_by_line
+  - crates/searcher/src/searcher/core.rs:Core.after_context_by_line
+  - crates/searcher/src/searcher/core.rs:Core.other_context_by_line
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_slow
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast_invert
+  - crates/searcher/src/searcher/core.rs:Core.sink_matched
+  - crates/searcher/src/searcher/core.rs:Core.sink_before_context
+  - crates/searcher/src/searcher/core.rs:Core.sink_after_context
+  - crates/searcher/src/searcher/core.rs:Core.sink_other_context
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.run
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.fill
+  - crates/searcher/src/searcher/glue.rs:SliceByLine.run
+  - crates/searcher/src/searcher/glue.rs:MultiLine.run
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_file_maybe_path
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_reader
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_slice
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    2 direct, 7 at level 2, 10 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/searcher/src/searcher/core.rs:104 self.sink_matched(buf, range) (Core.matched -> Core.sink_matched)
+  - crates/searcher/src/searcher/core.rs:231 if !self.binary_data(offset as u64)? { (Core.detect_binary -> Core.binary_data)
+  - crates/searcher/src/searcher/core.rs:269 if !self.sink_before_context(buf, &line)? { (Core.before_context_by_line ->
+    Core.sink_before_context)
+  - crates/searcher/src/searcher/core.rs:297 if !self.sink_matched(buf, &line)? { (Core.after_context_by_line -> Core.sink_matched)
+  - crates/searcher/src/searcher/core.rs:323 if !self.sink_other_context(buf, &line)? { (Core.other_context_by_line -> Core.sink_other_context)
+  - crates/searcher/src/searcher/core.rs:366 if !self.sink_matched(buf, &line)? { (Core.match_by_line_slow -> Core.sink_matched)
+  - crates/searcher/src/searcher/core.rs:412 if !self.sink_matched(buf, &line)? { (Core.match_by_line_fast -> Core.sink_matched)
+  - crates/searcher/src/searcher/core.rs:465 if !self.sink_matched(buf, &line)? { (Core.match_by_line_fast_invert -> Core.sink_matched)
+  - crates/searcher/src/searcher/core.rs:527 if self.binary && self.detect_binary(buf, range)? { (Core.sink_matched -> Core.detect_binary)
+  - crates/searcher/src/searcher/core.rs:561 if self.binary && self.detect_binary(buf, range)? { (Core.sink_before_context
+    -> Core.detect_binary)
+  - crates/searcher/src/searcher/core.rs:592 if self.binary && self.detect_binary(buf, range)? { (Core.sink_after_context
+    -> Core.detect_binary)
+  - crates/searcher/src/searcher/core.rs:622 if self.binary && self.detect_binary(buf, range)? { (Core.sink_other_context
+    -> Core.detect_binary)
+  - crates/searcher/src/searcher/glue.rs:40 while self.fill()? { (ReadByLine.run -> ReadByLine.fill)
+  - crates/searcher/src/searcher/glue.rs:71 if !self.core.binary_data(offset)? { (ReadByLine.fill -> Core.binary_data)
+  - crates/searcher/src/searcher/glue.rs:122 if !self.core.detect_binary(self.slice, &binary_range)? { (SliceByLine.run
+    -> Core.detect_binary)
+  - crates/searcher/src/searcher/glue.rs:171 if !self.core.detect_binary(self.slice, &binary_range)? { (MultiLine.run ->
+    Core.detect_binary)
+  - crates/searcher/src/searcher/mod.rs:709 .run() (Searcher.search_file_maybe_path -> MultiLine.run)
+  - crates/searcher/src/searcher/mod.rs:763 ReadByLine::new(self, matcher, rdr, write_to).run() (Searcher.search_reader
+    -> ReadByLine.run)
+  - crates/searcher/src/searcher/mod.rs:793 SliceByLine::new(self, matcher, slice, write_to).run() (Searcher.search_slice
+    -> SliceByLine.run)

@@ -1,0 +1,64 @@
+id: ripgrep-deep3-decimal-formatter-new
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `DecimalFormatter.new` (defined in `crates/printer/src/util.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 15
+truth:
+  items:
+  - crates/printer/src/hyperlink/mod.rs:Part.interpolate_to
+  - crates/printer/src/hyperlink/mod.rs:Interpolator.begin
+  - crates/printer/src/path.rs:PathPrinter.start_hyperlink
+  - crates/printer/src/standard.rs:StandardImpl.sink_fast
+  - crates/printer/src/standard.rs:StandardImpl.sink_fast_multi_line
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_line
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_line_only_matching
+  - crates/printer/src/standard.rs:StandardImpl.sink_slow_multi_per_match
+  - crates/printer/src/standard.rs:StandardImpl.write_prelude
+  - crates/printer/src/standard.rs:StandardImpl.start_hyperlink
+  - crates/printer/src/standard.rs:PreludeWriter.write_line_number
+  - crates/printer/src/standard.rs:PreludeWriter.write_column_number
+  - crates/printer/src/standard.rs:PreludeWriter.write_byte_offset
+  - crates/printer/src/summary.rs:SummarySink.start_hyperlink
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    4 direct, 2 at level 2, 9 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/printer/src/hyperlink/mod.rs:551 let line = DecimalFormatter::new(values.line.unwrap_or(1)); (Part.interpolate_to
+    -> DecimalFormatter.new)
+  - crates/printer/src/hyperlink/mod.rs:660 part.interpolate_to(self.config.environment(), values, &mut buf); (Interpolator.begin
+    -> Part.interpolate_to)
+  - crates/printer/src/path.rs:174 self.interpolator.begin(&values, &mut self.wtr) (PathPrinter.start_hyperlink -> Interpolator.begin)
+  - crates/printer/src/standard.rs:955 self.write_prelude( (StandardImpl.sink_fast -> StandardImpl.write_prelude)
+  - crates/printer/src/standard.rs:980 self.write_prelude( (StandardImpl.sink_fast_multi_line -> StandardImpl.write_prelude)
+  - crates/printer/src/standard.rs:1000 self.write_prelude( (StandardImpl.sink_slow -> StandardImpl.write_prelude)
+  - crates/printer/src/standard.rs:1047 self.write_prelude( (StandardImpl.sink_slow_multi_line -> StandardImpl.write_prelude)
+  - crates/printer/src/standard.rs:1092 self.write_prelude( (StandardImpl.sink_slow_multi_line_only_matching -> StandardImpl.write_prelude)
+  - crates/printer/src/standard.rs:1130 self.write_prelude( (StandardImpl.sink_slow_multi_per_match -> StandardImpl.write_prelude)
+  - crates/printer/src/standard.rs:1185 prelude.write_line_number(line_number)?; (StandardImpl.write_prelude -> PreludeWriter.write_line_number)
+  - crates/printer/src/standard.rs:1465 self.sink.interpolator.begin(&values, &mut *self.wtr().borrow_mut()) (StandardImpl.start_hyperlink
+    -> Interpolator.begin)
+  - crates/printer/src/standard.rs:1684 let n = DecimalFormatter::new(line_number); (PreludeWriter.write_line_number ->
+    DecimalFormatter.new)
+  - crates/printer/src/standard.rs:1698 let n = DecimalFormatter::new(column_number); (PreludeWriter.write_column_number
+    -> DecimalFormatter.new)
+  - crates/printer/src/standard.rs:1711 let n = DecimalFormatter::new(offset); (PreludeWriter.write_byte_offset -> DecimalFormatter.new)
+  - crates/printer/src/summary.rs:601 self.interpolator.begin(&values, &mut *self.summary.wtr.borrow_mut()) (SummarySink.start_hyperlink
+    -> Interpolator.begin)

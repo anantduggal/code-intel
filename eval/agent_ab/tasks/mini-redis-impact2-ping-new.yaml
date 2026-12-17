@@ -1,0 +1,36 @@
+id: mini-redis-impact2-ping-new
+repo: mini-redis
+class: impact
+tier: generated
+split: dev
+split_note: moved from held-out 2026-12-16 before any held-out run; the Rust graph was tuned on this repo against this oracle (ci-lang-native)
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Ping.new` (defined in `src/cmd/ping.rs`) changed, which functions and methods in the library
+  and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s
+  method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/bin/cli.rs:main
+  - src/clients/client.rs:Client.ping
+  - src/cmd/mod.rs:Command.from_frame
+  - src/cmd/ping.rs:Ping.parse_frames
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/mini-redis && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip .
+    --output ../../oracle-out/mini-redis.full.scip > ../../oracle-out/mini-redis.full.log 2>&1 (lang-native STATUS.md READY-TO-RUN,
+    run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/mini-redis.full.scip --repo $SRC/mini-redis) (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES
+    the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code: 2 direct,
+    2 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/bin/cli.rs:91 let value = client.ping(msg).await?; (main -> Client.ping)
+  - src/clients/client.rs:114 let frame = Ping::new(msg).into_frame(); (Client.ping -> Ping.new)
+  - src/cmd/mod.rs:65 "ping" => Command::Ping(Ping::parse_frames(&mut parse)?), (Command.from_frame -> Ping.parse_frames)
+  - src/cmd/ping.rs:44 Ok(msg) => Ok(Ping::new(Some(msg))), (Ping.parse_frames -> Ping.new)

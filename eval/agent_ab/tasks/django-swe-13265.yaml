@@ -1,0 +1,72 @@
+id: django-swe-13265
+repo: django-b2b0711
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-13265
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  AlterOrderWithRespectTo() with ForeignKey crash when _order is included in Index().
+  Description
+
+      class Meta:
+          db_table = 'look_image'
+          order_with_respect_to = 'look'
+          indexes = [
+              models.Index(fields=['look', '_order']),
+              models.Index(fields=['created_at']),
+              models.Index(fields=['updated_at']),
+          ]
+  migrations.CreateModel(
+              name='LookImage',
+              fields=[
+                  ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                  ('look', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='images', to='posts.Look', verbose_name='LOOK')),
+                  ('image_url', models.URLField(blank=True, max_length=10000, null=True)),
+                  ('image', models.ImageField(max_length=2000, upload_to='')),
+                  ('deleted', models.DateTimeField(editable=False, null=True)),
+                  ('created_at', models.DateTimeField(auto_now_add=True)),
+                  ('updated_at', models.DateTimeField(auto_now=True)),
+              ],
+          ),
+          migrations.AddIndex(
+              model_name='lookimage',
+              index=models.Index(fields=['look', '_order'], name='look_image_look_id_eaff30_idx'),
+          ),
+          migrations.AddIndex(
+              model_name='lookimage',
+              index=models.Index(fields=['created_at'], name='look_image_created_f746cf_idx'),
+          ),
+          migrations.AddIndex(
+              model_name='lookimage',
+              index=models.Index(fields=['updated_at'], name='look_image_updated_aceaf9_idx'),
+          ),
+          migrations.AlterOrderWithRespectTo(
+              name='lookimage',
+              order_with_respect_to='look',
+          ),
+  I added orders_with_respect_to in new model class's Meta class and also made index for '_order' field by combining with other field. And a new migration file based on the model looks like the code above.
+  The problem is operation AlterOrderWithRespectTo after AddIndex of '_order' raising error because '_order' field had not been created yet.
+  It seems to be AlterOrderWithRespectTo has to proceed before AddIndex of '_order'.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/db/migrations/autodetector.py:MigrationAutodetector._detect_changes
+  - django/db/migrations/autodetector.py:MigrationAutodetector.generate_created_models
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/db/migrations/autodetector.py:190 self.generate_altered_order_with_respect_to() (MigrationAutodetector._detect_changes:
+    a line the gold patch removes or rewrites)'
+  - 'django/db/migrations/autodetector.py:657 if order_with_respect_to: (MigrationAutodetector.generate_created_models:
+    a line the gold patch removes or rewrites)'

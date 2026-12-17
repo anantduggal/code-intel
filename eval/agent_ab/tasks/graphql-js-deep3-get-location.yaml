@@ -1,0 +1,178 @@
+id: graphql-js-deep3-get-location
+repo: graphql-js
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `getLocation` (defined in `src/language/location.ts`) changed, which functions and methods
+  in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three levels:
+  the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level
+  callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript checker resolves to
+  it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 67
+truth:
+  items:
+  - src/error/GraphQLError.ts:GraphQLError.constructor
+  - src/error/GraphQLError.ts:GraphQLError.toString
+  - src/error/GraphQLError.ts:printError
+  - src/error/locatedError.ts:locatedError
+  - src/error/syntaxError.ts:syntaxError
+  - src/execution/execute.ts:buildExecutionContext
+  - src/execution/execute.ts:executeOperation
+  - src/execution/execute.ts:completeListValue
+  - src/execution/execute.ts:ensureValidRuntimeType
+  - src/execution/execute.ts:invalidReturnTypeError
+  - src/execution/subscribe.ts:executeSubscription
+  - src/execution/values.ts:getVariableValues
+  - src/execution/values.ts:coerceVariableValues
+  - src/execution/values.ts:getArgumentValues
+  - src/language/location.ts:getLocations
+  - src/language/printLocation.ts:printLocation
+  - src/type/assertName.ts:assertName
+  - src/type/assertName.ts:assertEnumValueName
+  - src/type/definition.ts:GraphQLEnumType.serialize
+  - src/type/definition.ts:GraphQLEnumType.parseValue
+  - src/type/definition.ts:GraphQLEnumType.parseLiteral
+  - src/type/validate.ts:SchemaValidationContext.reportError
+  - src/utilities/assertValidName.ts:isValidNameError
+  - src/utilities/coerceInputValue.ts:coerceInputValueImpl
+  - src/utilities/getOperationRootType.ts:getOperationRootType
+  - src/validation/rules/ExecutableDefinitionsRule.ts:ExecutableDefinitionsRule
+  - src/validation/rules/FieldsOnCorrectTypeRule.ts:FieldsOnCorrectTypeRule
+  - src/validation/rules/FragmentsOnCompositeTypesRule.ts:FragmentsOnCompositeTypesRule
+  - src/validation/rules/KnownArgumentNamesRule.ts:KnownArgumentNamesRule
+  - src/validation/rules/KnownArgumentNamesRule.ts:KnownArgumentNamesOnDirectivesRule
+  - src/validation/rules/KnownDirectivesRule.ts:KnownDirectivesRule
+  - src/validation/rules/KnownFragmentNamesRule.ts:KnownFragmentNamesRule
+  - src/validation/rules/KnownTypeNamesRule.ts:KnownTypeNamesRule
+  - src/validation/rules/LoneAnonymousOperationRule.ts:LoneAnonymousOperationRule
+  - src/validation/rules/LoneSchemaDefinitionRule.ts:LoneSchemaDefinitionRule
+  - src/validation/rules/MaxIntrospectionDepthRule.ts:MaxIntrospectionDepthRule
+  - src/validation/rules/NoFragmentCyclesRule.ts:NoFragmentCyclesRule
+  - src/validation/rules/NoUndefinedVariablesRule.ts:NoUndefinedVariablesRule
+  - src/validation/rules/NoUnusedFragmentsRule.ts:NoUnusedFragmentsRule
+  - src/validation/rules/NoUnusedVariablesRule.ts:NoUnusedVariablesRule
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:OverlappingFieldsCanBeMergedRule
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:PossibleFragmentSpreadsRule
+  - src/validation/rules/PossibleTypeExtensionsRule.ts:PossibleTypeExtensionsRule
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:ProvidedRequiredArgumentsRule
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:ProvidedRequiredArgumentsOnDirectivesRule
+  - src/validation/rules/ScalarLeafsRule.ts:ScalarLeafsRule
+  - src/validation/rules/SingleFieldSubscriptionsRule.ts:SingleFieldSubscriptionsRule
+  - src/validation/rules/UniqueArgumentDefinitionNamesRule.ts:UniqueArgumentDefinitionNamesRule
+  - src/validation/rules/UniqueArgumentNamesRule.ts:UniqueArgumentNamesRule
+  - src/validation/rules/UniqueDirectiveNamesRule.ts:UniqueDirectiveNamesRule
+  - src/validation/rules/UniqueDirectivesPerLocationRule.ts:UniqueDirectivesPerLocationRule
+  - src/validation/rules/UniqueEnumValueNamesRule.ts:UniqueEnumValueNamesRule
+  - src/validation/rules/UniqueFieldDefinitionNamesRule.ts:UniqueFieldDefinitionNamesRule
+  - src/validation/rules/UniqueFragmentNamesRule.ts:UniqueFragmentNamesRule
+  - src/validation/rules/UniqueInputFieldNamesRule.ts:UniqueInputFieldNamesRule
+  - src/validation/rules/UniqueOperationNamesRule.ts:UniqueOperationNamesRule
+  - src/validation/rules/UniqueOperationTypesRule.ts:UniqueOperationTypesRule
+  - src/validation/rules/UniqueTypeNamesRule.ts:UniqueTypeNamesRule
+  - src/validation/rules/UniqueVariableNamesRule.ts:UniqueVariableNamesRule
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:ValuesOfCorrectTypeRule
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:isValidValueNode
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:validateOneOfInputObject
+  - src/validation/rules/VariablesAreInputTypesRule.ts:VariablesAreInputTypesRule
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:VariablesInAllowedPositionRule
+  - src/validation/rules/custom/NoDeprecatedCustomRule.ts:NoDeprecatedCustomRule
+  - src/validation/rules/custom/NoSchemaIntrospectionCustomRule.ts:NoSchemaIntrospectionCustomRule
+  - src/validation/validate.ts:validate
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 2 direct, 2 at level 2, 63 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/error/GraphQLError.ts:259 ? getLocations(positions.map((start) => ({ source, start }))) (GraphQLError.constructor
+    -> getLocations)
+  - src/error/GraphQLError.ts:332 output += '\n\n' + printLocation(node.loc); (GraphQLError.toString -> printLocation)
+  - src/error/GraphQLError.ts:435 return error.toString(); (printError -> GraphQLError.toString)
+  - src/error/locatedError.ts:48 return new GraphQLError(originalError.message, { (locatedError -> GraphQLError.constructor)
+  - 'src/error/syntaxError.ts:30 return new GraphQLError(`Syntax Error: ${description}`, { (syntaxError -> GraphQLError.constructor)'
+  - src/execution/execute.ts:539 new GraphQLError( (buildExecutionContext -> GraphQLError.constructor)
+  - src/execution/execute.ts:608 throw new GraphQLError( (executeOperation -> GraphQLError.constructor)
+  - src/execution/execute.ts:983 throw new GraphQLError( (completeListValue -> GraphQLError.constructor)
+  - src/execution/execute.ts:1127 throw new GraphQLError( (ensureValidRuntimeType -> GraphQLError.constructor)
+  - src/execution/execute.ts:1223 return new GraphQLError( (invalidReturnTypeError -> GraphQLError.constructor)
+  - src/execution/subscribe.ts:394 throw new GraphQLError( (executeSubscription -> GraphQLError.constructor)
+  - src/execution/values.ts:138 throw new GraphQLError( (getVariableValues -> GraphQLError.constructor)
+  - src/execution/values.ts:173 new GraphQLError( (coerceVariableValues -> GraphQLError.constructor)
+  - src/execution/values.ts:311 throw new GraphQLError( (getArgumentValues -> GraphQLError.constructor)
+  - src/language/location.ts:44 return locations.map(({ source, start }) => getLocation(source, start)); (getLocations ->
+    getLocation)
+  - src/language/printLocation.ts:27 getLocation(location.source, location.start), (printLocation -> getLocation)
+  - src/type/assertName.ts:26 throw new GraphQLError('Expected name to be a non-empty string.'); (assertName -> GraphQLError.constructor)
+  - 'src/type/assertName.ts:60 throw new GraphQLError(`Enum values cannot be named: ${name}`); (assertEnumValueName -> GraphQLError.constructor)'
+  - src/type/definition.ts:3595 throw new GraphQLError( (GraphQLEnumType.serialize -> GraphQLError.constructor)
+  - src/type/definition.ts:3631 throw new GraphQLError( (GraphQLEnumType.parseValue -> GraphQLError.constructor)
+  - src/type/definition.ts:3679 throw new GraphQLError( (GraphQLEnumType.parseLiteral -> GraphQLError.constructor)
+  - 'src/type/validate.ts:135 this._errors.push(new GraphQLError(message, { nodes: _nodes })); (SchemaValidationContext.reportError
+    -> GraphQLError.constructor)'
+  - src/utilities/assertValidName.ts:54 return new GraphQLError( (isValidNameError -> GraphQLError.constructor)
+  - src/utilities/coerceInputValue.ts:131 new GraphQLError( (coerceInputValueImpl -> GraphQLError.constructor)
+  - src/utilities/getOperationRootType.ts:43 throw new GraphQLError( (getOperationRootType -> GraphQLError.constructor)
+  - src/validation/rules/ExecutableDefinitionsRule.ts:61 new GraphQLError(`The ${defName} definition is not executable.`,
+    { (ExecutableDefinitionsRule -> GraphQLError.constructor)
+  - src/validation/rules/FieldsOnCorrectTypeRule.ts:93 new GraphQLError( (FieldsOnCorrectTypeRule -> GraphQLError.constructor)
+  - src/validation/rules/FragmentsOnCompositeTypesRule.ts:63 new GraphQLError( (FragmentsOnCompositeTypesRule -> GraphQLError.constructor)
+  - src/validation/rules/KnownArgumentNamesRule.ts:72 new GraphQLError( (KnownArgumentNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/KnownArgumentNamesRule.ts:125 new GraphQLError( (KnownArgumentNamesOnDirectivesRule -> GraphQLError.constructor)
+  - 'src/validation/rules/KnownDirectivesRule.ts:81 new GraphQLError(`Unknown directive "@${name}".`, { nodes: node }),
+    (KnownDirectivesRule -> GraphQLError.constructor)'
+  - src/validation/rules/KnownFragmentNamesRule.ts:51 new GraphQLError(`Unknown fragment "${fragmentName}".`, { (KnownFragmentNamesRule
+    -> GraphQLError.constructor)
+  - src/validation/rules/KnownTypeNamesRule.ts:92 new GraphQLError( (KnownTypeNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/LoneAnonymousOperationRule.ts:60 new GraphQLError( (LoneAnonymousOperationRule -> GraphQLError.constructor)
+  - src/validation/rules/LoneSchemaDefinitionRule.ts:49 new GraphQLError( (LoneSchemaDefinitionRule -> GraphQLError.constructor)
+  - src/validation/rules/MaxIntrospectionDepthRule.ts:140 new GraphQLError('Maximum introspection depth exceeded', { (MaxIntrospectionDepthRule
+    -> GraphQLError.constructor)
+  - src/validation/rules/NoFragmentCyclesRule.ts:105 new GraphQLError( (NoFragmentCyclesRule -> GraphQLError.constructor)
+  - src/validation/rules/NoUndefinedVariablesRule.ts:61 new GraphQLError( (NoUndefinedVariablesRule -> GraphQLError.constructor)
+  - src/validation/rules/NoUnusedFragmentsRule.ts:74 new GraphQLError(`Fragment "${fragName}" is never used.`, { (NoUnusedFragmentsRule
+    -> GraphQLError.constructor)
+  - src/validation/rules/NoUnusedVariablesRule.ts:66 new GraphQLError( (NoUnusedVariablesRule -> GraphQLError.constructor)
+  - src/validation/rules/OverlappingFieldsCanBeMergedRule.ts:126 new GraphQLError( (OverlappingFieldsCanBeMergedRule ->
+    GraphQLError.constructor)
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:77 new GraphQLError( (PossibleFragmentSpreadsRule -> GraphQLError.constructor)
+  - src/validation/rules/PossibleTypeExtensionsRule.ts:90 new GraphQLError(`Cannot extend non-${kindStr} type "${typeName}".`,
+    { (PossibleTypeExtensionsRule -> GraphQLError.constructor)
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:81 new GraphQLError( (ProvidedRequiredArgumentsRule -> GraphQLError.constructor)
+  - src/validation/rules/ProvidedRequiredArgumentsRule.ts:141 new GraphQLError( (ProvidedRequiredArgumentsOnDirectivesRule
+    -> GraphQLError.constructor)
+  - src/validation/rules/ScalarLeafsRule.ts:56 new GraphQLError( (ScalarLeafsRule -> GraphQLError.constructor)
+  - src/validation/rules/SingleFieldSubscriptionsRule.ts:115 new GraphQLError( (SingleFieldSubscriptionsRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueArgumentDefinitionNamesRule.ts:91 new GraphQLError( (UniqueArgumentDefinitionNamesRule ->
+    GraphQLError.constructor)
+  - src/validation/rules/UniqueArgumentNamesRule.ts:67 new GraphQLError( (UniqueArgumentNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueDirectiveNamesRule.ts:46 new GraphQLError( (UniqueDirectiveNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueDirectivesPerLocationRule.ts:121 new GraphQLError( (UniqueDirectivesPerLocationRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueEnumValueNamesRule.ts:72 new GraphQLError( (UniqueEnumValueNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueFieldDefinitionNamesRule.ts:84 new GraphQLError( (UniqueFieldDefinitionNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueFragmentNamesRule.ts:53 new GraphQLError( (UniqueFragmentNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueInputFieldNamesRule.ts:76 new GraphQLError( (UniqueInputFieldNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueOperationNamesRule.ts:53 new GraphQLError( (UniqueOperationNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueOperationTypesRule.ts:69 new GraphQLError( (UniqueOperationTypesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueTypeNamesRule.ts:53 new GraphQLError( (UniqueTypeNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/UniqueVariableNamesRule.ts:60 new GraphQLError( (UniqueVariableNamesRule -> GraphQLError.constructor)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:95 new GraphQLError( (ValuesOfCorrectTypeRule -> GraphQLError.constructor)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:168 new GraphQLError( (isValidValueNode -> GraphQLError.constructor)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:222 new GraphQLError( (validateOneOfInputObject -> GraphQLError.constructor)
+  - src/validation/rules/VariablesAreInputTypesRule.ts:68 new GraphQLError( (VariablesAreInputTypesRule -> GraphQLError.constructor)
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:98 new GraphQLError( (VariablesInAllowedPositionRule -> GraphQLError.constructor)
+  - src/validation/rules/custom/NoDeprecatedCustomRule.ts:72 new GraphQLError( (NoDeprecatedCustomRule -> GraphQLError.constructor)
+  - src/validation/rules/custom/NoSchemaIntrospectionCustomRule.ts:60 new GraphQLError( (NoSchemaIntrospectionCustomRule
+    -> GraphQLError.constructor)
+  - src/validation/validate.ts:142 new GraphQLError( (validate -> GraphQLError.constructor)

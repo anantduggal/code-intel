@@ -1,0 +1,167 @@
+id: a11-rust-rust-bitcoin-4044
+repo: rust-bitcoin-58bb2b1
+class: localization
+tier: a11
+split: dev
+language: rust
+strata:
+- H2
+source: rebench-v2 rust-bitcoin__rust-bitcoin-4044
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  units: Remove alloc feature gating from `fee` module
+  If #3813 merges remove the `alloc` feature guarding because it is unnecessary.
+
+  Left as a separate issue so that #3813 is an internal change only.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - bitcoin/src/blockdata/transaction.rs:tests.transaction_version
+  - hashes/src/internal_macros.rs:general_hash_type
+  - hashes/src/internal_macros.rs:hash_type_no_default
+  - hashes/src/internal_macros.rs:impl_write
+  - hashes/src/lib.rs:GeneralHash
+  - hashes/src/lib.rs:tests
+  - hashes/src/sha256t/mod.rs:Hash
+  - io/src/hash.rs:GeneralHashExt
+  - io/src/hash.rs:GeneralHashExt.hash_reader
+  - io/src/hash.rs:T
+  - io/src/hash.rs:impl_write
+  - io/src/hash.rs:sealed
+  - io/src/hash.rs:sealed.Sealed
+  - io/src/hash.rs:sealed.T
+  - io/src/hash.rs:tests
+  - io/src/hash.rs:tests.RegHashTag
+  - io/src/hash.rs:tests.hmac
+  - io/src/hash.rs:tests.impl_hash_reader_test
+  - io/src/hash.rs:tests.regression_hmac_sha256_with_key
+  - io/src/hash.rs:tests.regression_hmac_sha512_with_key
+  - io/src/hash.rs:tests.regression_sha256t
+  - io/src/hash.rs:tests.regression_siphash24_with_key
+  - io/src/hash.rs:tests.siphash24
+  - io/src/hash.rs:tests.write_test
+  - io/src/lib.rs:hash
+  - primitives/src/transaction.rs:Version
+  - units/src/fee.rs:Amount
+  files:
+  - bitcoin/src/blockdata/transaction.rs
+  - hashes/src/hmac/mod.rs
+  - hashes/src/internal_macros.rs
+  - hashes/src/lib.rs
+  - hashes/src/sha256t/mod.rs
+  - io/src/hash.rs
+  - io/src/lib.rs
+  - primitives/src/transaction.rs
+  - units/src/fee.rs
+  hunks:
+  - path: bitcoin/src/blockdata/transaction.rs
+    start: 634
+    end: 634
+  - path: bitcoin/src/blockdata/transaction.rs
+    start: 1372
+    end: 1372
+  - path: bitcoin/src/blockdata/transaction.rs
+    start: 1376
+    end: 1376
+  - path: hashes/src/hmac/mod.rs
+    start: 158
+    end: 159
+  - path: hashes/src/internal_macros.rs
+    start: 94
+    end: 94
+  - path: hashes/src/internal_macros.rs
+    start: 153
+    end: 153
+  - path: hashes/src/internal_macros.rs
+    start: 165
+    end: 165
+  - path: hashes/src/internal_macros.rs
+    start: 167
+    end: 167
+  - path: hashes/src/internal_macros.rs
+    start: 174
+    end: 174
+  - path: hashes/src/internal_macros.rs
+    start: 182
+    end: 182
+  - path: hashes/src/lib.rs
+    start: 78
+    end: 78
+  - path: hashes/src/lib.rs
+    start: 239
+    end: 239
+  - path: hashes/src/lib.rs
+    start: 345
+    end: 345
+  - path: hashes/src/sha256t/mod.rs
+    start: 90
+    end: 90
+  - path: hashes/src/sha256t/mod.rs
+    start: 136
+    end: 136
+  - path: io/src/hash.rs
+    start: 1
+    end: 378
+  - path: io/src/lib.rs
+    start: 28
+    end: 30
+  - path: io/src/lib.rs
+    start: 36
+    end: 38
+  - path: io/src/lib.rs
+    start: 48
+    end: 49
+  - path: primitives/src/transaction.rs
+    start: 513
+    end: 513
+  - path: primitives/src/transaction.rs
+    start: 521
+    end: 521
+  - path: units/src/fee.rs
+    start: 36
+    end: 36
+  - path: units/src/fee.rs
+    start: 59
+    end: 59
+  added_files: []
+  file_level_only:
+  - hashes/src/hmac/mod.rs
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-rust==0.24.2, from the gold patch''s base-side hunks:'
+  - bitcoin/src/blockdata/transaction.rs:634-634
+  - bitcoin/src/blockdata/transaction.rs:1372-1372
+  - bitcoin/src/blockdata/transaction.rs:1376-1376
+  - hashes/src/hmac/mod.rs:158-159
+  - hashes/src/internal_macros.rs:94-94
+  - hashes/src/internal_macros.rs:153-153
+  - hashes/src/internal_macros.rs:165-165
+  - hashes/src/internal_macros.rs:167-167
+  - hashes/src/internal_macros.rs:174-174
+  - hashes/src/internal_macros.rs:182-182
+  - hashes/src/lib.rs:78-78
+  - hashes/src/lib.rs:239-239
+  - hashes/src/lib.rs:345-345
+  - hashes/src/sha256t/mod.rs:90-90
+  - hashes/src/sha256t/mod.rs:136-136
+  - io/src/hash.rs:1-378
+  - io/src/lib.rs:28-30
+  - io/src/lib.rs:36-38
+  - io/src/lib.rs:48-49
+  - primitives/src/transaction.rs:513-513
+  - primitives/src/transaction.rs:521-521
+  - units/src/fee.rs:36-36
+  - units/src/fee.rs:59-59
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

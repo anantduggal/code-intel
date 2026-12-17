@@ -1,0 +1,74 @@
+id: a11-rust-crossbeam-999
+repo: crossbeam-ce31c18
+class: localization
+tier: a11
+split: dev
+language: rust
+strata:
+- H2
+source: rebench-v2 crossbeam-rs__crossbeam-999
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Use own unix::JoinHandleExt trait
+  The standard library's extension traits are not intended to be implemented for types other than the standard library.
+  Actually, there are discussions about sealing them: rust-lang/rust#81213, rust-lang/rust#80634
+  As long as we actually have a crate that depends on it, the standard library won't seal it, but it seems preferable to use our own extension trait anyway.
+
+  https://github.com/crossbeam-rs/crossbeam/blob/a95c02ea75d236a3560cd85075f71f8982bbf307/crossbeam-utils/src/thread.rs#L550
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - crossbeam-deque/src/deque.rs:Buffer.clone
+  - crossbeam-epoch/src/atomic.rs:Shared.clone
+  files:
+  - crossbeam-deque/src/deque.rs
+  - crossbeam-epoch/src/atomic.rs
+  - crossbeam-utils/src/thread.rs
+  hunks:
+  - path: crossbeam-deque/src/deque.rs
+    start: 83
+    end: 86
+  - path: crossbeam-epoch/src/atomic.rs
+    start: 1172
+    end: 1175
+  - path: crossbeam-utils/src/thread.rs
+    start: 123
+    end: 123
+  - path: crossbeam-utils/src/thread.rs
+    start: 551
+    end: 553
+  - path: crossbeam-utils/src/thread.rs
+    start: 555
+    end: 564
+  - path: crossbeam-utils/src/thread.rs
+    start: 566
+    end: 575
+  - path: crossbeam-utils/src/thread.rs
+    start: 577
+    end: 581
+  added_files: []
+  file_level_only:
+  - crossbeam-utils/src/thread.rs
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-rust==0.24.2, from the gold patch''s base-side hunks:'
+  - crossbeam-deque/src/deque.rs:83-86
+  - crossbeam-epoch/src/atomic.rs:1172-1175
+  - crossbeam-utils/src/thread.rs:123-123
+  - crossbeam-utils/src/thread.rs:551-553
+  - crossbeam-utils/src/thread.rs:555-564
+  - crossbeam-utils/src/thread.rs:566-575
+  - crossbeam-utils/src/thread.rs:577-581
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

@@ -1,0 +1,89 @@
+id: chrono-deep3-get-days-forward-to-weekday
+repo: chrono
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `getDaysForwardToWeekday` (defined in `src/calculation/weekdays.ts`) changed, which functions
+  and methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to
+  three levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one
+  of those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript
+  checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 20
+truth:
+  items:
+  - src/calculation/weekdays.ts:createParsingComponentsAtWeekday
+  - src/calculation/weekdays.ts:getDaysToWeekday
+  - src/calculation/weekdays.ts:getDaysToWeekdayClosest
+  - src/common/refiners/ForwardDateRefiner.ts:ForwardDateRefiner.refine
+  - src/locales/ar/parsers/ARWeekdayParser.ts:ARWeekdayParser.innerExtract
+  - src/locales/de/parsers/DEWeekdayParser.ts:DEWeekdayParser.innerExtract
+  - src/locales/en/parsers/ENWeekdayParser.ts:ENWeekdayParser.innerExtract
+  - src/locales/es/parsers/ESWeekdayParser.ts:ESWeekdayParser.innerExtract
+  - src/locales/fi/parsers/FIWeekdayParser.ts:FIWeekdayParser.innerExtract
+  - src/locales/fr/parsers/FRWeekdayParser.ts:FRWeekdayParser.innerExtract
+  - src/locales/id/parsers/IDWeekdayParser.ts:IDWeekdayParser.innerExtract
+  - src/locales/it/parsers/ITWeekdayParser.ts:ITWeekdayParser.innerExtract
+  - src/locales/ja/parsers/JPWeekdayParser.ts:JPWeekdayParser.extract
+  - src/locales/ja/parsers/JPWeekdayWithParenthesesParser.ts:JPWeekdayWithParenthesesParser.extract
+  - src/locales/nl/parsers/NLWeekdayParser.ts:NLWeekdayParser.innerExtract
+  - src/locales/pt/parsers/PTWeekdayParser.ts:PTWeekdayParser.innerExtract
+  - src/locales/ru/parsers/RUWeekdayParser.ts:RUWeekdayParser.innerExtract
+  - src/locales/sv/parsers/SVWeekdayParser.ts:SVWeekdayParser.innerExtract
+  - src/locales/uk/parsers/UKWeekdayParser.ts:UKWeekdayParser.innerExtract
+  - src/locales/vi/parsers/VIWeekdayParser.ts:VIWeekdayParser.innerExtract
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/chrono --output $INDEXES/chrono-2.10.3.scip --no-progress-bar (scip-typescript 0.4.0 with typescript
+    5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane) that fetches
+    the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs the indexer
+    with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry sha512 integrity;
+    Node v24.20.0; the repo''s own tsconfig.json (include src and test); no node_modules in the checkout, so third-party
+    types stay unresolved; index sha256 ebc9502bc058e8321d16cef00528ee88160367a847442942afc8c85ef8ea9f47); converted by
+    python -m eval.agent_ab.callgraph_scip --index $INDEXES/chrono-2.10.3.scip --repo $SRC/chrono (placeholders: $SRC the
+    checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the non-test code: 3 direct,
+    1 at level 2, 16 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/calculation/weekdays.ts:18 const daysToWeekday = getDaysToWeekday(refDate, weekday, modifier); (createParsingComponentsAtWeekday
+    -> getDaysToWeekday)
+  - src/calculation/weekdays.ts:37 return getDaysForwardToWeekday(refDate, weekday); (getDaysToWeekday -> getDaysForwardToWeekday)
+  - src/calculation/weekdays.ts:68 const forward = getDaysForwardToWeekday(refDate, weekday); (getDaysToWeekdayClosest ->
+    getDaysForwardToWeekday)
+  - src/common/refiners/ForwardDateRefiner.ts:44 let daysToAdd = getDaysForwardToWeekday(refDate, result.start.get("weekday"))
+    || (ForwardDateRefiner.refine -> getDaysForwardToWeekday)
+  - src/locales/ar/parsers/ARWeekdayParser.ts:52 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ARWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/de/parsers/DEWeekdayParser.ts:47 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (DEWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/en/parsers/ENWeekdayParser.ts:70 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ENWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/es/parsers/ESWeekdayParser.ts:48 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ESWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/fi/parsers/FIWeekdayParser.ts:44 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (FIWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/fr/parsers/FRWeekdayParser.ts:44 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (FRWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/id/parsers/IDWeekdayParser.ts:46 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (IDWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/it/parsers/ITWeekdayParser.ts:55 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ITWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/ja/parsers/JPWeekdayParser.ts:33 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (JPWeekdayParser.extract -> createParsingComponentsAtWeekday)
+  - src/locales/ja/parsers/JPWeekdayWithParenthesesParser.ts:23 return createParsingComponentsAtWeekday(context.reference,
+    offset); (JPWeekdayWithParenthesesParser.extract -> createParsingComponentsAtWeekday)
+  - src/locales/nl/parsers/NLWeekdayParser.ts:44 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (NLWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/pt/parsers/PTWeekdayParser.ts:48 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (PTWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/ru/parsers/RUWeekdayParser.ts:47 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (RUWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/sv/parsers/SVWeekdayParser.ts:45 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (SVWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/uk/parsers/UKWeekdayParser.ts:49 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (UKWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/vi/parsers/VIWeekdayParser.ts:39 return createParsingComponentsAtWeekday(context.reference, dow, modifierType);
+    (VIWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)

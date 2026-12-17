@@ -1,0 +1,59 @@
+id: commons-lang-impact2-type-utils-type-variable-to-string
+repo: commons-lang
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `TypeUtils.typeVariableToString` (defined in `src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java`)
+  changed, which functions and methods in the main source tree (not tests) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call the compiler resolves to that method or constructor). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/main/java/org/apache/commons/lang3/reflect/TypeLiteral.java:TypeLiteral.TypeLiteral
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.GenericArrayTypeImpl.toString
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.ParameterizedTypeImpl.toString
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.WildcardTypeImpl.toString
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.anyToString
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.classToString
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.extractTypeArgumentsFrom
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.genericArrayTypeToString
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.toLongString
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:TypeUtils.toString
+  source: oracle
+  method: 'scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth, made by: scip-java 0.14.2 javac plug-in
+    (scip-plugin.jar from the scip-java 0.14.2 jar) under javac 17, no build tool, no network: javac -encoding UTF-8 -proc:none
+    -implicit:none -nowarn -Xlint:none -d $WORK/classes -cp scip-plugin.jar -processorpath scip-plugin.jar ''-Xplugin:scip
+    -sourceroot:$SRC/commons-lang -targetroot:$WORK/shards'' <every .java under src/main/java but module-info.java>; scip-java
+    aggregate --output $INDEXES/commons-lang-main.index.scip $WORK/shards (the lang-jvm lane''s scip_java_local.sh, 2026-12-16;
+    index sha256 e72a6b666a8ec79ead70bd5022e01b0c2672f78892ad0802e9a630877176853c); main sources only: test sources are
+    not indexed, so the graph has no test defs; converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/commons-lang-main.index.scip
+    --repo $SRC/commons-lang (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the
+    pinned tools). Depth-2 callers in the non-test code: 2 direct, 8 more one level up. Target chosen by the pre-registered
+    rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/main/java/org/apache/commons/lang3/reflect/TypeLiteral.java:93 "%s does not assign type parameter %s", getClass(),
+    TypeUtils.toLongString(T)); (TypeLiteral.TypeLiteral -> TypeUtils.toLongString)
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:97 return TypeUtils.toString(this); (TypeUtils.GenericArrayTypeImpl.toString
+    -> TypeUtils.toString)
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:173 return TypeUtils.toString(this); (TypeUtils.ParameterizedTypeImpl.toString
+    -> TypeUtils.toString)
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:283 return TypeUtils.toString(this); (TypeUtils.WildcardTypeImpl.toString
+    -> TypeUtils.toString)
+  - 'src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:327 return object instanceof Type ? toString((Type) object)
+    : object.toString(); (TypeUtils.anyToString -> TypeUtils.toString)'
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:349 return toString(cls.getComponentType()) + "[]"; (TypeUtils.classToString
+    -> TypeUtils.toString)
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:548 Validate.isTrue(mappings.containsKey(var), () -> String.format("missing
+    argument (TypeUtils.extractTypeArgumentsFrom -> TypeUtils.toString)
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:584 return String.format("%s[]", toString(genericArrayType.getGenericComponentType()
+    (TypeUtils.genericArrayTypeToString -> TypeUtils.toString)
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:1526 return buf.append(':').append(typeVariableToString(typeVariable)).toString();
+    (TypeUtils.toLongString -> TypeUtils.typeVariableToString)
+  - src/main/java/org/apache/commons/lang3/reflect/TypeUtils.java:1549 return typeVariableToString((TypeVariable<?>) type);
+    (TypeUtils.toString -> TypeUtils.typeVariableToString)

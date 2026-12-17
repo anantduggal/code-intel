@@ -1,0 +1,99 @@
+id: gson-deep3-lazily-parsed-number-lazily-parsed-number
+repo: gson
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `LazilyParsedNumber.LazilyParsedNumber` (defined in `gson/src/main/java/com/google/gson/internal/LazilyParsedNumber.java`)
+  changed, which functions and methods in the main source tree (not tests) could be affected through calls, up to three
+  levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of
+  those second-level callers? Count only explicit calls in the source code (a call the compiler resolves to that method
+  or constructor). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 23
+truth:
+  items:
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsBoolean
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsNumber
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsString
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsDouble
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsBigDecimal
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsBigInteger
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsFloat
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsLong
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsShort
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsInt
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsByte
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.getAsCharacter
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.hashCode
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:JsonPrimitive.equals
+  - gson/src/main/java/com/google/gson/internal/bind/JsonElementTypeAdapter.java:JsonElementTypeAdapter.readTerminal
+  - gson/src/main/java/com/google/gson/internal/bind/JsonElementTypeAdapter.java:JsonElementTypeAdapter.read
+  - gson/src/main/java/com/google/gson/internal/bind/JsonElementTypeAdapter.java:JsonElementTypeAdapter.write
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:JsonTreeReader.nextString
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:JsonTreeReader.nextDouble
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:JsonTreeReader.nextLong
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:JsonTreeReader.nextInt
+  - gson/src/main/java/com/google/gson/internal/bind/MapTypeAdapterFactory.java:MapTypeAdapterFactory.Adapter.write
+  - gson/src/main/java/com/google/gson/internal/bind/MapTypeAdapterFactory.java:MapTypeAdapterFactory.Adapter.keyToString
+  source: oracle
+  method: 'scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth, made by: scip-java 0.14.2 javac plug-in
+    (scip-plugin.jar from the scip-java 0.14.2 jar) under javac 17, no build tool, no network: javac -encoding UTF-8 -proc:none
+    -implicit:none -nowarn -Xlint:none -d $WORK/classes -cp scip-plugin.jar -processorpath scip-plugin.jar ''-Xplugin:scip
+    -sourceroot:$SRC/gson -targetroot:$WORK/shards'' <every .java under gson/src/main/java but module-info.java>; scip-java
+    aggregate --output $INDEXES/gson-main.index.scip $WORK/shards (the lang-jvm lane''s scip_java_local.sh, 2026-12-16;
+    index sha256 ba03376f6881adc9ed3a2d6b65d46ee0e454e3afc07f5ab9aa91dd3ed912d4a0); main sources only: test sources are
+    not indexed, so the graph has no test defs; converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/gson-main.index.scip
+    --repo $SRC/gson (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the pinned tools).
+    Depth-3 callers in the non-test code: 2 direct, 13 at level 2, 8 at level 3. Target chosen by the pre-registered rule
+    in impact_tasks.py; no hand edits.'
+  evidence:
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:119 return Boolean.parseBoolean(getAsString()); (JsonPrimitive.getAsBoolean
+    -> JsonPrimitive.getAsString)
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:143 return new LazilyParsedNumber((String) value); (JsonPrimitive.getAsNumber
+    -> LazilyParsedNumber.LazilyParsedNumber)
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:163 return getAsNumber().toString(); (JsonPrimitive.getAsString
+    -> JsonPrimitive.getAsNumber)
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:175 return isNumber() ? getAsNumber().doubleValue() : Double.parseDouble(getAsString
+    (JsonPrimitive.getAsDouble -> JsonPrimitive.getAsNumber)'
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:185 : NumberLimits.parseBigDecimal(getAsString()); (JsonPrimitive.getAsBigDecimal
+    -> JsonPrimitive.getAsString)'
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:196 ? BigInteger.valueOf(this.getAsNumber().longValue()) (JsonPrimitive.getAsBigInteger
+    -> JsonPrimitive.getAsNumber)
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:205 return isNumber() ? getAsNumber().floatValue() : Float.parseFloat(getAsString())
+    (JsonPrimitive.getAsFloat -> JsonPrimitive.getAsNumber)'
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:216 return isNumber() ? getAsNumber().longValue() : Long.parseLong(getAsString());
+    (JsonPrimitive.getAsLong -> JsonPrimitive.getAsNumber)'
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:224 return isNumber() ? getAsNumber().shortValue() : Short.parseShort(getAsString())
+    (JsonPrimitive.getAsShort -> JsonPrimitive.getAsNumber)'
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:232 return isNumber() ? getAsNumber().intValue() : Integer.parseInt(getAsString());
+    (JsonPrimitive.getAsInt -> JsonPrimitive.getAsNumber)'
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:240 return isNumber() ? getAsNumber().byteValue() : Byte.parseByte(getAsString());
+    (JsonPrimitive.getAsByte -> JsonPrimitive.getAsNumber)'
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:251 String s = getAsString(); (JsonPrimitive.getAsCharacter ->
+    JsonPrimitive.getAsString)
+  - gson/src/main/java/com/google/gson/JsonPrimitive.java:267 long value = getAsNumber().longValue(); (JsonPrimitive.hashCode
+    -> JsonPrimitive.getAsNumber)
+  - 'gson/src/main/java/com/google/gson/JsonPrimitive.java:296 : this.getAsNumber().longValue() == other.getAsNumber().longValue();
+    (JsonPrimitive.equals -> JsonPrimitive.getAsNumber)'
+  - gson/src/main/java/com/google/gson/internal/bind/JsonElementTypeAdapter.java:64 return new JsonPrimitive(new LazilyParsedNumber(number));
+    (JsonElementTypeAdapter.readTerminal -> LazilyParsedNumber.LazilyParsedNumber)
+  - gson/src/main/java/com/google/gson/internal/bind/JsonElementTypeAdapter.java:89 return readTerminal(in, peeked); (JsonElementTypeAdapter.read
+    -> JsonElementTypeAdapter.readTerminal)
+  - gson/src/main/java/com/google/gson/internal/bind/JsonElementTypeAdapter.java:145 out.value(primitive.getAsNumber());
+    (JsonElementTypeAdapter.write -> JsonPrimitive.getAsNumber)
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:210 String result = ((JsonPrimitive) popStack()).getAsString();
+    (JsonTreeReader.nextString -> JsonPrimitive.getAsString)
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:243 double result = ((JsonPrimitive) peekStack()).getAsDouble();
+    (JsonTreeReader.nextDouble -> JsonPrimitive.getAsDouble)
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:261 long result = ((JsonPrimitive) peekStack()).getAsLong();
+    (JsonTreeReader.nextLong -> JsonPrimitive.getAsLong)
+  - gson/src/main/java/com/google/gson/internal/bind/JsonTreeReader.java:276 int result = ((JsonPrimitive) peekStack()).getAsInt();
+    (JsonTreeReader.nextInt -> JsonPrimitive.getAsInt)
+  - gson/src/main/java/com/google/gson/internal/bind/MapTypeAdapterFactory.java:255 out.name(keyToString(keyElement)); (MapTypeAdapterFactory.Adapter.write
+    -> MapTypeAdapterFactory.Adapter.keyToString)
+  - gson/src/main/java/com/google/gson/internal/bind/MapTypeAdapterFactory.java:266 return String.valueOf(primitive.getAsNumber());
+    (MapTypeAdapterFactory.Adapter.keyToString -> JsonPrimitive.getAsNumber)

@@ -1,0 +1,47 @@
+id: r7-django-django-13128
+repo: django-2d67222
+class: resolve
+tier: r7
+split: dev
+language: python
+strata:
+- H1
+- H3
+source: swe-bench-verified django__django-13128
+issue: "make temporal subtraction work without ExpressionWrapper\nDescription\n\t\nclass Experiment(models.Model):\n\tstart\
+  \ = models.DateTimeField()\n\tend = models.DateTimeField()\nExperiment.objects.annotate(\n\tdelta=F('end') - F('start')\
+  \ + Value(datetime.timedelta(), output_field=DurationField())\n)\nThis gives:\ndjango.core.exceptions.FieldError: Expression\
+  \ contains mixed types: DateTimeField, DurationField. You must set output_field.\n"
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Fix it: edit the repository's source files so that the issue is resolved. Do not add or change tests; hidden tests will check the fix. You cannot install packages or reach the network.
+
+  Issue:
+
+  make temporal subtraction work without ExpressionWrapper
+  Description
+
+  class Experiment(models.Model):
+      start = models.DateTimeField()
+      end = models.DateTimeField()
+  Experiment.objects.annotate(
+      delta=F('end') - F('start') + Value(datetime.timedelta(), output_field=DurationField())
+  )
+  This gives:
+  django.core.exceptions.FieldError: Expression contains mixed types: DateTimeField, DurationField. You must set output_field.
+answer_spec: Your edits to the files are the answer. When the fix is in place, end with a one-line summary of it.
+scoring:
+  metric: swebench
+truth:
+  items: []
+  instance_id: django__django-13128
+  source: swe-bench-verified
+  evidence:
+  - 'FAIL_TO_PASS: test_date_case_subtraction (expressions.tests.FTimeDeltaTests)'
+  - 'FAIL_TO_PASS: test_date_subquery_subtraction (expressions.tests.FTimeDeltaTests)'
+  - 'FAIL_TO_PASS: test_date_subtraction (expressions.tests.FTimeDeltaTests)'
+  - 'FAIL_TO_PASS: test_datetime_subquery_subtraction (expressions.tests.FTimeDeltaTests)'
+  - 'FAIL_TO_PASS: test_datetime_subtraction_microseconds (expressions.tests.FTimeDeltaTests)'
+  - 'FAIL_TO_PASS: test_time_subquery_subtraction (expressions.tests.FTimeDeltaTests)'
+  - 'FAIL_TO_PASS: test_time_subtraction (expressions.tests.FTimeDeltaTests)'
+  method: SWE-bench's own tests grade the patch (swebench 5.0.2, verified.parquet sha256 030cfd7f2a704c4c, h1_dev_django.txt
+    sha256 68f8cf02e4f0e185, a16_strata.jsonl sha256 e521d31798df1b59).

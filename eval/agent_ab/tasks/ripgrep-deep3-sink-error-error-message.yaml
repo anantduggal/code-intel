@@ -1,0 +1,71 @@
+id: ripgrep-deep3-sink-error-error-message
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `SinkError.error_message` (defined in `crates/searcher/src/sink.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 17
+truth:
+  items:
+  - crates/searcher/src/searcher/core.rs:Core.find
+  - crates/searcher/src/searcher/core.rs:Core.shortest_match
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_slow
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast_invert
+  - crates/searcher/src/searcher/core.rs:Core.find_by_line_fast
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.run
+  - crates/searcher/src/searcher/glue.rs:ReadByLine.fill
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink_matched_inverted
+  - crates/searcher/src/searcher/glue.rs:MultiLine.find
+  - crates/searcher/src/searcher/mod.rs:Searcher.search_reader
+  - crates/searcher/src/searcher/mod.rs:Searcher.fill_multi_line_buffer_from_file
+  - crates/searcher/src/searcher/mod.rs:Searcher.fill_multi_line_buffer_from_reader
+  - crates/searcher/src/sink.rs:SinkError.error_io
+  - crates/searcher/src/sink.rs:SinkError.error_config
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    5 direct, 6 at level 2, 6 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/searcher/src/searcher/core.rs:132 Err(err) => Err(S::Error::error_message(err)), (Core.find -> SinkError.error_message)
+  - crates/searcher/src/searcher/core.rs:149 Err(err) => return Err(S::Error::error_message(err)), (Core.shortest_match
+    -> SinkError.error_message)
+  - crates/searcher/src/searcher/core.rs:176 FastMatchResult::SwitchToSlow => self.match_by_line_slow(buf), (Core.match_by_line
+    -> Core.match_by_line_slow)
+  - crates/searcher/src/searcher/core.rs:355 self.shortest_match(slice)?.is_some() (Core.match_by_line_slow -> Core.shortest_match)
+  - crates/searcher/src/searcher/core.rs:400 } else if let Some(line) = self.find_by_line_fast(buf)? { (Core.match_by_line_fast
+    -> Core.find_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:436 let invert_match = match self.find_by_line_fast(buf)? { (Core.match_by_line_fast_invert
+    -> Core.find_by_line_fast)
+  - crates/searcher/src/searcher/core.rs:489 Err(err) => return Err(S::Error::error_message(err)), (Core.find_by_line_fast
+    -> SinkError.error_message)
+  - crates/searcher/src/searcher/glue.rs:40 while self.fill()? { (ReadByLine.run -> ReadByLine.fill)
+  - crates/searcher/src/searcher/glue.rs:66 Err(err) => return Err(S::Error::error_io(err)), (ReadByLine.fill -> SinkError.error_io)
+  - crates/searcher/src/searcher/glue.rs:212 let mat = match self.find()? { (MultiLine.sink -> MultiLine.find)
+  - crates/searcher/src/searcher/glue.rs:263 let invert_match = match self.find()? { (MultiLine.sink_matched_inverted ->
+    MultiLine.find)
+  - crates/searcher/src/searcher/glue.rs:329 .find(&self.slice[self.core.pos()..]) (MultiLine.find -> Core.find)
+  - crates/searcher/src/searcher/mod.rs:750 self.fill_multi_line_buffer_from_reader::<_, S>(decoder)?; (Searcher.search_reader
+    -> Searcher.fill_multi_line_buffer_from_reader)
+  - crates/searcher/src/searcher/mod.rs:968 self.fill_multi_line_buffer_from_reader::<_, S>(read_from) (Searcher.fill_multi_line_buffer_from_file
+    -> Searcher.fill_multi_line_buffer_from_reader)
+  - crates/searcher/src/searcher/mod.rs:996 return Err(S::Error::error_io(alloc_error(heap_limit))); (Searcher.fill_multi_line_buffer_from_reader
+    -> SinkError.error_io)
+  - crates/searcher/src/sink.rs:28 Self::error_message(err) (SinkError.error_io -> SinkError.error_message)
+  - crates/searcher/src/sink.rs:36 Self::error_message(err) (SinkError.error_config -> SinkError.error_message)

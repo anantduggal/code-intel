@@ -1,0 +1,76 @@
+id: cobra-deep3-command-non-inherited-flags
+repo: cobra
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit
+  840f0b128bba02bc898c33841327542134e2b421, built with go1.27.5 darwin/arm64)
+question: 'If the behaviour of `Command.NonInheritedFlags` (defined in `command.go`) changed, which functions and methods
+  in the non-test code (not `_test.go` files, `_examples/` or `examples/`) could be affected through calls, up to three
+  levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of
+  those second-level callers? Count only explicit calls in the source code (a direct call, or a method call on a concrete
+  type; a call through an interface or a function value does not count). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 21
+truth:
+  items:
+  - bash_completions.go:writeFlags
+  - bash_completions.go:writeRequiredFlag
+  - bash_completions.go:gen
+  - bash_completions.go:Command.GenBashCompletion
+  - completions.go:Command.getCompletions
+  - completions.go:completeRequireFlags
+  - doc/man_docs.go:GenMan
+  - doc/man_docs.go:manPrintOptions
+  - doc/man_docs.go:genMan
+  - doc/md_docs.go:printOptions
+  - doc/md_docs.go:GenMarkdown
+  - doc/md_docs.go:GenMarkdownCustom
+  - doc/md_docs.go:GenMarkdownTreeCustom
+  - doc/rest_docs.go:printOptionsReST
+  - doc/rest_docs.go:GenReST
+  - doc/rest_docs.go:GenReSTCustom
+  - doc/rest_docs.go:GenReSTTreeCustom
+  - doc/yaml_docs.go:GenYamlTree
+  - doc/yaml_docs.go:GenYamlTreeCustom
+  - doc/yaml_docs.go:GenYaml
+  - doc/yaml_docs.go:GenYamlCustom
+  source: oracle
+  method: 'golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit 840f0b128bba02bc898c33841327542134e2b421,
+    built with go1.27.5 darwin/arm64), made by: CG=$WORK; git fetch --depth 1 https://github.com/spf13/cobra refs/tags/v1.10.2
+    into $CG/src/cobra; cd $CG/src/cobra && GOPATH=$CG/go-home/gopath GOCACHE=$CG/go-home/gocache GOMODCACHE=$CG/go-home/gomodcache
+    GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOWORK=off GOMAXPROCS=2 GOPROXY=file://$LOCAL_GOMODCACHE/cache/download GOSUMDB=off
+    taskpolicy -c background $CG/go-home/bin/callgraph -algo=static -test -format=''{{.Caller}}\t{{.Callee}}\t{{.Filename}}:{{.Line}}:{{.Column}}\t{{.Description}}''
+    ./... > $CG/oracle/cobra.static.tsv (dependencies from a local module cache, each checked against cobra''s go.sum under
+    -mod=readonly); callgraph built offline: go build -trimpath golang.org/x/tools/cmd/callgraph in a go.work of github.com/golang/tools@v0.54.0
+    (840f0b128bba02bc898c33841327542134e2b421), github.com/golang/mod@v0.44.0 (5097a7c7d4e56671daf2fc200ed9faac2986c2b5),
+    github.com/golang/sync@v0.25.0 (1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105) (proxy.golang.org is blocked here; the three
+    trees equal the proxy module zips of those versions); converted by python -m eval.agent_ab.callgraph_go --repo $CG/src/cobra
+    --tsv $CG/oracle/cobra.static.tsv (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR
+    and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code: 8 direct, 6 at level 2, 7 at level 3. Target
+    chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - bash_completions.go:566 cmd.NonInheritedFlags().VisitAll(func(flag *pflag.Flag) { (writeFlags -> Command.NonInheritedFlags)
+  - bash_completions.go:595 flags := cmd.NonInheritedFlags() (writeRequiredFlag -> Command.NonInheritedFlags)
+  - bash_completions.go:675 writeFlags(buf, cmd) (gen -> writeFlags)
+  - bash_completions.go:689 gen(buf, c) (Command.GenBashCompletion -> gen)
+  - completions.go:469 finalCmd.NonInheritedFlags().VisitAll(func(flag *pflag.Flag) { (Command.getCompletions -> Command.NonInheritedFlags)
+  - completions.go:647 finalCmd.NonInheritedFlags().VisitAll(func(flag *pflag.Flag) { (completeRequireFlags -> Command.NonInheritedFlags)
+  - doc/man_docs.go:113 b := genMan(cmd, header) (GenMan -> genMan)
+  - doc/man_docs.go:188 flags := command.NonInheritedFlags() (manPrintOptions -> Command.NonInheritedFlags)
+  - doc/man_docs.go:212 manPrintOptions(buf, cmd) (genMan -> manPrintOptions)
+  - doc/md_docs.go:33 flags := cmd.NonInheritedFlags() (printOptions -> Command.NonInheritedFlags)
+  - doc/md_docs.go:53 return GenMarkdownCustom(cmd, w, func(s string) string { return s }) (GenMarkdown -> GenMarkdownCustom)
+  - doc/md_docs.go:80 if err := printOptions(buf, cmd, name); err != nil { (GenMarkdownCustom -> printOptions)
+  - doc/md_docs.go:154 if err := GenMarkdownCustom(cmd, f, linkHandler); err != nil { (GenMarkdownTreeCustom -> GenMarkdownCustom)
+  - doc/rest_docs.go:31 flags := cmd.NonInheritedFlags() (printOptionsReST -> Command.NonInheritedFlags)
+  - doc/rest_docs.go:58 return GenReSTCustom(cmd, w, defaultLinkHandler) (GenReST -> GenReSTCustom)
+  - doc/rest_docs.go:94 if err := printOptionsReST(buf, cmd, name); err != nil { (GenReSTCustom -> printOptionsReST)
+  - doc/rest_docs.go:166 if err := GenReSTCustom(cmd, f, linkHandler); err != nil { (GenReSTTreeCustom -> GenReSTCustom)
+  - doc/yaml_docs.go:56 return GenYamlTreeCustom(cmd, dir, emptyStr, identity) (GenYamlTree -> GenYamlTreeCustom)
+  - doc/yaml_docs.go:81 if err := GenYamlCustom(cmd, f, linkHandler); err != nil { (GenYamlTreeCustom -> GenYamlCustom)
+  - doc/yaml_docs.go:89 return GenYamlCustom(cmd, w, func(s string) string { return s }) (GenYaml -> GenYamlCustom)
+  - doc/yaml_docs.go:111 flags := cmd.NonInheritedFlags() (GenYamlCustom -> Command.NonInheritedFlags)

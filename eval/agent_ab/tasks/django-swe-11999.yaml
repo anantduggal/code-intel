@@ -1,0 +1,39 @@
+id: django-swe-11999
+repo: django-8463390
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-11999
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  Cannot override get_FOO_display() in Django 2.2+.
+  Description
+
+  I cannot override the get_FIELD_display function on models since version 2.2. It works in version 2.1.
+  Example:
+  class FooBar(models.Model):
+      foo_bar = models.CharField(_("foo"), choices=[(1, 'foo'), (2, 'bar')])
+      def __str__(self):
+          return self.get_foo_bar_display() # This returns 'foo' or 'bar' in 2.2, but 'something' in 2.1
+      def get_foo_bar_display(self):
+          return "something"
+  What I expect is that I should be able to override this function.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/db/models/fields/__init__.py:Field.contribute_to_class
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/db/models/fields/__init__.py:766 setattr(cls, ''get_%s_display'' % self.name, (Field.contribute_to_class: a
+    line the gold patch removes or rewrites)'

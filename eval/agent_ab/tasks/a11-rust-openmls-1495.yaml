@@ -1,0 +1,284 @@
+id: a11-rust-openmls-1495
+repo: openmls-95664e4
+class: localization
+tier: a11
+split: dev
+language: rust
+strata:
+- H2
+source: rebench-v2 openmls__openmls-1495
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Wrong sample code in processing section of book
+  `impl From<MlsMessageIn> for ProtocolMessage` is guarded by test flags but is used in the sample code in the book.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - cli/src/user.rs:User.update
+  - delivery-service/ds/src/main.rs:msg_send
+  - interop_client/src/main.rs:MlsClientImpl.commit
+  - interop_client/src/main.rs:MlsClientImpl.external_join
+  - interop_client/src/main.rs:MlsClientImpl.handle_commit
+  - interop_client/src/main.rs:MlsClientImpl.unprotect
+  - openmls/src/framing/codec.rs:MlsMessageIn.tls_deserialize
+  - openmls/src/framing/message_in.rs:MlsMessageIn
+  - openmls/src/framing/message_in.rs:MlsMessageIn.extract
+  - openmls/src/framing/message_in.rs:MlsMessageIn.into_ciphertext
+  - openmls/src/framing/message_in.rs:MlsMessageIn.into_keypackage
+  - openmls/src/framing/message_in.rs:MlsMessageIn.into_plaintext
+  - openmls/src/framing/message_in.rs:MlsMessageIn.into_protocol_message
+  - openmls/src/framing/message_in.rs:MlsMessageIn.into_verifiable_group_info
+  - openmls/src/framing/message_in.rs:MlsMessageIn.into_welcome
+  - openmls/src/framing/message_in.rs:MlsMessageIn.wire_format
+  - openmls/src/framing/message_in.rs:MlsMessageInBody
+  - openmls/src/framing/message_in.rs:ProtocolMessage
+  - openmls/src/framing/message_in.rs:ProtocolMessage.from(MlsMessageIn)
+  - openmls/src/framing/message_out.rs:MlsMessageIn.from
+  - openmls/src/framing/message_out.rs:MlsMessageOut
+  - openmls/src/framing/message_out.rs:MlsMessageOut.from(GroupInfo)
+  - openmls/src/framing/message_out.rs:MlsMessageOut.from(KeyPackage)
+  - openmls/src/framing/message_out.rs:MlsMessageOut.from(MlsMessageIn)
+  - openmls/src/framing/message_out.rs:MlsMessageOut.from(PrivateMessage)
+  - openmls/src/framing/message_out.rs:MlsMessageOut.from(PublicMessage)
+  - openmls/src/framing/message_out.rs:MlsMessageOut.from_private_message
+  - openmls/src/framing/message_out.rs:MlsMessageOut.from_welcome
+  - openmls/src/framing/message_out.rs:MlsMessageOut.into_protocol_message
+  - openmls/src/framing/message_out.rs:MlsMessageOut.into_verifiable_group_info
+  - openmls/src/framing/message_out.rs:MlsMessageOut.into_welcome
+  - openmls/src/framing/message_out.rs:MlsMessageOutBody
+  - openmls/src/group/core_group/kat_passive_client.rs:PassiveClient.inject_key_package
+  - openmls/src/group/core_group/kat_welcome.rs:run_test_vector
+  files:
+  - cli/src/user.rs
+  - delivery-service/ds/src/main.rs
+  - interop_client/src/main.rs
+  - openmls/src/framing/codec.rs
+  - openmls/src/framing/errors.rs
+  - openmls/src/framing/message_in.rs
+  - openmls/src/framing/message_out.rs
+  - openmls/src/group/core_group/kat_passive_client.rs
+  - openmls/src/group/core_group/kat_welcome.rs
+  - openmls/src/lib.rs
+  - openmls/src/prelude.rs
+  hunks:
+  - path: cli/src/user.rs
+    start: 476
+    end: 476
+  - path: cli/src/user.rs
+    start: 481
+    end: 481
+  - path: cli/src/user.rs
+    start: 503
+    end: 503
+  - path: delivery-service/ds/src/main.rs
+    start: 279
+    end: 279
+  - path: interop_client/src/main.rs
+    start: 18
+    end: 18
+  - path: interop_client/src/main.rs
+    start: 492
+    end: 493
+  - path: interop_client/src/main.rs
+    start: 698
+    end: 698
+  - path: interop_client/src/main.rs
+    start: 997
+    end: 997
+  - path: interop_client/src/main.rs
+    start: 1176
+    end: 1176
+  - path: interop_client/src/main.rs
+    start: 1200
+    end: 1200
+  - path: openmls/src/framing/codec.rs
+    start: 66
+    end: 66
+  - path: openmls/src/framing/codec.rs
+    start: 69
+    end: 69
+  - path: openmls/src/framing/errors.rs
+    start: 80
+    end: 80
+  - path: openmls/src/framing/message_in.rs
+    start: 24
+    end: 24
+  - path: openmls/src/framing/message_in.rs
+    start: 41
+    end: 41
+  - path: openmls/src/framing/message_in.rs
+    start: 46
+    end: 46
+  - path: openmls/src/framing/message_in.rs
+    start: 74
+    end: 74
+  - path: openmls/src/framing/message_in.rs
+    start: 100
+    end: 104
+  - path: openmls/src/framing/message_in.rs
+    start: 110
+    end: 110
+  - path: openmls/src/framing/message_in.rs
+    start: 114
+    end: 114
+  - path: openmls/src/framing/message_in.rs
+    start: 117
+    end: 117
+  - path: openmls/src/framing/message_in.rs
+    start: 128
+    end: 128
+  - path: openmls/src/framing/message_in.rs
+    start: 136
+    end: 136
+  - path: openmls/src/framing/message_in.rs
+    start: 147
+    end: 147
+  - path: openmls/src/framing/message_in.rs
+    start: 155
+    end: 156
+  - path: openmls/src/framing/message_in.rs
+    start: 164
+    end: 164
+  - path: openmls/src/framing/message_in.rs
+    start: 246
+    end: 248
+  - path: openmls/src/framing/message_in.rs
+    start: 250
+    end: 252
+  - path: openmls/src/framing/message_out.rs
+    start: 24
+    end: 24
+  - path: openmls/src/framing/message_out.rs
+    start: 29
+    end: 29
+  - path: openmls/src/framing/message_out.rs
+    start: 56
+    end: 56
+  - path: openmls/src/framing/message_out.rs
+    start: 85
+    end: 85
+  - path: openmls/src/framing/message_out.rs
+    start: 96
+    end: 96
+  - path: openmls/src/framing/message_out.rs
+    start: 105
+    end: 105
+  - path: openmls/src/framing/message_out.rs
+    start: 114
+    end: 114
+  - path: openmls/src/framing/message_out.rs
+    start: 128
+    end: 128
+  - path: openmls/src/framing/message_out.rs
+    start: 137
+    end: 137
+  - path: openmls/src/framing/message_out.rs
+    start: 156
+    end: 156
+  - path: openmls/src/framing/message_out.rs
+    start: 166
+    end: 167
+  - path: openmls/src/framing/message_out.rs
+    start: 175
+    end: 175
+  - path: openmls/src/framing/message_out.rs
+    start: 191
+    end: 195
+  - path: openmls/src/framing/message_out.rs
+    start: 206
+    end: 210
+  - path: openmls/src/framing/message_out.rs
+    start: 212
+    end: 212
+  - path: openmls/src/group/core_group/kat_passive_client.rs
+    start: 8
+    end: 8
+  - path: openmls/src/group/core_group/kat_passive_client.rs
+    start: 245
+    end: 245
+  - path: openmls/src/group/core_group/kat_welcome.rs
+    start: 30
+    end: 30
+  - path: openmls/src/group/core_group/kat_welcome.rs
+    start: 132
+    end: 132
+  - path: openmls/src/group/core_group/kat_welcome.rs
+    start: 143
+    end: 143
+  - path: openmls/src/lib.rs
+    start: 119
+    end: 119
+  - path: openmls/src/prelude.rs
+    start: 26
+    end: 26
+  added_files: []
+  file_level_only:
+  - openmls/src/framing/errors.rs
+  - openmls/src/lib.rs
+  - openmls/src/prelude.rs
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-rust==0.24.2, from the gold patch''s base-side hunks:'
+  - cli/src/user.rs:476-476
+  - cli/src/user.rs:481-481
+  - cli/src/user.rs:503-503
+  - delivery-service/ds/src/main.rs:279-279
+  - interop_client/src/main.rs:18-18
+  - interop_client/src/main.rs:492-493
+  - interop_client/src/main.rs:698-698
+  - interop_client/src/main.rs:997-997
+  - interop_client/src/main.rs:1176-1176
+  - interop_client/src/main.rs:1200-1200
+  - openmls/src/framing/codec.rs:66-66
+  - openmls/src/framing/codec.rs:69-69
+  - openmls/src/framing/errors.rs:80-80
+  - openmls/src/framing/message_in.rs:24-24
+  - openmls/src/framing/message_in.rs:41-41
+  - openmls/src/framing/message_in.rs:46-46
+  - openmls/src/framing/message_in.rs:74-74
+  - openmls/src/framing/message_in.rs:100-104
+  - openmls/src/framing/message_in.rs:110-110
+  - openmls/src/framing/message_in.rs:114-114
+  - openmls/src/framing/message_in.rs:117-117
+  - openmls/src/framing/message_in.rs:128-128
+  - openmls/src/framing/message_in.rs:136-136
+  - openmls/src/framing/message_in.rs:147-147
+  - openmls/src/framing/message_in.rs:155-156
+  - openmls/src/framing/message_in.rs:164-164
+  - openmls/src/framing/message_in.rs:246-248
+  - openmls/src/framing/message_in.rs:250-252
+  - openmls/src/framing/message_out.rs:24-24
+  - openmls/src/framing/message_out.rs:29-29
+  - openmls/src/framing/message_out.rs:56-56
+  - openmls/src/framing/message_out.rs:85-85
+  - openmls/src/framing/message_out.rs:96-96
+  - openmls/src/framing/message_out.rs:105-105
+  - openmls/src/framing/message_out.rs:114-114
+  - openmls/src/framing/message_out.rs:128-128
+  - openmls/src/framing/message_out.rs:137-137
+  - openmls/src/framing/message_out.rs:156-156
+  - openmls/src/framing/message_out.rs:166-167
+  - openmls/src/framing/message_out.rs:175-175
+  - openmls/src/framing/message_out.rs:191-195
+  - openmls/src/framing/message_out.rs:206-210
+  - openmls/src/framing/message_out.rs:212-212
+  - openmls/src/group/core_group/kat_passive_client.rs:8-8
+  - openmls/src/group/core_group/kat_passive_client.rs:245-245
+  - openmls/src/group/core_group/kat_welcome.rs:30-30
+  - openmls/src/group/core_group/kat_welcome.rs:132-132
+  - openmls/src/group/core_group/kat_welcome.rs:143-143
+  - openmls/src/lib.rs:119-119
+  - openmls/src/prelude.rs:26-26
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

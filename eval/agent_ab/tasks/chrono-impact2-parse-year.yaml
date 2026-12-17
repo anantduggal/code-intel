@@ -1,0 +1,44 @@
+id: chrono-impact2-parse-year
+repo: chrono
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `parseYear` (defined in `src/locales/en/constants.ts`) changed, which functions and methods
+  in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call, `new` or JSX use that the TypeScript checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/locales/en/parsers/ENMonthNameLittleEndianParser.ts:ENMonthNameLittleEndianParser.innerExtract
+  - src/locales/en/parsers/ENMonthNameMiddleEndianParser.ts:ENMonthNameMiddleEndianParser.innerExtract
+  - src/locales/en/parsers/ENMonthNameParser.ts:ENMonthNameParser.innerExtract
+  - src/locales/en/parsers/ENYearMonthNameParser.ts:ENYearMonthNameParser.innerExtract
+  - src/locales/en/refiners/ENExtractYearSuffixRefiner.ts:ENExtractYearSuffixRefiner.refine
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/chrono --output $INDEXES/chrono-2.10.3.scip --no-progress-bar (scip-typescript 0.4.0 with typescript
+    5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane) that fetches
+    the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs the indexer
+    with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry sha512 integrity;
+    Node v24.20.0; the repo''s own tsconfig.json (include src and test); no node_modules in the checkout, so third-party
+    types stay unresolved; index sha256 ebc9502bc058e8321d16cef00528ee88160367a847442942afc8c85ef8ea9f47); converted by
+    python -m eval.agent_ab.callgraph_scip --index $INDEXES/chrono-2.10.3.scip --repo $SRC/chrono (placeholders: $SRC the
+    checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-2 callers in the non-test code: 5 direct,
+    0 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/locales/en/parsers/ENMonthNameLittleEndianParser.ts:53 const yearNumber = parseYear(match[YEAR_GROUP]); (ENMonthNameLittleEndianParser.innerExtract
+    -> parseYear)
+  - src/locales/en/parsers/ENMonthNameMiddleEndianParser.ts:75 const year = parseYear(match[YEAR_GROUP]); (ENMonthNameMiddleEndianParser.innerExtract
+    -> parseYear)
+  - src/locales/en/parsers/ENMonthNameParser.ts:54 const year = parseYear(match[YEAR_GROUP]); (ENMonthNameParser.innerExtract
+    -> parseYear)
+  - src/locales/en/parsers/ENYearMonthNameParser.ts:26 const year = parseYear(match[YEAR_GROUP]); (ENYearMonthNameParser.innerExtract
+    -> parseYear)
+  - src/locales/en/refiners/ENExtractYearSuffixRefiner.ts:25 const year = parseYear(match[YEAR_GROUP]); (ENExtractYearSuffixRefiner.refine
+    -> parseYear)

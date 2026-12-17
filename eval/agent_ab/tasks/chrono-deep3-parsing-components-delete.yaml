@@ -1,0 +1,202 @@
+id: chrono-deep3-parsing-components-delete
+repo: chrono
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `ParsingComponents.delete` (defined in `src/results.ts`) changed, which functions and methods
+  in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three levels:
+  the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level
+  callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript checker resolves to
+  it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 59
+truth:
+  items:
+  - src/calculation/weekdays.ts:createParsingComponentsAtWeekday
+  - src/common/casualReferences.ts:today
+  - src/common/casualReferences.ts:yesterday
+  - src/common/casualReferences.ts:tomorrow
+  - src/common/casualReferences.ts:theDayBefore
+  - src/common/casualReferences.ts:theDayAfter
+  - src/common/casualReferences.ts:midnight
+  - src/common/parsers/AbstractTimeExpressionParser.ts:AbstractTimeExpressionParser.extract
+  - src/common/parsers/AbstractTimeExpressionParser.ts:AbstractTimeExpressionParser.extractFollowingTimeComponents
+  - src/locales/ar/parsers/ARCasualDateParser.ts:ARCasualDateParser.innerExtract
+  - src/locales/ar/parsers/ARCasualTimeParser.ts:ARCasualTimeParser.innerExtract
+  - src/locales/ar/parsers/ARTimeExpressionParser.ts:ARTimeExpressionParser.extractFollowingTimeComponents
+  - src/locales/ar/parsers/ARWeekdayParser.ts:ARWeekdayParser.innerExtract
+  - src/locales/de/parsers/DECasualDateParser.ts:DECasualDateParser.innerExtract
+  - src/locales/de/parsers/DECasualTimeParser.ts:DECasualTimeParser.innerExtract
+  - src/locales/de/parsers/DECasualTimeParser.ts:DECasualTimeParser.extractTimeComponents
+  - src/locales/de/parsers/DEWeekdayParser.ts:DEWeekdayParser.innerExtract
+  - src/locales/en/parsers/ENCasualDateParser.ts:ENCasualDateParser.innerExtract
+  - src/locales/en/parsers/ENCasualTimeParser.ts:ENCasualTimeParser.innerExtract
+  - src/locales/en/parsers/ENTimeExpressionParser.ts:ENTimeExpressionParser.extractFollowingTimeComponents
+  - src/locales/en/parsers/ENWeekdayParser.ts:ENWeekdayParser.innerExtract
+  - src/locales/en/refiners/ENEndOfPeriodRefiner.ts:ENEndOfPeriodRefiner.refine
+  - src/locales/en/refiners/ENEndOfPeriodRefiner.ts:ENEndOfPeriodRefiner.moveToEndOfRelativePeriod
+  - src/locales/es/parsers/ESCasualDateParser.ts:ESCasualDateParser.innerExtract
+  - src/locales/es/parsers/ESWeekdayParser.ts:ESWeekdayParser.innerExtract
+  - src/locales/fi/parsers/FICasualDateParser.ts:FICasualDateParser.innerExtract
+  - src/locales/fi/parsers/FICasualTimeParser.ts:FICasualTimeParser.innerExtract
+  - src/locales/fi/parsers/FICasualTimeParser.ts:FICasualTimeParser.extractTimeComponents
+  - src/locales/fi/parsers/FIWeekdayParser.ts:FIWeekdayParser.innerExtract
+  - src/locales/fr/parsers/FRCasualDateParser.ts:FRCasualDateParser.innerExtract
+  - src/locales/fr/parsers/FRWeekdayParser.ts:FRWeekdayParser.innerExtract
+  - src/locales/id/parsers/IDCasualDateParser.ts:IDCasualDateParser.innerExtract
+  - src/locales/id/parsers/IDCasualTimeParser.ts:IDCasualTimeParser.innerExtract
+  - src/locales/id/parsers/IDWeekdayParser.ts:IDWeekdayParser.innerExtract
+  - src/locales/it/parsers/ITCasualDateParser.ts:ITCasualDateParser.innerExtract
+  - src/locales/it/parsers/ITCasualTimeParser.ts:ITCasualTimeParser.innerExtract
+  - src/locales/it/parsers/ITTimeExpressionParser.ts:ITTimeExpressionParser.extractFollowingTimeComponents
+  - src/locales/it/parsers/ITWeekdayParser.ts:ITWeekdayParser.innerExtract
+  - src/locales/ja/parsers/JPCasualDateParser.ts:JPCasualDateParser.extract
+  - src/locales/ja/parsers/JPTimeExpressionParser.ts:JPTimeExpressionParser.innerExtract
+  - src/locales/ja/parsers/JPWeekdayParser.ts:JPWeekdayParser.extract
+  - src/locales/ja/parsers/JPWeekdayWithParenthesesParser.ts:JPWeekdayWithParenthesesParser.extract
+  - src/locales/nl/parsers/NLCasualDateParser.ts:NLCasualDateParser.innerExtract
+  - src/locales/nl/parsers/NLWeekdayParser.ts:NLWeekdayParser.innerExtract
+  - src/locales/pt/parsers/PTCasualDateParser.ts:PTCasualDateParser.innerExtract
+  - src/locales/pt/parsers/PTWeekdayParser.ts:PTWeekdayParser.innerExtract
+  - src/locales/ru/parsers/RUCasualDateParser.ts:RUCasualDateParser.innerExtract
+  - src/locales/ru/parsers/RUCasualTimeParser.ts:RUCasualTimeParser.innerExtract
+  - src/locales/ru/parsers/RUWeekdayParser.ts:RUWeekdayParser.innerExtract
+  - src/locales/sv/parsers/SVCasualDateParser.ts:SVCasualDateParser.innerExtract
+  - src/locales/sv/parsers/SVWeekdayParser.ts:SVWeekdayParser.innerExtract
+  - src/locales/uk/parsers/UKCasualDateParser.ts:UKCasualDateParser.innerExtract
+  - src/locales/uk/parsers/UKCasualTimeParser.ts:UKCasualTimeParser.innerExtract
+  - src/locales/uk/parsers/UKWeekdayParser.ts:UKWeekdayParser.innerExtract
+  - src/locales/vi/parsers/VICasualDateParser.ts:VICasualDateParser.innerExtract
+  - src/locales/vi/parsers/VIWeekdayParser.ts:VIWeekdayParser.innerExtract
+  - src/locales/zh/hans/parsers/ZHHansTimeExpressionParser.ts:ZHHansTimeExpressionParser.innerExtract
+  - src/locales/zh/hant/parsers/ZHHantTimeExpressionParser.ts:ZHHantTimeExpressionParser.innerExtract
+  - src/results.ts:ParsingComponents.addDurationAsImplied
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/chrono --output $INDEXES/chrono-2.10.3.scip --no-progress-bar (scip-typescript 0.4.0 with typescript
+    5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane) that fetches
+    the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs the indexer
+    with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry sha512 integrity;
+    Node v24.20.0; the repo''s own tsconfig.json (include src and test); no node_modules in the checkout, so third-party
+    types stay unresolved; index sha256 ebc9502bc058e8321d16cef00528ee88160367a847442942afc8c85ef8ea9f47); converted by
+    python -m eval.agent_ab.callgraph_scip --index $INDEXES/chrono-2.10.3.scip --repo $SRC/chrono (placeholders: $SRC the
+    checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the non-test code: 5 direct,
+    25 at level 2, 29 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - 'src/calculation/weekdays.ts:21 components = components.addDurationAsImplied({ day: daysToWeekday }); (createParsingComponentsAtWeekday
+    -> ParsingComponents.addDurationAsImplied)'
+  - src/common/casualReferences.ts:20 component.delete("meridiem"); (today -> ParsingComponents.delete)
+  - src/common/casualReferences.ts:26 return theDayBefore(reference, 1).addTag("casualReference/yesterday"); (yesterday
+    -> theDayBefore)
+  - src/common/casualReferences.ts:30 return theDayAfter(reference, 1).addTag("casualReference/tomorrow"); (tomorrow ->
+    theDayAfter)
+  - src/common/casualReferences.ts:34 return theDayAfter(reference, -numDay); (theDayBefore -> theDayAfter)
+  - src/common/casualReferences.ts:45 component.delete("meridiem"); (theDayAfter -> ParsingComponents.delete)
+  - 'src/common/casualReferences.ts:95 component.addDurationAsImplied({ day: 1 }); (midnight -> ParsingComponents.addDurationAsImplied)'
+  - src/common/parsers/AbstractTimeExpressionParser.ts:123 result.end = this.extractFollowingTimeComponents(context, followingMatch,
+    result (AbstractTimeExpressionParser.extract -> AbstractTimeExpressionParser.extractFollowingTimeComponents)
+  - 'src/common/parsers/AbstractTimeExpressionParser.ts:285 components.addDurationAsImplied({ day: 1 }); (AbstractTimeExpressionParser.extractFollowingTimeComponents
+    -> ParsingComponents.addDurationAsImplied)'
+  - src/locales/ar/parsers/ARCasualDateParser.ts:20 return references.today(context.reference); (ARCasualDateParser.innerExtract
+    -> today)
+  - src/locales/ar/parsers/ARCasualTimeParser.ts:31 return references.midnight(context.reference); (ARCasualTimeParser.innerExtract
+    -> midnight)
+  - src/locales/ar/parsers/ARTimeExpressionParser.ts:147 const components = super.extractFollowingTimeComponents(context,
+    match, result); (ARTimeExpressionParser.extractFollowingTimeComponents -> AbstractTimeExpressionParser.extractFollowingTimeComponents)
+  - src/locales/ar/parsers/ARWeekdayParser.ts:52 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ARWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/de/parsers/DECasualDateParser.ts:36 component = references.today(context.reference); (DECasualDateParser.innerExtract
+    -> today)
+  - src/locales/de/parsers/DECasualTimeParser.ts:17 return DECasualTimeParser.extractTimeComponents(component, timeKeywordPattern);
+    (DECasualTimeParser.innerExtract -> DECasualTimeParser.extractTimeComponents)
+  - 'src/locales/de/parsers/DECasualTimeParser.ts:73 component.addDurationAsImplied({ "day": 1 }); (DECasualTimeParser.extractTimeComponents
+    -> ParsingComponents.addDurationAsImplied)'
+  - src/locales/de/parsers/DEWeekdayParser.ts:47 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (DEWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/en/parsers/ENCasualDateParser.ts:25 component = references.today(context.reference); (ENCasualDateParser.innerExtract
+    -> today)
+  - src/locales/en/parsers/ENCasualTimeParser.ts:22 component = casualReferences.midnight(context.reference); (ENCasualTimeParser.innerExtract
+    -> midnight)
+  - src/locales/en/parsers/ENTimeExpressionParser.ts:63 const followingComponents = super.extractFollowingTimeComponents(context,
+    match, (ENTimeExpressionParser.extractFollowingTimeComponents -> AbstractTimeExpressionParser.extractFollowingTimeComponents)
+  - src/locales/en/parsers/ENWeekdayParser.ts:70 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ENWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/en/refiners/ENEndOfPeriodRefiner.ts:44 result.start.delete("timezoneOffset"); (ENEndOfPeriodRefiner.refine
+    -> ParsingComponents.delete)
+  - src/locales/en/refiners/ENEndOfPeriodRefiner.ts:76 result.start.delete("weekday"); (ENEndOfPeriodRefiner.moveToEndOfRelativePeriod
+    -> ParsingComponents.delete)
+  - src/locales/es/parsers/ESCasualDateParser.ts:27 return references.today(context.reference); (ESCasualDateParser.innerExtract
+    -> today)
+  - src/locales/es/parsers/ESWeekdayParser.ts:48 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ESWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/fi/parsers/FICasualDateParser.ts:36 component = references.today(context.reference); (FICasualDateParser.innerExtract
+    -> today)
+  - src/locales/fi/parsers/FICasualTimeParser.ts:17 return FICasualTimeParser.extractTimeComponents(component, timeKeywordPattern);
+    (FICasualTimeParser.innerExtract -> FICasualTimeParser.extractTimeComponents)
+  - 'src/locales/fi/parsers/FICasualTimeParser.ts:73 component.addDurationAsImplied({ "day": 1 }); (FICasualTimeParser.extractTimeComponents
+    -> ParsingComponents.addDurationAsImplied)'
+  - src/locales/fi/parsers/FIWeekdayParser.ts:44 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (FIWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/fr/parsers/FRCasualDateParser.ts:23 return references.today(context.reference); (FRCasualDateParser.innerExtract
+    -> today)
+  - src/locales/fr/parsers/FRWeekdayParser.ts:44 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (FRWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/id/parsers/IDCasualDateParser.ts:21 return references.today(context.reference); (IDCasualDateParser.innerExtract
+    -> today)
+  - src/locales/id/parsers/IDCasualTimeParser.ts:28 return casualReferences.midnight(context.reference); (IDCasualTimeParser.innerExtract
+    -> midnight)
+  - src/locales/id/parsers/IDWeekdayParser.ts:46 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (IDWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/it/parsers/ITCasualDateParser.ts:26 component = references.today(context.reference); (ITCasualDateParser.innerExtract
+    -> today)
+  - src/locales/it/parsers/ITCasualTimeParser.ts:37 component = casualReferences.midnight(context.reference); (ITCasualTimeParser.innerExtract
+    -> midnight)
+  - src/locales/it/parsers/ITTimeExpressionParser.ts:63 const followingComponents = super.extractFollowingTimeComponents(context,
+    match, (ITTimeExpressionParser.extractFollowingTimeComponents -> AbstractTimeExpressionParser.extractFollowingTimeComponents)
+  - src/locales/it/parsers/ITWeekdayParser.ts:55 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (ITWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/ja/parsers/JPCasualDateParser.ts:49 return references.today(context.reference); (JPCasualDateParser.extract
+    -> today)
+  - 'src/locales/ja/parsers/JPTimeExpressionParser.ts:110 result.end.addDurationAsImplied({ day: 1 }); (JPTimeExpressionParser.innerExtract
+    -> ParsingComponents.addDurationAsImplied)'
+  - src/locales/ja/parsers/JPWeekdayParser.ts:33 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (JPWeekdayParser.extract -> createParsingComponentsAtWeekday)
+  - src/locales/ja/parsers/JPWeekdayWithParenthesesParser.ts:23 return createParsingComponentsAtWeekday(context.reference,
+    offset); (JPWeekdayWithParenthesesParser.extract -> createParsingComponentsAtWeekday)
+  - src/locales/nl/parsers/NLCasualDateParser.ts:20 return references.today(context.reference); (NLCasualDateParser.innerExtract
+    -> today)
+  - src/locales/nl/parsers/NLWeekdayParser.ts:44 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (NLWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/pt/parsers/PTCasualDateParser.ts:20 return references.today(context.reference); (PTCasualDateParser.innerExtract
+    -> today)
+  - src/locales/pt/parsers/PTWeekdayParser.ts:48 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (PTWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/ru/parsers/RUCasualDateParser.ts:17 return references.today(context.reference); (RUCasualDateParser.innerExtract
+    -> today)
+  - src/locales/ru/parsers/RUCasualTimeParser.ts:42 return references.midnight(context.reference); (RUCasualTimeParser.innerExtract
+    -> midnight)
+  - src/locales/ru/parsers/RUWeekdayParser.ts:47 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (RUWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/sv/parsers/SVCasualDateParser.ts:34 component = references.today(context.reference); (SVCasualDateParser.innerExtract
+    -> today)
+  - src/locales/sv/parsers/SVWeekdayParser.ts:45 return createParsingComponentsAtWeekday(context.reference, offset, modifier);
+    (SVWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/uk/parsers/UKCasualDateParser.ts:17 return references.today(context.reference); (UKCasualDateParser.innerExtract
+    -> today)
+  - src/locales/uk/parsers/UKCasualTimeParser.ts:42 return references.midnight(context.reference); (UKCasualTimeParser.innerExtract
+    -> midnight)
+  - src/locales/uk/parsers/UKWeekdayParser.ts:49 return createParsingComponentsAtWeekday(context.reference, weekday, modifier);
+    (UKWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - src/locales/vi/parsers/VICasualDateParser.ts:19 return references.today(context.reference); (VICasualDateParser.innerExtract
+    -> today)
+  - src/locales/vi/parsers/VIWeekdayParser.ts:39 return createParsingComponentsAtWeekday(context.reference, dow, modifierType);
+    (VIWeekdayParser.innerExtract -> createParsingComponentsAtWeekday)
+  - 'src/locales/zh/hans/parsers/ZHHansTimeExpressionParser.ts:428 result.end.addDurationAsImplied({ day: 1 }); (ZHHansTimeExpressionParser.innerExtract
+    -> ParsingComponents.addDurationAsImplied)'
+  - 'src/locales/zh/hant/parsers/ZHHantTimeExpressionParser.ts:429 result.end.addDurationAsImplied({ day: 1 }); (ZHHantTimeExpressionParser.innerExtract
+    -> ParsingComponents.addDurationAsImplied)'
+  - src/results.ts:175 this.delete(["day", "weekday", "month", "year"]); (ParsingComponents.addDurationAsImplied -> ParsingComponents.delete)

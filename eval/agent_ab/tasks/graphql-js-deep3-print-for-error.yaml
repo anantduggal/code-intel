@@ -1,0 +1,80 @@
+id: graphql-js-deep3-print-for-error
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `printForError` (defined in `src/language/printer.ts`) changed, which functions and methods
+  in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three levels:
+  the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level
+  callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript checker resolves to
+  it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 20
+truth:
+  items:
+  - src/execution/collectFields.ts:shouldIncludeNode
+  - src/execution/execute.ts:buildExecutionContext
+  - src/execution/execute.ts:executeFieldsSerially
+  - src/execution/execute.ts:executeFields
+  - src/execution/execute.ts:executeField
+  - src/execution/subscribe.ts:createSourceEventStream
+  - src/execution/subscribe.ts:executeSubscription
+  - src/execution/values.ts:getVariableValues
+  - src/execution/values.ts:coerceVariableValues
+  - src/execution/values.ts:getArgumentValues
+  - src/execution/values.ts:getDirectiveValues
+  - src/type/definition.ts:GraphQLEnumType.parseLiteral
+  - src/utilities/buildClientSchema.ts:buildClientSchema
+  - src/utilities/extendSchema.ts:extendSchemaImpl
+  - src/utilities/extendSchema.ts:getDeprecationReason
+  - src/utilities/extendSchema.ts:getSpecifiedByURL
+  - src/utilities/extendSchema.ts:isOneOf
+  - src/utilities/valueFromAST.ts:valueFromAST
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:ValuesOfCorrectTypeRule
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:isValidValueNode
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 5 direct, 5 at level 2, 10 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/execution/collectFields.ts:177 const skip = getDirectiveValues(GraphQLSkipDirective, node, variableValues); (shouldIncludeNode
+    -> getDirectiveValues)
+  - src/execution/execute.ts:568 const coercedVariableValues = getVariableValues( (buildExecutionContext -> getVariableValues)
+  - src/execution/execute.ts:658 const result = executeField( (executeFieldsSerially -> executeField)
+  - src/execution/execute.ts:700 const result = executeField( (executeFields -> executeField)
+  - src/execution/execute.ts:772 const args = getArgumentValues( (executeField -> getArgumentValues)
+  - src/execution/subscribe.ts:365 const eventStream = await executeSubscription(exeContext); (createSourceEventStream ->
+    executeSubscription)
+  - src/execution/subscribe.ts:433 const args = getArgumentValues(fieldDef, fieldNodes[0], variableValues); (executeSubscription
+    -> getArgumentValues)
+  - src/execution/values.ts:132 const coerced = coerceVariableValues( (getVariableValues -> coerceVariableValues)
+  - src/execution/values.ts:171 const varTypeStr = print(varDefNode.type); (coerceVariableValues -> printForError)
+  - src/execution/values.ts:357 `Argument "${name}" has invalid value ${print(valueNode)}.`, (getArgumentValues -> printForError)
+  - src/execution/values.ts:438 return getArgumentValues(directiveDef, directiveNode, variableValues); (getDirectiveValues
+    -> getArgumentValues)
+  - src/type/definition.ts:3678 const valueStr = print(valueNode); (GraphQLEnumType.parseLiteral -> printForError)
+  - src/utilities/buildClientSchema.ts:394 ? valueFromAST(parseValue(inputValueIntrospection.defaultValue), type) (buildClientSchema
+    -> valueFromAST)
+  - 'src/utilities/extendSchema.ts:597 defaultValue: valueFromAST(arg.defaultValue, type), (extendSchemaImpl -> valueFromAST)'
+  - src/utilities/extendSchema.ts:778 const deprecated = getDirectiveValues(GraphQLDeprecatedDirective, node); (getDeprecationReason
+    -> getDirectiveValues)
+  - src/utilities/extendSchema.ts:791 const specifiedBy = getDirectiveValues(GraphQLSpecifiedByDirective, node); (getSpecifiedByURL
+    -> getDirectiveValues)
+  - src/utilities/extendSchema.ts:802 return Boolean(getDirectiveValues(GraphQLOneOfDirective, node)); (isOneOf -> getDirectiveValues)
+  - src/utilities/valueFromAST.ts:192 result = type.parseLiteral(valueNode, variables); (valueFromAST -> GraphQLEnumType.parseLiteral)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:131 `Expected value of type "${inspect(type)}", found ${print(node)}.`,
+    (ValuesOfCorrectTypeRule -> printForError)
+  - src/validation/rules/ValuesOfCorrectTypeRule.ts:169 `Expected value of type "${typeStr}", found ${print(node)}.`, (isValidValueNode
+    -> printForError)

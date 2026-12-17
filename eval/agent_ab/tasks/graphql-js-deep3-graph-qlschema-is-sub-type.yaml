@@ -1,0 +1,71 @@
+id: graphql-js-deep3-graph-qlschema-is-sub-type
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `GraphQLSchema.isSubType` (defined in `src/type/schema.ts`) changed, which functions and
+  methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three
+  levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of
+  those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript
+  checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 16
+truth:
+  items:
+  - src/execution/collectFields.ts:collectFields
+  - src/execution/collectFields.ts:collectSubfields
+  - src/execution/collectFields.ts:collectFieldsImpl
+  - src/execution/collectFields.ts:doesFragmentConditionMatch
+  - src/execution/execute.ts:completeValue
+  - src/execution/execute.ts:completeAbstractValue
+  - src/execution/execute.ts:ensureValidRuntimeType
+  - src/type/validate.ts:validateInterfaces
+  - src/type/validate.ts:validateTypeImplementsInterface
+  - src/utilities/typeComparators.ts:isTypeSubTypeOf
+  - src/utilities/typeComparators.ts:doTypesOverlap
+  - src/validation/rules/FieldsOnCorrectTypeRule.ts:FieldsOnCorrectTypeRule
+  - src/validation/rules/FieldsOnCorrectTypeRule.ts:getSuggestedTypeNames
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:PossibleFragmentSpreadsRule
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:VariablesInAllowedPositionRule
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:allowedVariableUsage
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 5 direct, 6 at level 2, 5 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/execution/collectFields.ts:42 collectFieldsImpl( (collectFields -> collectFieldsImpl)
+  - src/execution/collectFields.ts:76 collectFieldsImpl( (collectSubfields -> collectFieldsImpl)
+  - src/execution/collectFields.ts:119 !doesFragmentConditionMatch(schema, selection, runtimeType) (collectFieldsImpl ->
+    doesFragmentConditionMatch)
+  - src/execution/collectFields.ts:212 return schema.isSubType(conditionalType, type); (doesFragmentConditionMatch -> GraphQLSchema.isSubType)
+  - src/execution/execute.ts:939 return completeAbstractValue( (completeValue -> completeAbstractValue)
+  - src/execution/execute.ts:1085 ensureValidRuntimeType( (completeAbstractValue -> ensureValidRuntimeType)
+  - src/execution/execute.ts:1163 if (!exeContext.schema.isSubType(returnType, runtimeType)) { (ensureValidRuntimeType ->
+    GraphQLSchema.isSubType)
+  - src/type/validate.ts:383 validateTypeImplementsInterface(context, type, iface); (validateInterfaces -> validateTypeImplementsInterface)
+  - src/type/validate.ts:410 if (!isTypeSubTypeOf(context.schema, typeField.type, ifaceField.type)) { (validateTypeImplementsInterface
+    -> isTypeSubTypeOf)
+  - src/utilities/typeComparators.ts:125 schema.isSubType(superType, maybeSubType) (isTypeSubTypeOf -> GraphQLSchema.isSubType)
+  - src/utilities/typeComparators.ts:187 .some((type) => schema.isSubType(typeB, type)); (doTypesOverlap -> GraphQLSchema.isSubType)
+  - 'src/validation/rules/FieldsOnCorrectTypeRule.ts:79 : getSuggestedTypeNames(schema, type, fieldName), (FieldsOnCorrectTypeRule
+    -> getSuggestedTypeNames)'
+  - src/validation/rules/FieldsOnCorrectTypeRule.ts:155 if (isInterfaceType(typeA) && schema.isSubType(typeA, typeB)) {
+    (getSuggestedTypeNames -> GraphQLSchema.isSubType)
+  - src/validation/rules/PossibleFragmentSpreadsRule.ts:72 !doTypesOverlap(context.getSchema(), fragType, parentType) (PossibleFragmentSpreadsRule
+    -> doTypesOverlap)
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:87 !allowedVariableUsage( (VariablesInAllowedPositionRule ->
+    allowedVariableUsage)
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:152 return isTypeSubTypeOf(schema, varType, nullableLocationType);
+    (allowedVariableUsage -> isTypeSubTypeOf)

@@ -1,0 +1,19 @@
+# BEAT_SOTA A6 / A20(c): the training-data cutoff of every model an arm uses: the agent's LLM, a re-rank LLM, an
+# embedder. "Contamination-safe" means issues created AFTER every such cutoff. Each entry cites its public source and
+# date. A model without an entry is recorded as unknown (None) in every row, and its arm is then never
+# contamination-safe: never a guess.
+#   models:
+#     <model id as passed to --model or reported by a pipeline>: {cutoff: "YYYY-MM[-DD]", source: <url>, as_of: "YYYY-MM-DD"}
+# A month-only cutoff covers that whole month. Where a page gives two (Anthropic: "reliable knowledge" and "training
+# data"), the later one counts. A dated upper bound counts too: weights released on a date cannot hold later data.
+# nomic-ai/CodeRankEmbed (the dense leg) is such a bound. Its code data is dated: The Stack v2 dedup (CoRNStack,
+# arXiv 2412.01007 section 2.1), whose primary source is the 2023-09-06 Software Heritage graph (StarCoder2, arXiv
+# 2402.19173 section 2). But its encoder starts from Arctic-Embed-M (CoRNStack 4.1.1), pretrained on web text no
+# source dates. So the entry is the date its weights were published: model.safetensors (LFS sha256 827529bc...) last
+# changed in Hugging Face commit 236e7f0 on 2024-11-03; every later commit touches config, README, license or citation.
+models:
+  claude-opus-5-5: {cutoff: "2026-06", source: "https://platform.claude.com/docs/en/about-claude/models/overview", as_of: "2026-12-16"}
+  claude-sonnet-5-5: {cutoff: "2026-06", source: "https://platform.claude.com/docs/en/about-claude/models/overview", as_of: "2026-12-16"}
+  gpt-6.3-astra: {cutoff: "2026-05-18", source: "https://developers.openai.com/api/docs/models/gpt-6.3-astra", as_of: "2026-12-16"}
+  gpt-6-luna: {cutoff: "2026-05-18", source: "https://developers.openai.com/api/docs/models/gpt-6-luna", as_of: "2026-12-16"}
+  nomic-ai/CodeRankEmbed: {cutoff: "2024-11-03", source: "https://huggingface.co/api/models/nomic-ai/CodeRankEmbed/tree/main?expand=true", as_of: "2026-12-16"}

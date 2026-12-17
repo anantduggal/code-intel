@@ -1,0 +1,60 @@
+id: ripgrep-impact2-line-step-next-match
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `LineStep.next_match` (defined in `crates/searcher/src/lines.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count
+  only explicit calls in the source code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn`
+  value counts as a call of the trait''s method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 12
+truth:
+  items:
+  - crates/searcher/src/lines.rs:LineIter.next
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line
+  - crates/searcher/src/searcher/core.rs:Core.before_context_by_line
+  - crates/searcher/src/searcher/core.rs:Core.after_context_by_line
+  - crates/searcher/src/searcher/core.rs:Core.other_context_by_line
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_slow
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast
+  - crates/searcher/src/searcher/core.rs:Core.match_by_line_fast_invert
+  - crates/searcher/src/searcher/glue.rs:MultiLine.run
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink_matched_inverted
+  - crates/searcher/src/searcher/glue.rs:MultiLine.sink_context
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code:
+    7 direct, 5 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/searcher/src/lines.rs:35 self.stepper.next_match(self.bytes).map(|m| &self.bytes[m]) (LineIter.next -> LineStep.next_match)
+  - crates/searcher/src/searcher/core.rs:176 FastMatchResult::SwitchToSlow => self.match_by_line_slow(buf), (Core.match_by_line
+    -> Core.match_by_line_slow)
+  - crates/searcher/src/searcher/core.rs:265 while let Some(line) = stepper.next_match(buf) { (Core.before_context_by_line
+    -> LineStep.next_match)
+  - crates/searcher/src/searcher/core.rs:291 while let Some(line) = stepper.next_match(buf) { (Core.after_context_by_line
+    -> LineStep.next_match)
+  - crates/searcher/src/searcher/core.rs:322 while let Some(line) = stepper.next_match(buf) { (Core.other_context_by_line
+    -> LineStep.next_match)
+  - crates/searcher/src/searcher/core.rs:339 while let Some(line) = stepper.next_match(buf) { (Core.match_by_line_slow ->
+    LineStep.next_match)
+  - crates/searcher/src/searcher/core.rs:407 if !self.before_context_by_line(buf, line.start())? { (Core.match_by_line_fast
+    -> Core.before_context_by_line)
+  - crates/searcher/src/searcher/core.rs:463 while let Some(line) = stepper.next_match(buf) { (Core.match_by_line_fast_invert
+    -> LineStep.next_match)
+  - crates/searcher/src/searcher/glue.rs:195 self.core.after_context_by_line( (MultiLine.run -> Core.after_context_by_line)
+  - crates/searcher/src/searcher/glue.rs:210 return self.sink_matched_inverted(); (MultiLine.sink -> MultiLine.sink_matched_inverted)
+  - crates/searcher/src/searcher/glue.rs:291 while let Some(line) = stepper.next_match(self.slice) { (MultiLine.sink_matched_inverted
+    -> LineStep.next_match)
+  - crates/searcher/src/searcher/glue.rs:320 if !self.core.before_context_by_line(self.slice, range.start())? { (MultiLine.sink_context
+    -> Core.before_context_by_line)

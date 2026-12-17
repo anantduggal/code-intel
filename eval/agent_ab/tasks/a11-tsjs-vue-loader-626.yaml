@@ -1,0 +1,138 @@
+id: a11-tsjs-vue-loader-626
+repo: vue-loader-72aa554
+class: localization
+tier: a11
+split: dev
+language: tsjs
+strata: []
+source: rebench-v2 vuejs__vue-loader-626
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  8.6.1 : 'TypeError: loader.charAt is not a function' in webpack 2.2.1
+  I use webpack2.2.1 in vue1.0.28 , when i use extract-text-webpack-plugin in webpack configuration like this
+  ```js
+    ...
+    var ExtractTextPlugin = require('extract-text-webpack-plugin')
+
+    module: {
+      rules: [
+        {
+          test: /\.vue$/,
+          loader: 'vue-loader',
+          options: {
+            loaders: {
+              stylus: ExtractTextPlugin.extract({
+                use: [
+                  'css-loader?{discardComments:{removeAll:true}}',
+                  'stylus-loader'
+                ],
+                fallback: 'vue-style-loader'
+              })
+            },
+            postcss: [
+              require('autoprefixer')({
+                browsers: ['> 0.1% in CN']
+              })
+            ]
+          }
+        }
+      ]
+    },
+    ...
+    plugins: [
+      ...
+      new ExtractTextPlugin({
+        filename: '[name].[contenthash:8].css',
+        disable: false,
+        allChunks: true
+      })
+      ...
+    ]
+    ...
+
+  ```
+  and it show me  this message:
+  **"Module build failed: TypeError: loader.charAt is not a function"**
+  when i remove the  extract-text-webpack-plugin like this
+  ```js
+    module: {
+      rules: [
+        {
+          test: /\.vue$/,
+          loader: 'vue-loader',
+          options: {
+            loaders: {
+              stylus: 'vue-style-loader!css-loader!stylus-loader'
+            },
+            postcss: [
+              require('autoprefixer')({
+                browsers: ['> 0.1% in CN']
+              })
+            ]
+          }
+        }
+      ]
+    }
+  ```
+  then it works.
+  by the way, webpack2.2.1 must use the new version of extract-text-webpack-plugin, so the latest version is
+   "extract-text-webpack-plugin": "^2.0.0-rc.3",
+  so, i do not know it is my wrong in somewhere or it is a bug.
+  please help, thanks a lot!
+
+  ---
+  update at 19:37 in china
+  I switched the version of "extract-text-webpack-plugin" to "^2.0.0-beta.5" and change my configuration in this code
+  ```js
+        {
+          test: /\.vue$/,
+          loader: 'vue-loader',
+          options: {
+            loaders: {
+              stylus: ExtractTextPlugin.extract({
+                loader: 'css-loader?{discardComments:{removeAll:true}}!stylus-loader',
+                fallback: 'vue-style-loader'
+              })
+            },
+            postcss: [
+              require('autoprefixer')({
+                browsers: ['> 0.1% in CN']
+              })
+            ]
+          }
+        }
+  ```
+  finally, "extract-text-webpack-plugin" works
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - lib/loader.js:exports
+  files:
+  - lib/loader.js
+  hunks:
+  - path: lib/loader.js
+    start: 109
+    end: 109
+  - path: lib/loader.js
+    start: 115
+    end: 115
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-typescript==0.23.2, from the gold patch''s base-side
+    hunks:'
+  - lib/loader.js:109-109
+  - lib/loader.js:115-115
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

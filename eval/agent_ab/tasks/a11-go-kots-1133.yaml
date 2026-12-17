@@ -1,0 +1,162 @@
+id: a11-go-kots-1133
+repo: kots-740ddfe
+class: localization
+tier: a11
+split: dev
+language: go
+strata:
+- H2
+source: rebench-v2 replicatedhq__kots-1133
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Template functions related to local registry no longer work in Config resource
+  With KOTS 1.18.1, I was using a pattern like
+  ```
+  apiVersion: kots.io/v1beta1
+  kind: Config
+  metadata:
+    name: cd4pe-config
+  spec:
+    groups:
+    - name: setup
+      title: Setup
+      items:
+      - name: registry_hostname
+        type: text
+        title: Local registry hostname
+        required: true
+        when: '{{repl and IsKurl HasLocalRegistry}}'
+      - name: registry_endpoint
+        type: text
+        title: Local registry endpoint
+        default: repl{{ConfigOption "registry_hostname"}}
+        when: '{{repl and IsKurl HasLocalRegistry}}'
+  ```
+  to provide config for using the local registry kURL sets up in an airgap install. When I upgrade to KOTS 1.19.1 (or later), `HasLocalRegistry` now always returns false and these config items no longer show up. It continues to work correctly when deploying resources.
+
+  This seems to be a regression around how KOTS renders Config in the Config tab.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - kotsadm/pkg/airgap/airgap.go:CreateAppFromAirgap
+  - kotsadm/pkg/config/config.go:NeedsConfiguration
+  - kotsadm/pkg/handlers/config.go:CurrentAppConfig
+  - kotsadm/pkg/handlers/config.go:LiveAppConfig
+  - kotsadm/pkg/online/online.go:CreateAppFromOnline
+  - kotsadm/pkg/store/ocistore/version_store.go:OCIStore.CreateAppVersion
+  - kotsadm/pkg/store/s3pg/version_store.go:S3PGStore.CreateAppVersion
+  - pkg/pull/pull.go:Pull
+  - pkg/rewrite/rewrite.go:Rewrite
+  - pkg/upstream/fetch.go:FetchOptions
+  - pkg/upstream/fetch.go:downloadUpstream
+  - pkg/upstream/replicated.go:createConfigValues
+  - pkg/upstream/replicated.go:downloadReplicated
+  files:
+  - kotsadm/pkg/airgap/airgap.go
+  - kotsadm/pkg/config/config.go
+  - kotsadm/pkg/handlers/config.go
+  - kotsadm/pkg/online/online.go
+  - kotsadm/pkg/store/ocistore/version_store.go
+  - kotsadm/pkg/store/s3pg/version_store.go
+  - pkg/pull/pull.go
+  - pkg/rewrite/rewrite.go
+  - pkg/upstream/fetch.go
+  - pkg/upstream/replicated.go
+  hunks:
+  - path: kotsadm/pkg/airgap/airgap.go
+    start: 249
+    end: 249
+  - path: kotsadm/pkg/config/config.go
+    start: 20
+    end: 20
+  - path: kotsadm/pkg/config/config.go
+    start: 40
+    end: 41
+  - path: kotsadm/pkg/config/config.go
+    start: 45
+    end: 46
+  - path: kotsadm/pkg/handlers/config.go
+    start: 203
+    end: 204
+  - path: kotsadm/pkg/handlers/config.go
+    start: 269
+    end: 270
+  - path: kotsadm/pkg/online/online.go
+    start: 179
+    end: 179
+  - path: kotsadm/pkg/store/ocistore/version_store.go
+    start: 322
+    end: 322
+  - path: kotsadm/pkg/store/ocistore/version_store.go
+    start: 351
+    end: 352
+  - path: kotsadm/pkg/store/s3pg/version_store.go
+    start: 303
+    end: 303
+  - path: kotsadm/pkg/store/s3pg/version_store.go
+    start: 332
+    end: 333
+  - path: pkg/pull/pull.go
+    start: 112
+    end: 118
+  - path: pkg/rewrite/rewrite.go
+    start: 67
+    end: 67
+  - path: pkg/upstream/fetch.go
+    start: 30
+    end: 30
+  - path: pkg/upstream/fetch.go
+    start: 63
+    end: 63
+  - path: pkg/upstream/replicated.go
+    start: 117
+    end: 117
+  - path: pkg/upstream/replicated.go
+    start: 199
+    end: 199
+  - path: pkg/upstream/replicated.go
+    start: 201
+    end: 201
+  - path: pkg/upstream/replicated.go
+    start: 502
+    end: 502
+  - path: pkg/upstream/replicated.go
+    start: 539
+    end: 543
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-go==0.25.0, from the gold patch''s base-side hunks:'
+  - kotsadm/pkg/airgap/airgap.go:249-249
+  - kotsadm/pkg/config/config.go:20-20
+  - kotsadm/pkg/config/config.go:40-41
+  - kotsadm/pkg/config/config.go:45-46
+  - kotsadm/pkg/handlers/config.go:203-204
+  - kotsadm/pkg/handlers/config.go:269-270
+  - kotsadm/pkg/online/online.go:179-179
+  - kotsadm/pkg/store/ocistore/version_store.go:322-322
+  - kotsadm/pkg/store/ocistore/version_store.go:351-352
+  - kotsadm/pkg/store/s3pg/version_store.go:303-303
+  - kotsadm/pkg/store/s3pg/version_store.go:332-333
+  - pkg/pull/pull.go:112-118
+  - pkg/rewrite/rewrite.go:67-67
+  - pkg/upstream/fetch.go:30-30
+  - pkg/upstream/fetch.go:63-63
+  - pkg/upstream/replicated.go:117-117
+  - pkg/upstream/replicated.go:199-199
+  - pkg/upstream/replicated.go:201-201
+  - pkg/upstream/replicated.go:502-502
+  - pkg/upstream/replicated.go:539-543
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

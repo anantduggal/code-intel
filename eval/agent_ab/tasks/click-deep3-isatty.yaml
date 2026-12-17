@@ -1,0 +1,80 @@
+id: click-deep3-isatty
+repo: click
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `isatty` (defined in `src/click/_compat.py`) changed, which functions and methods in the
+  non-test code (not tests or examples) could be affected through calls, up to three levels: the ones that call it directly,
+  the ones that call one of those direct callers, and the ones that call one of those second-level callers? Count only explicit
+  calls in the source code (a call that resolves to that function or method, including through `self.`). Do not count the
+  function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 24
+truth:
+  items:
+  - src/click/_compat.py:should_strip_ansi
+  - src/click/_termui_impl.py:ProgressBar.__init__
+  - src/click/_termui_impl.py:ProgressBar.render_progress
+  - src/click/_termui_impl.py:pager
+  - src/click/_termui_impl.py:raw_terminal
+  - src/click/_termui_impl.py:getchar
+  - src/click/core.py:BaseCommand.main
+  - src/click/core.py:Command.parse_args
+  - src/click/core.py:Command.invoke
+  - src/click/core.py:MultiCommand.parse_args
+  - src/click/decorators.py:version_option
+  - src/click/decorators.py:HelpOption.show_help
+  - src/click/exceptions.py:ClickException.show
+  - src/click/exceptions.py:UsageError.show
+  - src/click/shell_completion.py:shell_complete
+  - src/click/shell_completion.py:BashComplete._check_version
+  - src/click/termui.py:prompt
+  - src/click/termui.py:confirm
+  - src/click/termui.py:echo_via_pager
+  - src/click/termui.py:clear
+  - src/click/termui.py:secho
+  - src/click/termui.py:raw_terminal
+  - src/click/termui.py:pause
+  - src/click/utils.py:echo
+  source: oracle
+  method: 'scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth, made by: PATH=$TOOLS/py312-empty/bin:$PATH
+    node $TOOLS/scip-python/node_modules/@sourcegraph/scip-python/index.js index --cwd $SRC/click --project-name click --project-version
+    8.1.8 --environment $TOOLS/scip-python-env-empty.json --output $INDEXES/click-8.1.8.scip --show-progress-rate-limit
+    60 (scip-python 0.6.8, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab
+    lane) that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then
+    installs the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the
+    registry sha512 integrity; Node v24.20.0; python3 is an empty venv of CPython 3.12.14 and the environment file is [],
+    so no third-party package is resolved; the repo''s own pyproject.toml settings apply: its [tool.pyright] includes only
+    src/click and tests/typing and sets pythonVersion 3.8; index sha256 ae4bf9ae94141d0933e068f80cd250d4306d597ae40c5582cc2d1de2b95d4655);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/click-8.1.8.scip --repo $SRC/click (placeholders:
+    $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the non-test code:
+    7 direct, 3 at level 2, 14 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/click/_compat.py:502 return not isatty(stream) and not _is_jupyter_kernel_output(stream) (should_strip_ansi -> isatty)
+  - 'src/click/_termui_impl.py:106 self.is_hidden: bool = not isatty(self.file) (ProgressBar.__init__ -> isatty)'
+  - src/click/_termui_impl.py:238 echo(self.label, file=self.file, color=self.color) (ProgressBar.render_progress -> echo)
+  - 'src/click/_termui_impl.py:371 if not isatty(sys.stdin) or not isatty(stdout): (pager -> isatty)'
+  - 'src/click/_termui_impl.py:758 if not isatty(sys.stdin): (raw_terminal -> isatty)'
+  - 'src/click/_termui_impl.py:784 if echo and isatty(sys.stdout): (getchar -> isatty)'
+  - src/click/core.py:1094 echo(file=sys.stderr) (BaseCommand.main -> echo)
+  - src/click/core.py:1410 echo(ctx.get_help(), color=ctx.color) (Command.parse_args -> echo)
+  - src/click/core.py:1440 echo(style(message, fg="red"), err=True) (Command.invoke -> echo)
+  - src/click/core.py:1650 echo(ctx.get_help(), color=ctx.color) (MultiCommand.parse_args -> echo)
+  - src/click/decorators.py:508 echo( (version_option -> echo)
+  - src/click/decorators.py:550 echo(ctx.get_help(), color=ctx.color) (HelpOption.show_help -> echo)
+  - src/click/exceptions.py:48 echo( (ClickException.show -> echo)
+  - src/click/exceptions.py:86 echo(f"{self.ctx.get_usage()}\n{hint}", file=file, color=color) (UsageError.show -> echo)
+  - src/click/shell_completion.py:45 echo(comp.source()) (shell_complete -> echo)
+  - src/click/shell_completion.py:324 echo( (BashComplete._check_version -> echo)
+  - src/click/termui.py:137 echo(text.rstrip(" "), nl=False, err=err) (prompt -> echo)
+  - src/click/termui.py:230 echo(prompt.rstrip(" "), nl=False, err=err) (confirm -> echo)
+  - src/click/termui.py:280 return pager(itertools.chain(text_generator, "\n"), color) (echo_via_pager -> pager)
+  - 'src/click/termui.py:442 if not isatty(sys.stdout): (clear -> isatty)'
+  - src/click/termui.py:634 return echo(message, file=file, nl=nl, err=err, color=color) (secho -> echo)
+  - src/click/termui.py:750 return f() (raw_terminal -> raw_terminal)
+  - 'src/click/termui.py:769 if not isatty(sys.stdin) or not isatty(sys.stdout): (pause -> isatty)'
+  - 'src/click/utils.py:310 if should_strip_ansi(file, color): (echo -> should_strip_ansi)'

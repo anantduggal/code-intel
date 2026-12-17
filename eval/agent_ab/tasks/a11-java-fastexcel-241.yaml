@@ -1,0 +1,66 @@
+id: a11-java-fastexcel-241
+repo: fastexcel-b3ea092
+class: localization
+tier: a11
+split: dev
+language: java
+strata:
+- H2
+- H3
+source: rebench-v2 dhatim__fastexcel-241
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Default font name / size
+  Is it possible to set a default font name and size using fastexcel? If so, how?
+
+  I've tried to use `sheet.range()` over the entire document, however this seems to drastically increase the document size.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Font.java:Font.Font
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Font.java:Font.build
+  files:
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Font.java
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/StyleCache.java
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Workbook.java
+  hunks:
+  - path: fastexcel-writer/src/main/java/org/dhatim/fastexcel/Font.java
+    start: 71
+    end: 71
+  - path: fastexcel-writer/src/main/java/org/dhatim/fastexcel/Font.java
+    start: 90
+    end: 90
+  - path: fastexcel-writer/src/main/java/org/dhatim/fastexcel/StyleCache.java
+    start: 134
+    end: 134
+  - path: fastexcel-writer/src/main/java/org/dhatim/fastexcel/Workbook.java
+    start: 22
+    end: 22
+  - path: fastexcel-writer/src/main/java/org/dhatim/fastexcel/Workbook.java
+    start: 90
+    end: 90
+  added_files: []
+  file_level_only:
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/StyleCache.java
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Workbook.java
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-java==0.23.5, from the gold patch''s base-side hunks:'
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Font.java:71-71
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Font.java:90-90
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/StyleCache.java:134-134
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Workbook.java:22-22
+  - fastexcel-writer/src/main/java/org/dhatim/fastexcel/Workbook.java:90-90
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

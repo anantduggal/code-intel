@@ -1,0 +1,78 @@
+id: ripgrep-deep3-printer-path-as-bytes
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `PrinterPath.as_bytes` (defined in `crates/printer/src/util.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 24
+truth:
+  items:
+  - crates/core/main.rs:run
+  - crates/core/main.rs:files
+  - crates/core/main.rs:files_parallel
+  - crates/core/search.rs:search_path
+  - crates/core/search.rs:search_reader
+  - crates/printer/src/path.rs:PathPrinter.write
+  - crates/printer/src/standard.rs:Standard.sink_with_path
+  - crates/printer/src/standard.rs:StandardSink.binary_data
+  - crates/printer/src/standard.rs:StandardImpl.write_prelude
+  - crates/printer/src/standard.rs:StandardImpl.write_path_line
+  - crates/printer/src/standard.rs:StandardImpl.write_binary_message
+  - crates/printer/src/standard.rs:StandardImpl.write_path
+  - crates/printer/src/standard.rs:StandardImpl.write_path_hyperlink
+  - crates/printer/src/standard.rs:PreludeWriter.write_path
+  - crates/printer/src/summary.rs:Summary.sink_with_path
+  - crates/printer/src/summary.rs:SummarySink.write_path_line
+  - crates/printer/src/summary.rs:SummarySink.write_path_field
+  - crates/printer/src/summary.rs:SummarySink.write_path
+  - crates/printer/src/summary.rs:SummarySink.binary_data
+  - crates/printer/src/summary.rs:SummarySink.finish
+  - crates/printer/src/util.rs:PrinterPath.with_separator
+  - crates/printer/src/util.rs:PrinterPath.as_hyperlink
+  - crates/printer/src/util.rs:PrinterPath.as_path
+  - crates/printer/src/util.rs:imp
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    5 direct, 9 at level 2, 10 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/core/main.rs:89 Mode::Files if args.threads() == 1 => files(&args)?, (run -> files)
+  - crates/core/main.rs:250 if let Err(err) = path_printer.write(haystack.path()) { (files -> PathPrinter.write)
+  - crates/core/main.rs:291 path_printer.write(haystack.path())?; (files_parallel -> PathPrinter.write)
+  - crates/core/search.rs:388 let mut sink = p.sink_with_path(&matcher, path); (search_path -> Standard.sink_with_path)
+  - crates/core/search.rs:425 let mut sink = p.sink_with_path(&matcher, path); (search_reader -> Standard.sink_with_path)
+  - crates/printer/src/path.rs:154 self.wtr.write_all(ppath.as_bytes())?; (PathPrinter.write -> PrinterPath.as_bytes)
+  - crates/printer/src/standard.rs:557 .with_separator(self.config.separator_path); (Standard.sink_with_path -> PrinterPath.with_separator)
+  - crates/printer/src/standard.rs:833 path = path.as_path().display(), (StandardSink.binary_data -> PrinterPath.as_path)
+  - crates/printer/src/standard.rs:1184 prelude.write_path()?; (StandardImpl.write_prelude -> PreludeWriter.write_path)
+  - crates/printer/src/standard.rs:1360 self.write_path_hyperlink(path)?; (StandardImpl.write_path_line -> StandardImpl.write_path_hyperlink)
+  - crates/printer/src/standard.rs:1396 self.write_path_hyperlink(path)?; (StandardImpl.write_binary_message -> StandardImpl.write_path_hyperlink)
+  - crates/printer/src/standard.rs:1444 wtr.write_all(path.as_bytes())?; (StandardImpl.write_path -> PrinterPath.as_bytes)
+  - crates/printer/src/standard.rs:1450 self.write_path(path)?; (StandardImpl.write_path_hyperlink -> StandardImpl.write_path)
+  - crates/printer/src/standard.rs:1669 self.std.write_path(path)?; (PreludeWriter.write_path -> StandardImpl.write_path)
+  - crates/printer/src/summary.rs:437 .with_separator(self.config.separator_path); (Summary.sink_with_path -> PrinterPath.with_separator)
+  - crates/printer/src/summary.rs:550 self.write_path()?; (SummarySink.write_path_line -> SummarySink.write_path)
+  - crates/printer/src/summary.rs:566 self.write_path()?; (SummarySink.write_path_field -> SummarySink.write_path)
+  - crates/printer/src/summary.rs:584 self.path.as_ref().unwrap().as_bytes(), (SummarySink.write_path -> PrinterPath.as_bytes)
+  - crates/printer/src/summary.rs:689 path = path.as_path().display(), (SummarySink.binary_data -> PrinterPath.as_path)
+  - crates/printer/src/summary.rs:777 self.write_path_line(searcher)?; (SummarySink.finish -> SummarySink.write_path_line)
+  - crates/printer/src/util.rs:331 self.bytes = Cow::Owned(replace_separator(self.as_bytes(), sep)); (PrinterPath.with_separator
+    -> PrinterPath.as_bytes)
+  - crates/printer/src/util.rs:348 .get_or_init(|| HyperlinkPath::from_path(self.as_path())) (PrinterPath.as_hyperlink ->
+    PrinterPath.as_path)
+  - crates/printer/src/util.rs:363 imp(self) (PrinterPath.as_path -> imp)
+  - crates/printer/src/util.rs:357 Path::new(OsStr::from_bytes(p.as_bytes())) (imp -> PrinterPath.as_bytes)

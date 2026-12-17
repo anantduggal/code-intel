@@ -1,0 +1,44 @@
+id: r7-django-django-16263
+repo: django-321ecb4
+class: resolve
+tier: r7
+split: dev
+language: python
+strata:
+- H1
+- H2
+- H3
+source: swe-bench-verified django__django-16263
+issue: "Strip unused annotations from count queries\nDescription\n\t\nThe query below produces a SQL statement that includes\
+  \ the Count('chapters'), despite not not being used in any filter operations.\nBook.objects.annotate(Count('chapters')).count()\n\
+  It produces the same results as:\nBook.objects.count()\nDjango could be more intelligent about what annotations to include\
+  \ in the query produced by queryset.count(), stripping out any annotations that are not referenced by filters, other annotations\
+  \ or ordering. This should speed up calls to count() with complex annotations.\nThere seems to be precedent for this:\
+  \ select_related calls are ignored with count() queries.\n"
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Fix it: edit the repository's source files so that the issue is resolved. Do not add or change tests; hidden tests will check the fix. You cannot install packages or reach the network.
+
+  Issue:
+
+  Strip unused annotations from count queries
+  Description
+
+  The query below produces a SQL statement that includes the Count('chapters'), despite not not being used in any filter operations.
+  Book.objects.annotate(Count('chapters')).count()
+  It produces the same results as:
+  Book.objects.count()
+  Django could be more intelligent about what annotations to include in the query produced by queryset.count(), stripping out any annotations that are not referenced by filters, other annotations or ordering. This should speed up calls to count() with complex annotations.
+  There seems to be precedent for this: select_related calls are ignored with count() queries.
+answer_spec: Your edits to the files are the answer. When the fix is in place, end with a one-line summary of it.
+scoring:
+  metric: swebench
+truth:
+  items: []
+  instance_id: django__django-16263
+  source: swe-bench-verified
+  evidence:
+  - 'FAIL_TO_PASS: test_non_aggregate_annotation_pruned (aggregation.tests.AggregateAnnotationPruningTests)'
+  - 'FAIL_TO_PASS: test_unreferenced_aggregate_annotation_pruned (aggregation.tests.AggregateAnnotationPruningTests)'
+  - 'FAIL_TO_PASS: test_unused_aliased_aggregate_pruned (aggregation.tests.AggregateAnnotationPruningTests)'
+  method: SWE-bench's own tests grade the patch (swebench 5.0.2, verified.parquet sha256 030cfd7f2a704c4c, h1_dev_django.txt
+    sha256 68f8cf02e4f0e185, a16_strata.jsonl sha256 e521d31798df1b59).

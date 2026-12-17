@@ -1,0 +1,68 @@
+id: graphql-js-deep3-visit
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `visit` (defined in `src/language/visitor.ts`) changed, which functions and methods in the
+  non-test code (not tests, examples or type declaration files) could be affected through calls, up to three levels: the
+  ones that call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level
+  callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript checker resolves to
+  it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 16
+truth:
+  items:
+  - src/graphql.ts:graphql
+  - src/graphql.ts:graphqlSync
+  - src/graphql.ts:graphqlImpl
+  - src/utilities/buildASTSchema.ts:buildASTSchema
+  - src/utilities/extendSchema.ts:extendSchema
+  - src/utilities/separateOperations.ts:separateOperations
+  - src/utilities/separateOperations.ts:collectDependencies
+  - src/validation/ValidationContext.ts:ValidationContext.getVariableUsages
+  - src/validation/ValidationContext.ts:ValidationContext.getRecursiveVariableUsages
+  - src/validation/rules/NoUndefinedVariablesRule.ts:NoUndefinedVariablesRule
+  - src/validation/rules/NoUnusedVariablesRule.ts:NoUnusedVariablesRule
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:VariablesInAllowedPositionRule
+  - src/validation/validate.ts:validate
+  - src/validation/validate.ts:validateSDL
+  - src/validation/validate.ts:assertValidSDL
+  - src/validation/validate.ts:assertValidSDLExtension
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 4 direct, 5 at level 2, 7 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no
+    hand edits.'
+  evidence:
+  - src/graphql.ts:143 return new Promise((resolve) => resolve(graphqlImpl(args))); (graphql -> graphqlImpl)
+  - src/graphql.ts:199 const result = graphqlImpl(args); (graphqlSync -> graphqlImpl)
+  - src/graphql.ts:243 const validationErrors = validate(schema, document, undefined, { (graphqlImpl -> validate)
+  - src/utilities/buildASTSchema.ts:76 assertValidSDL(documentAST); (buildASTSchema -> assertValidSDL)
+  - src/utilities/extendSchema.ts:180 assertValidSDLExtension(documentAST, schema); (extendSchema -> assertValidSDLExtension)
+  - src/utilities/separateOperations.ts:61 depGraph[definitionNode.name.value] = collectDependencies( (separateOperations
+    -> collectDependencies)
+  - src/utilities/separateOperations.ts:123 visit(selectionSet, { (collectDependencies -> visit)
+  - src/validation/ValidationContext.ts:343 visit( (ValidationContext.getVariableUsages -> visit)
+  - src/validation/ValidationContext.ts:418 const localUsages = this.getVariableUsages(frag); (ValidationContext.getRecursiveVariableUsages
+    -> ValidationContext.getVariableUsages)
+  - src/validation/rules/NoUndefinedVariablesRule.ts:55 const usages = context.getRecursiveVariableUsages(operation); (NoUndefinedVariablesRule
+    -> ValidationContext.getRecursiveVariableUsages)
+  - src/validation/rules/NoUnusedVariablesRule.ts:56 const usages = context.getRecursiveVariableUsages(operation); (NoUnusedVariablesRule
+    -> ValidationContext.getRecursiveVariableUsages)
+  - src/validation/rules/VariablesInAllowedPositionRule.ts:72 const usages = context.getRecursiveVariableUsages(operation);
+    (VariablesInAllowedPositionRule -> ValidationContext.getRecursiveVariableUsages)
+  - src/validation/validate.ts:160 visit( (validate -> visit)
+  - src/validation/validate.ts:191 visit(documentAST, visitInParallel(visitors)); (validateSDL -> visit)
+  - src/validation/validate.ts:202 const errors = validateSDL(documentAST); (assertValidSDL -> validateSDL)
+  - src/validation/validate.ts:218 const errors = validateSDL(documentAST, schema); (assertValidSDLExtension -> validateSDL)

@@ -1,0 +1,181 @@
+id: graphql-js-deep3-parser-advance-lexer
+repo: graphql-js
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Parser.advanceLexer` (defined in `src/language/parser.ts`) changed, which functions and
+  methods in the non-test code (not tests, examples or type declaration files) could be affected through calls, up to three
+  levels: the ones that call it directly, the ones that call one of those direct callers, and the ones that call one of
+  those second-level callers? Count only explicit calls in the source code (a call, `new` or JSX use that the TypeScript
+  checker resolves to it). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 73
+truth:
+  items:
+  - src/language/parser.ts:parseValue
+  - src/language/parser.ts:parseConstValue
+  - src/language/parser.ts:parseType
+  - src/language/parser.ts:parseSchemaCoordinate
+  - src/language/parser.ts:Parser.parseName
+  - src/language/parser.ts:Parser.parseDocument
+  - src/language/parser.ts:Parser.parseDefinition
+  - src/language/parser.ts:Parser.parseOperationDefinition
+  - src/language/parser.ts:Parser.parseOperationType
+  - src/language/parser.ts:Parser.parseVariableDefinitions
+  - src/language/parser.ts:Parser.parseVariableDefinition
+  - src/language/parser.ts:Parser.parseVariable
+  - src/language/parser.ts:Parser.parseSelectionSet
+  - src/language/parser.ts:Parser.parseSelection
+  - src/language/parser.ts:Parser.parseField
+  - src/language/parser.ts:Parser.parseArguments
+  - src/language/parser.ts:Parser.parseArgument
+  - src/language/parser.ts:Parser.parseConstArgument
+  - src/language/parser.ts:Parser.parseFragment
+  - src/language/parser.ts:Parser.parseFragmentDefinition
+  - src/language/parser.ts:Parser.parseFragmentName
+  - src/language/parser.ts:Parser.parseValueLiteral
+  - src/language/parser.ts:Parser.parseConstValueLiteral
+  - src/language/parser.ts:Parser.parseStringLiteral
+  - src/language/parser.ts:Parser.parseList
+  - src/language/parser.ts:Parser.parseObject
+  - src/language/parser.ts:Parser.parseObjectField
+  - src/language/parser.ts:Parser.parseDirectives
+  - src/language/parser.ts:Parser.parseDirective
+  - src/language/parser.ts:Parser.parseTypeReference
+  - src/language/parser.ts:Parser.parseNamedType
+  - src/language/parser.ts:Parser.parseDescription
+  - src/language/parser.ts:Parser.parseSchemaDefinition
+  - src/language/parser.ts:Parser.parseOperationTypeDefinition
+  - src/language/parser.ts:Parser.parseScalarTypeDefinition
+  - src/language/parser.ts:Parser.parseObjectTypeDefinition
+  - src/language/parser.ts:Parser.parseImplementsInterfaces
+  - src/language/parser.ts:Parser.parseFieldsDefinition
+  - src/language/parser.ts:Parser.parseFieldDefinition
+  - src/language/parser.ts:Parser.parseArgumentDefs
+  - src/language/parser.ts:Parser.parseInputValueDef
+  - src/language/parser.ts:Parser.parseInterfaceTypeDefinition
+  - src/language/parser.ts:Parser.parseUnionTypeDefinition
+  - src/language/parser.ts:Parser.parseUnionMemberTypes
+  - src/language/parser.ts:Parser.parseEnumTypeDefinition
+  - src/language/parser.ts:Parser.parseEnumValuesDefinition
+  - src/language/parser.ts:Parser.parseEnumValueDefinition
+  - src/language/parser.ts:Parser.parseEnumValueName
+  - src/language/parser.ts:Parser.parseInputObjectTypeDefinition
+  - src/language/parser.ts:Parser.parseInputFieldsDefinition
+  - src/language/parser.ts:Parser.parseTypeSystemExtension
+  - src/language/parser.ts:Parser.parseSchemaExtension
+  - src/language/parser.ts:Parser.parseScalarTypeExtension
+  - src/language/parser.ts:Parser.parseObjectTypeExtension
+  - src/language/parser.ts:Parser.parseInterfaceTypeExtension
+  - src/language/parser.ts:Parser.parseUnionTypeExtension
+  - src/language/parser.ts:Parser.parseEnumTypeExtension
+  - src/language/parser.ts:Parser.parseInputObjectTypeExtension
+  - src/language/parser.ts:Parser.parseDirectiveDefinitionExtension
+  - src/language/parser.ts:Parser.parseDirectiveDefinition
+  - src/language/parser.ts:Parser.parseDirectiveLocations
+  - src/language/parser.ts:Parser.parseDirectiveLocation
+  - src/language/parser.ts:Parser.parseSchemaCoordinate
+  - src/language/parser.ts:Parser.expectToken
+  - src/language/parser.ts:Parser.expectOptionalToken
+  - src/language/parser.ts:Parser.expectKeyword
+  - src/language/parser.ts:Parser.expectOptionalKeyword
+  - src/language/parser.ts:Parser.any
+  - src/language/parser.ts:Parser.optionalMany
+  - src/language/parser.ts:Parser.many
+  - src/language/parser.ts:Parser.delimitedMany
+  - src/utilities/buildClientSchema.ts:buildClientSchema
+  - src/utilities/resolveSchemaCoordinate.ts:resolveSchemaCoordinate
+  source: oracle
+  method: 'scip-typescript (scip-typescript 0.4.0); calls by eval/scip_oracle.build_truth, made by: node $TOOLS/scip-typescript/node_modules/@sourcegraph/scip-typescript/dist/src/main.js
+    index --cwd $SRC/graphql-js --output $INDEXES/graphql-js-16.15.0.scip --no-progress-bar (scip-typescript 0.4.0 with
+    typescript 5.9.3, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab lane)
+    that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then installs
+    the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the registry
+    sha512 integrity; Node v24.20.0; the repo''s own tsconfig.json (include src/**/*); no node_modules in the checkout,
+    so third-party types stay unresolved; index sha256 71c4c7fcda6c74a875183d1b49a47108cabccbbe57af998bddd584c793735a40);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/graphql-js-16.15.0.scip --repo $SRC/graphql-js
+    (placeholders: $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the
+    non-test code: 6 direct, 44 at level 2, 23 at level 3. Target chosen by the pre-registered rule in impact_tasks.py;
+    no hand edits.'
+  evidence:
+  - src/language/parser.ts:232 const value = parser.parseValueLiteral(false); (parseValue -> Parser.parseValueLiteral)
+  - src/language/parser.ts:258 parser.expectToken(TokenKind.SOF); (parseConstValue -> Parser.expectToken)
+  - src/language/parser.ts:290 parser.expectToken(TokenKind.SOF); (parseType -> Parser.expectToken)
+  - src/language/parser.ts:321 parser.expectToken(TokenKind.SOF); (parseSchemaCoordinate -> Parser.expectToken)
+  - src/language/parser.ts:382 const token = this.expectToken(TokenKind.NAME); (Parser.parseName -> Parser.expectToken)
+  - 'src/language/parser.ts:399 definitions: this.many( (Parser.parseDocument -> Parser.many)'
+  - src/language/parser.ts:476 return this.parseFragmentDefinition(); (Parser.parseDefinition -> Parser.parseFragmentDefinition)
+  - src/language/parser.ts:522 name = this.parseName(); (Parser.parseOperationDefinition -> Parser.parseName)
+  - src/language/parser.ts:541 const operationToken = this.expectToken(TokenKind.NAME); (Parser.parseOperationType -> Parser.expectToken)
+  - src/language/parser.ts:560 return this.optionalMany( (Parser.parseVariableDefinitions -> Parser.optionalMany)
+  - 'src/language/parser.ts:577 type: (this.expectToken(TokenKind.COLON), this.parseTypeReference()), (Parser.parseVariableDefinition
+    -> Parser.expectToken)'
+  - src/language/parser.ts:592 this.expectToken(TokenKind.DOLLAR); (Parser.parseVariable -> Parser.expectToken)
+  - 'src/language/parser.ts:609 selections: this.many( (Parser.parseSelectionSet -> Parser.many)'
+  - 'src/language/parser.ts:628 : this.parseField(); (Parser.parseSelection -> Parser.parseField)'
+  - src/language/parser.ts:644 if (this.expectOptionalToken(TokenKind.COLON)) { (Parser.parseField -> Parser.expectOptionalToken)
+  - src/language/parser.ts:672 return this.optionalMany(TokenKind.PAREN_L, item, TokenKind.PAREN_R); (Parser.parseArguments
+    -> Parser.optionalMany)
+  - 'src/language/parser.ts:690 value: this.parseValueLiteral(isConst), (Parser.parseArgument -> Parser.parseValueLiteral)'
+  - src/language/parser.ts:695 return this.parseArgument(true); (Parser.parseConstArgument -> Parser.parseArgument)
+  - src/language/parser.ts:711 this.expectToken(TokenKind.SPREAD); (Parser.parseFragment -> Parser.expectToken)
+  - src/language/parser.ts:740 this.expectKeyword('fragment'); (Parser.parseFragmentDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:774 return this.parseName(); (Parser.parseFragmentName -> Parser.parseName)
+  - src/language/parser.ts:809 this.advanceLexer(); (Parser.parseValueLiteral -> Parser.advanceLexer)
+  - src/language/parser.ts:865 return this.parseValueLiteral(true); (Parser.parseConstValueLiteral -> Parser.parseValueLiteral)
+  - src/language/parser.ts:870 this.advanceLexer(); (Parser.parseStringLiteral -> Parser.advanceLexer)
+  - src/language/parser.ts:888 const item = () => this.parseValueLiteral(isConst); (Parser.parseList -> Parser.parseValueLiteral)
+  - src/language/parser.ts:907 const item = () => this.parseObjectField(isConst); (Parser.parseObject -> Parser.parseObjectField)
+  - 'src/language/parser.ts:928 value: this.parseValueLiteral(isConst), (Parser.parseObjectField -> Parser.parseValueLiteral)'
+  - src/language/parser.ts:944 directives.push(this.parseDirective(isConst)); (Parser.parseDirectives -> Parser.parseDirective)
+  - src/language/parser.ts:964 this.expectToken(TokenKind.AT); (Parser.parseDirective -> Parser.expectToken)
+  - src/language/parser.ts:987 this.expectToken(TokenKind.BRACKET_R); (Parser.parseTypeReference -> Parser.expectToken)
+  - 'src/language/parser.ts:1014 name: this.parseName(), (Parser.parseNamedType -> Parser.parseName)'
+  - src/language/parser.ts:1031 return this.parseStringLiteral(); (Parser.parseDescription -> Parser.parseStringLiteral)
+  - src/language/parser.ts:1045 this.expectKeyword('schema'); (Parser.parseSchemaDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:1068 this.expectToken(TokenKind.COLON); (Parser.parseOperationTypeDefinition -> Parser.expectToken)
+  - src/language/parser.ts:1085 this.expectKeyword('scalar'); (Parser.parseScalarTypeDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:1106 this.expectKeyword('type'); (Parser.parseObjectTypeDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:1129 return this.expectOptionalKeyword('implements') (Parser.parseImplementsInterfaces -> Parser.expectOptionalKeyword)
+  - src/language/parser.ts:1142 return this.optionalMany( (Parser.parseFieldsDefinition -> Parser.optionalMany)
+  - src/language/parser.ts:1160 this.expectToken(TokenKind.COLON); (Parser.parseFieldDefinition -> Parser.expectToken)
+  - src/language/parser.ts:1179 return this.optionalMany( (Parser.parseArgumentDefs -> Parser.optionalMany)
+  - src/language/parser.ts:1196 this.expectToken(TokenKind.COLON); (Parser.parseInputValueDef -> Parser.expectToken)
+  - src/language/parser.ts:1222 this.expectKeyword('interface'); (Parser.parseInterfaceTypeDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:1246 this.expectKeyword('union'); (Parser.parseUnionTypeDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:1267 return this.expectOptionalToken(TokenKind.EQUALS) (Parser.parseUnionMemberTypes -> Parser.expectOptionalToken)
+  - src/language/parser.ts:1281 this.expectKeyword('enum'); (Parser.parseEnumTypeDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:1302 return this.optionalMany( (Parser.parseEnumValuesDefinition -> Parser.optionalMany)
+  - src/language/parser.ts:1316 const description = this.parseDescription(); (Parser.parseEnumValueDefinition -> Parser.parseDescription)
+  - src/language/parser.ts:1346 return this.parseName(); (Parser.parseEnumValueName -> Parser.parseName)
+  - src/language/parser.ts:1358 this.expectKeyword('input'); (Parser.parseInputObjectTypeDefinition -> Parser.expectKeyword)
+  - src/language/parser.ts:1379 return this.optionalMany( (Parser.parseInputFieldsDefinition -> Parser.optionalMany)
+  - src/language/parser.ts:1408 return this.parseSchemaExtension(); (Parser.parseTypeSystemExtension -> Parser.parseSchemaExtension)
+  - src/language/parser.ts:1443 this.expectKeyword('extend'); (Parser.parseSchemaExtension -> Parser.expectKeyword)
+  - src/language/parser.ts:1469 this.expectKeyword('extend'); (Parser.parseScalarTypeExtension -> Parser.expectKeyword)
+  - src/language/parser.ts:1493 this.expectKeyword('extend'); (Parser.parseObjectTypeExtension -> Parser.expectKeyword)
+  - src/language/parser.ts:1525 this.expectKeyword('extend'); (Parser.parseInterfaceTypeExtension -> Parser.expectKeyword)
+  - src/language/parser.ts:1556 this.expectKeyword('extend'); (Parser.parseUnionTypeExtension -> Parser.expectKeyword)
+  - src/language/parser.ts:1581 this.expectKeyword('extend'); (Parser.parseEnumTypeExtension -> Parser.expectKeyword)
+  - src/language/parser.ts:1606 this.expectKeyword('extend'); (Parser.parseInputObjectTypeExtension -> Parser.expectKeyword)
+  - src/language/parser.ts:1626 this.expectToken(TokenKind.AT); (Parser.parseDirectiveDefinitionExtension -> Parser.expectToken)
+  - src/language/parser.ts:1651 this.expectToken(TokenKind.AT); (Parser.parseDirectiveDefinition -> Parser.expectToken)
+  - src/language/parser.ts:1680 return this.delimitedMany(TokenKind.PIPE, this.parseDirectiveLocation); (Parser.parseDirectiveLocations
+    -> Parser.delimitedMany)
+  - src/language/parser.ts:1713 const name = this.parseName(); (Parser.parseDirectiveLocation -> Parser.parseName)
+  - src/language/parser.ts:1760 this.expectToken(TokenKind.COLON); (Parser.parseSchemaCoordinate -> Parser.expectToken)
+  - src/language/parser.ts:1836 this.advanceLexer(); (Parser.expectToken -> Parser.advanceLexer)
+  - src/language/parser.ts:1856 this.advanceLexer(); (Parser.expectOptionalToken -> Parser.advanceLexer)
+  - src/language/parser.ts:1871 this.advanceLexer(); (Parser.expectKeyword -> Parser.advanceLexer)
+  - src/language/parser.ts:1890 this.advanceLexer(); (Parser.expectOptionalKeyword -> Parser.advanceLexer)
+  - src/language/parser.ts:1922 this.expectToken(openKind); (Parser.any -> Parser.expectToken)
+  - src/language/parser.ts:1943 if (this.expectOptionalToken(openKind)) { (Parser.optionalMany -> Parser.expectOptionalToken)
+  - src/language/parser.ts:1965 this.expectToken(openKind); (Parser.many -> Parser.expectToken)
+  - src/language/parser.ts:1981 this.expectOptionalToken(delimiterKind); (Parser.delimitedMany -> Parser.expectOptionalToken)
+  - src/utilities/buildClientSchema.ts:394 ? valueFromAST(parseValue(inputValueIntrospection.defaultValue), type) (buildClientSchema
+    -> parseValue)
+  - src/utilities/resolveSchemaCoordinate.ts:146 parseSchemaCoordinate(schemaCoordinate), (resolveSchemaCoordinate -> parseSchemaCoordinate)

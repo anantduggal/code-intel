@@ -1,0 +1,45 @@
+id: django-swe-13757
+repo: django-3f140dd
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-13757
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  Using __isnull=True on a KeyTransform should not match JSON null on SQLite and Oracle
+  Description
+
+  The KeyTransformIsNull lookup borrows the logic from HasKey for isnull=False, which is correct. If isnull=True, the query should only match objects that do not have the key. The query is correct for MariaDB, MySQL, and PostgreSQL. However, on SQLite and Oracle, the query also matches objects that have the key with the value null, which is incorrect.
+  To confirm, edit tests.model_fields.test_jsonfield.TestQuerying.test_isnull_key. For the first assertion, change
+          self.assertSequenceEqual(
+              NullableJSONModel.objects.filter(value__a__isnull=True),
+              self.objs[:3] + self.objs[5:],
+          )
+  to
+          self.assertSequenceEqual(
+              NullableJSONModel.objects.filter(value__j__isnull=True),
+              self.objs[:4] + self.objs[5:],
+          )
+  The test previously only checks with value__a which could not catch this behavior because the value is not JSON null.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/db/models/fields/json.py:KeyTransformIsNull.as_oracle
+  - django/db/models/fields/json.py:KeyTransformIsNull.as_sqlite
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/db/models/fields/json.py:370 return HasKey(self.lhs.lhs, self.lhs.key_name).as_oracle(compiler, con (KeyTransformIsNull.as_oracle:
+    a line the gold patch removes or rewrites)'
+  - 'django/db/models/fields/json.py:375 return HasKey(self.lhs.lhs, self.lhs.key_name).as_sqlite(compiler, con (KeyTransformIsNull.as_sqlite:
+    a line the gold patch removes or rewrites)'

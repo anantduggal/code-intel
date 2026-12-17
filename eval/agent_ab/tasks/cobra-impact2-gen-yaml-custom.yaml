@@ -1,0 +1,40 @@
+id: cobra-impact2-gen-yaml-custom
+repo: cobra
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit
+  840f0b128bba02bc898c33841327542134e2b421, built with go1.27.5 darwin/arm64)
+question: 'If the behaviour of `GenYamlCustom` (defined in `doc/yaml_docs.go`) changed, which functions and methods in the
+  non-test code (not `_test.go` files, `_examples/` or `examples/`) could be affected through calls, up to two levels: the
+  ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a direct call, or a method call on a concrete type; a call through an interface or a function value does not count).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - doc/yaml_docs.go:GenYamlTree
+  - doc/yaml_docs.go:GenYamlTreeCustom
+  - doc/yaml_docs.go:GenYaml
+  source: oracle
+  method: 'golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit 840f0b128bba02bc898c33841327542134e2b421,
+    built with go1.27.5 darwin/arm64), made by: CG=$WORK; git fetch --depth 1 https://github.com/spf13/cobra refs/tags/v1.10.2
+    into $CG/src/cobra; cd $CG/src/cobra && GOPATH=$CG/go-home/gopath GOCACHE=$CG/go-home/gocache GOMODCACHE=$CG/go-home/gomodcache
+    GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOWORK=off GOMAXPROCS=2 GOPROXY=file://$LOCAL_GOMODCACHE/cache/download GOSUMDB=off
+    taskpolicy -c background $CG/go-home/bin/callgraph -algo=static -test -format=''{{.Caller}}\t{{.Callee}}\t{{.Filename}}:{{.Line}}:{{.Column}}\t{{.Description}}''
+    ./... > $CG/oracle/cobra.static.tsv (dependencies from a local module cache, each checked against cobra''s go.sum under
+    -mod=readonly); callgraph built offline: go build -trimpath golang.org/x/tools/cmd/callgraph in a go.work of github.com/golang/tools@v0.54.0
+    (840f0b128bba02bc898c33841327542134e2b421), github.com/golang/mod@v0.44.0 (5097a7c7d4e56671daf2fc200ed9faac2986c2b5),
+    github.com/golang/sync@v0.25.0 (1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105) (proxy.golang.org is blocked here; the three
+    trees equal the proxy module zips of those versions); converted by python -m eval.agent_ab.callgraph_go --repo $CG/src/cobra
+    --tsv $CG/oracle/cobra.static.tsv (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR
+    and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code: 2 direct, 1 more one level up. Target chosen
+    by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - doc/yaml_docs.go:56 return GenYamlTreeCustom(cmd, dir, emptyStr, identity) (GenYamlTree -> GenYamlTreeCustom)
+  - doc/yaml_docs.go:81 if err := GenYamlCustom(cmd, f, linkHandler); err != nil { (GenYamlTreeCustom -> GenYamlCustom)
+  - doc/yaml_docs.go:89 return GenYamlCustom(cmd, w, func(s string) string { return s }) (GenYaml -> GenYamlCustom)

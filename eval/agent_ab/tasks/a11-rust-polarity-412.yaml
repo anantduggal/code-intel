@@ -1,0 +1,67 @@
+id: a11-rust-polarity-412
+repo: polarity-3dbc108
+class: localization
+tier: a11
+split: dev
+language: rust
+strata:
+- H3
+source: rebench-v2 polarity-lang__polarity-412
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Missing Argument for parameter error message appears in the wrong spot
+  ```
+  codata Stream(a : Type) { Stream(a).head(a : Type): a, Stream(a).tail(a : Type): Stream(a) }
+
+  codef Ones: Stream {
+      .head => S(Z),
+      .tail => Ones
+  }
+  ```
+
+  The missing argument for `Stream` in the `codef` appears on the `codata` declaration. instead, it should appear on the `codef` and maybe hint at the type parameter.
+answer_spec: 'Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count. For a method whose name is defined
+  more than once in its file (an overload, or one impl per trait), add its parameter types: `path:Type.method(String,int)`.'
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - lang/lowering/src/lower/exp/mod.rs:lower_args
+  files:
+  - lang/lowering/src/lower/exp/mod.rs
+  hunks:
+  - path: lang/lowering/src/lower/exp/mod.rs
+    start: 138
+    end: 138
+  - path: lang/lowering/src/lower/exp/mod.rs
+    start: 148
+    end: 148
+  - path: lang/lowering/src/lower/exp/mod.rs
+    start: 156
+    end: 156
+  - path: lang/lowering/src/lower/exp/mod.rs
+    start: 200
+    end: 200
+  - path: lang/lowering/src/lower/exp/mod.rs
+    start: 219
+    end: 219
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-rust==0.24.2, from the gold patch''s base-side hunks:'
+  - lang/lowering/src/lower/exp/mod.rs:138-138
+  - lang/lowering/src/lower/exp/mod.rs:148-148
+  - lang/lowering/src/lower/exp/mod.rs:156-156
+  - lang/lowering/src/lower/exp/mod.rs:200-200
+  - lang/lowering/src/lower/exp/mod.rs:219-219
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

@@ -1,0 +1,156 @@
+id: rich-deep3-style-copy
+repo: rich
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `Style.copy` (defined in `rich/style.py`) changed, which functions and methods in the non-test
+  code (not tests or examples) could be affected through calls, up to three levels: the ones that call it directly, the
+  ones that call one of those direct callers, and the ones that call one of those second-level callers? Count only explicit
+  calls in the source code (a call that resolves to that function or method, including through `self.`). Do not count the
+  function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 59
+truth:
+  items:
+  - benchmarks/benchmarks.py:SyntaxWrappingSuite._print_with_width
+  - benchmarks/benchmarks.py:TableSuite._print_table
+  - benchmarks/benchmarks.py:PrettySuite.time_pretty
+  - benchmarks/benchmarks.py:PrettySuite.time_pretty_indent_guides
+  - benchmarks/benchmarks.py:PrettySuite.time_pretty_justify_center
+  - examples/exception.py:divide_all
+  - examples/export.py:print_table
+  - examples/print_calendar.py:print_calendar
+  - rich/__init__.py:print
+  - rich/__init__.py:inspect
+  - rich/align.py:Align.__rich_console__
+  - rich/align.py:VerticalCenter.__rich_console__
+  - rich/console.py:ScreenContext.update
+  - rich/console.py:Console.line
+  - rich/console.py:Console.get_style
+  - rich/console.py:Console._collect_renderables
+  - rich/console.py:Console.rule
+  - rich/console.py:Console.out
+  - rich/console.py:Console.print
+  - rich/console.py:Console.print_json
+  - rich/console.py:Console.print_exception
+  - rich/console.py:Console.log
+  - rich/console.py:Console.input
+  - rich/containers.py:Lines.justify
+  - rich/diagnose.py:report
+  - rich/emoji.py:Emoji.__rich_console__
+  - rich/file_proxy.py:FileProxy.write
+  - rich/file_proxy.py:FileProxy.flush
+  - rich/jupyter.py:print
+  - rich/live.py:Live.refresh
+  - rich/live_render.py:LiveRender.__rich_console__
+  - rich/logging.py:RichHandler.emit
+  - rich/markdown.py:TextElement.on_enter
+  - rich/markdown.py:Heading.on_enter
+  - rich/markdown.py:HorizontalRule.__rich_console__
+  - rich/markdown.py:ListElement.__rich_console__
+  - rich/markdown.py:ListItem.render_bullet
+  - rich/markdown.py:ListItem.render_number
+  - rich/markdown.py:MarkdownContext.enter_style
+  - rich/markdown.py:Markdown.__rich_console__
+  - rich/padding.py:Padding.__rich_console__
+  - rich/panel.py:Panel.__rich_console__
+  - rich/pretty.py:_ipy_display_hook
+  - rich/pretty.py:install
+  - rich/pretty.py:pprint
+  - rich/progress.py:Progress.stop
+  - rich/progress_bar.py:ProgressBar._render_pulse
+  - rich/progress_bar.py:ProgressBar.__rich_console__
+  - rich/prompt.py:PromptBase.on_validate_error
+  - rich/screen.py:Screen.__rich_console__
+  - rich/style.py:Style.__add__
+  - rich/styled.py:Styled.__rich_console__
+  - rich/table.py:Table.get_row_style
+  - rich/table.py:Table.__rich_console__
+  - rich/table.py:Table._render
+  - rich/table.py:header
+  - rich/text.py:Text.get_style_at_offset
+  - rich/text.py:Text.wrap
+  - rich/traceback.py:install
+  source: oracle
+  method: 'scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth, made by: PATH=$TOOLS/py312-empty/bin:$PATH
+    node $TOOLS/scip-python/node_modules/@sourcegraph/scip-python/index.js index --cwd $SRC/rich --project-name rich --project-version
+    13.9.4 --environment $TOOLS/scip-python-env-empty.json --output $INDEXES/rich-13.9.4.scip --show-progress-rate-limit
+    60 (scip-python 0.6.8, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab
+    lane) that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then
+    installs the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the
+    registry sha512 integrity; Node v24.20.0; python3 is an empty venv of CPython 3.12.14 and the environment file is [],
+    so no third-party package is resolved; the repo''s own pyproject.toml settings apply: it has no [tool.pyright], so every
+    .py file is indexed; index sha256 64c4c61ede365eb33bddf09547f1abd598e8e8bc9a9f7542d19bb63741e62412); converted by python
+    -m eval.agent_ab.callgraph_scip --index $INDEXES/rich-13.9.4.scip --repo $SRC/rich (placeholders: $SRC the checkouts;
+    $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-3 callers in the non-test code: 3 direct, 20 at level
+    2, 36 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - benchmarks/benchmarks.py:94 self.console.print(self.syntax, width) (SyntaxWrappingSuite._print_with_width -> Console.print)
+  - benchmarks/benchmarks.py:126 console.print(table) (TableSuite._print_table -> Console.print)
+  - benchmarks/benchmarks.py:137 self.console.print(pretty) (PrettySuite.time_pretty -> Console.print)
+  - benchmarks/benchmarks.py:141 self.console.print(pretty) (PrettySuite.time_pretty_indent_guides -> Console.print)
+  - benchmarks/benchmarks.py:145 self.console.print(pretty) (PrettySuite.time_pretty_justify_center -> Console.print)
+  - examples/exception.py:22 console.print(f"dividing {number} by {divisor}") (divide_all -> Console.print)
+  - examples/export.py:23 console.print(table) (print_table -> Console.print)
+  - examples/print_calendar.py:60 console.print() (print_calendar -> Console.print)
+  - rich/__init__.py:74 return write_console.print(*objects, sep=sep, end=end) (print -> Console.print)
+  - rich/__init__.py:173 _console.print(_inspect) (inspect -> Console.print)
+  - rich/align.py:151 style = console.get_style(self.style) if self.style is not None else None (Align.__rich_console__
+    -> Console.get_style)
+  - rich/align.py:260 style = console.get_style(self.style) if self.style is not None else None (VerticalCenter.__rich_console__
+    -> Console.get_style)
+  - rich/console.py:442 self.console.print(self.screen, end="") (ScreenContext.update -> Console.print)
+  - rich/console.py:1131 self.print(NewLine(count)) (Console.line -> Console.print)
+  - rich/console.py:1479 return style.copy() if style.link else style (Console.get_style -> Style.copy)
+  - rich/console.py:1561 style = self.get_style(self.style) (Console._collect_renderables -> Console.get_style)
+  - rich/console.py:1585 self.print(rule) (Console.rule -> Console.print)
+  - rich/console.py:1617 self.print( (Console.out -> Console.print)
+  - rich/console.py:1710 render(renderable, render_options), self.get_style(style) (Console.print -> Console.get_style)
+  - rich/console.py:1787 self.print(json_renderable, soft_wrap=True) (Console.print_json -> Console.print)
+  - rich/console.py:1876 self.print(traceback) (Console.print_exception -> Console.print)
+  - rich/console.py:1947 renderables = self._collect_renderables( (Console.log -> Console._collect_renderables)
+  - rich/console.py:2144 self.print(prompt, markup=markup, emoji=emoji, end="") (Console.input -> Console.print)
+  - rich/containers.py:163 style = word.get_style_at_offset(console, -1) (Lines.justify -> Text.get_style_at_offset)
+  - rich/diagnose.py:31 console.print(Panel.fit((Pretty(env)), title="[b]Environment Variables")) (report -> Console.print)
+  - rich/emoji.py:78 yield Segment(self._char, console.get_style(self.style)) (Emoji.__rich_console__ -> Console.get_style)
+  - rich/file_proxy.py:47 console.print(output) (FileProxy.write -> Console.print)
+  - rich/file_proxy.py:53 self.__console.print(output) (FileProxy.flush -> Console.print)
+  - rich/jupyter.py:101 return console.print(*args, **kwargs) (print -> Console.print)
+  - rich/live.py:239 self.console.print(self._live_render.renderable) (Live.refresh -> Console.print)
+  - rich/live_render.py:86 style = console.get_style(self.style) (LiveRender.__rich_console__ -> Console.get_style)
+  - rich/logging.py:178 self.console.print(log_renderable) (RichHandler.emit -> Console.print)
+  - rich/markdown.py:102 self.style = context.enter_style(self.style_name) (TextElement.on_enter -> MarkdownContext.enter_style)
+  - rich/markdown.py:141 context.enter_style(self.style_name) (Heading.on_enter -> MarkdownContext.enter_style)
+  - rich/markdown.py:226 style = console.get_style("markdown.hr", default="none") (HorizontalRule.__rich_console__ -> Console.get_style)
+  - rich/markdown.py:352 yield from item.render_bullet(console, options) (ListElement.__rich_console__ -> ListItem.render_bullet)
+  - rich/markdown.py:377 bullet_style = console.get_style("markdown.item.bullet", default="none") (ListItem.render_bullet
+    -> Console.get_style)
+  - rich/markdown.py:393 number_style = console.get_style("markdown.item.number", default="none") (ListItem.render_number
+    -> Console.get_style)
+  - rich/markdown.py:493 style = self.console.get_style(style_name, default="none") (MarkdownContext.enter_style -> Console.get_style)
+  - rich/markdown.py:573 style = console.get_style(self.style, default="none") (Markdown.__rich_console__ -> Console.get_style)
+  - rich/padding.py:82 style = console.get_style(self.style) (Padding.__rich_console__ -> Console.get_style)
+  - rich/panel.py:148 style = console.get_style(self.style) (Panel.__rich_console__ -> Console.get_style)
+  - rich/pretty.py:137 console.print( (_ipy_display_hook -> Console.print)
+  - rich/pretty.py:205 console.print( (install -> Console.print)
+  - rich/pretty.py:941 _console.print( (pprint -> Console.print)
+  - rich/progress.py:1179 self.console.print() (Progress.stop -> Console.print)
+  - rich/progress_bar.py:141 fore_style = console.get_style(self.pulse_style, default="white") (ProgressBar._render_pulse
+    -> Console.get_style)
+  - rich/progress_bar.py:180 style = console.get_style(self.style) (ProgressBar.__rich_console__ -> Console.get_style)
+  - rich/prompt.py:265 self.console.print(error) (PromptBase.on_validate_error -> Console.print)
+  - rich/screen.py:44 style = console.get_style(self.style) if self.style else None (Screen.__rich_console__ -> Console.get_style)
+  - rich/style.py:759 return combined_style.copy() if combined_style.link else combined_style (Style.__add__ -> Style.copy)
+  - rich/styled.py:26 style = console.get_style(self.style) (Styled.__rich_console__ -> Console.get_style)
+  - rich/table.py:315 style += console.get_style(self.row_styles[index % len(self.row_styles)]) (Table.get_row_style ->
+    Console.get_style)
+  - rich/table.py:515 yield from self._render(console, render_options, widths) (Table.__rich_console__ -> Table._render)
+  - rich/table.py:750 table_style = console.get_style(self.style or "") (Table._render -> Console.get_style)
+  - rich/table.py:969 console.print() (header -> Console.print)
+  - rich/text.py:566 style = get_style(self.style).copy() (Text.get_style_at_offset -> Style.copy)
+  - rich/text.py:1242 new_lines.justify( (Text.wrap -> Lines.justify)
+  - rich/traceback.py:103 traceback_console.print( (install -> Console.print)

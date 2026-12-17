@@ -1,0 +1,99 @@
+id: a11-go-parquet-go-201
+repo: parquet-go-1d8828d
+class: localization
+tier: a11
+split: dev
+language: go
+strata:
+- H3
+source: rebench-v2 parquet-go__parquet-go-201
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Writer silently skip row (or just column) for `FixedLenByteArray(N)` schema if value `len(value)` != N`
+  I was trying to write a schema:
+
+  ```
+      schema := parquet.NewSchema("testRow", parquet.Group{
+          "fixedField": parquet.Leaf(parquet.FixedLenByteArrayType(32)),
+      })
+  ```
+
+  And was providing a `[]byte` that hadn't exactly 32 bytes. This was leading my resulting file to be empty, it had no rows while it should had one.
+
+  Here a test case the show the issue:
+
+  ```
+  func TestParquetFixedByte(t *testing.T) {
+      schema := parquet.NewSchema("testRow", parquet.Group{
+          "fixedField": parquet.Leaf(parquet.FixedLenByteArrayType(32)),
+      })
+
+      file, err := os.Create("/tmp/file.parquet")
+      require.NoError(t, err)
+      defer file.Close()
+
+      writer := parquet.NewGenericWriter[any](file, schema)
+      n, err := writer.WriteRows([]parquet.Row{
+          {parquet.FixedLenByteArrayValue(make([]byte, 16))},
+      })
+      require.NoError(t, err)
+      require.Equal(t, 1, n)
+
+      require.NoError(t, writer.Close())
+      require.NoError(t, file.Close())
+
+      type testRow struct {
+          FixedField []byte `parquet:"fixedField"`
+      }
+
+      rows, err := parquet.ReadFile[testRow]("/tmp/file.parquet", schema)
+      require.NoError(t, err)
+
+      require.Len(t, rows, 1)
+      require.Equal(t, hex.EncodeToString(make([]byte, 32)), hex.EncodeToString(rows[0].FixedField[:]))
+  }
+  ```
+
+  If you change `{parquet.FixedLenByteArrayValue(make([]byte, 16))}` to be `{parquet.FixedLenByteArrayValue(make([]byte, 32))}`, it passes.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - column_buffer.go:fixedLenByteArrayColumnBuffer.WriteFixedLenByteArrays
+  - column_buffer.go:fixedLenByteArrayColumnBuffer.WriteValues
+  - column_buffer.go:writeRowsFuncOf
+  files:
+  - column_buffer.go
+  hunks:
+  - path: column_buffer.go
+    start: 1632
+    end: 1633
+  - path: column_buffer.go
+    start: 1641
+    end: 1641
+  - path: column_buffer.go
+    start: 2027
+    end: 2027
+  - path: column_buffer.go
+    start: 2160
+    end: 2160
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-go==0.25.0, from the gold patch''s base-side hunks:'
+  - column_buffer.go:1632-1633
+  - column_buffer.go:1641-1641
+  - column_buffer.go:2027-2027
+  - column_buffer.go:2160-2160
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

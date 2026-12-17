@@ -1,0 +1,39 @@
+id: django-swe-11797
+repo: django-3346b78
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-11797
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  Filtering on query result overrides GROUP BY of internal query
+  Description
+
+  from django.contrib.auth import models
+  a = models.User.objects.filter(email__isnull=True).values('email').annotate(m=Max('id')).values('m')
+  print(a.query) # good
+  # SELECT MAX("auth_user"."id") AS "m" FROM "auth_user" WHERE "auth_user"."email" IS NULL GROUP BY "auth_user"."email"
+  print(a[:1].query) # good
+  # SELECT MAX("auth_user"."id") AS "m" FROM "auth_user" WHERE "auth_user"."email" IS NULL GROUP BY "auth_user"."email" LIMIT 1
+  b = models.User.objects.filter(id=a[:1])
+  print(b.query) # GROUP BY U0."id" should be GROUP BY U0."email"
+  # SELECT ... FROM "auth_user" WHERE "auth_user"."id" = (SELECT U0."id" FROM "auth_user" U0 WHERE U0."email" IS NULL GROUP BY U0."id" LIMIT 1)
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/db/models/lookups.py:Exact.process_rhs
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/db/models/lookups.py:265 # The subquery must select only the pk. (Exact.process_rhs: a line the gold patch removes
+    or rewrites)'

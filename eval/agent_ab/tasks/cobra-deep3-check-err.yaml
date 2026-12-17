@@ -1,0 +1,108 @@
+id: cobra-deep3-check-err
+repo: cobra
+class: impact
+tier: generated
+split: dev
+source: impact_tasks.py rule on golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit
+  840f0b128bba02bc898c33841327542134e2b421, built with go1.27.5 darwin/arm64)
+question: 'If the behaviour of `CheckErr` (defined in `cobra.go`) changed, which functions and methods in the non-test code
+  (not `_test.go` files, `_examples/` or `examples/`) could be affected through calls, up to three levels: the ones that
+  call it directly, the ones that call one of those direct callers, and the ones that call one of those second-level callers?
+  Count only explicit calls in the source code (a direct call, or a method call on a concrete type; a call through an interface
+  or a function value does not count). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 34
+truth:
+  items:
+  - bash_completions.go:writePreamble
+  - bash_completions.go:writePostscript
+  - bash_completions.go:writeCommands
+  - bash_completions.go:writeFlagHandler
+  - bash_completions.go:writeShortFlag
+  - bash_completions.go:writeFlag
+  - bash_completions.go:writeLocalNonPersistentFlag
+  - bash_completions.go:writeFlags
+  - bash_completions.go:writeRequiredFlag
+  - bash_completions.go:writeRequiredNouns
+  - bash_completions.go:writeCmdAliases
+  - bash_completions.go:writeArgAliases
+  - bash_completions.go:gen
+  - bash_completions.go:Command.GenBashCompletion
+  - bash_completionsV2.go:Command.genBashCompletion
+  - bash_completionsV2.go:genBashComp
+  - cobra.go:WriteStringAndCheck
+  - command.go:Command.UsageString
+  - command.go:Command.Execute
+  - command.go:Command.ExecuteContextC
+  - command.go:Command.ExecuteC
+  - command.go:defaultHelpFunc
+  - completions.go:CompDebug
+  - completions.go:CompDebugln
+  - completions.go:CompError
+  - doc/man_docs.go:manPreamble
+  - doc/man_docs.go:manPrintOptions
+  - doc/man_docs.go:genMan
+  - fish_completions.go:genFishComp
+  - fish_completions.go:Command.GenFishCompletion
+  - powershell_completions.go:genPowerShellComp
+  - powershell_completions.go:Command.genPowerShellCompletion
+  - zsh_completions.go:Command.genZshCompletion
+  - zsh_completions.go:genZshComp
+  source: oracle
+  method: 'golang.org/x/tools/cmd/callgraph -algo=static -test (golang.org/x/tools v0.54.0, commit 840f0b128bba02bc898c33841327542134e2b421,
+    built with go1.27.5 darwin/arm64), made by: CG=$WORK; git fetch --depth 1 https://github.com/spf13/cobra refs/tags/v1.10.2
+    into $CG/src/cobra; cd $CG/src/cobra && GOPATH=$CG/go-home/gopath GOCACHE=$CG/go-home/gocache GOMODCACHE=$CG/go-home/gomodcache
+    GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOWORK=off GOMAXPROCS=2 GOPROXY=file://$LOCAL_GOMODCACHE/cache/download GOSUMDB=off
+    taskpolicy -c background $CG/go-home/bin/callgraph -algo=static -test -format=''{{.Caller}}\t{{.Callee}}\t{{.Filename}}:{{.Line}}:{{.Column}}\t{{.Description}}''
+    ./... > $CG/oracle/cobra.static.tsv (dependencies from a local module cache, each checked against cobra''s go.sum under
+    -mod=readonly); callgraph built offline: go build -trimpath golang.org/x/tools/cmd/callgraph in a go.work of github.com/golang/tools@v0.54.0
+    (840f0b128bba02bc898c33841327542134e2b421), github.com/golang/mod@v0.44.0 (5097a7c7d4e56671daf2fc200ed9faac2986c2b5),
+    github.com/golang/sync@v0.25.0 (1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105) (proxy.golang.org is blocked here; the three
+    trees equal the proxy module zips of those versions); converted by python -m eval.agent_ab.callgraph_go --repo $CG/src/cobra
+    --tsv $CG/oracle/cobra.static.tsv (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $CARGO_HOME_DIR
+    and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code: 2 direct, 22 at level 2, 10 at level 3. Target
+    chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - bash_completions.go:37 WriteStringAndCheck(buf, fmt.Sprintf("# bash completion for %-36s -*- shell-scri (writePreamble
+    -> WriteStringAndCheck)
+  - bash_completions.go:406 WriteStringAndCheck(buf, fmt.Sprintf("__start_%s()\n", name)) (writePostscript -> WriteStringAndCheck)
+  - bash_completions.go:448 WriteStringAndCheck(buf, "    commands=()\n") (writeCommands -> WriteStringAndCheck)
+  - bash_completions.go:463 WriteStringAndCheck(buf, fmt.Sprintf("    flags_with_completion+=(%q)\n", name)) (writeFlagHandler
+    -> WriteStringAndCheck)
+  - bash_completions.go:504 WriteStringAndCheck(buf, fmt.Sprintf(format, name)) (writeShortFlag -> WriteStringAndCheck)
+  - bash_completions.go:515 WriteStringAndCheck(buf, fmt.Sprintf(format, name)) (writeFlag -> WriteStringAndCheck)
+  - bash_completions.go:529 WriteStringAndCheck(buf, fmt.Sprintf(format, name)) (writeLocalNonPersistentFlag -> WriteStringAndCheck)
+  - bash_completions.go:553 WriteStringAndCheck(buf, `    flags=() (writeFlags -> WriteStringAndCheck)
+  - bash_completions.go:594 WriteStringAndCheck(buf, "    must_have_one_flag=()\n") (writeRequiredFlag -> WriteStringAndCheck)
+  - bash_completions.go:616 WriteStringAndCheck(buf, "    must_have_one_noun=()\n") (writeRequiredNouns -> WriteStringAndCheck)
+  - bash_completions.go:636 WriteStringAndCheck(buf, fmt.Sprint(`    if [[ -z "${BASH_VERSION:-}" || "${BASH (writeCmdAliases
+    -> WriteStringAndCheck)
+  - bash_completions.go:645 WriteStringAndCheck(buf, "    noun_aliases=()\n") (writeArgAliases -> WriteStringAndCheck)
+  - bash_completions.go:664 WriteStringAndCheck(buf, fmt.Sprintf("_%s_root_command()\n{\n", commandName)) (gen -> WriteStringAndCheck)
+  - bash_completions.go:685 writePreamble(buf, c.Name()) (Command.GenBashCompletion -> writePreamble)
+  - bash_completionsV2.go:26 genBashComp(buf, c.Name(), includeDesc) (Command.genBashCompletion -> genBashComp)
+  - bash_completionsV2.go:37 WriteStringAndCheck(buf, fmt.Sprintf(`# bash completion V2 for %-36[1]s -*- shel (genBashComp
+    -> WriteStringAndCheck)
+  - cobra.go:245 CheckErr(err) (WriteStringAndCheck -> CheckErr)
+  - command.go:535 CheckErr(c.Usage()) (Command.UsageString -> CheckErr)
+  - command.go:1071 _, err := c.ExecuteC() (Command.Execute -> Command.ExecuteC)
+  - command.go:1080 return c.ExecuteC() (Command.ExecuteContextC -> Command.ExecuteC)
+  - command.go:1166 c.Println(cmd.UsageString()) (Command.ExecuteC -> Command.UsageString)
+  - command.go:2059 fmt.Fprint(w, c.UsageString()) (defaultHelpFunc -> Command.UsageString)
+  - completions.go:962 WriteStringAndCheck(f, msg) (CompDebug -> WriteStringAndCheck)
+  - completions.go:977 CompDebug(fmt.Sprintf("%s\n", msg), printToStdErr) (CompDebugln -> CompDebug)
+  - completions.go:983 CompDebug(msg, true) (CompError -> CompDebug)
+  - doc/man_docs.go:149 cobra.WriteStringAndCheck(buf, fmt.Sprintf(`%% "%s" "%s" "%s" "%s" "%s" (manPreamble -> WriteStringAndCheck)
+  - doc/man_docs.go:190 cobra.WriteStringAndCheck(buf, "# OPTIONS\n") (manPrintOptions -> WriteStringAndCheck)
+  - doc/man_docs.go:211 manPreamble(buf, header, cmd, dashCommandName) (genMan -> manPreamble)
+  - fish_completions.go:35 WriteStringAndCheck(buf, fmt.Sprintf("# fish completion for %-36s -*- shell-scri (genFishComp
+    -> WriteStringAndCheck)
+  - fish_completions.go:278 genFishComp(buf, c.Name(), includeDesc) (Command.GenFishCompletion -> genFishComp)
+  - powershell_completions.go:38 WriteStringAndCheck(buf, fmt.Sprintf(`# powershell completion for %-36[1]s -*- s (genPowerShellComp
+    -> WriteStringAndCheck)
+  - powershell_completions.go:315 genPowerShellComp(buf, c.Name(), includeDesc) (Command.genPowerShellCompletion -> genPowerShellComp)
+  - zsh_completions.go:82 genZshComp(buf, c.Name(), includeDesc) (Command.genZshCompletion -> genZshComp)
+  - zsh_completions.go:92 WriteStringAndCheck(buf, fmt.Sprintf(`#compdef %[1]s (genZshComp -> WriteStringAndCheck)

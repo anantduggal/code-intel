@@ -1,0 +1,45 @@
+id: r7-django-django-11400
+repo: django-1f8382d
+class: resolve
+tier: r7
+split: dev
+language: python
+strata:
+- H1
+- H2
+source: swe-bench-verified django__django-11400
+issue: "Ordering problem in admin.RelatedFieldListFilter and admin.RelatedOnlyFieldListFilter\nDescription\n\t\nRelatedFieldListFilter\
+  \ doesn't fall back to the ordering defined in Model._meta.ordering. \nOrdering gets set to an empty tuple in ​https://github.com/django/django/blob/2.2.1/django/contrib/admin/filters.py#L196\
+  \ and unless ordering is defined on the related model's ModelAdmin class it stays an empty tuple. IMHO it should fall\
+  \ back to the ordering defined in the related model's Meta.ordering field.\nRelatedOnlyFieldListFilter doesn't order the\
+  \ related model at all, even if ordering is defined on the related model's ModelAdmin class.\nThat's because the call\
+  \ to field.get_choices ​https://github.com/django/django/blob/2.2.1/django/contrib/admin/filters.py#L422 omits the ordering\
+  \ kwarg entirely.\n"
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Fix it: edit the repository's source files so that the issue is resolved. Do not add or change tests; hidden tests will check the fix. You cannot install packages or reach the network.
+
+  Issue:
+
+  Ordering problem in admin.RelatedFieldListFilter and admin.RelatedOnlyFieldListFilter
+  Description
+
+  RelatedFieldListFilter doesn't fall back to the ordering defined in Model._meta.ordering.
+  Ordering gets set to an empty tuple in ​https://github.com/django/django/blob/2.2.1/django/contrib/admin/filters.py#L196 and unless ordering is defined on the related model's ModelAdmin class it stays an empty tuple. IMHO it should fall back to the ordering defined in the related model's Meta.ordering field.
+  RelatedOnlyFieldListFilter doesn't order the related model at all, even if ordering is defined on the related model's ModelAdmin class.
+  That's because the call to field.get_choices ​https://github.com/django/django/blob/2.2.1/django/contrib/admin/filters.py#L422 omits the ordering kwarg entirely.
+answer_spec: Your edits to the files are the answer. When the fix is in place, end with a one-line summary of it.
+scoring:
+  metric: swebench
+truth:
+  items: []
+  instance_id: django__django-11400
+  source: swe-bench-verified
+  evidence:
+  - 'FAIL_TO_PASS: test_get_choices_default_ordering (model_fields.tests.GetChoicesOrderingTests)'
+  - 'FAIL_TO_PASS: test_get_choices_reverse_related_field_default_ordering (model_fields.tests.GetChoicesOrderingTests)'
+  - 'FAIL_TO_PASS: RelatedFieldListFilter ordering respects Model.ordering.'
+  - 'FAIL_TO_PASS: test_relatedfieldlistfilter_reverse_relationships_default_ordering (admin_filters.tests.ListFiltersTests)'
+  - 'FAIL_TO_PASS: RelatedOnlyFieldListFilter ordering respects Meta.ordering.'
+  - 'FAIL_TO_PASS: RelatedOnlyFieldListFilter ordering respects ModelAdmin.ordering.'
+  method: SWE-bench's own tests grade the patch (swebench 5.0.2, verified.parquet sha256 030cfd7f2a704c4c, h1_dev_django.txt
+    sha256 68f8cf02e4f0e185, a16_strata.jsonl sha256 e521d31798df1b59).

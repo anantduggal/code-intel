@@ -1,0 +1,84 @@
+id: a11-go-crossplane-6588
+repo: crossplane-0ca7bac
+class: localization
+tier: a11
+split: dev
+language: go
+strata:
+- H3
+source: rebench-v2 crossplane__crossplane-6588
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  [v2] Crossplane v2 prototype allows a namespaced XR to compose cluster scoped resources
+  <!--
+  Thank you for helping to improve Crossplane!
+
+  Please be sure to search for open issues before raising a new one. We use issues
+  for bug reports and feature requests. Please find us at https://slack.crossplane.io
+  for questions, support, and discussion.
+  -->
+
+  ### What happened?
+  <!--
+  Please let us know what behaviour you expected and how Crossplane diverged from
+  that behaviour.
+  -->
+
+  In the Crossplane v2 prototype a namespaced XR shouldn't be allowed to compose cluster scoped resources. This is because Kubernetes doesn't allow a cluster scoped resource to be owned by (i.e. have owner references to) a namespaced resource. We recommend using cluster scoped XRs to compose cluster scoped (and/or namespaced) resources.
+
+  Currently the prototype will let you compose cluster scoped resources. It'll successfully create them, but they won't have owner references back to the XR. This means they won't be deleted when the XR is deleted. We use Kubernetes garbage collection, which relies on owner references, to delete composed resources when an XR is deleted.
+
+  ### How can we reproduce it?
+  <!--
+  Help us to reproduce your bug as succinctly and precisely as possible. Artifacts
+  such as example manifests or a script that triggers the issue are highly
+  appreciated!
+  -->
+
+  Create a namespaced XR and use a composition that composes cluster scoped resources.
+
+  ### What environment did it happen in?
+  Crossplane version: [22f775c](https://github.com/crossplane/crossplane/commit/22f775cb6571838f816236d326cfc0b6ee1dba1f)
+
+  <!--
+  Include at least the version or commit of Crossplane you were running. Consider
+  also including your:
+
+  * Cloud provider or hardware configuration
+  * Kubernetes version (use `kubectl version`)
+  * Kubernetes distribution (e.g. Tectonic, GKE, OpenShift)
+  * OS (e.g. from /etc/os-release)
+  * Kernel (e.g. `uname -a`)
+  -->
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - internal/controller/apiextensions/composite/composition_functions.go:FunctionComposer.Compose
+  files:
+  - internal/controller/apiextensions/composite/composition_functions.go
+  hunks:
+  - path: internal/controller/apiextensions/composite/composition_functions.go
+    start: 77
+    end: 90
+  - path: internal/controller/apiextensions/composite/composition_functions.go
+    start: 439
+    end: 439
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-go==0.25.0, from the gold patch''s base-side hunks:'
+  - internal/controller/apiextensions/composite/composition_functions.go:77-90
+  - internal/controller/apiextensions/composite/composition_functions.go:439-439
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

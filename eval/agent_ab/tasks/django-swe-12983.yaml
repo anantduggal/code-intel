@@ -1,0 +1,42 @@
+id: django-swe-12983
+repo: django-3bc4240
+class: localization
+tier: swe
+split: dev
+source: SWE-bench Lite django__django-12983
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited. Most fixes edit one; a few edit two or three.
+
+  Issue:
+
+  Make django.utils.text.slugify() strip dashes and underscores
+  Description
+
+          (last modified by Elinaldo do Nascimento Monteiro)
+
+  Bug generation slug
+  Example:
+  from django.utils import text
+  text.slugify("___This is a test ---")
+  output: ___this-is-a-test-
+  Improvement after correction
+  from django.utils import text
+  text.slugify("___This is a test ---")
+  output: this-is-a-test
+  ​PR
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - django/utils/text.py:slugify
+  source: swe-bench-gold-patch
+  method: 'the published edit_functions of this instance (LocAgent''s annotation of SWE-bench Lite), re-derived from the
+    gold patch with Python''s ast at the base commit: the outermost function or method enclosing each changed line. The
+    two agree.'
+  evidence:
+  - 'django/utils/text.py:396 Convert to ASCII if ''allow_unicode'' is False. Convert spaces to hyphen (slugify: a line
+    the gold patch removes or rewrites)'

@@ -1,0 +1,37 @@
+id: click-impact2-param-type-split-envvar-value
+repo: click
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `ParamType.split_envvar_value` (defined in `src/click/types.py`) changed, which functions
+  and methods in the non-test code (not tests or examples) could be affected through calls, up to two levels: the ones that
+  call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source code (a
+  call that resolves to that function or method, including through `self.`). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/click/core.py:Parameter.consume_value
+  - src/click/core.py:Parameter.value_from_envvar
+  - src/click/core.py:Option.value_from_envvar
+  source: oracle
+  method: 'scip-python (scip-python 0.6.8); calls by eval/scip_oracle.build_truth, made by: PATH=$TOOLS/py312-empty/bin:$PATH
+    node $TOOLS/scip-python/node_modules/@sourcegraph/scip-python/index.js index --cwd $SRC/click --project-name click --project-version
+    8.1.8 --environment $TOOLS/scip-python-env-empty.json --output $INDEXES/click-8.1.8.scip --show-progress-rate-limit
+    60 (scip-python 0.6.8, run on a Linux x86_64 host by a job script (callgraphs/tools/devbox_index.sh in the agent-ab
+    lane) that fetches the repo at the commit by git fetch --depth 1 and checks its tree and every file byte for byte, then
+    installs the indexer with npm install --ignore-scripts from a package.json pinning exact versions, checked against the
+    registry sha512 integrity; Node v24.20.0; python3 is an empty venv of CPython 3.12.14 and the environment file is [],
+    so no third-party package is resolved; the repo''s own pyproject.toml settings apply: its [tool.pyright] includes only
+    src/click and tests/typing and sets pythonVersion 3.8; index sha256 ae4bf9ae94141d0933e068f80cd250d4306d597ae40c5582cc2d1de2b95d4655);
+    converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/click-8.1.8.scip --repo $SRC/click (placeholders:
+    $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the job''s pinned tools). Depth-2 callers in the non-test code:
+    2 direct, 1 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/click/core.py:2285 value = self.value_from_envvar(ctx) (Parameter.consume_value -> Parameter.value_from_envvar)
+  - src/click/core.py:2391 rv = self.type.split_envvar_value(rv) (Parameter.value_from_envvar -> ParamType.split_envvar_value)
+  - src/click/core.py:2929 rv = self.type.split_envvar_value(rv) (Option.value_from_envvar -> ParamType.split_envvar_value)

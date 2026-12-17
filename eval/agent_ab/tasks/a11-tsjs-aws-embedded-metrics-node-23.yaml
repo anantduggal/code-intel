@@ -1,0 +1,54 @@
+id: a11-tsjs-aws-embedded-metrics-node-23
+repo: aws-embedded-metrics-node-eb29054
+class: localization
+tier: a11
+split: dev
+language: tsjs
+strata:
+- H2
+source: rebench-v2 awslabs__aws-embedded-metrics-node-23
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Better support for FireLens
+  - Add a FireLens environment that checks for `FLUENT_HOST` and uses that to configure the sink
+  - FireLens does not need the LogGroup/LogStream fields in the metadata object since it is configured on the agent itself
+  https://github.com/awslabs/aws-embedded-metrics-node/blob/6132122fcf550eeafee86d1c3f2167fbd65ca08f/src/sinks/AgentSink.ts#L92-L95
+
+  We _could_ do this by subclassing AgentSink into `GenericAgentSink` and `CloudWatchAgentSink` or by delegating configuration of the `AgentSink` to the environment.
+
+  Alternatively, we could just make LogGroup entirely optional for agents.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - src/environment/DefaultEnvironment.ts:DefaultEnvironment.getLogGroupName
+  - src/sinks/AgentSink.ts:AgentSink.accept
+  files:
+  - src/environment/DefaultEnvironment.ts
+  - src/sinks/AgentSink.ts
+  hunks:
+  - path: src/environment/DefaultEnvironment.ts
+    start: 46
+    end: 46
+  - path: src/sinks/AgentSink.ts
+    start: 92
+    end: 92
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-typescript==0.23.2, from the gold patch''s base-side
+    hunks:'
+  - src/environment/DefaultEnvironment.ts:46-46
+  - src/sinks/AgentSink.ts:92-92
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

@@ -1,0 +1,101 @@
+id: a11-tsjs-stardog-js-151
+repo: stardog-js-9fc818a
+class: localization
+tier: a11
+split: dev
+language: tsjs
+strata:
+- H2
+- H3
+source: rebench-v2 stardog-union__stardog.js-151
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  Should allow other authorization methods besides 'Basic'
+  This is a requirement for supporting other authentication methods, such as Kerberos.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - lib/Connection.js:Connection
+  - lib/Connection.js:Connection.headers
+  - lib/db/graph.js:doDelete
+  - lib/db/graph.js:doGet
+  - lib/db/graph.js:doPost
+  - lib/db/graph.js:doPut
+  - lib/db/reasoning.js:consistency
+  - lib/db/reasoning.js:explainInconsistency
+  - lib/db/reasoning.js:explainInconsistencyInTransaction
+  - lib/index.d.ts:Stardog.ConnectionMeta
+  - lib/query/main.js:dispatchQuery
+  files:
+  - lib/Connection.js
+  - lib/db/graph.js
+  - lib/db/reasoning.js
+  - lib/index.d.ts
+  - lib/query/main.js
+  hunks:
+  - path: lib/Connection.js
+    start: 9
+    end: 13
+  - path: lib/Connection.js
+    start: 38
+    end: 38
+  - path: lib/db/graph.js
+    start: 14
+    end: 16
+  - path: lib/db/graph.js
+    start: 25
+    end: 27
+  - path: lib/db/graph.js
+    start: 45
+    end: 47
+  - path: lib/db/graph.js
+    start: 66
+    end: 68
+  - path: lib/db/reasoning.js
+    start: 14
+    end: 16
+  - path: lib/db/reasoning.js
+    start: 41
+    end: 43
+  - path: lib/db/reasoning.js
+    start: 82
+    end: 84
+  - path: lib/index.d.ts
+    start: 5
+    end: 5
+  - path: lib/index.d.ts
+    start: 85
+    end: 85
+  - path: lib/query/main.js
+    start: 15
+    end: 17
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-typescript==0.23.2, from the gold patch''s base-side
+    hunks:'
+  - lib/Connection.js:9-13
+  - lib/Connection.js:38-38
+  - lib/db/graph.js:14-16
+  - lib/db/graph.js:25-27
+  - lib/db/graph.js:45-47
+  - lib/db/graph.js:66-68
+  - lib/db/reasoning.js:14-16
+  - lib/db/reasoning.js:41-43
+  - lib/db/reasoning.js:82-84
+  - lib/index.d.ts:5-5
+  - lib/index.d.ts:85-85
+  - lib/query/main.js:15-17
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

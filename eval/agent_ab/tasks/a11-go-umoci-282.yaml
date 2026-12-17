@@ -1,0 +1,197 @@
+id: a11-go-umoci-282
+repo: umoci-2fba7f8
+class: localization
+tier: a11
+split: dev
+language: go
+strata:
+- H2
+source: rebench-v2 opensuse__umoci-282
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  security: expand CAS blob verification
+  Currently we verify that layer hashes match (against the DiffID), but it's probably a good idea that we also verify that the CAS blobs all are correct. We can probably do this by wrapping the returned blob with a verifier that returns an error on EOF if the digest is mismatched (though we'd have to make sure our `Close` calls as well as any `io.Copy` errors are all correctly checked).
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - cmd/umoci/raw-runtime-config.go:rawConfig
+  - cmd/umoci/raw-unpack.go:rawUnpack
+  - cmd/umoci/unpack.go:unpack
+  - mutate/mutate.go:Mutator.cache
+  - oci/cas/dir/dir.go:dirEngine.GetBlob
+  - oci/casext/blob.go:Blob
+  - oci/casext/blob.go:Blob.Close
+  - oci/casext/blob.go:Blob.load
+  - oci/casext/blob.go:Engine.FromDescriptor
+  - oci/layer/unpack.go:UnpackRootfs
+  - oci/layer/unpack.go:UnpackRuntimeJSON
+  - utils.go:Stat
+  files:
+  - cmd/umoci/raw-runtime-config.go
+  - cmd/umoci/raw-unpack.go
+  - cmd/umoci/unpack.go
+  - mutate/mutate.go
+  - oci/cas/dir/dir.go
+  - oci/casext/blob.go
+  - oci/layer/unpack.go
+  - utils.go
+  hunks:
+  - path: cmd/umoci/raw-runtime-config.go
+    start: 115
+    end: 116
+  - path: cmd/umoci/raw-runtime-config.go
+    start: 123
+    end: 123
+  - path: cmd/umoci/raw-unpack.go
+    start: 111
+    end: 112
+  - path: cmd/umoci/raw-unpack.go
+    start: 125
+    end: 125
+  - path: cmd/umoci/unpack.go
+    start: 117
+    end: 118
+  - path: cmd/umoci/unpack.go
+    start: 133
+    end: 133
+  - path: mutate/mutate.go
+    start: 106
+    end: 106
+  - path: mutate/mutate.go
+    start: 123
+    end: 123
+  - path: oci/cas/dir/dir.go
+    start: 29
+    end: 29
+  - path: oci/cas/dir/dir.go
+    start: 200
+    end: 200
+  - path: oci/casext/blob.go
+    start: 22
+    end: 22
+  - path: oci/casext/blob.go
+    start: 24
+    end: 26
+  - path: oci/casext/blob.go
+    start: 35
+    end: 40
+  - path: oci/casext/blob.go
+    start: 48
+    end: 48
+  - path: oci/casext/blob.go
+    start: 58
+    end: 59
+  - path: oci/casext/blob.go
+    start: 64
+    end: 64
+  - path: oci/casext/blob.go
+    start: 67
+    end: 67
+  - path: oci/casext/blob.go
+    start: 76
+    end: 76
+  - path: oci/casext/blob.go
+    start: 85
+    end: 85
+  - path: oci/casext/blob.go
+    start: 94
+    end: 94
+  - path: oci/casext/blob.go
+    start: 101
+    end: 101
+  - path: oci/casext/blob.go
+    start: 109
+    end: 114
+  - path: oci/casext/blob.go
+    start: 118
+    end: 118
+  - path: oci/casext/blob.go
+    start: 120
+    end: 120
+  - path: oci/casext/blob.go
+    start: 126
+    end: 126
+  - path: oci/casext/blob.go
+    start: 139
+    end: 141
+  - path: oci/casext/blob.go
+    start: 147
+    end: 147
+  - path: oci/layer/unpack.go
+    start: 213
+    end: 214
+  - path: oci/layer/unpack.go
+    start: 219
+    end: 219
+  - path: oci/layer/unpack.go
+    start: 237
+    end: 238
+  - path: oci/layer/unpack.go
+    start: 247
+    end: 247
+  - path: oci/layer/unpack.go
+    start: 311
+    end: 312
+  - path: oci/layer/unpack.go
+    start: 317
+    end: 317
+  - path: utils.go
+    start: 208
+    end: 208
+  - path: utils.go
+    start: 219
+    end: 219
+  added_files:
+  - oci/casext/verified_blob.go
+  - pkg/hardening/verified_reader.go
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-go==0.25.0, from the gold patch''s base-side hunks:'
+  - cmd/umoci/raw-runtime-config.go:115-116
+  - cmd/umoci/raw-runtime-config.go:123-123
+  - cmd/umoci/raw-unpack.go:111-112
+  - cmd/umoci/raw-unpack.go:125-125
+  - cmd/umoci/unpack.go:117-118
+  - cmd/umoci/unpack.go:133-133
+  - mutate/mutate.go:106-106
+  - mutate/mutate.go:123-123
+  - oci/cas/dir/dir.go:29-29
+  - oci/cas/dir/dir.go:200-200
+  - oci/casext/blob.go:22-22
+  - oci/casext/blob.go:24-26
+  - oci/casext/blob.go:35-40
+  - oci/casext/blob.go:48-48
+  - oci/casext/blob.go:58-59
+  - oci/casext/blob.go:64-64
+  - oci/casext/blob.go:67-67
+  - oci/casext/blob.go:76-76
+  - oci/casext/blob.go:85-85
+  - oci/casext/blob.go:94-94
+  - oci/casext/blob.go:101-101
+  - oci/casext/blob.go:109-114
+  - oci/casext/blob.go:118-118
+  - oci/casext/blob.go:120-120
+  - oci/casext/blob.go:126-126
+  - oci/casext/blob.go:139-141
+  - oci/casext/blob.go:147-147
+  - oci/layer/unpack.go:213-214
+  - oci/layer/unpack.go:219-219
+  - oci/layer/unpack.go:237-238
+  - oci/layer/unpack.go:247-247
+  - oci/layer/unpack.go:311-312
+  - oci/layer/unpack.go:317-317
+  - utils.go:208-208
+  - utils.go:219-219
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

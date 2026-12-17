@@ -1,0 +1,48 @@
+id: commons-lang-impact2-fast-date-printer-rule-estimate-length
+repo: commons-lang
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `FastDatePrinter.Rule.estimateLength` (defined in `src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java`)
+  changed, which functions and methods in the main source tree (not tests) could be affected through calls, up to two levels:
+  the ones that call it directly, and the ones that call one of those direct callers? Count only explicit calls in the source
+  code (a call the compiler resolves to that method or constructor). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:FastDatePrinter.DayInWeekField.estimateLength
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:FastDatePrinter.TwelveHourField.estimateLength
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:FastDatePrinter.TwentyFourHourField.estimateLength
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:FastDatePrinter.WeekYear.estimateLength
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:FastDatePrinter.FastDatePrinter
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:FastDatePrinter.init
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:FastDatePrinter.readObject
+  source: oracle
+  method: 'scip-java (scip-java 0.14.2); calls by eval/scip_oracle.build_truth, made by: scip-java 0.14.2 javac plug-in
+    (scip-plugin.jar from the scip-java 0.14.2 jar) under javac 17, no build tool, no network: javac -encoding UTF-8 -proc:none
+    -implicit:none -nowarn -Xlint:none -d $WORK/classes -cp scip-plugin.jar -processorpath scip-plugin.jar ''-Xplugin:scip
+    -sourceroot:$SRC/commons-lang -targetroot:$WORK/shards'' <every .java under src/main/java but module-info.java>; scip-java
+    aggregate --output $INDEXES/commons-lang-main.index.scip $WORK/shards (the lang-jvm lane''s scip_java_local.sh, 2026-12-16;
+    index sha256 e72a6b666a8ec79ead70bd5022e01b0c2672f78892ad0802e9a630877176853c); main sources only: test sources are
+    not indexed, so the graph has no test defs; converted by python -m eval.agent_ab.callgraph_scip --index $INDEXES/commons-lang-main.index.scip
+    --repo $SRC/commons-lang (placeholders: $WORK a work dir; $SRC the checkouts; $INDEXES the SCIP outputs; $TOOLS the
+    pinned tools). Depth-2 callers in the non-test code: 5 direct, 2 more one level up. Target chosen by the pre-registered
+    rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:153 return rule.estimateLength(); (FastDatePrinter.DayInWeekField.estimateLength
+    -> FastDatePrinter.Rule.estimateLength)
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:593 return rule.estimateLength(); (FastDatePrinter.TwelveHourField.estimateLength
+    -> FastDatePrinter.Rule.estimateLength)
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:638 return rule.estimateLength(); (FastDatePrinter.TwentyFourHourField.estimateLength
+    -> FastDatePrinter.Rule.estimateLength)
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:869 return rule.estimateLength(); (FastDatePrinter.WeekYear.estimateLength
+    -> FastDatePrinter.Rule.estimateLength)
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:1054 init(); (FastDatePrinter.FastDatePrinter -> FastDatePrinter.init)
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:1309 len += rules[i].estimateLength(); (FastDatePrinter.init
+    -> FastDatePrinter.Rule.estimateLength)
+  - src/main/java/org/apache/commons/lang3/time/FastDatePrinter.java:1535 init(); (FastDatePrinter.readObject -> FastDatePrinter.init)

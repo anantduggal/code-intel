@@ -1,0 +1,73 @@
+id: ripgrep-deep3-gitignore-builder-build
+repo: ripgrep
+class: impact
+tier: generated
+split: held-out
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `GitignoreBuilder.build` (defined in `crates/ignore/src/gitignore.rs`) changed, which functions
+  and methods in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected
+  through calls, up to three levels: the ones that call it directly, the ones that call one of those direct callers, and
+  the ones that call one of those second-level callers? Count only explicit calls in the source code (as rust-analyzer resolves
+  it; a trait method called through a generic or a `dyn` value counts as a call of the trait''s method, not of an impl).
+  Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 21
+truth:
+  items:
+  - crates/core/flags/hiargs.rs:HiArgs.from_low_args
+  - crates/core/flags/hiargs.rs:HiArgs.walk_builder
+  - crates/core/flags/hiargs.rs:globs
+  - crates/core/flags/hiargs.rs:preprocessor_globs
+  - crates/core/main.rs:search
+  - crates/core/main.rs:search_parallel
+  - crates/core/main.rs:files
+  - crates/core/main.rs:files_parallel
+  - crates/ignore/src/dir.rs:Ignore.add_child_with_entries
+  - crates/ignore/src/dir.rs:Ignore.add_child_path
+  - crates/ignore/src/dir.rs:Ignore.add_child_path_with_found_ignore_files
+  - crates/ignore/src/dir.rs:IgnoreBuilder.build
+  - crates/ignore/src/dir.rs:IgnoreBuilder.build_with_cwd
+  - crates/ignore/src/dir.rs:create_gitignore
+  - crates/ignore/src/gitignore.rs:Gitignore.new
+  - crates/ignore/src/gitignore.rs:Gitignore.global
+  - crates/ignore/src/gitignore.rs:GitignoreBuilder.build_global
+  - crates/ignore/src/overrides.rs:OverrideBuilder.build
+  - crates/ignore/src/walk.rs:WalkBuilder.build
+  - crates/ignore/src/walk.rs:WalkBuilder.build_parallel
+  - crates/ignore/src/walk.rs:WalkBuilder.add_ignore
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-3 callers in the non-test code:
+    5 direct, 6 at level 2, 10 at level 3. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/core/flags/hiargs.rs:151 let globs = globs(&state, &low)?; (HiArgs.from_low_args -> globs)
+  - crates/core/flags/hiargs.rs:881 if let Some(err) = builder.add_ignore(path) { (HiArgs.walk_builder -> WalkBuilder.add_ignore)
+  - crates/core/flags/hiargs.rs:1230 Ok(builder.build()?) (globs -> OverrideBuilder.build)
+  - crates/core/flags/hiargs.rs:1245 Ok(builder.build()?) (preprocessor_globs -> OverrideBuilder.build)
+  - crates/core/main.rs:111 .walk_builder()? (search -> HiArgs.walk_builder)
+  - crates/core/main.rs:175 args.walk_builder()?.build_parallel().run(|| { (search_parallel -> HiArgs.walk_builder)
+  - crates/core/main.rs:238 .walk_builder()? (files -> HiArgs.walk_builder)
+  - crates/core/main.rs:295 args.walk_builder()?.build_parallel().run(|| { (files_parallel -> HiArgs.walk_builder)
+  - crates/ignore/src/dir.rs:290 let (ig, err) = self.add_child_path_with_found_ignore_files( (Ignore.add_child_with_entries
+    -> Ignore.add_child_path_with_found_ignore_files)
+  - crates/ignore/src/dir.rs:305 self.add_child_path_with_found_ignore_files(dir, None) (Ignore.add_child_path -> Ignore.add_child_path_with_found_ignore_files)
+  - crates/ignore/src/dir.rs:381 let (m, err) = create_gitignore( (Ignore.add_child_path_with_found_ignore_files -> create_gitignore)
+  - crates/ignore/src/dir.rs:810 self.build_with_cwd(None) (IgnoreBuilder.build -> IgnoreBuilder.build_with_cwd)
+  - crates/ignore/src/dir.rs:827 let (gi, err) = builder.build_global(); (IgnoreBuilder.build_with_cwd -> GitignoreBuilder.build_global)
+  - crates/ignore/src/dir.rs:1038 let gi = match builder.build() { (create_gitignore -> GitignoreBuilder.build)
+  - crates/ignore/src/gitignore.rs:111 match builder.build() { (Gitignore.new -> GitignoreBuilder.build)
+  - crates/ignore/src/gitignore.rs:143 Ok(cwd) => GitignoreBuilder::new(cwd).build_global(), (Gitignore.global -> GitignoreBuilder.build_global)
+  - crates/ignore/src/gitignore.rs:384 match self.build() { (GitignoreBuilder.build_global -> GitignoreBuilder.build)
+  - crates/ignore/src/overrides.rs:133 Ok(Override(self.builder.build()?)) (OverrideBuilder.build -> GitignoreBuilder.build)
+  - crates/ignore/src/walk.rs:634 .map(|cwd| self.ig_builder.build_with_cwd(Some(cwd.to_path_buf()))) (WalkBuilder.build
+    -> IgnoreBuilder.build_with_cwd)
+  - crates/ignore/src/walk.rs:655 .map(|cwd| self.ig_builder.build_with_cwd(Some(cwd.to_path_buf()))) (WalkBuilder.build_parallel
+    -> IgnoreBuilder.build_with_cwd)
+  - crates/ignore/src/walk.rs:757 match builder.build() { (WalkBuilder.add_ignore -> GitignoreBuilder.build)

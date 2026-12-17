@@ -1,0 +1,56 @@
+id: a11-python-pandas-50909
+repo: pandas-bf1d008
+class: localization
+tier: a11
+split: dev
+language: python
+strata:
+- H2
+- H3
+source: frozen-python pandas-dev__pandas-50909
+question: |-
+  Below is an issue filed against this repository, at the commit checked out here. Which existing functions or methods must a fix change? Do not write the fix: find the function(s) or method(s) whose body has to be edited.
+
+  Issue:
+
+  API: to_datetime with unit changes how strings are interpreted
+  ```python
+  vals = ["2016-01-02 03:04:05"]
+
+  pd.to_datetime(vals)  # <- works
+  pd.to_datetime(vals, unit="s")  # <- raises
+
+  vals2 = ["20160102"]
+
+  >>> pd.to_datetime(vals2)
+  DatetimeIndex(['2016-01-02'], dtype='datetime64[ns]', freq=None)
+  >>> pd.to_datetime(vals2, unit="s")
+  DatetimeIndex(['1970-08-22 08:01:42'], dtype='datetime64[ns]', freq=None)
+  ```
+
+  if you pass a unit (other than "ns") to to_datetime we go through array_with_unit_to_datetime and cast strings to float instead of trying to parse them.  I think it makes more sense to keep the string behavior unchanged and only affect how we treat floats/ints.
+answer_spec: Rank up to 10 candidates, the most likely first, as `path:QualifiedName` (a method as `Class.method`). Only
+  the first 10 are scored, by whether every function the real fix edits is among them, and by how high the first one ranks.
+  Name only code that exists at this commit; a function the fix would add does not count.
+scoring:
+  metric: loc
+  k: 10
+truth:
+  items:
+  - pandas/io/json/_json.py:Parser._try_convert_to_date
+  files:
+  - pandas/io/json/_json.py
+  hunks:
+  - path: pandas/io/json/_json.py
+    start: 1225
+    end: 1225
+  added_files: []
+  file_level_only: []
+  source: gold-patch
+  evidence:
+  - 'A11R-2 entities, tree-sitter tree-sitter==0.25.2, tree-sitter-python==0.25.0, from the gold patch''s base-side hunks:'
+  - pandas/io/json/_json.py:1225-1225
+  method: 'the LOC lane''s frozen A11 records (a11_r6dev_50.txt sha256 650edd2652d20b4f, a11_r6dev.jsonl sha256 8f3e5ab6368484e5):
+    files = non-test source files of the task''s language that the gold patch modifies or deletes; hunks = the base lines
+    it changes in them; items = the function or method owning each changed line (rule A11R-2: nested defs roll up, constructors
+    are methods, a brand-new function is no gold). Never code-intel''s own parser.'

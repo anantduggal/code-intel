@@ -1,0 +1,42 @@
+id: ripgrep-impact2-home-dir
+repo: ripgrep
+class: impact
+tier: generated
+split: dev
+split_note: moved from held-out 2026-12-16 before any held-out run; the Rust graph was tuned on this repo against this oracle (ci-lang-native)
+source: impact_tasks.py rule on rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth
+question: 'If the behaviour of `home_dir` (defined in `crates/ignore/src/gitignore.rs`) changed, which functions and methods
+  in the library and binary code (not tests, `#[cfg(test)]` modules, benches or examples) could be affected through calls,
+  up to two levels: the ones that call it directly, and the ones that call one of those direct callers? Count only explicit
+  calls in the source code (as rust-analyzer resolves it; a trait method called through a generic or a `dyn` value counts
+  as a call of the trait''s method, not of an impl). Do not count the function itself.'
+answer_spec: List the affected functions and methods as path:QualifiedName, a method as `Type.method` (no package or crate
+  path).
+scoring:
+  metric: f1_at_k
+  k: 10
+truth:
+  items:
+  - crates/ignore/src/gitignore.rs:gitconfig_excludes_path
+  - crates/ignore/src/gitignore.rs:gitconfig_home_contents
+  - crates/ignore/src/gitignore.rs:gitconfig_xdg_contents
+  - crates/ignore/src/gitignore.rs:excludes_file_default
+  - crates/ignore/src/gitignore.rs:parse_excludes_file
+  - crates/ignore/src/gitignore.rs:expand_tilde
+  source: oracle
+  method: 'rust-analyzer scip (rust-analyzer 0.0.0 (ff273878e4 2026-12-13)); calls by eval/scip_oracle.build_truth, made
+    by: cd $SRC/ripgrep-15.2.0 && CARGO_HOME=$CARGO_HOME_DIR cargo fetch && CARGO_HOME=$CARGO_HOME_DIR rust-analyzer scip
+    . --output ../../oracle-out/ripgrep-15.2.0.full.scip > ../../oracle-out/ripgrep-15.2.0.full.log 2>&1 (lang-native STATUS.md
+    READY-TO-RUN, run by the orchestrator 2026-12-16 ~01:18 with full cargo metadata; converted by python -m eval.agent_ab.callgraph_scip
+    --index $INDEXES/ripgrep-15.2.0.full.scip --repo $SRC/ripgrep-15.2.0) (placeholders: $WORK a work dir; $SRC the checkouts;
+    $INDEXES the SCIP outputs; $CARGO_HOME_DIR and $LOCAL_GOMODCACHE local caches). Depth-2 callers in the non-test code:
+    4 direct, 2 more one level up. Target chosen by the pre-registered rule in impact_tasks.py; no hand edits.'
+  evidence:
+  - crates/ignore/src/gitignore.rs:589 gitconfig_home_contents().and_then(|x| parse_excludes_file(&x)) (gitconfig_excludes_path
+    -> gitconfig_home_contents)
+  - crates/ignore/src/gitignore.rs:630 let home = home_dir()?; (gitconfig_home_contents -> home_dir)
+  - crates/ignore/src/gitignore.rs:642 .or_else(|| home_dir().map(|p| p.join(".config"))) (gitconfig_xdg_contents -> home_dir)
+  - crates/ignore/src/gitignore.rs:656 .or_else(|| home_dir().map(|p| p.join(".config"))) (excludes_file_default -> home_dir)
+  - crates/ignore/src/gitignore.rs:684 std::str::from_utf8(candidate).ok().map(|s| PathBuf::from(expand_tilde(s))) (parse_excludes_file
+    -> expand_tilde)
+  - crates/ignore/src/gitignore.rs:689 let home = match home_dir() { (expand_tilde -> home_dir)
