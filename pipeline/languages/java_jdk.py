@@ -81,6 +81,76 @@ JDK_STATIC_RETURNS = {(b, "valueOf"): b for b in UNBOX} | {
     ("Byte", "parseByte"): "byte",
     ("Boolean", "parseBoolean"): "boolean",
 }
+# How many parameters the JDK's functional interfaces' one abstract method takes: a lambda passes to one of them only
+# with that many, which tells overloads apart that differ in a functional parameter (`setAll(T[], IntFunction)` and
+# `setAll(T[], Supplier)`)
+FUNCTIONAL_ARITY: dict[str, int] = {
+    **dict.fromkeys(
+        (
+            "Runnable",
+            "Callable",
+            "Supplier",
+            "BooleanSupplier",
+            "IntSupplier",
+            "LongSupplier",
+            "DoubleSupplier",
+            "PrivilegedAction",
+            "PrivilegedExceptionAction",
+        ),
+        0,
+    ),
+    **dict.fromkeys(
+        (
+            "Function",
+            "Consumer",
+            "Predicate",
+            "UnaryOperator",
+            "IntFunction",
+            "LongFunction",
+            "DoubleFunction",
+            "ToIntFunction",
+            "ToLongFunction",
+            "ToDoubleFunction",
+            "IntPredicate",
+            "LongPredicate",
+            "DoublePredicate",
+            "IntConsumer",
+            "LongConsumer",
+            "DoubleConsumer",
+            "IntUnaryOperator",
+            "LongUnaryOperator",
+            "DoubleUnaryOperator",
+            "IntToLongFunction",
+            "IntToDoubleFunction",
+            "LongToIntFunction",
+            "LongToDoubleFunction",
+            "DoubleToIntFunction",
+            "DoubleToLongFunction",
+            "FileFilter",
+        ),
+        1,
+    ),
+    **dict.fromkeys(
+        (
+            "BiFunction",
+            "BiConsumer",
+            "BiPredicate",
+            "BinaryOperator",
+            "Comparator",
+            "ToIntBiFunction",
+            "ToLongBiFunction",
+            "ToDoubleBiFunction",
+            "IntBinaryOperator",
+            "LongBinaryOperator",
+            "DoubleBinaryOperator",
+            "ObjIntConsumer",
+            "ObjLongConsumer",
+            "ObjDoubleConsumer",
+            "FilenameFilter",
+        ),
+        2,
+    ),
+}
 JDK_CONSTANTS = (
     {
         (b, c): p
