@@ -1198,19 +1198,25 @@ class CallTracer:
         return found
 
     def ret(self, callee, recv: Ty | None) -> Ty | None:
+        """The type a call of ``callee`` returns, read in its impl with ``Self`` and the type parameters the
+        receiver gives; None when the callee declares none."""
         if not callee.ret:
             return None
         owner = callee.owner_item
-        self_ty = recv if recv is not None and recv.kind == "item" else (
-            Ty("item", owner) if owner is not None and owner.kind != "trait" else recv)
-        subst = self.subst_of(recv) if recv is not None and recv.kind == "item" else {}
-        if callee.self_text and recv is not None and recv.kind == "item" and recv.args:
-            ast = parse_type(callee.self_text)  # impl<U> Foo<U>: U is the receiver's first type argument
-            if ast is not None and ast[0] == "path":
-                for a, arg in zip(ast[2], recv.args):
-                    if a is not None and a[0] == "path" and len(a[1]) == 1 and arg is not None:
-                        subst[a[1][0]] = arg
+        on_item = recv is not None and recv.kind == "item"
+        self_ty = recv if on_item or owner is None or owner.kind == "trait" else Ty("item", owner)
+        subst = self._receiver_subst(callee, recv)
         return self.ty_text(callee.ret, Scope(callee.module, callee.generics, self_ty, subst))
+
+    def _receiver_subst(self, callee, recv: Ty | None) -> dict:
+        """The receiver's type arguments by parameter name, its own type's and then its impl's; none unless the
+        receiver is a workspace type."""
+        if recv is None or recv.kind != "item":
+            return {}
+        subst = self.subst_of(recv)
+        if callee.self_text and recv.args:
+            subst.update(_impl_params(parse_type(callee.self_text), recv.args))
+        return subst
 
     def std_ret(self, recv: Ty, name: str, depth: int = 0) -> Ty | None:
         """Return types of the std methods that type inference follows: through a smart pointer, the pointee's; else
@@ -1943,6 +1949,20 @@ def _bounding_traits(st: Ty) -> tuple | None:
     if st.kind == "item" and st.item is not None and st.item.kind == "trait":
         return (st.item,)
     return None
+
+
+def _impl_params(ast, args: tuple) -> dict:
+    """An impl's type parameters read against its receiver's type arguments: ``impl<U> Foo<U>`` on ``Foo<X>`` gives
+    {U: X}, for each argument that is known."""
+    if ast is None or ast[0] != "path":
+        return {}
+    pairs = ((_param_name(a), arg) for a, arg in zip(ast[2], args))
+    return {name: arg for name, arg in pairs if name is not None and arg is not None}
+
+
+def _param_name(ast) -> str | None:
+    """The name a one-segment path type gives (``U`` in ``Foo<U>``), or None."""
+    return ast[1][0] if ast is not None and ast[0] == "path" and len(ast[1]) == 1 else None
 
 
 def _first_arg(args):
