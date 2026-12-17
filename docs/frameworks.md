@@ -8,9 +8,9 @@ plug-ins (`pipeline/frameworks/`) add two kinds of facts to the graph:
 
 - **Endpoints.** Each route becomes an `Endpoint` node (`endpoint:{METHOD}:{path}`) with a `ROUTES_TO` edge to its
   handler.
-  - The path includes its full mount prefix (FastAPI `include_router`, Flask `register_blueprint`, Django
-    `include()`), resolved from literals, f-strings and string constants, including a settings object's
-    defaults.
+  - The path includes its full mount prefix (FastAPI `include_router`, Flask `register_blueprint`, Starlette
+    `Mount`, Django `include()`), resolved from literals, f-strings and string constants, including a settings
+    object's defaults.
   - Every parameter style is written as `{name}` (`<int:id>`, `:id`, `[id]`, `(?P<id>…)`), so frontend calls and
     backend routes can be matched; the declared form stays in `raw_path`.
   - An optional part of an Express-style path serves two shapes, with and without it: Express 5
@@ -48,6 +48,7 @@ counts only when it resolves outside the repository, so a project's own `BaseCom
 |---|---|---|
 | `fastapi` | `APIRouter` / `FastAPI` objects, found by their constructor or one import away. Verbs, `api_route`, `websocket`, prefixes across `include_router` | Route handlers, exception handlers, middleware |
 | `flask` | `Flask` / `Blueprint` / `Quart` objects, `route` and verb shortcuts, `add_url_rule` with `MethodView.as_view`, `register_blueprint(url_prefix=)`, routes inside `create_app()` | Request hooks, `MethodView` methods, app factories |
+| `starlette` | `Route` / `APIRoute` / `WebSocketRoute` objects in route lists, under the paths of the `Mount(...)` calls around them or naming their list (`Mount("/api", routes=API_ROUTES)`, one import away); a class endpoint serves each HTTP method it defines | Route handlers, class endpoints' methods |
 | `django` | `urlpatterns` with `path` / `re_path` / `url`, and `include()` chains from `ROOT_URLCONF` (at most 8 mount points per URLconf, so include cycles stay bounded). Function views (`require_*`, `api_view` methods), class-based views (one route per verb the class defines or inherits from a base class in the repo), DRF routers (list/detail, `@action`, the `DefaultRouter` API root) | Models, managers, admin, forms, serializers, permissions, middleware, commands, migrations, app configs, template tags, dotted paths named in settings |
 | `celery` | none | `@*.task`, `periodic_task`, dramatiq / rq / huey actors, signal receivers, `Task` subclasses |
 | `cli` | none | Click / Typer commands and callbacks, `typer.run`, `fire.Fire`, argparse `set_defaults(func=)` |
