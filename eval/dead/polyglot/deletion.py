@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from collections.abc import Iterator
@@ -89,12 +90,42 @@ def _check_strings(root: Path, claim: Claim) -> Verdict:
     return Verdict(claim, "dead", "compile and tests passed, no string references")
 
 
+def _compiler_covers(repo: Path, file: str, checks: Checks) -> bool:
+    """Require a diagnostic in this file after inserting a syntax error in a separate control."""
+    with _workspace(repo) as root:
+        path = (root / file).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            return False
+        # Preserve Go build constraints and package declarations. An extra closing brace is
+        # invalid at top level in all three languages, even after a trailing line comment.
+        with path.open("ab") as handle:
+            handle.write(b"\n}\n")
+        for command in checks.compile:
+            try:
+                result = subprocess.run(command, cwd=root, capture_output=True, timeout=checks.timeout)
+            except subprocess.TimeoutExpired:
+                return False
+            if result.returncode:
+                diagnostic = (result.stdout + b"\n" + result.stderr).decode(errors="replace")
+                relative = re.escape(path.relative_to(root).as_posix())
+                location = rf"^(?:\./|{re.escape(root.as_posix())}/)?{relative}[:(]"
+                return result.returncode > 0 and re.search(location, diagnostic, re.MULTILINE) is not None
+    return False
+
+
 def grade(repo: Path, claims: list[Claim], checks: Checks) -> Iterator[Verdict]:
     """Require a green baseline, then isolate each deletion including all compiler outputs."""
     with _workspace(repo) as baseline:
         failure = checks.failure(baseline)
         if failure:
             raise RuntimeError(f"Baseline failed: {failure}")
+    covered: dict[str, bool] = {}
     for claim in sorted(set(claims)):
         with _workspace(repo) as root:
-            yield _grade(root, claim, checks)
+            verdict = _grade(root, claim, checks)
+        if verdict.label in {"dead", "unused_export"}:
+            if claim.file not in covered:
+                covered[claim.file] = _compiler_covers(repo, claim.file, checks)
+            if not covered[claim.file]:
+                verdict = Verdict(verdict.claim, "unsure", "compiler coverage unconfirmed for this file")
+        yield verdict
