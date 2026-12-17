@@ -8,7 +8,7 @@ import pytest
 
 from code_intel.review import skills
 from code_intel.review.engine import review
-from code_intel.review.skills import Change, catalog, load, match
+from code_intel.review.skills import Change, catalog, change_of, load, match
 from code_intel.review.tags import TAGS, Tagger, tag_change
 
 ORDERS = '''"""A small order service."""
@@ -309,6 +309,16 @@ def test_the_config_skill_points_at_the_config_key_finding_and_shows_no_view(svc
     text = _blocks(svc, "svc/orders.py", '"ORDER_TIMEOUT", "10"', '"ORDER_TIMEOUT_S", "10"')
     assert "### config-keys" in text and "graph finding `config-key`" in text
     assert not any(line.startswith("[") for line in text.splitlines())
+
+
+def test_a_field_the_model_now_requires_points_the_fields_skill_at_the_required_field_finding(svc):
+    p = svc.path / "svc/orders.py"
+    p.write_text(p.read_text().replace("    total: float\n", "    total: float\n    currency: str\n", 1))
+    svc.commit("edit svc/orders.py")
+    report = review(svc.path, "HEAD~1..HEAD")
+    assert [_name(t) for t in change_of(report).facts["required-field"]] == ["Order"]
+    text = skills.section(report)[0]
+    assert "### model-fields" in text and "graph finding `required-field`" in text
 
 
 def test_one_fact_is_cited_once_in_a_run_however_many_skills_read_it(svc):
