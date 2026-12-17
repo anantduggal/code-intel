@@ -221,6 +221,7 @@ class CppPlugin(_CFamilyPlugin):
     maturity = "L3"
     calls_module = "pipeline.languages.cfamily_cpp_calls"
     heritage_module = "pipeline.languages.cfamily_heritage"
+    roots_module = "pipeline.languages.cfamily_cpp_roots"
     spec = SPEC_CPP
     extensions = SPEC_CPP.extensions
     grammar_module = SPEC_CPP.grammar_module

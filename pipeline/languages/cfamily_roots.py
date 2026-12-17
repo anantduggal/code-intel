@@ -30,6 +30,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import PurePosixPath
+from typing import Protocol
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
@@ -120,8 +121,10 @@ class _Declarations:
             self.headers[name].add(rel)
 
     def root(self, n: Node) -> str | None:
-        """Why a C function is a root, in dead code's categories; None if it is not one."""
-        exported = bool((n.metadata or {}).get("exported"))
+        """Why a function is a root, in dead code's categories; None if it is not one. A C function says whether it is
+        `exported`; a C++ one is, unless `static`."""
+        meta = n.metadata or {}
+        exported = bool(meta.get("exported", not meta.get("static")))
         if n.name in _ENTRIES and exported:
             return f"alive_entry: {_ENTRIES[n.name]}"
         if n.name in self.entry:
@@ -270,6 +273,13 @@ _DIRECTIVES = frozenset({"preproc_def", "preproc_function_def", "preproc_include
 _CONDITIONS = frozenset({"preproc_if", "preproc_elif", "preproc_ifdef", "preproc_elifdef"})
 
 
+def _uses_start(definition, body) -> int:
+    """Where a definition's uses start: after its declarator, so a constructor's member initializers count
+    (fmt's `: buffer<T>(grow, ..)` passes the static method `grow`)."""
+    declarator = definition.child_by_field_name("declarator")
+    return declarator.end_byte if declarator is not None else body.start_byte
+
+
 def _file_scope_use(ident) -> bool:
     """Whether an identifier outside every function definition names something: not the name being declared (a
     prototype's, a global's, an enumerator's), nor a directive's own names, nor an `#if`'s condition."""
@@ -294,13 +304,14 @@ def _declared(ident) -> bool:
 _QUERIES: dict = {}  # per grammar: the query for every identifier
 
 
-def _identifier_nodes(tree) -> list:
-    """Every identifier of a tree, in source order."""
+def _identifier_nodes(tree, query: str) -> list:
+    """The nodes a query captures as ``@i`` (C: every identifier), in source order."""
     from tree_sitter import Query, QueryCursor
 
-    if tree.language not in _QUERIES:
-        _QUERIES[tree.language] = Query(tree.language, "(identifier) @i")
-    found = QueryCursor(_QUERIES[tree.language]).captures(tree.root_node).get("i", [])
+    key = (tree.language, query)
+    if key not in _QUERIES:
+        _QUERIES[key] = Query(tree.language, query)
+    found = QueryCursor(_QUERIES[key]).captures(tree.root_node).get("i", [])
     return sorted(found, key=lambda n: n.start_byte)
 
 
@@ -314,12 +325,24 @@ def _arguments(f: ParsedFile, ident) -> tuple[str, ...]:
     return tuple(f.source[a.start_byte : a.end_byte].decode("utf-8", "replace").strip() for a in named)
 
 
-class _Collector:
-    """Walks every C file once: uses in bodies become refs of the function, names at file scope become roots."""
+class Uses(Protocol):
+    """What a name written in a file may stand for, as function ids (C: `_Uses`; C++: cfamily_cpp_roots.py)."""
 
-    def __init__(self, functions: Functions, read: Callable[[str], bytes]) -> None:
-        self.uses = _Uses(functions)
-        self.functions, self.read = functions, read
+    known_bytes: frozenset[bytes]
+
+    def at(self, f: ParsedFile, ident) -> Iterable[str]: ...
+
+    def of(self, name: str, path: str) -> Iterable[str]: ...
+
+
+class Collector:
+    """Walks every file once: uses in bodies become refs of the function, names at file scope become roots.
+    ``by_start``: the function or method node defined at (path, first line); ``query`` captures the names (`@i`)."""
+
+    def __init__(
+        self, by_start: dict[tuple[str, int], str], uses: Uses, read: Callable[[str], bytes], query: str = "(identifier) @i"
+    ) -> None:
+        self.uses, self.by_start, self.read, self.query = uses, by_start, read, query
         self.refs: dict[str, set[str]] = defaultdict(set)
         self.named: dict[str, str] = {}  # function id -> why a name at file scope keeps it
 
@@ -336,13 +359,13 @@ class _Collector:
             (
                 definition.start_byte,
                 definition.end_byte,
-                body.start_byte,
-                self.functions.by_start.get((f.path, definition.start_point[0] + 1)),
+                _uses_start(definition, body),
+                self.by_start.get((f.path, definition.start_point[0] + 1)),
             )
             for definition, body in function_bodies(f.tree.root_node)
         )
         i = 0
-        for ident in _identifier_nodes(f.tree):
+        for ident in _identifier_nodes(f.tree, self.query):
             start = ident.start_byte
             if f.source[start : ident.end_byte] not in self.uses.known_bytes:
                 continue
@@ -352,7 +375,7 @@ class _Collector:
                 self._at_file_scope(f, ident)
                 continue
             user = spans[i][3]
-            if user is not None and start >= spans[i][2]:  # in the body, not the declarator
+            if user is not None and start >= spans[i][2]:  # past the declarator: the name and parameters use nothing
                 self.refs[user].update(self.uses.at(f, ident))
 
     def _at_file_scope(self, f: ParsedFile, ident) -> None:
@@ -385,27 +408,36 @@ def _judged(n: Node, language: str, functions: Functions) -> bool:
 
 
 def add_roots(graph, files: list[ParsedFile], language: str, repo: Repo) -> dict[str, int]:
-    """Write ``dead_code_root`` on the C functions that are roots and ``dead_code_refs`` on the users of the rest, and
-    let functions into dead code; returns counts by kind."""
+    """Write ``dead_code_root`` on the C functions that are roots and ``dead_code_refs`` on every user, and let
+    functions into dead code; returns counts by kind."""
     functions = Functions(graph, files, language)
-    declarations = _Declarations(files, Builds({posixpath.dirname(f.rel) for f in files}, repo), functions)
-    collector = _Collector(functions, repo.read_rel)
+    declarations = _Declarations(files, builds_of(files, repo), functions)
+    collector = Collector(functions.by_start, _Uses(functions), repo.read_rel)
     for f in files:
         collector.file(f)
+    return write(graph, collector, lambda n: _judged(n, language, functions), declarations.root)
+
+
+def builds_of(files: list[ParsedFile], repo: Repo) -> Builds:
+    return Builds({posixpath.dirname(f.rel) for f in files}, repo)
+
+
+def write(graph, collector: Collector, judged: Callable[[Node], bool], root: Callable[[Node], str | None]) -> dict[str, int]:
+    """The refs on every user (one a default build may skip uses things too, and dead code counts it alive), and on
+    each judged function its root, if any, without the `dead_code_roots: False` that kept it out."""
     stats: dict[str, int] = defaultdict(int)
     for n in graph.iter_nodes():
-        if not _judged(n, language, functions):
-            continue
         meta = n.metadata if n.metadata is not None else {}
-        meta.pop("dead_code_roots", None)
-        reason = declarations.root(n) or collector.named.get(n.id)
-        if reason is not None:
-            meta["dead_code_root"] = reason
-            stats[reason.split(":", 1)[0]] += 1
         targets = sorted(collector.refs.get(n.id, set()) - {n.id})
         if targets:
             meta["dead_code_refs"] = targets
             stats["users"] += 1
+        if judged(n):
+            meta.pop("dead_code_roots", None)
+            reason = root(n) or collector.named.get(n.id)
+            if reason is not None:
+                meta["dead_code_root"] = reason
+                stats[reason.split(":", 1)[0]] += 1
+            stats["judged"] += 1
         n.metadata = meta
-        stats["functions"] += 1
     return dict(stats)

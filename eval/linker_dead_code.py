@@ -63,7 +63,7 @@ def load_truth(path: Path, variant: str) -> dict[tuple[str, str], list[Compiled]
     with path.open(encoding="utf-8") as fh:
         for line in fh:
             row = json.loads(line)
-            verdicts[(row["file"], int(row["line"] or 0), row["name"])] += _counted(row, variant)
+            verdicts[(row["file"], int(row["line"] or 0), row.get("bare") or row["name"])] += _counted(row, variant)
     out: dict[tuple[str, str], list[Compiled]] = defaultdict(list)
     for (file, line, name), linked in verdicts.items():
         if linked:
@@ -82,11 +82,11 @@ class Judged:
     status: str
 
 
-def _judged(graph, mount: str) -> dict[str, Judged]:
+def _judged(graph, mount: str, language: str) -> dict[str, Judged]:
     out = {}
     for n in graph.iter_nodes():
         meta = n.metadata or {}
-        if n.kind != NodeKind.FUNCTION or meta.get("language") != "c" or "dead_status" not in meta:
+        if n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or meta.get("language") != language or "dead_status" not in meta:
             continue
         rel = n.file_path.removeprefix(mount) if mount else n.file_path
         out[n.id] = Judged(rel, n.name, n.start_line or 0, n.end_line or n.start_line or 0, meta["dead_status"])
@@ -125,9 +125,10 @@ class Grade:
         return cls(sorted(graded & linker_dead), sorted(graded - linker_dead), sorted(linker_dead - flagged), sorted(flagged - graded))
 
 
-def score(functions: Path, graph, variant: str = "roots", mount: str = "", detail: Path | None = None) -> dict:
-    """The grade of a loaded graph's C dead code against the job's verdicts for ``variant``."""
-    judged = _judged(graph, mount)
+def score(functions: Path, graph, variant: str = "roots", mount: str = "", detail: Path | None = None, language: str = "c") -> dict:
+    """The grade of a loaded graph's dead code in ``language`` (c, cpp) against the job's verdicts for ``variant``. A
+    C++ function copy is named by the last part of its demangled name (`bare`: `SetFrom`)."""
+    judged = _judged(graph, mount, language)
     matched = _match(judged, load_truth(functions, variant))
     g = Grade.of(judged, matched)
     if detail is not None:
@@ -180,13 +181,17 @@ _SHAPES: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+_SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
+
+
 def _compiled(compdb: Path, repo: Path, under: str) -> list[str]:
-    """The C files a compile database compiles, from the repository root, under a folder."""
+    """The C and C++ files a compile database compiles, from the repository root, under a folder: the plants are C
+    that a C++ compiler reads as well."""
     root = repo.resolve()
     out = set()
     for r in json.loads(compdb.read_text(encoding="utf-8")):
         full = (Path(r["directory"]) / r["file"]).resolve()
-        if full.suffix == ".c" and full.is_relative_to(root) and str(full.relative_to(root)).startswith(under):
+        if full.suffix in _SOURCES and full.is_relative_to(root) and str(full.relative_to(root)).startswith(under):
             out.add(str(full.relative_to(root)))
     return sorted(out)
 
@@ -242,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--graph", required=True, help="the directory code-intel built the graph into")
     sc.add_argument("--variant", default="roots", choices=("roots", "shipped"))
     sc.add_argument("--mount", default="", help="the graph's path prefix for the repository, if any")
+    sc.add_argument("--language", default="c", choices=("c", "cpp"))
     sc.add_argument("--detail", type=Path, help="write the false positives, misses and true positives here")
     pl = sub.add_parser("plant", help="copy a repository with dead C functions planted (decision 0007)")
     pl.add_argument("--repo", type=Path, required=True)
@@ -251,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--count", type=int, default=56)
     args = ap.parse_args(argv)
     if args.cmd == "score":
-        print(json.dumps(score(args.functions, load_graph(args.graph), args.variant, args.mount, args.detail), indent=1))
+        print(json.dumps(score(args.functions, load_graph(args.graph), args.variant, args.mount, args.detail, args.language), indent=1))
     elif args.cmd == "plant":
         found = plant(args.repo, args.dest, _compiled(args.compdb, args.repo, args.under), args.count)
         print(json.dumps({"plants": len(found), "files": len({p["file"] for p in found}), "dest": str(args.dest)}))
