@@ -220,6 +220,16 @@ def test_a_named_checker_checks_every_finding_and_the_kept_keep_their_order(shop
     assert {f["check"]["by"] for f in out["kept"]} == {"claude-opus-5-5"} and checkers["codex"] == []
 
 
+def test_a_true_claim_the_base_already_had_is_kept_and_the_base_answer_recorded(shop, tmp_path, checkers, monkeypatch):
+    from code_intel.review import backend
+
+    old = {"verdicts": [{"id": 1, "real": "yes", "base": "yes", "proof": "return total(items) + 1"}]}
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", lambda _p, _m: json.dumps(old)))
+    out = _verify(shop, tmp_path, [BY_CODEX])
+    assert [f["title"] for f in out["kept"]] == [BY_CODEX["title"]]
+    assert out["kept"][0]["check"] == {"verdict": "yes", "by": "claude-opus-5-5", "proof": "return total(items) + 1", "base": "yes"}
+
+
 def test_a_review_by_claude_is_never_checked_by_claude(shop, checkers):
     from click.testing import CliRunner
 
