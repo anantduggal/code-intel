@@ -7,7 +7,9 @@ before and after a change (docs/decisions/0012-dead-code-roots-before-dead-code.
 usage: python -m eval.dead_code_by_language GRAPH_DIR [--language rust] [--json]
 
 GRAPH_DIR is the folder of a built graph (the parent of graph.db). Symbols without a dead_status (left out of dead
-code, e.g. ``dead_code_roots: false``) are counted as "skipped".
+code, e.g. ``dead_code_roots: false``) are counted as "skipped". ``no_caller`` counts the symbols outside tests
+that no CALLS edge reaches, whatever their status: what dead code starts from before its roots, so a change to the
+call graph shows there even for a language dead code skips (decision 0059).
 """
 
 from __future__ import annotations
@@ -21,17 +23,21 @@ _KINDS = ("Function", "Method")
 
 
 def counts(graph_dir: str, language: str | None = None) -> dict[str, dict[str, int]]:
-    """{language: {status: n, "total": n}} over Function and Method nodes."""
+    """{language: {status: n, "total": n, "no_caller": n}} over Function and Method nodes."""
+    from code_intel.constants import EdgeType
     from code_intel.graph_diff import load_graph
 
+    graph = load_graph(graph_dir)
+    called = {e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS)}
     out: dict[str, Counter] = defaultdict(Counter)
-    for node in load_graph(graph_dir).iter_nodes():
+    for node in graph.iter_nodes():
         meta = node.metadata or {}
         lang = meta.get("language") or "python"
         if node.kind.value not in _KINDS or (language and lang != language):
             continue
         out[lang][meta.get("dead_status") or "skipped"] += 1
         out[lang]["total"] += 1
+        out[lang]["no_caller"] += int(not node.is_test and node.id not in called)
     return {lang: dict(sorted(c.items())) for lang, c in sorted(out.items())}
 
 

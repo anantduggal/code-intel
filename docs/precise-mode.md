@@ -178,11 +178,15 @@ uv run python -m eval.oracle.java_scip --index index.scip --repo commons-lang --
 
 | CALLS recall / precision | tree-sitter alone | with `--scip` |
 |---|---|---|
-| commons-lang (4,687 javac calls) | 0.975 / 0.996 | 1.000 / 0.999 |
+| commons-lang (4,712 javac calls) | 0.974 / 0.996 | 0.999 / 0.999 |
 | gson (1,330 javac calls) | 0.989 / 0.970 | 1.000 / 0.970 |
 
 The precision left is the plug-in's `anonymous_subclass` edges (`new T() {..}` to `T`'s constructor), which are true
-at run time and absent from SCIP. With them set apart, precision is 1.000 and 0.999.
+at run time and absent from SCIP. With them set apart, precision is 1.000 and 0.999. The oracle counts a method
+reference `recv::m` as a call ([decision 0059](decisions/0059-java-calls-include-method-references.md)). Of
+commons-lang's 5 calls left, 4 are references to overloaded names: the overlay keeps the plug-in's reference edges
+but does not read a reference as a call yet, so it cannot add javac's choice. The fifth is `JavaVersion`'s enum body
+calling its constructor, which the oracle attributes to the enum.
 
 **What the overlay does** (`uv run python eval/precise_mode.py index --repo commons-lang --scip index.scip --out
 commons-lang.json`):

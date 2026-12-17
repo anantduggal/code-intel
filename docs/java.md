@@ -35,9 +35,13 @@ file is indexed, because a call's target can live in any file.
   of JDK facts: the supertypes of common JDK types, and return types such as `toString()` → String. A type variable
   stands for its bound (`<B extends Appendable>`) where Java checks it that way.
 - **Ties link nothing.** When the argument types the graph knows cannot single out one overload, the site is counted
-  (`ambiguous_overload` in the build log), not linked. On commons-lang, linking every tied overload cost 5 points of
+  (`ambiguous_overload` in the `build --verbose` log), not linked. On commons-lang, linking every tied overload cost 5 points of
   precision for 1.5 points of recall. A wrong caller in `callers` or `impact` reads as fact, while a missing one is a
   counted gap.
+- **Method references are calls** ([decision 0059](decisions/0059-java-calls-include-method-references.md)).
+  `this::m`, `super::m`, `Type::m`, `expr::m` and `Type::new` link through their receiver, as a written call would.
+  Their arguments are not written, so an overloaded name, or a type with two constructors, links nothing
+  (`ambiguous_method_reference`). An edge that only references make has `via: method_reference`.
 - **Calls into the JDK and libraries are counted, not linked**, because their targets are not in the graph.
   `new T() { .. }` links T's constructor, because the anonymous class's implicit constructor calls it (edge metadata
   `via: anonymous_subclass`).
@@ -49,15 +53,19 @@ which rule linked it.
 ## Accuracy
 
 Measured against scip-java 0.14.2, which is compiler-grade: javac's own symbol resolution, run by scip-java's javac
-plug-in over the main sources. Scored with the shared SCIP oracle (`eval/scip_oracle.py`, Java profile).
+plug-in over the main sources. Scored with the shared SCIP oracle (`eval/scip_oracle.py`, Java profile), where a
+method reference `recv::m` is a call, as scip-java records it. commons-lang's main sources hold 25 of them; the
+plug-in links 21, all right, and leaves out 4 overloaded names. gson's have none into its own code.
 
 | Repository (pinned) | CALLS recall | CALLS precision | Definitions R / P | Imports R / P |
 |---|---|---|---|---|
-| commons-lang 3.20.0, 259 main files, 4,687 oracle calls | 0.975 | 0.996 | 0.997 / 0.993 | 1.000 / 0.996 |
+| commons-lang 3.20.0, 259 main files, 4,712 oracle calls | 0.974 | 0.996 | 0.997 / 0.993 | 1.000 / 0.996 |
 | gson 2.13.2, 84 main files, 1,330 oracle calls | 0.989 | 0.970 (0.999 with the 40 `anonymous_subclass` edges set apart) | 1.000 / 1.000 | 1.000 / 0.993 |
 
 With a scip-java index, precise mode (`code-intel build --scip`) lays javac's answers over these edges: CALLS recall
-is 1.000 on both repositories, and the calls fixed are checked by reading the source ([precise mode](precise-mode.md)).
+is 0.999 on commons-lang and 1.000 on gson, and the calls fixed are checked by reading the source
+([precise mode](precise-mode.md)). The 4 overloaded method references are not filled in yet: the overlay does not read
+a reference as a call.
 
 The oracle has no `anonymous_subclass` edges, so it counts all 40 of gson's as wrong. They are true at run time,
 which is why they are kept and reported apart. The calls left out are mostly arguments whose type only generics
@@ -73,5 +81,6 @@ edges. A full build goes from 4.9 s to 5.6 s.
 
 - **L4:** dead-code roots (`main`, JUnit/TestNG, Spring stereotypes and `@Bean`, ServiceLoader) and override links.
 - **Generics:** type arguments are not tracked. `List<Cart> carts; carts.get(0).total()` stays unlinked.
-- **Lambdas:** calls through lambdas and method references have no target (a lambda body's own calls do).
+- **Lambdas:** a call through a lambda has no target (a lambda body's own calls do). A method reference to an
+  overloaded name links nothing until the target functional interface is typed.
 - **Incremental builds:** a `.java` edit falls back to a full build.
