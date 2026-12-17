@@ -77,6 +77,7 @@ nav:
   - Intent layer (optional): intent.md
   - Serving the graph: serving.md
   - Pointing the server at a graph: serve-config.md
+  - Graph answers in an agent's Grep (setup --grep-hook): grep-hook.md
   - Keeping the graph fresh: freshness.md
   - Graph explorer: explorer.md
   - Reference:
