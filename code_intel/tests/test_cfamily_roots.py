@@ -46,6 +46,7 @@ FILES = {
             signal(SIGINT, on_signal);
             REGISTER(alloc);
             real_print();
+            dispatch();
             return helper() + lib_open() + util_twice(1) + ae_start() + fp_start();
         }
     """,
@@ -60,6 +61,7 @@ FILES = {
         int util_twice(int v);
         int ae_start(void);
         int fp_start(void);
+        void dispatch(void);
         struct point { int x; };
         extern int counter;
         #endif
@@ -93,6 +95,18 @@ FILES = {
     "app/fp.h": "#ifdef USE_INTERNAL_FP\nstatic inline void fp_init(void) {}\n#else\nextern void fp_init(void);\n#endif\n",
     "app/fp.c": "void fp_init(void) {}\n",
     "app/fp_user.c": '#include "fp.h"\nint fp_start(void) { fp_init(); return 0; }\n',
+    "app/events.h": "#define ALL_EVENTS E(gc) E(prof)\n",
+    "app/events.c": """
+        #include "events.h"
+        void gc_handler(void) {}
+        void prof_handler(void) {}
+        void stale_handler(void) {}
+        void dispatch(void) {
+        #define E(ev) ev##_handler();
+          ALL_EVENTS
+        #undef E
+        }
+    """,
     "app/ae_epoll.c": "static int api_create(void) { return 12; }\n",
     "app/ae_select.c": "static int api_create(void) { return 13; }\n",
     "lib/Makefile": "install:\n\t$(INSTALL) pub.h $(PREFIX)/include\n",
@@ -161,6 +175,15 @@ def test_a_macro_body_pastes_the_name_it_uses(nodes) -> None:
     assert status(nodes, "app/main.c:api_alloc", "app/main.c:api_unused") == {
         "app/main.c:api_alloc": "alive",
         "app/main.c:api_unused": "dead",
+    }
+
+
+def test_an_x_macro_passes_its_arguments_to_the_macro_it_invokes(nodes) -> None:
+    """`ALL_EVENTS` writes `E(gc) E(prof)`; in dispatch's body `E(ev)` pastes `ev##_handler()`."""
+    assert status(nodes, "app/events.c:gc_handler", "app/events.c:prof_handler", "app/events.c:stale_handler") == {
+        "app/events.c:gc_handler": "alive",
+        "app/events.c:prof_handler": "alive",
+        "app/events.c:stale_handler": "dead",
     }
 
 

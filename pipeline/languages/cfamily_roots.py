@@ -36,7 +36,7 @@ from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.languages.cfamily import _ALL_SUFFIXES
 from pipeline.languages.cfamily_builds import Builds, Repo
-from pipeline.languages.cfamily_calls import _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro, _outermost, function_bodies
+from pipeline.languages.cfamily_calls import _BODY_CALL, _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro, _outermost, function_bodies
 from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
 from pipeline.languages.cfamily_macros import object_macros
 
@@ -179,7 +179,7 @@ class _Uses:
         # a macro whose body pastes (`RM_ ## name`): only there do a use's arguments change the names it stands for
         # (an argument's own identifiers are walked where it is written)
         macros = [n for nodes in functions.by_name.values() for n in nodes if _is_macro(n)]
-        self.pasting = frozenset(n.name for n in macros if "##" in (n.source or ""))
+        self.pasting = needs_arguments(macros)
         self._found: dict[tuple[str, str], list[Node]] = {}
         self._expanded: dict[tuple[str, str, tuple[str, ...]], frozenset[str]] = {}
         self._plain: dict[tuple[str, str], frozenset[str]] = {}
@@ -238,7 +238,8 @@ class _Uses:
         key = (macro.id, path, args)
         if key not in self._expanded:
             self._expanded[key] = frozenset()  # a macro that reaches itself again adds nothing more
-            self._expanded[key] = frozenset(t for inner in _macro_names(macro, args) for t in self.of(inner, path, (), depth + 1))
+            uses = _macro_uses(macro, args)
+            self._expanded[key] = frozenset(t for inner, given in uses for t in self.of(inner, path, given, depth + 1))
         return self._expanded[key]
 
 
@@ -254,21 +255,70 @@ def _aliases(functions: Functions) -> dict[str, list[str]]:
     return out
 
 
-def _macro_names(macro: Node, args: tuple[str, ...]) -> list[str]:
-    """The names a macro's body writes, its parameters replaced by the arguments of this use, and pasted names joined
-    (`RM_ ## name` with `Alloc` is `RM_Alloc`). Strings, characters, comments and stringified parameters are left out."""
+def _macro_uses(macro: Node, args: tuple[str, ...]) -> list[tuple[str, tuple[str, ...]]]:
+    """The names a macro's body writes, its parameters replaced by the arguments of this use, each with the arguments
+    the body passes it when it invokes it. Pasted names are joined (`RM_ ## name` with `Alloc` is `RM_Alloc`), and an
+    invocation passes its own arguments on: jemalloc's `ITERATE_OVER_ALL_EVENTS` writes `E(tcache_gc, ..)`, and the
+    `E` in force pastes `event##_new_event_wait`. Strings, characters, comments and stringified parameters are left
+    out."""
+    parts = _definition(macro)
+    if parts is None:
+        return []
+    params, body = parts
+    values = dict(zip(params, args, strict=False))
+    pasted = ["".join(values.get(t, t) for t in re.split(r"\s*##\s*", m.group())) for m in _PASTED.finditer(body)]
+    rest = _PASTED.sub(" ", body)
+    out: list[tuple[str, tuple[str, ...]]] = [(name, ()) for name in pasted]
+    for m in _WORD.finditer(rest):
+        if m.group() not in values and m.group() not in params:
+            out.append((m.group(), _invoked_with(rest, m.end(), values)))
+    return out
+
+
+def _definition(macro: Node) -> tuple[list[str], str] | None:
+    """A macro's parameters and its body, with strings, characters, comments and stringified parameters blanked."""
     text = (macro.source or "").lstrip()
     head = _DEFINE_HEAD.match(text)
     if head is None:
-        return []
+        return None
     params = [p.strip() for p in head.group(2)[1:-1].split(",")] if head.group(2) else []
-    values = dict(zip(params, args, strict=False))
     body = _STRINGIFIED.sub(" ", _LITERALS.sub(" ", text[head.end() :]).replace("##", "\0")).replace("\0", "##")
-    pasted = ["".join(values.get(t, t) for t in re.split(r"\s*##\s*", m.group())) for m in _PASTED.finditer(body)]
-    rest = _PASTED.sub(" ", body)
-    return pasted + [w for w in _WORD.findall(rest) if w not in values and w not in params]
+    return params, body
 
 
+def _invoked_with(body: str, end: int, values: dict[str, str]) -> tuple[str, ...]:
+    """The arguments of an invocation `NAME(a, b)` whose name ends at ``end``, with the outer parameters replaced; none
+    if no `(` follows."""
+    rest = body[end:].lstrip()
+    if not rest.startswith("("):
+        return ()
+    depth, args, current = 0, [], []
+    for ch in rest:
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if depth == 0 or (depth == 1 and ch == ","):
+            args.append("".join(current[1:] if not args else current).strip())
+            current = []
+            if depth == 0:
+                break
+            continue
+        current.append(ch)
+    return tuple(_WORD.sub(lambda w: values.get(w.group(), w.group()), a) for a in args)
+
+
+def needs_arguments(macros: Iterable[Node]) -> frozenset[str]:
+    """The macros whose uses' arguments change the names they stand for: those that paste (`##`), and those whose
+    body invokes one of them, until no more are found."""
+    bodies = {n.name: n.source or "" for n in macros}
+    found = {name for name, body in bodies.items() if "##" in body}
+    while True:
+        more = {name for name, body in bodies.items() if name not in found and found.intersection(_BODY_CALL.findall(body))}
+        if not more:
+            return frozenset(found)
+        found |= more
+
+
+# a name, and a type's name: a macro used as a statement alone on its line (`ALL_EVENTS` with no `;`) parses as a type
+_C_NAMES = "[(identifier) (type_identifier)] @i"
 _DIRECTIVES = frozenset({"preproc_def", "preproc_function_def", "preproc_include", "preproc_call", "preproc_params"})
 _CONDITIONS = frozenset({"preproc_if", "preproc_elif", "preproc_ifdef", "preproc_elifdef"})
 
@@ -339,9 +389,7 @@ class Collector:
     """Walks every file once: uses in bodies become refs of the function, names at file scope become roots.
     ``by_start``: the function or method node defined at (path, first line); ``query`` captures the names (`@i`)."""
 
-    def __init__(
-        self, by_start: dict[tuple[str, int], str], uses: Uses, read: Callable[[str], bytes], query: str = "(identifier) @i"
-    ) -> None:
+    def __init__(self, by_start: dict[tuple[str, int], str], uses: Uses, read: Callable[[str], bytes], query: str = _C_NAMES) -> None:
         self.uses, self.by_start, self.read, self.query = uses, by_start, read, query
         self.refs: dict[str, set[str]] = defaultdict(set)
         self.named: dict[str, str] = {}  # function id -> why a name at file scope keeps it

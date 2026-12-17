@@ -35,7 +35,7 @@ from pipeline.languages.cfamily_builds import Builds, Repo
 from pipeline.languages.cfamily_calls import _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro
 from pipeline.languages.cfamily_cpp_calls import _MEMBER_ITEMS, Members, _qual, _record_at
 from pipeline.languages.cfamily_emit import ParsedFile
-from pipeline.languages.cfamily_roots import Collector, _arguments, _Declarations, _macro_names, builds_of, write
+from pipeline.languages.cfamily_roots import Collector, _arguments, _Declarations, _macro_uses, builds_of, needs_arguments, write
 
 # a name; a member's name after `.` or `->`; and a type's name, since a declaration may read a use as a type:
 # `std::thread t(PosixEnv::BackgroundThreadEntryPoint, this);` parses as a function `t` taking that type
@@ -78,13 +78,13 @@ class _NameUses:
         self.by_name = _callables(graph)
         self.macros = {name: [n for n in nodes if _is_macro(n)] for name, nodes in functions.by_name.items()}
         self.macros = {name: nodes for name, nodes in self.macros.items() if nodes}
+        self.pasting = needs_arguments(n for nodes in self.macros.values() for n in nodes)
         self.known_bytes = frozenset(name.encode() for name in (*self.by_name, *self.macros))
         self._memo: dict[tuple[str, tuple[str, ...]], frozenset[str]] = {}
 
     def at(self, f: ParsedFile, ident) -> Iterable[str]:
         name = f.source[ident.start_byte : ident.end_byte].decode("utf-8", "replace")
-        pastes = any("##" in (m.source or "") for m in self.macros.get(name, ()))
-        return self._of(name, _arguments(f, ident) if pastes else (), 0)
+        return self._of(name, _arguments(f, ident) if name in self.pasting else (), 0)
 
     def of(self, name: str, path: str) -> Iterable[str]:
         return self._of(name, (), 0)
@@ -93,8 +93,8 @@ class _NameUses:
         key = (name, args)
         if key not in self._memo:
             self._memo[key] = frozenset()  # a macro that names itself again adds nothing more
-            inner = [w for m in self.macros.get(name, ()) for w in _macro_names(m, args)] if depth < _DEPTH else []
-            self._memo[key] = frozenset(self.by_name.get(name, ())).union(*(self._of(w, (), depth + 1) for w in inner))
+            inner = [u for m in self.macros.get(name, ()) for u in _macro_uses(m, args)] if depth < _DEPTH else []
+            self._memo[key] = frozenset(self.by_name.get(name, ())).union(*(self._of(w, given, depth + 1) for w, given in inner))
         return self._memo[key]
 
 
