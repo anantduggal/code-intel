@@ -462,3 +462,55 @@ def test_a_slice_of_an_object_with_its_own_getitem_gives_no_type(tmp_path: Path)
         ),
     )
     assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
+
+
+def test_an_item_taken_out_of_a_declared_dict_list_or_set_has_the_declared_item_type(tmp_path: Path) -> None:
+    """``get``/``pop``/``setdefault`` of a ``dict[K, V]`` give a V, ``values()`` gives Vs, a list's ``pop()`` a T,
+    ``copy()`` the same container; on an attribute (``self.orders.get``) or a local, assigned or called at once."""
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, Gateway, Order\n\n\n"
+            "class Book:\n"
+            "    def __init__(self):\n"
+            "        self.orders: dict[str, Order] = {}\n\n"
+            "    def ship(self, key: str):\n"
+            "        order = self.orders.get(key)\n"
+            "        if order:\n"
+            "            order.ship()\n\n\n"
+            "def run(carts: dict[str, Cart], stack: list[Gateway], orders: dict[int, Order]):\n"
+            "    carts.get('a').total()\n"
+            "    stack.pop().charge()\n"
+            "    for order in orders.values():\n"
+            "        order.ship()\n\n\n"
+            "def again(carts: dict[str, Cart], stack: list[Gateway]):\n"
+            "    cart = carts.setdefault('a', Cart())\n"
+            "    cart.total()\n"
+            "    for gateway in stack.copy():\n"
+            "        gateway.charge()\n"
+        ),
+    )
+    assert SHIP in _targets(g, "shop/flow.py:Book.ship:Method")
+    assert {TOTAL, CHARGE, SHIP} <= _targets(g, "shop/flow.py:run:Function")
+    assert {TOTAL, CHARGE} <= _targets(g, "shop/flow.py:again:Function")
+
+
+def test_a_method_of_an_undeclared_container_or_of_a_project_class_is_not_read_as_a_dict_method(
+    tmp_path: Path,
+) -> None:
+    """``rows.get(k)`` of an unannotated ``rows`` gives no type; a project class's own ``get`` is that method."""
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Gateway\n\n\n"
+            "class Registry:\n"
+            "    def get(self, key) -> Gateway:\n"
+            "        return Gateway()\n\n\n"
+            "def run(rows, registry: Registry):\n"
+            "    rows.get('a').total()\n"
+            "    registry.get('a').charge()\n"
+        ),
+    )
+    found = _targets(g, "shop/flow.py:run:Function")
+    assert CHARGE in found
+    assert TOTAL not in found

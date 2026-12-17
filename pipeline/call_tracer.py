@@ -1078,6 +1078,19 @@ def _bind_chain_names(hint: tuple[str, str], bind: Any) -> tuple[str, str] | Non
     return (how, _pack(bound) if how in _STEPLESS else f"{step}|{_pack(bound)}")
 
 
+def _as_chain(hint: tuple[str, str], scope: dict[str, tuple[str, str]] | None) -> tuple[str, str]:
+    """A hint in its chain form when it has one: ``self_attr`` x is ``attr_of x|self``; ``call_attr a.f`` with a
+    name ``a`` this scope types (no class object) is ``returns_of f|a``, so a method of a declared stdlib container
+    types it too. Any other hint as it is."""
+    how, text = hint
+    if how == "self_attr":
+        return ("attr_of", f"{text}|{_pack(('name', 'self'))}")
+    head, _, attr = text.rpartition(".")
+    if how == "call_attr" and scope and head in scope and scope[head][0] != "classref":
+        return ("returns_of", f"{attr}|{_pack(('name', head))}")
+    return hint
+
+
 def _chain_head(hint: tuple[str, str]) -> str | None:
     """The name a chain hint starts from (``cart`` in ``cart.first.total()``), or None."""
     while hint[0] in _CHAIN_HOWS and hint[0] != "name":
@@ -1417,6 +1430,27 @@ def _subscript_type(ann: str) -> str | None:
     return None
 
 
+_MAPPING_RETURNS = {"get": "{v}", "pop": "{v}", "setdefault": "{v}", "values": "list[{v}]", "copy": "{ann}"}
+_COLLECTION_RETURNS = {"pop": "{t}", "copy": "{ann}"}
+_POPPED_COLLECTIONS = _INDEXED_BY_POSITION | {"set", "Set", "MutableSet"}
+
+
+def _container_method_type(ann: str, method: str) -> str | None:
+    """What ``x.method(...)`` gives for an x declared ``ann``, for the stdlib container methods that hand back an
+    item: a mapping's ``get``/``pop``/``setdefault`` -> V and ``values()`` -> a list of V; a list's or set's
+    ``pop()`` -> T; ``copy()`` -> ``ann``. Any other type or method -> None."""
+    ann = _unwrap_optional(ann)
+    m = re.match(r"^([\w.]+)\[(.*)\]$", ann, re.DOTALL)
+    if m is None:
+        return None
+    base, args = m.group(1).rsplit(".", 1)[-1], _split_top_level(m.group(2))
+    if base in _INDEXED_BY_KEY and len(args) == 2:
+        found = _MAPPING_RETURNS.get(method)
+        return found.format(v=args[1], ann=ann) if found else None
+    found = _COLLECTION_RETURNS.get(method) if base in _POPPED_COLLECTIONS and len(args) == 1 else None
+    return found.format(t=args[0], ann=ann) if found else None
+
+
 def _slices_to_itself(ann: str) -> bool:
     """Whether ``x[i:j]`` has ``ann``'s own type: a list or sequence of T, or a ``tuple[T, ...]``."""
     m = re.match(r"^([\w.]+)\[(.*)\]$", _unwrap_optional(ann), re.DOTALL)
@@ -1672,11 +1706,10 @@ class _ClassResolver:
         """The class a hint names, in ``file_path``'s scope. ``ctx_class`` is the enclosing class (for
         ``self``/``cls``/``Self``); ``scope`` types the head of ``x.m()`` hints. Unknown -> None.
 
-        Each hint kind is one rule in ``_HINT_RULES``; ``self_attr`` is the one-step chain ``attr_of <attr>|self``."""
+        Each hint kind is one rule in ``_HINT_RULES``, after ``_as_chain``."""
         if depth > 4:
             return None
-        if hint[0] == "self_attr":
-            hint = ("attr_of", f"{hint[1]}|{_pack(('name', 'self'))}")
+        hint = _as_chain(hint, scope)
         rule = self._HINT_RULES.get(hint[0])
         return rule(self, hint, file_path, ctx_class, scope, depth) if rule is not None else None
 
@@ -1822,8 +1855,8 @@ class _ClassResolver:
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
         if how == "item_of":
             return self._item_class(owner, base, file_path, ctx_class, scope, depth)
-        if owner is None:
-            return None
+        if owner is None:  # no project class: ``d.get(k)`` of a declared ``dict[K, V]`` still has a type
+            return self._text_class(*self._container_call_text(how, step, base, file_path, ctx_class, scope, depth))
         if how == "attr_of":
             return self.attr_type(owner, step)
         return self._returns(self._method(owner, step), owner)
@@ -1881,11 +1914,9 @@ class _ClassResolver:
     ) -> tuple[str | None, str]:
         """The declared type text behind a hint, and the file it is to be read in: an annotation,
         a callee's return annotation, or an attribute's annotation (``self.<attr>``, a chain's last step)."""
-        how, text = hint
+        how, text = _as_chain(hint, scope)
         if how == "annotation":
             return text, file_path
-        if how == "self_attr":  # ``self.<attr>`` is the one-step chain ``attr_of <attr>|self``
-            how, text = "attr_of", f"{text}|{_pack(('name', 'self'))}"
         if how in _CHAIN_HOWS:
             return self._chain_declared_text(how, text, file_path, ctx_class, scope, depth)
         if how in ("constructor", "call_attr"):
@@ -1907,7 +1938,7 @@ class _ClassResolver:
             return self._subscripted_text(how, base, file_path, ctx_class, scope, depth)
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
         if owner is None:
-            return None, file_path
+            return self._container_call_text(how, step, base, file_path, ctx_class, scope, depth)
         if how == "attr_of":
             raw, where = self.attr_hint(owner, step)
             return (raw[1], where) if raw is not None and raw[0] == "annotation" else (None, file_path)
@@ -1924,6 +1955,20 @@ class _ClassResolver:
             return self._item_text(owner, base, file_path, ctx_class, scope, depth)
         ann, where = self._declared_text(base, file_path, ctx_class, scope, depth + 1)
         return (ann, where) if ann and _slices_to_itself(ann) else (None, file_path)
+
+    def _container_call_text(
+        self, how: str, step: str, base: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[str | None, str]:
+        """``x.f(...)`` on an x declared as a stdlib container (no project class): ``_container_method_type``."""
+        if how != "returns_of":
+            return None, file_path
+        ann, where = self._declared_text(base, file_path, ctx_class, scope, depth + 1)
+        found = _container_method_type(ann, step) if ann else None
+        return (found, where) if found else (None, file_path)
+
+    def _text_class(self, ann: str | None, file_path: str) -> str | None:
+        return self.class_ref(ann, file_path) if ann else None
 
     def _chain_owner(
         self, base: tuple[str, str], file_path: str, ctx_class: str | None,
