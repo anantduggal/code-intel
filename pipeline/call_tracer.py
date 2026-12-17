@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import tree_sitter_python
@@ -251,6 +251,7 @@ def _build_import_name_index(
 
     For 'from X import Y': local_name is Y (or alias if aliased).
     For 'import X.Y.Z as W': local_name is W.
+    For 'import X.Y.Z': local_name is X, bound to package X's ``__init__.py`` (see ``_import_binding``).
 
     Function-local (``deferred``) imports apply file-wide as a fallback: a
     module-scope binding of the same name wins, and two deferred imports that bind
@@ -258,47 +259,73 @@ def _build_import_name_index(
     """
     index: dict[tuple[str, str], str] = {}
     deferred: dict[tuple[str, str], str | None] = {}
+    files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
     for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
-        # Extract importing file path from source_id
         # source_id format: "{file_path}:{filename}:File"
         source_parts = edge.source_id.rsplit(":", 2)
-        if len(source_parts) < 3:
+        binding = _import_binding(edge, files) if len(source_parts) == 3 else None
+        if binding is None:
             continue
-        file_path = source_parts[0]
-
-        # Extract local name: alias takes precedence, else target name
-        alias = edge.metadata.get("alias")
-        if alias:
-            local_name = alias
-        else:
-            # Target name from target_id: "{file_path}:{name}:{kind}"
-            target_parts = edge.target_id.rsplit(":", 2)
-            if len(target_parts) < 3:
-                continue
-            local_name = target_parts[1]
-            if target_parts[2] == NodeKind.FILE:
-                # A module import binds the module's name, not the file's node name.
-                if edge.metadata.get("import_style") == "import":
-                    import_path = edge.metadata.get("import_path") or ""
-                    if "." in import_path:
-                        continue  # ``import a.b`` binds ``a``, which is not this target
-                    local_name = import_path
-                else:  # ``from pkg import mod`` / ``from . import mod``
-                    module_file = Path(target_parts[0])
-                    local_name = module_file.parent.name if module_file.stem == "__init__" else module_file.stem
-                if not local_name:
-                    continue
-
-        key = (file_path, local_name)
+        local_name, target = binding
+        key = (source_parts[0], local_name)
         if edge.metadata.get("deferred"):
-            prev = deferred.get(key, edge.target_id)
-            deferred[key] = edge.target_id if prev == edge.target_id else None
+            prev = deferred.get(key, target)
+            deferred[key] = target if prev == target else None
         else:
-            index[key] = edge.target_id
+            index[key] = target
     for key, target in deferred.items():
         if target is not None:
             index.setdefault(key, target)
     return index
+
+
+def _import_binding(edge: Edge, files: dict[str, str]) -> tuple[str, str] | None:
+    """The (local name, node id) one IMPORTS edge binds in the importing file, or None.
+
+    An alias wins (``import a.b as w``, ``from x import y as w``). ``from x import y`` binds ``y``, and a module import
+    binds a module name (see ``_module_binding``).
+    """
+    alias = edge.metadata.get("alias")
+    if alias:
+        return alias, edge.target_id
+    target_parts = edge.target_id.rsplit(":", 2)  # "{file_path}:{name}:{kind}"
+    if len(target_parts) < 3:
+        return None
+    if target_parts[2] != NodeKind.FILE:
+        return target_parts[1], edge.target_id
+    name, target = _module_binding(edge, target_parts[0], files)
+    return (name, target) if name and target else None
+
+
+def _module_binding(edge: Edge, module_file: str, files: dict[str, str]) -> tuple[str, str | None]:
+    """The name an unaliased module import binds, and its node.
+
+    ``from pkg import mod`` binds ``mod``; ``import a`` binds ``a``. ``import a.b`` binds ``a``, the top package, as
+    Python does, so it maps to ``a/__init__.py`` when that file is in the graph (a namespace package has no node, and
+    nothing is guessed).
+    """
+    if edge.metadata.get("import_style") != "import":  # ``from pkg import mod`` / ``from . import mod``
+        path = PurePosixPath(module_file)
+        return (path.parent.name if path.stem == "__init__" else path.stem), edge.target_id
+    import_path = edge.metadata.get("import_path") or ""
+    if "." not in import_path:
+        return import_path, edge.target_id
+    package_init = _package_init(import_path, module_file)
+    return import_path.split(".", 1)[0], files.get(package_init) if package_init else None
+
+
+def _package_init(import_path: str, module_file: str) -> str | None:
+    """The ``__init__.py`` of the top package of ``import a.b.c``, from the file that statement resolved to.
+
+    None unless that file is module ``a.b.c`` itself (its path ends ``a/b/c.py`` or ``a/b/c/__init__.py``), so a
+    resolver fallback to some other file can never bind ``a`` to the wrong package.
+    """
+    names = tuple(import_path.split("."))
+    path = PurePosixPath(module_file)
+    path = path.parent if path.stem == "__init__" else path.with_suffix("")
+    if path.parts[-len(names) :] != names:
+        return None
+    return str(path.parents[len(names) - 2] / "__init__.py")
 
 
 def _build_module_import_names(graph: KnowledgeGraph) -> dict[str, frozenset[str]]:
