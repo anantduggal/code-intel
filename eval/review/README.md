@@ -64,3 +64,15 @@ taskpolicy -c background python -m eval.review.describe_bench --repo ../click --
     --out eval/review/results/click-describe.json
 ```
 
+## Where a missed bug sat (`reach_shown.py`)
+
+When a reviewer misses a known bug, the first question is whether code-intel ever showed the model its lines. This
+answers it without a model, from the review's own JSON. `manifest` lists what a run showed: the diff's hunks, the
+report's facts, and every symbol the reach walk got to, each marked shown or cut, with the `--reach-tokens` that would
+show it. `where` places each gold line in that list: diff, fact, reach, past a symbol's cut, reached but past the
+budget, or absent. Only spans are written, never code, and the gold stays with whoever holds it.
+
+```bash
+python -m eval.review.reach_shown manifest --arm draw1.json --full full.json --diff change.diff --out manifest.json
+python -m eval.review.reach_shown where --manifest manifest.json --gold gold.jsonl --out where.jsonl
+```
