@@ -616,6 +616,57 @@ def test_an_empty_container_takes_its_types_from_the_first_values_put_in_it(tmp_
     ]
 
 
+def test_a_block_s_value_is_its_last_expression_read_with_the_block_s_own_lets(tmp_path: Path) -> None:
+    """A block's value is its tail, and the tail may name a `let` of the block itself: `|| { let mut c = dir.command();
+    c.set(..); c }`, or `let made = { let c = ..; c };`. The plug-in binds the block's lets before it reads the tail, as
+    rust-analyzer does, so calls on the value resolve, even where the block's local shadows the name of the closure that
+    holds it. A block that ends in a statement has no value."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        pub struct Cmd;
+        impl Cmd {
+            pub fn set(&mut self) {}
+            pub fn run(&self) {}
+        }
+        pub struct Dir;
+        impl Dir { pub fn command(&self) -> Cmd { Cmd } }
+        pub fn closure_block(dir: Dir) {
+            let cmd = || {
+                let mut cmd = dir.command();
+                cmd.set();
+                cmd
+            };
+            cmd().run();
+        }
+        pub fn value_block(dir: Dir) {
+            let made = { let c = dir.command(); c };
+            made.run();
+        }
+        pub fn no_value(dir: Dir) {
+            let none = { let c = dir.command(); c.run(); };
+            none.run();
+        }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "blocks"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = sorted(
+        (e.source_id.split(":")[1], e.target_id.split(":")[1])
+        for e in load_graph(db.parent).get_edges(edge_type=EdgeType.CALLS)
+    )
+    assert calls == [
+        ("closure_block", "Cmd.run"),
+        ("closure_block", "Cmd.set"),
+        ("closure_block", "Dir.command"),
+        ("no_value", "Cmd.run"),
+        ("no_value", "Dir.command"),
+        ("value_block", "Cmd.run"),
+        ("value_block", "Dir.command"),
+    ]
+
+
 def test_macro_calls_and_table_macros(built) -> None:
     _repo_path, _db, g = built
     calls = _calls(g)

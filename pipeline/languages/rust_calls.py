@@ -1193,12 +1193,7 @@ class CallTracer:
             made = _MACRO_TYPES.get(name)
             return _ext(made) if made is not None else None
         if t in ("block", "unsafe_block"):
-            kids = [c for c in node.named_children if c.type not in ("line_comment", "block_comment")]
-            last = kids[-1] if kids else None
-            if t == "unsafe_block" and last is not None and last.type == "block":
-                return self.infer(last, src, frame, cache, depth + 1)
-            return self.infer(last, src, frame, cache, depth + 1) if last is not None and \
-                last.type not in _STATEMENTS else None
+            return self.block_value(node, src, frame, cache, depth)
         if t == "match_expression":
             key = ("match", node.id)
             if key not in cache:
@@ -1388,7 +1383,21 @@ class CallTracer:
         return None
 
     # -- bindings ----------------------------------------------------------------------------------------------------
-    def bind_let(self, let, src: bytes, frame: Frame, cache) -> None:
+    def block_value(self, block, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """A block's value: its tail expression, read with the block's own lets bound, and unbound after, since the
+        tail may name one (``|| { let mut c = dir.command(); c.set(); c }``). ``unsafe { .. }``'s tail is the block it
+        holds, read the same way. A block that ends in a statement has no value."""
+        kids = [c for c in block.named_children if c.type not in ("line_comment", "block_comment")]
+        if not kids or kids[-1].type in _STATEMENTS:
+            return None
+        saved: dict = {}
+        for let in (c for c in kids[:-1] if c.type == "let_declaration"):
+            self.bind_let(let, src, frame, cache, saved)
+        value = self.infer(kids[-1], src, frame, cache, depth + 1)
+        _restore(frame, saved)
+        return value
+
+    def bind_let(self, let, src: bytes, frame: Frame, cache, saved: dict | None = None) -> None:
         pat = let.child_by_field_name("pattern")
         if pat is None:
             return
@@ -1404,7 +1413,7 @@ class CallTracer:
                 ty = Ty("closure", item=(value, src))
             else:
                 ty = self.infer(value, src, frame, cache) if value is not None else None
-        self.bind(pat, ty, src, frame)
+        self.bind(pat, ty, src, frame, saved=saved)
 
     def bind(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int = 0, saved: dict | None = None) -> None:
         t = pat.type
