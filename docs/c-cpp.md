@@ -10,14 +10,14 @@ headers. `code-intel languages` shows their maturity. Turn either off with `--no
 |---|---|
 | L1 symbols | One File node per source file and header. Functions; C++ methods, constructors, destructors, operators and conversion operators, in the class body or out of line (`void DBImpl::Get()` is a method of `DBImpl`, with its DEFINES edge from the class); pure virtual methods (`abstract`); classes, structs, unions and enums (scoped enums marked); typedefs and `using` aliases; variables at file or namespace scope and `static` data members (`Constant`, marked `variable`, `const`, `static`); macros (`NAME!`, function-like ones as `Function` with their parameters); test cases a macro defines (`TEST(Suite, Name) { }` → `Suite.Name`, marked `macro_made`). Each has line spans, the comment above it as its docstring, `access` for class members, `template` for templates, `cfg` for the `#if` branches around it, and `is_test`. |
 | L2 imports | Each `#include` with a literal path, in every `#if` branch, as an IMPORTS edge from the including file: to the repository file it lands on, or to one ExternalModule per header from outside the repository (`<external>:stdio.h`). The edge keeps the path as written, its line, and `angle` for `<...>`. |
-| L3 calls (C) | Each `name(args)` in a C function body, as a CALLS edge to the function or macro it reaches, at the line of the call (`call_line`). A macro invocation is a call of the macro, and the functions its body calls are calls of the invoking function too, marked `via_macro`. |
+| L3 calls | Each call in a function body, as a CALLS edge to the function, method or macro it reaches, at the line of the call (`call_line`). A macro invocation is a call of the macro, and the functions its body calls are calls of the invoking function too, marked `via_macro`. C++ adds methods through a receiver's declared type, constructors (`T x(..)`, `new T(..)`, `: Base(..)`), and overloads. |
 
 Names: C symbols are their plain names; a struct, union or enum tag's node id says which (`struct line`). C++
 symbols are qualified (`leveldb::DBImpl::Get`); an inline namespace adds no segment, and an anonymous one adds none
 either. `typedef struct X {..} X;` is one symbol, the struct, marked `typedef`.
 
-Not indexed yet: C++ calls, and the uses dead code needs (a function a program passes by address, such as a
-callback in a table). C and C++ symbols are marked `calls_traced: false`, so `code-intel dead` and the communities
+Not indexed yet: the uses dead code needs (a function a program passes by address, such as a callback in a
+table). C and C++ symbols are marked `calls_traced: false`, so `code-intel dead` and the communities
 skip them rather than call such functions unused.
 
 ## How a file is read
@@ -94,6 +94,31 @@ caller: they are the body's own calls (`luaC_barrierback(L, p, v)` calls `luaC_b
 `luaC_objbarrierback`). A call through a pointer (`L->f(x)`, `(*fp)(x)`) or to a function outside the repository
 gets no edge.
 
+## How a C++ call is resolved
+
+A C++ name is looked up from where it is written, by the qualified names the graph holds (`leveldb::DBImpl::Get`):
+
+1. **A macro the file sees**, as in C.
+2. **`f(x)` and `A::f(x)`**: a member of the calling method's class, or of a class it derives from; else the
+   innermost enclosing namespace that has the name (`Free` written in `kv::DB::Get` is `kv::DB::Free`, else
+   `kv::Free`, else `::Free`). A class's name called (`Slice(x)`) constructs a temporary: its constructor.
+3. **`x.f()` and `x->f()`**: a member of `x`'s declared type, read from a parameter, a local (`auto x = new T` is a
+   T), a field of the calling class or its bases, `this`, or a call's result (`impl()->Run()` by `Impl* impl()`, or
+   a trailing `auto Instance() -> Registry*`). A smart pointer (`std::unique_ptr<T>`) is its T, and an alias
+   (`using string_view = basic_string_view<char>;`) is the class it names. A virtual call reaches the method of the
+   declared type, which is the one the compiler names. A receiver of unknown type is linked only when one class alone
+   has a method of that name; one declared with a type from outside the repository (`std::string s`) is not.
+4. **Constructions**: `T x(..)`, `new T(..)`, and a constructor's initializer `: Base(..)` call T's constructor.
+   `T x(a)` with a bare name for an argument reads to the grammar as a function declaration (C++'s most vexing
+   parse); in a body, it is a construction.
+5. **Overloads** (one qualified name defined several times): those taking as many arguments, then the one whose
+   parameter types match what is known of the arguments (a literal's type, a declared type, a cast's) and whose
+   parameter names match the arguments'. A parameter typed by a template parameter matches anything. Copy and move
+   constructors come last.
+
+Operators, implicit conversions, calls through a function pointer, and calls whose receiver is typed by a template
+parameter (`ctx.out()` in `template <typename Context>`) get no edge, unless one class alone has the method.
+
 ## What to expect
 
 
@@ -128,13 +153,21 @@ branch is read: the edges from the branches it skipped are extra by design.
 redis's misses are an include through a macro (`#include RAX_MALLOC_INCLUDE`) and three targets the graph has no file
 for: `commands.def`, and a `release.h` the build generates.
 
-C calls, graded against the same scip-clang indexes: a call is a reference to a function, or to a macro, followed by
-`(`, inside a function's body, and the caller is that function. Pairs of (caller, callee) are counted once.
+Calls, graded against the same scip-clang indexes: a call is a reference to a function, method or macro followed
+by `(`, inside a function's body, and the caller is that function. Pairs of (caller, callee) are counted once.
 
 | Repository | Calls recall | Precision | Function calls alone: recall, precision |
 |---|---|---|---|
 | lua 5.4.7 | 0.985 (5536 / 5623) | 0.986 | 0.990, 0.997 |
 | redis 7.2.17 | 0.964 (21103 / 21899) | 0.991 | 0.965, 0.994 |
+| leveldb 1.23 (C++) | 0.955 (1747 / 1830) | 0.989 | |
+| fmt 12.1.0 (C++, library and tests) | 0.685 (3445 / 5026) | 0.781; 0.907 outside templates | |
+
+fmt is mostly templates. scip-clang indexes no reference inside an uninstantiated template, because the types there
+depend on the template's arguments. So calls the plug-in reads in template code can be right and still count as
+extra. Outside templates and members of class templates, precision is 0.907. Its misses are mostly overloads that
+differ only in template-typed parameters (fmt's `detail::write` has dozens), receivers typed by a template parameter,
+and calls inside gtest's macros (`GTEST_LOG_`, `EXPECT_EQ`).
 
 What is left. In lua (87 pairs): calls of macros whose definition depends on a value the default build does not
 know (`l_mathop` per `LUA_FLOAT_TYPE`, `lisdigit` per `LUA_USE_CTYPE`), and functions passed by value as a macro's
