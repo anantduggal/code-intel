@@ -24,9 +24,12 @@ import os
 import re
 import threading
 import time
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.resolve import NodeInfo, node_infos
@@ -130,32 +133,52 @@ def extract_spans(text: str, file_path: str) -> list[SpanSite]:
     if not any(h in text for h in _HINTS):
         return []
     ext = os.path.splitext(file_path)[1].lower()
-    starts: list[int] = []  # line start offsets, computed on the first match only
-    seen: set[tuple[int, str]] = set()
+    lines = _Lines(text)
+    seen: set[tuple[int, str]] = set()  # (offset, name): a name two forms find at one offset is one site
     out: list[SpanSite] = []
     for label, rx, exts, need in _COMPILED:
-        if (exts is not None and ext not in exts) or not any(n in text for n in need):
-            continue
-        for m in rx.finditer(text):
-            pos = m.start("name")
-            name, dynamic = _pattern(m.group("prefix") or "", m.group("q"), m.group("name"))
-            if not name.strip("* ") or (pos, name) in seen:
-                continue
-            seen.add((pos, name))
-            if not starts:
-                starts = [0, *(i + 1 for i, ch in enumerate(text) if ch == "\n")]
-            line = bisect.bisect_right(starts, m.start())
-            binding = None
-            if label == "effect":
-                bound = _BINDING.search(text[starts[line - 1]: m.start()])
-                binding = bound.group(1) if bound else None
-            out.append(SpanSite(name=name, dynamic=dynamic, file_path=file_path, line=line, form=label,
-                                binding=binding))
+        if (exts is None or ext in exts) and any(n in text for n in need):
+            out.extend(_form_sites(label, rx, lines, file_path, seen))
     # The same call matched by two forms (``Effect.withSpan`` and bare ``withSpan``) is one site.
     unique: dict[tuple[str, int, str], SpanSite] = {}
-    for s in out:
-        unique.setdefault((s.name, s.line, s.file_path), s)
-    return sorted(unique.values(), key=lambda s: s.line)
+    for site in out:
+        unique.setdefault((site.name, site.line, site.file_path), site)
+    return sorted(unique.values(), key=lambda site: site.line)
+
+
+def _form_sites(label: str, rx: re.Pattern[str], lines: _Lines, file_path: str, seen: set[tuple[int, str]]) -> Iterator[SpanSite]:
+    """The sites one span form finds, skipping an empty name and one already found at the same offset."""
+    for m in rx.finditer(lines.text):
+        name, dynamic = _pattern(m.group("prefix") or "", m.group("q"), m.group("name"))
+        key = (m.start("name"), name)
+        if not name.strip("* ") or key in seen:
+            continue
+        seen.add(key)
+        line = lines.line_of(m.start())
+        binding = _binding(lines.text[lines.starts[line - 1] : m.start()]) if label == "effect" else None
+        yield SpanSite(name=name, dynamic=dynamic, file_path=file_path, line=line, form=label, binding=binding)
+
+
+def _binding(before_call: str) -> str | None:
+    """For ``Effect.fn``: the const or property the traced function is bound to, from the line's text before the
+    call."""
+    bound = _BINDING.search(before_call)
+    return bound.group(1) if bound else None
+
+
+class _Lines:
+    """A file's text with its line starts, computed on first use: most files the hints let through have no span."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    @cached_property
+    def starts(self) -> list[int]:
+        return [0, *(i + 1 for i, ch in enumerate(self.text) if ch == "\n")]
+
+    def line_of(self, offset: int) -> int:
+        """The 1-based line of a character offset."""
+        return bisect.bisect_right(self.starts, offset)
 
 
 # ---------------------------------------------------------------------------
@@ -230,42 +253,67 @@ def span_index(adapter: KuzuAdapter, roots: dict[str, Path]) -> SpanIndex:
 # ---------------------------------------------------------------------------
 
 
+class _Def(NamedTuple):
+    """A definition with a start line, and the line range it covers."""
+
+    node: NodeInfo
+    start: int
+    end: int  # the start line, when the graph has no end line
+
+
 def _attribute(adapter: KuzuAdapter, sites: list[SpanSite], texts: dict[str, list[str]]) -> dict[SpanSite, NodeInfo]:
-    """The symbol each site belongs to: a decorator's function, else the innermost definition around the line."""
+    """The symbol each site belongs to: the definition a decorator names, else the innermost definition around the line,
+    else its file."""
     files = sorted({s.file_path for s in sites})
     if not files:
         return {}
+    defs = _definitions_by_file(adapter, files)
+    file_nodes = node_infos(adapter, [_file_id(f) for f in files])
+    out: dict[SpanSite, NodeInfo] = {}
+    for site in sites:
+        in_file = defs.get(site.file_path, [])
+        chosen = _decorated(site, in_file, texts.get(site.file_path) or [])
+        if chosen is None:
+            chosen = _innermost(site, in_file)
+        if chosen is None:
+            chosen = file_nodes.get(_file_id(site.file_path))
+        if chosen is not None:
+            out[site] = chosen
+    return out
+
+
+def _definitions_by_file(adapter: KuzuAdapter, files: list[str]) -> dict[str, list[_Def]]:
+    """The definitions of the kinds a span can belong to, in these files."""
     rows = adapter.query(
         "MATCH (n:CodeNode) WHERE n.file_path IN $files AND n.kind IN $kinds AND n.start_line IS NOT NULL "
         "RETURN n.id",
         {"files": files, "kinds": list(_ATTRIBUTE_KINDS)},
     )
-    infos = node_infos(adapter, [r[0] for r in rows])
-    by_file: dict[str, list[NodeInfo]] = {}
-    for info in infos.values():
-        by_file.setdefault(info.file_path, []).append(info)
-    file_nodes = node_infos(adapter, [f"{f}:{f.rsplit('/', 1)[-1]}:File" for f in files])
-    out: dict[SpanSite, NodeInfo] = {}
-    for site in sites:
-        nodes = by_file.get(site.file_path, [])
-        lines = texts.get(site.file_path) or []
-        text_line = lines[site.line - 1].lstrip() if 0 < site.line <= len(lines) else ""
-        chosen: NodeInfo | None = None
-        if text_line.startswith("@"):  # a decorator names the span of the definition below it
-            below = [n for n in nodes if n.kind in _CALLABLE_KINDS and n.start_line is not None
-                     and site.line <= n.start_line <= site.line + 20]
-            if below:
-                chosen = min(below, key=lambda n: (n.start_line, (n.end_line or n.start_line) - n.start_line))
-        if chosen is None:
-            around = [n for n in nodes if n.start_line is not None and n.start_line <= site.line
-                      <= (n.end_line or n.start_line)]
-            if around:
-                chosen = min(around, key=lambda n: ((n.end_line or n.start_line) - n.start_line, -n.start_line))
-        if chosen is None:
-            chosen = file_nodes.get(f"{site.file_path}:{site.file_path.rsplit('/', 1)[-1]}:File")
-        if chosen is not None:
-            out[site] = chosen
-    return out
+    by_file: dict[str, list[_Def]] = {}
+    for info in node_infos(adapter, [r[0] for r in rows]).values():
+        if info.start_line is not None:
+            by_file.setdefault(info.file_path, []).append(_Def(info, info.start_line, info.end_line or info.start_line))
+    return by_file
+
+
+def _decorated(site: SpanSite, defs: list[_Def], lines: list[str]) -> NodeInfo | None:
+    """For a span named in a decorator (its line starts with ``@``): the callable it decorates, the first to start
+    within 20 lines below (the shortest on a tie)."""
+    text_line = lines[site.line - 1].lstrip() if 0 < site.line <= len(lines) else ""
+    if not text_line.startswith("@"):
+        return None
+    below = [d for d in defs if d.node.kind in _CALLABLE_KINDS and site.line <= d.start <= site.line + 20]
+    return min(below, key=lambda d: (d.start, d.end - d.start)).node if below else None
+
+
+def _innermost(site: SpanSite, defs: list[_Def]) -> NodeInfo | None:
+    """The shortest definition whose lines hold the site's (the later-starting one on a tie)."""
+    around = [d for d in defs if d.start <= site.line <= d.end]
+    return min(around, key=lambda d: (d.end - d.start, -d.start)).node if around else None
+
+
+def _file_id(file_path: str) -> str:
+    return f"{file_path}:{file_path.rsplit('/', 1)[-1]}:File"
 
 
 def _impact_summary(adapter: KuzuAdapter, match: SpanMatch) -> None:
@@ -299,53 +347,83 @@ def find_span(
     result = SpanResult(query=q, total_sites=len(sites), total_names=len({s.name for s in sites}),
                         files_scanned=len(idx.files))
     if not q or q == "*":
-        counts: dict[str, int] = {}
-        for s in sites:
-            counts[s.name] = counts.get(s.name, 0) + 1
-        result.how = "list"
-        result.listing = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        result.elapsed_ms = (time.perf_counter() - start) * 1000
-        return result
+        result.how, result.listing = "list", _listing(sites)
+    else:
+        hits, result.how = _hits(sites, q)
+        if hits:
+            _add_matches(result, adapter, hits, roots, max_sites=max_sites, with_impact=with_impact)
+        else:
+            result.how, result.suggestions = "none", _near_names(sites, q)
+    result.elapsed_ms = (time.perf_counter() - start) * 1000
+    return result
 
-    hits = [s for s in sites if not s.dynamic and s.name == q]
-    result.how = "exact"
-    if "*" in q or "?" in q:
-        hits, result.how = [s for s in sites if fnmatch.fnmatchcase(s.name, q)], "glob"
+
+def _listing(sites: list[SpanSite]) -> list[tuple[str, int]]:
+    """Every span name with its number of sites, most sites first, then by name."""
+    return sorted(Counter(s.name for s in sites).items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def _hits(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], str]:
+    """The sites a query names, and how they matched (``SpanResult.how``).
+
+    A query with ``*`` or ``?`` is a glob over the names, anything else an exact name; then the dynamic sites whose
+    pattern matches the query are added. (A dynamic site that a glob query matches is therefore listed twice.) With no
+    hit, the literal names equal to the query but for case.
+    """
+    hits, how = _named(sites, q)
     patterns = [s for s in sites if s.dynamic and s.matches(q)]
     if patterns:
+        how = "exact + pattern" if hits else "pattern"
         hits += patterns
-        result.how = "exact + pattern" if hits[: -len(patterns)] else "pattern"
     if not hits:
-        low = q.lower()
-        hits = [s for s in sites if not s.dynamic and s.name.lower() == low]
-        result.how = "case-insensitive"
-    if not hits:
-        low = q.lower()
-        near = sorted({s.name for s in sites if low in s.name.lower() or s.name.lower() in low},
-                      key=lambda n: (abs(len(n) - len(q)), n))
-        result.suggestions = near[:5]
-        result.how = "none"
-        result.elapsed_ms = (time.perf_counter() - start) * 1000
-        return result
+        hits, how = _named_but_for_case(sites, q), "case-insensitive"
+    return hits, how
 
+
+def _named(sites: list[SpanSite], q: str) -> tuple[list[SpanSite], str]:
+    if "*" in q or "?" in q:
+        return [s for s in sites if fnmatch.fnmatchcase(s.name, q)], "glob"
+    return [s for s in sites if not s.dynamic and s.name == q], "exact"
+
+
+def _named_but_for_case(sites: list[SpanSite], q: str) -> list[SpanSite]:
+    low = q.lower()
+    return [s for s in sites if not s.dynamic and s.name.lower() == low]
+
+
+def _near_names(sites: list[SpanSite], q: str) -> list[str]:
+    """Up to five span names that contain the query or that it contains (ignoring case), the closest in length first."""
+    low = q.lower()
+    near = {s.name for s in sites if low in s.name.lower() or s.name.lower() in low}
+    return sorted(near, key=lambda n: (abs(len(n) - len(q)), n))[:5]
+
+
+def _add_matches(
+    result: SpanResult, adapter: KuzuAdapter, hits: list[SpanSite], roots: dict[str, Path], *, max_sites: int,
+    with_impact: bool,
+) -> None:
+    """The first ``max_sites`` hits (literal names first, then by file and line), each with the symbol it belongs to
+    and, with ``with_impact``, that symbol's callers and tests."""
     hits.sort(key=lambda s: (s.dynamic, s.file_path, s.line))
-    texts: dict[str, list[str]] = {}
-    for s in hits:
-        if s.file_path not in texts:
-            disk = _disk_path(s.file_path, roots)
-            try:
-                texts[s.file_path] = disk.read_text(encoding="utf-8", errors="replace").splitlines() if disk else []
-            except OSError:
-                texts[s.file_path] = []
-    owners = _attribute(adapter, hits, texts)
-    for s in hits[: max(1, max_sites)]:
-        match = SpanMatch(site=s, symbol=owners.get(s))
+    owners = _attribute(adapter, hits, _source_lines({s.file_path for s in hits}, roots))
+    for site in hits[: max(1, max_sites)]:
+        match = SpanMatch(site=site, symbol=owners.get(site))
         if with_impact:
             _impact_summary(adapter, match)
         result.matches.append(match)
     result.total_sites = len(hits)
-    result.elapsed_ms = (time.perf_counter() - start) * 1000
-    return result
+
+
+def _source_lines(file_paths: set[str], roots: dict[str, Path]) -> dict[str, list[str]]:
+    """Each file's lines as they are on disk now ([] for a file that can't be read)."""
+    texts: dict[str, list[str]] = {}
+    for file_path in file_paths:
+        disk = _disk_path(file_path, roots)
+        try:
+            texts[file_path] = disk.read_text(encoding="utf-8", errors="replace").splitlines() if disk else []
+        except OSError:
+            texts[file_path] = []
+    return texts
 
 
 # ---------------------------------------------------------------------------
@@ -353,58 +431,82 @@ def find_span(
 # ---------------------------------------------------------------------------
 
 
+_HOW_NOTES = {"exact": "", "pattern": " (matched a dynamic name pattern)", "exact + pattern": " (incl. dynamic patterns)",
+              "glob": " (glob)", "case-insensitive": " (case-insensitive)"}
+
+
 def format_span(result: SpanResult, *, token_budget: int = DEFAULT_TOKEN_BUDGET) -> str:
+    """The reply for a ``find_span`` result within ``token_budget``: the span names (an empty query), why nothing
+    matched, or each matching site with its symbol, callers and tests."""
     budget = Budget(token_budget)
     if result.how == "list":
-        budget.add(f"# span names: {result.total_names} names at {result.total_sites} sites "
-                   f"({result.files_scanned} files scanned, {result.elapsed_ms:.0f} ms)")
-        if not result.listing:
-            budget.add("No span-creating calls with a literal name (OpenTelemetry, Effect, tracer.trace, logfire).")
-            return budget.text()
-        shown = 0
-        for name, count in result.listing:
-            if not budget.add(f"- `{name}`" + (f" ({count} sites)" if count > 1 else "")):
-                break
-            shown += 1
-        if shown < len(result.listing):
-            budget.force(f"…{len(result.listing) - shown} more names (pass a name or a glob like `orders.*`).")
+        _format_listing(result, budget)
         return budget.text()
-
     budget.add(f'# span: "{result.query}"')
-    if not result.matches:
-        text = (f"No span named `{result.query}` among {result.total_names} span names "
-                f"({result.files_scanned} files scanned).")
-        if result.suggestions:
-            text += " Close: " + ", ".join(f"`{s}`" for s in result.suggestions) + "."
-        budget.add(text)
-        return budget.text()
+    if result.matches:
+        _format_matches(result, budget)
+    else:
+        _format_no_match(result, budget)
+    return budget.text()
+
+
+def _format_listing(result: SpanResult, budget: Budget) -> None:
+    budget.add(f"# span names: {result.total_names} names at {result.total_sites} sites "
+               f"({result.files_scanned} files scanned, {result.elapsed_ms:.0f} ms)")
+    if not result.listing:
+        budget.add("No span-creating calls with a literal name (OpenTelemetry, Effect, tracer.trace, logfire).")
+        return
+    shown = 0
+    for name, count in result.listing:
+        if not budget.add(f"- `{name}`" + (f" ({count} sites)" if count > 1 else "")):
+            break
+        shown += 1
+    if shown < len(result.listing):
+        budget.force(f"…{len(result.listing) - shown} more names (pass a name or a glob like `orders.*`).")
+
+
+def _format_no_match(result: SpanResult, budget: Budget) -> None:
+    text = (f"No span named `{result.query}` among {result.total_names} span names "
+            f"({result.files_scanned} files scanned).")
+    if result.suggestions:
+        text += " Close: " + ", ".join(f"`{s}`" for s in result.suggestions) + "."
+    budget.add(text)
+
+
+def _format_matches(result: SpanResult, budget: Budget) -> None:
     n = result.total_sites
-    how = {"exact": "", "pattern": " (matched a dynamic name pattern)", "exact + pattern": " (incl. dynamic patterns)",
-           "glob": " (glob)", "case-insensitive": " (case-insensitive)"}.get(result.how, "")
+    how = _HOW_NOTES.get(result.how, "")
     budget.add(f"{n} site{'s' if n != 1 else ''} emit{'' if n != 1 else 's'} it{how}; {result.elapsed_ms:.0f} ms.")
     shown = 0
-    for i, m in enumerate(result.matches, 1):
-        s = m.site
-        sym = m.symbol
-        head = (f"\n{i}. {sym.qualified} [{sym.kind}] {sym.location}" if sym else f"\n{i}. (no symbol) {s.file_path}")
-        name_note = f' as "{s.name}"' if s.name != result.query else ""
-        bound = f", bound to `{s.binding}`" if s.binding else ""
-        dyn = ", dynamic name" if s.dynamic else ""
-        lines = [head, f"   span at {s.file_path}:{s.line} ({s.form}{dyn}{bound}){name_note}"]
-        if sym and sym.kind != "File":
-            if m.caller_count:
-                top = ", ".join(f"{c.qualified} [{c.location}]" for c in m.callers)
-                more = f" +{m.caller_count - len(m.callers)} more" if m.caller_count > len(m.callers) else ""
-                lines.append(f"   callers {m.caller_count}: {top}{more}; {m.dependents} dependents within 3 hops")
-            else:
-                lines.append("   no callers in the graph (an entry point, or reached by dispatch the graph misses)")
-            lines.append("   tests that reach it: " + (", ".join(m.test_files) if m.test_files else "none found"))
-            lines.append(f"   id: `{sym.id}`")
-        if not budget.add("\n".join(lines)):
+    for i, match in enumerate(result.matches, 1):
+        if not budget.add("\n".join(_match_lines(i, match, result.query))):
             break
         shown += 1
     if shown < n:
         budget.force(f"\n…{n - shown} more site(s) (raise max_sites or token_budget).")
-    if result.matches and result.matches[0].symbol:
+    if result.matches[0].symbol:
         budget.add("\nNext: `impact` on an id above for the full blast radius; `trace` from an entry point to it.")
-    return budget.text()
+
+
+def _match_lines(i: int, match: SpanMatch, query: str) -> list[str]:
+    """One matching site: where the span is, its symbol, and (for a definition) its callers, tests and id."""
+    site, sym = match.site, match.symbol
+    head = f"\n{i}. {sym.qualified} [{sym.kind}] {sym.location}" if sym else f"\n{i}. (no symbol) {site.file_path}"
+    name_note = f' as "{site.name}"' if site.name != query else ""
+    bound = f", bound to `{site.binding}`" if site.binding else ""
+    dyn = ", dynamic name" if site.dynamic else ""
+    lines = [head, f"   span at {site.file_path}:{site.line} ({site.form}{dyn}{bound}){name_note}"]
+    if sym and sym.kind != "File":
+        lines += _impact_lines(match)
+        lines.append(f"   id: `{sym.id}`")
+    return lines
+
+
+def _impact_lines(match: SpanMatch) -> list[str]:
+    if match.caller_count:
+        top = ", ".join(f"{c.qualified} [{c.location}]" for c in match.callers)
+        more = f" +{match.caller_count - len(match.callers)} more" if match.caller_count > len(match.callers) else ""
+        callers = f"   callers {match.caller_count}: {top}{more}; {match.dependents} dependents within 3 hops"
+    else:
+        callers = "   no callers in the graph (an entry point, or reached by dispatch the graph misses)"
+    return [callers, "   tests that reach it: " + (", ".join(match.test_files) if match.test_files else "none found")]
