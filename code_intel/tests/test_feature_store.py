@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ import pytest
 
 from code_intel.synthesis.assembler import AssembledContext
 from code_intel.synthesis.index import FeatureIndex
+from code_intel.synthesis.prompts import render_markdown
 from code_intel.synthesis.store import MAX_CHANGED_FILES, MAX_TAGS, _chunk_markdown_sections, _parse_frontmatter, write_feature_doc
 from code_intel.synthesis.synthesizer import SynthesisResult
 
@@ -58,13 +61,18 @@ def test_each_section_with_text_is_a_record_carrying_the_docs_metadata() -> None
     }  # fmt: skip
 
 
-def test_a_heading_with_no_safe_characters_gets_the_id_section_and_lists_are_capped() -> None:
-    fm = {"tags": [f"t{i}" for i in range(30)], "changed_files": "not a list"}
-    (record,) = _chunk_markdown_sections("cart", "## !!!\ntext", fm)
-    assert record["_id"] == "feature:cart:section"
-    assert (record["tags"], record["changed_files"], record["feature_name"]) == ([f"t{i}" for i in range(MAX_TAGS)], [], "")
-    many = _chunk_markdown_sections("c", "x", {"changed_files": [str(i) for i in range(99)]})[0]["changed_files"]
-    assert many == [str(i) for i in range(MAX_CHANGED_FILES)]
+def test_a_heading_with_no_safe_characters_gets_the_id_section() -> None:
+    (record,) = _chunk_markdown_sections("cart", "## !!!\ntext", {})
+    assert (record["_id"], record["section"], record["feature_name"]) == ("feature:cart:section", "!!!", "")
+
+
+def test_tags_and_changed_files_are_capped_and_a_value_that_is_not_a_list_counts_as_none() -> None:
+    fm = {"tags": [f"t{i}" for i in range(30)], "changed_files": [f"f{i}" for i in range(99)]}
+    (record,) = _chunk_markdown_sections("cart", "text", fm)
+    assert record["tags"] == fm["tags"][:MAX_TAGS]
+    assert record["changed_files"] == fm["changed_files"][:MAX_CHANGED_FILES]
+    (record,) = _chunk_markdown_sections("cart", "text", {"tags": "[]", "changed_files": "a.py"})
+    assert (record["tags"], record["changed_files"]) == ([], [])
 
 
 # -- write_feature_doc ----------------------------------------------------------------------------------------------
@@ -100,6 +108,8 @@ def result(markdown: str, name: str = "Cart & Checkout") -> SynthesisResult:
 
 @pytest.fixture
 def saved(tmp_path: Path):
+    """Save a doc with ``context(**ctx)`` into ``tmp_path/docs``; the JSON index lives in ``tmp_path`` across saves."""
+
     def save(markdown: str = "---\ntitle: old\n---\n# Cart\n\n## Why\nFaster checkout.\n", pinecone=None, **ctx: Any):
         index = FeatureIndex(tmp_path)
         path = write_feature_doc(result(markdown), context(**ctx), tmp_path / "docs", index, pinecone)
@@ -108,44 +118,72 @@ def saved(tmp_path: Path):
     return save
 
 
-def test_the_doc_is_written_under_its_slug_with_fresh_front_matter_from_the_context(saved) -> None:
+def today() -> str:
+    return datetime.now(tz=UTC).strftime("%Y-%m-%d")
+
+
+def test_the_doc_is_written_under_its_slug_with_fresh_front_matter(saved) -> None:
+    before = today()
     path, _ = saved()
+    after = today()
     assert path.name == "cart--checkout.md"
-    text = path.read_text()
-    head, body = text.split("\n---\n\n", 1)
-    assert "title: old" not in text
-    assert head.splitlines()[1:6] == ['title: "Cart & Checkout"', head.splitlines()[2], 'scope: "PR #7"', "scope_type: pr",
-                                      "slug: cart--checkout"]  # fmt: skip
-    assert "tags:\n  - cart\n  - auth\nchanged_files:" in head  # communities, without repeats
-    assert head.endswith("key_symbols:\n  - f0\n  - f1\n  - f2\n  - f3\n  - f4\n  - f5\n  - f6\n  - f7\n  - f8\n  - f9")  # the first 10
+    head, body = path.read_text().split("\n---\n\n", 1)
+    lines = head.splitlines()
+    assert lines[0] == "---" and lines[2] in (f"date: {before}", f"date: {after}")
+    assert [lines[1], *lines[3:6]] == ['title: "Cart & Checkout"', 'scope: "PR #7"', "scope_type: pr", "slug: cart--checkout"]
+    assert "title: old" not in head
+    assert "tags:\n  - cart\n  - auth\nchanged_files:\n  - shop/cart.py\n  - shop/pay.py\n" in head  # no repeated tag
+    assert head.endswith("key_symbols:\n" + "".join(f"  - f{i}\n" for i in range(10)).rstrip("\n"))  # the first 10
     assert body == "# Cart\n\n## Why\nFaster checkout.\n"
+
+
+def test_the_saved_front_matter_is_the_one_render_markdown_wrote(saved) -> None:
+    page = render_markdown({"feature_name": "Cart & Checkout", "summary": "Faster checkout."}, context())
+    path, _ = saved(markdown=page)
+    undated = re.compile(r"^date: .*$", re.MULTILINE)
+    assert undated.sub("date: -", path.read_text()) == undated.sub("date: -", page)
 
 
 def test_the_index_gets_the_front_matter_and_the_first_line_of_text_as_its_summary(saved, tmp_path: Path) -> None:
     _, index = saved(markdown="\n\n# Cart\n\n  " + "x" * 250 + "  \nmore\n")
     ((slug, entry),) = index.items()
     assert slug == "cart--checkout"
+    assert {key: value for key, value in entry.items() if key != "date"} == {
+        "title": "Cart & Checkout",
+        "scope": "PR #7",
+        "scope_type": "pr",
+        "tags": ["cart", "auth"],
+        "changed_files": ["shop/cart.py", "shop/pay.py"],
+        "key_symbols": [f"f{i}" for i in range(10)],
+        "summary": "x" * 200,
+    }
     assert list(entry) == ["title", "date", "scope", "scope_type", "tags", "changed_files", "key_symbols", "summary"]
-    assert entry["summary"] == "x" * 200
     assert (tmp_path / "docs" / "_index.md").exists()
 
 
-def test_a_doc_that_shares_files_with_an_indexed_one_links_to_it(saved) -> None:
-    saved(markdown="# Pay\nPay text\n", changed_files=["shop/pay.py"])  # same slug: it is replaced below
-    first, index = saved(changed_files=["shop/pay.py"])
-    assert "## Related Features" not in first.read_text()  # its only neighbour was itself
+def test_a_doc_links_the_indexed_docs_that_share_its_changed_files_but_not_itself(saved, tmp_path: Path) -> None:
+    index = FeatureIndex(tmp_path)
     index.update("payments", {"title": "Payments", "changed_files": ["shop/pay.py"]})
-    path, _ = saved(changed_files=["shop/pay.py"])
-    assert "- [[payments]] -- Payments (1 shared files)" in path.read_text()
+    index.update("search", {"title": "Search", "changed_files": ["shop/search.py"]})
+    saved()
+    path, _ = saved()  # now the index holds this doc too
+    text = path.read_text()
+    assert "\n## Related Features\n" in text and "- [[payments]] -- Payments (1 shared files)" in text
+    assert "[[search]]" not in text and "[[cart--checkout]]" not in text
 
 
-def test_the_sections_go_to_pinecone_with_the_docs_metadata(saved) -> None:
+def test_the_sections_go_to_pinecone_with_the_docs_metadata(saved, caplog: pytest.LogCaptureFixture) -> None:
     pinecone = FakePinecone()
-    saved(pinecone=pinecone)
+    with caplog.at_level(logging.INFO, logger="code_intel.synthesis.store"):
+        path, _ = saved(pinecone=pinecone)
     ((slug, records),) = pinecone.upserts
     assert slug == "cart--checkout"
     assert [r["section"] for r in records] == ["Introduction", "Why"]
     assert (records[0]["feature_name"], records[0]["scope_type"], records[0]["tags"]) == ("Cart & Checkout", "pr", ["cart", "auth"])
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Wrote feature doc: {path}",
+        "Upserted 2 sections to Pinecone for 'cart--checkout'",
+    ]
 
 
 def test_a_pinecone_failure_is_logged_and_the_doc_is_still_saved(saved, caplog: pytest.LogCaptureFixture) -> None:

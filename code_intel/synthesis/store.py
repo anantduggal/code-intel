@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -42,8 +41,9 @@ MAX_TAGS = 20
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
-    """``(front matter, body)`` of a markdown doc. Without front matter (the doc does not start with ``---``, or has no
-    closing ``---``) the front matter is ``{}`` and the body is the whole doc."""
+    """``(front matter, body)`` of a markdown doc. The front matter runs from the opening ``---`` to the next ``---``
+    anywhere after it (even inside a value). Without one (the doc does not start with ``---``, or has no second one)
+    the front matter is ``{}`` and the body is the whole doc."""
     parts = content.split("---", 2) if content.startswith("---") else []
     if len(parts) < 3:
         return {}, content
@@ -52,19 +52,21 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 
 def _frontmatter_fields(text: str) -> dict[str, Any]:
     """The simple YAML this package writes: ``key: value``, and ``key:`` followed by ``- item`` lines for a list (so
-    ``key: []`` is the string ``"[]"``). Quotes around a value or an item are dropped. Blank lines are skipped; any
-    other line ends a list, and one without a colon is ignored."""
+    ``key: []`` is the string ``"[]"``). Double, then single, quote characters are stripped from both ends of a value
+    or an item, whether or not they pair up; a value of only quotes counts as empty and starts a list. Blank lines are
+    skipped; any other line ends a list, and one without a colon is ignored."""
     fields: dict[str, Any] = {}
     items: list[str] | None = None  # the list being read, if any
     for line in filter(None, map(str.strip, text.split("\n"))):
         if items is not None and line.startswith("- "):
+            # The unquoting is written out twice, not as a helper: a call per line made reading 6% slower.
             items.append(line[2:].strip().strip('"').strip("'"))
             continue
         items = None
         key, colon, value = line.partition(":")
         if not colon:
             continue
-        if value := value.strip().strip('"').strip("'"):  # inline, as above: a helper call per line made reading 6% slower
+        if value := value.strip().strip('"').strip("'"):
             fields[key.strip()] = value
         else:
             items = fields[key.strip()] = []
@@ -84,6 +86,7 @@ def _chunk_markdown_sections(
     """One Pinecone record per non-empty section of the body, each carrying the doc's metadata (so a record found
     alone says which feature it is from). Tags and changed files are capped; a value in the front matter that is not
     a list counts as an empty one."""
+    sections = _sections(markdown_body)
     tags, changed_files = _list(frontmatter, "tags"), _list(frontmatter, "changed_files")
     return [
         {
@@ -97,11 +100,12 @@ def _chunk_markdown_sections(
             "tags": tags[:MAX_TAGS],
             "changed_files": changed_files[:MAX_CHANGED_FILES],
         }
-        for name, text in _sections(markdown_body)
+        for name, text in sections
     ]
 
 
 def _list(frontmatter: dict[str, Any], key: str) -> list[Any]:
+    """The front matter's list under ``key``; [] when it is missing or not a list (the parser reads ``[]`` as text)."""
     value = frontmatter.get(key, [])
     return value if isinstance(value, list) else []
 
@@ -109,16 +113,13 @@ def _list(frontmatter: dict[str, Any], key: str) -> list[Any]:
 def _sections(markdown_body: str) -> list[tuple[str, str]]:
     """``(heading, text)`` for each ``## `` section with text, in order; text before the first heading is the
     "Introduction"."""
-    sections: list[tuple[str, str]] = []
-    name, lines = "Introduction", []
-    for line in [*markdown_body.split("\n"), "## "]:  # a last heading closes the last section
+    sections: list[tuple[str, list[str]]] = [("Introduction", [])]
+    for line in markdown_body.split("\n"):
         if line.startswith("## "):
-            if text := "\n".join(lines).strip():
-                sections.append((name, text))
-            name, lines = line[3:].strip(), []
+            sections.append((line[3:].strip(), []))
         else:
-            lines.append(line)
-    return sections
+            sections[-1][1].append(line)
+    return [(name, text) for name, lines in sections if (text := "\n".join(lines).strip())]
 
 
 # ---------------------------------------------------------------------------
@@ -231,8 +232,9 @@ def write_feature_doc(
     """Save a synthesized feature doc: ``docs_dir/{slug}.md``, its entry in the JSON index and ``_index.md``, and, when
     ``feature_store`` is given, its sections in Pinecone (best effort: a failure there is logged, not raised).
 
-    The doc's front matter is written afresh from ``ctx``, replacing any in ``result.markdown``, and a Related
-    Features section links the indexed docs that share its changed files.
+    The doc's front matter is written afresh (``FeatureMeta.of(result.feature_name, ctx)``: the title and slug come
+    from the feature name, the rest from ``ctx``), replacing any in ``result.markdown``, and a Related Features
+    section links the indexed docs that share its changed files.
 
     Returns:
         Path to the written markdown file.
@@ -247,13 +249,13 @@ def write_feature_doc(
     output_path.write_text(markdown)
     logger.info("Wrote feature doc: %s", output_path)
 
-    fields = asdict(meta)
-    del fields["slug"]  # the index's key
-    index.update(meta.slug, {**fields, "summary": _summary(body)})
+    fields = meta.as_dict()
+    entry = {key: value for key, value in fields.items() if key != "slug"}  # the slug is the index's key
+    index.update(meta.slug, {**entry, "summary": _summary(body)})
     index.generate_index_md(docs_dir)
 
     if feature_store is not None:
-        _upsert_sections(feature_store, meta, body)
+        _upsert_sections(feature_store, meta.slug, body, fields)
     return output_path
 
 
@@ -263,9 +265,10 @@ def _summary(body: str) -> str:
     return next((line[:200] for line in lines if line and not line.startswith("#")), "")
 
 
-def _upsert_sections(feature_store: FeatureStore, meta: FeatureMeta, body: str) -> None:
+def _upsert_sections(feature_store: FeatureStore, slug: str, body: str, frontmatter: dict[str, Any]) -> None:
+    """Replace the doc's sections in Pinecone. Any failure, building the records included, is logged and swallowed."""
     try:
-        count = feature_store.upsert_feature(meta.slug, _chunk_markdown_sections(meta.slug, body, asdict(meta)))
-        logger.info("Upserted %d sections to Pinecone for '%s'", count, meta.slug)
+        count = feature_store.upsert_feature(slug, _chunk_markdown_sections(slug, body, frontmatter))
+        logger.info("Upserted %d sections to Pinecone for '%s'", count, slug)
     except Exception:  # noqa: BLE001 - optional upload: the doc is already written locally
-        logger.warning("Pinecone upsert failed for '%s', continuing", meta.slug, exc_info=True)
+        logger.warning("Pinecone upsert failed for '%s', continuing", slug, exc_info=True)
