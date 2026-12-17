@@ -7,6 +7,7 @@ test_hook_gate.py runs the real engines end to end.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,25 @@ def ids(n: int, name: str = "helper") -> list[tuple[str, float]]:
     return [(f"src/m{i}.py:{name}{i}:Function", 5.0 - i * 0.1) for i in range(n)]
 
 
+def kept(calls: Calls) -> list[str]:
+    """The ids the graph was asked about."""
+    return next(c[1] for c in calls if c[0] == "enrich")
+
+
+def publish(project: Path, monkeypatch: pytest.MonkeyPatch, *, files: bool = True) -> Path:
+    """Point the reader at a published revision (with an index of its own unless ``files`` is False)."""
+    rev = project / ".code-intel" / "graphs" / "r1"
+    if files:
+        rev.mkdir(parents=True)
+        for name in ("graph.db", "bm25_index.json"):
+            (rev / name).write_text("")
+        (rev / "names.json").write_text(json.dumps({"names": NAMES}))
+    import code_intel.freshness.revisions as revisions
+
+    monkeypatch.setattr(revisions, "resolve_graph", lambda db: rev / Path(db).name)
+    return rev
+
+
 # ---------------------------------------------------------------------------------------------------- no index
 
 
@@ -107,6 +127,26 @@ def test_without_an_index_the_setup_prompt_shows_once(project: Path, engines, ca
 def test_the_setup_prompt_makes_the_state_folder(tmp_path: Path, engines, calls: Calls) -> None:
     assert hook(tmp_path, pattern="apply_discount") == PROMPT
     assert (tmp_path / ".code-intel" / ".hook_prompted").is_file()
+
+
+def test_the_setup_prompt_does_not_depend_on_the_call(tmp_path: Path, engines) -> None:
+    assert hook(tmp_path, "Bash", command="ls") == PROMPT
+
+
+def test_the_setup_prompt_shows_even_for_a_malformed_event(tmp_path: Path, engines) -> None:
+    assert aug.augment_tool_call("not a dict", str(tmp_path)) == PROMPT  # type: ignore[arg-type]
+
+
+def test_the_setup_prompt_makes_a_missing_project_folder(tmp_path: Path, engines) -> None:
+    assert hook(tmp_path / "new" / "proj", pattern="apply_discount") == PROMPT
+    assert (tmp_path / "new" / "proj" / ".code-intel" / ".hook_prompted").is_file()
+
+
+def test_the_prompt_marker_lives_in_the_state_folder_not_the_revision(project: Path, engines, monkeypatch) -> None:
+    rev = publish(project, monkeypatch, files=False)
+    assert hook(project, pattern="apply_discount") == PROMPT
+    assert (project / ".code-intel" / ".hook_prompted").is_file()
+    assert not rev.exists()
 
 
 # ---------------------------------------------------------------------------------------------------- the gate
@@ -157,6 +197,18 @@ def test_an_index_without_names_searches_the_whole_query(project: Path, engines,
     assert calls[1] == ("search", "TODO later", 10)
 
 
+def test_a_glob_pattern_may_name_a_rare_plain_word(project: Path, engines, calls: Calls) -> None:
+    (project / ".code-intel" / "names.json").write_text(json.dumps({"names": {"checkout": 1}}))
+    hook(project, "Glob", pattern="**/checkout*.py")
+    assert ("search", "checkout", 10) in calls
+
+
+def test_an_empty_names_file_gates_everything_out(project: Path, engines, calls: Calls) -> None:
+    (project / ".code-intel" / "names.json").write_text(json.dumps({"names": {}}))
+    assert hook(project, pattern="apply_discount") is None
+    assert calls == []
+
+
 # ---------------------------------------------------------------------------------------------------- the hits kept
 
 
@@ -198,6 +250,49 @@ def test_a_name_matches_case_blind_and_by_its_last_part_only(project: Path, engi
     ]
 
 
+def test_a_nan_score_is_dropped(project: Path, engines, calls: Calls) -> None:
+    engines["hits"] = [("a.py:nan:Function", float("nan")), ("a.py:ok:Function", 2.0)]
+    hook(project, pattern="apply_discount")
+    assert kept(calls) == ["a.py:ok:Function"]
+
+
+def test_a_low_scoring_named_hit_takes_no_place_in_the_cap(project: Path, engines, calls: Calls) -> None:
+    engines["hits"] = [*ids(5), ("shop/promo.py:apply_discount:Function", 0.5)]
+    hook(project, pattern="apply_discount")
+    assert kept(calls) == [i for i, _ in ids(5)]
+
+
+def test_the_engine_order_is_kept_within_each_group(project: Path, engines, calls: Calls) -> None:
+    engines["hits"] = [("a.py:low:Function", 1.5), ("a.py:high:Function", 3.0)]
+    hook(project, pattern="apply_discount")
+    assert kept(calls) == ["a.py:low:Function", "a.py:high:Function"]
+
+
+def test_ids_without_three_parts_are_never_named(project: Path, engines, calls: Calls) -> None:
+    engines["hits"] = [("nocolon", 3.0), ("x.py:place", 2.5), ("b.py:place:Method", 1.0)]
+    assert hook(project, pattern="OrderService.place") == "CONTEXT"
+    assert kept(calls) == ["b.py:place:Method", "nocolon", "x.py:place"]
+
+
+def test_a_capitalized_query_word_is_preferred_case_blind(project: Path, engines, calls: Calls) -> None:
+    engines["hits"] = [("a.py:other:Function", 3.0), ("b.py:Cart:Class", 2.0)]
+    hook(project, pattern="Cart")
+    assert kept(calls) == ["b.py:Cart:Class", "a.py:other:Function"]
+
+
+def test_a_name_that_only_ends_with_the_word_is_not_named(project: Path, engines, calls: Calls) -> None:
+    engines["hits"] = [("a.py:displace:Function", 3.0), ("b.py:place:Method", 2.0)]
+    hook(project, pattern="OrderService.place")
+    assert kept(calls) == ["b.py:place:Method", "a.py:displace:Function"]
+
+
+def test_without_names_no_hit_is_preferred(project: Path, engines, calls: Calls) -> None:
+    (project / ".code-intel" / "names.json").unlink()
+    engines["hits"] = [("a.py:other_fn:Function", 3.0), ("b.py:place:Method", 2.0)]
+    hook(project, pattern="place other")
+    assert kept(calls) == ["a.py:other_fn:Function", "b.py:place:Method"]
+
+
 # ---------------------------------------------------------------------------------------------------- staleness
 
 
@@ -226,6 +321,14 @@ def test_the_banner_is_spent_even_when_there_is_no_context(project: Path, engine
     engines["hits"], engines["stale"], engines["context"] = ids(1), (True, 2), ""
     assert hook(project, pattern="apply_discount") is None
     assert (project / ".code-intel" / ".staleness_warned").exists()
+
+
+def test_the_staleness_marker_lives_in_the_state_folder_not_the_revision(project: Path, engines, monkeypatch) -> None:
+    rev = publish(project, monkeypatch)
+    engines["hits"], engines["stale"] = ids(1), (True, 3)
+    assert (hook(project, pattern="apply_discount") or "").startswith("Warning")
+    assert (project / ".code-intel" / ".staleness_warned").exists()
+    assert not (rev / ".staleness_warned").exists()
 
 
 # ---------------------------------------------------------------------------------------------------- the graph
@@ -274,3 +377,40 @@ def test_any_failure_is_swallowed(project: Path, engines) -> None:
 def test_a_malformed_event_is_swallowed(project: Path, engines) -> None:
     assert aug.augment_tool_call("not a dict", str(project)) is None  # type: ignore[arg-type]
     assert aug.augment_tool_call({"tool_name": "Grep", "tool_input": None}, str(project)) is None
+
+
+class _UnreadableIndex:
+    @staticmethod
+    def load(path: Path) -> None:
+        raise OSError("unreadable index")
+
+
+@pytest.mark.parametrize("where", ["index", "behind_unknown"])
+def test_other_failures_are_swallowed_too(project: Path, engines, monkeypatch, where: str) -> None:
+    engines["hits"] = ids(1)
+    if where == "index":
+        monkeypatch.setattr(search.bm25, "BM25Index", _UnreadableIndex)
+    else:
+        engines["stale"] = (True, None)  # fails on the comparison, after the marker is written
+    assert hook(project, pattern="apply_discount") is None
+    assert (project / ".code-intel" / ".staleness_warned").exists() == (where == "behind_unknown")
+
+
+def test_a_failure_is_logged_once_at_debug_with_its_traceback(project: Path, engines, caplog) -> None:
+    engines["hits"], engines["stale"] = ids(1), RuntimeError("git is gone")
+    with caplog.at_level(logging.DEBUG, logger=aug.__name__):
+        assert hook(project, pattern="apply_discount") is None
+    records = [r for r in caplog.records if r.name == aug.__name__]
+    assert [(r.levelno, r.getMessage()) for r in records] == [(logging.DEBUG, "augment_tool_call failed")]
+    assert records[0].exc_info is not None and records[0].exc_info[0] is RuntimeError
+
+
+def test_an_interrupt_is_not_swallowed(project: Path, engines, monkeypatch) -> None:
+    engines["hits"] = ids(1)
+
+    def interrupted(project_dir: str, db_path: Path) -> tuple[bool, int]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(aug, "check_staleness", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        hook(project, pattern="apply_discount")
