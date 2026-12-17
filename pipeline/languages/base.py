@@ -40,15 +40,18 @@ class RepoCtx:
     log: Callable[[str], None] = field(default=lambda _msg: None)
 
     def walk_kwargs(self) -> dict:
-        """``files=`` / ``path_filter=`` for this repository's walker, from the build's single scan of its side; ``{}``
-        when there is no scan (the walker lists the files itself)."""
+        """``files=`` and ``path_filter=`` for this repository's walker, from the build's scan: ``files`` is the scan's
+        one cached git file list of ``root`` (None when git failed: the walker then lists the files itself), and
+        ``path_filter`` the scan's include/exclude filter for ``side`` (None when it has no patterns). ``{}`` when
+        there is no scan."""
         return self.scan.walk_kwargs(self.side, self.root) if self.scan is not None else {}
 
 
 @runtime_checkable
 class LanguagePlugin(Protocol):
     """What the build needs from a language plug-in: its identity, whether it can run here, the paths it owns, how far
-    its analysis goes (``maturity``), and the build phases. :class:`BaseLanguagePlugin` provides a default for each."""
+    its analysis goes (``maturity``), its own File/Folder skeleton if any (``walk``), and the build phases
+    (``PHASES``). :class:`BaseLanguagePlugin` provides a default for each; a plug-in must still set ``id``."""
 
     id: str
     display_name: str
@@ -87,7 +90,7 @@ class BaseLanguagePlugin:
     grammar_module: str | None = None
 
     def available(self) -> bool:
-        """True when there is no ``grammar_module``, or it can be found for import."""
+        """True when there is no ``grammar_module``, or ``importlib.util.find_spec`` finds it."""
         if not self.grammar_module:
             return True
         import importlib.util
@@ -99,7 +102,9 @@ class BaseLanguagePlugin:
         return Path(rel_path).suffix in self.extensions
 
     def walk(self, ctx: RepoCtx):
-        """None: no skeleton of its own (the repository's walk covers this language's files)."""
+        """None: no skeleton of its own. In the root repository the full walk already lists this plug-in's files (its
+        extensions are among those walked); in a plan whose skeleton the plug-ins provide (a separate frontend), this
+        plug-in adds none."""
         return None
 
     def parse(self, graph, symtab, ctx):
