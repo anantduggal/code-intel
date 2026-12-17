@@ -34,7 +34,6 @@ from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.unused_imports import mark_dead_imports
-from pipeline.unused_locals import mark_dead_locals
 
 logger = logging.getLogger(__name__)
 
@@ -1689,15 +1688,24 @@ def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
 
 
 def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """A nested def lives as long as its owner.
+    """A nested def lives as long as its owner, when the owner uses it.
 
     It is reached by being returned, passed or registered (``return wrapper``, ``@app.tool()`` on a closure,
     ``executor.submit(work)``), none of which is a CALLS edge. Since 2026-12-16 nested defs are their own nodes
     (``outer.inner``). Counting the owner as a user keeps them exactly as alive as before, when their body was part
-    of the owner.
+    of the owner. A def whose owner never reads its name (``unread_nested`` on its File node,
+    pipeline/unused_nested.py) gets no use: nothing else can see it.
     """
+    unread = _unread_nested_lines(graph)
     return [(owner, n.id, 1.0) for n in graph.iter_nodes()
-            if n.kind == NodeKind.FUNCTION and (owner := (n.metadata or {}).get("nested_in"))]
+            if n.kind == NodeKind.FUNCTION and (owner := (n.metadata or {}).get("nested_in"))
+            and n.start_line not in unread.get(n.file_path, ())]
+
+
+def _unread_nested_lines(graph: KnowledgeGraph) -> dict[str, set[int]]:
+    """File path -> first lines of the nested defs its owners never read (``unread_nested``)."""
+    return {n.file_path: set(lines) for n in graph.iter_nodes()
+            if n.kind == NodeKind.FILE and (lines := (n.metadata or {}).get("unread_nested"))}
 
 
 def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
@@ -2017,9 +2025,6 @@ def detect_dead_code(
     # 9b. Imports nothing reads (Python): what the parser found unread, minus re-exports and kept-on-purpose imports
     dead_import_count = mark_dead_imports(graph)
     logger.info("%d dead imports", dead_import_count)
-
-    # 9c. Nested functions and private constants nothing reads (Python): the graph has no node for them
-    logger.info("%d dead nested functions and private constants", mark_dead_locals(graph))
 
     # 10. Build report list (DEAD-009)
     reports: list[DeadCodeReport] = []
