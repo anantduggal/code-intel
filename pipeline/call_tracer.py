@@ -703,27 +703,16 @@ def _walk_for_calls(
 ) -> None:
     """Recursively walk AST to find call nodes in a function/method body (``descend=False``: this node only).
 
-    *aliases* maps a local name to the attribute node it was bound to
+    *aliases* maps a local name to the expressions it may be bound to
     (``get_style = console.get_style``); a bare call to that name is parsed as
-    the aliased attribute call.
+    the call of each.
     """
     if node.type == "call":
-        raw = None
-        func = node.child_by_field_name("function")
-        if aliases and func is not None and func.type == "identifier":
-            name = func.text.decode("utf-8", errors="replace")
-            target = aliases.get(name)
-            if target is not None:
-                raw = _parse_callee(
-                    target, node.start_point[0] + 1, _count_call_args(node),
-                    source_node_id, file_path, enclosing_class_id,
-                )
-                if raw is not None:
-                    raw.via_alias = name
-        if raw is None:
+        raws = _alias_calls(node, aliases, source_node_id, file_path, enclosing_class_id)
+        if not raws:
             raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
-        if raw is not None:
-            out.append(raw)
+            raws = [raw] if raw is not None else []
+        out.extend(raws)
     if not descend:
         return
     for child in node.children:
@@ -1777,47 +1766,84 @@ def _collect_local_bindings(func_node: Any) -> tuple[frozenset[str], frozenset[s
     return frozenset(names - declared), frozenset(imports - declared)
 
 
-def _collect_local_aliases(body: Any) -> dict[str, Any]:
-    """Find ``name = <identifier>.<attr>`` (or ``self.<attr>.<attr>``) and ``name = <identifier>`` bindings in a
-    function body: a call ``name(...)`` is then the call the bound expression names.
+def _alias_calls(
+    node: Any,
+    aliases: dict[str, tuple[Any, ...]] | None,
+    source_node_id: str,
+    file_path: str,
+    enclosing_class_id: str | None,
+) -> list[RawCall]:
+    """The calls ``name(...)`` makes through a local alias of ``name``: one per expression it may be bound to."""
+    func = node.child_by_field_name("function")
+    if not aliases or func is None or func.type != "identifier":
+        return []
+    name = func.text.decode("utf-8", errors="replace")
+    raws = []
+    for target in aliases.get(name, ()):
+        raw = _parse_callee(
+            target, node.start_point[0] + 1, _count_call_args(node), source_node_id, file_path, enclosing_class_id
+        )
+        if raw is not None:
+            raw.via_alias = name
+            raws.append(raw)
+    return raws
 
-    Only unambiguous aliases are kept: a name assigned exactly once in the body
-    (not counting nested functions/classes), to a plain attribute or name (not a call). An alias of a
+
+def _alias_value(assignment: Any) -> Any:
+    """What ``name = <value>`` binds when a call ``name(...)`` can be read as a call of it: a plain name
+    (``_len = cell_len``) or an attribute of a name or of ``self.<attr>`` (``combine = Style.combine``). None for
+    anything else (a call, ``+=``)."""
+    right = assignment.child_by_field_name("right")
+    if assignment.type != "assignment" or right is None:
+        return None
+    if right.type == "attribute" and _is_alias_head(right.child_by_field_name("object")):
+        return right
+    return right if right.type == "identifier" else None
+
+
+def _is_alias_head(obj: Any) -> bool:
+    """``x`` or ``self.x``: the object of an attribute an alias may name (``x.m``, ``self.x.m``)."""
+    if obj is not None and obj.type == "identifier":
+        return True
+    inner = obj.child_by_field_name("object") if obj is not None and obj.type == "attribute" else None
+    return inner is not None and inner.type == "identifier" and inner.text == b"self"
+
+
+_BINDINGS = ("assignment", "augmented_assignment", "for_statement", "with_item", "named_expression")
+
+
+def _bound_name(node: Any) -> str | None:
+    """The plain name a binding binds: ``x = ...``, ``x += ...``, ``for x in ...``, ``with ... as x``, ``x := ...``."""
+    target = node.child_by_field_name("left") or node.child_by_field_name("name") if node.type in _BINDINGS else None
+    return target.text.decode("utf-8", errors="replace") if target is not None and target.type == "identifier" else None
+
+
+def _collect_local_aliases(body: Any) -> dict[str, tuple[Any, ...]]:
+    """Find the names a function body binds to a plain name or attribute (see ``_alias_value``): a call ``name(...)``
+    is then the call the bound expression names, for each expression that can reach it.
+
+    A binding replaces the earlier ones of its own block (``f = a`` then ``f = b``: b), not those of an enclosing
+    block (``f = a`` then ``if c: f = b``: a or b). Any other binding of the name (a call, ``+=``, a ``for`` or
+    ``with`` target, ``:=``) makes it no alias. Nested functions and classes are their own scopes. An alias of a
     parameter or another local value becomes a bare call of that local, which resolution never matches by name.
     """
-    candidates: dict[str, Any] = {}
-    assigned: dict[str, int] = {}
+    bound: dict[str, list[tuple[tuple[int, int], Any]]] = {}  # name -> (its block's span, value)
+    blocked: set[str] = set()
 
-    def visit(node: Any) -> None:
+    def visit(node: Any, block: tuple[int, int]) -> None:
         for child in node.children:
             if child.type in _SCOPE_NODES:
                 continue
-            if child.type in ("assignment", "augmented_assignment"):
-                left = child.child_by_field_name("left")
-                right = child.child_by_field_name("right")
-                if left is not None and left.type == "identifier":
-                    name = left.text.decode("utf-8", errors="replace")
-                    assigned[name] = assigned.get(name, 0) + 1
-                    if child.type == "assignment" and right is not None and right.type == "identifier":
-                        candidates[name] = right  # ``_len = cell_len``, ``show = fmt``
-                    elif child.type == "assignment" and right is not None and right.type == "attribute":
-                        obj = right.child_by_field_name("object")
-                        if obj is not None and (obj.type == "identifier" or (
-                            obj.type == "attribute"
-                            and (inner := obj.child_by_field_name("object")) is not None
-                            and inner.type == "identifier"
-                            and inner.text == b"self"
-                        )):
-                            candidates[name] = right
-            elif child.type in ("for_statement", "with_item", "named_expression"):
-                target = child.child_by_field_name("left") or child.child_by_field_name("name")
-                if target is not None and target.type == "identifier":
-                    tname = target.text.decode("utf-8", errors="replace")
-                    assigned[tname] = assigned.get(tname, 0) + 2  # rebinding: never an alias
-            visit(child)
+            name = _bound_name(child)
+            value = _alias_value(child) if name is not None else None
+            if name is not None and value is None:
+                blocked.add(name)
+            elif name is not None:
+                bound[name] = [(b, v) for b, v in bound.get(name, []) if b != block] + [(block, value)]
+            visit(child, (child.start_byte, child.end_byte) if child.type == "block" else block)
 
-    visit(body)
-    return {name: node for name, node in candidates.items() if assigned.get(name) == 1}
+    visit(body, (body.start_byte, body.end_byte))
+    return {name: tuple(v for _, v in values) for name, values in bound.items() if name not in blocked}
 
 
 def _extract_decorator_calls(
