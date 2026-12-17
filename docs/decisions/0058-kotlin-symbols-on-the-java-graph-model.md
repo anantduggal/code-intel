@@ -17,7 +17,7 @@ things Java has no syntax for:
 
 Each needs a rule for whether it is a symbol, what it is called and where it hangs in the DEFINES tree. The rules
 also need an oracle that is not code-intel. The usual one, a SCIP index from a build (scip-java through Gradle), needs
-Gradle and Maven Central, which the lanes do not have.
+Gradle and Maven Central, which the machines that built this record's indexes could not reach.
 
 ## Decision
 
