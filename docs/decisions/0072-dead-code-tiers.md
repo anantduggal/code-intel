@@ -69,16 +69,12 @@ The confirmed list mixed both kinds, and the second kind did most of the damage:
   python -m eval.dead.groundtruth fetch --round dev
   python -m eval.dead.groundtruth run --round dev --tools code-intel,code-intel+unreachable
   python -m eval.dead.groundtruth score --split dev --tools code-intel,code-intel+unreachable
-  python -m eval.dead.groundtruth score --split dev --tools code-intel,code-intel+unreachable --overlay DIR
   ```
 
-  The first `score` uses the labels as published (the default). The second scores the secondary set: `--overlay`
-  reads a directory of `<round>.json` label corrections, which is kept outside this repository. (`--published` only
-  adds the benchmark's own published scores of the competitors.)
-  - published labels: the confirmed tier scores precision 0.71 (22/31), recall 0.96, F1 0.815; both tiers score
-    precision 0.22 (23/106), F1 0.357;
-  - secondary labels (references from dead code discounted): the confirmed tier alone has recall 0.31 (F1 0.431),
-    and both tiers score F1 0.780.
+  `score` uses the labels as published (the default; `--published` only adds the benchmark's own published scores
+  of the competitors). The confirmed tier scores precision 0.71 (22/31), recall 0.96, F1 0.815; both tiers score
+  precision 0.22 (23/106), F1 0.357. A second label set that discounts references from dead code was also scored
+  (`--overlay DIR`); it is not in this repository, so its numbers are not given here.
 
   The published labels match the confirmed tier, and the rubric's rule matches both tiers, which is why both are
   measured.
