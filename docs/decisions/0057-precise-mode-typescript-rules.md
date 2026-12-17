@@ -54,12 +54,14 @@ Java plug-ins ([decision 0050](0050-ts-calls-binding-table.md)):
 ## Evidence
 
 TypeScript checker truth tables, the ones decision 0050 measured the plug-in with, on a build without and with
-`--scip`. A table holds the checker's binding of every call, `new` and JSX site: a walk of a `ts.createProgram` that
-resolves each site with `checker.getSymbolAtLocation`, following aliases. `eval/oracle/ts_truth.py` gives the
-table's columns. scip-typescript 0.6.2 indexed each package in its own folder, with no dependencies installed. For
-TanStack query (the other repositories the same way):
+`--scip`. A table holds the checker's binding of every call, `new` and JSX site. `eval/oracle/ts_calls_oracle.mjs`
+writes it, walking a `ts.createProgram` that resolves each site with `checker.getSymbolAtLocation`, following aliases
+(TypeScript 6.0.3, Node 22). `eval/oracle/ts_truth.py` gives the table's columns. scip-typescript 0.6.2 indexed each
+package in its own folder, with no dependencies installed. For TanStack query (the other repositories the same way):
 
 ```bash
+node eval/oracle/ts_calls_oracle.mjs query --tsconfig packages/query-core/tsconfig.json \
+  --tsconfig packages/react-query/tsconfig.json --typescript TS_DIR --out query.tsv
 scip-typescript index --cwd query/packages/query-core --output query-core.scip
 scip-typescript index --cwd query/packages/react-query --output react-query.scip
 code-intel build --repo empty --frontend query --db plain/graph.db
@@ -68,8 +70,8 @@ python -m eval.oracle.ts_truth --graph plain --truth query.tsv --under packages/
 python -m eval.oracle.ts_truth --graph precise --truth query.tsv --under packages/query-core/src --under packages/react-query/src
 ```
 
-`empty` is an empty git repository: TypeScript is parsed from the `--frontend` repository. Function-to-function
-calls, recall / precision:
+`TS_DIR` is the folder of the `typescript` 6.0.3 package. `empty` is an empty git repository: TypeScript is parsed
+from the `--frontend` repository. Function-to-function calls, recall / precision:
 - TanStack query v5.62.0, query-core and react-query src: 0.978 (435/445) / 1.000 → 0.984 (438/445) / 1.000;
 - held out, query's vue-query, solid-query and query-persist-client-core: 0.966 (168/174) / 1.000, unchanged;
 - held out, jotai v2.10.0: 0.926 (75/81) / 1.000 → 0.938 (76/81) / 1.000;
