@@ -42,6 +42,9 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
   A type written on the `let` is never replaced.
+- **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
+  `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
+  calls it or reads it.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
   the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
   those callers.
