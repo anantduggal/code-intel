@@ -11,6 +11,8 @@ from typing import Any
 
 import click
 
+from code_intel.qa.rules import check_rule_requirements
+from code_intel.review.engine import _merge
 from code_intel.review.model import SEVERITIES
 
 _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with A: what a PR shows), A (the working
@@ -66,13 +68,10 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         sys.exit(2)
     if description:
         from code_intel.review.describe import check_description, parse
-        from code_intel.review.engine import _merge
 
         desc = parse(click.open_file(description).read(), description)
         report.findings = _merge(report.findings + check_description(report, desc, repo=repo_path))
     if with_rules and report.context is not None:
-        from code_intel.qa.rules import check_rule_requirements
-        from code_intel.review.engine import _merge
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     if llm:
