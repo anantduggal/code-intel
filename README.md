@@ -62,7 +62,11 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   node linked to its handler, and mark the code a framework calls for you
   (handlers, models, commands, tasks, fixtures) as alive, so it is not reported dead
   ([Frameworks](docs/frameworks.md)).
-- **Fresh:** `--incremental` rebuilds only what changed; `code-intel check` validates graph invariants.
+- **Fresh:** every build publishes a new graph revision atomically. A failed build leaves the last one current, and
+  running servers switch to a new revision on their next request, with no restart. `--incremental` rebuilds only
+  what changed. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
+  when the graph falls too far behind. `code-intel check` validates graph invariants
+  ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
   languages, and an optional frontend repository for cross-stack flags and API calls.
 
