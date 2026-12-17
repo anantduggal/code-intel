@@ -460,6 +460,27 @@ def _exit_if_incomplete(report: Report) -> None:
         sys.exit(2)
 
 
+@click.command("review-context", epilog=_RANGE_HELP)
+@click.argument("range_spec", metavar="[RANGE]", required=False)
+@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--tokens", type=int, default=12_000, show_default=True, help="Token budget for the flags and their code")
+@click.option("--flag", "flag_id", default=None, help="One flag's context alone (its id), a page at a time")
+@click.option("--page", type=int, default=1, show_default=True, help="With --flag: which page of its context")
+@click.option("--format", "fmt", type=click.Choice(["json", "markdown"]), default="json", show_default=True)
+@click.option("--cache/--no-cache", default=True, show_default=True,
+              help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
+def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_id: str | None, page: int, fmt: str,
+                           cache: bool) -> None:
+    """Every flag code-intel raises about a change, each with its proof and the code behind it (in the change and
+    outside it), ranked within a token budget, in one call and with no model: what a model reviewing the change reads
+    first. A flag's 'more' names the calls that show what did not fit."""
+    from code_intel.review.review_context import build, markdown
+
+    report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
+    out = build(report, tokens=tokens, flag=flag_id, page=page)
+    click.echo(json.dumps(out, indent=1) if fmt == "json" else markdown(out))
+
+
 def register(cli: click.Group) -> None:
     """Add ``code-intel review`` and ``code-intel setup --review`` to the main CLI.
 
@@ -467,6 +488,7 @@ def register(cli: click.Group) -> None:
     ``--review`` option is attached to the existing ``setup`` command rather than written into it, for the same reason:
     ``setup`` (code_intel/agent/setup.py) stays unaware of the review pack."""
     cli.add_command(review_command)
+    cli.add_command(review_context_command)
     setup = cli.commands.get("setup")
     if setup is not None and setup.callback is not None and not any(p.name == "review" for p in setup.params):
         _add_review_option(setup, setup.callback)
