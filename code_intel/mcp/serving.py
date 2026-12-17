@@ -164,8 +164,9 @@ class ServingGraph:
         return self._row(index) if index is not None else None
 
     def named(self, name: str):
-        """The ids of the nodes named exactly ``name``, Files left out, sorted, at most 50. Only legacy indexes without
-        symbols.json need this fallback."""
+        """The ids of the nodes named exactly ``name``, Files left out, sorted, at most 50. Name resolution uses this
+        only when it has no symbol index: no search index was loaded, or neither symbols.json nor graph.pickle could be
+        read."""
         import pyarrow.compute as pc
 
         matches = pc.indices_nonzero(pc.equal(self.columns[_NAME], name)).to_pylist()
@@ -188,9 +189,9 @@ class ServingGraph:
         return row[_TEST], row[_PATH], row[_META]
 
     def calls(self, sid, *, incoming: bool, scope: ScopeType = None):
-        """The node's callers (``incoming``) or callees as ``(row, confidence)``, only those in ``scope``'s repository when
-        ``scope`` is one of SCOPE_VALUES. Edges without a confidence come first, then the rest from the highest
-        confidence down; ties by path, known lines before unknown, line, then id."""
+        """The node's callers (``incoming``) or callees as ``(row, confidence)``; when ``scope`` is one of SCOPE_VALUES,
+        only the neighbours whose ``repo`` is ``scope``. Edges without a confidence come first, then the rest from the
+        highest confidence down; ties by path, known lines before unknown, line, then id."""
         edges = self.incoming if incoming else self.outgoing
         matches = [
             (n, conf)
@@ -202,7 +203,8 @@ class ServingGraph:
 
     def context_calls(self, sid, limit, scope):
         """The context tool's call sections: ``(callers, callees, number of callers, number of callees)``, each list the
-        first ``limit`` of :meth:`calls` as entries carrying their confidence."""
+        first ``limit`` of :meth:`calls` as entries carrying their confidence, each number the total in scope before the
+        limit."""
 
         def select(incoming):
             rows = self.calls(sid, incoming=incoming, scope=scope)
@@ -213,8 +215,9 @@ class ServingGraph:
         return callers, callees, n_callers, n_callees
 
     def relations(self, sid, scope):
-        """The node's outgoing edges other than CALLS, grouped by edge type, each target as an entry with its rel_type and
-        metadata; scope as in :meth:`calls`. In edge-type order, then by path, known lines before unknown, line, then id."""
+        """The node's outgoing edges other than CALLS, grouped by edge type, the types in alphabetical order; scope as
+        in :meth:`calls`. Each target is ``{id, name, kind, file_path, rel_type, metadata}``, with the target node's
+        metadata; within a type, by path, known lines before unknown, line, then id."""
         result: dict[str, list] = {}
         for n, kind, _ in sorted(self._edges(sid, self.outgoing, project=self._row), key=lambda x: (x[1], *_location(x[0]))):
             if kind != "CALLS" and (scope not in SCOPE_VALUES or n[_REPO] == scope):
@@ -224,7 +227,8 @@ class ServingGraph:
         return result
 
     def children(self, sid):
-        """The nodes that EXTEND or IMPLEMENT this one, with the edge type; in edge-type order, then by path, known lines before unknown, line, then id."""
+        """The nodes that EXTEND or IMPLEMENT this one, as ``{id, name, kind, rel_type}``; by edge type (alphabetical),
+        then by path, known lines before unknown, line, then id. No scope filter."""
         edges = [(n, kind) for n, kind, _ in self._edges(sid, self.incoming, {"EXTENDS", "IMPLEMENTS"}, project=self._row)]
         return [
             {"id": n[0], "name": n[1], "kind": n[2], "rel_type": kind} for n, kind in sorted(edges, key=lambda x: (x[1], *_location(x[0])))
@@ -279,7 +283,7 @@ class ServingGraph:
 
     def callees(self, seeds):
         """``(id, name, kind, file_path, start_line, confidence)`` per CALLS edge out of each seed (each seed taken once),
-        external modules left out."""
+        external modules left out. The confidence is the edge's own: None when it has none."""
         return [
             (*n[:5], conf)
             for sid in dict.fromkeys(seeds)
@@ -298,7 +302,8 @@ class ServingGraph:
 
 def serving_graph(db: KuzuAdapter) -> ServingGraph | KuzuAdapter:
     """A :class:`ServingGraph` over a read-only database; else ``db`` itself. Embedded users may pass a writer and change
-    it between calls, and a projection that cannot be built is logged and skipped."""
+    it between calls. A projection that fails with RuntimeError, ValueError, KeyError or IndexError is logged, and
+    ``db`` is returned."""
     if not isinstance(db, KuzuAdapter) or db.read_only is not True:
         return db
     try:
