@@ -7,7 +7,9 @@ getattr/hasattr name with a literal start is stored as a read of ``do_*`` (any o
 every name with that prefix may be reached) or ``self.do_*`` (``getattr(self, "do_" + cmd)``:
 only the reader's class, its bases and its subclasses).
 Definitions, assignment targets, parameters, keyword-argument names and plain
-imports are not reads.
+imports are not reads. Nor is an attribute read through a name that stands only for a
+module outside the repository (``os.path.join``, ``whisper.tokenizer.get_tokenizer``):
+it cannot reach a repository symbol (pipeline/module_roots.py).
 
 Dead-code detection uses this as a coarse, unresolved liveness signal (the rule
 vulture applies): a symbol with no callers whose bare name is read outside its own
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -29,6 +32,7 @@ from tree_sitter import Language, Parser
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.module_roots import foreign_roots, repo_tops
 from pipeline.unused_imports import unread_imports
 
 logger = logging.getLogger(__name__)
@@ -54,9 +58,10 @@ def collect_name_reads(
     (``unread_imports``, see pipeline/unused_imports.py) and its ``__all__`` entries (``dunder_all``)."""
     parser = Parser(PY_LANGUAGE)
     files = 0
+    tops = repo_tops(n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
     for node, source in _python_sources(graph, repo_path, changed_files):
         tree = parser.parse(source)
-        reads, import_uses = _file_reads(tree.root_node)
+        reads, import_uses = _file_reads(tree, tops)
         if node.metadata is None:
             node.metadata = {}
         node.metadata["name_reads"] = reads
@@ -81,19 +86,42 @@ def _python_sources(
             continue
 
 
-def _file_reads(root: Any) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
-    """(name reads, kept to MAX_LINES_PER_NAME distinct lines per name; every line of each import use)."""
+def _file_reads(tree: Any, tops: frozenset[str]) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """(name reads, kept to MAX_LINES_PER_NAME distinct lines per name; every line of each import use). *tops*: the
+    repository's top-level module names (pipeline/module_roots.py)."""
+    every = list(_reads(tree.root_node, store=False))
+    foreign = _foreign_lines(tree, every, tops)
     reads: dict[str, list[int]] = {}
     import_uses: dict[str, list[int]] = {}
-    for name, line, kind in _reads(root, store=False):
+    for name, line, kind in every:
         if kind in IMPORT_USES:
             import_uses.setdefault(name, []).append(line)
-        if kind in _NOT_NAME_READS:
+        if kind in _NOT_NAME_READS or (name, line) in foreign:
             continue
         lines = reads.setdefault(name, [])
         if len(lines) < MAX_LINES_PER_NAME and (not lines or lines[-1] != line):
             lines.append(line)
     return reads, import_uses
+
+
+def _foreign_lines(tree: Any, reads: list[Read], tops: frozenset[str]) -> set[tuple[str, int]]:
+    """(name, line) pairs where every read of the name goes through a name that stands only for an outside module."""
+    roots = foreign_roots(tree, tops, Counter(r.name for r in reads if r.kind in (NAME, OBJ)))
+    if not roots:
+        return set()
+    through = _reads_through(reads, roots)
+    names = Counter((r.name, r.line) for r in reads if r.kind not in _NOT_NAME_READS)
+    return {key for key, n in through.items() if n == names[key]}
+
+
+def _reads_through(reads: list[Read], roots: frozenset[str]) -> Counter[tuple[str, int]]:
+    """How many attribute reads of each (name, line) go through one of *roots*."""
+    through: Counter[tuple[str, int]] = Counter()
+    for r in reads:
+        root, _, attr = r.name.partition(" ")
+        if r.kind == ROOTED and root in roots:
+            through[(attr, r.line)] += 1
+    return through
 
 
 def _set_or_drop(meta: dict[str, Any], key: str, value: list[Any]) -> None:
@@ -249,8 +277,9 @@ ALIAS = "alias"  # the original name in ``from m import foo as bar``: a read of 
 STRING = "string"  # a name passed as a string to getattr / hasattr / setattr / delattr, or a getattr prefix
 ALL = "all"  # an ``__all__`` entry
 ANNOT = "annot"  # an identifier inside a string annotation: ``def f(x: "Order")``
+ROOTED = "rooted"  # "root attr" for an attribute read through a dotted chain: ``os.path.join`` gives "os path", "os join"
 #: ``name_reads`` keeps every kind but these, so its content is what it was before they existed.
-_NOT_NAME_READS = frozenset({CHAIN, ANNOT})
+_NOT_NAME_READS = frozenset({CHAIN, ANNOT, ROOTED})
 #: An import is used by a read of its bound name of one of these kinds, or by a chain through it.
 IMPORT_USES = frozenset({NAME, OBJ, ALL, ANNOT, CHAIN})
 
@@ -290,6 +319,15 @@ def _read_attribute(node: Any, store: bool) -> Iterator[Read]:
         yield from _reads(obj, store=False)
     if attr is not None and not store:
         yield Read(_text(attr), _line(attr), ATTR)
+        if (root := _chain_root(obj)) is not None:
+            yield Read(f"{root} {_text(attr)}", _line(attr), ROOTED)
+
+
+def _chain_root(obj: Any) -> str | None:
+    """``a`` for an attribute's object ``a`` or ``a.b.c``, a dotted chain from an identifier; None for any other."""
+    while obj is not None and obj.type == "attribute":
+        obj = obj.child_by_field_name("object")
+    return _text(obj) if obj is not None and obj.type == "identifier" else None
 
 
 def _read_import(node: Any, _store: bool) -> Iterator[Read]:
