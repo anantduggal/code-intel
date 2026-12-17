@@ -61,6 +61,10 @@
   page's own facts, under each module title. A summary is asked for only when the page's facts changed. A run
   without a summarizer keeps the old summary and marks it stale instead of deleting it, and a failing summarizer
   never blocks a page. The LLM-backed summarizer and its CLI flag come with the docs CI job.
+- **`code-intel models list --json`**: the model dir, the configured model, and each supported model with its
+  dimension and whether its weights are on disk. Every command now prints JSON (`--json` or `--format json`)
+  or is listed, with the reason, in a test that fails on a new command without it
+  (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
 

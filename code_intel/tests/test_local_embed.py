@@ -194,10 +194,10 @@ def test_onnxruntime_telemetry_is_off_unless_the_user_set_it(monkeypatch):
     assert os.environ["ORT_DISABLE_TELEMETRY"] == "0"
 
 
-def test_models_list_checks_files_without_loading(tmp_path, monkeypatch):
-    from click.testing import CliRunner
-
-    from code_intel import cli_embed
+@pytest.fixture
+def granite_on_disk(tmp_path, monkeypatch) -> Path:
+    """A model dir that holds only granite's weights, the default model configured, and a fastembed that lists granite
+    but fails if asked to load a model."""
 
     class FakeTextEmbedding:
         @staticmethod
@@ -215,9 +215,34 @@ def test_models_list_checks_files_without_loading(tmp_path, monkeypatch):
     weights.mkdir(parents=True)
     (weights / "model.onnx").write_bytes(b"")
     monkeypatch.setenv("CODE_INTEL_MODEL_DIR", str(tmp_path))
-    out = CliRunner().invoke(cli_embed.models, ["list"]).output
+    monkeypatch.delenv(local_embed.MODEL_ENV, raising=False)
+    return tmp_path
+
+
+def _models_list(*args: str) -> str:
+    from click.testing import CliRunner
+
+    from code_intel import cli_embed
+
+    return CliRunner().invoke(cli_embed.models, ["list", *args]).output
+
+
+def test_models_list_checks_files_without_loading(granite_on_disk):
+    out = _models_list()
     assert "* ibm-granite/granite-embedding-small-english-r2" in out and "[on disk]" in out
     assert "potion-retrieval-32M  dim 512, 2000 chars/record  [not downloaded]" in out
+
+
+def test_models_list_json_carries_the_same_facts(granite_on_disk):
+    data = json.loads(_models_list("--json"))
+    assert data["model_dir"] == str(granite_on_disk) and data["configured"] == local_embed.DEFAULT_MODEL
+    models = {m["name"]: m for m in data["models"]}
+    assert list(models) == list(local_embed.MODELS)
+    assert models["ibm-granite/granite-embedding-small-english-r2"] == {
+        "name": "ibm-granite/granite-embedding-small-english-r2", "dim": 384, "max_chars": 800, "configured": True,
+        "on_disk": True}
+    assert models["minishlab/potion-retrieval-32M"] == {
+        "name": "minishlab/potion-retrieval-32M", "dim": 512, "max_chars": 2000, "configured": False, "on_disk": False}
 
 
 def test_a_name_no_lexical_list_matches_gets_no_semantic_guesses(shop):
