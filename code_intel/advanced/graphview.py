@@ -23,11 +23,15 @@ from code_intel.advanced.trace import (
     _CLASS_KINDS,
     _CONSTRUCTORS,
     _CONSTRUCTS,
+    _DEF_KINDS,
+    _DISPATCH,
+    _NESTED,
     _OVERRIDE,
     OVERRIDE_CONFIDENCE,
     EdgeInfo,
 )
 from code_intel.db import KuzuAdapter
+from code_intel.mcp.tools.impact import dependent_weight
 
 if TYPE_CHECKING:
     from code_intel.graph import KnowledgeGraph
@@ -355,7 +359,7 @@ class MemoryView:
         ids = list(dict.fromkeys(ids))
         out = self._stored_into(ids, set(types), kinds)
         if "CALLS" in types:
-            out += self._overrides_into(ids, kinds)
+            out += self._overrides_into(ids, kinds) + self._nested_into(ids, kinds)
         return out + self._constructions_into(ids, kinds)
 
     def _incoming(self, node_id: str, etype: str) -> Iterator[Edge]:
@@ -372,7 +376,7 @@ class MemoryView:
                 if etype in wanted:
                     kinds[e.source_id] = self._kind(e.source_id)
                     conf = 1.0 if e.confidence is None else float(e.confidence)
-                    out.append((e.source_id, dst, EdgeInfo(etype, conf, edge_line(e.metadata))))
+                    out.append((e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, edge_line(e.metadata))))
         return out
 
     def _overrides_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
@@ -391,6 +395,20 @@ class MemoryView:
                             out.append((m.id, m2, EdgeInfo(_OVERRIDE, OVERRIDE_CONFIDENCE, None)))
         return out
 
+    def _nested_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
+        """trace's nested hop, reversed: a def reaches the functions nested in it, so a nested function is reached
+        from the def that holds it."""
+        weight = dependent_weight("DEFINES")
+        out: list[tuple[str, str, EdgeInfo]] = []
+        for b in ids:
+            if b not in self._nodes or self._kind(b) != "Function":
+                continue
+            for d in self._incoming(b, "DEFINES"):
+                if self._kind(d.source_id) in _DEF_KINDS:
+                    kinds[d.source_id] = self._kind(d.source_id)
+                    out.append((d.source_id, b, EdgeInfo(_NESTED, weight, None)))
+        return out
+
     def _constructions_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:
         """A call to a class reaches its constructor: reversed, the constructor is reached from the class."""
         out: list[tuple[str, str, EdgeInfo]] = []
@@ -402,6 +420,12 @@ class MemoryView:
                     kinds[d.source_id] = self._kind(d.source_id)
                     out.append((d.source_id, b, EdgeInfo(_CONSTRUCTS, 1.0, None)))
         return out
+
+
+def _via(etype: str, metadata: Any) -> str:
+    """trace's label for a stored edge: a CALLS edge of tier override_dispatch (a call on a base-typed receiver that
+    may run this override) is a dispatch hop. Tested on the metadata as the loader stores it, as trace tests it."""
+    return _DISPATCH if etype == "CALLS" and '"override_dispatch"' in json.dumps(metadata) else etype
 
 
 def _value(enum_or_str: Any) -> Any:

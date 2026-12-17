@@ -307,11 +307,45 @@ def test_go_tests_are_test_functions_in_test_files(native) -> None:
 # ---------------------------------------------------------------------------
 
 
+# The two hops trace adds to stored edges, which the shop alone does not have: a self-call a subclass overrides (a
+# stored CALLS edge of tier override_dispatch, which trace labels a dispatch hop), and a def nested in another (trace's
+# nested hop: the owner reaches it). Each view must walk and label them alike.
+WIDGETS = {
+    "shop/widgets.py": (
+        "class Widget:\n"
+        "    def render(self):\n"
+        "        return 1\n"
+        "\n"
+        "    def show(self):\n"
+        "        return self.render()\n"
+        "\n\n"
+        "class FancyWidget(Widget):\n"
+        "    def render(self):\n"
+        "        return 2\n"
+        "\n\n"
+        "def make_pricer(rate):\n"
+        "    def price(total):\n"
+        "        return round(total * rate)\n"
+        "\n"
+        "    return price\n"
+    ),
+    "tests/test_widgets.py": (
+        "from shop.widgets import FancyWidget, make_pricer\n"
+        "\n\n"
+        "def test_fancy_show():\n"
+        "    assert FancyWidget().show() == 2\n"
+        "\n\n"
+        "def test_pricer():\n"
+        "    assert make_pricer(2)(3) == 6\n"
+    ),
+}
+
+
 @pytest.fixture()
 def shop_both(tmp_path):
-    """The shop graph, held in memory and loaded into Kuzu: the same graph through both views."""
+    """The shop graph with its widgets, held in memory and loaded into Kuzu: the same graph through both views."""
     repo = tmp_path / "repo"
-    graph = build_python_graph(repo, SHOP)
+    graph = build_python_graph(repo, SHOP | WIDGETS)
     db = tmp_path / "graph.db"
     adapter = KuzuAdapter(db)
     adapter.init_db()
@@ -347,6 +381,7 @@ def test_every_read_is_the_same_from_kuzu_and_from_memory(shop_both) -> None:
     k_edges = sorted((s, d, i.type, i.confidence, i.call_line) for s, d, i in kuzu.reverse_edges(ids, types, k_kinds))
     m_edges = sorted((s, d, i.type, i.confidence, i.call_line) for s, d, i in mem.reverse_edges(ids, types, m_kinds))
     assert k_edges == m_edges != []
+    assert {"nested", "dispatch"} <= {etype for _, _, etype, _, _ in k_edges}  # the fixture has both hops
     assert k_kinds == m_kinds
 
 
