@@ -716,18 +716,23 @@ def _walk_scope_calls(
     comps: list[tuple[Any, int, int]],
 ) -> None:
     """Like ``_walk_for_calls``, but a nested ``def`` or ``class`` is collected into ``nested`` instead of walked.
-    Each comprehension is listed in ``comps`` with the span of ``out`` its calls take, outer ones first."""
-    if _collect_nested_def(node, nested):
+    Each comprehension is listed in ``comps`` with the span of ``out`` its calls take, outer ones first. It visits
+    every node of every scope, so it reads ``node.type`` once."""
+    kind = node.type
+    if kind in _DEFINITIONS and _collect_nested_def(node, nested):
         return
-    if node.type == "call":
+    if kind == "call":
         _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases, descend=False)
     here = len(comps)
-    if node.type in _COMPREHENSIONS:
+    if kind in _COMPREHENSIONS:
         comps.append((node, len(out), -1))
     for child in node.children:
         _walk_scope_calls(child, out, source_node_id, file_path, enclosing_class_id, aliases, nested, comps)
-    if node.type in _COMPREHENSIONS:
+    if kind in _COMPREHENSIONS:
         comps[here] = (node, comps[here][1], len(out))
+
+
+_DEFINITIONS = frozenset({"function_definition", "class_definition", "decorated_definition"})
 
 
 def _collect_nested_def(node: Any, nested: list[tuple[Any, list[Any]]]) -> bool:
@@ -2206,8 +2211,9 @@ _BINDINGS = ("assignment", "augmented_assignment", "for_statement", "with_item",
 
 
 def _bound_name(node: Any) -> str | None:
-    """The plain name a binding binds: ``x = ...``, ``x += ...``, ``for x in ...``, ``with ... as x``, ``x := ...``."""
-    target = node.child_by_field_name("left") or node.child_by_field_name("name") if node.type in _BINDINGS else None
+    """The plain name a binding (one of ``_BINDINGS``) binds: ``x = ...``, ``x += ...``, ``for x in ...``,
+    ``with ... as x``, ``x := ...``."""
+    target = node.child_by_field_name("left") or node.child_by_field_name("name")
     return target.text.decode("utf-8", errors="replace") if target is not None and target.type == "identifier" else None
 
 
@@ -2225,9 +2231,10 @@ def _collect_local_aliases(body: Any) -> dict[str, tuple[Any, ...]]:
 
     def visit(node: Any, block: tuple[int, int]) -> None:
         for child in node.children:
-            if child.type in _SCOPE_NODES:
+            kind = child.type
+            if kind in _SCOPE_NODES:
                 continue
-            name = _bound_name(child)
+            name = _bound_name(child) if kind in _BINDINGS else None
             value = _alias_value(child) if name is not None else None
             if name is not None and value is None:
                 blocked.add(name)
