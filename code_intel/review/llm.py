@@ -38,7 +38,11 @@ refine them, or add problems the graph cannot see (logic, semantics, wrong value
 unless you add something."""
 
 
-def build_prompt(diff_text: str, context: str | None, max_diff: int = 60_000) -> str:
+REACH_NOTE = """Last is code the diff does not show: the changed symbols' callers one hop up and callees two hops \
+down, with line numbers. Use it to follow what the changed code passes values to and what passes values in."""
+
+
+def build_prompt(diff_text: str, context: str | None, max_diff: int = 60_000, reach: str = "") -> str:
     if len(diff_text) > max_diff:
         diff_text = diff_text[:max_diff] + "\n… (diff truncated)"
     parts = [INSTRUCTIONS]
@@ -47,6 +51,8 @@ def build_prompt(diff_text: str, context: str | None, max_diff: int = 60_000) ->
     parts += ["", "## Diff", "```diff", diff_text, "```"]
     if context is not None:
         parts += ["", "## Code graph", context or "(no changed symbols)"]
+    if reach:
+        parts += ["", "## Code outside the diff", REACH_NOTE, "", reach]
     return "\n".join(parts)
 
 
@@ -138,18 +144,20 @@ def llm_pass(
     report: Report,
     *,
     model: str = DEFAULT_MODEL,
+    reach: str = "",
     complete: Callable[[str, str], str] | None = None,
     log: Callable[[str], None] = lambda _m: None,
 ) -> list[Finding]:
     """Run the LLM over the change with the graph context; append the verified findings to *report*.
 
+    *reach* (:mod:`code_intel.review.reach`) is added after the graph context when given.
     ``complete(prompt, model) -> text`` is the model call (default: the Anthropic SDK); tests pass a fake.
     """
     from code_intel.review.engine import _merge
 
     if report.context is None:
         return []
-    prompt = build_prompt(diff_text(repo, report.base_sha, report.head_sha), pack_context(report, report.context))
+    prompt = build_prompt(diff_text(repo, report.base_sha, report.head_sha), pack_context(report, report.context), reach=reach)
     if complete is None:
         complete = _anthropic_complete
     log(f"LLM pass: {len(prompt)} chars to {model}")
