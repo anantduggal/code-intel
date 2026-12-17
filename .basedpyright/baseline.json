@@ -10,32 +10,6 @@
                 }
             }
         ],
-        "./code_intel/advanced/spans.py": [
-            {
-                "code": "reportOperatorIssue",
-                "range": {
-                    "startColumn": 65,
-                    "endColumn": 108,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportOperatorIssue",
-                "range": {
-                    "startColumn": 52,
-                    "endColumn": 95,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportOptionalOperand",
-                "range": {
-                    "startColumn": 98,
-                    "endColumn": 110,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./code_intel/advanced/trace.py": [
             {
                 "code": "reportOptionalMemberAccess",
