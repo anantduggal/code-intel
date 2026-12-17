@@ -143,6 +143,23 @@ def test_a_hub_no_test_reaches_is_a_note_not_a_warning(git_repo):
 
 
 
+def test_a_text_file_in_another_encoding_does_not_stop_the_review(git_repo):
+    # A Latin-1 byte (0xf6, "ö") in the diff used to raise UnicodeDecodeError out of review(): one such file in a change
+    # lost the whole review (a public SWR-Bench matplotlib change did).
+    repo = git_repo("latin1")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("app/__init__.py", "")
+    repo.write("app/names.py", "def author():\n    return 'M'\n")
+    (repo.path / "AUTHORS").write_bytes("Möller\n".encode("latin-1"))
+    repo.commit("base")
+    repo.write("app/names.py", "def author():\n    return 'Möller'\n")
+    (repo.path / "AUTHORS").write_bytes("Möller\nJörg\n".encode("latin-1"))
+    repo.commit("head")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert {f["path"] for f in report.files} == {"app/names.py", "AUTHORS"}
+    assert [(c.name, c.change) for c in report.changed] == [("author", "modified")]
+
+
 def test_signature_change_flags_every_call_site_outside_the_diff(shop):
     _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
     report = review(shop.path, "HEAD~1..HEAD")
