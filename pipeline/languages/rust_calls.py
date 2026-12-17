@@ -1651,41 +1651,30 @@ class CallTracer:
         """Field types (by name or index) of the struct or enum variant a pattern names, and its owner type."""
         if head is None:
             return None, None
-        text = _t(head, src)
-        segs = [x.strip() for x in text.split("::")]
+        segs = [x.strip() for x in _t(head, src).split("::")]
         name = segs[-1]
-        if ty is not None and ty.kind == "item":
-            if ty.item.kind == "enum" and name in ty.item.variants:
-                return ty.item.variants[name], ty
-            if ty.item.kind in ("struct", "union") and ty.item.name == name:
-                return ty.item.fields, ty
+        known = _fields_of_known(ty, name)
+        if known is not None:
+            return known
         if segs[0] == "Self":
-            st = frame.scope.self_ty
-            if st is not None and st.kind == "item":
-                if len(segs) == 1:
-                    return st.item.fields, st
-                if st.item.kind == "enum" and name in st.item.variants:
-                    return st.item.variants[name], st
-            return None, None
+            return _self_fields(frame.scope.self_ty, segs, name)
+        return _target_fields(self._pattern_target(segs, name, frame))
+
+    def _pattern_target(self, segs: list[str], name: str, frame: Frame):
+        """What a pattern's path names: a value or local item for one segment; else the resolver's item, or a variant
+        of the enum its prefix names."""
         if len(segs) == 1:
             target = self.value_target(name, frame)
             if target is None:
                 local = frame.locals.get(name)
                 target = ("item", local) if local is not None else None
-        else:
-            target = self.res.resolve(frame.module, tuple(segs), ns="value")
-            if target is None:
-                prefix = self.ty_path(segs[:-1], frame.scope)
-                if prefix is not None and prefix.kind == "item" and prefix.item.kind == "enum":
-                    target = ("variant", prefix.item, name)
+            return target
+        target = self.res.resolve(frame.module, tuple(segs), ns="value")
         if target is None:
-            return None, None
-        if target[0] == "variant":
-            enum = target[1]
-            return enum.variants.get(target[2]), Ty("item", enum)
-        if target[0] == "item" and target[1].kind in ("struct", "union"):
-            return target[1].fields, Ty("item", target[1])
-        return None, None
+            prefix = self.ty_path(segs[:-1], frame.scope)
+            if prefix is not None and prefix.kind == "item" and prefix.item is not None and prefix.item.kind == "enum":
+                target = ("variant", prefix.item, name)
+        return target
 
     def member_ty(self, text: str | None, owner: Ty | None) -> Ty | None:
         if not text or owner is None or owner.kind != "item":
@@ -1819,6 +1808,39 @@ class CallTracer:
                 return recv
             return None
         return self.std_ret(recv, name)
+
+
+def _fields_of_known(ty: Ty | None, name: str) -> tuple[dict | None, Ty | None] | None:
+    """The fields of variant or struct ``name`` when the scrutinee's type already names it; None otherwise."""
+    if ty is None or ty.kind != "item" or ty.item is None:
+        return None
+    if ty.item.kind == "enum" and name in ty.item.variants:
+        return ty.item.variants[name], ty
+    if ty.item.kind in ("struct", "union") and ty.item.name == name:
+        return ty.item.fields, ty
+    return None
+
+
+def _self_fields(st: Ty | None, segs: list[str], name: str) -> tuple[dict | None, Ty | None]:
+    """`Self { .. }` and `Self::Variant(..)`."""
+    if st is not None and st.kind == "item" and st.item is not None:
+        if len(segs) == 1:
+            return st.item.fields, st
+        if st.item.kind == "enum" and name in st.item.variants:
+            return st.item.variants[name], st
+    return None, None
+
+
+def _target_fields(target) -> tuple[dict | None, Ty | None]:
+    """The fields of a resolved variant or struct, and its type."""
+    if target is None:
+        return None, None
+    if target[0] == "variant":
+        enum = target[1]
+        return enum.variants.get(target[2]), Ty("item", enum)
+    if target[0] == "item" and target[1].kind in ("struct", "union"):
+        return target[1].fields, Ty("item", target[1])
+    return None, None
 
 
 def _own_method(it, name: str):
