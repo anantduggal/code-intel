@@ -53,6 +53,7 @@ _REQUIREMENTS = {
 }
 _CHANGELOG = re.compile(r"^(changes|changelog|history|news)(\.\w+)?$|(^|/)(changelog\.d|changes|newsfragments)/", re.IGNORECASE)
 _DOCS = (".md", ".rst", ".txt", ".adoc")
+_ITEM_START = re.compile(r"^\s*([-*+]|\d+[.)]|#+|<!--|-->)\s")
 
 
 @dataclass(frozen=True)
@@ -88,11 +89,22 @@ def requirements(files: list[RuleFile]) -> list[Requirement]:
     """The checkable requirements the rule files state: the first sentence of each kind, in file order."""
     found: dict[str, Requirement] = {}
     for f in files:
-        for n, line in enumerate(f.text.splitlines(), 1):
+        lines = f.text.splitlines()
+        for n, line in enumerate(lines, 1):
             for kind, rx in _REQUIREMENTS.items():
                 if kind not in found and rx.search(line):
-                    found[kind] = Requirement(kind, f.path, n, line.strip(" -*#<>!")[:200])
+                    found[kind] = Requirement(kind, f.path, n, _item(lines, n - 1)[:200])
     return list(found.values())
+
+
+def _item(lines: list[str], i: int) -> str:
+    """The text of the list item or paragraph starting at line *i*, joined over the lines it wraps onto."""
+    parts = [lines[i].strip(" -*#<>!")]
+    for nxt in lines[i + 1 : i + 4]:
+        if not nxt.strip() or _ITEM_START.match(nxt) or parts[-1].endswith((".", "!", "?", ":")):
+            break
+        parts.append(nxt.strip())
+    return " ".join(parts)
 
 
 def check_rule_requirements(ctx: Context) -> list[Finding]:
