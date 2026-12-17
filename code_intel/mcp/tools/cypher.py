@@ -17,6 +17,7 @@ LIMIT is injected when missing and capped at 1000.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_table
@@ -39,69 +40,101 @@ _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 _EXAMPLE = "Example: `MATCH (n:CodeNode) WHERE n.name = 'foo' RETURN n.id, n.name`"
 
+_ERROR_SUGGESTIONS = (
+    "**Suggestions:**\n"
+    "- Check node/edge names: `CodeNode`, `CodeRelation`\n"
+    "- Check property names: id, name, kind, file_path, start_line\n"
+    "- Use the schema resource (`repo://schema`) for full reference\n"
+)
 
-def _code_parts(query: str, backslash_escapes: bool) -> list[str] | None:
-    """The query with string literals, backtick names and comments removed; None if a literal is unterminated."""
+
+def _quote_end(query: str, start: int, backslash_escapes: bool) -> int:
+    """Index of the quote that closes the literal or backtick name opened at ``start``; -1 if it never closes.
+
+    With ``backslash_escapes``, a backslash in a string literal (not in a backtick name) escapes the next character.
+    A doubled quote (``'it''s'``) needs no rule of its own: closing one literal and opening the next blanks the same
+    characters.
+    """
+    quote = query[start]
+    escapes = backslash_escapes and quote != "`"
+    j = start + 1
+    while j < len(query) and query[j] != quote:
+        j += 2 if escapes and query[j] == "\\" else 1
+    return j if j < len(query) else -1
+
+
+def _non_code_end(query: str, start: int, backslash_escapes: bool) -> int | None:
+    """End of the literal, backtick name or comment that opens at ``start``; ``start`` itself if none opens there;
+    None if it never closes. A ``//`` comment ends before its newline."""
+    if query[start] in "'\"`":
+        end = _quote_end(query, start, backslash_escapes)
+        return None if end == -1 else end + 1
+    if query.startswith("//", start):
+        end = query.find("\n", start)
+        return len(query) if end == -1 else end
+    if query.startswith("/*", start):
+        end = query.find("*/", start + 2)
+        return None if end == -1 else end + 2
+    return start
+
+
+def _blank_non_code(query: str, backslash_escapes: bool) -> str | None:
+    """The query with string literals, backtick names and comments blanked to spaces; None if one never closes.
+
+    The result has the query's length, so an offset in it is the same offset in ``query``.
+    """
     out: list[str] = []
-    i, n = 0, len(query)
-    while i < n:
-        c = query[i]
-        if c in "'\"`":
-            j = i + 1
-            while j < n:
-                if backslash_escapes and c != "`" and query[j] == "\\":
-                    j += 2
-                    continue
-                if query[j] == c:
-                    if j + 1 < n and query[j + 1] == c:  # doubled quote
-                        j += 2
-                        continue
-                    break
-                j += 1
-            if j >= n:
-                return None
-            out.append(" ")
-            i = j + 1
-        elif query.startswith("//", i):
-            j = query.find("\n", i)
-            i = n if j == -1 else j
-            out.append(" ")
-        elif query.startswith("/*", i):
-            j = query.find("*/", i + 2)
-            if j == -1:
-                return None
-            out.append(" ")
-            i = j + 2
-        else:
-            out.append(c)
+    i = 0
+    while i < len(query):
+        end = _non_code_end(query, i, backslash_escapes)
+        if end is None:
+            return None
+        if end == i:
+            out.append(query[i])
             i += 1
-    return ["".join(out)]
+        else:
+            out.append(" " * (end - i))
+            i = end
+    return "".join(out)
 
 
-def validate_read_query(query: str) -> str | None:
-    """None if ``query`` is a single read-only query; otherwise the reason it is rejected."""
-    readings = [_code_parts(query, True), _code_parts(query, False)]
-    if any(r is None for r in readings):
-        return "unterminated string, name or comment"
-    for (code,) in readings:  # type: ignore[misc]
-        body = code.strip().rstrip(";").strip()
-        if ";" in body:
-            return "more than one statement"
-        words = [
-            (m.group(0).upper(), code[m.start() - 1] if m.start() else " ")
-            for m in _WORD.finditer(code)
-        ]
-        if not words or words[0][0] not in _READ_START:
-            first = words[0][0] if words else "(nothing)"
-            return f"starts with `{first}`: a query must start with MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN"
-        for word, before in words:
-            # n.set / :Label / $param are names, not clauses
-            if word in _FORBIDDEN and before not in ".:$":
-                return f"contains `{word}`: only reading clauses are allowed"
+def _words(code: str) -> list[tuple[str, str]]:
+    """Each word of ``code``, upper-cased, with the character before it (a space at the start)."""
+    return [(m.group(0).upper(), code[m.start() - 1] if m.start() else " ") for m in _WORD.finditer(code)]
+
+
+def _clause_problem(code: str) -> str | None:
+    """Why ``code`` (one reading of a query, non-code blanked) is not a single read-only query; None if it is."""
+    if ";" in code.strip().rstrip(";").strip():
+        return "more than one statement"
+    words = _words(code)
+    if not words or words[0][0] not in _READ_START:
+        first = words[0][0] if words else "(nothing)"
+        return f"starts with `{first}`: a query must start with MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN"
+    for word, before in words:
+        # n.set / :Label / $param are names, not clauses
+        if word in _FORBIDDEN and before not in ".:$":
+            return f"contains `{word}`: only reading clauses are allowed"
     return None
 
 
-def _reject_write_keywords(query: str) -> str | None:
+def validate_read_query(query: str) -> str | None:
+    """None if ``query`` is a single read-only query; otherwise the reason it is rejected.
+
+    The query is read twice, with and without backslash escapes in string literals, and must pass both readings, so
+    a keyword that either reading puts outside a literal is found.
+    """
+    readings = [_blank_non_code(query, backslash_escapes) for backslash_escapes in (True, False)]
+    codes = [code for code in readings if code is not None]
+    if len(codes) < len(readings):
+        return "unterminated string, name or comment"
+    for code in codes:
+        if problem := _clause_problem(code):
+            return problem
+    return None
+
+
+def _rejection_message(query: str) -> str | None:
     """Markdown rejection message for a query that is not a single read-only query; None when it is allowed."""
     reason = validate_read_query(query)
     if reason is None:
@@ -147,56 +180,31 @@ def format_cypher(
     Returns:
         Structured markdown with query results table and next-step hints.
     """
-    parts: list[str] = []
-
-    if staleness_header:
-        parts.append(staleness_header)
-
-    # Layer 1: Keyword rejection
-    rejection = _reject_write_keywords(query_str)
+    parts = [staleness_header] if staleness_header else []
+    parts.append("# Cypher Query\n")
+    rejection = _rejection_message(query_str)
     if rejection:
-        parts.append("# Cypher Query\n")
         parts.append(rejection)
         return "\n".join(parts)
 
-    # Layer 2: LIMIT injection
     query_str = _inject_limit(query_str)
-
-    # Layer 3: Read-only execution
-    parts.append("# Cypher Query\n")
     parts.append(f"```cypher\n{query_str}\n```\n")
-
     try:
+        # A read-only transaction too: the validator is one layer, not the only one.
         rows = adapter.query_read_only(query_str)
     except Exception as exc:  # noqa: BLE001 - the error goes back to the caller, with suggestions
-        error_msg = str(exc)
-        parts.append(f"**Query error:** {error_msg}\n")
-        parts.append(
-            "**Suggestions:**\n"
-            "- Check node/edge names: `CodeNode`, `CodeRelation`\n"
-            "- Check property names: id, name, kind, file_path, start_line\n"
-            "- Use the schema resource (`repo://schema`) for full reference\n"
-        )
-        if include_hints:
-            parts.append(cypher_hints(0))
-        return "\n".join(parts)
-
-    if not rows:
-        parts.append("No results.\n")
-        if include_hints:
-            parts.append(cypher_hints(0))
-        return "\n".join(parts)
-
-    # Format as markdown table with numbered column headers
-    col_count = len(rows[0])
-    headers = [f"col_{i}" for i in range(col_count)]
-
-    table_rows = [[str(cell) for cell in row] for row in rows]
-    parts.append(format_symbol_table(table_rows, headers))
-    parts.append("")
-
-    # Next-step hints
+        rows = []
+        parts += [f"**Query error:** {exc}\n", _ERROR_SUGGESTIONS]
+    else:
+        parts += _rows_markdown(rows)
     if include_hints:
         parts.append(cypher_hints(len(rows)))
-
     return "\n".join(parts)
+
+
+def _rows_markdown(rows: list[list[Any]]) -> list[str]:
+    """The result rows as a table whose columns are numbered col_0, col_1, ... (Cypher names no columns here)."""
+    if not rows:
+        return ["No results.\n"]
+    headers = [f"col_{i}" for i in range(len(rows[0]))]
+    return [format_symbol_table([[str(cell) for cell in row] for row in rows], headers), ""]
