@@ -40,8 +40,11 @@ if TYPE_CHECKING:
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
 REF_EDGES = (EdgeType.CALLS, EdgeType.IMPORTS, EdgeType.EXTENDS, EdgeType.IMPLEMENTS, EdgeType.USES_TYPE)
-# A hub has at least this many distinct callers AND is in the top decile of fan-in (hub_threshold).
-HUB_MIN_CALLERS = 5
+# A hub is a function whose change reaches more call sites than most in ITS OWN repository (hub_threshold): its
+# fan-in is in the repository's top decile of the functions that have a caller, and more than one. The bar is read
+# from the repository under review, so it moves with it: a small library's hubs have a few callers, a large service's
+# many. No bar is taken from another repository.
+HUB_FLOOR = 2  # callers: a function with one caller is no hub in any repository
 # Names too common to search for as text: a textual match says nothing.
 _COMMON_NAMES = frozenset({"get", "set", "run", "main", "call", "init", "load", "save", "read", "write", "open",
                            "close", "update", "add", "remove", "delete", "create", "parse", "format", "process",
@@ -198,11 +201,11 @@ class Index:
         return [h.node_id for h in self.selected_tests(sid)[:limit]]
 
     def hub_threshold(self) -> int:
+        """The fan-in a hub of this repository has: the top decile of its own fan-in, and at least ``HUB_FLOOR``."""
         fans = sorted(self.fan_in(s) for s in self.symbols if self.fan_in(s) > 0)
         if not fans:
-            return HUB_MIN_CALLERS
-        p90 = fans[min(len(fans) - 1, int(len(fans) * 0.9))]
-        return max(HUB_MIN_CALLERS, p90)
+            return HUB_FLOOR
+        return max(HUB_FLOOR, fans[min(len(fans) - 1, int(len(fans) * 0.9))])
 
     def is_public(self, n: Node) -> bool:
         reason = str((n.metadata or {}).get("alive_reason") or "")
