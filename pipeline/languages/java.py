@@ -210,6 +210,38 @@ class JavaFile:
 _TYPE_REF = re.compile(r"\b[A-Z][\w$]*")
 
 
+_REFERENCE_SITES = frozenset({"ref", "ref_new"})  # `recv::m`, `Type::new` (java_calls)
+
+
+def _tier(how: str, same_file: bool) -> tuple[str, float]:
+    """A resolved call's tier and confidence: by type name, static import or constructor 1.0; a bare call 1.0 in its
+    own file, else (inherited) 0.9; on a typed receiver 0.8."""
+    if how in ("static", "static_import", "constructor", "anonymous_subclass"):
+        return ("same_file", 1.0) if same_file else ("import_resolved", 1.0)
+    if how == "bare":
+        return ("same_file", 1.0) if same_file else ("receiver_method", 0.9)
+    return "receiver_method", 0.8
+
+
+def _link(edges: dict[tuple[str, str], Edge], site, m, how: str, reference: bool) -> None:
+    """One edge per (caller, callee), at its first site: a later site adds to its count and may raise its tier. An
+    edge linked by method references alone says so (`via: method_reference`, so a consumer can leave such edges
+    out); a written call of the same pair makes it a call edge."""
+    tier, conf = _tier(how, m.path == site.path)
+    edge = edges.get((site.caller, m.node_id))
+    if edge is None:
+        edges[(site.caller, m.node_id)] = Edge(
+            source_id=site.caller, target_id=m.node_id, type=EdgeType.CALLS, confidence=conf,
+            metadata={"resolution_tier": tier, "call_line": site.line, "source_line": site.line, "language": "java",
+                      "via": "method_reference" if reference else how, "sites": 1})
+        return
+    edge.metadata["sites"] += 1
+    if not reference and edge.metadata["via"] == "method_reference":
+        edge.metadata["via"] = how
+    if conf > edge.confidence:
+        edge.confidence, edge.metadata["resolution_tier"] = conf, tier
+
+
 class JavaPlugin(BaseLanguagePlugin):
     id = "java"
     display_name = "Java"
@@ -449,34 +481,22 @@ class JavaPlugin(BaseLanguagePlugin):
         on commons-lang 3.20.0 main vs scip-java 0.14.2 (4,687 oracle calls): linking every tied overload gave CALLS
         precision 0.946 / recall 0.990, linking only 2-way ties 0.983 / 0.986, linking none 0.996 / 0.974. A wrong
         caller in ``callers``/``impact`` reads as fact while a missing one is a counted gap, so none are linked.
+
+        A method reference (`this::m`, `Type::m`, `expr::m`, `Type::new`) is a call too (decision 0059): it resolves
+        through its receiver like a call, but its arguments are not written, so an overloaded name stays a tie
+        (``ambiguous_method_reference``). An edge that only method references make carries `via: method_reference`.
         """
         index = self._index
         stats: Counter = Counter()
         edges: dict[tuple[str, str], Edge] = {}
         for site in index.sites:
             targets, how = index.resolve_site(site)
+            reference = site.kind in _REFERENCE_SITES
             if len(targets) != 1:
-                stats["ambiguous_overload" if targets else how] += 1
+                stats[("ambiguous_method_reference" if reference else "ambiguous_overload") if targets else how] += 1
                 continue
-            stats[how] += 1
-            m = targets[0]
-            same = m.path == site.path
-            if how in ("static", "static_import", "constructor", "anonymous_subclass"):
-                tier, conf = ("same_file", 1.0) if same else ("import_resolved", 1.0)
-            elif how == "bare":
-                tier, conf = ("same_file", 1.0) if same else ("receiver_method", 0.9)
-            else:
-                tier, conf = "receiver_method", 0.8
-            key = (site.caller, m.node_id)
-            edge = edges.get(key)
-            if edge is not None:
-                edge.metadata["sites"] += 1
-                if conf > edge.confidence:
-                    edge.confidence, edge.metadata["resolution_tier"] = conf, tier
-                continue
-            edges[key] = Edge(source_id=site.caller, target_id=m.node_id, type=EdgeType.CALLS, confidence=conf,
-                              metadata={"resolution_tier": tier, "call_line": site.line, "source_line": site.line,
-                                        "language": "java", "via": how, "sites": 1})
+            stats["method_reference" if reference else how] += 1
+            _link(edges, site, targets[0], how, reference)
         for edge in edges.values():
             graph.add_edge(edge)
         ctx.log(f"Java calls: {len(index.sites)} sites, {len(edges)} edges; " +

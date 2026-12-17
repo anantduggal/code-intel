@@ -31,6 +31,8 @@
 
 (explicit_constructor_invocation) @site.ctor
 
+(method_reference) @site.ref
+
 (local_variable_declaration) @decl.local
 
 (formal_parameter) @decl.param

@@ -198,6 +198,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
     profile = PROFILES.get(language)
     sep = profile.path_separator if profile is not None else "::"
     call_after = profile.call_after if profile is not None and profile.call_after is not None else _CALL_AFTER
+    call_before = profile.call_before if profile is not None else None
     if profile is not None and profile.rename is not None:
         for d in defs.values():
             d.name = profile.rename(d, defs)
@@ -245,9 +246,7 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
             target_def = defs[occ.symbol]
             if target_def.cls not in callables:
                 continue
-            after = text[end : end + 200]
-            in_call = bool(_MACRO_AFTER.match(after)) if target_def.cls == "macro" else bool(call_after.match(after))
-            if not in_call:
+            if not _is_call(target_def.cls, text, start, end, call_after, call_before):
                 notes["fn_reference_not_call"] += 1
                 continue
             caller = enclosing_symbol(occ.line, occ.col)
@@ -259,6 +258,16 @@ def build_truth(index: ScipIndex, repo: Path, language: str = "rust") -> Truth:
     if not any(d.enclosing for d in defs.values()):
         notes["indexer_emits_no_enclosing_range"] += 1
     return Truth(defs, calls, sites, imports, notes, _rust_implementations(defs, notes))
+
+
+def _is_call(cls: str, text: str, start: int, end: int, after: re.Pattern, before: re.Pattern | None) -> bool:
+    """Whether a reference to a callable at ``text[start:end]`` calls it: a macro by `name!`, anything else by what
+    follows it (`f(`) or, in a language with method references, by what precedes it (Java's `recv::m`)."""
+    if cls == "macro":
+        return bool(_MACRO_AFTER.match(text[end : end + 200]))
+    if after.match(text[end : end + 200]):
+        return True
+    return before is not None and before.search(text[max(0, start - 200) : start]) is not None
 
 
 # -- language profiles --------------------------------------------------------------------------------------------
@@ -276,6 +285,8 @@ class LanguageProfile:
     path_separator: str = "::"  # a name followed by this inside an import is a path segment, not a leaf
     # what follows a function reference in call position; None: Rust's `f(`, `f::<T>(`. Java needs `new Foo<>(..)`.
     call_after: re.Pattern | None = None
+    # what precedes a function reference that calls it too; None: nothing. Java's method reference `recv::m`.
+    call_before: re.Pattern | None = None
 
 
 PROFILES: dict[str, LanguageProfile] = {}

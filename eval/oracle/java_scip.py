@@ -6,10 +6,13 @@ The shared SCIP reader and scorer (``eval/scip_oracle.py``) do the work; this ad
   names     a constructor (``<init>``) is named after its type, as the graph names it
   callers   a call in an instance field's initializer belongs to the field's type (fields are not graph nodes)
   scope     only the documents the index covers count (an index of ``src/main`` does not score the tests)
+  calls     a method reference `recv::m` is a call of m (decision 0059). scip-java records `Type::new` as the type
+            alone, so a constructor reference is outside this oracle
 On top of the shared report, CALLS precision is broken down by how the plug-in resolved each edge (metadata
 ``via``), which says which resolver rule costs precision.
 
     python -m eval.oracle.java_scip --index index.scip --repo ROOT --graph OUT_DIR [--detail out.json]
+                                    [--no-method-references]
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ _LAST_DESCRIPTOR = re.compile(r"(?:`[^`]*`|[^/#.()\[\]`\s]+)(?:\([^)]*\)\.|\.|#|
 _STATIC_FINAL = re.compile(r"\bstatic\b.*\bfinal\b|\bfinal\b.*\bstatic\b")
 _ONLY_ANNOTATIONS = re.compile(r"\s*(?:@[\w.]+(?:\([^()]*\))?\s*)*")
 _JAVA_CALL_AFTER = re.compile(r"\s*(?:<[^;{}()]*>\s*)?\(")
+_JAVA_CALL_BEFORE = re.compile(r"::\s*(?:<[^;{}()]*>\s*)?$")  # `recv::m`, `Type::<T>m`
 
 
 def owner_symbol(symbol: str) -> str:
@@ -88,13 +92,15 @@ class JavaProfile:
             return True
         return bool(re.search(r"\benum\b", head)) and _ONLY_ANNOTATIONS.fullmatch(before) is not None
 
-    def profile(self) -> so.LanguageProfile:
+    def profile(self, method_references: bool = True) -> so.LanguageProfile:
+        """The Java profile. ``method_references=False`` is the truth before decision 0059: only `name(` calls."""
         base = so.PROFILES.get("java")
         # a call may put type arguments before its `(` (`new Box<>(1)`, `new Box<Item>(x)`): without them in
         # call_after those constructor calls are missing from the truth, and the graph's edges to them count as extras
         return so.LanguageProfile(extensions=(".java",), def_filter=self.def_filter, rename=self.rename,
                                   import_line=base.import_line if base else None, path_separator=".",
-                                  call_after=_JAVA_CALL_AFTER)
+                                  call_after=_JAVA_CALL_AFTER,
+                                  call_before=_JAVA_CALL_BEFORE if method_references else None)
 
 
 def attribute_field_calls(truth: so.Truth, keep) -> int:
@@ -159,10 +165,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", required=True, help="repository root the index was built from")
     ap.add_argument("--graph", required=True, help="code-intel graph directory (holds graph.pickle)")
     ap.add_argument("--detail", help="write the missed/extra lists as JSON here")
+    ap.add_argument("--no-method-references", action="store_true",
+                    help="score against the truth before decision 0059: a method reference `recv::m` is not a call")
     args = ap.parse_args(argv)
     repo = Path(args.repo)
     profile = JavaProfile(repo)
-    so.register_profile("java", profile.profile())
+    so.register_profile("java", profile.profile(method_references=not args.no_method_references))
     index = so.load_index(args.index)
     truth = so.build_truth(index, repo, "java")
     moved = attribute_field_calls(truth, profile.def_filter)

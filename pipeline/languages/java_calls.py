@@ -7,8 +7,9 @@ Parse pass (per file, from the same query matches as the symbols; files are not 
             initializer blocks (the type). A call in a lambda or an anonymous/local class belongs to the unit around it.
   locals    per unit, flow-insensitive: parameters, local variables (``var`` takes its initializer's type),
             for-each, catch, try-with-resources and pattern variables; lambda parameters shadow fields
-  sites     method invocations, object creations, this(...)/super(...): each with its receiver as a small
-            expression record (IR) and argument hints for choosing between overloads
+  sites     method invocations, object creations, this(...)/super(...) and method references (`this::m`,
+            `Type::m`, `expr::m`, `Type::new`): each with its receiver as a small expression record (IR) and argument
+            hints for choosing between overloads (a method reference has none: its arguments are not written)
 Resolve pass (``trace_calls``):
   receiver  a local's or parameter's type, a field of the enclosing types (inherited too), a type name (static
             call), a qualified name, a field chain, the return type of a resolved call, a cast, ``new``, this/super
@@ -149,7 +150,7 @@ class CallSite:
     caller: str
     path: str
     line: int
-    kind: str  # call | new | this | super
+    kind: str  # call | new | anon | this | super, or a method reference: ref (`recv::m`) | ref_new (`Type::new`)
     name: str  # method name, or the created type's text
     arity: int
     hints: tuple
@@ -522,6 +523,8 @@ class JavaIndex:
         return _UNKNOWN
 
     def _site(self, kind: str, n, u: _Unit, path: str, src: bytes, anon: tuple[str, ...]) -> CallSite | None:
+        if kind == "ref":
+            return self._reference_site(n, u, path, src, anon)
         if kind == "call":
             name = n.child_by_field_name("name")
             if name is None:
@@ -547,6 +550,19 @@ class JavaIndex:
         arity, hints = self._args(n, u, src)
         return CallSite(u.caller, path, n.start_point[0] + 1, ctor.type, ctor.type, arity, hints, None, u.scope,
                         anon, u.tparams, tuple(u.bounds.items()))
+
+    def _reference_site(self, n, u: _Unit, path: str, src: bytes, anon: tuple[str, ...]) -> CallSite | None:
+        """`recv::m` or `Type::new` (JLS 15.13): a call whose arguments are not written (arity -1), at the line of the
+        method's name, where the indexer puts its reference."""
+        left, last = n.children[0], n.children[-1]
+        bounds = tuple(u.bounds.items())
+        if last.type == "new":
+            return CallSite(u.caller, path, last.start_point[0] + 1, "ref_new", _text(left, src), -1, (), None, u.scope,
+                            anon, u.tparams, bounds)
+        if last.type != "identifier":
+            return None
+        return CallSite(u.caller, path, last.start_point[0] + 1, "ref", _text(last, src), -1, (),
+                        self._ir(left, u, src), u.scope, anon, u.tparams, bounds)
 
     # == resolution ================================================================================================
     def info(self, key: TypeKey | None, near: str = "") -> TypeInfo | None:
@@ -652,18 +668,20 @@ class JavaIndex:
 
     def lookup(self, key: TypeKey, name: str, arity: int, hints: tuple, site: CallSite) -> list[MethodInfo]:
         """Overload resolution over the methods named ``name`` that ``key`` declares or inherits."""
-        cands, seen = [], set()
+        cands = [m for m in self.named(key, name, site) if _arity_ok(m, arity)]
+        return self._pick(cands, hints, site) if cands else []
+
+    def named(self, key: TypeKey, name: str, site: CallSite) -> list[MethodInfo]:
+        """The methods named ``name`` that ``key`` declares or inherits, most derived first: an override hides the
+        declaration it overrides."""
+        out, seen = [], set()
         for k in self._hierarchy(key):
             info = self.info(k, site.path)
-            if info is None:
-                continue
-            for m in info.methods.get(name, ()):
-                if m.params in seen:  # overridden by a more derived declaration
-                    continue
-                seen.add(m.params)
-                if _arity_ok(m, arity):
-                    cands.append(m)
-        return self._pick(cands, hints, site) if cands else []
+            for m in info.methods.get(name, ()) if info is not None else ():
+                if m.params not in seen:
+                    seen.add(m.params)
+                    out.append(m)
+        return out
 
     def field_type(self, key: TypeKey, name: str, site: CallSite) -> TypeKey | None:
         found = self._field_decl(key, name, site)
@@ -1031,20 +1049,43 @@ class JavaIndex:
     def resolve_site(self, site: CallSite) -> tuple[list[MethodInfo], str]:
         if site.kind == "call":
             return self.resolve_call(site.recv, site.name, site.arity, site.hints, site)
-        if site.kind in ("new", "anon"):
-            tk = self.resolve_type(site.name, site.path, site.scope, site.tparams)
-        elif site.kind == "this":
-            tk = site.scope
-        else:  # super(...)
-            sup = self.supertypes(site.scope)
-            tk = sup[0] if sup else None
-        info = self.info(tk, site.path)
+        if site.kind == "ref":
+            return self._resolve_reference(site)
+        return self._resolve_constructor(site)
+
+    def _resolve_constructor(self, site: CallSite) -> tuple[list[MethodInfo], str]:
+        info = self.info(self._created_type(site), site.path)
         if info is None:
             return [], "external"
+        if site.kind == "ref_new":  # `Type::new`: no arguments to choose by, so two constructors stay a tie
+            return (list(info.ctors), "constructor") if info.ctors else ([], "implicit_constructor")
         cands = [m for m in info.ctors if _arity_ok(m, site.arity)]
         if not cands:
             return [], "implicit_constructor"
         return self._pick(cands, site.hints, site), "anonymous_subclass" if site.kind == "anon" else "constructor"
+
+    def _created_type(self, site: CallSite) -> TypeKey | None:
+        """The type whose constructor a site runs: `this(..)` its own, `super(..)` its superclass's, else the named one."""
+        if site.kind == "this":
+            return site.scope
+        if site.kind == "super":
+            sup = self.supertypes(site.scope)
+            return sup[0] if sup else None
+        return self.resolve_type(site.name, site.path, site.scope, site.tparams)
+
+    def _resolve_reference(self, site: CallSite) -> tuple[list[MethodInfo], str]:
+        """`recv::m` (JLS 15.13.1): every method named ``m`` of the receiver's type. With no written arguments to
+        choose by, overloads stay a tie (more than one target). `this::m` and `super::m` resolve as a bare call."""
+        if site.recv == _UNKNOWN:
+            return [], "unknown_receiver"
+        rk, static = self.eval(site.recv, site)
+        if rk is None:
+            return [], "external"
+        found = self.named(rk, site.name, site)
+        if not found:
+            return [], "inherited_external" if self.info(rk) is not None else "external"
+        bare = site.recv is not None and site.recv[0] in ("this", "super")
+        return found, "bare" if bare else "static" if static else "receiver"
 
 
 class _NoInfo:
