@@ -93,6 +93,27 @@ Where the description comes from:
 
 The JSON report lists the claims it read under `description`.
 
+## The repository's own rules
+
+Maintainers write their review policy down: `AGENTS.md`, `CLAUDE.md`, `rule.md` / `rules.md`, `.cursorrules`,
+`.cursor/rules/`, `rules/*.md`, `CONTRIBUTING`, `.github/copilot-instructions.md`, `.github/instructions/` and the
+pull-request template. `code_intel.qa.rules.rule_files` reads them from the **base** side of the change (a change
+cannot rewrite the rules it is judged by), straight from git, so a `.github/` folder that `export-ignore` keeps out
+of a source archive still counts. Each file comes with its sha256, so a reviewer run can record exactly which rules
+it was given.
+
+Most of that text needs a reader. Three requirements are common and can be checked against the diff, and
+`code-intel review --rules` notes the ones a code change does not meet, in one `repo-rule-unmet` note (info) that
+quotes the sentence and file that ask for it:
+
+| Requirement | The rules say, for example | Not met when |
+|---|---|---|
+| tests | "Add tests that fail without the change" | the change edits code and adds or changes no test file |
+| changelog | "Add an entry in CHANGES.rst" | the change edits code and no changelog or news file |
+| versionchanged | "Add `.. versionchanged::` entries" | a public function is added or its parameters change, and no added line says `versionadded` / `versionchanged` |
+
+It is a note on process, not a bug finding, so it is off by default.
+
 ## Review with agents
 
 `code-intel setup --review` installs a review skill and five read-only reviewer agents into the repository's

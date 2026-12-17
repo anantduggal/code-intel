@@ -95,3 +95,24 @@ def test_rule_files_a_source_archive_leaves_out_still_count(git_repo):
         snap = sb.at("HEAD")
         assert ".github/pull_request_template.md" not in snap.files
         assert [f.path for f in rule_files(snap)] == [".github/pull_request_template.md"]
+
+
+def test_review_rules_flag_adds_the_note_and_is_off_by_default(git_repo):
+    import json
+
+    from click.testing import CliRunner
+
+    from code_intel.review.cli import review_command
+
+    repo = _repo(git_repo, {".github/pull_request_template.md": TEMPLATE})
+    repo.write("lib/geometry.py", LIB.replace("w * h", "h * w"))
+    repo.commit("edit")
+    runner = CliRunner()
+
+    def rules(*flags: str) -> list[str]:
+        res = runner.invoke(review_command, ["HEAD~1..HEAD", "--repo", str(repo.path), "--format", "json", "--no-cache", *flags])
+        assert res.exit_code == 0, res.output
+        return [f["rule"] for f in json.loads(res.output)["findings"] if f["rule"] == RULE]
+
+    assert rules() == []
+    assert rules("--rules") == [RULE]
