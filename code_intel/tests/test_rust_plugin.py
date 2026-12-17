@@ -706,6 +706,8 @@ ROOTS = {
 
         pub fn private_mod_pub() {}
 
+        pub fn exercised() {}
+
         #[no_mangle]
         pub extern "C" fn catalog_ffi() {}
 
@@ -716,6 +718,14 @@ ROOTS = {
         impl Local for Hidden {
             fn go(&self) {}
         }
+    """,
+    "crates/catalog/tests/check.rs": """
+        #[path = "../src/internal.rs"]
+        pub mod shared;
+        use shared::exercised;
+
+        #[test]
+        fn check() { exercised(); }
     """,
     "crates/tool/Cargo.toml": """
         [package]
@@ -815,6 +825,17 @@ def test_signature_import_alias_uses_the_impl_module(roots_built) -> None:
     assert _node(graph, f"{internal}:Receipt.print:Method").metadata["alive_reason"].startswith("alive_public_api")
     assert _node(graph, f"{internal}:Voucher.redeem:Method").metadata["alive_reason"].startswith("alive_public_api")
     assert _node(graph, f"{internal}:Hidden.never:Method").metadata["dead_status"] == "dead"
+
+
+def test_an_integration_test_can_import_a_file_already_in_the_library(roots_built) -> None:
+    """A second #[path] binding adds callers without publishing the library's private module."""
+    _repo, _db, graph = roots_built
+    caller = "crates/catalog/tests/check.rs:check:Function"
+    callee = "crates/catalog/src/internal.rs:exercised:Function"
+    assert any(e.type == EdgeType.CALLS and e.source_id == caller and e.target_id == callee for e in graph.iter_edges())
+    usage = _node(graph, callee).metadata
+    assert (usage["dead_status"], usage["dead_detail"]) == ("suspected", "test_only")
+    assert _node(graph, "crates/catalog/src/internal.rs:private_mod_pub:Function").metadata["dead_status"] == "dead"
 
 
 def test_rustc_oracle_scores_a_graph(roots_built, tmp_path: Path) -> None:
