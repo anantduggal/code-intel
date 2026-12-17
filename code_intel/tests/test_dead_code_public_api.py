@@ -149,3 +149,26 @@ def test_packaging_under_examples_makes_no_library(tmp_path: Path) -> None:
     files = {"examples/demo/setup.py": SUB_SETUP, "examples/demo/src/demo/__init__.py": "", "examples/demo/src/demo/core.py": CORE}
     graph = build_python_graph(tmp_path, files)
     assert dead_status(graph, "examples/demo/src/demo/core.py:make_order:Function") == "dead"
+
+
+TRAIN = "def reward(x):\n    return x\n\n\ndef main():\n    return 0\n\n\nif __name__ == '__main__':\n    main()\n"
+
+
+def test_a_module_the_repository_launches_is_a_program_not_api(tmp_path: Path) -> None:
+    # training scripts inside a packaged library, run by the repository's own launchers (a research repository's
+    # run_scripts/*.sh running torchrun on src/pkg/train.py, a Makefile running python -m pkg.evaluate)
+    files = {
+        "src/vision/setup.py": SUB_SETUP,
+        "src/vision/src/vision/__init__.py": "",
+        "src/vision/src/vision/core.py": CORE,
+        "src/vision/src/vision/train.py": TRAIN,
+        "src/vision/src/vision/evaluate.py": TRAIN,
+        "src/vision/run_scripts/train.sh": "cd src/vision\ntorchrun --nproc_per_node=8 \\\n  src/vision/train.py --lr 1e-5\n",
+        "Makefile": "eval:\n\tcd src/vision && python -m vision.evaluate\n",
+        # a one-part path names only a module beside its launcher
+        "scripts/demo.sh": "python core.py\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "src/vision/src/vision/train.py:reward:Function") == "dead"
+    assert dead_status(graph, "src/vision/src/vision/evaluate.py:reward:Function") == "dead"
+    assert dead_status(graph, "src/vision/src/vision/core.py:make_order:Function") == "alive"
