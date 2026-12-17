@@ -863,3 +863,12 @@ def test_a_claim_about_deleted_code_is_placed_by_the_bases_line_numbers(git_repo
     assert "naming `any`" in trail[1]["reason"]
     assert [v["kept"] for v in trail] == [True, True, False, False] and "base side" in trail[0]["reason"]  # names nothing deleted
     assert kept[0].to_dict()["side"] == "LEFT" and "side" not in kept[0].__class__("minor", "p", 1, "w").to_dict()
+
+
+def test_a_word_of_a_deleted_comment_or_docstring_does_not_place_a_claim():
+    from code_intel.review.verify import code_names
+
+    deleted = ["# compat: any() is a built-in function only from 2.5", "try:", "    any = any", 'msg = "column name"']
+    assert code_names(deleted) == {"any", "msg"}  # not "compat", "function", "column": prose names ordinary words
+    doc = ["class Table(dict):", '    """A table: one list per column."""', "    def __init__(self):", "        self.rows = []  # rows"]
+    assert code_names(doc) == {"Table", "dict", "__init__", "rows"}

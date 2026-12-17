@@ -201,9 +201,7 @@ class Verifier:
             return ""
         line = c.line
         blocks = [b for b in _blocks(removed) if min(abs(ln - line) for ln in b) <= NEAR_LINES]
-        words = {
-            w for b in blocks for ln in b for w in _WORD.findall(self.ctx.base.line(c.path, ln)) if len(w) >= 3 and w not in _NOT_NAMES
-        }
+        words = {w for b in blocks for w in code_names([self.ctx.base.line(c.path, ln) for ln in b], python=c.path.endswith(".py"))}
         named = sorted(w for w in words if re.search(rf"(?<![\w$]){re.escape(w)}(?![\w$])", c.text))
         if not named:
             return ""
@@ -286,6 +284,34 @@ class Verifier:
 
     def _words(self, path: str) -> set[str]:
         return {w for snap in (self.ctx.head, self.ctx.base) for w in _WORD.findall("\n".join(snap.lines(path)))}
+
+
+_STRING = re.compile(r"""[rbuf]{0,2}(?:'[^'\\\n]*(?:\\.[^'\\\n]*)*'|"[^"\\\n]*(?:\\.[^"\\\n]*)*")""", re.IGNORECASE)
+
+
+def code_names(lines: list[str], *, python: bool = True) -> set[str]:
+    """The identifiers *lines* use as code: none from a comment, a string or a docstring (prose in a deleted block names
+    ordinary words, and a claim about other code may use them too)."""
+    names: set[str] = set()
+    quote = ""
+    for text in lines:
+        code: list[str] = []
+        while text:
+            if quote:  # inside a triple-quoted string
+                end = text.find(quote)
+                text, quote = ("", quote) if end < 0 else (text[end + 3 :], "")
+                continue
+            starts = [i for i in (text.find('"""'), text.find("'''")) if i >= 0]
+            if not starts:
+                code.append(text)
+                break
+            i = min(starts)
+            code.append(text[:i])
+            quote, text = text[i : i + 3], text[i + 3 :]
+        line = _STRING.sub(" ", " ".join(code))
+        line = line.split("#", 1)[0] if python else line.split("//", 1)[0]
+        names |= {w for w in _WORD.findall(line) if len(w) >= 3 and w not in _NOT_NAMES}
+    return names
 
 
 def _blocks(lines: set[int]) -> list[list[int]]:
