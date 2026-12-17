@@ -555,7 +555,7 @@ class CallTracer:
 
     def _impl_type(self, owner, ast, item) -> Ty:
         """The type an impl is for, with the arguments it writes (``impl Foo<u8>``) read in the impl's generics."""
-        if ast is None or ast[0] != "path" or not ast[2]:
+        if not _is_path(ast) or not ast[2]:
             return Ty("item", owner)
         scope = Scope(item.module, item.generics, None, None, None)
         return Ty("item", owner, args=tuple(self.resolve_ast(a, scope) for a in ast[2]))
@@ -1056,27 +1056,48 @@ class CallTracer:
         return Ty("item", item, args=resolved)
 
     def bound_of(self, bounds: list[str], scope: Scope, depth: int) -> Ty:
+        """The type a generic with these bounds stands for: the type one bound says alone, else a bound over its
+        workspace traits that also carries the last conversion bound's target."""
         traits = []
         conv = None
         for text in bounds:
             ast = parse_type(text)
-            if ast is None or ast[0] != "path":
+            if not _is_path(ast):
                 continue
-            if ast[1][-1] in ("Iterator", "IntoIterator") and "Item" in ast[3]:
-                return _ext("Iter", self.resolve_ast(ast[3]["Item"], scope, depth + 1))
-            if ast[1][-1] == "Deref" and "Target" in ast[3]:
-                t = self.resolve_ast(ast[3]["Target"], scope, depth + 1)
-                if t is not None and t.kind == "item":
-                    return t
-            if ast[1][-1] in ("AsRef", "Borrow", "Into") and ast[2]:
-                conv = (ast[1][-1], self.resolve_ast(ast[2][0], scope, depth + 1))
+            alone = self._bound_alone(ast, scope, depth)
+            if alone is not None:
+                return alone
+            found = self._conversion(ast, scope, depth)
+            if found is not None:
+                conv = found
                 continue
-            t = self.resolve_ast(("path", ast[1], [], {}), Scope(scope.module, {}, None, None, scope.locals), depth + 1)
-            if t is not None and t.kind == "item" and t.item.kind == "trait":
-                traits.append(t.item)
+            trait = _trait_item(self._bound_trait(ast, scope, depth))
+            if trait is not None:
+                traits.append(trait)
         if conv is not None:  # T: AsRef<X>: ``t.as_ref()`` is std and gives X
             return Ty("bound", path=(conv[0],), args=(conv[1],), traits=tuple(traits))
         return Ty("bound", traits=tuple(traits))
+
+    def _bound_alone(self, ast, scope: Scope, depth: int) -> Ty | None:
+        """The type one bound says alone: ``Iterator<Item = X>`` (or IntoIterator) is ``Iter<X>``;
+        ``Deref<Target = X>`` is X when X is a workspace type."""
+        last = ast[1][-1]
+        if last in ("Iterator", "IntoIterator") and "Item" in ast[3]:
+            return _ext("Iter", self.resolve_ast(ast[3]["Item"], scope, depth + 1))
+        if last == "Deref" and "Target" in ast[3]:
+            t = self.resolve_ast(ast[3]["Target"], scope, depth + 1)
+            return t if t is not None and t.kind == "item" else None
+        return None
+
+    def _conversion(self, ast, scope: Scope, depth: int) -> tuple | None:
+        """``AsRef<X>``, ``Borrow<X>`` or ``Into<X>``: (that trait's name, X); else None."""
+        if ast[1][-1] in ("AsRef", "Borrow", "Into") and ast[2]:
+            return ast[1][-1], self.resolve_ast(ast[2][0], scope, depth + 1)
+        return None
+
+    def _bound_trait(self, ast, scope: Scope, depth: int) -> Ty | None:
+        """A bound's path read as a type in the generic's module, without its arguments."""
+        return self.resolve_ast(("path", ast[1], [], {}), Scope(scope.module, {}, None, None, scope.locals), depth + 1)
 
     def assoc_bound(self, traits, name: str, depth: int) -> Ty | None:
         """``T::X`` for a generic ``T: Trait``: the bounds of ``type X: B;`` in the trait (or a supertrait)."""
@@ -1959,15 +1980,20 @@ def _fill_seq(seq: Ty, elem: Ty | None) -> Ty | None:
 def _impl_params(ast, args: tuple) -> dict:
     """An impl's type parameters read against its receiver's type arguments: ``impl<U> Foo<U>`` on ``Foo<X>`` gives
     {U: X}, for each argument that is known."""
-    if ast is None or ast[0] != "path":
+    if not _is_path(ast):
         return {}
     pairs = ((_param_name(a), arg) for a, arg in zip(ast[2], args))
     return {name: arg for name, arg in pairs if name is not None and arg is not None}
 
 
+def _is_path(ast) -> bool:
+    """Whether a parsed type is a path (``("path", segs, args, assoc)``)."""
+    return ast is not None and ast[0] == "path"
+
+
 def _param_name(ast) -> str | None:
     """The name a one-segment path type gives (``U`` in ``Foo<U>``), or None."""
-    return ast[1][0] if ast is not None and ast[0] == "path" and len(ast[1]) == 1 else None
+    return ast[1][0] if _is_path(ast) and len(ast[1]) == 1 else None
 
 
 def _first_arg(args):
