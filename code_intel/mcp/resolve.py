@@ -70,42 +70,59 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if adapter.find_node(q) is not None:
         return Resolution(q)
     groups = _groups(q, symbols)
-
-    if symbols is not None:
-        ids = [i for i in symbols.exact(q) if symbols.entries[i].kind != "File"]
-    elif isinstance(adapter, ServingGraph):
-        ids = adapter.named(q)
-    else:
-        rows = adapter.query(
-            "MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id LIMIT 50", {"q": q}
-        )
-        ids = [r[0] for r in rows]
-
+    ids = _named(q, adapter, symbols)
     if not ids:
-        if len(groups) == 1:
-            return Resolution(groups[0])
-        if groups:
-            return _listed(q, groups, symbols)
-        return Resolution(None, f"No symbol named `{q}`. Use search to find it by words or a pasted line.")
-    also = ""
-    if groups:
-        shared = ", ".join(_ref(symbols, i) for i in groups[:_MAX_CANDIDATES])
-        also = f"`{q}` also names {len(groups)} group(s): {shared}. Pass one's id for it.\n\n"
+        return _group_or_nothing(q, groups, symbols)
+    also = _also_groups(q, groups, symbols)
     if len(ids) == 1:
         return Resolution(ids[0], also)
+    if symbols is not None and _clear_best(q, ids, symbols):
+        return _resolved_with_alternatives(q, ids, symbols, also)
+    return _listed(q, ids + groups, symbols)
+
+
+def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
+    """The ids of the non-File definitions named ``q``: best first from the symbol index when there is one, else sorted
+    by id from the serving graph or the database (at most 50)."""
+    if symbols is not None:
+        return [i for i in symbols.exact(q) if symbols.entries[i].kind != "File"]
+    if isinstance(adapter, ServingGraph):
+        return adapter.named(q)
+    rows = adapter.query("MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id LIMIT 50", {"q": q})
+    return [r[0] for r in rows]
+
+
+def _group_or_nothing(q: str, groups: list[str], symbols: SymbolIndex | None) -> Resolution:
+    """No definition has the name: the one group that does, a list of the groups, or "no symbol"."""
+    if len(groups) == 1:
+        return Resolution(groups[0])
+    if groups:
+        return _listed(q, groups, symbols)
+    return Resolution(None, f"No symbol named `{q}`. Use search to find it by words or a pasted line.")
+
+
+def _also_groups(q: str, groups: list[str], symbols: SymbolIndex | None) -> str:
+    """A line naming, by id, the groups that share the name with a definition; ``""`` when none does."""
+    if not groups:
+        return ""
+    shared = ", ".join(_ref(symbols, i) for i in groups[:_MAX_CANDIDATES])
+    return f"`{q}` also names {len(groups)} group(s): {shared}. Pass one's id for it.\n\n"
+
+
+def _clear_best(q: str, ids: list[str], symbols: SymbolIndex) -> bool:
+    """The first candidate is case-exact, not a test, and ranks strictly above the second."""
 
     def rank(node_id: str) -> tuple:
-        if symbols is None:
-            return (0,)
         e = symbols.entries[node_id]
         return (q not in (e.name, e.key), e.is_test, pin_priority(e.id, e.kind))
 
-    best, runner_up = rank(ids[0]), rank(ids[1])
+    best = rank(ids[0])
+    return best < rank(ids[1]) and best[:2] == (False, False)
+
+
+def _resolved_with_alternatives(q: str, ids: list[str], symbols: SymbolIndex, also: str) -> Resolution:
+    """The first candidate, with a note naming up to ``_MAX_CANDIDATES`` of the others, then ``also``."""
     others = ids[1 : 1 + _MAX_CANDIDATES]
-    if symbols is not None and best < runner_up and best[:2] == (False, False):
-        more = f" (+{len(ids) - 1 - len(others)} more)" if len(ids) - 1 > len(others) else ""
-        note = f"`{q}` resolved to {_ref(symbols, ids[0])}. Also named `{q}`: " + ", ".join(
-            _ref(symbols, i) for i in others
-        ) + more + "\n\n"
-        return Resolution(ids[0], note + also, ids)
-    return _listed(q, ids + groups, symbols)
+    more = f" (+{len(ids) - 1 - len(others)} more)" if len(ids) - 1 > len(others) else ""
+    resolved = f"`{q}` resolved to {_ref(symbols, ids[0])}. Also named `{q}`: "
+    return Resolution(ids[0], resolved + ", ".join(_ref(symbols, i) for i in others) + more + "\n\n" + also, ids)
