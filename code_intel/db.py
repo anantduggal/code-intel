@@ -67,13 +67,17 @@ def max_db_size() -> int:
     return size
 
 
-def _buffer_pool_size(path: str | Path) -> int:
-    """Avoid sizing every reader and private delta copy for the whole host.
+def _buffer_pool_size(path: str | Path, read_only: bool) -> int:
+    """The buffer pool for one open: bounded for a reader of a small graph, Kuzu's native sizing otherwise.
 
-    Small existing databases pay for the default pool on every open, including
-    revision swaps. Leave new bulk loads and large databases on Kuzu's native
-    sizing since the final graph and COPY working set are unknown at open.
+    A reader of an existing graph up to 1 GiB gets four times the file, at least 512 MiB, so a host with a lot of RAM
+    does not size every reader and revision swap for itself. A writer always gets native sizing: it may reload whole
+    tables (a broad delta) or bulk-load the graph again (the fallback), and that COPY working set is unknown at open.
+    Bounded, VS Code's incremental builds and then their fallback failed with "Buffer manager exception: ... buffer
+    pool is full", and so did 1 of 40 click steps. New and large databases get native sizing either way.
     """
+    if not read_only:
+        return 0
     try:
         size = Path(path).stat().st_size
     except OSError:
@@ -86,7 +90,7 @@ def _buffer_pool_size(path: str | Path) -> int:
 def open_database(path: str | Path, read_only: bool = False) -> kuzu.Database:
     """Every Kuzu database in code-intel is opened here, with a bounded address-space reservation."""
     return kuzu.Database(
-        str(path), read_only=read_only, max_db_size=max_db_size(), buffer_pool_size=_buffer_pool_size(path),
+        str(path), read_only=read_only, max_db_size=max_db_size(), buffer_pool_size=_buffer_pool_size(path, read_only),
     )
 
 
