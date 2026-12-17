@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 
 ENDPOINTS, CALLERS, PATH_CALLS, MODULE_CALLS, TARGETS = "endpoints", "callers", "path calls", "module calls", "targets"
@@ -76,21 +77,42 @@ def test_a_path_pairs_each_endpoint_with_its_fe_callers_and_lists_both_kinds_of_
         callers=[("c1", "listInvoices", "fe/invoice.ts", 3, "ep1"), ("c2", "loadInvoices", "fe/page.ts", 9, "ep1")],
         path_calls=[("c1", "listInvoices", "fe/invoice.ts", 3), ("c3", "deleteInvoice", "fe/invoice.ts", 12)],
     )
-    reply = ask(graph, path="/v1/invoices", include_hints=False)
-    assert reply.split("\n")[:2] == ["## API Surface: /v1/invoices", ""]
-    assert section(reply, "Matched endpoints (2)") == []  # the endpoint blocks follow, each after a blank line
+    reply = ask(graph, path="/v1/invoices")
+    assert reply.split("\n")[:3] == ["## API Surface: /v1/invoices", "", "### Matched endpoints (2)"]
     assert "**GET /v1/invoices [be/api.py:10]**\n  - FE: listInvoices [fe/invoice.ts:3]\n  - FE: loadInvoices [fe/page.ts:9]" in reply
     assert "**POST /v1/invoices [be/api.py:20]**\n  - (no FE callers)" in reply
     assert section(reply, "Unmatched FE calls") == ["- deleteInvoice [fe/invoice.ts:12]"]
     assert section(reply, "Uncalled BE endpoints") == ["- POST /v1/invoices [be/api.py:20]"]
+    assert reply.endswith(  # the next steps name both kinds of orphan found
+        "- Unmatched FE calls may indicate missing BE endpoints or URL mismatch\n"
+        "- Uncalled BE endpoints may be dead code -- verify with dead_code tool"
+    )
 
 
-def test_a_trailing_star_is_a_prefix_and_the_scope_filters_only_the_endpoints() -> None:
+def test_the_queries_ask_for_endpoints_api_calls_and_the_edges_between_them() -> None:
+    graph = Graph(endpoints=[("ep1", "GET /v1/x", "be/api.py", 10)])
+    ask(graph, path="/v1/x")
+    assert f"ep.kind = '{NodeKind.ENDPOINT.value}'" in graph.cypher[ENDPOINTS]
+    assert graph.cypher[ENDPOINTS].endswith("LIMIT 50")  # at most 50 endpoints
+    assert f"r.type = '{EdgeType.CALLS_ENDPOINT.value}'" in graph.cypher[CALLERS]
+    assert f"api.kind = '{NodeKind.API_CALL.value}'" in graph.cypher[PATH_CALLS]
+    graph = Graph(module_calls=[("c1", "getX", MODULE_FILE, 4)])
+    ask(graph, module="invoice", scope="be")
+    assert [name for name, _ in graph.asked] == [MODULE_CALLS, TARGETS]
+    assert f"api.kind = '{NodeKind.API_CALL.value}'" in graph.cypher[MODULE_CALLS]
+    assert "repo" not in graph.cypher[MODULE_CALLS]  # the scope filters the endpoints, not the module's calls
+    assert f"r.type = '{EdgeType.CALLS_ENDPOINT.value}'" in graph.cypher[TARGETS]
+
+
+def test_trailing_stars_add_nothing_and_the_scope_filters_only_the_endpoints() -> None:
     graph = Graph()
-    ask(graph, path="/v1/invoice*", scope="be")
+    ask(graph, path="/v1/invoice*", scope="be")  # CONTAINS already matches anywhere in the name
     assert graph.params(ENDPOINTS) == {"path_match": "/v1/invoice", "scope_ep": "be"}
     assert graph.params(PATH_CALLS) == {"api_path_match": "/v1/invoice"}
     assert "repo" not in graph.cypher[PATH_CALLS]  # FE calls are looked for in every repo
+    graph = Graph()
+    ask(graph, path="**")
+    assert graph.params(ENDPOINTS) == {"path_match": "", "scope_ep": "cross"}  # matches every endpoint name
 
 
 @pytest.mark.parametrize("scope", [None, "everything", ""])
@@ -106,6 +128,7 @@ def test_with_nothing_found_both_orphan_sections_say_none_and_the_hints_suggest_
     assert "### Matched endpoints" not in reply
     assert section(reply, "Uncalled BE endpoints") == ["- None"]
     assert reply.endswith("- Use cypher for direct graph queries if you know the endpoint structure")
+    assert ask(Graph(), path="/v1/nothing", include_hints=False).endswith("### Uncalled BE endpoints\n- None")
 
 
 # -- by FE module ---------------------------------------------------------------------------------------------------
@@ -143,6 +166,7 @@ def test_a_path_wins_over_a_module_and_neither_is_an_error() -> None:
     graph = Graph()
     assert ask(graph, path="/v1/x", module="invoice").startswith("## API Surface: /v1/x")
     assert [name for name, _ in graph.asked] == [ENDPOINTS, PATH_CALLS]  # no endpoints: no callers query
+    assert ask(Graph(), path="", module="invoice").startswith("## API Surface: invoice (")  # an empty path is none
     assert ask(Graph(), "stale\n") == "stale\nError: Provide at least one of `path` or `module`."
 
 

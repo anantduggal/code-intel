@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from mcp.server.fastmcp import FastMCP
 
@@ -17,7 +17,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import api_surface_hints
-from code_intel.mcp.scope import ScopeType, build_scope_clause
+from code_intel.mcp.scope import SCOPE_VALUES, ScopeType, build_scope_clause
 
 logger = logging.getLogger(__name__)
 
@@ -26,9 +26,6 @@ _FE_MODULE_PREFIX = "frontend/packages/app/src/api/modules/"
 
 # Cap on results to prevent excessive output
 _MAX_ENDPOINTS = 50
-
-# The tool's free-text scope as ScopeType. Anything else means no filter, which is how build_scope_clause reads it too.
-_SCOPES: dict[str | None, ScopeType] = {"fe": "fe", "be": "be", "cross": "cross"}
 
 
 def _build_path_match_clause(
@@ -41,11 +38,13 @@ def _build_path_match_clause(
     Node names store ``"METHOD /v1/path"`` format, so we use CONTAINS
     on the path portion to match regardless of HTTP method.
 
-    For wildcard paths like ``"/v1/invoice*"``, the ``*`` is stripped and
-    CONTAINS matches the prefix portion.
+    CONTAINS already matches anywhere in the name, so trailing ``*`` add
+    nothing and are dropped: ``"/v1/invoice*"`` asks what ``"/v1/invoice"``
+    asks, and a bare ``"*"`` matches every name. A ``*`` elsewhere in the
+    path is matched literally.
 
     Args:
-        path: URL path, optionally with trailing ``*`` wildcard.
+        path: URL path, optionally with trailing ``*`` (see above).
         node_alias: Cypher node alias (e.g. ``"ep"``).
         param_name: Cypher parameter name for the match value.
 
@@ -94,9 +93,7 @@ def _format_matched_endpoints(
         callers = caller_map.get(ep["id"], [])
         if callers:
             for caller in callers:
-                caller_ref = format_symbol_ref(
-                    caller["name"], caller["file_path"], caller.get("start_line")
-                )
+                caller_ref = format_symbol_ref(caller["name"], caller["file_path"], caller.get("start_line"))
                 parts.append(f"  - FE: {caller_ref}")
         else:
             parts.append("  - (no FE callers)")
@@ -178,9 +175,9 @@ def register_api_surface_tool(
         """
         try:
             if path:
-                surface = _path_surface(adapter, path, _SCOPES.get(scope))
+                surface = _path_surface(adapter, path, _as_scope(scope))
             elif module:
-                surface = _module_surface(adapter, module, _SCOPES.get(scope))
+                surface = _module_surface(adapter, module, _as_scope(scope))
             else:
                 return staleness_header + "Error: Provide at least one of `path` or `module`."
         except _QueryFailed as failed:
@@ -188,16 +185,26 @@ def register_api_surface_tool(
         return _render(surface, staleness_header, include_hints)
 
 
+def _as_scope(value: str | None) -> ScopeType:
+    """The tool's free-text scope as ScopeType, by the test build_scope_clause makes: anything but fe, be or cross is
+    no filter."""
+    return cast("ScopeType", value) if value in SCOPE_VALUES else None
+
+
 class _QueryFailed(Exception):
-    """A query the reply can't do without failed; the message is the reply (it is logged where it is raised)."""
+    """A query the reply can't do without failed. The reply is the staleness header, then this message; the failure is
+    logged where it is raised."""
 
 
 @dataclass
 class _Surface:
     """What one api_surface question found. Endpoints and FE calls are ``{name, file_path, start_line}`` dicts
-    (endpoints also carry ``id``), in the order the queries returned them."""
+    (endpoints also carry ``id``), in the order the queries returned them.
 
-    title: str
+    The steps that fill it in place (``_add_fe_callers``, ``_add_endpoint_targets``) are the queries the reply can go on
+    without. Filling in place keeps what such a query read before it broke partway, as the tool always has."""
+
+    heading: str
     endpoints: list[dict[str, Any]] = field(default_factory=list)  # BE endpoints
     callers: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # endpoint id -> its FE callers
     unmatched_fe: list[dict[str, Any]] = field(default_factory=list)  # FE calls with no endpoint
@@ -205,9 +212,11 @@ class _Surface:
 
 
 def _path_surface(adapter: KuzuAdapter, path: str, scope: ScopeType) -> _Surface:
-    """The BE endpoints whose name contains ``path`` (in ``scope``), the FE calls that reach them, the FE calls whose
-    name matches ``path`` but reach none (in any repo), and the endpoints no FE call reaches."""
-    surface = _Surface(f"## API Surface: {path}")
+    """The BE endpoints whose name contains ``path`` (in ``scope``, at most ``_MAX_ENDPOINTS``), the FE calls that reach
+    them, the FE calls whose name contains ``path`` (in any repo) that reach none of those endpoints, and the endpoints
+    no FE call reaches. A call to an endpoint outside the scope or past the cap counts as unmatched; so does every call
+    when the callers query fails."""
+    surface = _Surface(heading=f"## API Surface: {path}")
     surface.endpoints = _endpoints_matching(adapter, path, scope)
     ids = [ep["id"] for ep in surface.endpoints]
     callers = _add_fe_callers(adapter, ids, surface.callers) if ids else set()
@@ -217,7 +226,8 @@ def _path_surface(adapter: KuzuAdapter, path: str, scope: ScopeType) -> _Surface
 
 
 def _endpoints_matching(adapter: KuzuAdapter, path: str, scope: ScopeType) -> list[dict[str, Any]]:
-    """At most ``_MAX_ENDPOINTS`` Endpoint nodes; a failed query fails the reply."""
+    """At most ``_MAX_ENDPOINTS`` Endpoint nodes. A failed query raises ``_QueryFailed`` (an error reply); a row of the
+    wrong width raises out of the tool, as it always has."""
     match_clause, match_params = _build_path_match_clause(path, "ep", "path_match")
     scope_clause, scope_params = build_scope_clause("ep", scope, param_name="scope_ep")
     cypher = (
@@ -233,9 +243,7 @@ def _endpoints_matching(adapter: KuzuAdapter, path: str, scope: ScopeType) -> li
     return [{"id": ep_id, "name": name, "file_path": fp, "start_line": line} for ep_id, name, fp, line in rows]
 
 
-def _add_fe_callers(
-    adapter: KuzuAdapter, endpoint_ids: list[str], callers: dict[str, list[dict[str, Any]]]
-) -> set[str]:
+def _add_fe_callers(adapter: KuzuAdapter, endpoint_ids: list[str], callers: dict[str, list[dict[str, Any]]]) -> set[str]:
     """Add each endpoint's FE callers (CALLS_ENDPOINT) to ``callers``, and return the ids of those calls. If the query
     fails partway, the callers added so far stay, and no call counts as reaching an endpoint."""
     cypher = (
@@ -277,7 +285,7 @@ def _module_surface(adapter: KuzuAdapter, module: str, scope: ScopeType) -> _Sur
     """The APICall nodes in the FE module's file, the endpoints (in ``scope``) they reach, and the calls that reach
     none. A module question has no "uncalled endpoints": it starts from the calls."""
     module_path = _resolve_module_path(module)
-    surface = _Surface(f"## API Surface: {module} ({module_path})")
+    surface = _Surface(heading=f"## API Surface: {module} ({module_path})")
     ids, calls = _module_calls(adapter, module, module_path)
     reached = _add_endpoint_targets(adapter, module, ids, calls, scope, surface) if ids else set()
     surface.unmatched_fe = [call for api_id, call in calls.items() if api_id not in reached]
@@ -285,7 +293,8 @@ def _module_surface(adapter: KuzuAdapter, module: str, scope: ScopeType) -> _Sur
 
 
 def _module_calls(adapter: KuzuAdapter, module: str, module_path: str) -> tuple[list[str], dict[str, dict[str, Any]]]:
-    """The module's APICall ids as returned (repeats kept), and each id's call; a failed query fails the reply."""
+    """The module's APICall ids as returned (repeats kept), and each id's call. A failed query raises ``_QueryFailed``
+    (an error reply); a row of the wrong width raises out of the tool, as it always has."""
     cypher = (
         f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
         "AND api.file_path = $module_path "
@@ -339,10 +348,10 @@ def _add_endpoint_targets(
 
 
 def _render(surface: _Surface, staleness_header: str, include_hints: bool) -> str:
-    """The reply: the title, the matched endpoints with their FE callers (when there are any), both orphan sections,
-    then the next steps."""
+    """The reply: the staleness header (when there is one), the heading, the matched endpoints with their FE callers
+    (when there are any), both orphan sections, then the next steps (unless ``include_hints`` is off)."""
     parts = [staleness_header] if staleness_header else []
-    parts.append(surface.title)
+    parts.append(surface.heading)
     if matched := _format_matched_endpoints(surface.endpoints, surface.callers):
         parts += ["", matched]
     parts += ["", _format_orphan_section(surface.unmatched_fe, surface.uncalled_be)]
