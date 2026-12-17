@@ -1611,20 +1611,109 @@ def _parse_call_node(
     )
 
 
-def _except_binding(node: Any, name: bytes) -> tuple[str, str] | None:
-    """``except E as name:`` around ``node`` (same function): name is an E inside that block."""
-    cur = node.parent
+_NO_TYPE = ("", "")  # a guard that decides the receiver has no known type here
+
+
+def _guard_binding(node: Any, expr: bytes) -> tuple[str, str] | None:
+    """The class ``expr`` (a name or ``a.b`` text) has at ``node``, from the innermost guard around it in the same
+    function: ``except E as name``, or an ``isinstance(expr, C)`` that must hold for ``node`` to run (an if/elif
+    body, the true side of ``a if g else b``, the right side of ``g and b``). None when nothing guards it."""
+    child, cur = node, node.parent
     while cur is not None and cur.type not in _SCOPE_NODES:
-        if cur.type == "except_clause":
-            pattern = next((c for c in cur.named_children if c.type == "as_pattern"), None)
-            alias = pattern.child_by_field_name("alias") if pattern is not None else None
-            if pattern is not None and alias is not None and alias.named_children and alias.named_children[0].text == name:
-                value = pattern.named_children[0]
-                if value.type in ("identifier", "attribute"):
-                    return ("annotation", value.text.decode("utf-8", errors="replace"))
-                return None
-        cur = cur.parent
+        rule = _GUARDS.get(cur.type)
+        found = rule(cur, child, expr) if rule is not None else None
+        if found is not None:
+            return None if found == _NO_TYPE else found
+        child, cur = cur, cur.parent
     return None
+
+
+def _except_guard(clause: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
+    """``except E as name:``: name is an E inside the block (a non-class E: no type)."""
+    pattern = next((c for c in clause.named_children if c.type == "as_pattern"), None)
+    alias = pattern.child_by_field_name("alias") if pattern is not None else None
+    if pattern is None or alias is None or not alias.named_children or alias.named_children[0].text != expr:
+        return None
+    value = pattern.named_children[0]
+    return ("annotation", value.text.decode("utf-8", errors="replace")) if value.type in ("identifier", "attribute") else _NO_TYPE
+
+
+def _branch_guard(stmt: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
+    """``if``/``elif isinstance(expr, C):``: expr is a C in the body, unless the body rebinds it."""
+    body = stmt.child_by_field_name("consequence")
+    if body is None or not _same_node(child, body):
+        return None
+    cls = _isinstance_class(stmt.child_by_field_name("condition"), expr)
+    if cls is None:
+        return None
+    return _NO_TYPE if _rebinds(body, expr) else ("annotation", cls)
+
+
+def _ternary_guard(cond: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
+    """``a if isinstance(expr, C) else b``: expr is a C in ``a``."""
+    parts = cond.named_children
+    if len(parts) != 3 or not _same_node(child, parts[0]):
+        return None
+    cls = _isinstance_class(parts[1], expr)
+    return ("annotation", cls) if cls is not None else None
+
+
+def _and_guard(op: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
+    """``isinstance(expr, C) and b``: expr is a C in ``b``."""
+    right, operator = op.child_by_field_name("right"), op.child_by_field_name("operator")
+    if right is None or operator is None or operator.text != b"and" or not _same_node(child, right):
+        return None
+    cls = _isinstance_class(op.child_by_field_name("left"), expr)
+    return ("annotation", cls) if cls is not None else None
+
+
+_GUARDS = {
+    "except_clause": _except_guard,
+    "if_statement": _branch_guard,
+    "elif_clause": _branch_guard,
+    "conditional_expression": _ternary_guard,
+    "boolean_operator": _and_guard,
+}
+
+
+def _same_node(a: Any, b: Any) -> bool:
+    return (a.start_byte, a.end_byte, a.type) == (b.start_byte, b.end_byte, b.type)
+
+
+def _unparenthesized(node: Any | None) -> Any | None:
+    while node is not None and node.type == "parenthesized_expression" and node.named_children:
+        node = node.named_children[0]
+    return node
+
+
+def _isinstance_class(cond: Any | None, expr: bytes) -> str | None:
+    """C when ``cond`` is ``isinstance(<expr>, C)`` with one class C (a name or ``mod.C``); else None."""
+    cond = _unparenthesized(cond)
+    if cond is None or cond.type != "call":
+        return None
+    func, args = cond.child_by_field_name("function"), cond.child_by_field_name("arguments")
+    if func is None or args is None or func.text != b"isinstance" or len(args.named_children) != 2:
+        return None
+    subject, cls = args.named_children
+    if subject.text != expr or cls.type not in ("identifier", "attribute"):
+        return None
+    return cls.text.decode("utf-8", errors="replace")
+
+
+def _rebinds(block: Any, expr: bytes) -> bool:
+    """Whether ``block`` (not its nested scopes) assigns ``expr``: ``=``, ``+=``, ``for expr in``, ``:=``, ``as``."""
+    stack = list(block.children)
+    while stack:
+        node = stack.pop()
+        if node.type in _SCOPE_NODES:
+            continue
+        target = (node.child_by_field_name("left") if node.type in ("assignment", "augmented_assignment", "for_statement")
+                  else node.child_by_field_name("name") if node.type == "named_expression"
+                  else node.child_by_field_name("alias") if node.type == "as_pattern" else None)
+        if target is not None and expr in (target.text, *(c.text for c in target.named_children)):
+            return True
+        stack.extend(node.children)
+    return False
 
 
 def _parse_callee(
@@ -1652,90 +1741,119 @@ def _parse_callee(
         )
 
     if func_node.type == "attribute":
-        obj = func_node.child_by_field_name("object")
-        attr = func_node.child_by_field_name("attribute")
-        if not obj or not attr:
-            return None
+        return _parse_attribute_callee(func_node, call_line, arg_count, source_node_id, file_path, enclosing_class_id)
+    return None
 
-        method_name = attr.text.decode("utf-8", errors="replace")
 
-        # Chained call: ``super().m()``, ``T(...).m()``, ``f(...).m()``, ``a.f(...).m()``. The inner call is
-        # found separately by recursion; the outer one is typed by what the inner returns.
-        if obj.type == "call":
-            inner = obj.child_by_field_name("function")
-            if inner is not None and inner.type == "identifier" and inner.text == b"super":
-                return RawCall(
-                    caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
-                    call_line=call_line, call_type="super_method", arg_count=arg_count, receiver="super",
-                    attr_chain=None, enclosing_class_id=enclosing_class_id,
-                )
-            return _typed_receiver_call(
-                obj, "<call>", method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id,
-            )
+def _parse_attribute_callee(
+    func_node: Any,
+    call_line: int,
+    arg_count: int,
+    source_node_id: str,
+    file_path: str,
+    enclosing_class_id: str | None,
+) -> RawCall | None:
+    """Build a RawCall for ``<obj>.m(...)``: super, a call's result, self, a guard-narrowed receiver, self.x, a
+    name, or a chain."""
+    obj = func_node.child_by_field_name("object")
+    attr = func_node.child_by_field_name("attribute")
+    if not obj or not attr:
+        return None
+    method_name = attr.text.decode("utf-8", errors="replace")
 
-        # self.method()
-        if obj.type == "identifier" and obj.text.decode("utf-8", errors="replace") == "self":
+    # Chained call: ``super().m()``, ``T(...).m()``, ``f(...).m()``, ``a.f(...).m()``. The inner call is
+    # found separately by recursion; the outer one is typed by what the inner returns.
+    if obj.type == "call":
+        inner = obj.child_by_field_name("function")
+        if inner is not None and inner.type == "identifier" and inner.text == b"super":
             return RawCall(
-                caller_node_id=source_node_id,
-                caller_file=file_path,
-                call_name=method_name,
-                call_line=call_line,
-                call_type="self_method",
-                arg_count=arg_count,
-                receiver="self",
-                attr_chain=None,
-                enclosing_class_id=enclosing_class_id,
+                caller_node_id=source_node_id, caller_file=file_path, call_name=method_name,
+                call_line=call_line, call_type="super_method", arg_count=arg_count, receiver="super",
+                attr_chain=None, enclosing_class_id=enclosing_class_id,
             )
-
-        # self.client.method()
-        if obj.type == "attribute":
-            inner_obj = obj.child_by_field_name("object")
-            inner_attr = obj.child_by_field_name("attribute")
-            if inner_obj and inner_obj.type == "identifier" and inner_obj.text.decode("utf-8", errors="replace") == "self" and inner_attr:
-                attr_name = inner_attr.text.decode("utf-8", errors="replace")
-                return RawCall(
-                    caller_node_id=source_node_id,
-                    caller_file=file_path,
-                    call_name=method_name,
-                    call_line=call_line,
-                    call_type="self_attr_method",
-                    arg_count=arg_count,
-                    receiver="self",
-                    attr_chain=[attr_name, method_name],
-                    enclosing_class_id=enclosing_class_id,
-                )
-
-        # obj.method() -- generic attribute call
-        if obj.type == "identifier":
-            receiver_name = obj.text.decode("utf-8", errors="replace")
-            return RawCall(
-                caller_node_id=source_node_id,
-                caller_file=file_path,
-                call_name=method_name,
-                call_line=call_line,
-                call_type="attribute",
-                arg_count=arg_count,
-                receiver=receiver_name,
-                attr_chain=None,
-                enclosing_class_id=enclosing_class_id,
-                receiver_hint=_except_binding(func_node, obj.text),
-            )
-
-        # ``a.b.m()``, ``a[k].m()``, ``self.a.b.m()``: typed step by step at resolution
         return _typed_receiver_call(
-            obj, "<expr>", method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id,
+            obj, "<call>", method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id,
         )
 
-    return None
+    # self.method()
+    if obj.type == "identifier" and obj.text.decode("utf-8", errors="replace") == "self":
+        return RawCall(
+            caller_node_id=source_node_id,
+            caller_file=file_path,
+            call_name=method_name,
+            call_line=call_line,
+            call_type="self_method",
+            arg_count=arg_count,
+            receiver="self",
+            attr_chain=None,
+            enclosing_class_id=enclosing_class_id,
+        )
+
+    # ``x.m()`` / ``self.x.m()`` under ``except E as x`` or ``if isinstance(x, C)``: x is that class here
+    narrowed = _narrowed_call(func_node, obj, method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id)
+    if narrowed is not None:
+        return narrowed
+
+    # self.client.method()
+    if obj.type == "attribute":
+        inner_obj = obj.child_by_field_name("object")
+        inner_attr = obj.child_by_field_name("attribute")
+        if inner_obj and inner_obj.type == "identifier" and inner_obj.text.decode("utf-8", errors="replace") == "self" and inner_attr:
+            attr_name = inner_attr.text.decode("utf-8", errors="replace")
+            return RawCall(
+                caller_node_id=source_node_id,
+                caller_file=file_path,
+                call_name=method_name,
+                call_line=call_line,
+                call_type="self_attr_method",
+                arg_count=arg_count,
+                receiver="self",
+                attr_chain=[attr_name, method_name],
+                enclosing_class_id=enclosing_class_id,
+            )
+
+    # obj.method() -- generic attribute call
+    if obj.type == "identifier":
+        receiver_name = obj.text.decode("utf-8", errors="replace")
+        return RawCall(
+            caller_node_id=source_node_id,
+            caller_file=file_path,
+            call_name=method_name,
+            call_line=call_line,
+            call_type="attribute",
+            arg_count=arg_count,
+            receiver=receiver_name,
+            attr_chain=None,
+            enclosing_class_id=enclosing_class_id,
+        )
+
+    # ``a.b.m()``, ``a[k].m()``, ``self.a.b.m()``: typed step by step at resolution
+    return _typed_receiver_call(
+        obj, "<expr>", method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id,
+    )
+
+
+def _narrowed_call(
+    func_node: Any, obj: Any, method_name: str, call_line: int, arg_count: int,
+    source_node_id: str, file_path: str, enclosing_class_id: str | None,
+) -> RawCall | None:
+    """``x.m()`` / ``a.b.m()`` where a guard around the call names the receiver's class (``_guard_binding``)."""
+    hint = _guard_binding(func_node, obj.text) if obj.type in ("identifier", "attribute") else None
+    if hint is None:
+        return None
+    receiver = obj.text.decode("utf-8", errors="replace") if obj.type == "identifier" else "<expr>"
+    return _typed_receiver_call(
+        obj, receiver, method_name, call_line, arg_count, source_node_id, file_path, enclosing_class_id, hint,
+    )
 
 
 def _typed_receiver_call(
     obj: Any, receiver: str, method_name: str, call_line: int, arg_count: int,
-    source_node_id: str, file_path: str, enclosing_class_id: str | None,
+    source_node_id: str, file_path: str, enclosing_class_id: str | None, hint: tuple[str, str] | None = None,
 ) -> RawCall | None:
-    """``<obj>.m()`` where ``obj`` is a call or a chain (``receiver`` ``<call>`` / ``<expr>``), typed at resolution
-    from its ``_receiver_expr_hint``; None when it has none (it is never matched by name)."""
-    hint = _receiver_expr_hint(obj)
+    """``<obj>.m()`` typed at resolution from ``hint`` (a guard's class), else from ``obj``'s ``_receiver_expr_hint``
+    (``receiver`` ``<call>`` / ``<expr>`` for a call or a chain); None when there is none (never matched by name)."""
+    hint = hint or _receiver_expr_hint(obj)
     if hint is None:
         return None
     return RawCall(
