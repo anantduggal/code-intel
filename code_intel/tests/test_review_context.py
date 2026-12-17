@@ -99,3 +99,37 @@ def test_a_generator_adds_flags_and_folds_into_a_flag_by_id_without_repeating_it
     monkeypatch.setattr(review_context, "default_generators", lambda: [new])
     assert "f" * 12 in {f["id"] for f in review_context.build(report)["flags"]}  # no generators named: the defaults run
     assert "f" * 12 not in {f["id"] for f in review_context.build(report, generators=())["flags"]}
+
+
+def test_a_generators_items_come_before_callers_and_a_text_item_names_no_site(git_repo):
+    import re
+
+    def sites(text):  # the sites a tool relay keeps from a reply: (path:line) or (path:first-last)
+        return {f"{m[0]}:{m[1]}" + (f"-{m[2]}" if m[2] else "") for m in re.findall(r"\(([^()\s]+):(\d+)(?:-(\d+))?\)", text)}
+
+    report = _report(git_repo)
+    base = next(f for f in review_context.build(report, generators=())["flags"] if f["rule"] == "contract-change")
+    caller = {"kind": "caller", "path": "shop/web.py", "line": 9, "end_line": 11, "symbol": "", "in_pr": False, "why": "w", "code": "c"}
+    sibling = caller | {"kind": "sibling", "path": "shop/tax.py", "line": 3, "end_line": 8, "why": "a sibling that keeps the practice"}
+    history = caller | {
+        "kind": "history",
+        "path": "shop/cart.py",
+        "line": None,
+        "end_line": None,
+        "why": "the commits",
+        "code": "2026-01-02 a fix",
+    }
+
+    def gen(_report):
+        return [base | {"proof": [], "context": [caller, sibling, history]}]
+
+    flag = next(f for f in review_context.build(report, generators=(gen,))["flags"] if f["id"] == base["id"])
+    kinds = [c["kind"] for c in flag["context"]]
+    assert kinds.index("sibling") < kinds.index("caller") and kinds.index("history") < kinds.index("caller")
+    assert kinds[: len(base["context"])] == [c["kind"] for c in base["context"]]  # its own sites and definition first
+    md = review_context.markdown(review_context.build(report, generators=(gen,)))
+    assert "history (shop/cart.py), the commits:" in md and "sibling (shop/tax.py:3-8)," in md
+    without = review_context.markdown(
+        review_context.build(report, generators=(lambda r: [base | {"proof": [], "context": [caller, sibling]}],))
+    )
+    assert "shop/tax.py:3-8" in sites(md) and sites(md) == sites(without)  # the history item adds no site

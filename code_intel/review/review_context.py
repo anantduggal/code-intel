@@ -55,6 +55,7 @@ KINDS = {
     "test-regression": "tests",
 }
 _SEVERITY = {"error": 0, "warning": 1, "info": 2}
+_CONTEXT_ORDER = {"site": 0, "definition": 1, "caller": 3}  # a generator's own kinds (sibling, history, ...) are 2
 
 #: a plug-in that adds flags: a security check's source → sink paths, the review skills' matches. Each flag is a dict in
 #: the schema's flag shape; one whose id is already a flag adds its proof and context to it.
@@ -181,7 +182,9 @@ def _item(kind: str, snap: Any, path: str, start: int, end: int, symbol: str, in
 
 def _merged(flags: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The checks' flags, then each generator's: one with a flag's id adds the proof and context that flag lacks (a
-    generator that wraps a finding sends the finding's own proof too, so it can stand alone)."""
+    generator that wraps a finding sends the finding's own proof too, so it can stand alone). A flag's context then
+    reads its sites, its definition, what the generators added, and its callers last, so a page holds the added items
+    before more callers."""
     by_id = {f["id"]: f for f in flags}
     for g in extra:
         f = by_id.get(g.get("id"))
@@ -190,6 +193,7 @@ def _merged(flags: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[di
             continue
         _extend(f["proof"], g.get("proof", []), lambda p: (p["path"], p["line"], p["note"]))
         _extend(f["context"], g.get("context", []), lambda c: (c["kind"], c["path"], c["line"]))
+        f["context"].sort(key=lambda c: _CONTEXT_ORDER.get(c["kind"], 2))  # stable: each kind keeps its order
     return list(by_id.values())
 
 
@@ -285,8 +289,9 @@ def markdown(ctx: dict[str, Any]) -> str:
         for p in f["proof"]:
             where = "in the PR" if p["in_pr"] else "OUTSIDE the PR"
             lines.append(f"- proof, {where}: ({p['path']}:{p['line']}) {p['note']}" + (f": `{p['snippet']}`" if p["snippet"] else ""))
-        for i in f["context"]:
-            lines += [f"{i['kind']} ({i['path']}:{i['line']}-{i['end_line']}), {i['why']}:", "```", i["code"], "```"]
+        for i in f["context"]:  # an item that is not code (history, co-change) has no line, so it names no site
+            place = f"{i['path']}:{i['line']}-{i['end_line']}" if i.get("line") else i["path"]
+            lines += [f"{i['kind']} ({place}), {i['why']}:", "```", i["code"], "```"]
         if f["more"]["remaining"]:
             lines.append(f"({f['more']['remaining']} more context items: review_context(flag={f['id']}, page=2))")
     return "\n".join(lines)
