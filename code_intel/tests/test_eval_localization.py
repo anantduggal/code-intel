@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -21,8 +22,11 @@ _HARNESS = {p.stem for p in _EVAL_DIR.glob("*.py")}  # its scripts import each o
 
 def _load(name: str):
     """A harness script as a module, leaving sys.path and sys.modules as they were: the harness's flat module names
-    (pipeline.py) would otherwise replace the repo's packages (pipeline/) for every test after this one."""
-    path, before = list(sys.path), {k: sys.modules[k] for k in _HARNESS if k in sys.modules}
+    (pipeline.py) would otherwise replace the repo's packages (pipeline/) for every test after this one.
+
+    Modules of those names are set aside while it loads, so the script imports its own siblings: another harness's
+    ``run`` (eval/agent_ab, imported by its tests on the same worker) is not this one's."""
+    path, before = list(sys.path), {k: sys.modules.pop(k) for k in _HARNESS if k in sys.modules}
     sys.path.insert(0, str(_EVAL_DIR))
     try:
         spec = importlib.util.spec_from_file_location(name, _EVAL_DIR / f"{name}.py")
@@ -315,6 +319,19 @@ _PROMPT = (
     f"change?\n\nIssue:\n\n{_SHOP_ISSUE}\n\nRank up to 10 candidates, the most likely first.\n\n"
     'When you are done, end your reply with exactly one fenced JSON block: {"answer": [...]}'
 )
+
+
+def test_a_harness_script_imports_its_own_siblings_over_a_namesake_another_test_imported():
+    saved, decoy = sys.modules.get("run"), types.ModuleType("run")  # as eval/agent_ab's run.py, imported by its tests
+    sys.modules["run"] = decoy
+    try:
+        pipeline = _load("pipeline")  # pipeline.py: from run import TOP_K, ...
+        assert pipeline.TOP_K == _load("run").TOP_K
+        assert sys.modules["run"] is decoy  # left as it was
+    finally:
+        sys.modules.pop("run", None)
+        if saved is not None:
+            sys.modules["run"] = saved
 
 
 def test_loading_the_harness_leaves_the_repos_pipeline_package_importable():
