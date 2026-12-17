@@ -108,7 +108,7 @@ python -m eval.rustc_dead_code plant --repo <repo> --dest <copy>     # then coll
   same 7111 edges.
 - Cost on ripgrep: the calls phase median goes from 0.42 s to 0.46 s over 5 paired runs, and the roots pass takes
   0.015 s.
-- Python graphs are unchanged: `python -m code_intel.graph_diff <main> <lane> --attrs` is IDENTICAL on click 8.1.7
+- Python graphs are unchanged: `python -m code_intel.graph_diff <main> <branch> --attrs` is IDENTICAL on click 8.1.7
   and on code-intel.
 - Tests: `code_intel/tests/test_rust_plugin.py::test_rust_dead_code_roots`,
   `::test_rustc_oracle_scores_a_graph`, `::test_dead_code_keeps_rust_types_macros_and_orphans_out`.

@@ -61,7 +61,7 @@ against the dead-code bars of [0007](0007-dead-code-bars-and-the-deletion-oracle
     record's commit, which has L3 calls but no flag.
   - After the change, the same command prints `rust: 0 of N dead (skipped N)` on all three.
 - With the flag, no Rust symbol is reported dead on the three repos. Python graphs are unchanged:
-  `python -m code_intel.graph_diff <main> <lane> --attrs` is IDENTICAL on click 8.1.7 and on code-intel.
+  `python -m code_intel.graph_diff <main> <branch> --attrs` is IDENTICAL on click 8.1.7 and on code-intel.
 - `code_intel/tests/test_rust_plugin.py::test_dead_code_skips_rust_until_its_roots_are_modelled`.
 
 ## Consequences

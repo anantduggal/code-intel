@@ -1,7 +1,7 @@
 # 0033. The review names no benchmark, and reads its bars from the repository under review
 
-**Status:** Accepted (lane/feat-review-rule1). Applies to `code_intel/review/**`, `code_intel/skills/review/**` and the
-review prompts.
+**Status:** Accepted (`16a153e`, `e240f50`, `ad0e967`, `88020f0`). Applies to `code_intel/review/**`,
+`code_intel/skills/review/**` and the review prompts.
 
 ## Context
 

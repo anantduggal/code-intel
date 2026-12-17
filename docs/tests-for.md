@@ -131,8 +131,7 @@ review graph for all 365 measured functions. Through the in-memory view a call t
 
 ## Not yet
 
-- JS/TS test files are kept by the build only once the TypeScript lane keeps them, so there are no JS/TS
-  numbers yet.
+- The build does not keep JS/TS test files yet, so there are no JS/TS numbers yet.
 - Go and Rust are covered by unit tests on a built repository. They have not been measured against coverage on a
   public repository yet.
 - Coverage data, when a repository has it, would give an exact answer for the code it covers. tests_for does not
