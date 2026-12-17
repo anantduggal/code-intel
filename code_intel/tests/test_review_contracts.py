@@ -134,3 +134,73 @@ def test_a_change_that_calls_nothing_new_gets_no_contract_section(git_repo):
     # find_user's call line is untouched; plain's line changed but plain promises nothing notable
     assert _lines(report, "handler") == []
     assert "callees it newly relies on" not in pack_context(report, report.context)
+
+
+USERS_HEAD = """from shop.db import find_user, plain
+
+GUEST = object()
+
+
+def greet(session, uid):
+    user = find_user(session, uid)
+    return "hello " + user.name
+
+
+def email_of(session, uid):
+    return find_user(session, uid).email
+
+
+def guarded(session, uid):
+    user = find_user(session, uid)
+    if user is None:
+        return ""
+    return user.name
+
+
+def defaulted(session, uid):
+    user = find_user(session, uid) or GUEST
+    return user.name
+
+
+def counted(n):
+    total = plain(n)
+    return total.real
+"""
+
+
+def test_a_result_that_may_be_none_used_unchecked_is_a_finding(git_repo):
+    repo = git_repo("none")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/db.py", DB)
+    repo.write("shop/users.py", "")
+    repo.commit("base")
+    repo.write("shop/users.py", USERS_HEAD)
+    repo.commit("greetings")
+    findings = [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.rule == "unchecked-none"]
+    by_symbol = {f.symbol.split(":")[1]: f for f in findings}
+    # greet reads user.name on the line after the call; email_of uses the call's result directly
+    assert set(by_symbol) == {"greet", "email_of"}
+    assert by_symbol["greet"].line == 8 and "`user` is used unchecked at line 8" in by_symbol["greet"].title
+    assert by_symbol["email_of"].line == 12
+    # the evidence points at the callee's own `return None`
+    assert by_symbol["greet"].evidence[0].path == "shop/db.py" and by_symbol["greet"].evidence[0].line == 8
+    # silent: a None check first (guarded), a default (defaulted), a callee that never returns None (counted)
+
+
+def test_an_unchecked_use_on_a_line_the_change_did_not_add_is_not_this_changes_finding(git_repo):
+    repo = git_repo("old-use")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/db.py", DB)
+    repo.write(
+        "shop/users.py",
+        "from shop.db import find_user\n\n\ndef greet(session, uid):\n    user = find_user(session, uid)\n    return user.name\n",
+    )
+    repo.commit("base")
+    repo.write(
+        "shop/users.py",
+        "from shop.db import find_user\n\n\ndef greet(session, uid):\n    user = find_user(session, uid)\n    return user.name\n\n\nVERSION = 2\n",
+    )
+    repo.commit("a constant")
+    assert [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.rule == "unchecked-none"] == []

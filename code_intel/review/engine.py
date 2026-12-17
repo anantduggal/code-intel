@@ -22,6 +22,7 @@ from code_intel.review.checks import (
 )
 from code_intel.review.config_keys import check_config_keys
 from code_intel.review.contract_changes import check_contracts
+from code_intel.review.contracts import check_unchecked_none
 from code_intel.review.coverage import coverage, empty_range
 from code_intel.review.drift import check_design_drift
 from code_intel.review.exception_flow import check_exception_flow
@@ -47,6 +48,7 @@ DEFAULT_CHECKS = (
     check_field_contracts,
     check_exception_flow,
     check_design_drift,  # design notes: the practice a changed function's siblings share
+    check_unchecked_none,
     *HISTORY_CHECKS,
     check_config_keys,  # Also reads config files and documentation in the head tree.
 )
