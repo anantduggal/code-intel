@@ -189,6 +189,12 @@ def module_assignments(root: Any) -> Iterator[tuple[str, Any, Any]]:
             yield txt(left), right, stmt
 
 
+def innermost(defs: list[Definition], at: Any) -> Definition | None:
+    """The innermost of *defs* whose node holds the node *at*."""
+    around = [d for d in defs if d.node.start_byte <= at.start_byte and at.end_byte <= d.node.end_byte]
+    return min(around, key=lambda d: d.node.end_byte - d.node.start_byte, default=None)
+
+
 def walk(node: Any, types: frozenset[str] | set[str]) -> Iterator[Any]:
     """Every descendant of one of *types* (pre-order, iterative)."""
     stack = [node]
