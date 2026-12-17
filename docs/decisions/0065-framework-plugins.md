@@ -74,7 +74,7 @@ Measured on the branch that introduced this record.
   route handlers or request hooks. Measured with the code just before (`f9f7803`) and with `e5710c8`:
   `code-intel build --repo <flask clone> --db <out>/graph.db`, then
   `code-intel dead examples --possibly --json --db <out>/graph.db --repo <flask clone>`.
-- **No change on repos without web frameworks:** `python -m code_intel.graph_diff MAIN LANE --attrs` on click 8.1.8
+- **No change on repos without web frameworks:** `python -m code_intel.graph_diff MAIN BRANCH --attrs` on click 8.1.8
   and rich 13.9.4 shows no difference.
 - **Base classes by simple name:** a repository's own `BaseCommand` and its subclasses (click has both) would be
   taken for Django management commands whenever the repository also uses Django.

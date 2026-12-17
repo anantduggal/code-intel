@@ -127,6 +127,34 @@ def test_a_misspelt_key_in_a_config_example_is_reported() -> None:
     assert _config_problems(page) == ["[dead_code]: unknown key 'alive_decorator' (ignored)"]
 
 
+# Internal working names that mean nothing to a reader: `ci-<name>`, "devbox", "lane". Each has slipped into a merged
+# page or decision record before.
+INTERNAL_NAME = re.compile(r"\bci-[a-z]+(?:-[a-z]+)*\b|\bdevbox\b|\blanes?\b", re.IGNORECASE)
+
+
+@pytest.mark.parametrize("page", [*_hand_written(), ROOT / "CHANGELOG.md"], ids=lambda p: str(p.relative_to(ROOT)))
+def test_no_page_uses_an_internal_working_name(page: Path) -> None:
+    lines = page.read_text(encoding="utf-8").splitlines()
+    hits = [f"{n}: {line.strip()}" for n, line in enumerate(lines, 1) if INTERNAL_NAME.search(line)]
+    assert not hits, f"{page.relative_to(ROOT)} uses internal working names a reader cannot look up:\n" + "\n".join(hits)
+
+
+@pytest.mark.parametrize(
+    ("line", "internal"),
+    [
+        ("Measured by ci-example-team: two more edges", True),
+        ("medians of 50 (`bench/x.py` in the lane)", True),
+        ("rerun on the devbox", True),
+        ("Maven Central, which the lanes do not have", True),
+        ("CI runs `ruff check`", False),
+        ("see .github/workflows/ci.yml", False),
+        ("a specific call site", False),
+    ],
+)
+def test_internal_names_are_told_from_ordinary_words(line: str, internal: bool) -> None:
+    assert bool(INTERNAL_NAME.search(line)) is internal
+
+
 @pytest.mark.parametrize("page", _hand_written(), ids=lambda p: str(p.relative_to(ROOT)))
 def test_every_relative_link_resolves(page: Path) -> None:
     text = re.sub(r"```.*?```", "", page.read_text(encoding="utf-8"), flags=re.DOTALL)

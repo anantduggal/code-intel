@@ -167,7 +167,7 @@ def render_benchmarks(results: list[dict], meta: dict) -> str:
         "Every number below comes from a script in `eval/`, run by `eval/doc_numbers.py`; the command is beside it."),
         "",
         "```bash",
-        "uv run --extra dev python eval/doc_numbers.py --subject click=<click@8.1.8> --subject rich=<rich@v13.9.4> --self . --work /tmp/ci-numbers --write",
+        "uv run --extra dev python eval/doc_numbers.py --subject click=<click@8.1.8> --subject rich=<rich@v13.9.4> --self . --work <scratch dir> --write",
         "```",
         "",
         ("Indexing speed on larger repositories (Django, CPython, VS Code and more), base against a change, is measured by a "
