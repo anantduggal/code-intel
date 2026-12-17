@@ -15,8 +15,8 @@ from typing import Any
 from code_intel.db import KuzuAdapter
 from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.tools.detect_changes import (
-    _GRAPH_EXTENSIONS,
     _get_changed_files,
+    _is_graph_file,
     _map_files_to_nodes,
 )
 from code_intel.mcp.tools.diff_impact import (
@@ -67,7 +67,7 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
 def _changed_graph_files(repo_path: str, ref: str | None) -> tuple[list[str], int]:
     """The diff's files the graph can hold, sorted, and how many other files it changed. Raises BadRef."""
     files = _get_changed_files(repo_path, ref)
-    graph_files = sorted(f for f in files if f.endswith(tuple(_GRAPH_EXTENSIONS)))
+    graph_files = sorted(f for f in files if _is_graph_file(f))
     return graph_files, len(files) - len(graph_files)
 
 
