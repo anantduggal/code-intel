@@ -80,6 +80,7 @@ nav:
       - CLI: reference/cli.md
       - MCP tools: reference/mcp-tools.md
       - Languages: reference/languages.md
+      - C and C++: c-cpp.md
       - Java: java.md
       - Rust: rust.md
       - TypeScript and JavaScript: typescript.md
