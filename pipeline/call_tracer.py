@@ -1221,6 +1221,7 @@ class _ClassResolver:
         self._attr_nesting = 0  # attr_type calls in progress (see _ATTR_NESTING)
         self._type_cache: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
+        self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
 
     def _note(self, path: str) -> None:
@@ -1289,16 +1290,65 @@ class _ClassResolver:
         origin = self._imported_from(file_path, name)
         return self._type_alias(origin[1], origin[0], depth + 1) if origin is not None else None
 
+    def _source(self, file_path: str) -> bytes:
+        """``file_path``'s source, read where the build reads it: what a module declares is taken from the module
+        itself, so an incremental build sees what a full build does. Unreadable -> empty."""
+        try:
+            return (self.repo_path / file_path).read_bytes() if self.repo_path is not None else b""
+        except OSError:  # the module's facts stay unknown, as an unresolved import's do
+            logger.debug("declared facts: cannot read %s", file_path, exc_info=True)
+            return b""
+
     def _file_aliases(self, file_path: str) -> dict[str, str]:
         if file_path not in self._alias_cache:
-            try:
-                source = (self.repo_path / file_path).read_bytes() if self.repo_path is not None else b""
-            except OSError:  # an alias in an unreadable module stays unknown, as an unresolved import does
-                logger.debug("type aliases: cannot read %s", file_path, exc_info=True)
-                source = b""
+            source = self._source(file_path)
             tree = cached_parse(Parser(PY_LANGUAGE), source) if b"Union" in source or b"|" in source else None
             self._alias_cache[file_path] = module_type_aliases(tree.root_node) if tree is not None else {}
         return self._alias_cache[file_path]
+
+    def _module_hints(self, file_path: str) -> dict[str, tuple[str, str]]:
+        """The receiver hints of ``file_path``'s module scope (``x: T = ...``, ``x = T()``), as its own calls use
+        them."""
+        if file_path not in self._hints_cache:
+            tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
+            self._hints_cache[file_path] = {} if tree.root_node.has_error else _collect_receiver_hints(tree.root_node)
+        return self._hints_cache[file_path]
+
+    def imported_value(self, file_path: str, receiver: str) -> tuple[str, bool] | None:
+        """The class of the module-level value ``receiver`` names in ``file_path`` (``x`` of ``from m import x``,
+        followed through re-exports, or ``m.x``), as m's own scope types it, and whether it is declared
+        (``x: T = ...``: a subclass may run instead). Unknown -> None."""
+        origin = self._value_origin(file_path, receiver)
+        for _ in range(4):
+            if origin is None:
+                return None
+            module, name = origin
+            hint = self._module_hints(module).get(name)
+            if hint is not None:
+                cls = self.from_hint(hint, module, scope=self._module_hints(module))
+                return (cls, hint[0] == "annotation") if cls is not None else None
+            origin = self._name_origin(module, name)
+        return None
+
+    def _name_origin(self, file_path: str, name: str) -> tuple[str, str] | None:
+        """(module file, name there) of ``name`` bound in ``file_path`` by ``from m import name``. An import of a name
+        with a node of its own (a constant) points at that node rather than at m's file."""
+        target = self.imports.get((file_path, name))
+        if target is None or target.endswith(f":{NodeKind.FILE}"):
+            return self._imported_from(file_path, name)
+        module, qualified, _ = target.rsplit(":", 2)
+        return (module, qualified) if "." not in qualified else None
+
+    def _value_origin(self, file_path: str, receiver: str) -> tuple[str, str] | None:
+        """(module file, name there) of ``x`` imported by ``from m import x``, or of ``m.x`` for an imported module
+        m."""
+        head, _, attr = receiver.partition(".")
+        if not attr:
+            return self._name_origin(file_path, head) if head.isidentifier() else None
+        module_id = self.imports.get((file_path, head))
+        if "." in attr or module_id is None or not module_id.endswith(f":{NodeKind.FILE}"):
+            return None
+        return module_id.rsplit(":", 2)[0], attr
 
     def _imported_from(self, file_path: str, name: str) -> tuple[str, str] | None:
         """(module file, name there) of ``from m import x`` binding ``name`` in ``file_path``, else None."""
@@ -2464,26 +2514,29 @@ def _resolve_tier3(
                     metadata=meta,
                 )
 
-    # x.method() where the local x has a known type (annotation, constructor, factory)
-    if call.call_type == "attribute" and call.receiver_hint is not None:
-        class_id = classes.from_hint(
-            call.receiver_hint, call.caller_file, ctx_class=call.enclosing_class_id, scope=call.scope_hints,
-        )
-        if class_id is not None:
-            method_id = classes.lookup(class_id, call.call_name)
-            if method_id is not None:
-                meta = _build_edge_metadata(call, "receiver_method")
-                if call.receiver_hint[0] == "annotation":  # declared (x: T, except T as x): may be a subclass
-                    meta["dispatch_from"] = class_id
-                return Edge(
-                    source_id=call.caller_node_id,
-                    target_id=method_id,
-                    type=EdgeType.CALLS,
-                    confidence=0.8,
-                    metadata=meta,
-                )
+    # x.method() where x has a known type: from the caller's scope, or from the module an imported x comes from
+    typed = _receiver_type(call, classes) if call.call_type == "attribute" else None
+    method_id = classes.lookup(typed[0], call.call_name) if typed is not None else None
+    if typed is None or method_id is None:
+        return None
+    meta = _build_edge_metadata(call, "receiver_method")
+    if typed[1]:  # declared (x: T, except T as x): may be a subclass
+        meta["dispatch_from"] = typed[0]
+    return Edge(source_id=call.caller_node_id, target_id=method_id, type=EdgeType.CALLS, confidence=0.8, metadata=meta)
 
-    return None
+
+def _receiver_type(call: RawCall, classes: _ClassResolver) -> tuple[str, bool] | None:
+    """The class of ``x`` in ``x.m()``, and whether it is declared (``x: T``, ``except T as x``: a subclass may run
+    instead). A hint of the caller's scope types x; else an imported x the caller does not bind itself
+    (``from m import x``, ``m.x``) has the type m's module scope gives it."""
+    hint = call.receiver_hint
+    cls = classes.from_hint(hint, call.caller_file, call.enclosing_class_id, call.scope_hints) if hint else None
+    if cls is not None and hint is not None:
+        return cls, hint[0] == "annotation"
+    receiver = call.receiver or ""
+    if receiver.partition(".")[0] in call.local_names:
+        return None
+    return classes.imported_value(call.caller_file, receiver)
 
 
 def _resolve_self_attr_type(
