@@ -118,11 +118,8 @@ def review(
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
         t = time.perf_counter()
-        bsnap = sb.at(base_sha)
-        timings["base_graph_s"] = round(time.perf_counter() - t, 3)
-        t = time.perf_counter()
-        hsnap = sb.at(head_sha)
-        timings["head_graph_s"] = round(time.perf_counter() - t, 3)
+        bsnap, hsnap, built = sb.pair(base_sha, head_sha)
+        timings |= built | {"graphs_s": round(time.perf_counter() - t, 3)}  # graphs_s: both sides, built at once
         review_snapshots(bsnap, hsnap, diff, checks=checks, report=report, timings=timings)
         report.stats["elapsed_s"] = round(time.perf_counter() - t0, 3)
     return report
