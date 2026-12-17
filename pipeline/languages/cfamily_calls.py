@@ -10,9 +10,10 @@ and every header it includes, directly or through other headers (the include edg
             the file sees (one macro in two `#if` branches) give no edge.
 Else the linker's choice among other files' non-`static` functions:
   unique    the only one of that name;
-  sibling   when several files define it, the one in the calling file's directory. Otherwise none: two programs of
-            one repository (a server and its command-line client) may each define the name, and a guess would link
-            the wrong one.
+  declared  of several, the one whose file includes a header that declares the name and that the caller includes
+            too: a file implements the prototypes it includes;
+  sibling   else the one in the calling file's directory. Otherwise none: two programs of one repository (a server
+            and its command-line client) may each define the name, and a guess would link the wrong one.
 A macro is a node named `NAME!`, and `M(x)` is a call of it. Its expansion runs in the calling function, so the calls
 its body makes are calls of that function too, resolved from the calling file, as the preprocessor pastes them there
 (`luaC_barrierback(L, p, v)` calls `luaC_barrierback_`, through `luaC_objbarrierback`; `sdsfree(s)` calls
@@ -31,13 +32,19 @@ from pathlib import PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
-from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile
+from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
 
 _HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".h++", ".inl"})
 # each rule as the graph's shared resolution tiers name it (pipeline/invariants.py), and how sure a link by it is: the
 # one definition a linker would reach is certain; one picked from several by folder is not
-_TIER = {"file": "same_file", "included": "import_resolved", "unique": "import_resolved", "sibling": "global_fuzzy"}
-_CONFIDENCE = {"file": 1.0, "included": 1.0, "unique": 1.0, "sibling": 0.8}
+_TIER = {
+    "file": "same_file",
+    "included": "import_resolved",
+    "unique": "import_resolved",
+    "declared": "import_resolved",
+    "sibling": "global_fuzzy",
+}
+_CONFIDENCE = {"file": 1.0, "included": 1.0, "unique": 1.0, "declared": 0.9, "sibling": 0.8}
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 # a macro body's text: strings, characters and comments are blanked first; a call there is `name(` not written after
 # `.`, `->` or `##` (a member through a pointer; a pasted name: `luaV_##op(`)
@@ -79,7 +86,7 @@ class _Includes:
 class _Functions:
     """The repository's functions and macros of one language, by name, and which of them a file can call."""
 
-    def __init__(self, graph, language: str) -> None:
+    def __init__(self, graph, files: list[ParsedFile], language: str) -> None:
         self.by_name: dict[str, list[Node]] = defaultdict(list)
         self.by_start: dict[tuple[str, int], str] = {}
         for n in graph.iter_nodes():
@@ -90,6 +97,7 @@ class _Functions:
             if n.kind == NodeKind.FUNCTION:
                 self.by_start[(n.file_path, n.start_line or 0)] = n.id
         self.includes = _Includes(graph)
+        self.declared = _prototypes(files)
         self._expansions: dict[tuple[str, str], list[tuple[Node, str]]] = {}
 
     @staticmethod
@@ -139,7 +147,7 @@ class _Functions:
         seen = self._seen(candidates, path)
         if seen:
             return self._one_seen(seen, path)
-        return self._from_another_file(path, [n for n in candidates if self._linkable(n)])
+        return self._from_another_file(name, path, [n for n in candidates if self._linkable(n)])
 
     def _seen(self, candidates: list[Node], path: str) -> list[Node]:
         """The definitions under one name that a file sees; only the macros, if it sees one: the name is replaced
@@ -156,29 +164,60 @@ class _Functions:
             return own[0], "file"
         return (found[0], "included") if len(found) == 1 else (None, "twins")
 
-    @staticmethod
-    def _from_another_file(path: str, offered: list[Node]) -> tuple[Node, str] | tuple[None, str]:
-        """Of the functions other files offer under one name: the only one, else the only one beside the caller."""
+    def _from_another_file(self, name: str, path: str, offered: list[Node]) -> tuple[Node, str] | tuple[None, str]:
+        """Of the functions other files offer under one name: the only one, else the only one implementing a prototype
+        the caller sees, else the only one beside the caller."""
         if len(offered) == 1:
             return offered[0], "unique"
+        implementing = self._implementing(name, path, offered)
+        if len(implementing) == 1:
+            return implementing[0], "declared"
         folder = PurePosixPath(path).parent
         near = [n for n in offered if PurePosixPath(n.file_path).parent == folder]
         if len(near) == 1:
             return near[0], "sibling"
         return None, "ambiguous" if offered else "static_elsewhere"
 
+    def _implementing(self, name: str, path: str, offered: list[Node]) -> list[Node]:
+        """The definitions whose file includes a header that declares the name and that the caller includes too: a
+        file implements the prototypes it includes (redis's server `debug.c` includes server.h, which declares
+        `_serverAssert`; the command-line tools' `redisassert.c` defines it including no header of the repository)."""
+        headers = self.declared.get(name, set()) & self.includes.closure(path)
+        return [n for n in offered if headers & self.includes.closure(n.file_path)] if headers else []
 
-def _function_bodies(root):
-    """Each function definition in a file, with its body: at file scope, or inside `#if` or `extern "C"` blocks."""
+
+def _outermost(root, kinds: frozenset[str]):
+    """Each node of one of ``kinds`` that no other holds, in source order: at file scope, in `#if` or `extern "C"`
+    blocks, or in a struct."""
     stack = [root]
     while stack:
         node = stack.pop()
-        if node.type == "function_definition":
-            body = node.child_by_field_name("body")
-            if body is not None:
-                yield node, body
+        if node.type in kinds:
+            yield node
             continue
         stack.extend(reversed(node.named_children))
+
+
+def _function_bodies(root):
+    """Each function definition in a file, with its body."""
+    for node in _outermost(root, frozenset({"function_definition"})):
+        body = node.child_by_field_name("body")
+        if body is not None:
+            yield node, body
+
+
+def _prototypes(files: list[ParsedFile]) -> dict[str, set[str]]:
+    """The headers declaring each function name, by a prototype outside any function body (`int f(void);`)."""
+    declared: dict[str, set[str]] = defaultdict(set)
+    for f in files:
+        if PurePosixPath(f.path).suffix not in _HEADER_SUFFIXES:
+            continue
+        for node in _outermost(f.tree.root_node, frozenset({"declaration", "function_definition"})):
+            for d in node.children_by_field_name("declarator") if node.type == "declaration" else ():
+                core, nearest = _core(d)
+                if core is not None and nearest is not None and nearest.type == "function_declarator":
+                    declared[f.source[core.start_byte : core.end_byte].decode("utf-8", "replace")].add(f.path)
+    return declared
 
 
 def _named_calls(body):
@@ -196,9 +235,9 @@ def _named_calls(body):
 class _Linker:
     """Adds one language's CALLS edges, one per (caller, callee, line), and counts what each rule linked or left out."""
 
-    def __init__(self, graph, language: str) -> None:
+    def __init__(self, graph, files: list[ParsedFile], language: str) -> None:
         self.graph, self.language = graph, language
-        self.functions = _Functions(graph, language)
+        self.functions = _Functions(graph, files, language)
         self.stats: Counter = Counter()
         self._seen: set[tuple[str, str, int]] = set()
 
@@ -224,7 +263,7 @@ class _Linker:
 
 def trace_calls(graph, files: list[ParsedFile], language: str) -> dict[str, int]:
     """Add a CALLS edge for each call that resolves; return how many calls each rule linked or left out."""
-    linker = _Linker(graph, language)
+    linker = _Linker(graph, files, language)
     for f in files:
         for definition, body in _function_bodies(f.tree.root_node):
             caller = linker.functions.by_start.get((f.path, definition.start_point[0] + 1))
