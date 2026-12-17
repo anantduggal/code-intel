@@ -1447,6 +1447,7 @@ class _ClassResolver:
     def _module_hints(self, file_path: str) -> dict[str, tuple[str, str]]:
         """The receiver hints of ``file_path``'s module scope (``x: T = ...``, ``x = T()``), as its own calls use
         them."""
+        self._note(file_path)
         if file_path not in self._hints_cache:
             tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
             self._hints_cache[file_path] = {} if tree.root_node.has_error else _collect_receiver_hints(tree.root_node)
