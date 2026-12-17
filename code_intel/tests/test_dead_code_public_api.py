@@ -76,12 +76,10 @@ def test_library_public_api_is_alive_and_private_names_are_not(tmp_path: Path) -
             "tests/helpers.py": "def build_fixture():\n    return 1\n",
         },
     )
-    for nid in ("src/shop/core.py:Context:Class", "src/shop/core.py:Context.scope:Method",
-                "src/shop/core.py:make_order:Function"):
+    for nid in ("src/shop/core.py:Context:Class", "src/shop/core.py:Context.scope:Method", "src/shop/core.py:make_order:Function"):
         assert dead_status(graph, nid) == "alive", nid
         assert "public API" in _alive_reason(graph, nid)
-    for nid in ("src/shop/core.py:_make_draft:Function", "src/shop/core.py:_Frame.push:Method",
-                "src/shop/_impl.py:hidden_engine:Function"):
+    for nid in ("src/shop/core.py:_make_draft:Function", "src/shop/core.py:_Frame.push:Method", "src/shop/_impl.py:hidden_engine:Function"):
         assert dead_status(graph, nid) == "dead", nid
     # tests/ is never public API (its symbols are kept alive by the test classifier instead)
     assert "public API" not in _alive_reason(graph, "tests/helpers.py:build_fixture:Function")
@@ -117,3 +115,37 @@ def test_library_reexport_from_a_private_module_is_public_api(tmp_path: Path) ->
     )
     assert dead_status(graph, "shop/_extension.py:load_extension:Function") == "alive"
     assert dead_status(graph, "shop/_extension.py:_private_hook:Function") == "dead"
+
+
+SUB_SETUP = "from setuptools import find_packages, setup\n\nsetup(name='vision', package_dir={'': 'src'}, packages=find_packages('src'))\n"
+
+
+def test_a_subproject_with_its_own_packaging_is_a_library(tmp_path: Path) -> None:
+    # a research repository: an application at the root, with a packaged library under src/vision
+    files = {
+        "train.py": "def stale_entry():\n    return 1\n",
+        "src/vision/setup.py": SUB_SETUP,
+        "src/vision/src/vision/__init__.py": "",
+        "src/vision/src/vision/core.py": CORE,
+    }
+    graph = build_python_graph(tmp_path, files)
+    node = "src/vision/src/vision/core.py:make_order:Function"
+    assert dead_status(graph, node) == "alive"
+    assert _alive_reason(graph, node) == "alive_public_api: public API of a library, in vision.core"
+    assert dead_status(graph, "src/vision/src/vision/core.py:_make_draft:Function") == "dead"
+    assert dead_status(graph, "train.py:stale_entry:Function") == "dead"  # the root is no library
+
+
+def test_a_subproject_that_declares_scripts_is_an_application(tmp_path: Path) -> None:
+    setup_py = SUB_SETUP.replace(
+        "find_packages('src'))", "find_packages('src'), entry_points={'console_scripts': ['v = vision.cli:main']})"
+    )
+    files = {"src/vision/setup.py": setup_py, "src/vision/src/vision/__init__.py": "", "src/vision/src/vision/core.py": CORE}
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "src/vision/src/vision/core.py:make_order:Function") == "dead"
+
+
+def test_packaging_under_examples_makes_no_library(tmp_path: Path) -> None:
+    files = {"examples/demo/setup.py": SUB_SETUP, "examples/demo/src/demo/__init__.py": "", "examples/demo/src/demo/core.py": CORE}
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "examples/demo/src/demo/core.py:make_order:Function") == "dead"
