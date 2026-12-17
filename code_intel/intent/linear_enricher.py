@@ -14,6 +14,9 @@ import json
 import logging
 import re
 import subprocess
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -163,10 +166,7 @@ def _extract_issue_content(issue: dict[str, Any]) -> str:
             if body.strip():
                 parts.append(body)
 
-    content = "\n\n".join(parts)
-    if len(content) > _MAX_CONTENT_CHARS:
-        content = content[:_MAX_CONTENT_CHARS]
-    return content
+    return "\n\n".join(parts)[:_MAX_CONTENT_CHARS]
 
 
 # ---------------------------------------------------------------------------
@@ -193,29 +193,18 @@ def _try_attachments_lookup(
     return None
 
 
-def _try_pr_body_scan(pr_body: str, pr_comments: list[str]) -> str | None:
+def _try_pr_body_scan(pr_body: str, pr_comments: Sequence[str]) -> str | None:
     """Tier 1b: Scan PR body + comments for Linear issue URLs or identifiers.
 
-    Returns the first Linear issue identifier found, or None.
+    Returns the first Linear issue identifier found, or None. A Linear URL in any text wins over a bare identifier
+    (e.g. ENG-123) in an earlier one, because a bare match may name no issue at all (UTF-8 fits the pattern too).
     """
-    texts = [pr_body, *pr_comments]
-
-    for text in texts:
-        if not text:
-            continue
-        # Check for Linear URLs first (most reliable)
-        url_match = _LINEAR_URL_RE.search(text)
-        if url_match:
-            return url_match.group(1)
-
-    # Fallback: check for standalone issue IDs (e.g. ENG-123)
-    for text in texts:
-        if not text:
-            continue
-        id_match = _LINEAR_ID_RE.search(text)
-        if id_match:
-            return id_match.group(1)
-
+    texts = [text for text in (pr_body, *pr_comments) if text]
+    for pattern in (_LINEAR_URL_RE, _LINEAR_ID_RE):
+        for text in texts:
+            match = pattern.search(text)
+            if match:
+                return match.group(1)
     return None
 
 
@@ -270,14 +259,49 @@ def _semantic_search_linear(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _PullRequest:
+    """The parts of one merged PR that can link it to a Linear issue."""
+
+    number: int
+    title: str
+    body: str
+    branch: str
+    comments: tuple[str, ...]
+    merge_sha: str
+
+
+def _read_pull_request(number: int, details: dict[str, Any], fallback_sha: str) -> _PullRequest:
+    """Read ``gh pr view`` JSON leniently: a missing or null field reads as empty.
+
+    ``fallback_sha`` (a commit the PR mapping gave this PR) stands in when the PR has no merge commit, so a record
+    still points at code.
+    """
+    comments = details.get("comments", [])
+    merge_commit = details.get("mergeCommit", {})
+    merge_sha = merge_commit.get("oid", "") if isinstance(merge_commit, dict) else ""
+    return _PullRequest(
+        number=number,
+        title=str(details.get("title", "")),
+        body=str(details.get("body", "") or ""),
+        branch=str(details.get("headRefName", "")),
+        comments=_comment_bodies(comments),
+        merge_sha=merge_sha or fallback_sha,
+    )
+
+
+def _comment_bodies(comments: object) -> tuple[str, ...]:
+    """The non-empty comment bodies in ``gh pr view --json comments`` output."""
+    if not isinstance(comments, list):
+        return ()
+    bodies = (comment.get("body", "") for comment in comments if isinstance(comment, dict))
+    return tuple(str(body) for body in bodies if body)
+
+
 def _find_linear_issue_for_pr(
     client: httpx.Client,
     repo_url: str,
-    pr_number: int,
-    pr_body: str,
-    pr_comments: list[str],
-    branch_name: str,
-    pr_title: str,
+    pr: _PullRequest,
 ) -> tuple[dict[str, Any] | None, str]:
     """Run the 3-tier linking pipeline for a single PR.
 
@@ -286,34 +310,56 @@ def _find_linear_issue_for_pr(
         "high", "medium", or "none".
     """
     # Tier 1a: Attachments reverse lookup
-    issue = _try_attachments_lookup(client, repo_url, pr_number)
+    issue = _try_attachments_lookup(client, repo_url, pr.number)
     if issue:
         return issue, "high"
 
     # Tier 1b: PR body/comment scan
-    identifier = _try_pr_body_scan(pr_body, pr_comments)
+    identifier = _try_pr_body_scan(pr.body, pr.comments)
     if identifier:
         issue = _fetch_issue_by_identifier(client, identifier)
         if issue:
             return issue, "high"
 
     # Tier 1c: Branch name extraction
-    identifier = _try_branch_name_extract(branch_name)
+    identifier = _try_branch_name_extract(pr.branch)
     if identifier:
         issue = _fetch_issue_by_identifier(client, identifier)
         if issue:
             return issue, "high"
 
     # Tier 2: Semantic search
-    search_query = pr_title
-    if pr_body:
-        search_query += " " + pr_body[:200]
+    search_query = pr.title
+    if pr.body:
+        search_query += " " + pr.body[:200]
     issue = _semantic_search_linear(client, search_query)
     if issue:
         return issue, "medium"
 
     # Tier 3: No match
     return None, "none"
+
+
+def _issue_record(issue: dict[str, Any], confidence: str, pr: _PullRequest) -> IntentRecord:
+    """The intent record for a Linear issue matched to a merged PR."""
+    identifier = issue.get("identifier", "")
+    content = _extract_issue_content(issue)
+    raw_text = f"{issue.get('title', '')} {issue.get('description', '') or ''}"
+    return IntentRecord(
+        _id=f"linear:{identifier}",
+        content=content,
+        source_type=SOURCE_TYPE_LINEAR,
+        commit_sha=pr.merge_sha,
+        pr_number=pr.number,
+        author="",
+        date="",
+        file_paths=[],
+        symbol_ids=[],
+        annotation_type="",
+        raw_text=raw_text[:_MAX_RAW_TEXT_CHARS],
+        match_confidence=confidence,
+        linear_issue_id=identifier,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +411,46 @@ def _get_repo_url(repo_path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Choosing the PRs, and linking one
+# ---------------------------------------------------------------------------
+
+
+def _prs_to_enrich(mapping: dict[str, int], state: EnrichmentState, *, full_enrichment: bool) -> list[int]:
+    """The PR numbers to process, ascending: all of them, or in incremental mode only those after the last run's."""
+    pr_numbers = sorted(set(mapping.values()))
+    if not full_enrichment and state.last_pr_number > 0:
+        return [n for n in pr_numbers if n > state.last_pr_number]
+    return pr_numbers
+
+
+def _link_pr(
+    client: httpx.Client,
+    repo_path: Path,
+    repo_url: str,
+    pr_number: int,
+    fallback_sha: str,
+) -> tuple[str, IntentRecord | None]:
+    """Find the Linear issue behind one merged PR.
+
+    Returns the outcome ("high", "medium", "none" or "error") and, on a match, the record to upsert. A failure is
+    the "error" outcome rather than an exception, so one bad PR cannot stop the batch.
+    """
+    try:
+        details = _fetch_pr_details_for_enrichment(repo_path, pr_number)
+        if details is None:
+            return "error", None
+        pr = _read_pull_request(pr_number, details, fallback_sha)
+        issue, confidence = _find_linear_issue_for_pr(client, repo_url, pr)
+        if issue is None:
+            logger.debug("No Linear issue found for PR #%d: %s", pr_number, pr.title)
+            return "none", None
+        return confidence, _issue_record(issue, confidence, pr)
+    except Exception:  # noqa: BLE001 - one PR must not stop the batch; it is counted in `errors`
+        logger.warning("Error processing PR #%d for Linear enrichment", pr_number, exc_info=True)
+        return "error", None
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -409,141 +495,45 @@ def enrich_with_linear_issues(
         output_dir = repo_path / ".code-intel"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load incremental state
     state = EnrichmentState.load(output_dir)
-
-    # Build PR mapping: commit_sha -> pr_number
-    mapping = _build_pr_mapping(repo_path, max_prs)
+    mapping = _build_pr_mapping(repo_path, max_prs)  # commit sha -> PR number
     if not mapping:
         logger.info("No PR mapping found; skipping Linear enrichment")
         return EnrichmentResult(0, 0, 0, 0, 0)
 
-    # Deduplicate: unique PR numbers
-    pr_numbers = sorted(set(mapping.values()))
-
-    # Filter already-processed PRs (incremental mode)
-    if not full_enrichment and state.last_pr_number > 0:
-        pr_numbers = [n for n in pr_numbers if n > state.last_pr_number]
-        if not pr_numbers:
-            logger.info("All PRs already processed (last: #%d)", state.last_pr_number)
-            return EnrichmentResult(0, 0, 0, 0, 0)
+    pr_numbers = _prs_to_enrich(mapping, state, full_enrichment=full_enrichment)
+    if not pr_numbers:
+        logger.info("All PRs already processed (last: #%d)", state.last_pr_number)
+        return EnrichmentResult(0, 0, 0, 0, 0)
 
     logger.info("Processing %d PRs for Linear enrichment", len(pr_numbers))
-
-    # Get repo URL for attachment lookups
-    repo_url = _get_repo_url(repo_path)
-
-    # Build reverse mapping: pr_number -> merge commit SHA
-    pr_to_sha: dict[int, str] = {}
-    for sha, pr_num in mapping.items():
-        if pr_num not in pr_to_sha:
-            pr_to_sha[pr_num] = sha
+    repo_url = _get_repo_url(repo_path)  # attachments name the PR by its URL
+    first_sha: dict[int, str] = {}
+    for sha, pr_number in mapping.items():
+        first_sha.setdefault(pr_number, sha)
 
     records: list[IntentRecord] = []
-    high = 0
-    medium = 0
-    no_match = 0
-    errors = 0
-
-    with httpx.Client(
-        headers={"Authorization": linear_api_key},
-        timeout=30.0,
-    ) as client:
+    outcomes: Counter[str] = Counter()
+    with httpx.Client(headers={"Authorization": linear_api_key}, timeout=30.0) as client:
         for pr_number in pr_numbers:
-            try:
-                pr_details = _fetch_pr_details_for_enrichment(repo_path, pr_number)
-                if pr_details is None:
-                    errors += 1
-                    continue
+            outcome, record = _link_pr(client, repo_path, repo_url, pr_number, first_sha.get(pr_number, ""))
+            outcomes[outcome] += 1
+            if record is not None:
+                records.append(record)
+                # Read back by the cross-reference backfill on commit and PR records.
+                state.enrichment_links[str(pr_number)] = {"linear_issue_id": record.linear_issue_id}
 
-                pr_title = str(pr_details.get("title", ""))
-                pr_body = str(pr_details.get("body", "") or "")
-                branch_name = str(pr_details.get("headRefName", ""))
-
-                # Extract comment bodies
-                pr_comments: list[str] = []
-                comments_data = pr_details.get("comments", [])
-                if isinstance(comments_data, list):
-                    for c in comments_data:
-                        if isinstance(c, dict):
-                            body = c.get("body", "")
-                            if body:
-                                pr_comments.append(str(body))
-
-                merge_commit = pr_details.get("mergeCommit", {})
-                merge_sha = ""
-                if isinstance(merge_commit, dict):
-                    merge_sha = merge_commit.get("oid", "")
-                if not merge_sha:
-                    merge_sha = pr_to_sha.get(pr_number, "")
-
-                # Run 3-tier linking
-                issue, confidence = _find_linear_issue_for_pr(
-                    client=client,
-                    repo_url=repo_url,
-                    pr_number=pr_number,
-                    pr_body=pr_body,
-                    pr_comments=pr_comments,
-                    branch_name=branch_name,
-                    pr_title=pr_title,
-                )
-
-                if issue is not None and confidence in ("high", "medium"):
-                    identifier = issue.get("identifier", "")
-                    content = _extract_issue_content(issue)
-                    raw_text = f"{issue.get('title', '')} {issue.get('description', '') or ''}"
-                    if len(raw_text) > _MAX_RAW_TEXT_CHARS:
-                        raw_text = raw_text[:_MAX_RAW_TEXT_CHARS]
-
-                    record = IntentRecord(
-                        _id=f"linear:{identifier}",
-                        content=content,
-                        source_type=SOURCE_TYPE_LINEAR,
-                        commit_sha=merge_sha,
-                        pr_number=pr_number,
-                        author="",
-                        date="",
-                        file_paths=[],
-                        symbol_ids=[],
-                        annotation_type="",
-                        raw_text=raw_text,
-                        match_confidence=confidence,
-                        linear_issue_id=identifier,
-                    )
-                    records.append(record)
-
-                    # Update enrichment links for cross-reference backfill
-                    state.enrichment_links[str(pr_number)] = {
-                        "linear_issue_id": identifier,
-                    }
-
-                    if confidence == "high":
-                        high += 1
-                    else:
-                        medium += 1
-                else:
-                    no_match += 1
-                    logger.debug("No Linear issue found for PR #%d: %s", pr_number, pr_title)
-
-            except Exception:  # noqa: BLE001 - one PR must not stop the batch; it is counted in `errors`
-                logger.warning("Error processing PR #%d for Linear enrichment", pr_number, exc_info=True)
-                errors += 1
-
-    # Batch upsert
     upserted = 0
     if records:
         upserted = store.upsert_batch(records)
         logger.info("Upserted %d Linear issue records", upserted)
 
-    # Update and save state
-    if pr_numbers:
-        state.last_pr_number = max(pr_numbers)
+    state.last_pr_number = max(pr_numbers)
     state.save(output_dir)
-
     return EnrichmentResult(
         records_upserted=upserted,
-        high_confidence=high,
-        medium_confidence=medium,
-        no_match=no_match,
-        errors=errors,
+        high_confidence=outcomes["high"],
+        medium_confidence=outcomes["medium"],
+        no_match=outcomes["none"],
+        errors=outcomes["error"],
     )
