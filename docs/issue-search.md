@@ -65,7 +65,7 @@ sign test, p = 0.25 at func@10). Details: [decision 0047](decisions/0047-traceba
 
 The added work costs about 0.4 ms per issue query. The same change made long queries faster: each distinct word is
 scored once, and the literal scan skips files that can't contain the text. The warm p50 for a Django issue fell
-from 23 to 9 ms in a one-off profile (20 tasks, one arm64 Mac; no committed command), with identical scores, which
+from 23 to 9 ms in a one-off profile (20 tasks, one arm64 machine; no committed command), with identical scores, which
 `code_intel/tests/test_search_fast_paths.py` checks bit for bit. Details and alternatives:
 [decision 0046](decisions/0046-issue-length-queries.md).
 
