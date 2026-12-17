@@ -36,7 +36,7 @@ from code_intel.review.snapshot import Snapshot
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
-    from code_intel.advanced.tests_for import SelectedTest
+    from code_intel.advanced.tests_for import SelectedTest, Selector
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
@@ -111,6 +111,7 @@ class Index:
     _calls_ast: dict[str, object] = field(default_factory=dict)
     _fan_in: dict[str, int] = field(default_factory=dict)
     _view: MemoryView | None = None
+    _selector: Selector | None = None
     _selected: dict[str, list[SelectedTest]] = field(default_factory=dict)
 
     @classmethod
@@ -205,15 +206,17 @@ class Index:
 
         It follows fixtures, heritage, imports and class names read in code, not only reverse calls, so it finds far
         more of the tests that run a function than reverse calls do (the measurement is in ADR 0036). The view over
-        this snapshot's graph is built once; each symbol's answer is cached."""
+        this snapshot's graph is built once; each symbol's answer is cached, and one selector serves them all, so each
+        file and each test fact is read once per snapshot, not once per symbol."""
         if sid not in self._selected:
             from code_intel.advanced.graphview import MemoryView
-            from code_intel.advanced.tests_for import select_tests
+            from code_intel.advanced.tests_for import Selector
 
-            if self._view is None:
+            if self._view is None or self._selector is None:
                 self._view = MemoryView(self.snap.graph)
+                self._selector = Selector(self._view, read_text=self._read)
             targets = list(self._view.infos([sid]).values())
-            self._selected[sid] = select_tests(self._view, targets, read_text=self._read) if targets else []
+            self._selected[sid] = self._selector.select(targets) if targets else []
         return self._selected[sid]
 
     def _read(self, path: str) -> str | None:
