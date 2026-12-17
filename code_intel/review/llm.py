@@ -351,6 +351,7 @@ def issues_pass(
     return claims
 
 
+DEPENDS_CAP = 40  # entries in the prefetched list: the nearest callers of a large change, few enough to read them all
 GREP_NOTE = (
     "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep: lines that name a function the diff "
     "changes). For each listed caller, check it still holds under the new behaviour."
@@ -361,13 +362,12 @@ _DEF = re.compile(r"^[+-]?\s*(?:async\s+)?def\s+(\w+)|^@@.*@@.*\bdef\s+(\w+)", r
 def _depends(repo: Path, report: Report, diff: str) -> str:
     """What depends on the change, prefetched for the model: from code-intel's graph, or, for the plain-model control
     (no graph), from git grep, so the two arms get the same kind of list and differ in where it comes from."""
-    from code_intel.review.reach import DEPENDENTS, DEPENDENTS_NOTE, dependents
+    from code_intel.review.facts import evidence_block
 
     if report.context is not None:
-        rows = dependents(report)
-        return f"{DEPENDENTS_NOTE}\n{rows}" if rows else ""
+        return evidence_block(report, cap=DEPENDS_CAP)
     names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
-    rows = [row for name in names for row in _grep(repo, report.head_sha, name)][:DEPENDENTS]
+    rows = [row for name in names for row in _grep(repo, report.head_sha, name)][:DEPENDS_CAP]
     return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
 
 

@@ -7,7 +7,7 @@ ones outside the diff marked), the tests that reach it, and the graph findings a
 
 from __future__ import annotations
 
-from code_intel.review.checks import Context, qual_of
+from code_intel.review.checks import Context, entry_point, qual_of
 from code_intel.review.model import Report
 
 _KIND_ORDER = {"removed": 0, "renamed": 0, "moved": 1, "modified": 2, "added": 3}
@@ -72,12 +72,19 @@ def pack_context(report: Report, ctx: Context, max_chars: int = 24_000, callers_
         if c.change == "renamed":
             new = ctx.renamed.get(c.id)
             lines.append(f"renamed to: `{qual_of(new)}`" if new else "")
-        lines.append(f"callers: {c.callers} in {c.caller_files} file(s), {c.callers_outside_diff} outside this diff"
-                     + (" (before the change)" if removed else "") + (" [hub]" if c.hub else "")
-                     + (" [public API]" if c.public else ""))
+        entry = entry_point(ctx.bix if removed else ctx.hix, c.id)
+        if entry and not c.callers:
+            lines.append(f"callers: unknown from the graph, not none: `{qual_of(c.id)}` is a {entry}, called by its framework")
+        else:
+            lines.append(f"callers: {c.callers} in {c.caller_files} file(s), {c.callers_outside_diff} outside this diff"
+                         + (" (before the change)" if removed else "") + (" [hub]" if c.hub else "")
+                         + (" [public API]" if c.public else ""))
         lines += _callers(ctx, c.id, "base" if removed else "head", callers_per_symbol)
         if c.tests:
             lines.append("tests that reach it: " + ", ".join(c.tests[:6]))
+        elif entry:
+            lines.append(f"tests that reach it: unknown from the graph (a {entry}: tests reach it through a test client "
+                         "or a wrapper the graph does not follow), not none")
         else:
             lines.append("tests that reach it: none found (4 hops)")
         dead = (node.metadata or {}).get("dead_status")

@@ -60,6 +60,29 @@ def is_test_path(path: str) -> bool:
             or p.name == "conftest.py")
 
 
+#: Decorators that make a function an entry point, by what calls it: a framework, not code the graph can see.
+_ENTRY_DECORATORS = (
+    ("route handler", re.compile(r"\.(route|get|post|put|patch|delete|head|options|websocket|api_route)\b|\bapi_view\b")),
+    ("CLI command", re.compile(r"\.(command|group)\b|^(command|group)\b|\bclick\.(command|group)\b")),
+    ("task", re.compile(r"\b(task|shared_task|periodic_task|scheduled_job|cron|job)\b")),
+    ("event handler", re.compile(r"\b(subscribe|subscriber|listener|consumer|receiver|on_event|on_message)\b")),
+)
+
+
+def entry_point(ix: Index, sid: str) -> str:
+    """What kind of entry point *sid* is (``route handler``, ``CLI command``, ``task``, ``event handler``), or "".
+
+    A framework calls an entry point, and its tests reach it through a test client or a wrapper, so the graph's count
+    of its callers and tests says nothing: "0 callers" there means unknown, never none."""
+    if any(e.type == EdgeType.ROUTES_TO for e in ix.incoming.get(sid, [])):
+        return "route handler"
+    node = ix.symbols.get(sid)
+    for kind, rx in _ENTRY_DECORATORS:
+        if node is not None and any(rx.search(d) for d in node.decorators or []):
+            return kind
+    return ""
+
+
 def qual_of(node_id: str) -> str:
     parts = node_id.rsplit(":", 2)
     return parts[1] if len(parts) == 3 else node_id

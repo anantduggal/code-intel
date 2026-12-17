@@ -77,31 +77,39 @@ class Issue:
 
 @dataclass
 class Answer:
-    """The issues, the notes, and what the model claimed and the grounding dropped."""
+    """The issues, the notes, what the model claimed, what the grounding dropped and what the other family rejected."""
 
     issues: list[Issue] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     model: str = ""  # "" when no model ran (code-intel's checks alone)
     claims: int = 0
     dropped: Counter[str] = field(default_factory=Counter)
+    checked_by: str = ""  # the other family's model that confirmed the issues (stage 4), "" when none did
+    rejected: int = 0  # candidates the other family said no to
+    unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
-        return {s: c[s] for s in SEVERITIES}
+        return {s: c[s] for s in SEVERITIES[:3]}
 
     def headline(self) -> str:
         """The line a reader sees first: how many issues of each severity, or plainly that there are none."""
         c = self.counts()
-        found = sum(c[s] for s in SEVERITIES[:3])
+        found = sum(c.values())
         if not found:
-            head = "No issues found"
-        else:
-            head = f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor"
-        return head + (f" (+{c['pre-existing']} pre-existing)" if c["pre-existing"] else "")
+            return "No issues found"
+        return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor"
 
     def verdict(self) -> str:
         c = self.counts()
         return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] else "no-issues"
+
+    def checked(self, kept: list[Issue], by: str, rejected: int, error: str) -> None:
+        """Stage 4's outcome: the confirmed issues, or, when the check could not run, every issue kept and marked
+        unverified, with a note that says so first."""
+        self.issues, self.checked_by, self.rejected, self.unchecked = kept, by, rejected, error
+        if error:
+            self.notes.insert(0, f"UNVERIFIED: the second model family did not check these issues ({error})")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,22 +121,45 @@ class Answer:
             "model": self.model,
             "claims": self.claims,
             "dropped": dict(self.dropped),
+            "checked_by": self.checked_by,
+            "rejected": self.rejected,
+            "unchecked": self.unchecked,
         }
 
 
 def answer(report: Report, claims: list[dict[str, Any]] | None = None, model: str = "", plain: bool = False) -> Answer:
     """The review's answer. *claims* are the model's issues (``None``: no model ran, the graph's checks alone).
-    ``plain``: the plain-model control of an evaluation, the claims as the model gave them, with no graph."""
+    ``plain``: the plain-model control of an evaluation, the claims as the model gave them, with no graph. A claim
+    away from the change (pre-existing) becomes a note: it is not this change's issue."""
     if plain:
         return Answer([_plain(c) for c in claims or []], list(report.notes), model, len(claims or []))
     issues, notes = from_graph(report, with_model=claims is not None)
-    out = Answer(notes=notes + list(report.notes), model=model)
+    out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model)
     if claims is not None and report.context is not None:
         found, out.dropped = ground(claims, report)
         out.claims = len(claims)
         issues = _joined(issues, found)
-    out.issues = sorted(issues, key=lambda i: (SEVERITIES.index(i.severity), i.path, i.line or 0))
+    out.issues, early = _ranked(issues)
+    out.notes += [f"pre-existing, not from this change: {i.what} ({_place(i)})" for i in early]
     return out
+
+
+def _ranked(issues: list[Issue]) -> tuple[list[Issue], list[Issue]]:
+    """The change's issues, most severe first, and the pre-existing ones apart (they become notes)."""
+    mine = [i for i in issues if i.severity != "pre-existing"]
+    early = [i for i in issues if i.severity == "pre-existing"]
+    return sorted(mine, key=lambda i: (SEVERITIES.index(i.severity), i.path, i.line or 0)), early
+
+
+def _place(i: Issue) -> str:
+    return f"{i.path}:{i.line}" if i.line else i.path
+
+
+def _text_only(report: Report) -> list[str]:
+    """The notice for a change with no code symbol in it: the graph checks have nothing to look at."""
+    if report.files and not report.changed and report.context is not None:
+        return ["text-only change: no code symbol changed, so the graph checks do not apply"]
+    return []
 
 
 def from_graph(report: Report, *, with_model: bool) -> tuple[list[Issue], list[str]]:
@@ -196,18 +227,22 @@ class Facts:
         known = self.by_id.get(str(e.get("fact", "")).strip("[]")) or self.by_place.get((c.path, line))
         if known is not None:  # a fact code-intel listed: its words, and its proof
             c.fact, c.proof = f"[{known.id}] {known.fact}", known.proof
-            return c
+        else:
+            c.fact = self._near(kind, symbol)
+        return c
+
+    def _near(self, kind: str, symbol: str) -> str:
+        """What the graph knows of *symbol* as a *kind* near the change ("" when nothing)."""
         reached = self.near.get(symbol)
         if kind in ("caller", "callee") and reached is not None and reached.direction == kind:
-            c.fact = f"{kind} of `{_short(qual_of(reached.via))}`, {reached.hop} hop{'s' * (reached.hop > 1)}"
-        elif kind == "test" and symbol and any(symbol in t for t in self.tests):
-            c.fact = "a test that reaches the change"
-        return c
+            return f"{kind} of `{_short(qual_of(reached.via))}`, {reached.hop} hop{'s' * (reached.hop > 1)}"
+        if kind == "test" and symbol and any(symbol in t for t in self.tests):
+            return "a test that reaches the change"
+        return ""
 
     def grade(self, issue: Issue, place: str) -> Issue:
         """The severity the evidence supports (a model claim is never a blocker on its own word)."""
-        named = {issue.symbol and _short(issue.symbol)} | {c.symbol for c in issue.evidence}
-        if not any(p in place for p in _ABOUT_CHANGE) and not named & self.changed_names:
+        if not self._about_change(issue, place):
             issue.severity, issue.why = "pre-existing", "away from the change, and names no changed symbol"
         elif proved := [c.fact for c in issue.evidence if c.proof]:
             issue.severity, issue.why = "blocker", "proved by code-intel: " + "; ".join(proved[:2])
@@ -216,6 +251,11 @@ class Facts:
         else:
             issue.why = "no code-intel fact cited"
         return issue
+
+    def _about_change(self, issue: Issue, place: str) -> bool:
+        """On the change, in code that calls it or that it calls, in a test of it, or naming a changed symbol."""
+        named = {_short(issue.symbol)} | {c.symbol for c in issue.evidence}
+        return any(p in place for p in _ABOUT_CHANGE) or bool(named & self.changed_names)
 
 
 def _plain(raw: dict[str, Any]) -> Issue:

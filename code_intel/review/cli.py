@@ -42,8 +42,11 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="The model: auto = the Anthropic API when ANTHROPIC_API_KEY is set, else the claude CLI")
 @click.option("--model", "review_model", default="claude-opus-5-5", show_default=True, help="Model for the review")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
-@click.option("--draws", type=int, default=1, show_default=True,
+@click.option("--draws", type=int, default=2, show_default=True,
               help="Ask the model this many times; every place any answer reports is kept once")
+@click.option("--checker", type=click.Choice(["auto", "codex", "none"]), default="auto", show_default=True,
+              help="The other model family that checks every candidate issue against the code at base and head, "
+                   "keeping only the ones it confirms (auto: codex when on PATH, else the issues say UNVERIFIED)")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
 @click.option("--llm", is_flag=True, default=False,
@@ -81,7 +84,7 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   no_model: bool, plain: bool, backend: str, review_model: str, max_issues: int, draws: int,
+                   no_model: bool, plain: bool, backend: str, review_model: str, max_issues: int, draws: int, checker: str,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
@@ -98,19 +101,18 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path)
         _exit_if_incomplete(report)  # a blind review's drops mean nothing
         return
-    if description:
-        _describe(repo_path, report, description)
+    _describe(repo_path, report, description)
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
-    if run_tests and report.context is not None:
-        _run_tests(repo_path, report, test_python)
+    _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
     reach = _reach(report, reach_tokens) if with_reach or not no_model else None
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                      max_issues=max_issues, draws=draws, plain=plain, log=log)
+    _check(repo_path, report, answer, None if no_model else checker)
     report = filter_report(report, min_severity, max_findings)
     _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
                                           "reach": reach if with_reach else None})
@@ -134,17 +136,22 @@ def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Cal
 
 
 def _run_tests(repo: Path, report: Report, python: str | None) -> None:
-    """The selected tests at base and head: a new failure is a finding, and its fact carries the proof."""
+    """With ``--run-tests`` (*python* given): the selected tests at base and head. A new failure is a finding, and its
+    fact carries the proof."""
+    if python is None or report.context is None:
+        return
     from code_intel.qa.test_runs import run_selected_tests
     from code_intel.review.facts import merge
 
-    runs = run_selected_tests(report, repo, python=python or sys.executable)
+    runs = run_selected_tests(report, repo, python=python)
     report.findings = _merge(report.findings + runs.findings)
     report.facts = merge(report.facts, runs.facts)
     report.notes += runs.notes
 
 
-def _describe(repo: Path, report: Report, description: str) -> None:
+def _describe(repo: Path, report: Report, description: str | None) -> None:
+    if description is None:
+        return
     from code_intel.review.describe import check_description, parse
 
     desc = parse(click.open_file(description).read(), description)
@@ -173,6 +180,29 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                    "checks alone", err=True)
         sys.exit(2)
     return answer(report, claims, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""), plain=plain)
+
+
+def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None:
+    """Stage 4: the other model family confirms or rejects each candidate (:mod:`code_intel.review.crosscheck`).
+    *name* None: no model ran (``--no-model``), so there is nothing to check."""
+    if name is None:
+        return
+    from code_intel.review.backend import NoBackend, checker
+    from code_intel.review.crosscheck import crosscheck
+    from code_intel.review.llm import diff_text
+
+    try:
+        picked = checker(name)
+    except NoBackend as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+    if picked is None:
+        why = "--checker none" if name == "none" else "no second model family: the codex CLI is not on PATH"
+        answer.checked(answer.issues, "", 0, why)
+        return
+    _, complete, model = picked
+    done = crosscheck(repo, report, answer.issues, complete, model, diff_text(repo, report.base_sha, report.head_sha))
+    answer.checked(done.kept, done.by, done.rejected, done.error)
 
 
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:

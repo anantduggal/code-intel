@@ -19,13 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import Budget, estimate_tokens
 from code_intel.review.checks import REF_EDGES, Context, Index, qual_of, span
-
-if TYPE_CHECKING:
-    from code_intel.review.model import Report
 
 CALLER_HOPS, CALLEE_HOPS = 1, 2
 SYMBOL_TOKENS = 1_000  # about 100 lines of code
@@ -140,39 +136,3 @@ def _block(ctx: Context, r: Reached) -> tuple[str, int]:
     more = f"\n      … {b - last} more lines, to {node.file_path}:{b}" if last < b else ""
     head = f"#### hop {r.hop}, {r.direction} of `{qual_of(r.via)}`: `{qual_of(r.sid)}` ({node.kind}) at {node.file_path}:{a}-{last}"
     return f"{head}\n" + "\n".join(rows) + more + "\n", last
-
-
-# -- the prompt's prefetched evidence: what depends on the change, one line each ---------------------------------------
-
-DEPENDENTS = 40  # entries: enough for the nearest callers of a large change, few enough that the model reads them all
-DEPENDENTS_NOTE = (
-    "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel: callers and callees to depth 2, "
-    "nearest first). For each listed caller, check it still holds under the new behaviour; its code is "
-    "in the last section when it fits."
-)
-
-
-def dependents(report: Report, cap: int = DEPENDENTS) -> str:
-    """One line per piece of code that depends on the change, at most *cap*: code-intel's facts first (each caller to
-    depth 2 with its calling line, then the tests that reach each changed symbol; ``[id]`` first, ``(PROOF)`` when a
-    test run or a binding check proved it), then the callees to depth 2, filling what is left. Empty when nothing
-    depends on the change."""
-    from code_intel.review.facts import as_lines
-
-    ctx = report.context
-    rows = [f"- {line}" for line in as_lines(report.facts)][:cap]
-    if ctx is not None:
-        found = sorted((r for r in walk(ctx.hix, changed_symbols(ctx), 0, 2)), key=lambda r: (r.hop, r.sid))
-        rows += [_dependent(ctx, r) for r in found[: max(0, cap - len(rows))]]
-    return "\n".join(rows)
-
-
-def _dependent(ctx: Context, r: Reached) -> str:
-    node = ctx.hix.symbols[r.sid]
-    who = f"hop {r.hop} {r.direction} `{qual_of(r.sid)}`"
-    if r.direction == "callee":
-        return f"- {who}, called by `{qual_of(r.via)}`, defined at {node.file_path}:{node.start_line}"
-    site = next((e for e in ctx.hix.incoming.get(r.via, []) if e.source_id == r.sid), None)
-    line = (site.metadata or {}).get("call_line") if site else None
-    text = ctx.head.line(node.file_path, line).strip()[:160] if line else ""
-    return f"- {who} calls `{qual_of(r.via)}` at {node.file_path}:{line or node.start_line}" + (f": {text}" if text else "")
