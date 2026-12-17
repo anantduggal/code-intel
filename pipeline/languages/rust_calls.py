@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
+from typing import ClassVar
 
 from code_intel.constants import EdgeType
 from code_intel.models import Edge
@@ -1104,129 +1106,170 @@ class CallTracer:
 
     # -- expressions -------------------------------------------------------------------------------------------------
     def infer(self, node, src: bytes, frame: Frame, cache, depth: int = 0) -> Ty | None:
+        """The type of an expression, read by its node type (`_INFER`); None when it cannot be told."""
         if node is None or depth > 40:
             return None
-        t = node.type
-        if t == "identifier":
-            name = _t(node, src)
-            if name in frame.env:
-                return frame.env[name]
-            target = self.value_target(name, frame)
-            if target is None:
-                return None
-            if target[0] == "variant":
-                return Ty("item", target[1])
-            item = target[1] if target[0] == "item" else None
-            if item is not None and item.kind in ("const", "static"):
-                return self.ty_text(item.ret, Scope(item.module))
-            if item is not None and item.kind in ("struct", "union"):  # a unit struct value
-                return Ty("item", item)
+        read = self._INFER.get(node.type)
+        return read(self, node, src, frame, cache, depth) if read is not None else None
+
+    def _infer_identifier(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        name = _t(node, src)
+        if name in frame.env:
+            return frame.env[name]
+        target = self.value_target(name, frame)
+        if target is None:
             return None
-        if t == "self":
-            return frame.env.get("self")
-        if t == "field_expression":
-            base = self.infer(node.child_by_field_name("value"), src, frame, cache, depth + 1)
-            fld = node.child_by_field_name("field")
-            return self.field(base, _t(fld, src)) if fld is not None else None
-        if t == "call_expression":
-            return self.call_type(node, src, frame, cache, depth)
-        if t in ("reference_expression", "parenthesized_expression", "await_expression"):
-            inner = node.child_by_field_name("value") or (node.named_children[0] if node.named_children else None)
-            return self.infer(inner, src, frame, cache, depth + 1)
-        if t == "try_expression":
-            inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
-            if inner is not None and inner.kind == "ext" and inner.last in ("Result", "Option", "Poll"):
-                return inner.arg(0)
-            return None
-        if t == "unary_expression":
-            inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
-            if inner is not None and inner.kind == "ext" and inner.last in _DEREF:
-                return inner.arg(0)
-            if inner is not None and inner.kind == "item" and inner.item.deref is not None:
-                return self.deref_target(inner)
-            return inner
-        if t == "struct_expression":
-            name = node.child_by_field_name("name")
-            if name is None:
-                return None
-            text = _t(name, src)
-            if text == "Self":
-                return frame.scope.self_ty
-            ty = self.ty_text(text, frame.scope)
-            if ty is None and "::" in text:  # Enum::Variant { .. }
-                ty = self.ty_text(text.rsplit("::", 1)[0], frame.scope)
-                return ty if ty is not None and ty.kind == "item" and ty.item.kind == "enum" else None
-            return ty
-        if t == "type_cast_expression":
-            ty = node.child_by_field_name("type")
-            return self.ty_text(_t(ty, src), frame.scope) if ty is not None else None
-        if t == "index_expression":
-            base = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
-            if base is not None and base.kind == "ext":
-                if base.last in _MAP:
-                    return base.arg(1)
-                if base.last in _SEQ:
-                    return base.arg(0)
-            return None
-        if t == "scoped_identifier":  # Type::CONST, module::STATIC, Enum::Unit
-            segs, _q = self.segments(node, src)
-            if len(segs) >= 2 and "" not in segs:
-                prefix = self.ty_path(segs[:-1], frame.scope)
-                if prefix is not None and prefix.kind == "item" and prefix.item.kind == "enum" \
-                        and segs[-1] in prefix.item.variants:
-                    return Ty("item", prefix.item)
-            item = self.path_value(node, src, frame)
-            if item is not None and item.kind in ("const", "static", "assoc_const"):
-                return self.ty_text(item.ret, Scope(item.module, {}, Ty("item", item.owner_item)
-                                                     if item.owner_item is not None else None))
-            return None
-        if t == "string_literal":
-            return _ext("str")
-        if t == "array_expression":
-            first = node.named_children[0] if node.named_children else None
-            return _ext("[]", self.infer(first, src, frame, cache, depth + 1))
-        if t == "tuple_expression":
-            return Ty("tuple", args=tuple(self.infer(c, src, frame, cache, depth + 1) for c in node.named_children))
-        if t == "macro_invocation":
-            mac = node.child_by_field_name("macro")
-            name = _t(mac, src) if mac is not None else ""
-            made = _MACRO_TYPES.get(name)
-            return _ext(made) if made is not None else None
-        if t in ("block", "unsafe_block"):
-            return self.block_value(node, src, frame, cache, depth)
-        if t == "match_expression":
-            key = ("match", node.id)
-            if key not in cache:
-                cache[key] = None
-                val = self.match_value(node, src, frame, cache)
-                body = node.child_by_field_name("body")
-                for arm in (body.named_children if body is not None else []):
-                    pat, value = arm.child_by_field_name("pattern"), arm.child_by_field_name("value")
-                    if arm.type != "match_arm" or pat is None or value is None:
-                        continue
-                    saved: dict = {}
-                    self.bind(pat, val, src, frame, saved=saved)
-                    r = self.infer(value, src, frame, cache, depth + 1)
-                    _restore(frame, saved)
-                    if r is not None:
-                        cache[key] = r
-                        break
-            return cache[key]
-        if t == "if_expression":
-            cons, cond = node.child_by_field_name("consequence"), node.child_by_field_name("condition")
-            saved = {}
-            if cond is not None and cond.type == "let_condition":
-                pat, val = cond.child_by_field_name("pattern"), cond.child_by_field_name("value")
-                if pat is not None:
-                    self.bind(pat, self.infer(val, src, frame, cache, depth + 1), src, frame, saved=saved)
-            r = self.infer(cons, src, frame, cache, depth + 1) if cons is not None else None
-            _restore(frame, saved)
-            if r is None:
-                alt = node.child_by_field_name("alternative")
-                inner = alt.named_children[0] if alt is not None and alt.named_children else None
-                r = self.infer(inner, src, frame, cache, depth + 1) if inner is not None else None
-            return r
+        if target[0] == "variant":
+            return Ty("item", target[1])
+        item = target[1] if target[0] == "item" else None
+        if item is not None and item.kind in ("const", "static"):
+            return self.ty_text(item.ret, Scope(item.module))
+        if item is not None and item.kind in ("struct", "union"):  # a unit struct value
+            return Ty("item", item)
         return None
+
+    def _infer_self(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        return frame.env.get("self")
+
+    def _infer_field(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        base = self.infer(node.child_by_field_name("value"), src, frame, cache, depth + 1)
+        fld = node.child_by_field_name("field")
+        return self.field(base, _t(fld, src)) if fld is not None else None
+
+    def _infer_inner(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """`&x`, `(x)`, `x.await`: the type of what they wrap."""
+        inner = node.child_by_field_name("value") or (node.named_children[0] if node.named_children else None)
+        return self.infer(inner, src, frame, cache, depth + 1)
+
+    def _infer_try(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
+        if inner is not None and inner.kind == "ext" and inner.last in ("Result", "Option", "Poll"):
+            return inner.arg(0)
+        return None
+
+    def _infer_unary(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        inner = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
+        if inner is not None and inner.kind == "ext" and inner.last in _DEREF:
+            return inner.arg(0)
+        if inner is not None and inner.kind == "item" and inner.item is not None and inner.item.deref is not None:
+            return self.deref_target(inner)
+        return inner
+
+    def _infer_struct(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        name = node.child_by_field_name("name")
+        if name is None:
+            return None
+        text = _t(name, src)
+        if text == "Self":
+            return frame.scope.self_ty
+        ty = self.ty_text(text, frame.scope)
+        if ty is None and "::" in text:  # Enum::Variant { .. }
+            ty = self.ty_text(text.rsplit("::", 1)[0], frame.scope)
+            return ty if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.kind == "enum" else None
+        return ty
+
+    def _infer_cast(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        ty = node.child_by_field_name("type")
+        return self.ty_text(_t(ty, src), frame.scope) if ty is not None else None
+
+    def _infer_index(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        base = self.infer(node.named_children[0] if node.named_children else None, src, frame, cache, depth + 1)
+        if base is not None and base.kind == "ext":
+            if base.last in _MAP:
+                return base.arg(1)
+            if base.last in _SEQ:
+                return base.arg(0)
+        return None
+
+    def _infer_scoped(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """Type::CONST, module::STATIC, Enum::Unit."""
+        segs, _q = self.segments(node, src)
+        if len(segs) >= 2 and "" not in segs:
+            prefix = self.ty_path(segs[:-1], frame.scope)
+            if prefix is not None and prefix.kind == "item" and prefix.item is not None and prefix.item.kind == "enum" \
+                    and segs[-1] in prefix.item.variants:
+                return Ty("item", prefix.item)
+        item = self.path_value(node, src, frame)
+        if item is not None and item.kind in ("const", "static", "assoc_const"):
+            return self.ty_text(item.ret, Scope(item.module, {}, Ty("item", item.owner_item)
+                                                 if item.owner_item is not None else None))
+        return None
+
+    def _infer_str(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        return _ext("str")
+
+    def _infer_array(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        first = node.named_children[0] if node.named_children else None
+        return _ext("[]", self.infer(first, src, frame, cache, depth + 1))
+
+    def _infer_tuple(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        return Ty("tuple", args=tuple(self.infer(c, src, frame, cache, depth + 1) for c in node.named_children))
+
+    def _infer_macro(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        mac = node.child_by_field_name("macro")
+        name = _t(mac, src) if mac is not None else ""
+        made = _MACRO_TYPES.get(name)
+        return _ext(made) if made is not None else None
+
+    def _infer_match(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """The type of the first arm whose value can be told, each arm's pattern bound against the scrutinee."""
+        key = ("match", node.id)
+        if key not in cache:
+            cache[key] = None
+            val = self.match_value(node, src, frame, cache)
+            body = node.child_by_field_name("body")
+            for arm in (body.named_children if body is not None else []):
+                pat, value = arm.child_by_field_name("pattern"), arm.child_by_field_name("value")
+                if arm.type != "match_arm" or pat is None or value is None:
+                    continue
+                saved: dict = {}
+                self.bind(pat, val, src, frame, saved=saved)
+                r = self.infer(value, src, frame, cache, depth + 1)
+                _restore(frame, saved)
+                if r is not None:
+                    cache[key] = r
+                    break
+        return cache[key]
+
+    def _infer_if(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """The consequence's type (an `if let` binds its pattern for it), else the alternative's."""
+        cons, cond = node.child_by_field_name("consequence"), node.child_by_field_name("condition")
+        saved = {}
+        if cond is not None and cond.type == "let_condition":
+            pat, val = cond.child_by_field_name("pattern"), cond.child_by_field_name("value")
+            if pat is not None:
+                self.bind(pat, self.infer(val, src, frame, cache, depth + 1), src, frame, saved=saved)
+        r = self.infer(cons, src, frame, cache, depth + 1) if cons is not None else None
+        _restore(frame, saved)
+        if r is None:
+            alt = node.child_by_field_name("alternative")
+            inner = alt.named_children[0] if alt is not None and alt.named_children else None
+            r = self.infer(inner, src, frame, cache, depth + 1) if inner is not None else None
+        return r
+
+    _INFER: ClassVar[dict[str, Callable[..., Ty | None]]] = {
+        "identifier": _infer_identifier,
+        "self": _infer_self,
+        "field_expression": _infer_field,
+        "call_expression": lambda self, node, src, frame, cache, depth: self.call_type(node, src, frame, cache, depth),
+        "reference_expression": _infer_inner,
+        "parenthesized_expression": _infer_inner,
+        "await_expression": _infer_inner,
+        "try_expression": _infer_try,
+        "unary_expression": _infer_unary,
+        "struct_expression": _infer_struct,
+        "type_cast_expression": _infer_cast,
+        "index_expression": _infer_index,
+        "scoped_identifier": _infer_scoped,
+        "string_literal": _infer_str,
+        "array_expression": _infer_array,
+        "tuple_expression": _infer_tuple,
+        "macro_invocation": _infer_macro,
+        "block": lambda self, node, src, frame, cache, depth: self.block_value(node, src, frame, cache, depth),
+        "unsafe_block": lambda self, node, src, frame, cache, depth: self.block_value(node, src, frame, cache, depth),
+        "match_expression": _infer_match,
+        "if_expression": _infer_if,
+    }
 
     def call_type(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         callee, _tier, _extra = self.resolve_call(node, src, frame, cache)
