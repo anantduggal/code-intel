@@ -73,6 +73,15 @@ def test_a_call_that_resolves_only_after_the_edit(tmp_path: Path) -> None:
     assert "stock/a.py:Cart.total:Method" in _calls(last.incremental, "use.py:run:Function")
 
 
+def test_a_module_value_typed_only_after_the_edit(tmp_path: Path) -> None:
+    base = {
+        "stock/box.py": "PLAIN = 0\n",
+        "use.py": "from stock import box\n\n\ndef run():\n    return box.PLAIN.total()\n",
+    }
+    _, last = _replay(tmp_path, base, {"stock/box.py": "from stock.a import Cart\n\nPLAIN = Cart()\n"})
+    assert "stock/a.py:Cart.total:Method" in _calls(last.incremental, "use.py:run:Function")
+
+
 def test_a_package_attribute_follows_a_moved_re_export(tmp_path: Path) -> None:
     base = {
         "stock/__init__.py": "from stock.a import Cart\n",
