@@ -7,7 +7,7 @@ changed code. ``code-intel review RANGE --verify FINDINGS.json`` keeps a finding
 1. Its file and line exist on one side of the change.
 2. Its line is in the change, within ``NEAR_LINES`` of it, inside a changed symbol, or in code the change reaches. Code
    the change reaches is a caller one hop up or a callee two hops down (:mod:`code_intel.review.reach`). The line may
-   also be a site the graph's own checks cited, or in a test that names a changed symbol. A finding with a file but no
+   also be a cited third-hop behavior, a graph check site, or in a test naming a changed symbol. A finding with a file but no
    line is kept when its file is in the change.
 3. A name it places IN THE REPO exists: its own ``symbol`` field, or a dotted name that starts with one of the repo's
    top-level packages (``shop.cart.total``). A name only mentioned in its text is UNKNOWN, never missing: it may come
@@ -115,6 +115,11 @@ class Verifier:
     def __init__(self, ctx: Context, report: Report) -> None:
         self.ctx = ctx
         self.cited = {(e.path, e.line) for f in report.findings for e in f.evidence if e.line}
+        self.callee_sites = {
+            (f.path, f.route.behavior.line)
+            for f in report.facts
+            if f.kind == "callee" and f.route and len(f.route.calls) == 3 and f.route.behavior
+        }
         self.changed = ctx.added_ids | ctx.modified_ids | ctx.removed_ids | set(ctx.renamed) | set(ctx.moved)
         self.changed |= set(ctx.renamed.values()) | set(ctx.moved.values())
         self.changed_names = {qual_of(i).split(".")[-1] for i in self.changed}
@@ -177,6 +182,8 @@ class Verifier:
         return f"in `{qual_of(hit.sid)}`, a {hit.direction} of the change ({hit.hop} hop)" if hit else ""
 
     def _cited_or_test(self, c: Claim) -> str:
+        if (c.path, c.line) in self.callee_sites:
+            return "on the cited behavior of a callee of the change (3 hop)"
         if (c.path, c.line) in self.cited:
             return "on a site the graph's checks cited"
         named = sorted(self.changed_names & self._words(c.path)) if is_test_path(c.path) else []

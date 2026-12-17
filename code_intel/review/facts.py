@@ -6,7 +6,7 @@ analysis is in ADR 0097). So the review hands the model the places to open, and 
 - ``caller``: a call site of a changed symbol, to depth 2 (a caller of a caller follows a wrapper that passes the
   result or exception on), nearest first: depth 1 before depth 2, then sites outside the diff (the author did not
   look at them). A site a ``broken-call`` finding binds as failing is ``proof``.
-- ``callee``: a function a changed symbol calls, to depth 2, at its definition: what the changed lines rely on.
+- ``callee``: a call path up to three hops down, at the definition and a line showing its behavior.
 - ``history`` (only when asked, :func:`history_facts`): a recent fix commit whose lines this change deletes. Peers (a
   guard most sibling functions have) are not facts: they were right too rarely (ADR 0097).
 - ``test``: a test the selection finds for a changed symbol, and, with ``--run-tests``, what running it showed: a
@@ -24,12 +24,14 @@ lets an issue be a blocker.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import NodeKind
+from code_intel.review.callees import Callees, Route
 from code_intel.review.checks import Context, Index, class_id_of, is_test_path, qual_of
 from code_intel.review.model import ChangedSymbol, Finding, Report
 from code_intel.review.snapshot import git
@@ -39,7 +41,9 @@ MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest a
 MAX_TESTS = 5  # per changed symbol, closest first
 BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the model reads instead of the change
 CODE_ENTRIES = 12  # of those, the ones shown with their code; the rest are one line each
-CODE_BUDGET = 12_000  # characters of code in the block, so the diff stays the bulk of what the model reads
+CODE_BUDGET = (
+    12_000  # characters in the graph section, including citations and instructions, so the diff stays the bulk of what the model reads
+)
 SNIPPET_LINES = 8  # either side of a call: enough to see what the caller does with the result
 DOC_ENTRIES = 5  # passages in the block's docs section: the stated intent, not a second reading list
 DOC_BUDGET = 4_000  # characters of passages, apart from the code budget, so docs never push a caller out
@@ -56,23 +60,24 @@ class Fact:
     fact: str  # what code-intel established, in a few words
     proof: bool = False
     passage: tuple[tuple[int, str], ...] = ()  # (line, text) of a doc passage: shown under the fact, not re-read
+    route: Route | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """The JSON form; ``passage`` only on the facts that have one, so the other kinds keep their shape."""
-        return {k: v for k, v in asdict(self).items() if k != "passage" or v}
+        return {k: v for k, v in asdict(self).items() if k not in {"passage", "route"} or v}
 
 
 def changed_symbol_facts(ctx: Context, changed: list[ChangedSymbol], findings: list[Finding]) -> list[Fact]:
-    """Callers to depth 2 and selected tests for every changed symbol the head still has, ids unique (a site two
-    changed symbols share is listed once, for the first)."""
+    """Callers, downstream behavior and tests for changed head symbols. Keep the strongest route to a shared site."""
     broken = {(e.path, e.line) for f in findings if f.rule == "broken-call" for e in f.evidence}
     out: dict[str, Fact] = {}
+    callees = Callees(ctx)
     for c in changed:
         sid = ctx.renamed.get(c.id, ctx.moved.get(c.id, c.id))
         node = ctx.hix.symbols.get(sid)
         if node is None or ctx.hix.is_test(node):
             continue  # removed symbols: removed-still-referenced already lists what still uses them
-        for fact in [*caller_facts(ctx, sid, broken), *callee_facts(ctx, sid), *test_facts(ctx.hix, sid)]:
+        for fact in [*caller_facts(ctx, sid, broken), *_callee_facts(callees, sid), *test_facts(ctx.hix, sid)]:
             # A shared target reached indirectly first can be another changed symbol's direct dependency.
             if fact.id not in out or _tier(fact) < _tier(out[fact.id]):
                 out[fact.id] = fact
@@ -122,27 +127,17 @@ def _caller(ctx: Context, sid: str, path: str, line: int | None, depth: int, in_
 
 
 def callee_facts(ctx: Context, sid: str, limit: int | None = None) -> list[Fact]:
-    """The functions *sid* calls, to depth 2, outside test code, at their definitions: depth 1 first."""
-    ix, seen, out = ctx.hix, {sid}, []
-    level = [(sid, "")]
-    for depth in (1, 2):
-        nxt = []
-        for src, _via in level:
-            for e in ix.outgoing.get(src, []):
-                node = ix.symbols.get(e.target_id)
-                if e.type != EdgeType.CALLS or node is None or e.target_id in seen or ix.is_test(node):
-                    continue  # unresolved or external targets have no definition to show
-                seen.add(e.target_id)
-                nxt.append((e.target_id, src))
-                hop = "1 hop" if depth == 1 else f"2 hops, through {qual_of(src)}"
-                text = ctx.head.line(node.file_path, node.start_line).strip()[:200]
-                out.append(
-                    Fact(
-                        f"callee:{node.file_path}:{node.start_line}", "callee", sid, node.file_path, node.start_line, text, f"callee, {hop}"
-                    )
-                )
-        level = nxt
-    return sorted(out, key=_tier)[:limit]
+    """Cross-file definitions first, with the calling lines and a concrete operation for each path."""
+    return sorted(_callee_facts(Callees(ctx), sid), key=_tier)[:limit]
+
+
+def _callee_facts(callees: Callees, sid: str) -> Iterator[Fact]:
+    for node, route in callees.routes(sid):
+        depth = len(route.calls)
+        hop = "1 hop" if depth == 1 else f"{depth} hops, through {qual_of(route.calls[-1][0])}"
+        text = callees.ctx.head.line(node.file_path, node.start_line).strip()[:200]
+        key = f"callee:{node.file_path}:{node.start_line}"
+        yield Fact(key, "callee", sid, node.file_path, node.start_line, text, f"callee, {hop}", route=route)
 
 
 def test_facts(ix: Index, sid: str, limit: int = MAX_TESTS) -> list[Fact]:
@@ -162,22 +157,27 @@ def merge(facts: list[Fact], more: list[Fact]) -> list[Fact]:
     return list({f.id: f for f in [*facts, *more]}.values())
 
 
-def _tier(f: Fact) -> int:
-    """Protect proofs and direct cross-file calls before spending slots on local or indirect sites."""
+def _tier(f: Fact) -> tuple[int, int, int]:
+    """Proofs and direct cross-file targets first, then downstream operations before incidental helpers."""
     if f.proof:
-        return 0
-    if f.kind == "callee" and f.fact == "callee, 1 hop" and f.path != f.symbol.rsplit(":", 2)[0]:
-        return 1
-    near = ", 2 hops" not in f.fact
-    order = {("caller", True): 2, ("history", True): 2, ("callee", True): 3, ("caller", False): 4, ("test", True): 5, ("callee", False): 6}
-    return order.get((f.kind, near), 5)
-
+        return 0, 0, 0
+    if f.route:
+        depth = len(f.route.calls)
+        effect = f.route.behavior.priority if f.route.behavior else 6
+        if f.path == f.symbol.rsplit(":", 2)[0]:
+            return 6, depth, effect
+        if depth == 1:
+            return 1, depth, effect
+        return (2 if effect <= 2 else 5), depth, effect
+    if f.kind == "caller":
+        return (4 if ", 2 hops" in f.fact else 3), 0, 0
+    return (3 if f.kind == "history" else 5), 0, 0
 
 
 def evidence_block(
     report: Report, cap: int = BLOCK_CAP, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET, *, tools: bool = True
 ) -> str:
-    """The report's facts as a prompt block: what the graph cannot know first, then the facts ranked and capped at *cap*
+    """The report's facts as a prompt block: the facts ranked and capped at *cap*
     entries, the first *code_entries* callers and callees with their code (within *budget* characters), and the
     instruction that makes the model use them. *tools*: the model can open files (an agent), or it has only this
     prompt (one model call), and is then told to judge from the code shown. Doc facts follow in their own section
@@ -187,19 +187,47 @@ def evidence_block(
     return "\n".join([graph, "", *docs, "", DOC_RULE]) if docs else graph
 
 
+def _heading(shown: int, total: int) -> str:
+    return (
+        f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {shown} of {total} "
+        "entries, proofs and cross-file callees first; PROOF = code-intel proved it):"
+    )
+
+
+def _warnings(report: Report) -> list[str]:
+    return [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *_unknown(report)]
+
+
 def _graph_section(report: Report, cap: int, code_entries: int, budget: int, tools: bool) -> str:
-    shown = [p for p in block_layout(report, code_entries, budget) if p.rank < cap]
-    unknown = [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *_unknown(report)]
-    if not shown and not unknown:
-        return _NOTHING if report.changed else _NO_SYMBOLS
-    lines = [
-        f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {len(shown)} of {len(_graph_facts(report))} "
-        f"entries, nearest first; PROOF = code-intel proved it):",
-        *unknown,
-    ]
+    layout = block_layout(report, code_entries, budget, cap=cap)
+    shown = [p for p in layout if not p.dropped]
+    unknown = _warnings(report)
+    lines = [_heading(len(shown), len(layout))]
     for placed in shown:
         lines += [*as_lines([placed.fact]), *placed.code]
-    return "\n".join([*lines, "", RULE if tools else RULE_NO_TOOLS])
+    lines.extend(["", RULE if tools else RULE_NO_TOOLS])
+    room = CODE_BUDGET - len("\n".join(lines))
+    for warning in unknown:
+        if len(warning) + 1 > room:
+            break
+        lines.insert(len(lines) - 2, warning)
+        room -= len(warning) + 1
+    text = "\n".join(lines)
+    if not shown and not unknown:
+        text = _NOTHING if report.changed else _NO_SYMBOLS
+    report.stats["prefetch"] = _coverage(layout, shown, len(text))
+    return text
+
+
+def _coverage(layout: list[Placed], shown: list[Placed], chars: int) -> dict[str, Any]:
+    return {
+        "available": len(layout),
+        "shown": len(shown),
+        "dropped": dict(Counter(p.dropped for p in layout if p.dropped)),
+        "callee_hops_available": dict(Counter(str(len(p.fact.route.calls)) for p in layout if p.fact.route)),
+        "callee_hops_shown": dict(Counter(str(len(p.fact.route.calls)) for p in shown if p.fact.route)),
+        "chars": chars,
+    }
 
 
 def docs_section(report: Report, entries: int = DOC_ENTRIES, budget: int = DOC_BUDGET) -> list[str]:
@@ -226,33 +254,55 @@ def _graph_facts(report: Report) -> list[Fact]:
 
 @dataclass(frozen=True)
 class Placed:
-    """Where a fact sits in the evidence block: its rank (0 first; the block shows ranks below its cap) and the code
+    """Where a fact sits in the evidence block: its rank (0 first), reason if omitted and the code
     shown with it (none past the code entries or the code budget)."""
 
     fact: Fact
     rank: int
     code: tuple[str, ...] = ()
+    dropped: str = ""
 
 
-def block_layout(report: Report, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET) -> list[Placed]:
-    """Every fact of *report* in block order, with the code the block shows for it: the one place that decides what
-    the model sees, for the block and for an analysis of what a missed bug needed."""
-    out = []
-    for rank, fact in enumerate(sorted(_graph_facts(report), key=_tier)):  # stable: within a tier, the order found
-        code = _code(report.context, fact) if rank < code_entries else []
-        spend = sum(len(c) for c in code)
-        out.append(Placed(fact, rank, tuple(code) if spend <= budget else ()))
-        budget -= spend if spend <= budget else 0
-    return out
+def _cost(lines: Sequence[str]) -> int:
+    return sum(len(line) + 1 for line in lines)
+
+
+def block_layout(report: Report, code_entries: int = CODE_ENTRIES, budget: int = CODE_BUDGET, *, cap: int = BLOCK_CAP) -> list[Placed]:
+    """Spend the graph budget on whole citations first, then optional numbered context within *budget*."""
+    facts = sorted(_graph_facts(report), key=_tier)
+    room = CODE_BUDGET - len(_heading(len(facts), len(facts))) - max(len(RULE), len(RULE_NO_TOOLS)) - 2
+    placements: list[Placed] = []
+    shown = 0
+    for rank, fact in enumerate(facts):
+        cost = _cost(as_lines([fact]))
+        if shown >= cap:
+            placements.append(Placed(fact, rank, dropped="entry_cap"))
+        elif cost > room:
+            placements.append(Placed(fact, rank, dropped="character_budget"))
+        else:
+            room -= cost
+            shown += 1
+            placements.append(Placed(fact, rank))
+    budget = min(budget, room - _cost(_warnings(report)))
+    for i, placed in enumerate(placements[:code_entries]):
+        if placed.dropped or budget <= 0:
+            continue
+        code = _code(report.context, placed.fact)
+        cost = _cost(code)
+        if cost <= budget:
+            placements[i] = Placed(placed.fact, placed.rank, tuple(code))
+            budget -= cost
+    return placements
 
 
 RULE = (
-    "For each listed caller, check it still holds under the new behaviour; open the file if needed. Cite an entry by "
+    "For each listed caller, check it still holds under the new behaviour; open the file if needed. "
+    "Follow the callee chain to check changed inputs against the cited operations. Cite an entry by "
     "its [id] when an issue rests on it."
 )
 RULE_NO_TOOLS = (
-    "For each listed caller, check from the code shown here whether it still holds under the new behaviour. Cite an "
-    "entry by its [id] when an issue rests on it."
+    "For each listed caller, check from the code shown here whether it still holds under the new behaviour. "
+    "Follow the callee chain to check changed inputs against the cited operations. Cite an entry by its [id] when an issue rests on it."
 )
 DOC_RULE = (
     "Where a passage says how the changed code is meant to work, judge the change against it, its design as well as "
@@ -287,6 +337,10 @@ def _code(ctx: Context | None, f: Fact) -> list[str]:
     if ctx is None or not f.line or f.kind == "test":
         return []
     src = ctx.head.lines(f.path)
+    if f.route and f.route.behavior:
+        mark = min(len(src), f.route.behavior.line)
+        lo = max(f.line, mark - SNIPPET_LINES)
+        return _numbered(list(enumerate(src[lo - 1 : mark], lo)), mark)
     lo = f.line - SNIPPET_LINES if f.kind == "caller" else f.line
     return _numbered([(n, src[n - 1]) for n in range(max(1, lo), min(len(src), f.line + SNIPPET_LINES) + 1)], f.line)
 
@@ -368,4 +422,8 @@ def _head_anchor(ctx: Context, path: str, base_line: int) -> tuple[str, int | No
 
 def as_lines(facts: list[Fact]) -> list[str]:
     """One line per fact, the id first, for a model prompt: ``[caller:a.py:5] caller, 1 hop, outside the diff: x()``."""
-    return [f"[{f.id}] {f.fact}" + (" (PROOF)" if f.proof else "") + (f": {f.text}" if f.text else "") for f in facts]
+    rows = []
+    for f in facts:
+        text = f.route.describe(f.path) if f.route else f.text
+        rows.append(f"[{f.id}] {f.fact}" + (" (PROOF)" if f.proof else "") + (f": {text}" if text else ""))
+    return rows
