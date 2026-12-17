@@ -50,13 +50,14 @@ Arms:
                 an exit code other than 0 or 3 is a crash, as there.
     ruff        ruff 0.14.14: ``ruff check --select F401 --output-format json --isolated --no-cache <repo>``. The
                 benchmark's ruff_dead also selects F841 (unused locals), which no group scores.
-    ci-lane     code-intel built from this working tree (tools.build_code_intel); its confirmed tier
+    code-intel  code-intel built from this working tree (tools.build_code_intel); its confirmed tier
                 (``dead_status == "dead"``, ``dead_detail`` not "orphaned_chain": nothing refers to the symbol) on
-                Function / Method / Class nodes. ci-lane+unreachable reads the same graph and adds the dead symbols
+                Function / Method / Class nodes. code-intel+unreachable reads the same graph and adds the dead symbols
                 only dead code refers to (the unreachable tier, docs/decisions/0072-dead-code-tiers.md). Each is reported at its ``def`` /
                 ``class`` line from the ast inventory (symbols.py), because code-intel's start line can be the first
-                decorator's line. Unused imports come through the hook ``ci_import_findings``: none at the committed
-                lane, which has no unused-import output; the dead imports a build records once it does.
+                decorator's line. Unused imports come through the hook ``ci_import_findings``: the dead imports the
+                build records. Before 2026-12-16 the two arms were named ci-lane and ci-lane+unreachable; runs
+                cached under those names are still read.
 Scanners run one at a time on an absolute repository path from an empty working directory, with tokens removed from
 their environment and a 600 s timeout each.
 
@@ -65,15 +66,15 @@ no finding matched; 0 when the denominator is 0). ``compare`` gives a paired boo
 resamples, seed 20261216, 95 % percentile interval (linear interpolation): by repository cluster (primary; each
 resample draws the split's repositories with replacement and pools their counts) and by item (secondary).
 
-Split: DEV = py-2026-12, py-2026-12-r2; HELD-OUT = py-2026-12-r3, py-2026-12-r4. ci-lane runs on a HELD-OUT round only
-with ``--allow-heldout`` (the lead runs it once per READY candidate); ``disagreements`` refuses HELD-OUT rounds.
+Split: DEV = py-2026-12, py-2026-12-r2; HELD-OUT = py-2026-12-r3, py-2026-12-r4. code-intel runs on a HELD-OUT round only
+with ``--allow-heldout`` (once per release candidate, never to tune a rule); ``disagreements`` refuses HELD-OUT rounds.
 
     cd code-intel
     PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth validate
     PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth fetch --round all
-    PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth run --round dev --tools skylos,vulture-60,ruff,ci-lane
+    PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth run --round dev --tools skylos,vulture-60,ruff,code-intel
     PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth score --split dev --published
-    PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth compare --split dev --a ci-lane --b skylos
+    PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth compare --split dev --a code-intel --b skylos
 """
 
 from __future__ import annotations
@@ -103,7 +104,7 @@ from typing import Any
 
 from eval.dead.fixtures import ORACLE_PYTHON, WORK, git_env
 from eval.dead.symbols import Index, inventory, tracked_py_files
-from eval.dead.tools import LANE_CLONE, build_code_intel, extract_code_intel, lane_digest, tool_env
+from eval.dead.tools import WORKING_TREE, build_code_intel, extract_code_intel, tool_env, tree_digest
 
 BENCH_SHA = "eb3f447427f4fd1ea0ce51613e940b5a07ce0101"
 SOTA = WORK / "sota"
@@ -128,7 +129,8 @@ SEED = 20261216
 RESAMPLES = 10_000
 Z95 = 1.959964
 
-TOOLS = ("skylos", "vulture-60", "ruff", "ci-lane", "ci-lane+unreachable")
+TOOLS = ("skylos", "vulture-60", "ruff", "code-intel", "code-intel+unreachable")
+LEGACY_ARMS = {"code-intel": "ci-lane", "code-intel+unreachable": "ci-lane+unreachable"}  # names before 2026-12-16
 COMPETITORS = ("skylos", "vulture-60", "ruff")
 PUBLISHED_NAME = {"skylos": "skylos", "vulture-60": "vulture", "ruff": "ruff_dead"}
 TOOL_GROUPS: dict[str, tuple[str, ...]] = {"ruff": ("import",)}  # an arm's output covers only these groups
@@ -924,9 +926,9 @@ def ensure_vulture() -> dict[str, Any]:
     return {"version": version, "python": py}
 
 
-def ensure_ci_lane() -> dict[str, Any]:
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=LANE_CLONE, capture_output=True, text=True, env=git_env()).stdout.strip()
-    return {"version": f"code-intel {head[:10]}", "head": head, "lane_digest": lane_digest()}
+def ensure_code_intel() -> dict[str, Any]:
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=WORKING_TREE, capture_output=True, text=True, env=git_env()).stdout.strip()
+    return {"version": f"code-intel {head[:10]}", "head": head, "tree_digest": tree_digest()}
 
 
 # ----------------------------------------------------------------------------------------------- tool runs
@@ -1197,10 +1199,10 @@ def ci_definition_line(row: dict[str, Any], index: Index) -> int | None:
     return sym.line if sym is not None else None
 
 
-def ci_import_findings(rows: list[dict[str, Any]], rnd: Round, case: Case, tool: str = "ci-lane") -> list[Finding]:
+def ci_import_findings(rows: list[dict[str, Any]], rnd: Round, case: Case, tool: str = "code-intel") -> list[Finding]:
     """code-intel's unused imports, from the graph rows _ci_extract.py prints: the hook for import output.
 
-    code-intel at the committed lane has no unused-import output, so this returns nothing there. A graph that records
+    a code-intel build without unused-import output returns nothing here. A graph that records
     them (the File node's ``dead_imports``) comes out of the extractor as rows of kind "Import": name = the imported
     symbol, qualname = the name it binds, start = its line. The benchmark names an import by what it binds when it
     is aliased (``import numpy as np``: ``np``) and by its dotted name otherwise (``import os.path``), and the
@@ -1215,13 +1217,13 @@ def ci_import_findings(rows: list[dict[str, Any]], rnd: Round, case: Case, tool:
     return out
 
 
-def run_ci_lane(rnd: Round, case: Case, root: Path, meta: dict[str, Any]) -> ToolRun:
-    db = DBS / rnd.name / f"{case.dirname}.ci-lane" / "graph.db"
-    log = _raw_path(rnd, "ci-lane", case, "build.log")
+def run_code_intel(rnd: Round, case: Case, root: Path, meta: dict[str, Any]) -> ToolRun:
+    db = DBS / rnd.name / f"{case.dirname}.code-intel" / "graph.db"
+    log = _raw_path(rnd, "code-intel", case, "build.log")
     t0 = time.monotonic()
     try:
-        build_code_intel("ci-lane", root, db, log, timeout=TIMEOUT)
-        rows = extract_code_intel("ci-lane", db)
+        build_code_intel("code-intel", root, db, log, timeout=TIMEOUT)
+        rows = extract_code_intel("code-intel", db)
     except subprocess.TimeoutExpired:
         return ToolRun(
             RepoRun("timeout"), {"status": "timeout", "elapsed": round(time.monotonic() - t0, 3), "error": f"timeout after {TIMEOUT}s"}
@@ -1229,23 +1231,23 @@ def run_ci_lane(rnd: Round, case: Case, root: Path, meta: dict[str, Any]) -> Too
     except (RuntimeError, subprocess.CalledProcessError) as exc:
         return ToolRun(RepoRun("error"), {"status": "error", "elapsed": round(time.monotonic() - t0, 3), "error": str(exc)[-500:]})
     elapsed = round(time.monotonic() - t0, 3)
-    raw = _raw_path(rnd, "ci-lane", case, "jsonl")
+    raw = _raw_path(rnd, "code-intel", case, "jsonl")
     _write_text(raw, "".join(json.dumps(r) + "\n" for r in rows))
-    return _ci_run("ci-lane", rows, rnd, case, root, {"elapsed": elapsed, "raw": str(raw.relative_to(SOTA))})
+    return _ci_run("code-intel", rows, rnd, case, root, {"elapsed": elapsed, "raw": str(raw.relative_to(SOTA))})
 
 
-def run_ci_lane_unreachable(rnd: Round, case: Case, root: Path, meta: dict[str, Any]) -> ToolRun:
-    """The ci-lane+unreachable arm: the graph the ci-lane arm just built, read with its unreachable tier too."""
-    raw = _raw_path(rnd, "ci-lane", case, "jsonl")
+def run_code_intel_unreachable(rnd: Round, case: Case, root: Path, meta: dict[str, Any]) -> ToolRun:
+    """The code-intel+unreachable arm: the graph the code-intel arm just built, read with its unreachable tier too."""
+    raw = _raw_path(rnd, _stored_name(rnd, "code-intel"), case, "jsonl")
     if not raw.exists():
-        return ToolRun(RepoRun("missing"), {"status": "missing", "error": "run the ci-lane arm first"})
-    return _ci_run("ci-lane+unreachable", _read_jsonl(raw), rnd, case, root, {"elapsed": 0, "raw": str(raw.relative_to(SOTA))})
+        return ToolRun(RepoRun("missing"), {"status": "missing", "error": "run the code-intel arm first"})
+    return _ci_run("code-intel+unreachable", _read_jsonl(raw), rnd, case, root, {"elapsed": 0, "raw": str(raw.relative_to(SOTA))})
 
 
 def _ci_run(tool: str, rows: list[dict[str, Any]], rnd: Round, case: Case, root: Path, info: dict[str, Any]) -> ToolRun:
-    """Findings from code-intel's rows. ci-lane reports its confirmed tier (dead, and nothing refers to it);
-    ci-lane+unreachable adds the dead symbols only dead code refers to (dead_detail "orphaned_chain")."""
-    with_unreachable = tool == "ci-lane+unreachable"
+    """Findings from code-intel's rows. code-intel reports its confirmed tier (dead, and nothing refers to it);
+    code-intel+unreachable adds the dead symbols only dead code refers to (dead_detail "orphaned_chain")."""
+    with_unreachable = tool == "code-intel+unreachable"
     index = Index(inventory(root, tracked_py_files(root)))
     findings, unplaced = [], 0
     for r in rows:
@@ -1267,8 +1269,8 @@ RUNNERS: dict[str, tuple[Callable[[], dict[str, Any]], Callable[[Round, Case, Pa
     "skylos": (ensure_skylos, run_skylos),
     "vulture-60": (ensure_vulture, run_vulture),
     "ruff": (ensure_ruff, run_ruff),
-    "ci-lane": (ensure_ci_lane, run_ci_lane),
-    "ci-lane+unreachable": (ensure_ci_lane, run_ci_lane_unreachable),
+    "code-intel": (ensure_code_intel, run_code_intel),
+    "code-intel+unreachable": (ensure_code_intel, run_code_intel_unreachable),
 }
 
 
@@ -1281,8 +1283,8 @@ def _dirty(root: Path) -> int:
 
 
 def run_round(rnd: Round, tools: list[str], allow_heldout: bool = False) -> None:
-    if any(t.startswith("ci-lane") for t in tools) and rnd.split != "dev" and not allow_heldout:
-        raise SystemExit(f"{rnd.name} is HELD-OUT: ci-lane runs there only with --allow-heldout (the lead, once per READY)")
+    if any(t.startswith("code-intel") for t in tools) and rnd.split != "dev" and not allow_heldout:
+        raise SystemExit(f"{rnd.name} is HELD-OUT: code-intel runs there only with --allow-heldout (once per release candidate)")
     for tool in tools:
         ensure, runner = RUNNERS[tool]
         meta = ensure()
@@ -1313,7 +1315,7 @@ def run_round(rnd: Round, tools: list[str], allow_heldout: bool = False) -> None
         }
         _write_json(out / f"{tool}.runs.json", record)
         statuses = Counter(r["status"] for r in repos.values())
-        extra = {k: v for k, v in meta.items() if k in ("wheel", "wheel_sha256", "python", "env", "lane_digest", "head")}
+        extra = {k: v for k, v in meta.items() if k in ("wheel", "wheel_sha256", "python", "env", "tree_digest", "lane_digest", "head")}
         elapsed = round(sum(float(r.get("elapsed") or 0) for r in repos.values()), 1)
         RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
         with RUN_LOG.open("a", encoding="utf-8") as fh:
@@ -1322,25 +1324,31 @@ def run_round(rnd: Round, tools: list[str], allow_heldout: bool = False) -> None
             )
 
 
+def _stored_name(rnd: Round, tool: str) -> str:
+    """The name *tool*'s run of *rnd* is cached under: its own, or the name it had before 2026-12-16."""
+    old = LEGACY_ARMS.get(tool)
+    if old and not (RUNS / rnd.name / f"{tool}.runs.json").exists() and (RUNS / rnd.name / f"{old}.runs.json").exists():
+        return old
+    return tool
+
+
 def load_runs(rnd: Round, tool: str) -> dict[str, RepoRun] | None:
-    """Our cached run of *tool* on *rnd* (None if it never ran). A stale ci-lane run is flagged on stderr."""
-    out = RUNS / rnd.name
-    if not (out / f"{tool}.runs.json").exists():
+    """Our cached run of *tool* on *rnd* (None if it never ran). A stale code-intel run is flagged on stderr."""
+    out, stored = RUNS / rnd.name, _stored_name(rnd, tool)
+    if not (out / f"{stored}.runs.json").exists():
         return None
-    record = _read_json(out / f"{tool}.runs.json")
-    if tool.startswith("ci-lane") and record["meta"].get("lane_digest") != lane_digest():
-        print(
-            f"warning: {rnd.name} ci-lane ran at lane digest {record['meta'].get('lane_digest')}, the tree is now {lane_digest()}",
-            file=sys.stderr,
-        )
+    record = _read_json(out / f"{stored}.runs.json")
+    ran_at = record["meta"].get("tree_digest", record["meta"].get("lane_digest"))
+    if tool in LEGACY_ARMS and ran_at != tree_digest():
+        print(f"warning: {rnd.name} {tool} ran at tree digest {ran_at}, the tree is now {tree_digest()}", file=sys.stderr)
     findings: dict[str, list[Finding]] = defaultdict(list)
-    for r in _read_jsonl(out / f"{tool}.jsonl"):
-        findings[r["repo"]].append(Finding(r["tool"], r["round"], r["repo"], r["file"], int(r["line"]), r["symbol"], r["kind"]))
+    for r in _read_jsonl(out / f"{stored}.jsonl"):
+        findings[r["repo"]].append(Finding(tool, r["round"], r["repo"], r["file"], int(r["line"]), r["symbol"], r["kind"]))
     return {repo: RepoRun(info["status"], findings.get(repo, [])) for repo, info in record["repos"].items()}
 
 
 def run_versions(rnd: Round, tool: str) -> str:
-    f = RUNS / rnd.name / f"{tool}.runs.json"
+    f = RUNS / rnd.name / f"{_stored_name(rnd, tool)}.runs.json"
     return _read_json(f)["meta"].get("version", "?") if f.exists() else "?"
 
 
@@ -1509,7 +1517,7 @@ def compare(rounds: list[Round], a: str, b: str, groups: tuple[str, ...] = REPOR
 
 
 def _ci_rows(rnd: Round, case: Case) -> list[dict[str, Any]]:
-    raw = RUNS / rnd.name / "raw" / "ci-lane" / f"{case.dirname}.jsonl"
+    raw = RUNS / rnd.name / "raw" / _stored_name(rnd, "code-intel") / f"{case.dirname}.jsonl"
     if not raw.exists():
         return []
     index = Index(inventory(rnd.repo_dir(case), tracked_py_files(rnd.repo_dir(case))))
@@ -1523,17 +1531,17 @@ def _ci_rows(rnd: Round, case: Case) -> list[dict[str, Any]]:
 
 
 def disagreements(rnd: Round) -> str:
-    """Every scored item where ci-lane's verdict differs from the label or from Skylos's (DEV rounds only)."""
+    """Every scored item where code-intel's verdict differs from the label or from Skylos's (DEV rounds only)."""
     if rnd.split != "dev":
         raise SystemExit(f"{rnd.name} is HELD-OUT: per-item lists are DEV only")
-    scores, present = scored([rnd], ["ci-lane", "skylos"])
-    if present != ["ci-lane", "skylos"]:
-        raise SystemExit(f"need cached ci-lane and skylos runs on {rnd.name}")
+    scores, present = scored([rnd], ["code-intel", "skylos"])
+    if present != ["code-intel", "skylos"]:
+        raise SystemExit(f"need cached code-intel and skylos runs on {rnd.name}")
     s = scores[0]
     lines = [
-        f"### {rnd.name}: items where ci-lane disagrees with the label or with Skylos",
+        f"### {rnd.name}: items where code-intel disagrees with the label or with Skylos",
         "",
-        "| item | repo | file:line | kind | symbol | label | ci-lane | skylos | code-intel status: reason / detail / evidence |",
+        "| item | repo | file:line | kind | symbol | label | code-intel | skylos | code-intel status: reason / detail / evidence |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for case in rnd.cases:
@@ -1541,7 +1549,7 @@ def disagreements(rnd: Round) -> str:
         for it in rnd.items_of(case.repo):
             if not it.scored:
                 continue
-            ci = "dead" if s.hit("ci-lane", it) else "alive"
+            ci = "dead" if s.hit("code-intel", it) else "alive"
             sk = "dead" if s.hit("skylos", it) else "alive"
             if ci == it.label and ci == sk:
                 continue
@@ -1576,6 +1584,12 @@ def disagreements(rnd: Round) -> str:
 # ----------------------------------------------------------------------------------------------- CLI
 
 
+def _arm_names(arg: str) -> list[str]:
+    """The arms a comma-separated --tools value names; a name from before 2026-12-16 means its arm."""
+    renamed = {old: new for new, old in LEGACY_ARMS.items()}
+    return [renamed.get(t, t) for t in arg.split(",") if t]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m eval.dead.groundtruth", description=(__doc__ or "").split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1589,7 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("run", help="run arms on a round and cache their findings")
     p.add_argument("--round", required=True)
     p.add_argument("--tools", default=",".join(COMPETITORS))
-    p.add_argument("--allow-heldout", action="store_true", help="let ci-lane run on a HELD-OUT round (the lead, once per READY)")
+    p.add_argument("--allow-heldout", action="store_true", help="let code-intel run on a HELD-OUT round (once per release candidate)")
     p = sub.add_parser("score", help="tp / fp / fn, precision, recall and F1 of cached runs")
     p.add_argument("--round", nargs="*", default=[])
     p.add_argument("--split", choices=sorted(SPLITS))
@@ -1603,7 +1617,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--a", required=True)
     p.add_argument("--b", required=True)
     p.add_argument("--overlay", type=Path, help="directory of <round>.json label overlays: score a secondary label set")
-    p = sub.add_parser("disagreements", help="per-item list where ci-lane disagrees with the label or Skylos (DEV only)")
+    p = sub.add_parser("disagreements", help="per-item list where code-intel disagrees with the label or Skylos (DEV only)")
     p.add_argument("--round", required=True)
     args = ap.parse_args(argv)
 
@@ -1617,7 +1631,7 @@ def main(argv: list[str] | None = None) -> int:
             fetch_round(load_round(name), args.force)
         return 0
     if args.cmd == "run":
-        tools = [t for t in args.tools.split(",") if t]
+        tools = _arm_names(args.tools)
         unknown = set(tools) - set(RUNNERS)
         if unknown:
             raise SystemExit(f"unknown tools {sorted(unknown)}: {', '.join(RUNNERS)}")
@@ -1633,9 +1647,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("give --round or --split")
     rounds = [load_round(n, args.overlay) for n in dict.fromkeys(names)]
     if args.cmd == "score":
-        print(score_report(rounds, [t for t in args.tools.split(",") if t], args.published, args.per_round))
+        print(score_report(rounds, _arm_names(args.tools), args.published, args.per_round))
     elif args.cmd == "compare":
-        print(compare(rounds, args.a, args.b))
+        a, b = _arm_names(f"{args.a},{args.b}")
+        print(compare(rounds, a, b))
     return 0
 
 

@@ -37,8 +37,8 @@ The confirmed list mixed both kinds, and the second kind did most of the damage:
    The pull-request report is unchanged: it flags a changed symbol whose `dead_status` is "dead", in either tier. A
    diff that leaves code reachable only from dead code has still added dead code.
 3. Measurement reports both tiers. The skylos-groundtruth harness (`eval/dead/groundtruth.py`) scores:
-   - `ci-lane`: the confirmed tier, against the labels as published;
-   - `ci-lane+unreachable`: both tiers, from the same graph.
+   - `code-intel`: the confirmed tier, against the labels as published;
+   - `code-intel+unreachable`: both tiers, from the same graph.
 
    Both arms are also scored against a secondary label set: the published labels, with references from dead code
    discounted under the rubric's own rule. Under that set, both tiers together are the arm the rubric matches.
@@ -60,7 +60,21 @@ The confirmed list mixed both kinds, and the second kind did most of the damage:
 
 - Tests: `code_intel/tests/test_dead_code_tiers.py`. Each kind lands in its tier; the tool lists Confirmed dead before
   Unreachable; the two tiers share one limit; the hints count both.
-- skylos-groundtruth, DEV rounds only (`python -m eval.dead.groundtruth score --split dev`), definitions:
+- skylos-groundtruth, DEV rounds only, definitions. Measured at code-intel e7b8c70, the branch as it merged (its
+  commits landed unchanged as 6bedb76..66421f0). From the repository root, in the environment eval/dead/README.md
+  sets up:
+
+  ```bash
+  python -m eval.dead.groundtruth fetch-bench --slug duriantaco/skylos-groundtruth
+  python -m eval.dead.groundtruth fetch --round dev
+  python -m eval.dead.groundtruth run --round dev --tools code-intel,code-intel+unreachable
+  python -m eval.dead.groundtruth score --split dev --tools code-intel,code-intel+unreachable
+  python -m eval.dead.groundtruth score --split dev --tools code-intel,code-intel+unreachable --overlay DIR
+  ```
+
+  The first `score` uses the labels as published (the default). The second scores the secondary set: `--overlay`
+  reads a directory of `<round>.json` label corrections, which is kept outside this repository. (`--published` only
+  adds the benchmark's own published scores of the competitors.)
   - published labels: the confirmed tier scores precision 0.71 (22/31), recall 0.96, F1 0.815; both tiers score
     precision 0.22 (23/106), F1 0.357;
   - secondary labels (references from dead code discounted): the confirmed tier alone has recall 0.31 (F1 0.431),

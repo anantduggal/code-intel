@@ -55,11 +55,11 @@ and unused-import plants are reported as their own strata.
 ## Tools under test
 | name | what |
 |---|---|
-| `ci-base` | code-intel at d5d1d2c (before the dead-code false-positive work) |
-| `ci-main` | code-intel at 81a8c9a, frozen so the pre-registered baseline does not move |
-| `ci-now` | code-intel at the current main: `tools/main-now`, a worktree moved to origin/main; its cache is keyed by that commit (last run: 8d34098) |
-| `ci-proto8` | 81a8c9a plus the call-graph resolver prototypes (protos 1-8 + value references): "the call graph after the resolver work lands". It splits call-graph recall from classification. |
-| `ci-lane` | this branch |
+| `code-intel-base` | code-intel at d5d1d2c (before the dead-code false-positive work) |
+| `code-intel-main` | code-intel at 81a8c9a, frozen so the pre-registered baseline does not move |
+| `code-intel-now` | code-intel at the current main: `tools/main-now`, a worktree moved to origin/main; its cache is keyed by that commit (last run: 8d34098) |
+| `code-intel-proto8` | 81a8c9a plus the call-graph resolver prototypes (protos 1-8 + value references): "the call graph after the resolver work lands". It splits call-graph recall from classification. |
+| `code-intel` | this working tree: the change under test |
 | `vulture-60`, `vulture-100` | vulture 2.16 at `--min-confidence 60` / `100`, run on the whole repo (tests included, as its users run it) |
 
 ## Run
@@ -86,32 +86,39 @@ evaluation; nothing from it enters code-intel. Its module docstring covers:
 
 `validate` comes first. It rescores the benchmark's published raw outputs and must reproduce its published scores.
 
-Two code-intel arms are scored. `ci-lane` is the confirmed tier. `ci-lane+unreachable` reads the same graph with the
-unreachable tier added.
+Two code-intel arms are scored. `code-intel` is the confirmed tier. `code-intel+unreachable` reads the same graph
+with the unreachable tier added. Before 2026-12-16 they were named `ci-lane` and `ci-lane+unreachable`; runs cached
+under those names are still read, and `--tools` still accepts them.
 
 ```bash
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth fetch-bench --slug duriantaco/skylos-groundtruth
 PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth validate
-PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth run --round dev --tools skylos,vulture-60,ruff,ci-lane,ci-lane+unreachable
-PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth compare --split dev --a ci-lane --b skylos
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth fetch --round dev
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth run --round dev --tools skylos,vulture-60,ruff,code-intel,code-intel+unreachable
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth score --split dev
+PYTHONPATH=. ../venvs/oracle/bin/python -m eval.dead.groundtruth compare --split dev --a code-intel --b skylos
 ```
 
+`score` and `compare` use the labels as published. `--overlay <dir>` scores a secondary label set instead: a directory
+of `<round>.json` label corrections. `score --published` adds the benchmark's own published scores of the competitors.
+
 ## Results (2026-12-16; click 8.1.8, rich 13.9.4)
-`ci-lane` is the change that adds this directory. Precision: the deletion oracle on every confirmed flag, or a seeded
+The `code-intel` rows are the change that added this directory. Precision: the deletion oracle on every confirmed flag, or a seeded
 50. Planted: 54 dead plants per repo. History: 10 (click) and 12 (rich) maintainer deletions. The "possibly" column is
 the hidden tier (its precision bar is 0.60).
 
 | repo | tool | confirmed flagged | precision strict (n) | planted recall | history recall (n) | pooled recall (pool) | F1 planted / history | possibly tier: flagged, precision |
 |---|---|---|---|---|---|---|---|---|
-| click | ci-base | 409 | 0.02 (50) | 0.83 | 0.90 (10) | 0.50 (6) | 0.04 / 0.04 | 10, 0.00 (10) |
-| click | ci-main | 3 | 1.00 (3) | 0.72 | 0.70 (10) | 0.50 (6) | 0.84 / 0.82 | 51, 0.00 (50) |
-| click | ci-proto8 | 3 | 1.00 (3) | 0.72 | 0.70 (10) | 0.50 (6) | 0.84 / 0.82 | 36, 0.00 (36) |
-| click | ci-lane | 3 | 1.00 (3) | 0.83 | 0.90 (10) | 0.50 (6) | 0.91 / 0.95 | — |
+| click | code-intel-base | 409 | 0.02 (50) | 0.83 | 0.90 (10) | 0.50 (6) | 0.04 / 0.04 | 10, 0.00 (10) |
+| click | code-intel-main | 3 | 1.00 (3) | 0.72 | 0.70 (10) | 0.50 (6) | 0.84 / 0.82 | 51, 0.00 (50) |
+| click | code-intel-proto8 | 3 | 1.00 (3) | 0.72 | 0.70 (10) | 0.50 (6) | 0.84 / 0.82 | 36, 0.00 (36) |
+| click | code-intel | 3 | 1.00 (3) | 0.83 | 0.90 (10) | 0.50 (6) | 0.91 / 0.95 | — |
 | click | vulture-60 | 94 | 0.08 (50) | 0.83 | 0.80 (10) | 1.00 (6) | 0.15 / 0.14 | — |
 | click | vulture-100 | 0 | — (0) | 0.00 | 0.00 (10) | 0.00 (6) | — / — | — |
-| rich | ci-base | 663 | 0.02 (50) | 0.83 | 1.00 (12) | 0.62 (8) | 0.04 / 0.04 | 99, 0.00 (50) |
-| rich | ci-main | 3 | 1.00 (3) | 0.72 | 0.83 (12) | 0.38 (8) | 0.84 / 0.91 | 39, 0.05 (39) |
-| rich | ci-proto8 | 3 | 1.00 (3) | 0.72 | 0.83 (12) | 0.38 (8) | 0.84 / 0.91 | 30, 0.07 (30) |
-| rich | ci-lane | 4 | 1.00 (4) | 0.83 | 1.00 (12) | 0.50 (8) | 0.91 / 1.00 | 4, 0.00 (4) |
+| rich | code-intel-base | 663 | 0.02 (50) | 0.83 | 1.00 (12) | 0.62 (8) | 0.04 / 0.04 | 99, 0.00 (50) |
+| rich | code-intel-main | 3 | 1.00 (3) | 0.72 | 0.83 (12) | 0.38 (8) | 0.84 / 0.91 | 39, 0.05 (39) |
+| rich | code-intel-proto8 | 3 | 1.00 (3) | 0.72 | 0.83 (12) | 0.38 (8) | 0.84 / 0.91 | 30, 0.07 (30) |
+| rich | code-intel | 4 | 1.00 (4) | 0.83 | 1.00 (12) | 0.50 (8) | 0.91 / 1.00 | 4, 0.00 (4) |
 | rich | vulture-60 | 81 | 0.12 (50) | 0.83 | 0.83 (12) | 0.75 (8) | 0.21 / 0.21 | — |
 | rich | vulture-100 | 0 | — (0) | 0.00 | 0.00 (12) | 0.00 (8) | — / — | — |
 
@@ -129,15 +136,16 @@ Each control is live code that no call in the repo reaches. There are 3 of each 
 constant read only in an f-string, getattr with a computed name, a closure registration, dict dispatch, and a
 framework hook. The framework hooks are Flask / pluggy / Django / Celery / FastAPI handlers in a new private module;
 the frameworks are not installed. A control the confirmed tier flags is a false positive. The rows are for click and
-rich; on code-intel, ci-base and ci-main flag 2/3 framework hooks (17/18 and 11/18). ci-now has the framework
+rich; on code-intel, code-intel-base and code-intel-main flag 2/3 framework hooks (17/18 and 11/18).
+code-intel-now has the framework
 plug-ins: they cover all but the pluggy marker bound to a custom name, the same on all three repos.
 
 | tool | registry decorator | f-string read | getattr prefix | closure registration | dict dispatch | framework hook | flagged |
 |---|---|---|---|---|---|---|---|
-| ci-base | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 18/18 |
-| ci-main | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 3/3 | 12/18 |
-| ci-now (8d34098) | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 1/3 | 10/18 |
-| ci-lane | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/18 |
+| code-intel-base | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 18/18 |
+| code-intel-main | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 3/3 | 12/18 |
+| code-intel-now (8d34098) | 3/3 | 3/3 | 3/3 | 0/3 | 0/3 | 1/3 | 10/18 |
+| code-intel | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/3 | 0/18 |
 | vulture-60 | 3/3 | 0/3 | 3/3 | 1/3 | 0/3 | 3/3 | 10/18 |
 
-Dead-plant recall stayed at 0.83 when the controls went to 0 (ci-main and ci-now: 0.72).
+Dead-plant recall stayed at 0.83 when the controls went to 0 (code-intel-main and code-intel-now: 0.72).
