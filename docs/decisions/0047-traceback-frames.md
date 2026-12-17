@@ -70,7 +70,7 @@ holds 20 of the 27 file@5 misses, and is where the next ranking work goes.
 - func@10 is 55 -> 58: 3 won, none lost, sign test p = 0.25. It is kept as a targeted fix that loses nothing, not
   claimed as a gain.
 - Linking cost: a median of 0.42 ms per issue with frames, 0.61 ms without, over the 18 issues with frames
-  (`EntityLinker.link`, each issue's median of 50 warm calls; an 18-core arm64 Mac, alone in a timing slot). Either
+  (`EntityLinker.link`, each issue's median of 50 warm calls; an 18-core arm64 machine, alone in a timing slot). Either
   way it is well under a millisecond, a negligible part of a search.
 
 ## Consequences

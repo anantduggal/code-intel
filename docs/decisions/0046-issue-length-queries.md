@@ -83,7 +83,7 @@ python eval/localization/run.py --tasks <...> --ids eval/localization/django_102
   read.
 - The retrieval suite (exact, literal, concept, scoped and nonsense queries on code-intel, click and rich) is
   unchanged: `python eval/retrieval/run.py --retriever engine`.
-- Speed, from a one-off profile of the first 20 Django tasks on a warm engine on one arm64 Mac (no committed
+- Speed, from a one-off profile of the first 20 Django tasks on a warm engine on one arm64 machine (no committed
   command, so not rerunnable as stated): linking, members, neighbours and fusion take about 0.4 ms of an issue query.
   The fast paths took the 20-task p50 from 23.2 to 9.3 ms and p95 from 69.1 to 23.1 ms.
 - The fast paths change no score: `code_intel/tests/test_search_fast_paths.py` checks it bit for bit (scores,
