@@ -88,15 +88,13 @@ def assemble_context(
         intent_store: Optional IntentStore for semantic intent search.
         repo_path: Path to the git repository root.
         scope: Scope string -- PR number (digits), commit range (contains ".."),
-               or "recent" for changes since last synthesis run.
+               "recent" for changes since the last synthesis run, or any other git ref.
 
     Returns:
         AssembledContext with all gathered data.
     """
     resolved = _resolve_scope(repo_path, scope, adapter)
-    symbols = resolved.symbols
-    commits = resolved.commits
-    symbol_ids = [s["id"] for s in symbols]
+    symbol_ids = [s["id"] for s in resolved.symbols]
 
     # -- Structural context --
     blast_radius = _gather_blast_radius(adapter, symbol_ids[:_MAX_BLAST_RADIUS_SYMBOLS])
@@ -105,24 +103,24 @@ def assemble_context(
 
     # -- Intent context --
     intent_results: list[dict[str, Any]] = []
-    if intent_store is not None and commits:
-        query_text = " ".join(c.get("subject", "") for c in commits)[:500]
+    if intent_store is not None and resolved.commits:
+        query_text = " ".join(c.get("subject", "") for c in resolved.commits)[:500]
         try:
             intent_results = intent_store.search(query_text, top_k=20, top_n=10)
         except Exception:
             logger.warning("IntentStore search failed; continuing without intent results")
 
     # -- Code context --
-    entry_points, key_functions, helpers = _classify_and_fetch_code(adapter, symbols)
+    entry_points, key_functions, helpers = _classify_and_fetch_code(adapter, resolved.symbols)
 
     return AssembledContext(
-        scope_description=resolved.description,
+        scope_description=resolved.label,
         changed_files=resolved.files,
-        changed_symbols=symbols,
+        changed_symbols=resolved.symbols,
         blast_radius=blast_radius,
         processes=processes,
         communities=communities,
-        commit_messages=commits,
+        commit_messages=resolved.commits,
         pr_description=resolved.pr_description,
         pr_comments=resolved.pr_comments,
         intent_results=intent_results,
@@ -138,18 +136,21 @@ def assemble_context(
 
 
 @dataclass(frozen=True)
-class _Scope:
-    """What a scope resolves to: the files and symbols it changes, and the intent text behind them."""
+class _ResolvedScope:
+    """What a scope resolves to: the files and symbols it changes, and the intent text behind them.
 
-    description: str
-    files: list[str]
-    symbols: list[dict[str, Any]]
-    commits: list[dict[str, str]]
+    ``label`` names the scope in the docs ("PR #12", "commits a..b"); ``pr_description`` is a PR's body.
+    """
+
+    label: str
+    files: list[str] = field(default_factory=list)
+    symbols: list[dict[str, Any]] = field(default_factory=list)
+    commits: list[dict[str, str]] = field(default_factory=list)
     pr_description: str = ""
     pr_comments: list[str] = field(default_factory=list)
 
 
-def _resolve_scope(repo_path: Path, scope: str, adapter: KuzuAdapter) -> _Scope:
+def _resolve_scope(repo_path: Path, scope: str, adapter: KuzuAdapter) -> _ResolvedScope:
     """Resolve a scope string: a PR number (digits), a commit range (contains ".."), "recent", or any other git ref."""
     if scope.isdigit():
         return _resolve_pr_scope(repo_path, int(scope), adapter)
@@ -160,20 +161,27 @@ def _resolve_scope(repo_path: Path, scope: str, adapter: KuzuAdapter) -> _Scope:
     return _resolve_range_scope(repo_path, scope, adapter, f"ref {scope}")
 
 
-def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: KuzuAdapter) -> _Scope:
+def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: KuzuAdapter) -> _ResolvedScope:
     """Resolve a PR: its files and their symbols, its body, its comments and reviews, and its commits.
 
-    A PR ``gh`` can't show resolves to nothing but its description.
+    A PR ``gh`` can't show resolves to its label alone.
     """
+    label = f"PR #{pr_number}"
     pr_data = _fetch_pr_details(repo_path, pr_number)
     if pr_data is None:
-        return _Scope(f"PR #{pr_number}", [], [], [])
+        return _ResolvedScope(label)
     file_paths = _pr_file_paths(pr_data.get("files", []))
     pr_desc = str(pr_data.get("body", "") or "")
     pr_comments = _bodies_with_text(pr_data.get("comments", [])) + _bodies_with_text(pr_data.get("reviews", []))
     commits = _git_log_commits(repo_path, f"--grep=#{pr_number}", max_commits=20) or _title_as_commit(pr_data, pr_desc)
-    symbols = _python_symbols(adapter, file_paths)
-    return _Scope(f"PR #{pr_number}", file_paths, symbols, commits, pr_desc, pr_comments)
+    return _ResolvedScope(
+        label,
+        files=file_paths,
+        symbols=_python_symbols(adapter, file_paths),
+        commits=commits,
+        pr_description=pr_desc,
+        pr_comments=pr_comments,
+    )
 
 
 def _pr_file_paths(files: object) -> list[str]:
@@ -193,7 +201,10 @@ def _bodies_with_text(items: object) -> list[str]:
 
 
 def _title_as_commit(pr_data: dict[str, object], pr_desc: str) -> list[dict[str, str]]:
-    """A stand-in commit made of the PR's title and body, for a PR whose number no commit message mentions."""
+    """A stand-in commit made of the PR's title and body, for a PR whose number no commit message mentions.
+
+    One commit, or none when the PR has no title.
+    """
     title = str(pr_data.get("title", ""))
     return [{"sha": "", "subject": title, "body": pr_desc[:500]}] if title else []
 
@@ -204,15 +215,15 @@ def _python_symbols(adapter: KuzuAdapter, files: list[str]) -> list[dict[str, An
     return _map_files_to_nodes(adapter, py_files) if py_files else []
 
 
-def _resolve_range_scope(repo_path: Path, ref: str, adapter: KuzuAdapter, description: str) -> _Scope:
+def _resolve_range_scope(repo_path: Path, ref: str, adapter: KuzuAdapter, label: str) -> _ResolvedScope:
     """Resolve a commit range (or a ref) to the files it changes, their symbols, and its commits."""
     changed_files = _get_changed_files(str(repo_path), ref)
     symbols = _python_symbols(adapter, changed_files)
     commits = _git_log_commits(repo_path, ref, max_commits=100)
-    return _Scope(description, changed_files, symbols, commits)
+    return _ResolvedScope(label, files=changed_files, symbols=symbols, commits=commits)
 
 
-def _resolve_recent_scope(repo_path: Path, adapter: KuzuAdapter) -> _Scope:
+def _resolve_recent_scope(repo_path: Path, adapter: KuzuAdapter) -> _ResolvedScope:
     """Resolve 'recent' scope: the commits after the last run the state file records, else the last 7 days'."""
     last_run = _read_state_file(repo_path)
     ref_arg = "--since=7.days.ago" if last_run is None else f"--after={last_run}"
@@ -229,7 +240,7 @@ def _resolve_recent_scope(repo_path: Path, adapter: KuzuAdapter) -> _Scope:
         shas = []
 
     if not shas:
-        return _Scope("recent changes", [], [], [])
+        return _ResolvedScope("recent changes")
     # git log lists newest first: the range runs from just before the oldest commit to the newest.
     return _resolve_range_scope(repo_path, f"{shas[-1]}^..{shas[0]}", adapter, "recent changes")
 
@@ -507,6 +518,7 @@ def _is_entry_point(decorators_str: str) -> bool:
 
 # Directory groups with fewer symbols than this are merged into a misc bucket.
 _MISC_MIN_SYMBOLS = 5
+_MISC = "(misc)"
 
 
 def _dir_prefix(file_path: str, depth: int = 2) -> str:
@@ -541,12 +553,12 @@ def split_context_by_directory(ctx: AssembledContext, depth: int = 2) -> list[As
     Returns:
         List of AssembledContext chunks, one per directory group.
     """
-    groups = _symbols_by_directory(ctx.changed_symbols, depth)
-    files = _files_by_group(ctx.changed_files, groups, depth)
+    groups = _symbol_groups(ctx.changed_symbols, depth)
+    files = _file_groups(ctx.changed_files, groups, depth)
     chunks: list[AssembledContext] = []
     for prefix in sorted(groups):
         symbols = groups[prefix]
-        chunk = _chunk(ctx, prefix, symbols, files.get(prefix, []))
+        chunk = _directory_chunk(ctx, prefix, symbols, files.get(prefix, []))
         if len(symbols) > _MAX_CHUNK_SYMBOLS and depth < 5:
             logger.info("Chunk [%s] has %d symbols, splitting deeper (depth %d)", prefix, len(symbols), depth + 1)
             chunks.extend(split_context_by_directory(chunk, depth=depth + 1))
@@ -555,28 +567,36 @@ def split_context_by_directory(ctx: AssembledContext, depth: int = 2) -> list[As
     return chunks
 
 
-def _symbols_by_directory(symbols: list[dict[str, Any]], depth: int) -> dict[str, list[dict[str, Any]]]:
-    """Group symbols by their file's directory prefix; groups under ``_MISC_MIN_SYMBOLS`` pool into ``(misc)``."""
+def _symbol_groups(symbols: list[dict[str, Any]], depth: int) -> dict[str, list[dict[str, Any]]]:
+    """Group symbols by their file's directory prefix; groups under ``_MISC_MIN_SYMBOLS`` pool into ``_MISC``."""
     by_prefix: dict[str, list[dict[str, Any]]] = {}
     for sym in symbols:
         by_prefix.setdefault(_dir_prefix(sym.get("file_path", ""), depth=depth), []).append(sym)
-    groups = {prefix: syms for prefix, syms in by_prefix.items() if len(syms) >= _MISC_MIN_SYMBOLS}
-    misc = [sym for syms in by_prefix.values() if len(syms) < _MISC_MIN_SYMBOLS for sym in syms]
+    groups: dict[str, list[dict[str, Any]]] = {}
+    misc: list[dict[str, Any]] = []
+    for prefix, syms in by_prefix.items():
+        if len(syms) < _MISC_MIN_SYMBOLS:
+            misc.extend(syms)
+        else:
+            groups[prefix] = syms
     if misc:
-        groups["(misc)"] = misc
+        groups[_MISC] = misc
     return groups
 
 
-def _files_by_group(files: list[str], groups: dict[str, list[dict[str, Any]]], depth: int) -> dict[str, list[str]]:
-    """Each changed file under its directory's group, or under ``(misc)`` when that directory has no group."""
+def _file_groups(files: list[str], groups: dict[str, list[dict[str, Any]]], depth: int) -> dict[str, list[str]]:
+    """Each changed file under its directory's group, or under ``_MISC`` when that directory has no group.
+
+    A file filed under ``_MISC`` when no symbol was pooled there lands in no chunk.
+    """
     by_group: dict[str, list[str]] = {}
     for path in files:
         prefix = _dir_prefix(path, depth=depth)
-        by_group.setdefault(prefix if prefix in groups else "(misc)", []).append(path)
+        by_group.setdefault(prefix if prefix in groups else _MISC, []).append(path)
     return by_group
 
 
-def _chunk(ctx: AssembledContext, prefix: str, symbols: list[dict[str, Any]], files: list[str]) -> AssembledContext:
+def _directory_chunk(ctx: AssembledContext, prefix: str, symbols: list[dict[str, Any]], files: list[str]) -> AssembledContext:
     """One directory's chunk: its own files, symbols and their code.
 
     The graph aggregates and the intent data stay whole in every chunk, so each chunk still sees impact that crosses
