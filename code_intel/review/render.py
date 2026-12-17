@@ -126,7 +126,7 @@ def render_answer(report: Report, answer: Answer) -> str:
     out = [_header(report, answer), "", answer.headline(), *_prefixed("INCOMPLETE REVIEW: ", report.problems)]
     for n, issue in enumerate(answer.issues, 1):
         out += ["", f"{n}  {issue.severity.upper():12} {_loc(issue.path, issue.line)}" + _sym(issue.symbol),
-                f"   {issue.what}"]
+                f"   {_flat(issue.what)}"]
         out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
         out += [f"   fix        {issue.fix}"] if issue.fix else []
         out += [f"   severity   {issue.why}"] if issue.why else []
@@ -141,7 +141,7 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
              *_prefixed("> **Incomplete review:** ", report.problems, end="\n")]
     if answer.issues:
         lines += ["| # | severity | where | what |", "|---|---|---|---|"]
-        lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {i.what} |" for n, i in enumerate(answer.issues, 1)]
+        lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
     for n, issue in enumerate(answer.issues, 1):
         lines += ["", f"#### {n}. {issue.severity.upper()} · `{_loc(issue.path, issue.line)}`", "", issue_comment(issue)]
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
@@ -166,9 +166,33 @@ def _header(report: Report, answer: Answer) -> str:
 
 
 def _cite(c: Cite, md: bool = False) -> str:
+    """One evidence line. The cited code is its first non-blank line (… when more was cut), so a snippet of several
+    lines, a diff hunk say, never breaks the layout or a Markdown code span."""
     where, sym = (f"`{_loc(c.path, c.line)}`" if md else _loc(c.path, c.line)), (f" `{c.symbol}`" if c.symbol else "")
-    text = f": `{c.text}`" if md and c.text else f": {c.text}" if c.text else ""
+    code = _first_line(c.text)
+    text = f": {_code(code)}" if md and code else f": {code}" if code else ""
     return f"{where}{sym}{text}" + (f"  (code-intel: {c.fact})" if c.fact else "")
+
+
+def _first_line(text: str, cap: int = 160) -> str:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    first = lines[0] if lines else ""
+    return first[:cap] + (" …" if len(lines) > 1 or len(first) > cap else "")
+
+
+def _flat(text: str) -> str:
+    """A sentence on one line: newlines and runs of spaces become one space."""
+    return " ".join(text.split())
+
+
+def _cell(text: str) -> str:
+    """*text* as one Markdown table cell: on one line, its pipes escaped."""
+    return _flat(text).replace("|", "\\|")
+
+
+def _code(text: str) -> str:
+    """*text* as a Markdown code span, fenced with two backticks when it holds one."""
+    return f"`` {text} ``" if "`" in text else f"`{text}`"
 
 
 def _sym(symbol: str) -> str:

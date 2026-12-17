@@ -3,10 +3,11 @@
 `code-intel review` reviews a change with the code graph. It builds the graph of both sides of the diff in memory
 (cached by git tree) and compares them, so every finding is a fact about the code with `path:line` evidence,
 including the call sites in files the change never touched. It needs no graph database: it reads both commits from
-git.
+git. By default a model reviews the change over those facts, and code-intel checks every issue it raises
+([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
 
 ```
-$ code-intel review main...HEAD          # what the PR shows; also A..B, A (vs the working tree), or nothing
+$ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree), or nothing
 ✖ ERROR   broken-call               src/click/_base_utils.py:7  (confidence 0.95)
     9 call(s) of `_split_opt` no longer match its signature
     `_split_opt` takes `(opt, sep)` (was `(opt)`); 9 call site(s) would raise TypeError, 9 in files this change does not touch.
@@ -22,11 +23,78 @@ $ code-intel review main...HEAD          # what the PR shows; also A..B, A (vs t
 
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (the working tree against A,
 untracked files included), or nothing (uncommitted changes against `HEAD`). Output: `--format text|markdown|json`
-(`json` is the `code-intel.review/1` report), `--fail-on error|warning|never`, `--min-severity`, `--max-findings`,
-`--out`.
+(`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
+`--max-findings`, `--out`.
 
 The same findings appear in the pull-request report. `code-intel pr` (the comment) and `code-intel prepush` (the
 comment's report, read locally) run the checks by default; `--no-checks` turns them off.
+
+## The model review (the default)
+
+With no flag, a model reviews the change, and code-intel gives it the evidence and checks what it says. ISSUES come
+first, then NOTES and a SUMMARY:
+
+```
+$ code-intel review 7a81527~1...7a81527
+code-intel review 7a81527~1 (1ef22c0d2d) → 7a81527 (7a81527cb4)    12 file(s) · 38 changed symbol(s) · claude-opus-5-5 via claude + code-intel
+
+1 issue: 0 blocker, 0 major, 1 minor
+
+1  MINOR        src/click/core.py:1417  `Command._parse_args`
+   When options share a storage name and only some are `multiple`, one shared `opts[name]` entry is built with the `multiple` flag of whichever param comes last, so the others get the wrong shape.
+   evidence  diff    src/click/core.py:1417 `_parse_args`: param.name: v if param.multiple else v[-1]
+             diff    src/click/core.py:3113 `_consume_value`: -        if value is not UNSET and not self.multiple: …
+             callee  src/click/core.py:3242 `process_value`: value = self.type_cast_value(ctx, value)
+   fix        Pick each parameter's value by its own `multiple` flag inside the `handle_parse_result` loop.
+   severity   no code-intel fact cited
+
+NOTES
+  - `Option.consume_value` was renamed to `_consume_value` together with the base: it now overrides `Parameter._consume_value` (src/click/core.py:4226)
+
+SUMMARY
+  1 issue: 0 blocker, 0 major, 1 minor · the model made 1 claim(s); 0 moved to NOTES as not grounded · …
+```
+
+1. **Evidence.** The model gets the diff and code-intel's facts about each changed symbol, each with an id it can cite
+   ([below](#facts-a-model-review-cites)). Proofs come first, then direct callers with the code around the call. There
+   are at most 40 facts, and anything the graph cannot know is stated: a route handler or other entry point reads
+   "callers: unknown from the graph, not none".
+2. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is kept once.
+3. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
+   contradicts moves to NOTES as "not grounded (reason)". Only positive claims are checked:
+   - a name from outside the repository, or one in a cut-off sentence, is unknown, not wrong;
+   - a claimed caller holds when it reaches a changed symbol within 3 calls.
+
+   A claim away from the change that names no changed symbol is pre-existing, and goes to NOTES.
+4. **The other model family.** A second model (`--checker`: codex) checks every remaining candidate. It gets the code
+   the candidate's cited facts point at, 12 lines either side of its place at the base and the head, and the diff.
+   - Confirmed: it stays an issue.
+   - Rejected: it becomes a NOTE with the reason.
+   - No verdict: it is kept, marked UNVERIFIED and counted.
+
+   Without the codex CLI, every issue says UNVERIFIED.
+5. **Severity from the evidence**, never from the model's own score:
+   - **blocker:** code-intel proved it (a test that reaches the change passes at the base and fails at the head);
+   - **major:** the issue cites a code-intel fact (a caller, callee or test of the change);
+   - **minor:** any other issue that survived.
+
+The count line comes first, whatever the review found ("No issues found" when there is nothing).
+
+`--format markdown`, the pull-request body, has:
+- a table of the issues, then each issue with its evidence;
+- the notes;
+- a last line for CI: `<!-- code-intel-review: {"blocker":0,"major":0,"minor":1} -->`.
+
+`--fail-on blocker|major|minor` exits 1 when an issue of that severity or worse remains.
+
+Choosing the model:
+- `--backend auto` uses the Anthropic API when `ANTHROPIC_API_KEY` is set, and the `claude` CLI otherwise.
+- `--model` picks the model (default `claude-opus-5-5`); `--max-issues` caps the answer (default 10).
+- With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
+- `--no-model` runs the graph checks alone, with no network; their errors and warnings are the issues.
+
+`--plain` is the control for an evaluation: the same model, prompt and answer with no code-intel. It has no graph and
+no facts, its only grounding is "is it on the diff", and what depends on the change comes from `git grep`.
 
 ## Rules
 
@@ -135,8 +203,9 @@ code-intel review main...HEAD --context      # the packet the reviewers read: pe
                                              # before and after, callers (marked outside the diff), tests, hunk
 ```
 
-An optional model pass looks for what the graph cannot see, such as a wrong value, a swapped argument of the same
-type, or a branch that now does the wrong thing:
+`--llm` adds an older, narrower model pass to the graph checks; evaluation runs use it as one of their arms. It looks
+for what the graph cannot see, such as a wrong value, a swapped argument of the same type, or a branch that now does
+the wrong thing:
 
 ```bash
 pip install 'code-intel[synthesis]'          # and set ANTHROPIC_API_KEY

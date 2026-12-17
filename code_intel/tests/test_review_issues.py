@@ -10,8 +10,9 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.review import backend
-from code_intel.review.issues import Cite, Issue
-from code_intel.review.render import issue_comment
+from code_intel.review.issues import Answer, Cite, Issue
+from code_intel.review.model import Report
+from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
 
 CART = "def total(items):\n    return sum(items)\n"
 CART_HEAD = "def total(items):\n    if not items:\n        return None\n    return sum(items)\n"
@@ -158,6 +159,20 @@ def test_an_issue_as_a_pull_request_comment():
         "**Fix:** Return 0 for an empty cart.\n\n"
         "_Severity: cites code-intel: caller of `total`, 1 hop._"
     )
+
+
+def test_a_cited_hunk_or_a_pipe_in_the_sentence_never_breaks_the_layout():
+    hunk = "-    if qty:\n-        return 0\n+    return price * qty"
+    issue = Issue(
+        "minor", "shop/cart.py", 7, "The total skips\nthe discount | the tax.", [Cite("diff", hunk, "shop/cart.py", 7, "total", "")]
+    )
+    report, answer = Report("main", "feature", "a" * 40, "b" * 40), Answer(issues=[issue], model="m via api")
+    text, md = render_answer(report, answer).splitlines(), render_answer_markdown(report, answer).splitlines()
+    assert "   The total skips the discount | the tax." in text
+    assert "   evidence  diff    shop/cart.py:7 `total`: -    if qty: …" in text
+    assert not any(line.startswith(("-", "+")) for line in text)  # no line of the hunk escapes the issue
+    assert "| 1 | minor | `shop/cart.py:7` | The total skips the discount \\| the tax. |" in md
+    assert "- diff `shop/cart.py:7` `total`: `-    if qty: …`" in md
 
 
 def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_control_from_git_grep(shop, model):

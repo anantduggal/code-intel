@@ -46,8 +46,9 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
 @click.option("--draws", type=int, default=2, show_default=True,
               help="Ask the model this many times; every place any answer reports is kept once")
 @click.option("--checker", type=click.Choice(["auto", "codex", "none"]), default="auto", show_default=True,
-              help="The other model family that checks every candidate issue against the code at base and head, "
-                   "keeping only the ones it confirms (auto: codex when on PATH, else the issues say UNVERIFIED)")
+              help="The other model family that checks every candidate issue against the code at base and head and "
+                   "the code its cited facts point at; one it rejects moves to NOTES with the reason (auto: codex when "
+                   "on PATH, else the issues say UNVERIFIED)")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
 @click.option("--llm", is_flag=True, default=False,

@@ -1,8 +1,9 @@
 """The review's answer, ISSUES first: each with a severity, a place, one sentence, code-intel's evidence and a fix.
 
 A model reviews the change over code-intel's facts; the graph checks are evidence, not the review. Each model claim
-is grounded first: one that names a file, line, symbol or caller the graph does not have is dropped (the drops are
-counted, never shown). Then the EVIDENCE decides the severity, never the model's own score (a competitor found a
+is grounded first: one whose place, symbol or caller the graph contradicts moves to NOTES as "not grounded (<reason>)"
+and is counted; nothing is dropped unseen, and a name the graph cannot know (outside the repository, or in cut-off
+text) is unknown, not wrong. Then the EVIDENCE decides the severity, never the model's own score (a competitor found a
 model-scored severity "nearly random", and one false blocker costs more trust than ten misses):
 
 - blocker: code-intel PROVED it. The claim cites a proved fact (:mod:`code_intel.review.facts`: a test that passes
