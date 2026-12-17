@@ -133,6 +133,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Each reads a path that is already a revision directory, or resolves it first.
 _PICKLE_READERS = {
     "code_intel/cli.py",
+    "code_intel/freshness/refresh.py",  # reads the private copy that the build seeded from the resolved revision
     "code_intel/graph_diff.py",
     "code_intel/synthesis/module_docs.py",
     "search/symbols.py",
