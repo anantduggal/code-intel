@@ -38,7 +38,7 @@ SEARCH_TIMEOUT = 10.0
 TOTAL_SECONDS = 30.0
 
 _NOT_SOURCE = frozenset(
-    {".md", ".rst", ".txt", ".lock", ".sum", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".bin", ".so",
+    {".md", ".rst", ".txt", ".lock", ".sum", ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".bin", ".so",
      ".dll", ".exe", ".zip", ".gz", ".tar", ".whl", ".jar", ".class", ".pyc", ".mo", ".woff", ".woff2", ".ttf",
      ".db", ".sqlite", ".pt", ".pth", ".onnx", ".pkl", ".npy", ".npz", ".parquet"}
 )  # fmt: skip
@@ -101,7 +101,7 @@ def _candidates(ctx: Context) -> list[tuple[str, str, int, str]]:
 
 
 def _source(path: str) -> bool:
-    """Code or configuration outside the tests: not docs, lock files, images or other binaries."""
+    """Code or configuration outside the tests: not docs, style sheets, lock files, images or other binaries."""
     p = PurePosixPath(path)
     return not is_test_path(path) and p.suffix.lower() not in _NOT_SOURCE and p.name.lower() not in _LOCK_FILES
 
