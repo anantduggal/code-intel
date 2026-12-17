@@ -65,6 +65,26 @@ def _should_exclude(rel_path: str) -> bool:
     return rel_path.endswith(_EXCLUDE_SUFFIXES) or bool(_EXCLUDE_DIR_RE.search(rel_path))
 
 
+# Minified JavaScript named like source, which `.min.js` does not catch: a bundler's output (Vite's
+# `assets/index-<hash>.js`) or a vendored library's locale files. Its names are the minifier's (`Be`, `Z`), not the
+# code's. Minified means long lines with the whitespace taken out: more than 110 bytes a line on average (the line
+# rule GitHub's linguist uses for minified JS) and under a tenth of the bytes spaces or tabs. Hand-written code is
+# about a fifth whitespace, a file of long SVG paths included. Only the suffixes a bundler writes are read for it.
+_MINIFIED_SUFFIXES = (".js", ".mjs", ".cjs")
+
+
+def is_minified(path: Path) -> bool:
+    """True for a minified JavaScript file, which the walk leaves out like a ``.min.js``."""
+    if not path.name.endswith(_MINIFIED_SUFFIXES):
+        return False
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    lines = len(data.splitlines()) or 1
+    return len(data) > 110 * lines and (data.count(b" ") + data.count(b"\t")) * 10 < len(data)
+
+
 def _discover_packages(frontend_root: Path) -> list[str]:
     """Discover all package source directories from pnpm-workspace.yaml.
 
@@ -263,7 +283,7 @@ def walk_ts_repo(
             continue
         if Path(f).suffix not in _TS_EXTENSIONS:
             continue
-        if _should_exclude(f):
+        if _should_exclude(f) or is_minified(frontend_root / f):
             continue
         matched_files.append(f)
 
