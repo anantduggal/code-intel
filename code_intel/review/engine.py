@@ -32,6 +32,7 @@ from code_intel.review.fix_history import check_readds_fixed_code
 from code_intel.review.latency import together
 from code_intel.review.linemap import Diff, git_diff
 from code_intel.review.model import SEVERITIES, ChangedSymbol, Finding, Report
+from code_intel.review.read_write_race import check_read_write_race
 from code_intel.review.required_fields import check_required_fields
 from code_intel.review.resident import PreparedSide, index_for
 from code_intel.review.rulepacks import check_framework_rules
@@ -51,6 +52,7 @@ DEFAULT_CHECKS = (
     check_field_contracts,
     check_required_fields,
     check_exception_flow,
+    check_read_write_race,  # check-then-write races: a guard or read, then a write that does not re-check it
     check_design_drift,  # design notes: the practice a changed function's siblings share
     check_unchecked_none,
     check_framework_rules,
