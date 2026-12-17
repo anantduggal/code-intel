@@ -90,11 +90,16 @@ class _Scope:
     libraries: tuple[Library, ...]
 
     def resolve(self, name: str) -> str:
-        """``rq.get`` -> ``requests.get`` through ``import requests as rq``; "" for a name no import binds."""
-        head, _, rest = name.partition(".")
-        if head in self.local or head not in self.imports:
-            return ""
-        return f"{self.imports[head]}.{rest}" if rest else self.imports[head]
+        return resolve(self.imports, name, self.local)
+
+
+def resolve(imports: dict[str, str], name: str, local: frozenset[str] = frozenset()) -> str:
+    """``rq.get`` -> ``requests.get`` through ``import requests as rq``; "" for a name no import binds, or one a
+    local binding shadows."""
+    head, _, rest = name.partition(".")
+    if head in local or head not in imports:
+        return ""
+    return f"{imports[head]}.{rest}" if rest else imports[head]
 
 
 def file_imports(lines: list[str]) -> dict[str, str]:
