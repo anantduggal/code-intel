@@ -671,6 +671,7 @@ def _try_incremental_build(
     # It costs about 3 s on a 50k-node graph.
     if total_changed > 0:
         _log("Recomputing graph-global stages (communities, processes, dead code)...")
+        stage("layer2_prep")
         graph.clear_layer2()
         graph.normalize_for_storage()  # Layer 2 sees the stored graph (no duplicate/dangling edges)
         graph.canonicalize_order()
@@ -682,6 +683,7 @@ def _try_incremental_build(
         graph = detect_dead_code(graph, repo_path)
     # Removing changed symbols' MEMBER_OF / STEP_IN_PROCESS edges can leave empty
     # Community / Process nodes whichever branch ran above.
+    stage("storage_prep")
     orphan_c, orphan_p = graph.remove_orphan_layer2_nodes()
     if orphan_c or orphan_p:
         _log(f"Removed {orphan_c} empty communities, {orphan_p} empty processes")
@@ -1017,6 +1019,7 @@ def _build_into(
     graph = analyze_types(graph, symbol_table, repo_path)
 
     _log("Detecting communities...")
+    stage("layer2_prep")
     graph.normalize_for_storage()  # Layer 2 sees the stored graph (no duplicate/dangling edges)
     graph.canonicalize_order()  # same Leiden input as an incremental build of the same content
     stage("communities")
@@ -1036,6 +1039,7 @@ def _build_into(
 
     # The summary, the pickle and the DB all describe the stored graph: drop what the
     # DB would not store (dangling and duplicate edges) before counting.
+    stage("storage_prep")
     dangling, duplicates, externals = graph.normalize_for_storage()
     _log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
 

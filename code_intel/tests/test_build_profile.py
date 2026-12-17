@@ -4,10 +4,19 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.graph import KnowledgeGraph
+from code_intel.profiling import count_work
 from code_intel.tests.differential import Repo
 
 
 def test_profile_is_opt_in_and_tracks_actual_build_path(tmp_path, monkeypatch):
+    normalize = KnowledgeGraph.normalize_for_storage
+
+    def tracked(graph):
+        count_work("normalizations")
+        return normalize(graph)
+
+    monkeypatch.setattr(KnowledgeGraph, "normalize_for_storage", tracked)
     for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
         monkeypatch.delenv(key, raising=False)
     repo = Repo(tmp_path / "shop")
@@ -31,6 +40,8 @@ def test_profile_is_opt_in_and_tracks_actual_build_path(tmp_path, monkeypatch):
         assert report["wall_s"] == pytest.approx(sum(s["wall_s"] for s in report["stages"]))
         assert report["peak_rss_bytes"] is None or report["peak_rss_bytes"] > 0
         stages = {s["stage"] for s in report["stages"]}
+        passes = [(s["stage"], s["work"]["normalizations"]) for s in report["stages"] if "normalizations" in s.get("work", {})]
+        assert passes == ([] if mode == "noop" else [("layer2_prep", 1), ("storage_prep", 1)])
         if mode == "noop":
             # Nothing changed since the full build: the manifest/commit checks are all that runs.
             assert stages <= {"setup", "read_cache"}, stages
