@@ -809,71 +809,98 @@ class CallTracer:
         return self.resolve_ast(("path", tuple(segs), [], {}), scope)
 
     def resolve_ast(self, ast, scope: Scope, depth: int = 0) -> Ty | None:
+        """The type a parsed type (`parse_type`) names in ``scope``: a tuple, a bound, or a path."""
         if ast is None or depth > 6:
             return None
-        kind = ast[0]
-        if kind == "tuple":
+        if ast[0] == "tuple":
             return Ty("tuple", args=tuple(self.resolve_ast(a, scope, depth + 1) for a in ast[1]))
-        if kind == "bound":
-            traits = []
-            for b in ast[1]:
-                if b[1][-1] in ("Iterator", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator") and "Item" in b[3]:
-                    return _ext("Iter", self.resolve_ast(b[3]["Item"], scope, depth + 1))
-                if b[1][-1] == "Future" and "Output" in b[3]:
-                    return self.resolve_ast(b[3]["Output"], scope, depth + 1)
-                t = self.resolve_ast(b, scope, depth + 1)
-                if t is not None and t.kind == "item" and t.item.kind == "trait":
-                    traits.append(t.item)
-            return Ty("bound", traits=tuple(traits))
+        if ast[0] == "bound":
+            return self._resolve_bound(ast[1], scope, depth)
         _, segs, args, _assoc = ast
-        if segs == ("Self",):
-            return scope.self_ty
+        return self._resolve_path(segs, args, scope, depth)
+
+    def _resolve_path(self, segs, args, scope: Scope, depth: int) -> Ty | None:
         if segs[0] == "Self":
-            st = scope.self_ty
-            if len(segs) == 2 and st is not None and st.kind == "item" and segs[1] in st.item.assoc:
-                module, text = st.item.assoc[segs[1]]
-                return self.resolve_ast(parse_type(text), Scope(module, st.item.generics, st, self.subst_of(st)),
-                                        depth + 1)
-            if len(segs) == 2 and st is not None and st.kind == "bound":  # Self::X in a trait's default method
-                return self.assoc_bound(st.traits, segs[1], depth)
-            if len(segs) == 2 and st is not None and st.kind == "item" and st.item.kind == "trait":
-                return self.assoc_bound((st.item,), segs[1], depth)
-            return None
+            return self._self_path(segs, scope, depth)
         if len(segs) == 2 and segs[0] in scope.generics and segs[0] not in scope.subst:  # M::Captures, M: Matcher
             g = self.bound_of(scope.generics[segs[0]], scope, depth)
             return self.assoc_bound(g.traits, segs[1], depth) if g.kind == "bound" else None
         if len(segs) == 1:
-            name = segs[0]
-            if name in scope.subst:
-                return scope.subst[name]
-            if name in scope.generics:
-                return self.bound_of(scope.generics[name], scope, depth)
-            local = scope.locals.get(name)
-            if local is not None and local.kind in ("struct", "union", "enum", "trait", "alias"):
-                return self.item_ty(local, args, scope, depth)
-            if name in _PRIMITIVES:
-                return _ext(name)
-        t = None
-        for use in scope.uses:  # `use a::B as C;` inside the function body
-            if not use.glob and use.name == segs[0]:
-                t = self.res.resolve(use.module, (*use.path, *segs[1:]), ns="type")
-                if t is not None:
-                    break
-        key = (id(scope.module), segs)
-        if t is not None:
-            pass
-        elif key in self.ty_cache:
-            t = self.ty_cache[key]
-        else:
-            t = self.res.resolve(scope.module, segs, ns="type")
-            self.ty_cache[key] = t
+            found, ty = self._one_name(segs[0], args, scope, depth)
+            if found:
+                return ty
+        return self._resolve_type_path(segs, args, scope, depth)
+
+    def _resolve_bound(self, bounds, scope: Scope, depth: int) -> Ty | None:
+        """`impl Iterator<Item = T>` is `Iter<T>` and `impl Future<Output = T>` is `T`; any other bound, the traits it
+        names."""
+        traits = []
+        for b in bounds:
+            if b[1][-1] in ("Iterator", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator") and "Item" in b[3]:
+                return _ext("Iter", self.resolve_ast(b[3]["Item"], scope, depth + 1))
+            if b[1][-1] == "Future" and "Output" in b[3]:
+                return self.resolve_ast(b[3]["Output"], scope, depth + 1)
+            t = self.resolve_ast(b, scope, depth + 1)
+            if t is not None and t.kind == "item" and t.item is not None and t.item.kind == "trait":
+                traits.append(t.item)
+        return Ty("bound", traits=tuple(traits))
+
+    def _self_path(self, segs, scope: Scope, depth: int) -> Ty | None:
+        """`Self`, and `Self::X`: an associated type of the implementing type, or of a trait's bound."""
+        st = scope.self_ty
+        if len(segs) == 1:
+            return st
+        if len(segs) != 2 or st is None:
+            return None
+        if st.kind == "item" and st.item is not None and segs[1] in st.item.assoc:
+            return self._assoc_of(st, st.item, segs[1], depth)
+        traits = _bounding_traits(st)
+        return self.assoc_bound(traits, segs[1], depth) if traits is not None else None
+
+    def _assoc_of(self, st: Ty, item, name: str, depth: int) -> Ty | None:
+        """`Self::X` where the implementing type (``st``, the type of ``item``) defines `type X = ..;`: read in the
+        impl's module and generics."""
+        module, text = item.assoc[name]
+        return self.resolve_ast(parse_type(text), Scope(module, item.generics, st, self.subst_of(st)), depth + 1)
+
+    def _one_name(self, name: str, args, scope: Scope, depth: int) -> tuple[bool, Ty | None]:
+        """A one-segment type the scope settles: a substituted or bounded generic, a local item, a primitive. The
+        flag is False when the scope does not know the name, and the path is resolved instead."""
+        if name in scope.subst:
+            return True, scope.subst[name]
+        if name in scope.generics:
+            return True, self.bound_of(scope.generics[name], scope, depth)
+        local = scope.locals.get(name)
+        if local is not None and local.kind in ("struct", "union", "enum", "trait", "alias"):
+            return True, self.item_ty(local, args, scope, depth)
+        if name in _PRIMITIVES:
+            return True, _ext(name)
+        return False, None
+
+    def _resolve_type_path(self, segs, args, scope: Scope, depth: int) -> Ty | None:
+        """A path through the resolver: a workspace type, an external crate's, or (unresolved) a std prelude type
+        (Vec, Option, Box, String, ...)."""
+        t = self._type_target(segs, scope)
         if t is not None and t[0] == "item" and t[1].kind in ("struct", "union", "enum", "trait", "alias"):
             return self.item_ty(t[1], args, scope, depth)
         if t is not None and t[0] == "external":
             return Ty("ext", path=t[1], args=tuple(self.resolve_ast(a, scope, depth + 1) for a in args))
-        if t is None:  # std prelude types (Vec, Option, Box, String, ...)
+        if t is None:
             return Ty("ext", path=segs, args=tuple(self.resolve_ast(a, scope, depth + 1) for a in args))
         return None
+
+    def _type_target(self, segs, scope: Scope):
+        """What a type path resolves to: through a `use a::B as C;` inside the function body first, else from the
+        scope's module (cached)."""
+        for use in scope.uses:
+            if not use.glob and use.name == segs[0]:
+                t = self.res.resolve(use.module, (*use.path, *segs[1:]), ns="type")
+                if t is not None:
+                    return t
+        key = (id(scope.module), segs)
+        if key not in self.ty_cache:
+            self.ty_cache[key] = self.res.resolve(scope.module, segs, ns="type")
+        return self.ty_cache[key]
 
     def item_ty(self, item, args, scope: Scope, depth: int) -> Ty | None:
         resolved = tuple(self.resolve_ast(a, scope, depth + 1) for a in args)
@@ -1755,6 +1782,15 @@ class CallTracer:
                 return recv
             return None
         return self.std_ret(recv, name)
+
+
+def _bounding_traits(st: Ty) -> tuple | None:
+    """The traits a `Self` bounded by them stands for: a trait's default method's bound, or the trait itself."""
+    if st.kind == "bound":  # Self::X in a trait's default method
+        return st.traits
+    if st.kind == "item" and st.item is not None and st.item.kind == "trait":
+        return (st.item,)
+    return None
 
 
 def _first_arg(args):
