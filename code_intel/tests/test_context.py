@@ -8,6 +8,7 @@ the count header uses "Top N X" when truncated at _TOP_N, "X (N)" otherwise.
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
+from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.context import format_context
 from code_intel.models import Edge, Node
 
@@ -201,3 +202,31 @@ class TestContextBatching:
         assert "## Callers (12, showing 10)" in output
         # 3 callees, all shown -> "## Callees (3)"
         assert "## Callees (3)" in output
+
+
+class _FieldlessItems(ServingGraph):
+    """A serving graph whose processes, heritage and used types are items with no fields: reading one raises."""
+
+    def __init__(self) -> None:  # no database behind it
+        pass
+
+    def find_node(self, symbol_id: str) -> list[object]:
+        row: list[object] = [None] * 17
+        row[1], row[2], row[3] = "add", "Function", "shop/cart.py"
+        return row
+
+    def context_calls(self, symbol_id: str, limit: int, scope: object) -> tuple[list, list, int, int]:
+        return [], [], 0, 0
+
+    def relations(self, symbol_id: str, scope: object) -> dict[str, list[dict]]:
+        return {"STEP_IN_PROCESS": [{}, {}], "EXTENDS": [{}], "USES_TYPE": [{}, {}, {}]}
+
+    def children(self, symbol_id: str) -> list[dict]:
+        return [{}]
+
+
+def test_a_compact_section_counts_its_items_without_reading_them():
+    """The compact overview is the cheap first answer: a section that is not expanded is a count, and its items are
+    not formatted, or even read."""
+    reply = format_context("shop/cart.py:add:Function", _FieldlessItems(), "", include_hints=False)
+    assert "Processes: 2\nCommunity: (none)\nHeritage: 2\nTypes: 3" in reply
