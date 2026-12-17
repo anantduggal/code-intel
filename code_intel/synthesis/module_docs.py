@@ -62,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 
 HISTORY_ROWS = 5  # latest non-mechanical changes listed per module page
+#: Files whose docstring is the package's own, in the order they are looked for.
+_PACKAGE_DOC_FILES = ("__init__.py", "doc.go", "index.ts", "index.js")
 
 
 @dataclass(frozen=True)
@@ -613,7 +615,7 @@ class _PageWriter:
 def _module_purpose(mod: Module, sources: _Sources, idx: _Index | None = None) -> tuple[str, str]:
     """(purpose, where it came from): the package docstring, else the docstring of the module's most-used file."""
     by_name = {posixpath.basename(f.file_path): f for f in mod.files}
-    for cand in ("__init__.py", "doc.go", "index.ts", "index.js"):
+    for cand in _PACKAGE_DOC_FILES:
         f = by_name.get(cand)
         if f is not None:
             doc = sources.module_doc(f.file_path)
@@ -641,6 +643,387 @@ def _module_purpose(mod: Module, sources: _Sources, idx: _Index | None = None) -
     return "", ""
 
 
+@dataclass
+class _ModulePage:
+    """One module's page while it is written: the inputs, the writer, and the values more than one section reads
+    (symbol groups, calls across the module's boundary, dead-code verdicts), worked out once before any section runs."""
+
+    mod: Module
+    idx: _Index
+    sources: _Sources
+    history: History
+    head_date: datetime | None
+    documented: set[str]  # modules that get a page, so links to them resolve
+    opts: DocsOptions
+    writer: _PageWriter = field(init=False)
+    file_paths: set[str] = field(init=False)
+    callables: list[Node] = field(init=False)  # callables whose calls are traced
+    untraced: list[Node] = field(init=False)  # symbols of a language whose calls are not traced
+    calls_from: Counter[str] = field(init=False)  # calls into this module, per calling module
+    calls_to: Counter[str] = field(init=False)  # calls out of this module, per called module
+    dead: list[Node] = field(init=False)
+    suspected: list[Node] = field(init=False)
+
+    def __post_init__(self) -> None:
+        symbols = self.mod.symbols
+        self.writer = _PageWriter(page_path(self.mod.path))
+        self.file_paths = {f.file_path for f in self.mod.files}
+        self.callables = [s for s in symbols if s.kind in CALLABLE_KINDS and calls_traced(s)]
+        self.untraced = [s for s in symbols if not calls_traced(s)]
+        self.calls_from, self.calls_to = _cross_module_calls(self.mod, self.idx)
+        self.dead = _with_verdict(symbols, "dead")
+        self.suspected = _with_verdict(symbols, "suspected")
+
+    @property
+    def list_limit(self) -> int:
+        """Items shown in a list of names (entry points, public API, imports, dead code): twice a table's rows."""
+        return self.opts.top * 2
+
+    def link_module(self, module: str) -> str:
+        """A link to another module's page when it has one, else its name as code."""
+        return self.writer.link(module) if module in self.documented else _code(module or "(root)")
+
+
+def _meta(s: Node, key: str, default: Any = None) -> Any:
+    """One metadata value of a symbol, whose metadata may be None."""
+    return (s.metadata or {}).get(key, default)
+
+
+def _with_verdict(symbols: list[Node], verdict: str) -> list[Node]:
+    """The symbols the dead-code analysis gave ``verdict`` ("dead" or "suspected")."""
+    # dead code rests on "no CALLS edge", which says nothing where calls are not traced (decisions/0006)
+    return [s for s in symbols if _meta(s, "dead_status") == verdict and calls_traced(s)]
+
+
+def _alive_reason(s: Node) -> str:
+    return str(_meta(s, "alive_reason", ""))
+
+
+#: The liveness reasons that make a symbol part of the module's public API.
+_PUBLIC_REASONS = ("alive_public_api", "alive_exported")
+
+
+def _declared_public(s: Node) -> bool:
+    """For a symbol whose calls are not traced, and so has no liveness verdict: its own visibility, which a language
+    plug-in sets, or else its name (a leading underscore is private)."""
+    return _meta(s, "visibility", "private" if s.name.startswith("_") else "public") == "public"
+
+
+def _public_symbols(p: _ModulePage) -> list[Node]:
+    """The module's public functions and types, each group in module order: those whose liveness reason says public,
+    then the untraced ones whose declared visibility is public."""
+    public = [s for s in p.mod.symbols if s.kind != NodeKind.METHOD and _alive_reason(s).startswith(_PUBLIC_REASONS)]
+    return public + [s for s in p.untraced if s.kind != NodeKind.METHOD and _declared_public(s)]
+
+
+def _most_called_first(idx: _Index) -> Callable[[Node], tuple[int, str, int]]:
+    """A sort key: the most distinct callers first, then by position."""
+    return lambda s: (-len(idx.distinct_callers(s.id)), s.file_path, s.start_line or 0)
+
+
+def _symbol_at(s: Node, idx: _Index) -> str:
+    """How a list names a symbol: ``Class.method`` and where it is defined, both as code."""
+    return f"{_code(_display(s, idx))} ({_code(_loc(s))})"
+
+
+def _and_more(w: _PageWriter, total: int, limit: int) -> None:
+    """The last line of a list cut at ``limit`` items, when it was cut."""
+    if total > limit:
+        w.add(f"- … and {total - limit} more")
+
+
+def _kinds_note(symbols: list[Node]) -> str:
+    """`` (3 class, 12 function)``: how many symbols of each kind, or nothing for no symbols."""
+    kinds = Counter(str(s.kind) for s in symbols)
+    return " (" + ", ".join(f"{v} {k.lower()}" for k, v in sorted(kinds.items())) + ")" if kinds else ""
+
+
+def _routes_into(mod: Module, idx: _Index) -> list[tuple[Node, Node]]:
+    """(route, handler) for each route whose handler is in the module, sorted by route name."""
+    sym_ids = {s.id for s in mod.symbols}
+    return sorted(((ep, h) for ep, h in idx.routes if h.id in sym_ids), key=lambda pair: pair[0].name)
+
+
+def _cross_module_calls(mod: Module, idx: _Index) -> tuple[Counter[str], Counter[str]]:
+    """Calls into the module per calling module, and calls out of it per called module. Calls inside the module, and
+    calls to or from a node that is in no module, are not counted."""
+    calls_from: Counter[str] = Counter()
+    calls_to: Counter[str] = Counter()
+
+    def count(tally: Counter[str], node_id: str) -> None:
+        other = idx.module_of(node_id)
+        if other is not None and other != mod.path:
+            tally[other] += 1
+
+    for s in mod.symbols:
+        for e in idx.calls_in.get(s.id, ()):
+            count(calls_from, e.source_id)
+        for e in idx.calls_out.get(s.id, ()):
+            count(calls_to, e.target_id)
+    for f in mod.files:  # module-level calls are sourced at the File node
+        for e in idx.calls_out.get(f.id, ()):
+            count(calls_to, e.target_id)
+    return calls_from, calls_to
+
+
+def _external_imports(mod: Module, idx: _Index) -> Counter[str]:
+    """How often the module's files import each module from outside the repository."""
+    found: Counter[str] = Counter()
+    for f in mod.files:
+        for e in idx.imports_out.get(f.id, ()):
+            target = idx.graph.get_node(e.target_id)
+            if target is not None and target.kind == NodeKind.EXTERNAL_MODULE:
+                found[target.name] += 1
+    return found
+
+
+def _test_files_calling(mod: Module, idx: _Index) -> dict[str, set[str]]:
+    """Each test file that calls the module directly, with the module's symbols it calls."""
+    by_file: dict[str, set[str]] = defaultdict(set)
+    for s in mod.symbols:
+        for e in idx.calls_in.get(s.id, ()):
+            caller = idx.graph.get_node(e.source_id) if e.source_id in idx.test_nodes else None
+            if caller is not None:
+                by_file[caller.file_path].add(s.id)
+    return by_file
+
+
+def _coupled_pairs(idx: _Index, file_paths: set[str]) -> list[tuple[int, float, str, str]]:
+    """(commits together, Jaccard score, file, file) for each co-change edge with an end in ``file_paths``."""
+    pairs = []
+    for e in idx.coupled:
+        a, b = idx.graph.get_node(e.source_id), idx.graph.get_node(e.target_id)
+        if a is not None and b is not None and (a.file_path in file_paths or b.file_path in file_paths):
+            count = int(e.metadata.get("co_change_count", 0) or 0)
+            pairs.append((count, float(e.metadata.get("jaccard_score", 0) or 0), a.file_path, b.file_path))
+    return pairs
+
+
+# ── page sections: each is named after its heading, and writes its lines and facts in page order
+
+def _header(p: _ModulePage) -> None:
+    """The title, a warning where calls are not traced, and the module's purpose with the file it was read from."""
+    w = p.writer
+    w.add(f"# {p.mod.title}", "")
+    if p.untraced:
+        langs = ", ".join(sorted({str(_meta(s, "language") or "this language") for s in p.untraced}))
+        w.add(f"_Calls are not traced for {langs} yet, so callers, the call map and test reach leave out its "
+              f"{len(p.untraced)} symbol(s)._", "")
+    purpose, origin = _module_purpose(p.mod, p.sources, p.idx)
+    if not purpose:
+        w.add("_No package docstring. The file summaries below come from each file's own docstring._", "")
+        return
+    from_package = posixpath.basename(origin) in _PACKAGE_DOC_FILES or len(p.mod.files) == 1
+    where = "module docstring" if from_package else "docstring of the most-used file"
+    w.add(f"> {_one_line(purpose, 400)}", ">", f"> — {where}, `{origin}`", "")
+    w.facts.append({"t": "doc", "path": origin, "text": _one_line(purpose, 400)})
+
+
+def _at_a_glance(p: _ModulePage) -> None:
+    """The counts table: files, symbols, calls across the module's boundary, test reach and dead code."""
+    w, mod = p.writer, p.mod
+    total_lines = sum(f.line_count or 0 for f in mod.files)
+    w.add(
+        "| | |",
+        "|---|---|",
+        f"| Files | {len(mod.files)} ({total_lines:,} lines) |",
+        f"| Symbols | {len(mod.symbols)}{_kinds_note(mod.symbols)} |",
+        f"| Calls in from other modules | {sum(p.calls_from.values())} from {len(p.calls_from)} module(s) |",
+        f"| Calls out to other modules | {sum(p.calls_to.values())} to {len(p.calls_to)} module(s) |",
+    )
+    if not mod.is_test and (p.callables or not p.untraced):
+        reached = [s for s in p.callables if s.id in p.idx.reached_by_tests]
+        pct = f" ({100 * len(reached) / len(p.callables):.0f}%)" if p.callables else ""
+        w.add(f"| Callables reached from tests (static estimate) | {len(reached)} of {len(p.callables)}{pct} |")
+    w.add(f"| Dead / suspected | {len(p.dead)} / {len(p.suspected)} |", "")
+    w.facts += [
+        {"t": "count", "key": "files", "module": mod.path, "value": len(mod.files)},
+        {"t": "count", "key": "symbols", "module": mod.path, "value": len(mod.symbols)},
+    ]
+
+
+def _files(p: _ModulePage) -> None:
+    """One row per file: its length, its symbols, and the first paragraph of its docstring on one line."""
+    w = p.writer
+    w.add("## Files", "", "| File | Lines | Symbols | Summary |", "|---|---:|---:|---|")
+    per_file = Counter(s.file_path for s in p.mod.symbols)
+    for f in p.mod.files:
+        summary = _one_line(p.sources.module_doc(f.file_path), 120)
+        w.add(f"| {_code(posixpath.basename(f.file_path))} | {f.line_count or 0} | {per_file.get(f.file_path, 0)} | {_md(summary)} |")
+    w.add("")
+
+
+def _entry_points(p: _ModulePage) -> None:
+    """The routes the module handles, then the symbols a framework calls (their decorator says how)."""
+    w, idx = p.writer, p.idx
+    routes = _routes_into(p.mod, idx)
+    framework = [s for s in p.mod.symbols if _alive_reason(s).startswith("alive_framework")]
+    if not (routes or framework):
+        return
+    limit = p.list_limit
+    w.add("## Entry points", "")
+    for ep, h in routes[:limit]:
+        w.add(f"- {_code(ep.name)} → {_code(_display(h, idx))} ({_code(_loc(h))})")
+        w.facts.append(_sym_fact(h, idx, "entry"))
+    for s in framework[:limit]:
+        deco = _alive_reason(s).split(":", 1)[-1].strip()
+        w.add(f"- {_code(_display(s, idx))} — {_code(_one_line(deco, 80))} ({_code(_loc(s))})")
+        w.facts.append(_sym_fact(s, idx, "entry"))
+    _and_more(w, len(framework), limit)
+    w.add("")
+
+
+def _public_api(p: _ModulePage) -> None:
+    """The module's public functions and types (not methods), most-called first."""
+    public = _public_symbols(p)
+    if not public:
+        return
+    w, idx = p.writer, p.idx
+    public.sort(key=lambda s: (-len(idx.distinct_callers(s.id)), s.name))
+    shown = public[: p.list_limit]
+    more = f", … and {len(public) - len(shown)} more" if len(public) > len(shown) else ""
+    w.add(f"## Public API ({len(public)} symbols)", "", ", ".join(_code(s.name) for s in shown) + more, "")
+    w.facts += [_sym_fact(s, idx, "public") for s in shown]
+
+
+def _key_types(p: _ModulePage) -> None:
+    """The types other code refers to most, with their bases, method counts and summaries."""
+    types = [s for s in p.mod.symbols if s.kind in TYPE_KINDS]
+    if not types:
+        return
+    w, idx = p.writer, p.idx
+    scored = sorted(types, key=lambda c: (-len(idx.class_referrers(c.id)), c.file_path, c.start_line or 0))
+    w.add("## Key types", "", "| Type | Defined at | Used by | Methods | Summary |", "|---|---|---:|---:|---|")
+    for c in scored[: p.opts.top]:
+        bases = _meta(c, "base_classes") or []
+        name = c.name + (f"({', '.join(bases[:3])})" if bases else "")
+        w.add(f"| {_code(name)} | {_code(_loc(c))} | {len(idx.class_referrers(c.id))} | {len(idx.children.get(c.id, ()))} | {_md(_one_line(c.docstring, 110))} |")
+        w.facts.append(_sym_fact(c, idx, "types"))
+    w.add("")
+
+
+def _most_called(p: _ModulePage) -> None:
+    """The callables with the most distinct callers, and how many of those callers are in other modules."""
+    w, idx = p.writer, p.idx
+    ranked = [s for s in sorted(p.callables, key=_most_called_first(idx)) if idx.distinct_callers(s.id)][: p.opts.top]
+    if not ranked:
+        return
+    w.add("## Most-called functions", "", "| Function | Defined at | Callers | From other modules | Summary |", "|---|---|---:|---:|---|")
+    for s in ranked:
+        callers = idx.distinct_callers(s.id)
+        outside = sum(1 for c in callers if idx.module_of(c) != p.mod.path)
+        w.add(f"| {_code(_display(s, idx))} | {_code(_loc(s))} | {len(callers)} | {outside} | {_md(_one_line(s.docstring, 100))} |")
+        w.facts.append(_sym_fact(s, idx, "called"))
+    w.add("")
+
+
+def _call_map(p: _ModulePage) -> None:
+    """A Mermaid diagram of the module's most connected symbols and its busiest links to other modules."""
+    diagram = _call_map_diagram(p.mod, p.idx, p.opts.call_map_size, p.writer)
+    if not diagram:
+        return
+    shown = sum(1 for ln in diagram if re.match(r"\s+n\d+\[", ln))
+    p.writer.add("## Call map", "", f"The {shown} most connected symbols of this module (calls inside the module count double), "
+                 "the calls between them, and the busiest links to other modules (dotted; labels count call sites).", "",
+                 "```mermaid", *diagram, "```", "")
+
+
+def _dependencies(p: _ModulePage) -> None:
+    """The modules this one calls and is called from (linked when they have a page), and its imports from outside
+    the repository."""
+    w, top = p.writer, p.opts.top
+    external = _external_imports(p.mod, p.idx)
+    if p.calls_to or p.calls_from or external:
+        w.add("## Dependencies", "")
+    if p.calls_to:
+        w.add("**Calls into:** " + ", ".join(f"{p.link_module(m)} ({n})" for m, n in p.calls_to.most_common(top)), "")
+    if p.calls_from:
+        w.add("**Called from:** " + ", ".join(f"{p.link_module(m)} ({n})" for m, n in p.calls_from.most_common(top)), "")
+    if external:
+        ranked = sorted(external.items(), key=lambda kv: (-kv[1], kv[0]))[: p.list_limit]
+        w.add("**Imports (outside the repo):** " + ", ".join(f"{_code(n)} ({c})" for n, c in ranked), "")
+
+
+def _tests(p: _ModulePage) -> None:
+    """The test files that call the module directly, then the public callables no test reaches (``_untested``).
+    Not for a test module, nor for one without traced callables."""
+    if p.mod.is_test or not p.callables:
+        return
+    w = p.writer
+    by_test_file = _test_files_calling(p.mod, p.idx)
+    w.add("## Tests", "")
+    if not by_test_file:
+        w.add("_No test calls this module directly._", "")
+    else:
+        w.add("Test files that call this module directly (distinct symbols called):", "")
+        for tf, called in sorted(by_test_file.items(), key=lambda kv: (-len(kv[1]), kv[0]))[: p.opts.top]:
+            w.add(f"- {_code(tf)} ({len(called)})")
+        w.add("")
+    _untested(p)
+
+
+def _untested(p: _ModulePage) -> None:
+    """The end of the Tests section: public callables that no test reaches by the static estimate, most-called
+    first. Only ``_tests`` calls it, after its own checks."""
+    w, idx, top = p.writer, p.idx, p.opts.top
+    untested = [s for s in p.callables if s.id not in idx.reached_by_tests and not s.name.startswith("_")]
+    if not untested:
+        return
+    untested.sort(key=_most_called_first(idx))
+    w.add(f"Public callables no test reaches ({len(untested)}; static estimate: calls, methods of classes the tests "
+          "build, overrides, and unique names the tests mention):", "")
+    for s in untested[:top]:
+        w.add(f"- {_symbol_at(s, idx)}")
+        w.facts.append(_sym_fact(s, idx, "untested"))
+    _and_more(w, len(untested), top)
+    w.add("")
+
+
+def _dead_code(p: _ModulePage) -> None:
+    """The symbols marked dead, then those suspected, each with the reason the dead-code analysis gives."""
+    if not (p.dead or p.suspected):
+        return
+    w, idx, limit = p.writer, p.idx, p.list_limit
+    w.add("## Dead code", "")
+    for label, verdict, rows in (("Dead (no live caller)", "dead", p.dead),
+                                 ("Suspected (check before deleting)", "suspected", p.suspected)):
+        if not rows:
+            continue
+        w.add(f"**{label}:**", "")
+        for s in rows[:limit]:
+            w.add(f"- {_symbol_at(s, idx)}: {_md(_one_line(str(_meta(s, 'dead_reason', '')), 120))}")
+            w.facts.append(_sym_fact(s, idx, verdict))
+        _and_more(w, len(rows), limit)
+        w.add("")
+
+
+def _change_coupling(p: _ModulePage) -> None:
+    """The file pairs, one of them in this module, that git history shows changing together most."""
+    pairs = _coupled_pairs(p.idx, p.file_paths)
+    if not pairs:
+        return
+    w = p.writer
+    w.add("## Change coupling", "", "Files that change together in git history:", "")
+    for count, jac, a, b in sorted(pairs, key=lambda pair: (-pair[0], -pair[1], pair[2], pair[3]))[: p.opts.top]:
+        w.add(f"- {_code(a)} ↔ {_code(b)}: {count} commits together (Jaccard {jac:.2f})")
+    w.add("")
+
+
+def _owners_and_changes(p: _ModulePage) -> None:
+    """Who shaped this module, and why: owners and the latest changes, from the commits that touched its files."""
+    touching = _touching(p.history, p.file_paths)
+    if touching:
+        _history_section(p.writer, p.mod, touching, p.head_date, p.history, top=HISTORY_ROWS)
+
+
+#: The sections of a module page, in the order a reader meets them. Each writes its lines, and its facts in the order
+#: it states them, so docs.json lists facts in page order.
+_SECTIONS: tuple[Callable[[_ModulePage], None], ...] = (
+    _header, _at_a_glance, _files, _entry_points, _public_api, _key_types, _most_called, _call_map,
+    _dependencies, _tests, _dead_code, _change_coupling, _owners_and_changes,
+)
+
+
 def _write_module_page(
     mod: Module,
     idx: _Index,
@@ -650,221 +1033,11 @@ def _write_module_page(
     documented: set[str],
     opts: DocsOptions,
 ) -> _PageWriter:
-    w = _PageWriter(page_path(mod.path))
-    top = opts.top
-    sym_ids = {s.id for s in mod.symbols}
-    file_paths = {f.file_path for f in mod.files}
-    callables = [s for s in mod.symbols if s.kind in CALLABLE_KINDS and calls_traced(s)]
-    untraced = [s for s in mod.symbols if not calls_traced(s)]
-    types = [s for s in mod.symbols if s.kind in TYPE_KINDS]
-
-    def link_mod(m: str) -> str:
-        return w.link(m) if m in documented else _code(m or "(root)")
-
-    w.add(f"# {mod.title}", "")
-    if untraced:
-        langs = ", ".join(sorted({str((s.metadata or {}).get("language") or "this language") for s in untraced}))
-        w.add(f"_Calls are not traced for {langs} yet, so callers, the call map and test reach leave out its "
-              f"{len(untraced)} symbol(s)._", "")
-    purpose, origin = _module_purpose(mod, sources, idx)
-    if purpose:
-        where = "module docstring" if posixpath.basename(origin) in ("__init__.py", "doc.go", "index.ts", "index.js") or len(mod.files) == 1 else "docstring of the most-used file"
-        w.add(f"> {_one_line(purpose, 400)}", ">", f"> — {where}, `{origin}`", "")
-        w.facts.append({"t": "doc", "path": origin, "text": _one_line(purpose, 400)})
-    else:
-        w.add("_No package docstring. The file summaries below come from each file's own docstring._", "")
-
-    # ── at a glance
-    loc = sum(f.line_count or 0 for f in mod.files)
-    ext_in: Counter[str] = Counter()
-    ext_out: Counter[str] = Counter()
-    for s in mod.symbols:
-        for e in idx.calls_in.get(s.id, ()):
-            m = idx.module_of(e.source_id)
-            if m is not None and m != mod.path:
-                ext_in[m] += 1
-        for e in idx.calls_out.get(s.id, ()):
-            m = idx.module_of(e.target_id)
-            if m is not None and m != mod.path:
-                ext_out[m] += 1
-    for f in mod.files:  # module-level calls are sourced at the File node
-        for e in idx.calls_out.get(f.id, ()):
-            m = idx.module_of(e.target_id)
-            if m is not None and m != mod.path:
-                ext_out[m] += 1
-    # dead code rests on "no CALLS edge", which says nothing where calls are not traced (decisions/0006)
-    dead = [s for s in mod.symbols if (s.metadata or {}).get("dead_status") == "dead" and calls_traced(s)]
-    suspected = [s for s in mod.symbols if (s.metadata or {}).get("dead_status") == "suspected" and calls_traced(s)]
-    reached = [s for s in callables if s.id in idx.reached_by_tests]
-    kinds = Counter(str(s.kind) for s in mod.symbols)
-    w.add(
-        "| | |",
-        "|---|---|",
-        f"| Files | {len(mod.files)} ({loc:,} lines) |",
-        f"| Symbols | {len(mod.symbols)}" + (" (" + ", ".join(f"{v} {k.lower()}" for k, v in sorted(kinds.items())) + ")" if kinds else "") + " |",
-        f"| Calls in from other modules | {sum(ext_in.values())} from {len(ext_in)} module(s) |",
-        f"| Calls out to other modules | {sum(ext_out.values())} to {len(ext_out)} module(s) |",
-    )
-    if not mod.is_test and (callables or not untraced):
-        pct = f" ({100 * len(reached) / len(callables):.0f}%)" if callables else ""
-        w.add(f"| Callables reached from tests (static estimate) | {len(reached)} of {len(callables)}{pct} |")
-    w.add(f"| Dead / suspected | {len(dead)} / {len(suspected)} |", "")
-    w.facts += [
-        {"t": "count", "key": "files", "module": mod.path, "value": len(mod.files)},
-        {"t": "count", "key": "symbols", "module": mod.path, "value": len(mod.symbols)},
-    ]
-
-    # ── files
-    w.add("## Files", "", "| File | Lines | Symbols | Summary |", "|---|---:|---:|---|")
-    per_file = Counter(s.file_path for s in mod.symbols)
-    for f in mod.files:
-        summary = _one_line(sources.module_doc(f.file_path), 120)
-        w.add(f"| {_code(posixpath.basename(f.file_path))} | {f.line_count or 0} | {per_file.get(f.file_path, 0)} | {_md(summary)} |")
-    w.add("")
-
-    # ── entry points + public API
-    routes = [(ep, h) for ep, h in idx.routes if h.id in sym_ids]
-    framework = [s for s in mod.symbols if str((s.metadata or {}).get("alive_reason", "")).startswith("alive_framework")]
-    if routes or framework:
-        w.add("## Entry points", "")
-        for ep, h in sorted(routes, key=lambda p: p[0].name)[: top * 2]:
-            w.add(f"- {_code(ep.name)} → {_code(_display(h, idx))} ({_code(_loc(h))})")
-            w.facts.append(_sym_fact(h, idx, "entry"))
-        for s in framework[: top * 2]:
-            deco = str(s.metadata["alive_reason"]).split(":", 1)[-1].strip()
-            w.add(f"- {_code(_display(s, idx))} — {_code(_one_line(deco, 80))} ({_code(_loc(s))})")
-            w.facts.append(_sym_fact(s, idx, "entry"))
-        more = len(framework) - top * 2
-        if more > 0:
-            w.add(f"- … and {more} more")
-        w.add("")
-    public = [s for s in mod.symbols if str((s.metadata or {}).get("alive_reason", "")).startswith(("alive_public_api", "alive_exported"))]
-    public = [s for s in public if s.kind != NodeKind.METHOD]
-    # untraced symbols get no liveness verdict, so their own visibility decides (a plug-in sets it; else the name)
-    public += sorted(
-        (s for s in untraced if s.kind != NodeKind.METHOD
-         and (s.metadata or {}).get("visibility", "private" if s.name.startswith("_") else "public") == "public"),
-        key=lambda s: (s.file_path, s.start_line or 0, s.id),
-    )
-    if public:
-        public.sort(key=lambda s: (-len(idx.distinct_callers(s.id)), s.name))
-        shown = public[: top * 2]
-        w.add(f"## Public API ({len(public)} symbols)", "", ", ".join(_code(s.name) for s in shown) + (f", … and {len(public) - len(shown)} more" if len(public) > len(shown) else ""), "")
-        w.facts += [_sym_fact(s, idx, "public") for s in shown]
-
-    # ── key types
-    if types:
-        scored = sorted(types, key=lambda c: (-len(idx.class_referrers(c.id)), c.file_path, c.start_line or 0))[:top]
-        w.add("## Key types", "", "| Type | Defined at | Used by | Methods | Summary |", "|---|---|---:|---:|---|")
-        for c in scored:
-            bases = (c.metadata or {}).get("base_classes") or []
-            name = c.name + (f"({', '.join(bases[:3])})" if bases else "")
-            w.add(f"| {_code(name)} | {_code(_loc(c))} | {len(idx.class_referrers(c.id))} | {len(idx.children.get(c.id, ()))} | {_md(_one_line(c.docstring, 110))} |")
-            w.facts.append(_sym_fact(c, idx, "types"))
-        w.add("")
-
-    # ── most-called
-    if callables:
-        ranked = sorted(callables, key=lambda s: (-len(idx.distinct_callers(s.id)), s.file_path, s.start_line or 0))
-        ranked = [s for s in ranked if idx.distinct_callers(s.id)][:top]
-        if ranked:
-            w.add("## Most-called functions", "", "| Function | Defined at | Callers | From other modules | Summary |", "|---|---|---:|---:|---|")
-            for s in ranked:
-                callers = idx.distinct_callers(s.id)
-                outside = sum(1 for c in callers if idx.module_of(c) != mod.path)
-                w.add(f"| {_code(_display(s, idx))} | {_code(_loc(s))} | {len(callers)} | {outside} | {_md(_one_line(s.docstring, 100))} |")
-                w.facts.append(_sym_fact(s, idx, "called"))
-            w.add("")
-
-    # ── call map
-    diagram = _call_map(mod, idx, opts.call_map_size, w)
-    if diagram:
-        shown = sum(1 for ln in diagram if re.match(r"\s+n\d+\[", ln))
-        w.add("## Call map", "", f"The {shown} most connected symbols of this module (calls inside the module count double), "
-              "the calls between them, and the busiest links to other modules (dotted; labels count call sites).", "",
-              "```mermaid", *diagram, "```", "")
-
-    # ── dependencies
-    if ext_out or ext_in:
-        w.add("## Dependencies", "")
-        if ext_out:
-            w.add("**Calls into:** " + ", ".join(f"{link_mod(m)} ({n})" for m, n in ext_out.most_common(top)), "")
-        if ext_in:
-            w.add("**Called from:** " + ", ".join(f"{link_mod(m)} ({n})" for m, n in ext_in.most_common(top)), "")
-    third: Counter[str] = Counter()
-    for f in mod.files:
-        for e in idx.imports_out.get(f.id, ()):
-            tgt = idx.graph.get_node(e.target_id)
-            if tgt is not None and tgt.kind == NodeKind.EXTERNAL_MODULE:
-                third[tgt.name] += 1
-    if third:
-        if not (ext_out or ext_in):
-            w.add("## Dependencies", "")
-        w.add("**Imports (outside the repo):** " + ", ".join(f"{_code(n)} ({c})" for n, c in sorted(third.items(), key=lambda kv: (-kv[1], kv[0]))[: top * 2]), "")
-
-    # ── tests
-    if not mod.is_test and callables:
-        by_test_file: dict[str, set[str]] = defaultdict(set)
-        for s in mod.symbols:
-            for e in idx.calls_in.get(s.id, ()):
-                if e.source_id in idx.test_nodes:
-                    caller = idx.graph.get_node(e.source_id)
-                    if caller is not None:
-                        by_test_file[caller.file_path].add(s.id)
-        w.add("## Tests", "")
-        if by_test_file:
-            w.add("Test files that call this module directly (distinct symbols called):", "")
-            for tf, called in sorted(by_test_file.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:top]:
-                w.add(f"- {_code(tf)} ({len(called)})")
-            w.add("")
-        else:
-            w.add("_No test calls this module directly._", "")
-        untested = [s for s in callables if s.id not in idx.reached_by_tests and not s.name.startswith("_")]
-        untested.sort(key=lambda s: (-len(idx.distinct_callers(s.id)), s.file_path, s.start_line or 0))
-        if untested:
-            w.add(f"Public callables no test reaches ({len(untested)}; static estimate: calls, methods of classes the tests "
-                  "build, overrides, and unique names the tests mention):", "")
-            for s in untested[:top]:
-                w.add(f"- {_code(_display(s, idx))} ({_code(_loc(s))})")
-                w.facts.append(_sym_fact(s, idx, "untested"))
-            if len(untested) > top:
-                w.add(f"- … and {len(untested) - top} more")
-            w.add("")
-
-    # ── dead code
-    if dead or suspected:
-        w.add("## Dead code", "")
-        for label, rows in (("Dead (no live caller)", dead), ("Suspected (check before deleting)", suspected)):
-            if not rows:
-                continue
-            w.add(f"**{label}:**", "")
-            for s in rows[: top * 2]:
-                reason = _one_line(str((s.metadata or {}).get("dead_reason", "")), 120)
-                w.add(f"- {_code(_display(s, idx))} ({_code(_loc(s))}): {_md(reason)}")
-                w.facts.append(_sym_fact(s, idx, "dead" if rows is dead else "suspected"))
-            if len(rows) > top * 2:
-                w.add(f"- … and {len(rows) - top * 2} more")
-            w.add("")
-
-    # ── change coupling
-    pairs = []
-    for e in idx.coupled:
-        a, b = idx.graph.get_node(e.source_id), idx.graph.get_node(e.target_id)
-        if a is None or b is None:
-            continue
-        if a.file_path in file_paths or b.file_path in file_paths:
-            pairs.append((int(e.metadata.get("co_change_count", 0) or 0), float(e.metadata.get("jaccard_score", 0) or 0), a.file_path, b.file_path))
-    if pairs:
-        w.add("## Change coupling", "", "Files that change together in git history:", "")
-        for count, jac, a, b in sorted(pairs, key=lambda p: (-p[0], -p[1], p[2], p[3]))[:top]:
-            w.add(f"- {_code(a)} ↔ {_code(b)}: {count} commits together (Jaccard {jac:.2f})")
-        w.add("")
-
-    # ── history: who shaped this module, and why
-    touching = _touching(history, file_paths)
-    if touching:
-        _history_section(w, mod, touching, head_date, history, top=HISTORY_ROWS)
-    return w
+    """The page of one module: each of ``_SECTIONS`` in turn."""
+    page = _ModulePage(mod, idx, sources, history, head_date, documented, opts)
+    for section in _SECTIONS:
+        section(page)
+    return page.writer
 
 
 def _pr_of(c: Commit, prs: dict[str, int]) -> int | None:
@@ -965,7 +1138,7 @@ def _changes_table(w: _PageWriter, mod: Module, rows: list[Commit], prs: dict[st
     w.add("")
 
 
-def _call_map(mod: Module, idx: _Index, size: int, w: _PageWriter) -> list[str]:
+def _call_map_diagram(mod: Module, idx: _Index, size: int, w: _PageWriter) -> list[str]:
     """Mermaid flowchart: the module's most connected symbols grouped by file, plus the busiest external links."""
     cands = [s for s in mod.symbols if (s.kind in CALLABLE_KINDS or s.kind == NodeKind.CLASS) and calls_traced(s)]
     if not cands:
