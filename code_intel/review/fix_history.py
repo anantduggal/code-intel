@@ -4,16 +4,20 @@ The reverse of ``undoes-recent-fix`` (:mod:`code_intel.qa.history`): there a cha
 re-adds what a fix took out, so the fixed bug can come back ("code added, removed by a fix, re-added now = a
 regression"). For each distinctive line the change adds that its file does not hold at the base, ``git log -S`` at the
 base finds the last commit of that file that changed how often the text occurs. When that commit removed the text
-and is a code fix (the test ``undoes-recent-fix`` uses), the finding cites the fix and the tests it added.
+and is a code fix (the test ``undoes-recent-fix`` uses; a revert is not a fix, even of one), the finding cites the
+fix and the tests it changed. One finding per fix and file.
 
-Only the base's history is read, so no later commit can leak in. The search is bounded: at most ``MAX_SEARCHES``
-lines per review, each a pickaxe over one file's history.
+Only the base's history is read, so no later commit can leak in. The check is bounded and never fails a review: at
+most ``MAX_SEARCHES`` lines (modified files first, each text once), each search ``SEARCH_TIMEOUT`` seconds and all of
+them ``TOTAL_SECONDS``; a git error, a timeout or an over-long line skips that line.
 """
 
 from __future__ import annotations
 
 import re
+import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -29,12 +33,24 @@ MAX_SEARCHES = 12  # pickaxe searches per review; each walks one file's history
 MAX_FINDINGS = 3
 LINES_PER_HUNK = 2  # the most distinctive lines of each added hunk
 MIN_CHARS = 16  # shorter lines (`return None`, `else:`) recur everywhere and tell no history apart
-SEARCH_TIMEOUT = 30.0
+MAX_CHARS = 240  # longer lines are data or minified code, and a search argument has a size limit
+SEARCH_TIMEOUT = 10.0
+TOTAL_SECONDS = 30.0
 
-_NOT_SOURCE = frozenset({".md", ".rst", ".txt", ".lock", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf"})
+_NOT_SOURCE = frozenset(
+    {".md", ".rst", ".txt", ".lock", ".sum", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".bin", ".so",
+     ".dll", ".exe", ".zip", ".gz", ".tar", ".whl", ".jar", ".class", ".pyc", ".mo", ".woff", ".woff2", ".ttf",
+     ".db", ".sqlite", ".pt", ".pth", ".onnx", ".pkl", ".npy", ".npz", ".parquet"}
+)  # fmt: skip
+_LOCK_FILES = frozenset(
+    {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "cargo.lock", "poetry.lock",
+     "uv.lock", "pipfile.lock", "composer.lock", "gemfile.lock"}
+)  # fmt: skip
 _COMMENT = re.compile(r"^(#|//|/\*|\*|--)")
 _WORDS = re.compile(r"[A-Za-z_]\w*")
 _REF = re.compile(r"#(\d+)\b")
+_REVERT = re.compile(r"^\s*revert\b", re.IGNORECASE)
+_GIT_ERRORS = (subprocess.TimeoutExpired, OSError, ValueError)  # timeout, argument too long, an embedded NUL
 
 
 @dataclass
@@ -42,7 +58,7 @@ class _Fix:
     sha: str
     subject: str
     time: float
-    path: str  # the file the fix removed the text from
+    path: str  # the head file the change re-adds the removed text to
     readded: list[tuple[int, str]] = field(default_factory=list)  # (head line, text) this change brings back
 
 
@@ -51,79 +67,116 @@ def check_readds_fixed_code(ctx: Context) -> list[Finding]:
     repo = ctx.base.repo
     if repo is None:
         return []  # a benchmark's folder snapshot: no history to read
-    fixes: dict[str, _Fix] = {}
+    fixes: dict[tuple[str, str], _Fix] = {}
+    deadline = time.monotonic() + TOTAL_SECONDS
     for new_path, old_path, line, text in _candidates(ctx)[:MAX_SEARCHES]:
+        if time.monotonic() > deadline:
+            break
         found = _fix_that_removed(repo, ctx.base.sha, old_path, text)
         if found is not None:
-            fix = fixes.setdefault(found.sha, found)
+            fix = fixes.setdefault((found.sha, new_path), _Fix(found.sha, found.subject, found.time, new_path))
             fix.readded.append((line, text))
-            fix.path = new_path
+    if not fixes:
+        return []
     now = time.time() if ctx.head.repo is None else _commit_time(repo, ctx.head.sha)
     ranked = sorted(fixes.values(), key=lambda f: (-len(f.readded), -f.time))
     return [_finding(ctx, repo, f, now) for f in ranked[:MAX_FINDINGS]]
 
 
 def _candidates(ctx: Context) -> list[tuple[str, str, int, str]]:
-    """(head path, base path, head line, stripped text) of the distinctive added lines, at most LINES_PER_HUNK per
-    hunk of two or more non-blank lines, longest first: what a pickaxe can tell apart."""
-    out: list[tuple[str, str, int, str]] = []
+    """(head path, base path, head line, stripped text) of the distinctive added lines the file does not hold at the
+    base, at most LINES_PER_HUNK per hunk of two or more non-blank lines, each text once: files that existed first
+    (a new file has no history to search), longest lines first."""
+    found: dict[str, tuple[bool, str, str, int]] = {}
     for fd in ctx.diff.files:
         if fd.new_path is None or not _source(fd.new_path):
             continue
-        base_text = "\n".join(ctx.base.lines(fd.old_path)) if fd.old_path else ""
+        old_path = fd.old_path
+        at_base = _lazy_lines(ctx, old_path)
         for hunk in fd.hunks:
-            out += [(fd.new_path, fd.old_path or fd.new_path, ln, t) for ln, t in _hunk_lines(hunk.added, base_text)]
-    return sorted(out, key=lambda c: -len(c[3]))
+            for ln, t in _hunk_lines(hunk.added, at_base):
+                found.setdefault(t, (old_path is None, fd.new_path, old_path or fd.new_path, ln))
+    ranked = sorted(found.items(), key=lambda kv: (kv[1][0], -len(kv[0])))
+    return [(new, old, ln, t) for t, (_new_file, new, old, ln) in ranked]
 
 
 def _source(path: str) -> bool:
-    """Code or configuration outside the tests: not docs, lock files or images."""
-    return not is_test_path(path) and PurePosixPath(path).suffix.lower() not in _NOT_SOURCE
+    """Code or configuration outside the tests: not docs, lock files, images or other binaries."""
+    p = PurePosixPath(path)
+    return not is_test_path(path) and p.suffix.lower() not in _NOT_SOURCE and p.name.lower() not in _LOCK_FILES
 
 
-def _hunk_lines(added: dict[int, str], base_text: str) -> list[tuple[int, str]]:
+def _lazy_lines(ctx: Context, old_path: str | None) -> Callable[[], set[str]]:
+    """The stripped lines of a base file, read once and only when a hunk needs them (most files never do)."""
+    cache: list[set[str]] = []
+
+    def get() -> set[str]:
+        if not cache:
+            cache.append({line.strip() for line in ctx.base.lines(old_path)} if old_path else set())
+        return cache[0]
+
+    return get
+
+
+def _hunk_lines(added: dict[int, str], at_base: Callable[[], set[str]]) -> list[tuple[int, str]]:
     """The LINES_PER_HUNK longest distinctive lines of a hunk of two or more non-blank added lines that the file
     does not hold at the base."""
     lines = [(ln, t.strip()) for ln, t in sorted(added.items()) if t.strip()]
-    if len(lines) < 2:
-        return []
-    keep = [(ln, t) for ln, t in lines if _distinctive(t) and t not in base_text]
+    keep = [(ln, t) for ln, t in lines if _distinctive(t)] if len(lines) >= 2 else []
+    keep = [(ln, t) for ln, t in keep if t not in at_base()] if keep else []
     return sorted(keep, key=lambda lt: -len(lt[1]))[:LINES_PER_HUNK]
 
 
 def _distinctive(text: str) -> bool:
-    """Long enough, not a comment, and holding at least one name: a line a pickaxe can find again."""
-    return len(text) >= MIN_CHARS and not _COMMENT.match(text) and bool(_WORDS.search(text))
+    """A line a pickaxe can find again: of a usable length, not a comment, holding a name."""
+    usable = MIN_CHARS <= len(text) <= MAX_CHARS and "\x00" not in text
+    return usable and not _COMMENT.match(text) and bool(_WORDS.search(text))
 
 
 def _fix_that_removed(repo: Path, base: str, path: str, text: str) -> _Fix | None:
     """The last commit at *base* that changed how often *text* occurs in *path*, when it removed the text and is a
-    code fix; None otherwise."""
-    out = _git_text(repo, "log", f"-S{text}", "--format=%H%x1f%ct%x1f%s", "-n", "1", base, "--", path).strip()
-    if not out:
+    code fix; None otherwise, and on any git error."""
+    out = _git_text(repo, "--literal-pathspecs", "log", f"-S{text}", "--format=%H%x1f%ct%x1f%s", "-n", "1", base, "--", path)
+    parts = out.strip().split("\x1f", 2)
+    if len(parts) != 3:
         return None
-    sha, ct, subject = out.split("\x1f", 2)
+    sha, ct, subject = parts
     if _count(repo, f"{sha}^", path, text) <= _count(repo, sha, path, text):
         return None  # it added the text (or moved it): not a removal
-    reason = Reason(sha, subject, _REF.findall(subject), [], mechanical=is_mechanical(subject))
-    return _Fix(sha, subject, float(ct), path) if is_code_fix(reason) else None
+    return _Fix(sha, subject, float(ct), path) if _is_fix(subject) else None
+
+
+def _is_fix(subject: str) -> bool:
+    """A code fix, by the test ``undoes-recent-fix`` uses; a revert is not one, even of a fix."""
+    if _REVERT.match(subject):
+        return False
+    return is_code_fix(Reason("", subject, _REF.findall(subject), [], mechanical=is_mechanical(subject)))
 
 
 def _count(repo: Path, rev: str, path: str, text: str) -> int:
-    """How often *text* occurs in *path* at *rev*; 0 when the file is absent. Bytes, so a file that is not UTF-8
-    cannot fail the review."""
-    blob = git(repo, "show", f"{rev}:{path}", check=False, binary=True)
+    """How often *text* occurs in *path* at *rev*; 0 when the file is absent or git fails. Bytes, so a file that is
+    not UTF-8 cannot fail the review."""
+    try:
+        blob = git(repo, "show", f"{rev}:{path}", check=False, binary=True, timeout=SEARCH_TIMEOUT)
+    except _GIT_ERRORS:
+        return 0
     return bytes(blob).count(text.encode()) if isinstance(blob, bytes) else 0
 
 
 def _git_text(repo: Path, *args: str) -> str:
-    """git's output as text, any bytes that are not UTF-8 replaced (a subject or a path may hold them); "" on error."""
-    out = git(repo, *args, check=False, binary=True, timeout=SEARCH_TIMEOUT)
+    """git's output as text, any bytes that are not UTF-8 replaced (a subject or a path may hold them); "" on a git
+    error, a timeout or an argument the system refuses."""
+    try:
+        out = git(repo, *args, check=False, binary=True, timeout=SEARCH_TIMEOUT)
+    except _GIT_ERRORS:
+        return ""
     return bytes(out).decode("utf-8", errors="replace") if isinstance(out, bytes) else ""
 
 
 def _commit_time(repo: Path, sha: str) -> float:
-    return float(str(git(repo, "show", "-s", "--format=%ct", sha)).strip())
+    """The commit's date; now, when git cannot say."""
+    out = _git_text(repo, "show", "-s", "--format=%ct", sha).strip()
+    return float(out) if out.isdigit() else time.time()
 
 
 def _fix_tests(repo: Path, sha: str) -> list[str]:

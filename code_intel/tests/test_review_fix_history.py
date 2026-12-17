@@ -111,3 +111,73 @@ def test_a_file_that_is_not_utf8_is_counted_not_crashed_on(shop):
         subprocess.run(["git", *args], cwd=shop.path, check=True, capture_output=True)
     assert _count(shop.path, "HEAD", "shop/legacy.py", "rate_from_percent = 10 / 100.0") == 1
     assert _count(shop.path, "HEAD", "shop/missing.py", "anything") == 0
+
+
+def test_a_fix_across_two_files_gives_each_file_its_own_finding(shop):
+    other = "    discount_basis_points = percent * 100\n    total = total - total * discount_basis_points / 10000\n"
+    _commit(shop, "shop/pricing.py", ANCHOR, BUGGY + ANCHOR, "Apply the discount rate up front")
+    orders = (shop.path / "shop/orders.py").read_text()
+    o_anchor = orders.splitlines(keepends=True)[0]
+    _commit(shop, "shop/orders.py", o_anchor, o_anchor + other.replace("    ", "", 2), "Discount in orders")
+    p = shop.path / "shop/pricing.py"
+    p.write_text(p.read_text().replace(BUGGY + ANCHOR, ANCHOR, 1))
+    o = shop.path / "shop/orders.py"
+    o.write_text(o.read_text().replace(o_anchor + other.replace("    ", "", 2), o_anchor, 1))
+    for args in (["add", "-A"], ["commit", "-q", "-m", "Fix double discount (#3)"]):
+        subprocess.run(["git", *args], cwd=shop.path, check=True, capture_output=True)
+    p.write_text(p.read_text().replace(ANCHOR, BUGGY + ANCHOR, 1))
+    o.write_text(o.read_text().replace(o_anchor, o_anchor + other.replace("    ", "", 2), 1))
+    for args in (["add", "-A"], ["commit", "-q", "-m", "Bring the discounts back"]):
+        subprocess.run(["git", *args], cwd=shop.path, check=True, capture_output=True)
+    found = {f.path: f for f in _found(shop)}
+    assert set(found) == {"shop/pricing.py", "shop/orders.py"}
+    for path, f in found.items():
+        head = (shop.path / path).read_text().splitlines()
+        assert all(e.path == path and head[e.line - 1].strip() == e.snippet for e in f.evidence if e.line)
+        assert f.line is not None and head[f.line - 1].strip() in {e.snippet for e in f.evidence}
+
+
+def test_re_landing_a_reverted_fix_is_quiet(shop):
+    guard = "    percent_checked = max(0, min(percent, 100))\n    percent = percent_checked\n"
+    _commit(shop, "shop/pricing.py", ANCHOR, guard + ANCHOR, "Fix discounts over 100 percent (#4)")
+    _commit(shop, "shop/pricing.py", guard + ANCHOR, ANCHOR, 'Revert "Fix discounts over 100 percent (#4)"')
+    _commit(shop, "shop/pricing.py", ANCHOR, guard + ANCHOR, "Re-land the discount check")
+    assert _found(shop) == []
+
+
+def test_git_errors_and_timeouts_skip_the_line_and_never_fail_the_review(shop, monkeypatch):
+    from code_intel.review import fix_history
+
+    _history(shop, "Fix double discount on carts (#7)")
+    _commit(shop, "shop/pricing.py", ANCHOR, BUGGY + ANCHOR, "Simplify the discount")
+
+    def slow(*_a, **_k):
+        raise subprocess.TimeoutExpired("git", fix_history.SEARCH_TIMEOUT)
+
+    monkeypatch.setattr(fix_history, "git", slow)
+    assert _found(shop) == []
+
+
+def test_lines_too_long_or_holding_nul_and_lock_files_and_binaries_are_not_searched():
+    from code_intel.review.fix_history import MAX_CHARS, _distinctive, _source
+
+    assert _distinctive("total = total - total * rate_from_percent")
+    assert not _distinctive("x" * (MAX_CHARS + 1)) and not _distinctive("value = compute(a)\x00 + rest_of_line")
+    assert _source("shop/pricing.py") and _source("config/settings.yaml")
+    assert not any(_source(p) for p in ("package-lock.json", "go.sum", "web/pnpm-lock.yaml", "model.bin", "tests/test_x.py"))
+
+
+def test_files_that_existed_are_searched_before_new_files(shop, monkeypatch):
+    from code_intel.review import fix_history
+
+    _history(shop, "Fix double discount on carts (#7)")
+    (shop.path / "shop/report.py").write_text(
+        "def summarize_quarterly_revenue_by_region(rows):\n    return sorted_by_region_and_quarter(rows)\n"
+    )
+    p = shop.path / "shop/pricing.py"
+    p.write_text(p.read_text().replace(ANCHOR, BUGGY + ANCHOR, 1))
+    for args in (["add", "-A"], ["commit", "-q", "-m", "Report and discount"]):
+        subprocess.run(["git", *args], cwd=shop.path, check=True, capture_output=True)
+    monkeypatch.setattr(fix_history, "MAX_SEARCHES", 1)
+    [f] = _found(shop)
+    assert f.path == "shop/pricing.py"
