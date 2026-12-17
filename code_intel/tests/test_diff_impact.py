@@ -9,7 +9,7 @@ Tests cover:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 from code_intel.constants import EdgeType, NodeKind
@@ -220,6 +220,29 @@ class TestRankSymbolsByCallers:
         ranked_ids = [r[0] for r in ranked]
         assert ranked_ids[-1] == "a.py:lonely:Function"
         assert ranked_ids[0] == "a.py:popular:Function"
+
+
+class _RowsInStorageOrder:
+    """An adapter that returns fixed rows in a given order, as two databases with the same rows can."""
+
+    def __init__(self, rows: list[list[object]]) -> None:
+        self.rows = rows
+
+    def query(self, cypher: str, parameters: dict[str, object] | None = None) -> list[list[object]]:
+        return self.rows
+
+
+def test_tied_symbols_rank_the_same_whatever_order_the_database_returns_them_in():
+    tied = [["b.py:two:Function", 2], ["a.py:one:Function", 2], ["c.py:top:Function", 5]]
+    ids = ["c.py:top:Function", "b.py:two:Function", "z.py:none:Function", "a.py:one:Function", "y.py:none:Function"]
+    first = _rank_symbols_by_callers(cast("KuzuAdapter", _RowsInStorageOrder(tied)), ids)
+    second = _rank_symbols_by_callers(cast("KuzuAdapter", _RowsInStorageOrder(tied[::-1])), ids[::-1])
+
+    assert first == second == [
+        ("c.py:top:Function", 5),
+        ("a.py:one:Function", 2), ("b.py:two:Function", 2),  # a tie: by id
+        ("y.py:none:Function", 0), ("z.py:none:Function", 0),  # no callers: last, by id
+    ]
 
 
 # ---------------------------------------------------------------------------
