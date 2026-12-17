@@ -80,7 +80,8 @@ class _Classes:
         self._symbols = symbol_by_id
         self._repo = repo_path
         self._files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
-        self._own_modules = {key for fp in self._files if fp.endswith((".py", ".pyi")) for key in _own_keys(fp)}
+        self._module_files = _module_files(self._files)
+        self._defined = _top_level_names(symbol_by_id)
         self._parents: dict[str, set[str]] = defaultdict(set)
         for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
             target = symbol_by_id.get(edge.target_id)
@@ -150,9 +151,25 @@ class _Classes:
 
     def _in_repo(self, target: str) -> bool:
         """Whether *target* lies in a module of the repository: whatever it names there, a class or a name bound to
-        one (``Base = declarative_base()``), is not outside it."""
+        one (``Base = declarative_base()``), is not outside it.
+
+        The longest leading part that is a repository module decides, and only if that module holds the next part
+        (as a submodule, or a name it defines, imports or assigns). A test folder named like a third-party package
+        (``tests/sphinx/``) is importable as ``sphinx`` from ``tests/``, but it defines no ``writers``, so
+        ``sphinx.writers.html.HTMLTranslator`` stays the installed package's."""
         parts = target.split(".")
-        return any(".".join(parts[:i]) in self._own_modules for i in range(1, len(parts)))
+        for i in range(len(parts) - 1, 0, -1):
+            files = self._module_files.get(".".join(parts[:i]))
+            if files:
+                return ".".join(parts[: i + 1]) in self._module_files or any(self._binds(fp, parts[i]) for fp in files)
+        return False
+
+    def _binds(self, file_path: str, name: str) -> bool:
+        """Whether the module *file_path* may hold *name*: a top-level def or class, an import, an assignment, or a
+        star import that may bring it."""
+        if name in self._defined.get(file_path, ()) or name in self._bound_in(file_path):
+            return True
+        return bool(self._star_modules(file_path)) or self._assigns(file_path, name)
 
     def _assigns(self, file_path: str, name: str) -> bool:
         try:
@@ -166,6 +183,25 @@ class _Classes:
         if node is None:
             return []
         return [m for rec in records(node) if rec.get("is_star") and (m := imported_module(file_path, rec))]
+
+
+def _module_files(files: dict[str, Node]) -> dict[str, list[str]]:
+    """A dotted module name -> the repository files an absolute import of it may mean."""
+    out: dict[str, list[str]] = defaultdict(list)
+    for fp in files:
+        if fp.endswith((".py", ".pyi")):
+            for key in _own_keys(fp):
+                out[key].append(fp)
+    return out
+
+
+def _top_level_names(symbol_by_id: dict[str, Node]) -> dict[str, set[str]]:
+    """File -> the names of the classes and functions it defines at module level."""
+    out: dict[str, set[str]] = defaultdict(set)
+    for node in symbol_by_id.values():
+        if "." not in node.name:
+            out[node.file_path].add(node.name)
+    return out
 
 
 def _own_keys(file_path: str) -> list[str]:

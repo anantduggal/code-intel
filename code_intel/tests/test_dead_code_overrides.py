@@ -224,3 +224,40 @@ def test_overrides_of_enum_hooks_are_alive(tmp_path: Path) -> None:
     assert "overrides StrEnum._generate_next_value_" in _reason(graph, "app/enums.py:TextChoices._generate_next_value_:Method")
     assert dead_status(graph, "app/enums.py:Choices._missing_:Method") == "alive"
     assert dead_status(graph, "app/enums.py:Choices.stale_label:Method") == "dead"
+
+
+def test_a_test_folder_named_like_a_third_party_package_does_not_take_its_bases(tmp_path: Path) -> None:
+    # tests/sphinx/ (the tests of a Sphinx integration) is importable as `sphinx` from tests/, which made
+    # sphinx.writers.html.HTMLTranslator look like a repository class, and its subclass's visitor methods dead. The
+    # repository's `sphinx` defines no `writers`, so the base is the installed package's
+    translator = (
+        "from sphinx.writers.html import HTMLTranslator\n\n\n"
+        "class DocsTranslator(HTMLTranslator):\n"
+        "    def visit_table(self, node):\n"
+        "        return 1\n"
+    )
+    files = {
+        "tests/sphinx/__init__.py": "",
+        "tests/sphinx/test_links.py": "def test_links():\n    assert True\n",
+        "docs/ext.py": translator,
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "docs/ext.py:DocsTranslator.visit_table:Method") == "alive"
+    assert "defined outside the repo" in _reason(graph, "docs/ext.py:DocsTranslator.visit_table:Method")
+
+
+def test_a_repo_package_that_defines_the_name_still_holds_the_base(tmp_path: Path) -> None:
+    # the repository's own `sphinx` package defines `writers`: the base is the repository's, as before
+    files = {
+        "sphinx/__init__.py": "",
+        "sphinx/writers.py": "class HTMLTranslator:\n    def visit_table(self, node):\n        return 0\n",
+        "docs/ext.py": (
+            "from sphinx.writers import HTMLTranslator\n\n\n"
+            "class DocsTranslator(HTMLTranslator):\n"
+            "    def unused_helper(self):\n"
+            "        return 1\n"
+        ),
+        "main.py": "from docs.ext import DocsTranslator\nDocsTranslator()\n",
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert dead_status(graph, "docs/ext.py:DocsTranslator.unused_helper:Method") == "dead"
