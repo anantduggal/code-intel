@@ -364,7 +364,7 @@ Skills shipped:
 |---|---|---|
 | `async-contract` | `async` added or removed; an added line that awaits; the `async-contract` rule | async |
 | `model-fields` | a data model's own lines (fields, defaults, bases, decorators); the `field-contract` rule | data-model fields |
-| `config-keys` | an added or removed line that reads config; a changed config file; the `config-key` rule | configuration |
+| `config-keys` | an added or removed line that reads config, in a function or at module level; a changed config file; the `config-key` rule | configuration |
 
 The router (`code_intel/review/router.py`) decides what loads. It picks a tier from the change's features:
 - **T0:** a docs-, tests- or generated-only change, or one with no changed line. One draw and no skills.
