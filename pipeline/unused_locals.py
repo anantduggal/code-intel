@@ -192,8 +192,3 @@ def _unread_by_file(files: Mapping[str, Node]) -> dict[str, list[UnreadLocal]]:
         if rows := meta.get("unread_locals"):
             out[fp] = [UnreadLocal(*row) for row in rows]
     return out
-
-
-def dead_locals_of(node: Node) -> list[UnreadLocal]:
-    """A File node's recorded unused nested functions and private constants."""
-    return [UnreadLocal(*row) for row in (node.metadata or {}).get("dead_locals") or []]
