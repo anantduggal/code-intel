@@ -35,9 +35,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
+from pipeline.languages.rust import Module
 
 if TYPE_CHECKING:
-    from pipeline.languages.rust import Item, Module, _RepoState
+    from pipeline.languages.rust import Item, _RepoState
 
 _ENTRY = {"bin": "binary", "example": "example", "build": "build script", "test": "test", "bench": "bench"}
 _FOREIGN_ATTR = re.compile(r"(?:unsafe\s*\(\s*)?(no_mangle|export_name)\b")  # attribute text without `#[`
@@ -192,17 +193,18 @@ class _PublicReach:
 
     def _imported_types(self, module: Module, path: tuple[str, ...]) -> Iterator[Item]:
         """Look up the binding in the named module, so other::Handle cannot pick up a local Handle."""
-        if len(path) > 1:
+        *prefix, name = path
+        if prefix:
             resolver = self.st.resolver
             assert resolver is not None
-            scope = resolver.resolve(module, path[:-1], ns="type")
-            if not scope or scope[0] != "module":
+            scope = resolver.resolve(module, tuple(prefix), ns="type")
+            if not scope or not isinstance(scope[1], Module):
                 return
             module = scope[1]
         # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
         for use in module.uses:
             target = use.target
-            if use.name == path[-1] and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
+            if use.name == name and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
                 yield target[1]
 
     def _seen_members(self, item: Item) -> list[Item]:
