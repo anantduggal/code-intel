@@ -78,9 +78,11 @@ class Snapshot:
 
 def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
         timeout: float = 120) -> str | bytes:
-    """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first."""
-    res = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False, text=not binary, input=stdin,
-                         timeout=timeout)
+    """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first. Text
+    output replaces the bytes it cannot decode, as worktree reads do: a file in another encoding must not stop a
+    review."""
+    res = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False, text=not binary,
+                         errors=None if binary else "replace", input=stdin, timeout=timeout)
     if check and res.returncode != 0:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
