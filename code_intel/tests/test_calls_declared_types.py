@@ -86,6 +86,21 @@ def test_a_tuple_unpacked_from_a_declared_name_or_attribute(tmp_path: Path) -> N
     assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:Desk.run:Method")
 
 
+def test_an_item_of_a_declared_container_has_the_declared_item_type(tmp_path: Path) -> None:
+    """``rows[-1]`` of a ``list[tuple[A, B]]`` is a ``tuple[A, B]``: unpacked, or subscripted again."""
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, Order\n\n\n"
+            "def run(rows: list[tuple[Cart, Order]], grid: list[list[Cart]]):\n"
+            "    cart, order = rows[-1]\n"
+            "    order.ship()\n"
+            "    grid[0][1].total()\n"
+        ),
+    )
+    assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:run:Function")
+
+
 def test_a_tuple_unpacked_from_an_undeclared_or_open_ended_value_gives_no_type(tmp_path: Path) -> None:
     g = _graph(
         tmp_path,

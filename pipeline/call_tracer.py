@@ -1818,9 +1818,26 @@ class _ClassResolver:
         getitem = self._method(owner, "__getitem__") if owner is not None else None
         if getitem is not None:
             return self._returns(getitem, owner)
+        item, where = self._declared_item(base, file_path, ctx_class, scope, depth)
+        return self.class_ref(item, where) if item else None
+
+    def _item_text(
+        self, owner: str | None, base: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[str | None, str]:
+        """The type text of ``x[k]``, read as ``_item_class`` reads its class: the return annotation of
+        ``__getitem__`` on x's class, else the item type of x's declared container."""
+        getitem = self._method(owner, "__getitem__") if owner is not None else None
+        return _return_text(getitem, file_path) if getitem else self._declared_item(base, file_path, ctx_class, scope, depth)
+
+    def _declared_item(
+        self, base: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> tuple[str | None, str]:
+        """The type text of ``x[k]`` read from x's declared ``list[T]`` / ``dict[K, V]`` / ``tuple[T, ...]``."""
         ann, where = self._declared_text(base, file_path, ctx_class, scope, depth + 1)
         item = _subscript_type(ann) if ann else None
-        return self.class_ref(item, where) if item else None
+        return (item, where) if item else (None, file_path)
 
     def module_member(self, module_id: str | None, name: str) -> str | None:
         """``m.<name>`` for the module ``module_id`` (``_module_member``), its file noted: a re-export there decides."""
@@ -1861,14 +1878,16 @@ class _ClassResolver:
         self, how: str, text: str, file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> tuple[str | None, str]:
-        """``_declared_text`` of a chain: the head name's own hint, or the last step's declared attribute or
-        return type text (``cart.lines`` -> ``list[Line]``)."""
+        """``_declared_text`` of a chain: the head name's own hint, or the last step's declared attribute,
+        return or item type text (``cart.lines`` -> ``list[Line]``, ``rows[-1]`` -> ``tuple[A, B]``)."""
         if how == "name":
             found = self._name_hint(text, scope)
             return self._declared_text(found, file_path, ctx_class, scope, depth + 1) if found and depth < 4 else (None, file_path)
         step, base = _chain_parts(how, text)
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
-        if owner is None or how == "item_of":
+        if how == "item_of":
+            return self._item_text(owner, base, file_path, ctx_class, scope, depth)
+        if owner is None:
             return None, file_path
         if how == "attr_of":
             raw, where = self.attr_hint(owner, step)
