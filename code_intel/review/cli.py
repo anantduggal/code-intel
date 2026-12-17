@@ -95,6 +95,10 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="With --docs-context: also search this folder of docs kept outside the repository (repeatable; "
                    "implies --docs-context)")
+@click.option("--skills", "with_skills", is_flag=True, default=False,
+              help="Give the model the review skills that match the change: short checklists loaded only for the kinds "
+                   "of code it touches (async, data-model fields, config keys, ...), and the per-class checklists no "
+                   "skill replaces. What loaded and why is in the JSON report's stats.plan")
 @click.option("--rules-off", "rules_off", multiple=True, metavar="RULE",
               help="Drop the findings of this graph rule before anything reads them (repeatable): the review, or a "
                    "comparison, without one rule")
@@ -106,8 +110,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
-                   docs_context: bool, docs_roots: tuple[Path, ...], rules_off: tuple[str, ...], out_path: Path | None,
-                   verbose: bool) -> None:
+                   docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, rules_off: tuple[str, ...],
+                   out_path: Path | None, verbose: bool) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -134,7 +138,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
-                     max_issues=max_issues, draws=draws, plain=plain, design=docs_context or bool(docs_roots), log=log)
+                     max_issues=max_issues, draws=draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
+                     checks=_skills(report, with_skills and not plain and not no_model))
     _check(repo_path, report, answer, None if no_model else checker)
     report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
     report = filter_report(report, min_severity, max_findings)
@@ -187,6 +192,18 @@ def _docs(repo: Path, report: Report, roots: tuple[Path, ...] | None) -> None:
                                     "roots": len(roots)}
 
 
+def _skills(report: Report, on: bool) -> str:
+    """With ``--skills``: the review skills and checklists routed to the change (:mod:`code_intel.review.skills`). What
+    loaded and why goes to ``stats.plan`` for the cost ledger, never to the notes a user reads."""
+    if not on:
+        return ""
+    from code_intel.review.skills import section
+
+    text, record = section(report)
+    report.stats.setdefault("plan", {}).update(record)
+    return text
+
+
 def _describe(repo: Path, report: Report, description: str | None) -> None:
     if description is None:
         return
@@ -197,7 +214,7 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
 
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
-            plain: bool, design: bool, log: Callable[[str], None]) -> Answer:
+            plain: bool, design: bool, log: Callable[[str], None], checks: str = "") -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes)."""
@@ -213,7 +230,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
             agent = backend == "claude-agent"
             name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head))) if agent else pick(backend)
             drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
-                                 facts=not plain, design=design, log=log)
+                                 facts=not plain, design=design, checks=checks, log=log)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
