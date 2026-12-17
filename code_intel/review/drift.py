@@ -1,7 +1,8 @@
 """Design drift: a changed function that does a common job differently from how the rest of the repository does it.
 
 For each added or modified Python function, :func:`check_design_drift` finds its SIBLINGS in the head graph: unchanged,
-non-test functions that do the same kind of job. A sibling is
+non-test functions that do the same kind of job. A function the change only moves (to another file, or whole into another
+class or module) is the repository's code, not the change's, so it is not checked. A sibling is
 
 - the same method in another class that shares a base class with this one (another implementation of one interface);
 - a function registered the same way (the same decorator);
@@ -527,9 +528,32 @@ def pick_drifts(usual: dict, own: dict, old: dict | None, own_methods: set[str])
     return [best[f] for f in FAMILY_ORDER if f in best][:MAX_NOTES_PER_SYMBOL]
 
 
-def _targets(ctx: Context) -> list[tuple[Node, Node | None]]:
-    """(head node, base node or None) of every added or modified Python function outside tests."""
-    ids = sorted(ctx.modified_ids | (ctx.added_ids - set(ctx.moved.values()) - set(ctx.renamed.values())))
+def moved_whole(ctx: Context, bodies: tuple[Bodies, Bodies]) -> set[str]:
+    """Added functions that are a removed function moved whole: the same name and the same code by the parser (layout
+    and comments aside), now in another class or module.
+
+    The engine pairs a move only when the qualified name stays (``ctx.moved``); a method moved into a new class, as when
+    a class is split, would otherwise count as new code. ``bodies`` is (head, base)."""
+    gone: dict[str, set[str]] = {}
+    for sid in ctx.removed_ids - set(ctx.moved) - set(ctx.renamed):
+        b = ctx.bix.symbols.get(sid)
+        f = bodies[1].of(b) if b is not None and b.kind in _FUNCS else None
+        if f is not None:
+            gone.setdefault(f.name, set()).add(ast.dump(f))
+    out = set()
+    for sid in ctx.added_ids:
+        n = ctx.hix.symbols.get(sid)
+        f = bodies[0].of(n) if n is not None and n.name in gone else None
+        if f is not None and ast.dump(f) in gone[f.name]:
+            out.add(sid)
+    return out
+
+
+def _targets(ctx: Context, bodies: tuple[Bodies, Bodies] | None = None) -> list[tuple[Node, Node | None]]:
+    """(head node, base node or None) of every added or modified Python function outside tests, moves aside."""
+    bodies = bodies or (Bodies(ctx.head), Bodies(ctx.base))
+    moved = set(ctx.moved.values()) | set(ctx.renamed.values()) | moved_whole(ctx, bodies)
+    ids = sorted(ctx.modified_ids | (ctx.added_ids - moved))
     out = []
     for sid in ids:
         n = ctx.hix.symbols.get(sid)
@@ -557,9 +581,9 @@ def drift_note(
 
 def check_design_drift(ctx: Context) -> list[Finding]:
     """Design notes where an added or modified function departs from the practice its siblings share."""
-    targets = _targets(ctx)
-    changed = {n.id for n, _ in targets}
     bodies = (Bodies(ctx.head), Bodies(ctx.base))
+    targets = _targets(ctx, bodies)
+    changed = {n.id for n, _ in targets}
     profiles: dict[str, Profile] = {}
     out: list[Finding] = []
     for n, before in targets:
