@@ -26,6 +26,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from code_intel.review.checks import qual_of
@@ -340,9 +341,18 @@ class Facts:
         self.tests = list(report.tests_to_run) + [t for c in report.changed for t in c.tests]
         self.by_id = {f.id: f for f in report.facts}
         self.by_place = {(f.path, f.line): f for f in report.facts if f.line}
-        self.flags = {f.id: f for f in report.findings}  # review_context's flags: a finding's id, and its proof sites
-        self.flag_sites = {(e.path, e.line): f for f in report.findings for e in f.evidence if e.line}
+        self.flags: dict[str, Any] = {f.id: f for f in report.findings}  # review_context's flags: a finding's id, and its proof sites
+        self.flag_sites: dict[tuple[str, int], Any] = {(e.path, e.line): f for f in report.findings for e in f.evidence if e.line}
         self.tool_sites = tool_sites(report.stats.get("graph_tool_sites"))
+        from code_intel.review.review_context import flag_spans, generator_flags
+
+        made = generator_flags(report)  # the generators' flags count like the checks': by id, proof site, shown code
+        for g in made:
+            flag = self.flags.setdefault(g["id"], SimpleNamespace(id=g["id"], rule=str(g.get("rule", "")), title=str(g.get("title", ""))))
+            for p in g.get("proof", []):
+                if p.get("line"):
+                    self.flag_sites.setdefault((p["path"], p["line"]), flag)
+        self.flag_spans = flag_spans(made)
         self.in_change = ctx.diff.changed_paths()
 
     def cite(self, e: dict[str, Any]) -> Cite:
@@ -358,8 +368,15 @@ class Facts:
         elif flag is not None:  # a flag code-intel raised (review_context): its rule and title
             c.fact = f"[{flag.id}] code-intel flag {flag.rule}: {flag.title[:160]}"
         else:
-            c.fact = self._near(kind, symbol) or self._shown(c.path, line)
+            c.fact = self._near(kind, symbol) or self._shown(c.path, line) or self._flagged(c.path, line)
         return c
+
+    def _flagged(self, path: str, line: int | None) -> str:
+        """A line inside code a review_context generator's flag showed ("" when none did)."""
+        if line is None:
+            return ""
+        rule = next((r for a, b, r in self.flag_spans.get(path, ()) if a <= line <= b), None)
+        return f"code-intel flag {rule}: shown code {path}:{line}" if rule is not None else ""
 
     def _shown(self, path: str, line: int | None) -> str:
         """A site one of the model's code-intel tool calls returned (``--graph-tools``): its line, or a block of code
