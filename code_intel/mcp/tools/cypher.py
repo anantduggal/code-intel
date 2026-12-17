@@ -11,7 +11,7 @@ one). So every query first passes ``validate_read_query``:
 
 String literals and comments are skipped the way the openCypher lexer reads them. A keyword hidden by any reading
 of an escape is still found. The query then runs in a read-only transaction on a database opened read-only.
-LIMIT is injected when missing and capped at 1000.
+Each final RETURN gets LIMIT 100 when it has no LIMIT, and a larger LIMIT becomes 1000 (``_inject_limit``).
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ _FORBIDDEN = frozenset({
 })
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LIMIT = re.compile(r"\bLIMIT\s+(\d+)", re.IGNORECASE)
 
 _EXAMPLE = "Example: `MATCH (n:CodeNode) WHERE n.name = 'foo' RETURN n.id, n.name`"
 
@@ -78,29 +79,46 @@ def _non_code_end(query: str, start: int, backslash_escapes: bool) -> int | None
     return start
 
 
-def _blank_non_code(query: str, backslash_escapes: bool) -> str | None:
-    """The query with string literals, backtick names and comments blanked to spaces; None if one never closes.
-
-    The result has the query's length, so an offset in it is the same offset in ``query``.
-    """
-    out: list[str] = []
+def _non_code_spans(query: str, backslash_escapes: bool) -> list[tuple[int, int]] | None:
+    """The (start, end) offsets of each string literal, backtick name and comment, in order; None if one never
+    closes."""
+    spans: list[tuple[int, int]] = []
     i = 0
     while i < len(query):
         end = _non_code_end(query, i, backslash_escapes)
         if end is None:
             return None
-        if end == i:
-            out.append(query[i])
-            i += 1
-        else:
-            out.append(" " * (end - i))
-            i = end
-    return "".join(out)
+        if end > i:
+            spans.append((i, end))
+        i = max(end, i + 1)
+    return spans
 
 
-def _words(code: str) -> list[tuple[str, str]]:
-    """Each word of ``code``, upper-cased, with the character before it (a space at the start)."""
-    return [(m.group(0).upper(), code[m.start() - 1] if m.start() else " ") for m in _WORD.finditer(code)]
+def _blank_non_code(query: str, backslash_escapes: bool) -> str | None:
+    """The query with string literals, backtick names and comments blanked to spaces; None if one never closes.
+
+    The result has the query's length, so an offset in it is the same offset in ``query``.
+    """
+    spans = _non_code_spans(query, backslash_escapes)
+    return None if spans is None else _blanked(query, spans)
+
+
+def _blanked(query: str, spans: list[tuple[int, int]]) -> str:
+    """``query`` with each span blanked to spaces."""
+    chars = list(query)
+    for start, end in spans:
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
+
+
+def _words(code: str) -> list[tuple[str, int]]:
+    """Each word of ``code``, upper-cased, with its offset."""
+    return [(m.group(0).upper(), m.start()) for m in _WORD.finditer(code)]
+
+
+def _is_clause(code: str, start: int) -> bool:
+    """Whether the word at ``start`` is a clause word, not a name (``n.set``, ``:Label``, ``$param``)."""
+    return start == 0 or code[start - 1] not in ".:$"
 
 
 def _clause_problem(code: str) -> str | None:
@@ -111,9 +129,8 @@ def _clause_problem(code: str) -> str | None:
     if not words or words[0][0] not in _READ_START:
         first = words[0][0] if words else "(nothing)"
         return f"starts with `{first}`: a query must start with MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN"
-    for word, before in words:
-        # n.set / :Label / $param are names, not clauses
-        if word in _FORBIDDEN and before not in ".:$":
+    for word, start in words:
+        if word in _FORBIDDEN and _is_clause(code, start):
             return f"contains `{word}`: only reading clauses are allowed"
     return None
 
@@ -147,20 +164,49 @@ def _rejection_message(query: str) -> str | None:
 
 
 def _inject_limit(query: str) -> str:
-    """Ensure query has a LIMIT clause, defaulting to 100 and capping at 1000.
+    """The query with its rows capped: LIMIT 100 on each final RETURN that has no LIMIT, 1000 for a larger one.
 
-    If no LIMIT is present, appends ``LIMIT 100``.  If LIMIT exists with a
-    value greater than 1000, replaces it with 1000.
+    The final RETURNs are the query's last RETURN and, in a UNION, the last RETURN of each part, since in Kuzu each
+    part keeps its own LIMIT. Words count only in code as Kuzu reads it (with backslash escapes): a LIMIT inside a
+    string literal or comment is text, and the LIMIT added here goes before a trailing comment.
     """
-    upper = query.upper()
-    limit_match = re.search(r"\bLIMIT\s+(\d+)", upper)
-    if limit_match:
-        value = int(limit_match.group(1))
-        if value > _MAX_LIMIT:
-            start, end = limit_match.span(1)
-            query = query[:start] + str(_MAX_LIMIT) + query[end:]
+    spans = _non_code_spans(query, backslash_escapes=True)
+    if spans is None:  # unreachable from the callers: validate_read_query rejects an unclosed literal first
         return query
-    return query.rstrip().rstrip(";") + f" LIMIT {_DEFAULT_LIMIT}"
+    code = _blanked(query, spans)
+    for start, end in reversed(_final_returns(code)):  # from the end, so earlier offsets stay valid
+        query = _cap_return(query, code, spans, start, end)
+    return query
+
+
+def _final_returns(code: str) -> list[tuple[int, int]]:
+    """Where each final RETURN starts, with the end of its part: one pair per part of a UNION, or one in all."""
+    clauses = [(word, start) for word, start in _words(code) if _is_clause(code, start)]
+    unions = [start for word, start in clauses if word == "UNION"]
+    parts = zip([0, *unions], [*unions, len(code)])
+    returns = [start for word, start in clauses if word == "RETURN"]
+    return [(max((r for r in returns if start <= r < end), default=start), end) for start, end in parts]
+
+
+def _cap_return(query: str, code: str, spans: list[tuple[int, int]], start: int, end: int) -> str:
+    """``query`` with the rows of the RETURN at code[start:end] capped; offsets before ``start`` do not move."""
+    found = _LIMIT.search(code, start, end)
+    if found is None:
+        at = _last_token_end(query, code, spans, start, end)
+        if not query[at:].replace(";", "").strip():  # the end of the query, with no comment after: as before
+            return query.rstrip().rstrip(";") + f" LIMIT {_DEFAULT_LIMIT}"
+        return f"{query[:at]} LIMIT {_DEFAULT_LIMIT}{query[at:]}"
+    if int(found.group(1)) <= _MAX_LIMIT:
+        return query
+    return query[: found.start(1)] + str(_MAX_LIMIT) + query[found.end(1) :]
+
+
+def _last_token_end(query: str, code: str, spans: list[tuple[int, int]], start: int, end: int) -> int:
+    """Offset just past the last token of code[start:end] that is code or a string literal or backtick name, so
+    comments, whitespace and semicolons come after it."""
+    literal_ends = [e for s, e in spans if start <= s < end and query[s] in "'\"`"]
+    code_ends = [i + 1 for i in range(start, end) if not code[i].isspace() and code[i] != ";"]
+    return max(literal_ends + code_ends, default=start)
 
 
 def format_cypher(

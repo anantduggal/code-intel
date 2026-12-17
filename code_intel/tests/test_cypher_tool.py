@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from code_intel.db import KuzuAdapter
 from code_intel.mcp.tools.cypher import _inject_limit, format_cypher, validate_read_query
 
 UNTERMINATED = "unterminated string, name or comment"
@@ -120,6 +121,107 @@ def test_a_semicolon_between_statements_is_rejected(query):
 )
 def test_limit_defaults_to_100_and_is_capped_at_1000(query, sent):
     assert _inject_limit(query) == sent
+
+
+# -- LIMIT is read from code, per final RETURN (each must fail on the code before the fix) ---------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "sent"),
+    [
+        ("MATCH (n) WHERE n.name = 'limit 5' RETURN n", "MATCH (n) WHERE n.name = 'limit 5' RETURN n LIMIT 100"),
+        ("MATCH (n) WHERE n.name = 'LIMIT 2000' RETURN n", "MATCH (n) WHERE n.name = 'LIMIT 2000' RETURN n LIMIT 100"),
+        ("MATCH (n) RETURN n.`limit 5`", "MATCH (n) RETURN n.`limit 5` LIMIT 100"),
+        ("MATCH (n) RETURN n /* LIMIT 5 */", "MATCH (n) RETURN n LIMIT 100 /* LIMIT 5 */"),
+    ],
+)
+def test_limit_in_a_literal_name_or_comment_is_text(query, sent):
+    assert _inject_limit(query) == sent
+
+
+@pytest.mark.parametrize(
+    ("query", "sent"),
+    [
+        ("MATCH (n) RETURN n // every n", "MATCH (n) RETURN n LIMIT 100 // every n"),
+        ("MATCH (n) RETURN n; // every n", "MATCH (n) RETURN n LIMIT 100; // every n"),
+        ("MATCH (n) RETURN n\n// every n\n", "MATCH (n) RETURN n LIMIT 100\n// every n\n"),
+        ("MATCH (n) RETURN 'x' // c", "MATCH (n) RETURN 'x' LIMIT 100 // c"),
+    ],
+)
+def test_the_added_limit_goes_before_a_trailing_comment(query, sent):
+    assert _inject_limit(query) == sent
+
+
+@pytest.mark.parametrize(
+    ("query", "sent"),
+    [
+        (
+            "MATCH (n) WITH n LIMIT 5 MATCH (n)-->(m) RETURN m",
+            "MATCH (n) WITH n LIMIT 5 MATCH (n)-->(m) RETURN m LIMIT 100",
+        ),
+        (
+            "UNWIND range(1, 3000) AS x WITH x LIMIT 2000 RETURN count(x)",
+            "UNWIND range(1, 3000) AS x WITH x LIMIT 2000 RETURN count(x) LIMIT 100",
+        ),
+    ],
+)
+def test_only_a_limit_after_the_last_return_caps_the_rows(query, sent):
+    assert _inject_limit(query) == sent
+
+
+@pytest.mark.parametrize(
+    ("query", "sent"),
+    [
+        (
+            "MATCH (a) RETURN a.name UNION ALL MATCH (c) RETURN c.name",
+            "MATCH (a) RETURN a.name LIMIT 100 UNION ALL MATCH (c) RETURN c.name LIMIT 100",
+        ),
+        (
+            "MATCH (a) RETURN a.name LIMIT 2000 UNION MATCH (c) RETURN c.name LIMIT 7",
+            "MATCH (a) RETURN a.name LIMIT 1000 UNION MATCH (c) RETURN c.name LIMIT 7",
+        ),
+    ],
+)
+def test_each_part_of_a_union_has_its_own_limit(query, sent):
+    assert _inject_limit(query) == sent
+
+
+@pytest.mark.parametrize("query", ["MATCH (n) RETURN n.union", "MATCH (n) RETURN n.return", "MATCH (n:Union) RETURN $return"])
+def test_a_union_or_return_that_is_a_name_does_not_split_the_query(query):
+    assert _inject_limit(query) == query + " LIMIT 100"
+
+
+def test_limit_is_read_as_kuzu_reads_backslashes():
+    # Kuzu lets a backslash escape a quote, so the query is RETURN <one literal> AS x, with no LIMIT of its own.
+    assert _inject_limit("RETURN 'a\\' LIMIT 5 //' AS x") == "RETURN 'a\\' LIMIT 5 //' AS x LIMIT 100"
+
+
+def test_a_limit_followed_by_a_comment_is_still_capped():
+    assert _inject_limit("MATCH (n) RETURN n LIMIT /* most */ 5000") == "MATCH (n) RETURN n LIMIT /* most */ 1000"
+
+
+@pytest.fixture()
+def kuzu(tmp_path):
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    return adapter
+
+
+@pytest.mark.parametrize(
+    ("query", "rows"),
+    [
+        ("UNWIND range(1, 300) AS x RETURN x // every x", 100),
+        ("UNWIND range(1, 300) AS x WITH x WHERE 'limit 5' <> '' RETURN x", 100),
+        ("UNWIND range(1, 300) AS x RETURN x UNION ALL UNWIND range(1, 300) AS y RETURN y", 200),
+    ],
+)
+def test_kuzu_returns_no_more_than_the_capped_rows(kuzu, query, rows):
+    assert len(kuzu.query_read_only(_inject_limit(query))) == rows
+
+
+def test_a_limit_before_the_final_return_is_left_as_written(kuzu):
+    query = "UNWIND range(1, 3000) AS x WITH x LIMIT 2000 RETURN count(x)"
+    assert kuzu.query_read_only(_inject_limit(query)) == [[2000]]
 
 
 # -- the reply ---------------------------------------------------------------------------------------------------
