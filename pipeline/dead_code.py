@@ -1488,76 +1488,101 @@ _NON_PACKAGE_DIRS = frozenset({"tests", "test", "testing", "examples", "example"
                                "benchmarks", "bench"})
 
 
-def _public_api_mode(repo_path: Path) -> bool:
-    """``[tool.code-intel.dead-code] public-api``: true/false, or "auto" (default) = this repo is a library.
+_PACKAGING_FILES = ("pyproject.toml", "setup.py", "setup.cfg")
 
-    A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg) and
-    declares no console or GUI scripts in any of them.
+
+def _library_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
+    """Project directories, repo-relative ("" for the root), whose packages are a library's public API.
+
+    ``[tool.code-intel.dead-code] public-api`` at the root decides: true makes the repository a library, false
+    makes it an application. "auto" (the default) takes the root when it is a library, and each subproject with its
+    own packaging metadata that is one too (``src/open-r1/setup.py`` in a research repository).
     """
-    pyproject = repo_path / "pyproject.toml"
-    data: dict = {}
-    if pyproject.is_file():
-        try:
-            import tomllib
-
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-    setting = data.get("tool", {}).get("code-intel", {}).get("dead-code", {}).get("public-api", "auto")
+    setting = _public_api_setting(repo_path)
     if isinstance(setting, bool):
-        return setting
+        return [""] if setting else []
+    own = [""] if _is_library(repo_path) else []
+    return own + [d for d in _subproject_dirs(graph, repo_path) if _is_library(repo_path / d)]
+
+
+def _public_api_setting(repo_path: Path) -> bool | str:
+    setting = _pyproject(repo_path).get("tool", {}).get("code-intel", {}).get("dead-code", {}).get("public-api", "auto")
+    return setting if isinstance(setting, bool) else "auto"
+
+
+def _pyproject(project_dir: Path) -> dict:
+    path = project_dir / "pyproject.toml"
+    if not path.is_file():
+        return {}
+    try:
+        import tomllib
+
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_library(project_dir: Path) -> bool:
+    """A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg) and declares no console or
+    GUI scripts in any of them."""
+    data = _pyproject(project_dir)
     project, poetry = data.get("project", {}), data.get("tool", {}).get("poetry", {})
-    packaged = bool(project or poetry) or (repo_path / "setup.py").is_file() or (repo_path / "setup.cfg").is_file()
-    if not packaged:
+    packaged = bool(project or poetry) or (project_dir / "setup.py").is_file() or (project_dir / "setup.cfg").is_file()
+    if not packaged or project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
         return False
-    if project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
-        return False
+    return not _setup_declares_scripts(project_dir)
+
+
+def _setup_declares_scripts(project_dir: Path) -> bool:
     # setup.py too: Django declared django-admin there until 2019, then in setup.cfg; checking only setup.cfg
     # made the same project a library at some commits and an app at others (git-history oracle, 3 Django parents)
     for name in ("setup.cfg", "setup.py"):
-        path = repo_path / name
-        if not path.is_file():
-            continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = (project_dir / name).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         if "console_scripts" in text or "gui_scripts" in text:
-            return False
-    return True
+            return True
+    return False
 
 
-def _public_api_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[str, str]:
-    """A library's public API: public names in public modules of a package (no ``_`` component)."""
+def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
+    """Directories below the root that hold Python files and their own packaging metadata, outside tests, docs,
+    examples and the other non-package directories."""
+    dirs: set[str] = set()
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE and node.file_path.endswith(".py"):
+            parts = Path(node.file_path).parts[:-1]
+            dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    return sorted(
+        d
+        for d in dirs
+        if not _NON_PACKAGE_DIRS.intersection(Path(d).parts)
+        and any((repo_path / d / name).is_file() for name in _PACKAGING_FILES)
+    )
+
+
+def _public_api_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], library_dirs: list[str]) -> dict[str, str]:
+    """A library's public API: public names in public modules of its packages (no ``_`` component), and the public
+    names a public package's ``__init__`` imports."""
     package_dirs = {
         str(Path(n.file_path).parent) for n in graph.iter_nodes()
         if n.kind == NodeKind.FILE and n.file_path.endswith("__init__.py")
     }
     roots: dict[str, str] = {}
-    public_inits: set[str] = set()
     for nid, node in symbol_by_id.items():
-        path = Path(node.file_path)
-        if node.is_test or str(path.parent) not in package_dirs or path.suffix != ".py":
-            continue
-        parts = list(path.parts)
-        if parts and parts[0] in ("src", "lib") and "/".join(parts[:1]) not in package_dirs:
-            parts = parts[1:]
-        if not parts or parts[0] in _NON_PACKAGE_DIRS:
-            continue
-        stem = path.stem
-        if any(p.startswith("_") for p in parts[:-1]) or (stem.startswith("_") and stem not in ("__init__", "__main__")):
-            continue
+        module = _api_module(node, library_dirs, package_dirs)
         qual = nid.rsplit(":", 2)[1]  # "Cls.method" for methods; Node.name is the bare name
-        if any(p.startswith("_") for p in qual.split(".")):
-            continue
-        roots[nid] = f"alive_public_api: public API of a library, in {'.'.join(parts[:-1] + ([] if stem == '__init__' else [stem]))}"
-    # A public name a public package's __init__ imports is reachable as ``pkg.name``
-    for path in sorted(package_dirs):
-        parts = list(Path(path).parts)
-        if parts and parts[0] in ("src", "lib") and parts[0] not in package_dirs:
-            parts = parts[1:]
-        if parts and parts[0] not in _NON_PACKAGE_DIRS and not any(p.startswith("_") for p in parts):
-            public_inits.add(f"{path}/__init__.py" if path != "." else "__init__.py")
+        if module is not None and not any(p.startswith("_") for p in qual.split(".")):
+            roots[nid] = f"alive_public_api: public API of a library, in {module}"
+    for nid, reason in _reexport_roots(graph, symbol_by_id, _public_inits(package_dirs, library_dirs)).items():
+        roots.setdefault(nid, reason)
+    return roots
+
+
+def _reexport_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], public_inits: set[str]) -> dict[str, str]:
+    """Public names a public package's ``__init__`` imports: reachable as ``pkg.name``."""
+    roots: dict[str, str] = {}
     for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
         target = symbol_by_id.get(edge.target_id)
         if target is None or edge.metadata.get("deferred") or edge.source_id.rsplit(":", 2)[0] not in public_inits:
@@ -1566,6 +1591,46 @@ def _public_api_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> d
         if not bound.startswith("_"):
             roots.setdefault(edge.target_id, f"alive_public_api: re-exported by {edge.source_id.rsplit(':', 2)[0]}")
     return roots
+
+
+def _api_module(node: Node, library_dirs: list[str], package_dirs: set[str]) -> str | None:
+    """The dotted public module *node* is defined in, or None: a test, outside every library's packages, or in a
+    private module or package."""
+    path = Path(node.file_path)
+    if node.is_test or str(path.parent) not in package_dirs or path.suffix != ".py":
+        return None
+    parts = _project_parts(path.parts, library_dirs, package_dirs)
+    if not parts or parts[0] in _NON_PACKAGE_DIRS or _is_private_module(parts[:-1], path.stem):
+        return None
+    return ".".join(parts[:-1] + ([] if path.stem == "__init__" else [path.stem]))
+
+
+def _is_private_module(packages: list[str], stem: str) -> bool:
+    return any(p.startswith("_") for p in packages) or (stem.startswith("_") and stem not in ("__init__", "__main__"))
+
+
+def _public_inits(package_dirs: set[str], library_dirs: list[str]) -> set[str]:
+    """The ``__init__.py`` of every public package of a library: a public name it imports is reachable as
+    ``pkg.name``."""
+    out: set[str] = set()
+    for path in sorted(package_dirs):
+        parts = _project_parts(Path(path).parts, library_dirs, package_dirs)
+        if parts and parts[0] not in _NON_PACKAGE_DIRS and not any(p.startswith("_") for p in parts):
+            out.add(f"{path}/__init__.py" if path != "." else "__init__.py")
+    return out
+
+
+def _project_parts(parts: tuple[str, ...], library_dirs: list[str], package_dirs: set[str]) -> list[str] | None:
+    """*parts* relative to the deepest library directory that holds them, without a leading ``src`` or ``lib`` that
+    is not itself a package; None outside every library."""
+    path = "/".join(parts)
+    lib = max((d for d in library_dirs if not d or path.startswith(f"{d}/")), key=len, default=None)
+    if lib is None:
+        return None
+    rel = list(parts[len(Path(lib).parts) if lib else 0 :])
+    if rel and rel[0] in ("src", "lib") and (f"{lib}/{rel[0]}" if lib else rel[0]) not in package_dirs:
+        rel = rel[1:]
+    return rel
 
 
 def _module_names_for_file(file_path: str) -> set[str]:
@@ -1815,8 +1880,8 @@ def detect_dead_code(
     # 3a''. Exports (explicit re-exports, __all__) and, for libraries, the public API
     for nid, reason in _export_roots(graph, symbol_by_id).items():
         alive_reasons.setdefault(nid, reason)
-    if _public_api_mode(repo_path):
-        for nid, reason in _public_api_roots(graph, symbol_by_id).items():
+    if library_dirs := _library_dirs(graph, repo_path):
+        for nid, reason in _public_api_roots(graph, symbol_by_id, library_dirs).items():
             alive_reasons.setdefault(nid, reason)
 
     # 3a''''. Roots a language plug-in knows and no Python rule can see (a Rust `fn main`, trait impl items, a crate's
