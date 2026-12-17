@@ -239,25 +239,35 @@ class FrameworkCtx:
             return []
         return [c for c in self._classes_by_name.get(name, ()) if c.id != cls.id]
 
-    def ancestry(self, cls: Node, _seen: frozenset[str] = frozenset()) -> set[str]:
+    def ancestry(self, cls: Node) -> set[str]:
         """Every framework (out-of-repo) base name a class derives from, through its in-repo bases.
 
         A base that names an in-repo class is followed, not counted: a repository's own ``BaseCommand`` is not
         Django's. Matching by simple name alone marked 6 click 8.1.8 classes "django: management command".
+        Each class the walk reaches is read once, so shared mixins (diamonds) cost the hierarchy's size, not its
+        number of paths, and a cycle ends; a class already answered lends its answer.
         """
-        memo = self.__dict__.setdefault("_ancestry_memo", {})
-        if cls.id in memo:
-            return memo[cls.id]
+        memo: dict[str, set[str]] = self.__dict__.setdefault("_ancestry_memo", {})
+        if cls.id not in memo:
+            memo[cls.id] = self._framework_bases(cls, memo)
+        return memo[cls.id]
+
+    def _framework_bases(self, cls: Node, memo: Mapping[str, set[str]]) -> set[str]:
+        """The out-of-repo base names of every class reachable from ``cls`` through in-repo bases."""
         out: set[str] = set()
-        for name, written in self.base_refs(cls):
-            parents = self._in_repo_bases(cls, name, written)
-            if not parents:
-                out.add(name)
-            for parent in parents:
-                if parent.id not in _seen:
-                    out |= self.ancestry(parent, _seen | {cls.id})
-        if not _seen:
-            memo[cls.id] = out
+        seen, todo = {cls.id}, [cls]
+        while todo:
+            node = todo.pop()
+            for name, written in self.base_refs(node):
+                parents = self._in_repo_bases(node, name, written)
+                if not parents:
+                    out.add(name)
+                for parent in parents:
+                    if parent.id in memo:
+                        out |= memo[parent.id]
+                    elif parent.id not in seen:
+                        seen.add(parent.id)
+                        todo.append(parent)
         return out
 
     def classes_deriving(self, bases: Iterable[str], languages: Iterable[str] | None = None) -> Iterator[tuple[Node, str]]:
