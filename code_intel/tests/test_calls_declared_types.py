@@ -67,6 +67,42 @@ def test_return_annotation_and_tuple_unpack(tmp_path: Path) -> None:
     assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:run:Function")
 
 
+def test_a_tuple_unpacked_from_a_declared_name_or_attribute(tmp_path: Path) -> None:
+    """``a, b = t`` types each name as item i of ``t``'s declared ``tuple[...]`` (a parameter, an attribute)."""
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart, Order\n\n\n"
+            "class Desk:\n"
+            "    pair: tuple[Cart, Order]\n"
+            "\n"
+            "    def run(self, both: tuple[Cart, Order]):\n"
+            "        cart, order = both\n"
+            "        cart.total()\n"
+            "        first, second = self.pair\n"
+            "        second.ship()\n"
+        ),
+    )
+    assert {TOTAL, SHIP} <= _targets(g, "shop/flow.py:Desk.run:Method")
+
+
+def test_a_tuple_unpacked_from_an_undeclared_or_open_ended_value_gives_no_type(tmp_path: Path) -> None:
+    g = _graph(
+        tmp_path,
+        (
+            "from shop.models import Cart\n\n\n"
+            "def run(rows, many: tuple[Cart, ...], pair: tuple[Cart, Cart]):\n"
+            "    a, b = rows\n"
+            "    a.total()\n"
+            "    c, d = many\n"
+            "    d.total()\n"
+            "    (e, f), g = pair\n"
+            "    e.total()\n"
+        ),
+    )
+    assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
+
+
 def test_self_attribute_table_from_init_params_constructors_and_class_body(tmp_path: Path) -> None:
     g = _graph(
         tmp_path,
