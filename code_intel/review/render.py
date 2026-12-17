@@ -21,6 +21,7 @@ def render_text(report: Report, max_evidence: int = 5) -> str:
         f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})",
         (f"{len(report.files)} file(s), {len(report.changed)} changed symbol(s): "
          f"{c['error']} error(s), {c['warning']} warning(s), {c['info']} note(s) — {report.verdict()}"),
+        *_prefixed("INCOMPLETE REVIEW: ", report.problems),
         "",
     ]
     for f in report.ranked():
@@ -79,6 +80,10 @@ def _md_finding(f: Finding, max_evidence: int) -> list[str]:
     return lines
 
 
+def _prefixed(prefix: str, lines: list[str], end: str = "") -> list[str]:
+    return [f"{prefix}{line}{end}" for line in lines]
+
+
 def render_markdown(report: Report, max_evidence: int = 8) -> str:
     c = report.counts()
     lines = [
@@ -87,6 +92,7 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
         (f"`{report.base}` → `{report.head}` · {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · "
          f"**{c['error']}** error(s), **{c['warning']}** warning(s), {c['info']} note(s)"),
         "",
+        *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
     ]
     if not report.findings:
         lines += ["No findings from the graph checks.", ""]

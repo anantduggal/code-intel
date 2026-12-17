@@ -79,6 +79,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         sys.exit(2)
     if verify_path:
         _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path)
+        _exit_if_incomplete(report)  # a blind review's drops mean nothing
         return
     if description:
         from code_intel.review.describe import check_description, parse
@@ -94,6 +95,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                   draws=llm_draws)
     report = filter_report(report, min_severity, max_findings)
     _emit(report, fmt, out_path, {"context": _context(report) if with_context else None, "reach": reach})
+    _exit_if_incomplete(report)
     if fail_on != "never":
         floor = SEVERITIES.index(fail_on)
         if any(SEVERITIES.index(f.severity) <= floor for f in report.findings):
@@ -166,6 +168,14 @@ def _emit(report: Report, fmt: str, out_path: Path | None, sections: dict[str, s
     markdown = fmt == "markdown"
     tail = "".join(_SECTIONS[k][0 if markdown else 1] + f"{v}\n" for k, v in asked.items() if v)
     click.echo((render_markdown(report) if markdown else render_text(report)) + tail, nl=markdown)
+
+
+def _exit_if_incomplete(report: Report) -> None:
+    """Exit 2 (an error), each reason on stderr, when the review could not see the change: never a clean pass."""
+    for problem in report.problems:
+        click.echo(f"Error: incomplete review: {problem}", err=True)
+    if report.problems:
+        sys.exit(2)
 
 
 def register(cli: click.Group) -> None:
