@@ -776,12 +776,55 @@ def _value_alternatives(value: Any | None) -> list[Any]:
     return [v for branch in branches for v in _value_alternatives(branch)]
 
 
-def _loop_variable_hint(loop: Any) -> tuple[str, str] | None:
-    """``for x in it`` (a statement or a comprehension's clause): x is an element of ``it``, a name, ``self.<attr>``
-    or a chain (``f(...)``, ``a.f(...)``, ``a.items``, ``a.b.f(...)``). None for a target that is not one name."""
+def _loop_bindings(loop: Any) -> list[tuple[Any, tuple[str, str] | None]]:
+    """Each name a ``for`` target binds (a statement's or a comprehension clause's) with its hint, None if unknown:
+    ``for x in it`` -> an element of ``it``; ``for i, x in enumerate(it)`` -> x is one; ``for a, b in zip(xs, ys)``
+    -> a of xs, b of ys. A name nested deeper in the target is unknown."""
     left, right = loop.child_by_field_name("left"), loop.child_by_field_name("right")
-    inner = _iterable_hint(right) if left is not None and left.type == "identifier" and right is not None else None
+    if left is not None and left.type == "identifier":
+        return [(left, _element_hint(right))]
+    items = left.named_children if left is not None and left.type in ("pattern_list", "tuple_pattern") else []
+    out: list[tuple[Any, tuple[str, str] | None]] = []
+    for item, source in zip(items, _unpacked_iterables(right, len(items))):
+        out.extend([(item, _element_hint(source))] if item.type == "identifier" else _unknown_names(item))
+    return out if items else _unknown_names(left)
+
+
+def _unpacked_iterables(it: Any | None, n: int) -> list[Any | None]:
+    """What each of a ``for`` target's n names is an element of: ``enumerate(xs)`` -> (the index, xs); ``zip(a, b)``
+    -> (a, b); anything else -> unknown for each."""
+    name, args = _bare_call(it)
+    if name == b"enumerate" and n == 2 and args:
+        return [None, args[0]]
+    return list(args) if name == b"zip" and len(args) == n else [None] * n
+
+
+def _bare_call(node: Any | None) -> tuple[bytes | None, list[Any]]:
+    """(name, positional arguments) of a call to a bare name with an argument list (``zip(a, b)``); else (None, [])."""
+    if node is None or node.type != "call":
+        return None, []
+    fn, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+    if fn is None or fn.type != "identifier" or arguments is None or arguments.type != "argument_list":
+        return None, []
+    return fn.text, [a for a in arguments.named_children if a.type not in _NOT_POSITIONAL]
+
+
+_NOT_POSITIONAL = frozenset({"keyword_argument", "list_splat", "dictionary_splat", "comment"})
+
+
+def _element_hint(it: Any | None) -> tuple[str, str] | None:
+    """An element of ``it``: a name, ``self.<attr>`` or a chain (``f(...)``, ``a.f(...)``, ``a.items``)."""
+    inner = _iterable_hint(it) if it is not None else None
     return ("elem", _pack(inner)) if inner is not None else None
+
+
+def _unknown_names(target: Any | None) -> list[tuple[Any, tuple[str, str] | None]]:
+    """Every name ``target`` binds (``x``, ``k, v``, ``(a, (b, c))``), each with no known type."""
+    if target is None:
+        return []
+    if target.type == "identifier":
+        return [(target, None)]
+    return [n for c in target.named_children for n in _unknown_names(c)] if target.type in _TARGET_GROUPS else []
 
 
 def _iterable_hint(it: Any) -> tuple[str, str] | None:
@@ -796,7 +839,7 @@ def _iterable_hint(it: Any) -> tuple[str, str] | None:
 
 def _type_comprehension_calls(comps: list[tuple[Any, int, int]], out: list[RawCall]) -> None:
     """A comprehension binds its ``for`` variables in a scope of its own, around the calls ``out[start:end]`` made
-    in it: each is an element of its iterable (``_loop_variable_hint``), hides an enclosing hint or module name of
+    in it: each is an element of its iterable (``_loop_bindings``), hides an enclosing hint or module name of
     the same name, and is local, so a bare call through it is never a module function's. ``comps`` lists outer
     comprehensions before the ones inside them, whose scope extends theirs."""
     for comp, start, end in comps:
@@ -815,23 +858,13 @@ def _comprehension_scope(
     """The hints and local names inside ``comp``: the enclosing ones, with each ``for`` clause's variables bound."""
     scope, local = dict(scope), set(names)
     for clause in (c for c in comp.named_children if c.type == "for_in_clause"):
-        bound = _target_names(clause.child_by_field_name("left"))
-        for name in bound:
+        for node, hint in _loop_bindings(clause):
+            name = node.text.decode("utf-8", errors="replace")
             scope.pop(name, None)
-        hint = _loop_variable_hint(clause)
-        if hint is not None:
-            scope[bound[0]] = hint
-        local.update(bound)
+            if hint is not None:
+                scope[name] = hint
+            local.add(name)
     return scope, frozenset(local)
-
-
-def _target_names(target: Any) -> list[str]:
-    """The names a ``for`` target binds: ``x``, ``k, v``, ``(a, (b, c))``."""
-    if target is None:
-        return []
-    if target.type == "identifier":
-        return [target.text.decode("utf-8", errors="replace")]
-    return [n for c in target.named_children for n in _target_names(c)] if target.type in _TARGET_GROUPS else []
 _COMPREHENSIONS = frozenset({"list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression"})
 _TARGET_GROUPS = frozenset({
     "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
@@ -1023,12 +1056,9 @@ def _collect_receiver_hints(
             for c in n.named_children:
                 unknown_targets(c)
 
-    def bind_target(target: Any | None, hint: tuple[str, str] | None) -> None:
-        """A known hint for the target's one name; else every name the target binds is unknown."""
-        if hint is not None:
-            note(target, hint)
-        else:
-            unknown_targets(target)
+    def note_each(bindings: list[tuple[Any, tuple[str, str] | None]]) -> None:
+        for name_node, hint in bindings:
+            note(name_node, hint)
 
     params = scope_node.child_by_field_name("parameters") if scope_node.type == "function_definition" else None
     param_names: set[str] = set()
@@ -1072,7 +1102,7 @@ def _collect_receiver_hints(
                 else:
                     unknown_targets(left)
             elif t == "for_statement":
-                bind_target(child.child_by_field_name("left"), _loop_variable_hint(child))
+                note_each(_loop_bindings(child))
             elif t == "decorated_definition":
                 note(*_decorated_def(child))
             elif t == "augmented_assignment":
