@@ -583,6 +583,10 @@ ROOTS = {
         pub use internal::State::{Ready, Closed as Done};
         use internal::Hidden as Handle;
 
+        pub mod other { pub struct Handle; }
+        pub fn unrelated() -> other::Handle { other::Handle }
+        pub fn identity<Handle>(value: Handle) -> Handle { value }
+
         pub struct Catalog {
             size: usize,
         }
@@ -824,7 +828,12 @@ def test_signature_import_alias_uses_the_impl_module(roots_built) -> None:
     internal = "crates/catalog/src/internal.rs"
     assert _node(graph, f"{internal}:Receipt.print:Method").metadata["alive_reason"].startswith("alive_public_api")
     assert _node(graph, f"{internal}:Voucher.redeem:Method").metadata["alive_reason"].startswith("alive_public_api")
-    assert _node(graph, f"{internal}:Hidden.never:Method").metadata["dead_status"] == "dead"
+
+
+def test_qualified_and_generic_types_do_not_use_a_same_named_import(roots_built) -> None:
+    """Neither other::Handle nor the type parameter Handle exposes internal::Hidden."""
+    _repo, _db, graph = roots_built
+    assert _node(graph, "crates/catalog/src/internal.rs:Hidden.never:Method").metadata["dead_status"] == "dead"
 
 
 def test_an_integration_test_can_import_a_file_already_in_the_library(roots_built) -> None:

@@ -43,9 +43,10 @@ _ENTRY = {"bin": "binary", "example": "example", "build": "build script", "test"
 _FOREIGN_ATTR = re.compile(r"(?:unsafe\s*\(\s*)?(no_mangle|export_name)\b")  # attribute text without `#[`
 _ATTR_START = re.compile(rb"#!?\s*\[")
 _WORD = re.compile(r"[A-Za-z_]\w*")
+_TYPE_PATH = re.compile(r"(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*")
 _TYPE_KINDS = ("struct", "union", "enum", "trait", "alias")
 # `name = path`, `name = "path"`: the value of an attribute argument that may name a function
-_ATTR_PATH = re.compile(rb'=\s*"?((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)"?')
+_ATTR_PATH = re.compile(rb'=\s*"?(' + _TYPE_PATH.pattern.encode() + rb')"?')
 
 
 def _attribute_names(st: _RepoState) -> dict[str, dict[tuple[str | None, str], str]]:
@@ -183,13 +184,15 @@ class _PublicReach:
 
     def _signature_types(self, item: Item) -> Iterator[Item]:
         """Resolve aliases where the signature is written. An impl can import different names from its owner."""
-        words = set(_WORD.findall(" ".join(filter(None, _type_texts(item)))))
-        for name in words:
+        signature = " ".join(filter(None, _type_texts(item)))
+        for name in set(_WORD.findall(signature)):
             yield from self.types[item.module.crate.root].get(name, ())
+        # A local import cannot supply a qualified name's last segment or a shadowing type parameter.
+        local_names = set(_TYPE_PATH.findall(signature)).difference(item.generics)
         # Each cfg branch may bind the same local name to a different type. Keep all resolved imports.
         for use in item.module.uses:
             target = use.target
-            if use.name in words and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
+            if use.name in local_names and target and target[0] == "item" and target[1].kind in _TYPE_KINDS:
                 yield target[1]
 
     def _seen_members(self, item: Item) -> list[Item]:
