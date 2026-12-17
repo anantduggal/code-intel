@@ -92,6 +92,9 @@ tree against A), or nothing (uncommitted changes against HEAD)."""
               type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="With --docs-context: also search this folder of docs kept outside the repository (repeatable; "
                    "implies --docs-context)")
+@click.option("--rules-off", "rules_off", multiple=True, metavar="RULE",
+              help="Drop the findings of this graph rule before anything reads them (repeatable): the review, or a "
+                   "comparison, without one rule")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False)
@@ -100,7 +103,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, verify_path: str | None,
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
-                   docs_context: bool, docs_roots: tuple[Path, ...], out_path: Path | None, verbose: bool) -> None:
+                   docs_context: bool, docs_roots: tuple[Path, ...], rules_off: tuple[str, ...], out_path: Path | None,
+                   verbose: bool) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -110,6 +114,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     repo_path = Path(repo).resolve()
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     report = _review(repo_path, range_spec, cache=cache, graphs=not plain, log=log)
+    report.findings = [f for f in report.findings if f.rule not in rules_off]
     if verify_path:
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
         _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path, checkers)
