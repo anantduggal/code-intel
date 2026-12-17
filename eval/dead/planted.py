@@ -771,26 +771,33 @@ class Planter:
         self.add("framework_hook", "alive", f, [self._rel_key(f, h1), self._rel_key(f, h2)])
 
     def private_constant_read(self, i: int) -> None:
-        """A private module constant something reads: in an f-string at module level, by a ``from m import _X`` in a
-        new sibling module, or by ``getattr(m, "_X")`` there. A tool must not call it dead."""
+        """A private module constant that live code reads: in an f-string in its own module, or by ``from m import _X``
+        or ``getattr(m, "_X")`` in a new sibling module. Each reader runs on import, like the other controls; the
+        constant's module imports the sibling just after defining the constant, so the sibling is reached and the
+        import works whichever module loads first. A reader nothing runs would make the constant dead. A tool must not
+        call the constant or its reader dead."""
         f = self._pick(self.hosts.private)
         const, fn = self.namer.upper("_", 2), self.namer.snake("_", 2)
         _append_module(self.root, f, f'{const} = "{self.namer.word()}"\n')
         if i % 3 == 0:
             _append_module(self.root, f, f'\n\ndef {fn}(name):\n    return f"{{{const}}}:{{name}}"\n\n\n{fn}("init")\n')
-            self.add("private_constant_read", "alive", f, [self._rel_key(f, const)], note="read in an f-string")
+            self.add("private_constant_read", "alive", f, [self._rel_key(f, const), self._rel_key(f, fn)], note="read in an f-string")
             return
-        reader = f"{Path(f).parent}/{self.namer.snake('_', 2)}.py"
-        mod = _module_name(self.fx, f)
+        mod = _module_name(self.fx, f) or ""
+        name = self.namer.snake("_", 2)
+        reader = f"{Path(f).parent}/{name}.py"
         body = (
-            f"from {mod} import {const}\n\n\ndef {fn}():\n    return {const}\n"
+            f"from {mod} import {const}\n\n\ndef {fn}():\n    return {const}\n\n\n{fn}()\n"
             if i % 3 == 1
-            else f'import {mod} as _host\n\n\ndef {fn}():\n    return getattr(_host, "{const}")\n'
+            else f'import {mod} as _host\n\n\ndef {fn}():\n    return getattr(_host, "{const}")\n\n\n{fn}()\n'
         )
         (self.root / reader).write_text(body, encoding="utf-8")
+        _append_module(self.root, f, f"import {mod.rpartition('.')[0]}.{name}  # noqa: E402,F401  runs {fn} on import\n")
         self.new_files.add(reader)
+        self.modified.add(reader)
         how = "imported by name" if i % 3 == 1 else "read by getattr on its module"
-        self.add("private_constant_read", "alive", f, [self._rel_key(f, const)], note=f"{how} in {reader}")
+        keys = [self._rel_key(f, const), self._rel_key(reader, fn)]
+        self.add("private_constant_read", "alive", f, keys, note=f"{how} in {reader}, which {f} imports")
 
     # ---- driver
 
