@@ -950,3 +950,31 @@ def test_where_the_fix_goes_is_its_own_issue_outside_the_change(git_repo, monkey
     assert ("pkg/far.py", 1) not in places
     kept = next(i for i in out.issues + out.pre_existing if i.path == "pkg/core.py" and "far_away" in i.what)
     assert kept.fix_at == ["pkg/far.py:3"] and kept.to_dict()["fix_at"] == ["pkg/far.py:3"]
+
+
+def test_codex_events_are_kept_per_call_only_when_asked_and_the_answer_still_comes_from_its_file(tmp_path, monkeypatch):
+    seen: list[list[str]] = []
+    events = '{"type":"item.completed","item":{"type":"mcp_tool_call","server":"code_intel"}}\n'
+    reply = '{"type":"item.completed","item":{"type":"agent_message","text":"from the events"}}\n'
+
+    def fake_run(argv, **kw):
+        seen.append(argv)
+        answer = Path(argv[argv.index("-o") + 1])
+        if "hide" not in kw["input"]:
+            answer.write_text('{"issues": []}')
+        out = (events + reply) if "--json" in argv else "plain final message"
+        return type("Proc", (), {"stdout": out, "stderr": "", "returncode": 0})()
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    monkeypatch.delenv(backend.EVENTS_ENV, raising=False)
+    complete = backend.codex_review_complete(tmp_path, note=False)
+    assert complete("review", "m") == '{"issues": []}' and "--json" not in seen[-1]  # unset: the command as it was
+    assert complete("hide the answer file", "m") == "plain final message"
+    folder = tmp_path / "events"
+    monkeypatch.setenv(backend.EVENTS_ENV, str(folder))
+    complete = backend.codex_review_complete(tmp_path / "head", note=False)
+    assert complete("review", "m") == '{"issues": []}' and "--json" in seen[-1]  # the answer still comes from -o
+    assert complete("hide the answer file", "m") == "from the events"  # stdout is events now: the last agent message
+    assert sorted(p.name for p in folder.iterdir()) == ["001-1.jsonl", "002-1.jsonl"]
+    assert (folder / "001-1.jsonl").read_text() == events + reply
+    assert backend.last_agent_message('{"msg": {"type": "agent_message", "message": "older form"}}\nnot json') == "older form"

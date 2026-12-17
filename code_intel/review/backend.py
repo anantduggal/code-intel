@@ -19,6 +19,7 @@ and keeps the exported repository's settings and hooks from running.
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import shutil
@@ -243,6 +244,10 @@ CODEX_REVIEW_OFF = (
 )
 #: One-run overrides: no project docs, no analytics, no MCP server at all, no web search.
 CODEX_REVIEW_CONFIG = ("project_doc_max_bytes=0", "analytics.enabled=false", "mcp_servers={}", 'web_search="disabled"')
+#: When set, a folder: each ``codex exec`` call of the codex reviewer also writes its JSON event stream there (``--json``),
+#: one file per call, ``<draw>-<attempt>.jsonl`` (attempt 2 is a re-prompt), so a run can be read call by call. Off by
+#: default; the files stay where the caller points.
+EVENTS_ENV = "CODE_INTEL_CODEX_EVENTS"
 CODEX_NOTE = (
     "\n\nYour working folder holds the repository at the change's head. Read it with read-only commands (rg, cat, "
     "sed -n) to do the walk: the callers, and the functions the changed code calls, two or three calls down, also in "
@@ -251,19 +256,20 @@ CODEX_NOTE = (
 )
 
 
-def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None) -> list[str]:
+def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, events: bool = False) -> list[str]:
     """The ``codex exec`` command of the codex reviewer: read-only sandbox (no writes, no network), no session saved,
     no user config file (so no profile or MCP server of the machine's), no exec-policy rules files, the features of
     :data:`CODEX_REVIEW_OFF` off, and :data:`CODEX_REVIEW_CONFIG`. The answer goes to *answer*; the prompt to stdin.
     *mcp*: ``-c`` values for the one MCP server ``--graph-tools`` gives it (:mod:`code_intel.review.graph_tools`), set
-    after ``mcp_servers={}``, so it is the only one; without them the command is as it was."""
+    after ``mcp_servers={}``, so it is the only one; without them the command is as it was. *events*: also print the
+    JSON event stream on stdout (``--json``; :data:`EVENTS_ENV`)."""
     argv = ["codex", "exec", "-m", model, "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral"]
     argv += ["--ignore-user-config", "--ignore-rules"]
     for feature in CODEX_REVIEW_OFF:
         argv += ["--disable", feature]
     for override in (*CODEX_REVIEW_CONFIG, *(mcp or ())):
         argv += ["-c", override]
-    return [*argv, "-o", answer, "-"]
+    return [*argv, *(["--json"] if events else []), "-o", answer, "-"]
 
 
 def pick_codex(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:
@@ -280,13 +286,17 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
 
     With *graph_tools* (``--graph-tools``), each call is a draw with code-intel's graph as its one MCP server, and
     :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so, whatever the prompt. A draw whose server came up but was never called is
-    asked once more (:data:`~code_intel.review.graph_tools.REPROMPT`), and every draw's calls are recorded."""
+    asked once more (:data:`~code_intel.review.graph_tools.REPROMPT`), and every draw's calls are recorded.
 
-    def run(prompt: str, model: str, mcp: list[str] | None) -> str:
+    With :data:`EVENTS_ENV` set, each call's event stream is kept in that folder."""
+    calls = itertools.count(1)
+
+    def run(prompt: str, model: str, mcp: list[str] | None, tag: str) -> str:
+        events = os.environ.get(EVENTS_ENV) or ""
         with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out:
             answer = os.path.join(out, "answer.txt")
             proc = subprocess.run(
-                codex_review_argv(model, answer, mcp),
+                codex_review_argv(model, answer, mcp, events=bool(events)),
                 input=prompt,
                 cwd=tree,
                 capture_output=True,
@@ -295,8 +305,12 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
                 check=False,
             )
             text = open(answer).read() if os.path.exists(answer) else ""
+        if events:
+            Path(events).mkdir(parents=True, exist_ok=True)
+            (Path(events) / f"{tag}.jsonl").write_text(proc.stdout or "")
         if not text and proc.returncode == 0:
-            text = proc.stdout.strip()  # a sandbox that hides the answer file's folder: the final message is on stdout
+            # a sandbox that hides the answer file's folder: the final message is on stdout (the last one, with --json)
+            text = last_agent_message(proc.stdout) if events else proc.stdout.strip()
         if not text:
             raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
         return text
@@ -304,16 +318,32 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
     def complete(prompt: str, model: str) -> str:
         prompt += CODEX_NOTE if note else ""
         if graph_tools is None:
-            return run(prompt, model, None)
+            return run(prompt, model, None, f"{next(calls):03d}-1")
         from code_intel.review.graph_tools import GRAPH_NOTE, REPROMPT
 
         prompt += GRAPH_NOTE  # also with a prompt of the user's own: the model is always told the tools are there
         draw = graph_tools.next_draw()
-        text = run(prompt, model, graph_tools.overrides(draw))
+        text = run(prompt, model, graph_tools.overrides(draw), f"{draw:03d}-1")
         reprompted = graph_tools.needs_reprompt(draw)
         if reprompted:
-            text = run(prompt + REPROMPT, model, graph_tools.overrides(draw))
+            text = run(prompt + REPROMPT, model, graph_tools.overrides(draw), f"{draw:03d}-2")
         graph_tools.record(draw, reprompted=reprompted)
         return text
 
     return complete
+
+
+def last_agent_message(stdout: str) -> str:
+    """The last agent message in a ``codex exec --json`` event stream ("" when there is none)."""
+    for line in reversed((stdout or "").splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        item = event.get("item") if isinstance(event, dict) else None
+        if isinstance(item, dict) and item.get("type") == "agent_message" and item.get("text"):
+            return str(item["text"]).strip()
+        msg = event.get("msg") if isinstance(event, dict) else None
+        if isinstance(msg, dict) and msg.get("type") == "agent_message" and msg.get("message"):
+            return str(msg["message"]).strip()
+    return ""
