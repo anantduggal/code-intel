@@ -748,9 +748,18 @@ def _name_read_demotions(
         return family_cache[cls]
 
     def reader_class(reader: str | None) -> str | None:
-        if reader is None:
-            return None
-        return reader if symbol_by_id[reader].kind == NodeKind.CLASS else class_of.get(reader)
+        """The class whose instance ``self`` is at a read in *reader*: the class itself, a method's class, or for a
+        nested def the class of the method it sits in (``nested_in``, followed outward). None outside any class."""
+        seen: set[str] = set()
+        while reader is not None and reader in symbol_by_id and reader not in seen:
+            seen.add(reader)
+            node = symbol_by_id[reader]
+            if node.kind == NodeKind.CLASS:
+                return reader
+            if reader in class_of:
+                return class_of[reader]
+            reader = (node.metadata or {}).get("nested_in")
+        return None
 
     def sites(nid: str, bare: str) -> list[tuple[str, int, str]]:
         """Reads that may reach *nid*: of its name, then of every getattr prefix its name starts with."""
