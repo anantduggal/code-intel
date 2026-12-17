@@ -91,6 +91,34 @@ FILES = {
     "amal/one.c": '#include "quiet.h"\n#include "part.c"\n',
     "amal/part.c": "void say(int x) { (void)x; }\nint part(void) { say(1); return 0; }\n",
     "cxx/quiet.h": "namespace q {}\n#define say(x) ((void)(x))\n",  # C++ syntax: a C++ header
+    "lp/lparser.c": """
+        #define QL(x) "'" x "'"
+        void syntax_error(const char *m);
+        void next_token(void);
+        static void forstat(int t) {
+          switch (t) {
+            case 1: next_token(); break;
+            default: syntax_error(QL("=") " or " QL("in") " expected");
+          }
+          next_token();
+        }
+        static void ifstat(void) { next_token(); }
+        static void retstat(void) { ifstat(); }
+    """,
+    "lp/parse.cc": """
+        #define QL(x) "'" x "'"
+        void syntax_error(const char *m);
+        void next_token();
+        static void forstat2(int t) {
+          switch (t) {
+            case 1: next_token(); break;
+            default: syntax_error(QL("=") " or " QL("in") " expected");
+          }
+          next_token();
+        }
+        static void ifstat2() { next_token(); }
+        static void retstat2() { ifstat2(); }
+    """,
     "cxx/all.cc": '#include "quiet.h"\n#include "part.cc"\n',
     "cxx/part.cc": "namespace p {\nvoid say(int x) { (void)x; }\nint part() { say(1); return 0; }\n}\n",
 }
@@ -209,3 +237,17 @@ def test_a_cpp_source_file_is_never_read_as_compiled_inside_its_includer(calls) 
     pytest.importorskip("tree_sitter_cpp")
     assert any(caller.startswith("cxx/part.cc:") and callee.startswith("cxx/part.cc:") for caller, callee in calls)
     assert not any(callee == "cxx/quiet.h:say!" for _, callee in calls)
+
+
+def test_a_call_after_a_body_the_grammar_ran_past_belongs_to_the_function_holding_it(calls) -> None:
+    """lua 5.1's lparser.c writes `syntax_error(LUA_QL("=") " or " ...)`: the grammar reads forstat's body on past its
+    closing brace, over the functions after it. Their calls are theirs, where the symbols put their spans."""
+    assert ("lp/lparser.c:retstat", "lp/lparser.c:ifstat") in calls
+    assert ("lp/lparser.c:forstat", "lp/lparser.c:ifstat") not in calls
+
+
+def test_a_cpp_call_after_a_body_the_grammar_ran_past_is_not_the_overrun_function_s(calls) -> None:
+    """The same body in C++: a call the grammar put inside forstat2 but written after its end is not forstat2's (C++
+    resolves a call in its caller's scope, so it is left out rather than moved)."""
+    pytest.importorskip("tree_sitter_cpp")
+    assert not any(caller.startswith("lp/parse.cc:") and "forstat2" in caller and "ifstat2" in callee for caller, callee in calls)

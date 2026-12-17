@@ -27,6 +27,7 @@ A name no repository function has (libc, a local function pointer) gets no edge,
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import Counter, defaultdict
 from pathlib import PurePosixPath
@@ -147,6 +148,8 @@ class Functions:
     def __init__(self, graph, files: list[ParsedFile], language: str) -> None:
         self.by_name: dict[str, list[Node]] = defaultdict(list)
         self.by_start: dict[tuple[str, int], str] = {}
+        self._starts: dict[str, list[tuple[int, str]]] = defaultdict(list)  # each file's functions by first line
+        self._end: dict[str, int] = {}
         for n in graph.iter_nodes():
             if (n.metadata or {}).get("language") != language:
                 continue
@@ -154,11 +157,29 @@ class Functions:
                 self.by_name[n.name].append(n)
             if n.kind == NodeKind.FUNCTION:
                 self.by_start[(n.file_path, n.start_line or 0)] = n.id
+                self._span(n)
+        for starts in self._starts.values():
+            starts.sort()
         self.includes = _Includes(graph)
         self.declared = _prototypes(files)
         self.build = DefaultBuild(self._macro_files(), self._macro_definitions())
         self._conditions: dict[tuple[str, str], bool | None] = {}
         self._expansions: dict[tuple[str, str], list[tuple[Node, str]]] = {}
+
+    def _span(self, n: Node) -> None:
+        if not _is_macro(n):
+            self._starts[n.file_path].append((n.start_line or 0, n.id))
+            self._end[n.id] = n.end_line or n.start_line or 0
+
+    def holder(self, caller: str, path: str, line: int) -> str | None:
+        """The function a call written at ``line`` is in: ``caller``, unless the grammar read the caller's body on past
+        its real end (cfamily_emit's _recover_overrun), and then the function whose span holds the line."""
+        if line <= self._end.get(caller, line):
+            return caller
+        starts = self._starts.get(path, [])
+        i = bisect.bisect_right(starts, (line, "\U0010ffff")) - 1
+        held = starts[i][1] if i >= 0 else None
+        return held if held is not None and line <= self._end[held] else None
 
     def _macro_files(self) -> dict[str, list[str]]:
         """The files defining each macro name."""
@@ -384,6 +405,10 @@ def trace_calls(graph, files: list[ParsedFile], language: str) -> dict[str, int]
                 linker.stats["caller_not_a_node"] += 1
                 continue
             for name, call in _named_calls(body):
-                text = f.source[name.start_byte : name.end_byte].decode("utf-8", "replace")
-                linker.call(caller, text, f.path, call.start_point[0] + 1)
+                line = call.start_point[0] + 1
+                holder = linker.functions.holder(caller, f.path, line)
+                if holder is None:
+                    linker.stats["outside_any_function"] += 1
+                    continue
+                linker.call(holder, f.source[name.start_byte : name.end_byte].decode("utf-8", "replace"), f.path, line)
     return dict(linker.stats)
