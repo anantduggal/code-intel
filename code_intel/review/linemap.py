@@ -192,7 +192,7 @@ class LineIndex:
 
 
 def diff_texts(files: dict[str, tuple[str | None, str | None]]) -> Diff:
-    """A :class:`Diff` from before/after texts by path (None = absent), without git (benchmarks, tests)."""
+    """A :class:`Diff` from before/after texts by path (None = absent), without git (evaluations, tests)."""
     import difflib
 
     chunks: list[str] = []
