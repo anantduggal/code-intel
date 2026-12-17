@@ -14,6 +14,10 @@ hands the model the places to open, and holds it to them:
 - ``test``: a test the selection finds for a changed symbol, and, with ``--run-tests``, what running it showed: a
   test that passed at the base and fails at the head is ``proof``; the same inputs giving a different result at the
   head is a fact, not a proof (an intended change changes results too).
+- ``doc`` (only when asked, :func:`doc_facts`): a passage of the project's own docs (an ADR, a design note, the
+  changelog, a guide) that names a changed symbol, and the docstring of each changed public function or class, read
+  at the base: the intent the change is judged against, for design as well as bugs. They are their own block
+  section with their own cap, so they never displace a caller.
 
 An id names its place (``caller:shop/api.py:5``, ``test:tests/test_cart.py::test_total``, ``result:shop.cart.total``),
 so the same change gives the same ids on every run and the grounding can check a cited id exists. ``proof`` is what
@@ -22,7 +26,7 @@ lets an issue be a blocker.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -32,7 +36,7 @@ from code_intel.review.checks import Context, Index, class_id_of, is_test_path, 
 from code_intel.review.model import ChangedSymbol, Finding, Report
 from code_intel.review.snapshot import git
 
-KINDS = ("caller", "callee", "test", "history")
+KINDS = ("caller", "callee", "test", "history", "doc")
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
 MAX_TESTS = 5  # per changed symbol, closest first
 MAX_CALLEES = 10  # per changed symbol: what the changed code relies on, for judging its own lines
@@ -40,6 +44,8 @@ BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the mode
 CODE_ENTRIES = 12  # of those, the ones shown with their code; the rest are one line each
 CODE_BUDGET = 12_000  # characters of code in the block, so the diff stays the bulk of what the model reads
 SNIPPET_LINES = 8  # either side of a call: enough to see what the caller does with the result
+DOC_ENTRIES = 5  # passages in the block's docs section: the stated intent, not a second reading list
+DOC_BUDGET = 4_000  # characters of passages, apart from the code budget, so docs never push a caller out
 
 
 @dataclass(frozen=True)
@@ -52,9 +58,11 @@ class Fact:
     text: str  # the code at path:line, or what the test run showed
     fact: str  # what code-intel established, in a few words
     proof: bool = False
+    passage: tuple[tuple[int, str], ...] = ()  # (line, text) of a doc passage: shown under the fact, not re-read
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        """The JSON form; ``passage`` only on the facts that have one, so the other kinds keep their shape."""
+        return {k: v for k, v in asdict(self).items() if k != "passage" or v}
 
 
 def changed_symbol_facts(ctx: Context, changed: list[ChangedSymbol], findings: list[Finding]) -> list[Fact]:
@@ -168,19 +176,48 @@ def evidence_block(
     """The report's facts as a prompt block: what the graph cannot know first, then the facts ranked and capped at *cap*
     entries, the first *code_entries* callers and callees with their code (within *budget* characters), and the
     instruction that makes the model use them. *tools*: the model can open files (an agent), or it has only this
-    prompt (one model call), and is then told to judge from the code shown."""
+    prompt (one model call), and is then told to judge from the code shown. Doc facts follow in their own section
+    (:func:`docs_section`); without them the block is what it was before docs existed."""
+    docs = docs_section(report)
+    graph = _graph_section(report, cap, code_entries, budget, tools)
+    return "\n".join([graph, "", *docs, "", DOC_RULE]) if docs else graph
+
+
+def _graph_section(report: Report, cap: int, code_entries: int, budget: int, tools: bool) -> str:
     shown = [p for p in block_layout(report, code_entries, budget) if p.rank < cap]
     unknown = [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *_unknown(report)]
     if not shown and not unknown:
         return _NOTHING if report.changed else _NO_SYMBOLS
     lines = [
-        f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {len(shown)} of {len(report.facts)} entries, "
-        f"nearest first; PROOF = code-intel proved it):",
+        f"CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (code-intel; {len(shown)} of {len(_graph_facts(report))} "
+        f"entries, nearest first; PROOF = code-intel proved it):",
         *unknown,
     ]
     for placed in shown:
         lines += [*as_lines([placed.fact]), *placed.code]
     return "\n".join([*lines, "", RULE if tools else RULE_NO_TOOLS])
+
+
+def docs_section(report: Report, entries: int = DOC_ENTRIES, budget: int = DOC_BUDGET) -> list[str]:
+    """The doc facts as a block section, best-ranked first, at most *entries* passages within *budget* characters;
+    [] when the report has none."""
+    docs = [f for f in report.facts if f.kind == "doc"]
+    out: list[str] = []
+    for fact in docs[:entries]:
+        entry = [*as_lines([fact]), *_code(report.context, fact)]
+        if sum(len(x) for x in entry) > budget:
+            break
+        budget -= sum(len(x) for x in entry)
+        out += entry
+    head = (
+        f"PROJECT DOCS ON THE CHANGED CODE (the project's own docs and docstrings, read at the base: what it says the "
+        f"code is for; {sum(x.startswith('[') for x in out)} of {len(docs)} passages):"
+    )
+    return [head, *out] if out else []
+
+
+def _graph_facts(report: Report) -> list[Fact]:
+    return [f for f in report.facts if f.kind != "doc"]
 
 
 @dataclass(frozen=True)
@@ -197,7 +234,7 @@ def block_layout(report: Report, code_entries: int = CODE_ENTRIES, budget: int =
     """Every fact of *report* in block order, with the code the block shows for it: the one place that decides what
     the model sees, for the block and for an analysis of what a missed bug needed."""
     out = []
-    for rank, fact in enumerate(sorted(report.facts, key=_tier)):  # stable: within a tier, the order found
+    for rank, fact in enumerate(sorted(_graph_facts(report), key=_tier)):  # stable: within a tier, the order found
         code = _code(report.context, fact) if rank < code_entries else []
         spend = sum(len(c) for c in code)
         out.append(Placed(fact, rank, tuple(code) if spend <= budget else ()))
@@ -212,6 +249,10 @@ RULE = (
 RULE_NO_TOOLS = (
     "For each listed caller, check from the code shown here whether it still holds under the new behaviour. Cite an "
     "entry by its [id] when an issue rests on it."
+)
+DOC_RULE = (
+    "Where a passage says how the changed code is meant to work, judge the change against it, its design as well as "
+    "its behaviour. Cite the passage by its [id] when an issue rests on it."
 )
 
 
@@ -235,15 +276,19 @@ def cited_code(report: Report, ids: list[str]) -> str:
 
 
 def _code(ctx: Context | None, f: Fact) -> list[str]:
-    """A caller's code SNIPPET_LINES either side of the call, or a callee's definition and the lines after it."""
+    """A doc fact's passage; a caller's code SNIPPET_LINES either side of the call, or a callee's definition and the
+    lines after it."""
+    if f.passage:
+        return _numbered(f.passage, f.line)
     if ctx is None or not f.line or f.kind == "test":
         return []
     src = ctx.head.lines(f.path)
     lo = f.line - SNIPPET_LINES if f.kind == "caller" else f.line
-    return [
-        f"    {'>' if n == f.line else ' '}{n:>6} | {src[n - 1]}"[:240]
-        for n in range(max(1, lo), min(len(src), f.line + SNIPPET_LINES) + 1)
-    ]
+    return _numbered([(n, src[n - 1]) for n in range(max(1, lo), min(len(src), f.line + SNIPPET_LINES) + 1)], f.line)
+
+
+def _numbered(lines: Sequence[tuple[int, str]], mark: int | None) -> list[str]:
+    return [f"    {'>' if n == mark else ' '}{n:>6} | {text}"[:240] for n, text in lines]
 
 
 def _unknown(report: Report, limit: int = 10) -> list[str]:

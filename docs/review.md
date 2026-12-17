@@ -256,7 +256,12 @@ id the review can cite:
   diff come first; the 15 nearest are listed per symbol;
 - `test:<test id>`: a test code-intel's selection finds (the 5 closest);
 - `result:path::name`: with `--run-tests`, a changed function that returned something else on an input the tests gave
-  it at both sides.
+  it at both sides;
+- `callee:path:line`: a function a changed symbol calls, to depth 2, at its definition;
+- `doc:path:line`, only when asked: a passage of the project's own docs that names a changed symbol, or the docstring of
+  a changed public function or class, read at the base (what the project said before the change). It is the intent
+  a design is judged against. In a prompt, docs follow the code in a section of their own, so they never take a
+  caller's place.
 
 `proof` is true only where code-intel proved it: a call that no longer binds, or a test that passed at the base and
 fails (or cannot import) at the head. With `--run-tests` the head runs first. On a repository of more than 5,000
