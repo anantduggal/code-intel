@@ -1,0 +1,172 @@
+"""A review's scratch folder: removed when the review ends, also when the review is stopped or killed.
+
+A review extracts both sides of a change into a folder under the temp dir, a few GB on a big repository. Python skips
+``finally`` blocks and ``atexit`` on SIGTERM, so every review a job runner stopped on a timeout left its folder behind,
+and on a shared machine they filled /tmp. Two guards:
+
+- While a folder exists, SIGTERM raises SystemExit, so the stack unwinds and the folder's owner removes it. This holds
+  only when the process left SIGTERM at its default and from the main thread: a host's own handler is kept.
+- Each folder holds an exclusive lock on its ``.lock`` file for its whole life. The kernel drops the lock when the
+  process dies, even by SIGKILL or the OOM killer, so the next review can tell a dead folder from a live one: making a
+  folder first removes this user's stale ones (:func:`sweep`).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import signal
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import FrameType
+from typing import IO, NoReturn
+
+logger = logging.getLogger(__name__)
+
+PREFIX = "code-intel-review-"
+LOCK = ".lock"
+# How long a folder nobody holds must have been unchanged before it is removed, by whether it has a lock file. With
+# one, a free lock means its process is gone; the minute covers the moment between making a folder and locking it.
+# Without one, it was made before folders were locked and may still serve a long run of that older code: a day.
+STALE_AFTER_S = {True: 60.0, False: 24 * 3600.0}
+
+
+@dataclass
+class ScratchDir:
+    """A folder for one review's files, locked while its process lives; :meth:`remove` deletes it."""
+
+    path: Path
+    _lock: IO[bytes] | None
+    _armed: bool
+
+    @classmethod
+    def create(cls, root: Path | None = None) -> ScratchDir:
+        """A new scratch folder under *root* (the temp dir by default), after removing this user's stale ones."""
+        parent = Path(root or tempfile.gettempdir())
+        sweep(parent)
+        path = Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))  # first: if it fails, nothing is left armed
+        return cls(path, _hold(path / LOCK), _TERM.arm())
+
+    def remove(self) -> None:
+        """Delete the folder, then let go of its lock and of SIGTERM."""
+        shutil.rmtree(self.path, ignore_errors=True)
+        if self._lock is not None:
+            self._lock.close()
+            self._lock = None
+        if self._armed:
+            _TERM.disarm()
+            self._armed = False
+
+
+def sweep(root: Path, now: float | None = None) -> list[Path]:
+    """Remove this user's scratch folders under *root* that no live process holds (:data:`STALE_AFTER_S`).
+
+    Returns the removed folders."""
+    now = time.time() if now is None else now
+    stale = [path for path in _own_scratch_dirs(root) if _stale(path, now)]
+    for path in stale:
+        shutil.rmtree(path, ignore_errors=True)
+    if stale:
+        logger.info("removed %d stale review scratch folder(s) under %s", len(stale), root)
+    return stale
+
+
+def _own_scratch_dirs(root: Path) -> list[Path]:
+    """The scratch folders under *root* this user owns: never another user's, never through a symlink."""
+    try:
+        with os.scandir(root) as entries:
+            return [
+                Path(e.path)
+                for e in entries
+                if e.name.startswith(PREFIX) and e.is_dir(follow_symlinks=False) and _owned(e.stat(follow_symlinks=False))
+            ]
+    except OSError:
+        return []
+
+
+def _owned(st: os.stat_result) -> bool:
+    return os.name == "nt" or st.st_uid == os.getuid()
+
+
+def _stale(path: Path, now: float) -> bool:
+    lock = path / LOCK
+    try:
+        age = now - path.stat().st_mtime
+    except OSError:
+        return False  # removed meanwhile
+    has_lock = lock.is_file()
+    return age > STALE_AFTER_S[has_lock] and not (has_lock and _held(lock))
+
+
+def _hold(lock: Path) -> IO[bytes] | None:
+    """The lock file, open and exclusively locked for as long as it stays open.
+
+    None where it cannot be held (no flock, a full disk, a filesystem without locks): the folder then ages like one
+    made before locks, never like one whose process died."""
+    if os.name == "nt":
+        return None
+    import fcntl
+
+    try:
+        f = open(lock, "wb")  # held open for the folder's life: ScratchDir.remove closes it
+    except OSError:
+        return None
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        lock.unlink(missing_ok=True)  # a lock file nobody holds would mark this live folder dead
+        return None
+    return f
+
+
+def _held(lock: Path) -> bool:
+    """Whether a live process holds *lock* (a probe: takes it and gives it straight back when it is free)."""
+    if os.name == "nt":
+        return False  # no flock, so no folder there was ever locked
+    import fcntl
+
+    try:
+        with open(lock, "rb") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False  # removed meanwhile, or unreadable: not a live folder's lock
+    return False
+
+
+def _exit_on_term(signum: int, _frame: FrameType | None) -> NoReturn:
+    raise SystemExit(128 + signum)  # 143: a shell's exit status for "stopped by SIGTERM"
+
+
+@dataclass
+class _TermGuard:
+    """SIGTERM raises SystemExit while at least one armed scratch folder of this process exists."""
+
+    live: int = 0
+
+    def arm(self) -> bool:
+        """Install the handler (or count one more folder under it); False when the process's own handler is kept."""
+        if threading.current_thread() is not threading.main_thread():
+            return False  # only the main thread may set a handler
+        if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, _exit_on_term):
+            return False
+        signal.signal(signal.SIGTERM, _exit_on_term)
+        self.live += 1
+        return True
+
+    def disarm(self) -> None:
+        """One armed folder fewer; the last one puts the default back, unless someone replaced the handler since."""
+        self.live -= 1
+        main = threading.current_thread() is threading.main_thread()
+        if self.live == 0 and main and signal.getsignal(signal.SIGTERM) is _exit_on_term:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+_TERM = _TermGuard()  # one per process, like the signal disposition it manages
