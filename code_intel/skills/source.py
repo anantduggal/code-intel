@@ -240,9 +240,14 @@ class LineView:
     slash_comments: bool = False  # ``//`` and ``/*`` start a comment mid-line
 
     def enclosing(self, line: int) -> str | None:
+        """Always None: line patterns cannot see scopes, so the graph's spans decide."""
         return None
 
     def text_at(self, m: Match) -> str | None:
+        """``""`` in a comment: a comment line, or a ``//`` or unclosed ``/*`` outside strings before the match where
+        those start comments. In a string (an odd number of one unescaped quote before the match, not inside a
+        template literal's ``${...}``): the quoted literal around the match, or ``""`` when none closes on the line.
+        None otherwise: code."""
         before = m.text[: m.col]
         if _COMMENT_LINE.match(m.text) or (self.slash_comments and _comment_open(before, self.quotes)):
             return ""
@@ -252,16 +257,22 @@ class LineView:
         return _quoted_value(m.text, m.col, self.quotes)
 
     def defines(self, m: Match) -> bool:
+        """A defining keyword right before the match, or the graph has a def of this name starting on this line and
+        the match is the name's first whole-word occurrence on it."""
         return _keyword_before(m) or (m.name in self.def_starts.get(m.line, ()) and _first_on_line(m))
 
     def imports(self, m: Match) -> bool:
+        """The line starts like an import or re-export: ``import``, ``from x import``, ``export {``, ``export *``,
+        ``use``, ``#include`` or ``require(``."""
         return bool(_IMPORT_LINE.match(m.text))
 
     def import_alias(self, m: Match) -> str | None:
+        """On an import line, ``y`` when the line has ``<name> as y`` (first one); otherwise None."""
         alias = re.search(r"\b" + re.escape(m.name) + r"\s+as\s+(\w+)", m.text) if self.imports(m) else None
         return alias.group(1) if alias else None
 
     def local(self, m: Match) -> bool:
+        """Always False: line patterns cannot see bindings, so every use stays open."""
         return False
 
 
@@ -340,22 +351,34 @@ class PythonView:
                         self.aliases[(a.lineno, a.name.rsplit(".", 1)[-1])] = a.asname
 
     def enclosing(self, line: int) -> str | None:
+        """The innermost def or class around ``line`` by the parser, decorators included; ``""`` at module level.
+        Never None."""
         return innermost(self.defs, line)
 
     def text_at(self, m: Match) -> str | None:
+        """The value of the one-line string literal holding the match; ``""`` in a comment, a multi-line string, a
+        bytes literal or an f-string's literal text; None in code, an f-string's ``{...}`` parts included (on Python
+        3.11, the whole f-string). Lines after a tokenize error have no spans, so a match there counts as code."""
         spans = [s for s in self.text_spans.get(m.line, []) if s[0] <= m.col < s[1]]
         return spans[0][2] if spans else None
 
     def defines(self, m: Match) -> bool:
+        """A def or class of this name has its keyword on the match's line, and a defining keyword is right before the
+        match."""
         return self.def_lines.get(m.line) == m.name and _keyword_before(m)
 
     def imports(self, m: Match) -> bool:
+        """The match's line is a line of an import statement (any line of a multi-line one)."""
         return m.line in self.import_lines
 
     def import_alias(self, m: Match) -> str | None:
+        """The ``as`` name an import on the match's line gives the match's name (``from m import total as t`` gives
+        ``t``; for ``import a.b as c``, the match ``b`` gives ``c``); None when it is not renamed there."""
         return self.aliases.get((m.line, m.name))
 
     def local(self, m: Match) -> bool:
+        """The use at the match is local by Python's scoping rule (see `SourceView.local`). A name's local uses are
+        found once, from the parsed tree, and kept."""
         if m.name not in self.locals_of:
             self.locals_of[m.name] = _local_uses(self.tree, m.name) if self.tree else set()
         byte_col = len(m.text[: m.col].encode("utf-8"))  # the parser's columns count UTF-8 bytes, a match's characters

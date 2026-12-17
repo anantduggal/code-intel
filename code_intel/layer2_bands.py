@@ -69,6 +69,10 @@ class Report:
 
     @property
     def within_bands(self) -> bool:
+        """Layer 2 is within every band: modularity at each resolution at most ``MAX_MODULARITY_DROP`` below the full
+        build's, NMI at least ``MIN_NMI``, a share of at least ``MIN_ID_STABILITY`` of the untouched members kept their
+        community (met when there was no previous refresh or no untouched member), the same processes, and identical
+        coupling. Layer 1 and the replies are not looked at: see `passed`."""
         modularity_ok = all(ours >= full - MAX_MODULARITY_DROP for ours, full in self.modularity.values())
         kept, untouched = self.id_stability or (0, 0)
         stable = untouched == 0 or kept >= MIN_ID_STABILITY * untouched
@@ -76,6 +80,8 @@ class Report:
 
     @property
     def passed(self) -> bool:
+        """The refresh is as good as the full build: Layer 1 identical, no reply differing (or none compared), and
+        Layer 2 identical or within the bands."""
         replies_ok = not self.mcp_differences  # None (not compared) or 0
         return self.layer1_identical and replies_ok and (self.layer2_identical or self.within_bands)
 
@@ -266,6 +272,8 @@ def schedule_ok(steps: Sequence[Report]) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """The command line in the module docstring: print the report as JSON, with ``within_bands`` and ``passed``, and
+    return 0 when the refresh passes, else 1."""
     ap = argparse.ArgumentParser(prog="python -m code_intel.layer2_bands", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("refreshed", help="the incrementally refreshed graph")
     ap.add_argument("full", help="a full build of the same commit")
