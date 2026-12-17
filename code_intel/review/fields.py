@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from itertools import chain
 
 from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
-from code_intel.review.checks import _COMMON_NAMES, Context, Index, is_test_path
+from code_intel.review.checks import _COMMON_NAMES, Context, Index, is_test_path, qual_of
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import Snapshot
 
@@ -60,6 +60,8 @@ _INHERITED = frozenset(_BASES.values())
 # attrs' old style declares a field by assignment: ``x = attr.ib()``.
 _ATTRS_FIELD_CALLS = frozenset({"attr.ib", "attr.attrib", "attrib", "attrs.field"})
 _MAX_SITES = 20
+# Bases followed from a class to the one that makes it a data model; deeper chains are not followed.
+_MAX_BASE_DEPTH = 8
 
 
 @dataclass(frozen=True)
@@ -109,13 +111,27 @@ class Read:
     certain: bool  # the use names the class, or a variable the file types as the class
 
 
+@dataclass(frozen=True)
+class _ClassDef:
+    """A class as its file defines it, before anything about its bases is resolved."""
+
+    path: str
+    qual: str
+    node: ast.ClassDef
+    bases: tuple[str, ...]
+    own_kind: str | None  # from a decorator or a library base class
+
+
 class _Side:
-    """The data models of one side, parsed once per file, with bases resolved through the repository."""
+    """The data models of one side. Each file is parsed once; whether a class is a data model is decided one class at
+    a time, through its own bases only, and kept. Deciding it for every class of each base's file, file inside file,
+    recursed past Python's limit on a large repository whose classes share a base name."""
 
     def __init__(self, snap: Snapshot, ix: Index):
         self.snap, self.ix = snap, ix
-        self._files: dict[str, dict[str, Model]] = {}
         self.trees: dict[str, ast.Module | None] = {}
+        self._classes: dict[str, dict[str, _ClassDef]] = {}
+        self._models: dict[tuple[str, str], Model | None] = {}
 
     def tree(self, path: str) -> ast.Module | None:
         if path not in self.trees:
@@ -125,36 +141,52 @@ class _Side:
                 self.trees[path] = None
         return self.trees[path]
 
-    def models(self, path: str) -> dict[str, Model]:
-        if path not in self._files:
-            self._files[path] = {}  # filled as the file is read: a base earlier in it resolves; a cycle ends here
+    def classes(self, path: str) -> dict[str, _ClassDef]:
+        if path not in self._classes:
             tree = self.tree(path)
-            if tree is not None:
-                _collect(tree.body, path, self, self._files[path])
-        return self._files[path]
+            self._classes[path] = {c.qual: c for c in _class_defs(tree.body, path)} if tree else {}
+        return self._classes[path]
 
-    def kind_by_base(self, base: str, path: str) -> str | None:
-        """The kind a base class gives: a known library base, or a data model of this repository."""
-        last = base.rsplit(".", 1)[-1]
-        if last in _BASES:
-            return _BASES[last]
-        here = [self._files.get(path, {}).get(last)]
-        elsewhere = (
-            self.models(n.file_path).get(last) for n in self.ix.by_name.get(last, []) if n.kind == NodeKind.CLASS and n.file_path != path
-        )  # read lazily: the first one decides
-        return next((m.kind for m in chain(here, elsewhere) if m is not None and m.kind in _INHERITED), None)
+    def models(self, path: str) -> dict[str, Model]:
+        return {qual: m for qual in self.classes(path) if (m := self.model(path, qual)) is not None}
+
+    def model(self, path: str, qual: str, depth: int = 0) -> Model | None:
+        """The class as a data model, or None. A chain of bases deeper than _MAX_BASE_DEPTH is not followed."""
+        key = (path, qual)
+        if key in self._models:
+            return self._models[key]
+        c = self.classes(path).get(qual)
+        if c is None or depth > _MAX_BASE_DEPTH:
+            return None
+        self._models[key] = None  # a cycle of bases (by name) ends here
+        kind = c.own_kind or self._inherited_kind(c, depth)
+        self._models[key] = _model(c, kind) if kind else None
+        return self._models[key]
+
+    def parents(self, c: _ClassDef, depth: int = 0) -> Iterator[Model]:
+        """The data models of this repository that *c*'s bases name: in its own file first, then elsewhere."""
+        for base in c.bases:
+            last = base.rsplit(".", 1)[-1]
+            here = [(c.path, last)] if last != c.qual and last in self.classes(c.path) else []
+            elsewhere = (
+                (n.file_path, qual_of(n.id)) for n in self.ix.by_name.get(last, []) if n.kind == NodeKind.CLASS and n.file_path != c.path
+            )
+            for path, qual in chain(here, elsewhere):
+                m = self.model(path, qual, depth + 1)
+                if m is not None:
+                    yield m
+
+    def _inherited_kind(self, c: _ClassDef, depth: int) -> str | None:
+        return next((m.kind for m in self.parents(c, depth) if m.kind in _INHERITED), None)
 
     def provides(self, model: Model, name: str, depth: int = 0) -> bool:
         """The class still binds *name*, itself or through a base data model of the repository."""
         if name in model.names:
             return True
-        for base in model.bases if depth < 5 else []:
-            last = base.rsplit(".", 1)[-1]
-            for n in self.ix.by_name.get(last, []):
-                parent = self.models(n.file_path).get(last) if n.kind == NodeKind.CLASS else None
-                if parent is not None and self.provides(parent, name, depth + 1):
-                    return True
-        return False
+        c = self.classes(model.path).get(model.qual)
+        if c is None or depth >= _MAX_BASE_DEPTH:
+            return False
+        return any(self.provides(m, name, depth + 1) for m in self.parents(c))
 
 
 def _dotted(node: ast.expr) -> str:
@@ -163,24 +195,25 @@ def _dotted(node: ast.expr) -> str:
     return ast.unparse(node) if isinstance(node, (ast.Name, ast.Attribute)) else ""
 
 
-def _collect(body: list[ast.stmt], path: str, side: _Side, out: dict[str, Model], prefix: str = "") -> None:
-    """Add to *out* the data models a module (or a class body) defines, outer before inner, in source order."""
+def _class_defs(body: list[ast.stmt], path: str, prefix: str = "") -> Iterator[_ClassDef]:
+    """The classes a module (or a class body) defines, outer before inner, in source order."""
     for node in body:
-        if not isinstance(node, ast.ClassDef):
-            continue
-        qual = prefix + node.name
-        bases = [_dotted(b) for b in node.bases if _dotted(b)]
-        kind = _kind(node, bases, path, side)
-        if kind:
-            out[qual] = Model(kind, path, qual, node.lineno, node.end_lineno or node.lineno, bases)
-            _read_body(out[qual], node)
-        _collect(node.body, path, side, out, qual + ".")
+        if isinstance(node, ast.ClassDef):
+            bases = tuple(d for d in map(_dotted, node.bases) if d)
+            yield _ClassDef(path, prefix + node.name, node, bases, _own_kind(node, bases))
+            yield from _class_defs(node.body, path, prefix + node.name + ".")
 
 
-def _kind(node: ast.ClassDef, bases: list[str], path: str, side: _Side) -> str | None:
+def _own_kind(node: ast.ClassDef, bases: tuple[str, ...]) -> str | None:
     by_decorator = (_DECORATORS.get(d) for d in map(_dotted, node.decorator_list))
-    by_base = (side.kind_by_base(b, path) for b in bases)
+    by_base = (_BASES.get(b.rsplit(".", 1)[-1]) for b in bases)
     return next((k for k in chain(by_decorator, by_base) if k), None)
+
+
+def _model(c: _ClassDef, kind: str) -> Model:
+    model = Model(kind, c.path, c.qual, c.node.lineno, c.node.end_lineno or c.node.lineno, list(c.bases))
+    _read_body(model, c.node)
+    return model
 
 
 def _read_body(model: Model, cls: ast.ClassDef) -> None:
@@ -245,7 +278,9 @@ def _retyped(before: Model, after: Model) -> list[FieldChange]:
     if after.kind == "Enum":
         return []  # an Enum member's "annotation" is its value: a new value leaves every `Model.MEMBER` use working
     pairs = ((b, after.fields.get(name)) for name, b in before.fields.items())
-    return [FieldChange(after, before.path, b, a) for b, a in pairs if a is not None and _norm(a.annotation) != _norm(b.annotation)]
+    return [
+        FieldChange(after, before.path, b, a) for b, a in pairs if a is not None and _canonical(a.annotation) != _canonical(b.annotation)
+    ]
 
 
 def _gone(before: Model, after: Model, head: _Side) -> list[FieldChange]:
@@ -258,13 +293,54 @@ def _gone(before: Model, after: Model, head: _Side) -> list[FieldChange]:
 
 
 def _renamed_to(f: Field, gone: list[Field], new: list[Field]) -> Field | None:
-    same = [n for n in new if n.annotation == f.annotation]
-    twins = [g for g in gone if g.annotation == f.annotation]
+    same = [n for n in new if _canonical(n.annotation) == _canonical(f.annotation)]
+    twins = [g for g in gone if _canonical(g.annotation) == _canonical(f.annotation)]
     return same[0] if len(same) == len(twins) == 1 else None
 
 
-def _norm(annotation: str) -> str:
-    return "".join(annotation.split())
+# typing's aliases of builtin generics, and the module prefixes a typing name is written with
+_TYPING_ALIASES = {"List": "list", "Dict": "dict", "Set": "set", "FrozenSet": "frozenset", "Tuple": "tuple", "Type": "type"}
+_TYPING_MODULES = ("typing.", "typing_extensions.", "t.", "te.")
+
+
+def _canonical(annotation: str) -> str:
+    """One spelling per type, so that a new spelling is no retype: ``Optional[X]``, ``Union[X, None]`` and
+    ``X | None`` are one; so are ``List[str]`` and ``list[str]``, and a quoted annotation and the same unquoted (a
+    django sweep found ``Optional[datetime]`` → ``datetime | None`` reported as retyped). An annotation that does
+    not parse compares as written, less its spaces."""
+    try:
+        return _canon(ast.parse(annotation.strip(), mode="eval").body)
+    except SyntaxError:
+        return "".join(annotation.split())
+
+
+def _canon(node: ast.expr) -> str:
+    if isinstance(node, ast.Constant):
+        return _canonical(node.value) if isinstance(node.value, str) else repr(node.value)
+    members = _union_members(node)
+    if members is not None:
+        return "|".join(sorted({_canon(m) for m in members}))
+    if isinstance(node, ast.Subscript):
+        return f"{_canon(node.value)}[{','.join(_canon(a) for a in _args(node))}]"
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        name = ast.unparse(node)
+        for prefix in _TYPING_MODULES:
+            name = name.removeprefix(prefix)
+        return _TYPING_ALIASES.get(name, name)
+    return ast.unparse(node)
+
+
+def _args(node: ast.Subscript) -> list[ast.expr]:
+    return list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+
+
+def _union_members(node: ast.expr) -> list[ast.expr] | None:
+    """The members of a union however it is written, or None when *node* is no union."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return [*(_union_members(node.left) or [node.left]), *(_union_members(node.right) or [node.right])]
+    if isinstance(node, ast.Subscript) and _canon(node.value) in ("Optional", "Union"):
+        return [*_args(node), ast.Constant(None)] if _canon(node.value) == "Optional" else _args(node)
+    return None
 
 
 def _reader_files(ctx: Context, model: Model) -> list[str]:
@@ -302,15 +378,25 @@ def _names_class(ann: ast.expr | None, cls_names: set[str]) -> bool:
 def _typed_names(tree: ast.Module, cls_names: set[str]) -> set[str]:
     """The variables a file types as the class: an annotated parameter or variable, or one assigned a construction
     (``o = Order(…)``). File-wide, not per scope: one name typed two ways in two functions is rare."""
-    typed: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.arg) and _names_class(node.annotation, cls_names):
-            typed.add(node.arg)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            typed |= {node.target.id} if _names_class(node.annotation, cls_names) else set()
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and _last(node.value.func) in cls_names:
-            typed |= {t.id for t in node.targets if isinstance(t, ast.Name)}
-    return typed
+    return {name for node in ast.walk(tree) for name in _typed_by(node, cls_names)}
+
+
+def _typed_by(node: ast.AST, cls_names: set[str]) -> list[str]:
+    if isinstance(node, ast.arg):
+        return _if_class(node.annotation, cls_names, [node.arg])
+    if isinstance(node, ast.AnnAssign):
+        return _if_class(node.annotation, cls_names, [node.target.id] if isinstance(node.target, ast.Name) else [])
+    if isinstance(node, ast.Assign) and _constructs(node.value, cls_names):
+        return [t.id for t in node.targets if isinstance(t, ast.Name)]
+    return []
+
+
+def _if_class(annotation: ast.expr | None, cls_names: set[str], names: list[str]) -> list[str]:
+    return names if _names_class(annotation, cls_names) else []
+
+
+def _constructs(value: ast.expr, cls_names: set[str]) -> bool:
+    return isinstance(value, ast.Call) and _last(value.func) in cls_names
 
 
 def _last(node: ast.expr) -> str:
@@ -395,15 +481,26 @@ def readers(ctx: Context, head: _Side, change: FieldChange) -> list[Read]:
     return out
 
 
-def _title(change: FieldChange, sites: list[Read]) -> str:
-    model, f = change.model, change.before
-    what = f"renamed to `{change.after.name}`" if change.what == "renamed" and change.after else change.what
-    if change.what == "retyped" and change.after:
-        what = f"retyped `{f.annotation}` → `{change.after.annotation}`"
-    files = len({s.path for s in sites})
-    where = ", ".join(f"{s.path}:{s.line}" for s in sites[:3]) + (", …" if len(sites) > 3 else "")
-    verb = "still read it as before" if change.what == "retyped" else f"still use `{f.name}`"
-    return f"{model.kind} field `{model.qual}.{f.name}` {what}; {len(sites)} use(s) in {files} other file(s) {verb}: {where}"
+def _what(change: FieldChange) -> str:
+    after = change.after
+    if after is None:
+        return "removed"
+    if change.what == "renamed":
+        return f"renamed to `{after.name}`"
+    return f"retyped `{change.before.annotation}` → `{after.annotation}`"
+
+
+def _title(changes: list[tuple[FieldChange, list[Read]]]) -> str:
+    model = changes[0][0].model
+    sites = [r for _, found in changes for r in found]
+    files = len({r.path for r in sites})
+    where = ", ".join(f"{r.path}:{r.line}" for r in sites[:3]) + (", …" if len(sites) > 3 else "")
+    if len(changes) == 1:
+        change = changes[0][0]
+        verb = "still read it as before" if change.what == "retyped" else f"still use `{change.before.name}`"
+        return f"{model.kind} field `{model.qual}.{change.before.name}` {_what(change)}; {len(sites)} use(s) in {files} other file(s) {verb}: {where}"
+    what = ", ".join(f"`{c.before.name}` {_what(c)}" for c, _ in changes[:4]) + (", …" if len(changes) > 4 else "")
+    return f"{model.kind} `{model.qual}`: {len(changes)} fields changed ({what}); {len(sites)} use(s) in {files} other file(s) still expect them: {where}"
 
 
 def _evidence(ctx: Context, change: FieldChange, s: Read) -> Evidence:
@@ -418,29 +515,41 @@ def _evidence(ctx: Context, change: FieldChange, s: Read) -> Evidence:
     )
 
 
-def _finding(ctx: Context, change: FieldChange, sites: list[Read]) -> Finding:
-    """Removed or renamed: an error when a use names the class, else a warning. Retyped: a warning, since the
-    uses may already handle the new type. Anchored on the changed field line: the head's, or the base's when the
-    field is gone."""
-    certain = any(s.certain for s in sites)
-    broken = change.what != "retyped"
-    after = change.after
-    path, line, side = (change.model.path, after.line, "RIGHT") if after else (change.base_path, change.before.line, "LEFT")
-    message, suggestion = _ADVICE[broken]
+def _finding(ctx: Context, changes: list[tuple[FieldChange, list[Read]]]) -> Finding:
+    """One finding per model, since the review keeps one per (rule, symbol) and the symbol is the model: every changed
+    field with uses is named in it. An error when a removed or renamed field has a use that names the class, else a
+    warning (a retyped field's uses may already handle the new type). Anchored on the first breaking change's line:
+    the head's, or the base's when the field is gone."""
+    broken = [(c, found) for c, found in changes if c.what != "retyped"]
+    first = (broken or changes)[0][0]
+    path, line, side = _anchor(first)
+    message, suggestion = _ADVICE[bool(broken)]
+    sites = [(c, r) for c, found in changes for r in found]
     return Finding(
         rule="field-contract",
-        severity="error" if broken and certain else "warning",
-        confidence=_CONFIDENCE[broken, certain],
-        title=_title(change, sites),
+        severity=_severity(broken),
+        confidence=max(_CONFIDENCE[c.what != "retyped", any(r.certain for r in found)] for c, found in changes),
+        title=_title(changes),
         message=message,
         path=path,
         line=line,
         side=side,
-        symbol=change.model.id,
-        evidence=[_evidence(ctx, change, s) for s in sites[:_MAX_SITES]],
-        facts=_facts(change, sites),
-        suggestion=suggestion.format(name=change.before.name),
+        symbol=first.model.id,
+        evidence=[_evidence(ctx, c, r) for c, r in sites[:_MAX_SITES]],
+        facts=_facts(changes),
+        suggestion=suggestion,
     )
+
+
+def _severity(broken: list[tuple[FieldChange, list[Read]]]) -> str:
+    """An error when a removed or renamed field has a use that names the class, else a warning."""
+    return "error" if any(r.certain for _, found in broken for r in found) else "warning"
+
+
+def _anchor(change: FieldChange) -> tuple[str, int, str]:
+    """The changed field's line: the head's, or the base's when the field is gone."""
+    after = change.after
+    return (change.model.path, after.line, "RIGHT") if after else (change.base_path, change.before.line, "LEFT")
 
 
 # (broken, a use names the class) -> confidence. A retyped field's uses may already handle the new type.
@@ -449,34 +558,44 @@ _CONFIDENCE = {(True, True): 0.9, (True, False): 0.6, (False, True): 0.5, (False
 _ADVICE = {
     True: (
         "These uses still expect the old field: they fail at run time (AttributeError, KeyError or TypeError).",
-        "Update these uses, or keep `{name}` readable (a property or an alias) until they move.",
+        "Update these uses, or keep the old field readable (a property or an alias) until they move.",
     ),
     False: ("These uses were not changed with the field: check that they handle the new type.", "Check each use against the new type."),
 }
 
 
-def _facts(change: FieldChange, sites: list[Read]) -> dict[str, object]:
+def _facts(changes: list[tuple[FieldChange, list[Read]]]) -> dict[str, object]:
+    model = changes[0][0].model
+    sites = [r for _, found in changes for r in found]
+    return {
+        "model": model.qual,
+        "model_kind": model.kind,
+        "fields": [_field_facts(c, found) for c, found in changes],
+        "uses": len(sites),
+        "use_files": len({r.path for r in sites}),
+        "certain_uses": sum(r.certain for r in sites),
+    }
+
+
+def _field_facts(change: FieldChange, sites: list[Read]) -> dict[str, object]:
     after = change.after
     renamed = {"new_name": after.name} if after is not None and change.what == "renamed" else {}
     return {
         "field": change.before.name,
-        "model": change.model.qual,
-        "model_kind": change.model.kind,
         "change": change.what,
         "before": change.before.annotation,
         "after": after.annotation if after else None,
         **renamed,
         "uses": len(sites),
-        "use_files": len({s.path for s in sites}),
-        "certain_uses": sum(s.certain for s in sites),
+        "certain_uses": sum(r.certain for r in sites),
     }
 
 
 def check_field_contracts(ctx: Context) -> list[Finding]:
     base, head = _Side(ctx.base, ctx.bix), _Side(ctx.head, ctx.hix)
-    findings: list[Finding] = []
-    for change in field_changes(ctx, base, head):
-        sites = readers(ctx, head, change)
-        if sites:
-            findings.append(_finding(ctx, change, sites))
-    return findings
+    by_model: dict[str, list[tuple[FieldChange, list[Read]]]] = {}
+    for change in sorted(field_changes(ctx, base, head), key=lambda c: (c.model.id, c.before.line)):
+        found = readers(ctx, head, change)
+        if found:
+            by_model.setdefault(change.model.id, []).append((change, found))
+    return [_finding(ctx, changes) for changes in by_model.values()]
