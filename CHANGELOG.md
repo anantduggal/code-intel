@@ -21,6 +21,12 @@
   pages and app routers). On Express v5.1.0's examples, Nest v11.2.14's samples and next-learn, the plug-ins find all
   148 hand-listed routes and no others (`eval/score_routes.py`; the Frameworks page, `docs/frameworks.md`, and
   decision 0066).
+- **Dead code in two tiers, and unused imports.** `code-intel dead` and the `dead_code` tool list what is confirmed
+  dead (nothing refers to it, so it can be deleted on its own) apart from what is unreachable (only dead code refers
+  to it, so it goes with that code), and count each tier in the headline. Python imports whose name is never read and
+  that no other module takes from the file are listed too, with kind `Import`; `# noqa` imports, `ImportError`
+  probes, `x as x` re-exports and package `__init__` files are left out (the Dead code page, `docs/dead-code.md`; the
+  tiers are decision 0072).
 - **Module pages say why each change was made.** The history on a `code-intel docs` page gives each change its PR,
   issues and the reason its message states, by the `why` tool's rules. Mechanical commits are left out, and the
   commit that added the module is named when the full history was read. Each cited commit is a `history` fact
