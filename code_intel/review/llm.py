@@ -367,7 +367,7 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
     from code_intel.review.facts import evidence_block
 
     if report.context is not None:
-        return evidence_block(report, cap=DEPENDS_CAP)
+        return evidence_block(report, cap=DEPENDS_CAP, tools=False)  # one call: the model cannot open files
     names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
     rows = [row for name in names for row in _grep(repo, report.head_sha, name)][:DEPENDS_CAP]
     return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
