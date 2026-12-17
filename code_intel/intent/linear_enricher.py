@@ -18,7 +18,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import backoff
 import httpx
@@ -255,13 +255,56 @@ def _semantic_search_linear(
 
 
 # ---------------------------------------------------------------------------
-# Three-tier pipeline
+# PR details from gh
 # ---------------------------------------------------------------------------
+
+
+def _fetch_pr_details_for_enrichment(
+    repo_path: Path,
+    pr_number: int,
+) -> dict[str, Any] | None:
+    """Fetch PR body, comments, title, and merge commit SHA via ``gh pr view``."""
+    cmd = [
+        "gh",
+        "pr",
+        "view",
+        str(pr_number),
+        "--json",
+        "body,comments,title,mergeCommit,headRefName",
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(result.stdout)
+    except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to fetch PR #%d for enrichment: %s", pr_number, exc)
+        return None
+
+
+def _get_repo_url(repo_path: Path) -> str:
+    """Get the GitHub repository URL from ``gh repo view``."""
+    try:
+        result = subprocess.run(
+            ["gh", "repo", "view", "--json", "url"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(result.stdout)
+        return data.get("url", "")
+    except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError):
+        return ""
 
 
 @dataclass(frozen=True)
 class _PullRequest:
-    """The parts of one merged PR that can link it to a Linear issue."""
+    """One merged PR as the linking reads it: the texts that can name its issue, and the commit its record names."""
 
     number: int
     title: str
@@ -272,7 +315,7 @@ class _PullRequest:
 
 
 def _read_pull_request(number: int, details: dict[str, Any], fallback_sha: str) -> _PullRequest:
-    """Read ``gh pr view`` JSON leniently: a missing or null field reads as empty.
+    """Read ``gh pr view`` JSON leniently: a missing field, a null body or comments that are not a list read as empty.
 
     ``fallback_sha`` (a commit the PR mapping gave this PR) stands in when the PR has no merge commit, so a record
     still points at code.
@@ -298,11 +341,16 @@ def _comment_bodies(comments: object) -> tuple[str, ...]:
     return tuple(str(body) for body in bodies if body)
 
 
+# ---------------------------------------------------------------------------
+# Three-tier pipeline
+# ---------------------------------------------------------------------------
+
+
 def _find_linear_issue_for_pr(
     client: httpx.Client,
     repo_url: str,
     pr: _PullRequest,
-) -> tuple[dict[str, Any] | None, str]:
+) -> tuple[dict[str, Any] | None, Literal["high", "medium", "none"]]:
     """Run the 3-tier linking pipeline for a single PR.
 
     Returns:
@@ -363,56 +411,11 @@ def _issue_record(issue: dict[str, Any], confidence: str, pr: _PullRequest) -> I
 
 
 # ---------------------------------------------------------------------------
-# PR detail fetching (branch name + comments)
-# ---------------------------------------------------------------------------
-
-
-def _fetch_pr_details_for_enrichment(
-    repo_path: Path,
-    pr_number: int,
-) -> dict[str, Any] | None:
-    """Fetch PR body, comments, title, and merge commit SHA via ``gh pr view``."""
-    cmd = [
-        "gh",
-        "pr",
-        "view",
-        str(pr_number),
-        "--json",
-        "body,comments,title,mergeCommit,headRefName",
-    ]
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return json.loads(result.stdout)
-    except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError) as exc:
-        logger.warning("Failed to fetch PR #%d for enrichment: %s", pr_number, exc)
-        return None
-
-
-def _get_repo_url(repo_path: Path) -> str:
-    """Get the GitHub repository URL from ``gh repo view``."""
-    try:
-        result = subprocess.run(
-            ["gh", "repo", "view", "--json", "url"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        data = json.loads(result.stdout)
-        return data.get("url", "")
-    except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError):
-        return ""
-
-
-# ---------------------------------------------------------------------------
 # Choosing the PRs, and linking one
 # ---------------------------------------------------------------------------
+
+# What became of one PR; each outcome is one of EnrichmentResult's counts.
+_Outcome = Literal["high", "medium", "none", "error"]
 
 
 def _prs_to_enrich(mapping: dict[str, int], state: EnrichmentState, *, full_enrichment: bool) -> list[int]:
@@ -423,31 +426,34 @@ def _prs_to_enrich(mapping: dict[str, int], state: EnrichmentState, *, full_enri
     return pr_numbers
 
 
+def _first_commit_of_each_pr(mapping: dict[str, int]) -> dict[int, str]:
+    """PR number -> the first commit the mapping gives it, which a record names when its PR has no merge commit."""
+    first: dict[int, str] = {}
+    for sha, pr_number in mapping.items():
+        first.setdefault(pr_number, sha)
+    return first
+
+
 def _link_pr(
     client: httpx.Client,
     repo_path: Path,
     repo_url: str,
     pr_number: int,
     fallback_sha: str,
-) -> tuple[str, IntentRecord | None]:
-    """Find the Linear issue behind one merged PR.
+) -> tuple[_Outcome, IntentRecord | None]:
+    """Find the Linear issue behind one merged PR: the outcome and, on a match, the record to upsert.
 
-    Returns the outcome ("high", "medium", "none" or "error") and, on a match, the record to upsert. A failure is
-    the "error" outcome rather than an exception, so one bad PR cannot stop the batch.
+    ``gh`` giving no details is the "error" outcome; any other failure raises, for the caller to count.
     """
-    try:
-        details = _fetch_pr_details_for_enrichment(repo_path, pr_number)
-        if details is None:
-            return "error", None
-        pr = _read_pull_request(pr_number, details, fallback_sha)
-        issue, confidence = _find_linear_issue_for_pr(client, repo_url, pr)
-        if issue is None:
-            logger.debug("No Linear issue found for PR #%d: %s", pr_number, pr.title)
-            return "none", None
-        return confidence, _issue_record(issue, confidence, pr)
-    except Exception:  # noqa: BLE001 - one PR must not stop the batch; it is counted in `errors`
-        logger.warning("Error processing PR #%d for Linear enrichment", pr_number, exc_info=True)
+    details = _fetch_pr_details_for_enrichment(repo_path, pr_number)
+    if details is None:
         return "error", None
+    pr = _read_pull_request(pr_number, details, fallback_sha)
+    issue, confidence = _find_linear_issue_for_pr(client, repo_url, pr)
+    if issue is None:
+        logger.debug("No Linear issue found for PR #%d: %s", pr_number, pr.title)
+        return "none", None
+    return confidence, _issue_record(issue, confidence, pr)
 
 
 # ---------------------------------------------------------------------------
@@ -502,26 +508,29 @@ def enrich_with_linear_issues(
         return EnrichmentResult(0, 0, 0, 0, 0)
 
     pr_numbers = _prs_to_enrich(mapping, state, full_enrichment=full_enrichment)
-    if not pr_numbers:
+    if not pr_numbers:  # only an incremental run can come up empty: the mapping names at least one PR
         logger.info("All PRs already processed (last: #%d)", state.last_pr_number)
         return EnrichmentResult(0, 0, 0, 0, 0)
 
     logger.info("Processing %d PRs for Linear enrichment", len(pr_numbers))
     repo_url = _get_repo_url(repo_path)  # attachments name the PR by its URL
-    first_sha: dict[int, str] = {}
-    for sha, pr_number in mapping.items():
-        first_sha.setdefault(pr_number, sha)
+    pr_to_sha = _first_commit_of_each_pr(mapping)
 
     records: list[IntentRecord] = []
-    outcomes: Counter[str] = Counter()
+    outcomes: Counter[_Outcome] = Counter()
     with httpx.Client(headers={"Authorization": linear_api_key}, timeout=30.0) as client:
         for pr_number in pr_numbers:
-            outcome, record = _link_pr(client, repo_path, repo_url, pr_number, first_sha.get(pr_number, ""))
+            # The guard covers all of one PR, its saved link included, so a malformed state file costs one PR too.
+            try:
+                outcome, record = _link_pr(client, repo_path, repo_url, pr_number, pr_to_sha.get(pr_number, ""))
+                if record is not None:
+                    records.append(record)
+                    # Read back by the cross-reference backfill on commit and PR records.
+                    state.enrichment_links[str(pr_number)] = {"linear_issue_id": record.linear_issue_id}
+            except Exception:  # noqa: BLE001 - one PR must not stop the batch; it counts as an error
+                logger.warning("Error processing PR #%d for Linear enrichment", pr_number, exc_info=True)
+                outcome = "error"
             outcomes[outcome] += 1
-            if record is not None:
-                records.append(record)
-                # Read back by the cross-reference backfill on commit and PR records.
-                state.enrichment_links[str(pr_number)] = {"linear_issue_id": record.linear_issue_id}
 
     upserted = 0
     if records:
