@@ -243,10 +243,12 @@ def _last_name(node: ast.expr) -> str:
     return node.id if isinstance(node, ast.Name) else ""
 
 
+# Checks only, never an answer format: the review's instructions say how to answer, and ask these questions in their
+# per-function step for the code each block names.
 HEADER = (
     "## Checks for the kinds of change in this diff\n"
-    "The diff's own lines show the kinds of change below; kinds it does not show are left out. Check each item "
-    "against the diff and the code graph, and report only what you can tie to a line."
+    "Only the kinds of code this change touches are listed, each with where it applies. Ask these questions of that "
+    "code, with the diff and the code graph."
 )
 
 
