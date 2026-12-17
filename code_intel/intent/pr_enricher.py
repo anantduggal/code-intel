@@ -223,14 +223,14 @@ def _build_pr_description_record(
 ) -> IntentRecord | None:
     """Build an IntentRecord for a PR description.
 
-    Returns None if the PR has neither a title nor a body.
+    Returns None if the PR has no title or body text (whitespace doesn't count).
     """
     title = str(pr.get("title", ""))
     body = str(pr.get("body", ""))
     if not body.strip() and not title.strip():
         return None
 
-    content = "\n\n".join([title, body] if body else [title])  # embedded: title + body
+    content = f"{title}\n\n{body}" if body else title
     return IntentRecord(
         _id=f"pr_desc:{pr_number}",
         content=content[:_MAX_CONTENT_CHARS],
@@ -275,7 +275,7 @@ def _build_pr_review_records(
 
 
 def _review_texts(pr: dict[str, object]) -> Iterator[tuple[str, str]]:
-    """Each non-trivial comment, then review, body of the PR with its author's login."""
+    """Yield (body, author login) for each non-trivial issue comment, then each non-trivial review."""
     for kind in ("comments", "reviews"):
         items = pr.get(kind, [])
         if not isinstance(items, list):
@@ -284,12 +284,12 @@ def _review_texts(pr: dict[str, object]) -> Iterator[tuple[str, str]]:
             if not isinstance(item, dict):
                 continue
             body = str(item.get("body", ""))
-            if not _is_trivial_pr_comment(body):  # an empty body is trivial too: it is under 20 characters
+            if not _is_trivial_pr_comment(body):  # blank bodies too: they are under its minimum length
                 yield body, _login(item)
 
 
 def _login(item: dict[str, object]) -> str:
-    """The login of a PR's or comment's author, or "" when ``gh`` gave none."""
+    """The login of a PR's or comment's author, as text; "" when there is no author object or no login key."""
     author = item.get("author", {})
     return str(author.get("login", "")) if isinstance(author, dict) else ""
 
