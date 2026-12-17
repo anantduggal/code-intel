@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 import kuzu
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, GraphDelta, Node
 
 logger = logging.getLogger(__name__)
@@ -227,7 +227,7 @@ class KuzuAdapter:
             del node_table  # COPY resolves this local by name. Free it before the next batch.
 
     def _copy_edges(self, edges: Iterable[Edge], node_ids: set[str]) -> int:
-        """Keep the highest-confidence edge per triple, first on ties."""
+        """Keep one edge per triple, as ``outranks`` ranks them."""
         import pyarrow as pa
 
         best: dict[tuple[str, str, EdgeType], Edge] = {}
@@ -238,7 +238,7 @@ class KuzuAdapter:
                 continue
             key = (edge.source_id, edge.target_id, edge.type)
             previous = best.get(key)
-            if previous is None or edge.confidence > previous.confidence:
+            if previous is None or outranks(edge, previous):
                 best[key] = edge
         if dangling:
             logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
