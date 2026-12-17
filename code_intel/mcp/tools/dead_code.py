@@ -38,7 +38,10 @@ LANGUAGE_OF_SUFFIX: dict[str, str] = {
     ".ts": "typescript", ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
     ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
     ".go": "go", ".rs": "rust", ".java": "java",
+    ".c": "c", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".c++": "cpp", ".hh": "cpp", ".hpp": "cpp", ".hxx": "cpp",
 }
+#: A `.h` header is read as C or as C++, as its repository is: either filter takes it.
+EITHER_OF_SUFFIX: dict[str, frozenset[str]] = {".h": frozenset({"c", "cpp"})}
 LANGUAGES = frozenset(LANGUAGE_OF_SUFFIX.values())
 #: The old monorepo-shaped ``scope`` values, kept working for one release: be -> Python, fe -> TS/JS.
 LEGACY_SCOPE: dict[str, frozenset[str] | None] = {
@@ -58,6 +61,12 @@ _TEST_PARTS = frozenset({"tests", "test", "testing", "__tests__", "spec"})
 def language_of(path: str) -> str:
     """The ``language`` filter's name for *path*, from its suffix; "" when no language filter covers it."""
     return LANGUAGE_OF_SUFFIX.get(PurePosixPath(path).suffix, "")
+
+
+def _languages_of(path: str) -> frozenset[str]:
+    """The ``language`` filters that take *path*: one by its suffix, or either of C and C++ for a `.h` header."""
+    suffix = PurePosixPath(path).suffix
+    return EITHER_OF_SUFFIX.get(suffix) or frozenset({language_of(path)} - {""})
 
 
 def is_test_path(path: str) -> bool:
@@ -175,7 +184,7 @@ def _dead_symbols(
     syms = _query_dead_symbols(adapter, path, kinds=kinds)
     if kinds is None or "Import" in kinds:
         syms += _query_dead_imports(adapter, path)
-    return syms if langs is None else [s for s in syms if language_of(s["file_path"] or "") in langs]
+    return syms if langs is None else [s for s in syms if langs & _languages_of(s["file_path"] or "")]
 
 
 def _kinds(kind: str | list[str] | None) -> tuple[str, ...] | None:

@@ -499,7 +499,7 @@ def register_tools(
 
         Args:
             path: File or folder prefix (e.g. "app/api/"). Default: the whole graph.
-            language: Only this language: python, typescript, javascript, go, rust, java.
+            language: Only this language: python, typescript, javascript, go, rust, java, c, cpp.
             kind: Only this kind: function, method, class, constant.
             limit: Most symbols listed (default 30); the rest are counted.
             include_tests: Also list dead symbols in test files (default false).
