@@ -43,6 +43,7 @@ def setup(
     each Grep hit (stdlib only, ~3 ms of work per Grep plus interpreter start).
     """
     from code_intel.agent.setup import run_setup
+    from code_intel.freshness.revisions import resolve_graph
 
     try:
         changes, block = run_setup(
@@ -54,7 +55,7 @@ def setup(
     for ch in changes:
         click.echo(("[dry-run] " if dry_run else "") + ch.line(root))
     db_path = Path(db) if Path(db).is_absolute() else root / db
-    if not remove and not db_path.exists():
+    if not remove and not resolve_graph(db_path).exists():  # <state>/graph.db is graphs/<CURRENT rev>/graph.db
         click.echo(f"note: no graph at {db_path} yet; build it with: code-intel build --repo {root} --db {db}")
     if show_rules and block:
         click.echo("\n" + block, nl=False)
