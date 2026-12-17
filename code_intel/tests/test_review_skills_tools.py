@@ -29,10 +29,10 @@ def test_the_match_names_skills_where_and_why_and_shows_no_checks(svc):
     assert "every caller" not in out  # the checks wait for review_skill
 
 
-def test_a_skill_gives_its_checks_and_says_which_views_this_build_has():
+def test_a_skill_gives_its_checks_and_the_views_it_reads():
     out = format_skill("model-fields")
     assert out.startswith("## model-fields\n") and "\n- A field removed, renamed or retyped" in out
-    assert out.endswith("Views it reads: fields (not in this build), callers")
+    assert out.endswith("Views it reads: callers")
 
 
 def test_a_view_gives_one_symbols_lines_by_fact_id(svc):

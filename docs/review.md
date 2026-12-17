@@ -384,8 +384,10 @@ Under its checks, a skill's block lists what it reads about the symbols it fired
 - `[contract]`: the function's contract at base and at head: async, what it returns, whether it may return None,
   what it raises.
 
-Views are made from the review's own facts, and one fact is cited once per run. The views a skill names that this
-build does not have yet (`fields`, `config`, `history`, `siblings`) add nothing.
+Views are made from the review's own facts, and one fact is cited once per run. A skill may read only a view this
+build renders. A skill that names any other view, or a check that names a view its skill does not read, fails at load.
+Where a graph rule already lists the sites, the check points at that finding instead of a view: `field-contract`
+lists a changed field's uses, and `config-key` lists where a key is defined, set or read.
 
 An agent reviewing a change can ask for the same skills one step at a time: `review_skills(ref)` names the skills
 that fire, where and why; `review_skill(name)` gives one skill's checks; `review_view(ref, node, view)` gives one

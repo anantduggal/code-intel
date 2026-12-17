@@ -4,7 +4,7 @@ Each ``*.md`` file in this folder is one skill. Its YAML frontmatter holds:
 - ``name`` (the file stem);
 - a one-line ``description``;
 - ``triggers``;
-- the ``views`` the body reads (callers, contract, fields, config, ...).
+- the ``views`` the body reads, each one this build renders (:data:`code_intel.review.views.REGISTRY`).
 
 The body is a few checks, each naming the view it reads. A trigger is data, never code. Its predicates are drawn from
 the closed set in ``PREDICATES``, over the review-time tags of a changed symbol (:mod:`code_intel.review.tags`), the
@@ -17,6 +17,7 @@ name (:func:`get`): that is the progressive disclosure that keeps unmatched skil
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import cache
@@ -27,10 +28,13 @@ import yaml
 
 from code_intel.review.checklists import KINDS, checklist_block, checklist_section, detect
 from code_intel.review.tags import TAGS, Tagged, tag_change
-from code_intel.review.views import Views
+from code_intel.review.views import REGISTRY, Views
 
 HERE = Path(__file__).parent
-VIEWS = frozenset({"callers", "contract", "fields", "config", "history", "siblings"})
+# Only views this build renders: a check that names a view the model never sees asks it to read an empty list. A
+# planned view joins views.REGISTRY first, then a skill may read it.
+VIEWS = frozenset(REGISTRY)
+_NAMED = re.compile(r"\[([a-z][a-z-]*)\]")  # `[callers]` in a body; `["field"]` (quoted) is code, not a view
 MAX_DESCRIPTION = 160  # one line: the match list shows it for every matched skill
 MAX_BODY = 1_500  # chars; a skill is a short checklist, not a manual
 _PATH_KINDS = {k.name: k.path for k in KINDS}
@@ -232,6 +236,10 @@ def _problems(s: Skill, path: Path, body: str) -> list[str]:
         ),
         (bool(s.triggers) and all(isinstance(t, dict) and t for t in s.triggers), "triggers must be non-empty mappings"),
         (set(s.views) <= VIEWS, f"unknown views {sorted(set(s.views) - VIEWS)}"),
+        (
+            set(_NAMED.findall(body)) <= set(s.views),
+            f"body names views it does not read {sorted(set(_NAMED.findall(body)) - set(s.views))}",
+        ),
         (0 < len(body.strip()) <= MAX_BODY, f"body must be 1..{MAX_BODY} chars"),
         (s.replaces in ("", *_PATH_KINDS), f"replaces {s.replaces!r} is no checklist kind"),
     ]
