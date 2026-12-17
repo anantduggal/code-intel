@@ -568,26 +568,27 @@ class CallTracer:
             self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
 
     def on_macro(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+        """A macro call: an edge to the macro, then the calls in its arguments, re-parsed as a body."""
         mac = node.child_by_field_name("macro")
-        line = line0 + node.start_point[0] + 1
         if mac is not None:
-            target = self.resolve_macro(_t(mac, src), frame)
-            if target is not None and target.node_id:
-                self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True})
+            self._macro_edge(mac, src, line0 + node.start_point[0] + 1, frame)
         tt = next((c for c in node.named_children if c.type == "token_tree"), None)
         if tt is None or tt.end_byte - tt.start_byte < 4:
             return
         name = _t(mac, src).rsplit("::", 1)[-1].strip() if mac is not None else ""
         if name in self.table_macros:  # rows like `byte_plus: ("+1b", ..)` are data: re-parsed they read as calls
             return
-        inner = src[tt.start_byte + 1: tt.end_byte - 1]
-        if b"(" not in inner:
+        synthetic = _macro_body(src, tt)
+        if synthetic is None:
             return
-        brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
-        synthetic = (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
         self.stats["macro_reparsed"] += 1
         tree = self.p._grammar.parse(synthetic)
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
+
+    def _macro_edge(self, mac, src: bytes, line: int, frame: Frame) -> None:
+        target = self.resolve_macro(_t(mac, src), frame)
+        if target is not None and target.node_id:
+            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True})
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -1984,6 +1985,16 @@ def _impl_params(ast, args: tuple) -> dict:
         return {}
     pairs = ((_param_name(a), arg) for a, arg in zip(ast[2], args))
     return {name: arg for name, arg in pairs if name is not None and arg is not None}
+
+
+def _macro_body(src: bytes, tt) -> bytes | None:
+    """A macro call's token tree as a function to parse: ``m! { .. }`` as statements, ``m!(..)`` and ``m![..]`` as
+    a call's arguments; None when it holds no call."""
+    inner = src[tt.start_byte + 1: tt.end_byte - 1]
+    if b"(" not in inner:
+        return None
+    brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
+    return (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
 
 
 def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
