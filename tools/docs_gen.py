@@ -4,7 +4,8 @@
     python tools/docs_gen.py --code-map      # also docs/code-map/: `code-intel docs` run on this repository
 
 The CLI page comes from the click command tree (every command, argument and option, with its help text), the MCP
-page from the tools the server registers, and the languages page from the plug-in registry. The docs workflow runs
+page from the tools the server registers (with a real call to each core tool on the terminal page's example
+repository, and its reply), and the languages page from the plug-in registry. The docs workflow runs
 this before ``mkdocs build --strict``. The pages are build output and are not committed.
 """
 
@@ -12,11 +13,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import inspect
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +108,7 @@ def mcp_reference() -> str:
     from code_intel.explorer.app import register_tools
     from code_intel.mcp.surface import CORE_TOOLS, ENV_VAR, OPTIONAL_TOOLS
 
+    examples = tool_examples()
     saved = os.environ.get(ENV_VAR)
     os.environ[ENV_VAR] = "all"  # document the opt-in tools too; the table says which are served by default
     try:
@@ -154,7 +160,78 @@ def mcp_reference() -> str:
                 shown = "" if pname in required else f"`{default!r}`" if default is not None else "`None`"
                 out.append(f"| `{pname}` | {_cell(_schema_type(spec))} | {shown} | {'yes' if pname in required else 'no'} |")
             out.append("")
+        if t.name in examples:  # four backticks: a reply may hold a fenced block of its own
+            out += [
+                f"On the five-file shop of [Terminal commands](../terminal.md#what-the-answers-look-like), "
+                f"`{json.dumps(TOOL_EXAMPLES[t.name])}` returns:",
+                "",
+                "````text",
+                examples[t.name],
+                "````",
+                "",
+            ]
     return "\n".join(out).rstrip() + "\n"
+
+
+# ── MCP tool examples ────────────────────────────────────────────────────────────────────────────
+
+SHOP_PAGE = ROOT / "docs" / "terminal.md"  # the files of its worked example are the example repository
+#: One call per core tool on that repository. The MCP page shows each call and the reply a server gives to it.
+TOOL_EXAMPLES: dict[str, dict[str, object]] = {
+    "search": {"query": "format a price", "kinds": ["Function", "Method"]},
+    "callers": {"symbol": "Cart.add_item"},
+    "impact": {"symbol": "Cart.add_item"},
+    "context": {"symbol": "Cart"},
+    "cypher": {"query": "MATCH (n:CodeNode) WHERE n.kind = 'Function' RETURN n.name, n.file_path ORDER BY n.name"},
+}
+_FIXED_AUTHOR = {
+    **{f"GIT_{who}_NAME": "Dana Shop" for who in ("AUTHOR", "COMMITTER")},
+    **{f"GIT_{who}_EMAIL": "dana@example.com" for who in ("AUTHOR", "COMMITTER")},
+    **{f"GIT_{who}_DATE": "2026-01-01T00:00:00Z" for who in ("AUTHOR", "COMMITTER")},
+}
+
+
+def example_files(page: str) -> dict[str, str]:
+    """The files of a page's worked example: each ```python fence titled with a path, dedented out of the collapsed
+    block it may sit in."""
+    fences = re.findall(r'^( *)```python title="([^"]+)"\n(.*?)^\1```', page, re.MULTILINE | re.DOTALL)
+    return {path: textwrap.dedent(body) for _, path, body in fences}
+
+
+def committed_repo(root: Path, files: dict[str, str]) -> Path:
+    """A git repository at ``root`` holding ``files`` in one commit by a fixed author at a fixed time, so whatever is
+    read from its history is the same on every machine."""
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    env = {**os.environ, **_FIXED_AUTHOR}
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "shop"]):
+        subprocess.run(["git", *argv], cwd=root, env=env, check=True)
+    return root
+
+
+@functools.cache
+def tool_examples() -> dict[str, str]:
+    """The reply a server gives to each ``TOOL_EXAMPLES`` call, on the terminal page's shop built in a temporary
+    folder."""
+    from code_intel.explorer.app import create_mcp_server
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        repo = committed_repo(Path(tmp) / "shop", example_files(SHOP_PAGE.read_text(encoding="utf-8")))
+        db = repo / ".code-intel" / "graph.db"
+        build = [sys.executable, "-m", "code_intel.cli", "build", "--repo", str(repo), "--db", str(db)]
+        subprocess.run(build, check=True, capture_output=True)
+        mcp = create_mcp_server(db, repo_path=repo)
+        return {name: _reply(asyncio.run(mcp.call_tool(name, args))) for name, args in TOOL_EXAMPLES.items()}
+
+
+def _reply(result: object) -> str:
+    """The text of a tool call's reply: FastMCP returns its content blocks, alone or with the structured result."""
+    blocks = result[0] if isinstance(result, tuple) else result
+    if not isinstance(blocks, (list, tuple)):
+        return str(blocks)
+    return "\n".join(getattr(block, "text", "") for block in blocks).strip()
 
 
 # ── languages ────────────────────────────────────────────────────────────────────────────────────
