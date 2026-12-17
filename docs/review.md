@@ -107,6 +107,15 @@ what the project says the code is for, its design as well as its behaviour. A do
 issue that cites only docs stays minor. `--docs-root DIR` (repeatable, implies `--docs-context`) also searches a folder
 of docs kept outside the repository. The JSON's `stats.docs_context` counts the passages found.
 
+With `--docs-context` the answer also has DESIGN NOTES, at most 3: the design decisions the change makes. Each names
+the choice, the alternative it passes over, and why the choice fits or goes against what the project says (a cited
+doc passage) and does (its code). A note is grounded like an issue. It must quote the changed line that makes the
+choice, on or near a changed line or inside a changed symbol, and the quote must be there. A cited id counts only
+when the review listed that fact. A note that fails goes to NOTES as "design note not grounded (reason)". Notes at
+one place from several draws are one decision. A decision that breaks something is reported as an issue, not a
+design note. The JSON has them under `design[]` (`choice`, `alternative`, `why`, `path`, `line`, `text`, `backing`),
+counted in `stats.design`.
+
 `--plain` is the control for an evaluation: the same model, prompt and answer with no code-intel. It has no graph and
 no facts, its only grounding is "is it on the diff", and what depends on the change comes from `git grep`.
 

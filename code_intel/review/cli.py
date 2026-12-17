@@ -126,7 +126,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
-                     max_issues=max_issues, draws=draws, plain=plain, log=log)
+                     max_issues=max_issues, draws=draws, plain=plain, design=docs_context or bool(docs_roots), log=log)
     _check(repo_path, report, answer, None if no_model else checker)
     report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
     report = filter_report(report, min_severity, max_findings)
@@ -189,9 +189,10 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
 
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
-            plain: bool, log: Callable[[str], None]) -> Answer:
+            plain: bool, design: bool, log: Callable[[str], None]) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
-    reason, never a quiet fall back to the checks alone."""
+    reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
+    decisions (the Design notes)."""
     from code_intel.review.backend import NoBackend, pick
     from code_intel.review.issues import answer
     from code_intel.review.linemap import git_diff
@@ -201,8 +202,8 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         return answer(report)
     try:
         name, complete = pick(backend)
-        claims = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
-                             facts=not plain, log=log)
+        drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
+                             facts=not plain, design=design, log=log)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
@@ -211,8 +212,8 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                    "checks alone", err=True)
         sys.exit(2)
     diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
-    return answer(report, claims, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""), plain=plain,
-                  diff=diff)
+    return answer(report, drafts.issues, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""),
+                  plain=plain, diff=diff, design=drafts.design if design and not plain else None)
 
 
 def _check(repo: Path, report: Report, answer: Answer, name: str | None) -> None:

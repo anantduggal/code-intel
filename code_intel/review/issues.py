@@ -33,6 +33,7 @@ from code_intel.review.verify import Verifier, claim_of
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
     from code_intel.review.crosscheck import Checked
+    from code_intel.review.design import DesignNote
     from code_intel.review.linemap import Diff
     from code_intel.review.model import Finding, Report
 
@@ -92,6 +93,7 @@ class Answer:
     unverified: int = 0  # candidates kept without a verdict
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
     repeats: int = 0  # claims that repeated another issue (folded into it; each is a note)
+    design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
@@ -133,15 +135,22 @@ class Answer:
             "unverified": self.unverified,
             "unchecked": self.unchecked,
             "repeats": self.repeats,
+            "design": [d.to_dict() for d in self.design],
         }
 
 
 def answer(
-    report: Report, claims: list[dict[str, Any]] | None = None, model: str = "", plain: bool = False, diff: Diff | None = None
+    report: Report,
+    claims: list[dict[str, Any]] | None = None,
+    model: str = "",
+    plain: bool = False,
+    diff: Diff | None = None,
+    design: list[dict[str, Any]] | None = None,
 ) -> Answer:
     """The review's answer. *claims* are the model's issues (``None``: no model ran, the graph's checks alone).
     ``plain``: the plain-model control of an evaluation, the claims as the model gave them, with no graph. A claim
-    away from the change (pre-existing) becomes a note: it is not this change's issue."""
+    away from the change (pre-existing) becomes a note: it is not this change's issue. *design*: the design notes the
+    model named, grounded by :func:`code_intel.review.design.ground_design`."""
     if plain:
         return _plain_answer(report, claims or [], model, diff)
     issues, notes = from_graph(report, with_model=claims is not None)
@@ -150,6 +159,11 @@ def answer(
         found, unfound, out.dropped = ground(claims, report)
         out.claims, out.notes = len(claims), out.notes + unfound
         issues = _joined(issues, _distinct(found, out))
+    if design is not None and report.context is not None:
+        from code_intel.review.design import ground_design
+
+        out.design, unfound = ground_design(design, report)
+        out.notes += unfound
     out.issues, early = _ranked(issues)
     out.notes += [f"pre-existing, not from this change: {i.what} ({_place(i)})" for i in early]
     return out
