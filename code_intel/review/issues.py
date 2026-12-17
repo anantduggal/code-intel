@@ -318,6 +318,8 @@ def ground(
             input_claim=raw.get("input_claim"),
         )
         issue = facts.grade(issue, verdict["reason"])
+        if facts.unverified(issue):
+            issue.why += "; UNVERIFIED: a claim outside the change that cites no code-intel result"
         if raw.get("new") is False and issue.severity != "blocker":  # the reviewer says the base already had it
             issue.severity, issue.why = "pre-existing", issue.why + "; the reviewer: the base already had it"
         kept.append(issue)
@@ -334,17 +336,29 @@ class Facts:
         self.tests = list(report.tests_to_run) + [t for c in report.changed for t in c.tests]
         self.by_id = {f.id: f for f in report.facts}
         self.by_place = {(f.path, f.line): f for f in report.facts if f.line}
+        self.flags = {f.id: f for f in report.findings}  # review_context's flags: a finding's id, and its proof sites
+        self.flag_sites = {(e.path, e.line): f for f in report.findings for e in f.evidence if e.line}
+        self.in_change = ctx.diff.changed_paths()
 
     def cite(self, e: dict[str, Any]) -> Cite:
         kind, symbol = str(e.get("kind", "diff")), _short(str(e.get("symbol", "")))
         line = e.get("line") if isinstance(e.get("line"), int) else None
         c = Cite(kind, str(e.get("text", ""))[:300], str(e.get("path", "")), line, symbol)
         known = self.by_id.get(str(e.get("fact", "")).strip("[]")) or self.by_place.get((c.path, line))
+        flag = (
+            None if known else self.flags.get(str(e.get("fact", "")).strip("[]")) or (self.flag_sites.get((c.path, line)) if line else None)
+        )
         if known is not None:  # a fact code-intel listed: its words, and its proof
             c.fact, c.proof = f"[{known.id}] {known.fact}", known.proof
+        elif flag is not None:  # a flag code-intel raised (review_context): its rule and title
+            c.fact = f"[{flag.id}] code-intel flag {flag.rule}: {flag.title[:160]}"
         else:
             c.fact = self._near(kind, symbol)
         return c
+
+    def unverified(self, issue: Issue) -> bool:
+        """A claim about code outside the change that cites no code-intel result."""
+        return bool(issue.path) and issue.path not in self.in_change and not any(c.fact for c in issue.evidence)
 
     def _near(self, kind: str, symbol: str) -> str:
         """What the graph knows of *symbol* as a *kind* near the change ("" when nothing)."""

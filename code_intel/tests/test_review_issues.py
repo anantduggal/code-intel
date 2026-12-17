@@ -782,3 +782,25 @@ def test_every_report_keeps_the_models_claims_before_grounding_with_what_groundi
     assert [(p["path"], p["line"], p["what"]) for p in pre] == [("shop/api.py", 5, CALLER["what"]), ("shop/api.py", 1, far["what"])]
     assert pre[0]["gate"] == "kept" and pre[1]["gate"].startswith("not grounded: line 1 of shop/api.py is not in the change")
     assert [i["line"] for i in data["issues"]] == [5]  # the review keeps only what grounding placed
+
+
+def test_the_prompt_says_to_use_code_intel_and_an_uncited_claim_outside_the_change_is_unverified(shop, model):
+    from code_intel.review.llm import USE_CODE_INTEL
+
+    bare = CALLER | {"evidence": []}  # about api.py, outside the change, citing nothing
+    flagged = CALLER | {"line": 4, "evidence": [{"kind": "caller", "path": "shop/api.py", "line": 4, "fact": ""}]}
+    model["issues"] = [bare]
+    data = json.loads(run(shop, "--format", "json", "--draws", "1", "--checker", "none")[1])
+    assert USE_CODE_INTEL.strip() in model["prompts"][-1]  # step 1 and step 2, in every prompt with code-intel
+    assert "UNVERIFIED: a claim outside the change that cites no code-intel result" in data["issues"][0]["why"]
+    model["issues"] = [CALLER]  # cites the caller code-intel lists (a fact near the change)
+    data = json.loads(run(shop, "--format", "json", "--draws", "1", "--checker", "none")[1])
+    assert "UNVERIFIED" not in data["issues"][0]["why"]
+    from code_intel.review.engine import review
+
+    flag_id = next(f.id for f in review(shop.path, "HEAD~1..HEAD").findings if f.rule == "contract-change")
+    model["issues"] = [flagged | {"evidence": [{"kind": "diff", "path": "shop/api.py", "line": 4, "fact": flag_id}]}]
+    data = json.loads(run(shop, "--format", "json", "--draws", "1", "--checker", "none")[1])  # a flag's id cites code-intel
+    assert "code-intel flag contract-change" in json.dumps(data["issues"][0]) and "UNVERIFIED" not in data["issues"][0]["why"]
+    run(shop, "--plain", "--draws", "1", "--checker", "none")
+    assert USE_CODE_INTEL.strip() not in model["prompts"][-1]  # the plain control has no code-intel to use
