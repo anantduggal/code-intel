@@ -73,27 +73,18 @@ class Workspace:
         return ws
 
     def validate(self, check_dirs: bool = True, strict_root: bool = True) -> None:
-        """Raise ConfigError for two root mounts, nested mounts, missing directories or (strict) a root-repo name clash."""
+        """Raise ConfigError for two root mounts, nested mounts, missing directories or (strict) a root-repo name clash.
+
+        The checks run in that order and the first failure is raised; ``check_dirs=False`` skips the last two.
+        """
         roots = [r for r in self.repos if r.mount == ""]
-        if len(roots) > 1:
-            raise ConfigError(f"only one repo can be mounted at the root: {', '.join(r.name for r in roots)}")
+        _at_most_one_root(roots)
         mounted = [r for r in self.repos if r.mount]
-        for a in mounted:
-            for b in mounted:
-                if a is not b and b.mount.startswith(a.mount):
-                    raise ConfigError(f"mount {b.mount!r} ({b.name}) is inside mount {a.mount!r} ({a.name})")
+        _no_nested_mounts(mounted)
         if check_dirs:
-            for r in self.repos:
-                if not r.root.is_dir():
-                    raise ConfigError(f"repo {r.name!r}: directory not found: {r.root}")
+            _directories_exist(self.repos)
             if roots and strict_root:
-                root = roots[0]
-                for r in mounted:
-                    top = r.mount.split("/")[0]
-                    if (root.root / top).exists():
-                        raise ConfigError(
-                            f"mount {r.mount!r} ({r.name}) clashes with {top!r} in the root repo {root.name!r}; set a different mount"
-                        )
+                _no_clash_with_root(roots[0], mounted)
 
     # -- lookups ---------------------------------------------------------------------------------------------
 
@@ -184,3 +175,30 @@ class Workspace:
         if not path.is_file():
             return None
         return cls.from_dict(json.loads(path.read_text()))
+
+
+def _at_most_one_root(roots: list[RepoMount]) -> None:
+    if len(roots) > 1:
+        raise ConfigError(f"only one repo can be mounted at the root: {', '.join(r.name for r in roots)}")
+
+
+def _no_nested_mounts(mounted: list[RepoMount]) -> None:
+    """No mount is a prefix of another repo's (an equal mount counts); the first such pair, in config order, is named."""
+    for a in mounted:
+        for b in mounted:
+            if a is not b and b.mount.startswith(a.mount):
+                raise ConfigError(f"mount {b.mount!r} ({b.name}) is inside mount {a.mount!r} ({a.name})")
+
+
+def _directories_exist(repos: tuple[RepoMount, ...]) -> None:
+    for r in repos:
+        if not r.root.is_dir():
+            raise ConfigError(f"repo {r.name!r}: directory not found: {r.root}")
+
+
+def _no_clash_with_root(root: RepoMount, mounted: list[RepoMount]) -> None:
+    """A mount's first folder must not already exist in the root repo (file or folder): the two would share paths."""
+    for r in mounted:
+        top = r.mount.split("/")[0]
+        if (root.root / top).exists():
+            raise ConfigError(f"mount {r.mount!r} ({r.name}) clashes with {top!r} in the root repo {root.name!r}; set a different mount")
