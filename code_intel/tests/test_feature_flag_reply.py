@@ -143,6 +143,27 @@ def test_gates_are_asked_per_flag() -> None:
     )
     reply = ask(graph, key="*", include_hints=False)
     assert reply.index("- charge [") < reply.index("## Feature Flag: paywall") < reply.index("- lock [")
+    assert graph.asked == [(FLAGS, {"key_match": ""}), (GATES, {"fid": "f1"}), (GATES, {"fid": "f2"})]
+
+
+@pytest.mark.parametrize(
+    ("gates", "present", "absent"),
+    [
+        ([gate("c1", "Cart", "Component", "fe")], ["Run context on a gated component", "Run api_surface"], ["No gated symbols"]),
+        ([gate("b1", "charge", "Function", "be")], ["Run api_surface"], ["Run context on a gated component", "No gated symbols"]),
+        ([], ["No gated symbols found"], ["Run api_surface", "Multiple flags"]),
+    ],
+)
+def test_the_hints_follow_what_the_flag_gates(gates: list[Any], present: list[str], absent: list[str]) -> None:
+    reply = ask(Graph(flags=[CHECKOUT], gates=gates), key="checkout-v2")
+    hints = reply[reply.index("## Next Steps") :]
+    assert all(text in hints for text in present) and not any(text in hints for text in absent)
+
+
+def test_a_flag_marked_missing_on_both_sides_reads_as_missing_in_fe() -> None:
+    reply = ask(Graph(flags=[("f2", "orphan", meta(fe_missing=True, be_missing=True))]), key="orphan")
+    assert "**Status:** BE only (not in FE)" in reply
+    assert "- Flag exists in BE but not in FE (not in FE)" in reply
 
 
 def test_no_matching_flag_and_a_failed_flag_query_are_one_line_replies(caplog: pytest.LogCaptureFixture) -> None:

@@ -65,7 +65,8 @@ def _build_key_match_clause(
 
 
 def _parse_metadata(metadata_str: str | None) -> dict[str, Any]:
-    """Parse JSON metadata string, returning empty dict on failure."""
+    """Parse a JSON metadata string: normally an object; ``{}`` when it is empty or not JSON. JSON that is not an object
+    (a list, a number) is returned as it is, and the ``.get`` calls on it then raise."""
     if not metadata_str:
         return {}
     try:
@@ -109,7 +110,8 @@ def _format_fe_section(
     fe_gates: list[dict[str, Any]],
     renders_map: dict[str, list[dict[str, Any]]],
 ) -> str:
-    """Format the Frontend section showing gated components and their RENDERS children.
+    """Format the Frontend section: every FE gated symbol (the heading calls them all components), with the RENDERS
+    children of those that have any.
 
     Args:
         fe_gates: List of FE gated symbol dicts with id, name, kind, file_path, start_line, gate_type.
@@ -143,7 +145,7 @@ def _format_fe_section(
 
 
 def _format_be_section(be_gates: list[dict[str, Any]]) -> str:
-    """Format the Backend section showing gated functions.
+    """Format the Backend section: every BE gated symbol (the heading calls them all functions).
 
     Args:
         be_gates: List of BE gated symbol dicts with id, name, kind, file_path, start_line, gate_type.
@@ -211,13 +213,18 @@ def register_feature_flag_tool(
 
         Related: context (explore a gated symbol) | api_surface (FE-BE endpoint mapping) | query (find flag keys)
         """
-        flags = _flags_matching(adapter, key)
-        if flags is None:
+        try:
+            flags = _flags_matching(adapter, key)
+        except Exception:
+            logger.exception("Failed to query feature flags for key=%s", key)
             return staleness_header + f"Error: Failed to query feature flags for key '{key}'."
         if not flags:
             return staleness_header + f"No feature flags found matching '{key}'."
-        # `scope` is accepted but not applied: the flag query has no repo filter, and a flag's GATES span repos.
-        sections = [_flag_section(adapter, flag_id, name, meta) for flag_id, name, meta in flags[:_MAX_FLAGS]]
+        if len(flags) > _MAX_FLAGS:
+            flags = flags[:_MAX_FLAGS]
+        # KNOWN GAP: no query applies `scope`, although the docstring above calls it a repo filter. Applying it changes
+        # replies, so it is left to its own change.
+        sections = [_flag_section(adapter, flag_id, name, meta) for flag_id, name, meta in flags]
 
         output_parts = [staleness_header] if staleness_header else []
         for section in sections:
@@ -245,29 +252,27 @@ def _hints(sections: list[_FlagSection]) -> str:
     )
 
 
-def _flags_matching(adapter: KuzuAdapter, key: str) -> list[Any] | None:
-    """The FeatureFlag rows ``(id, name, metadata)`` whose name matches ``key``; None when the query fails (logged)."""
+def _flags_matching(adapter: KuzuAdapter, key: str) -> list[Any]:
+    """The FeatureFlag rows ``(id, name, metadata)`` whose name matches ``key``. A failure is the caller's: without the
+    flags there is no reply but an error."""
     match_clause, match_params = _build_key_match_clause(key, "flag", "key_match")
     cypher = (
         f"MATCH (flag:CodeNode) WHERE flag.kind = '{NodeKind.FEATURE_FLAG.value}' "
         f"AND {match_clause} "
         "RETURN flag.id, flag.name, flag.metadata"
     )
-    try:
-        return adapter.query(cypher, match_params)
-    except Exception:
-        logger.exception("Failed to query feature flags for key=%s", key)
-        return None
+    return adapter.query(cypher, match_params)
 
 
 def _flag_section(adapter: KuzuAdapter, flag_id: str, name: str, meta_str: str | None) -> _FlagSection:
-    """The flag's header, its FE gated symbols (components and hooks with what they render), its BE gated symbols, and
-    its dead signals. Built in this order, as the reply always has been: a header that can't be formatted stops before
-    the flag's queries."""
+    """The flag's header, its FE gated symbols (and what the components and hooks among them render), its BE gated
+    symbols, and its dead signals. The header comes first, so a flag whose header can't be formatted fails before any of
+    its queries is sent."""
     meta = _parse_metadata(meta_str)
     dead = bool(meta.get("fe_missing") or meta.get("be_missing"))
     lines = [_format_flag_header(name, meta)]
-    fe_gates, be_gates, rendering_ids = _gates(adapter, flag_id)
+    fe_gates, be_gates = _gates(adapter, flag_id)
+    rendering_ids = [gate["id"] for gate in fe_gates if gate["kind"] in _RENDERING_KINDS]
     renders = _renders(adapter, rendering_ids) if rendering_ids else {}
     for section in (_format_fe_section(fe_gates, renders), _format_be_section(be_gates)):
         if section:
@@ -276,9 +281,9 @@ def _flag_section(adapter: KuzuAdapter, flag_id: str, name: str, meta_str: str |
     return _FlagSection(lines, len(fe_gates), len(be_gates), dead)
 
 
-def _gates(adapter: KuzuAdapter, flag_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """The symbols the flag GATES, split into FE (repo "fe") and BE (every other repo), plus the ids of the FE
-    components and hooks among them. A failed query is logged and gates nothing; a row of the wrong width raises."""
+def _gates(adapter: KuzuAdapter, flag_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The symbols the flag GATES, split into FE (repo "fe") and BE (every other repo, None included), in query order.
+    A failed query is logged and gates nothing (the flag is still shown); a row of the wrong width raises."""
     cypher = (
         "MATCH (flag:CodeNode)-[g:CodeRelation]->(gated:CodeNode) "
         f"WHERE flag.id = $fid AND g.type = '{EdgeType.GATES.value}' "
@@ -292,7 +297,6 @@ def _gates(adapter: KuzuAdapter, flag_id: str) -> tuple[list[dict[str, Any]], li
         rows = []
     fe_gates: list[dict[str, Any]] = []
     be_gates: list[dict[str, Any]] = []
-    rendering_ids: list[str] = []
     for gated_id, gated_name, gated_kind, gated_fp, gated_line, gated_repo, gate_meta_str in rows:
         gate_meta = _parse_metadata(gate_meta_str)
         gate = {
@@ -301,22 +305,16 @@ def _gates(adapter: KuzuAdapter, flag_id: str) -> tuple[list[dict[str, Any]], li
             "kind": gated_kind,
             "file_path": gated_fp,
             "start_line": gated_line,
-            "repo": gated_repo,
             "gate_type": gate_meta.get("gate_type", "unknown"),
             "variant": gate_meta.get("variant"),
         }
-        if gated_repo != "fe":
-            be_gates.append(gate)
-            continue
-        fe_gates.append(gate)
-        if gated_kind in _RENDERING_KINDS:
-            rendering_ids.append(gated_id)
-    return fe_gates, be_gates, rendering_ids
+        (fe_gates if gated_repo == "fe" else be_gates).append(gate)
+    return fe_gates, be_gates
 
 
 def _renders(adapter: KuzuAdapter, gated_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
-    """What each gated component or hook RENDERS (one hop). A failed query is logged; what it read before failing
-    stays."""
+    """What each gated component or hook RENDERS (one hop). A failed query is logged, and the children it read before
+    failing stay in the reply."""
     cypher = (
         "MATCH (parent:CodeNode)-[r:CodeRelation]->(child:CodeNode) "
         f"WHERE parent.id IN $gated_ids AND r.type = '{EdgeType.RENDERS.value}' "
