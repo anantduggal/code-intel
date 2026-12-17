@@ -1,6 +1,6 @@
 # 0117. Evaluate Java method liveness separately from classes and fields
 
-**Status:** Proposed for evaluation. Extends [0060](0060-plugin-dead-code-roots.md). The [0012](0012-dead-code-roots-before-dead-code.md) safeguard remains in production until grading.
+**Status:** Proposed for evaluation. Extends [0060](0060-plugin-dead-code-roots.md). Preserves the production policy under [0012](0012-dead-code-roots-before-dead-code.md).
 
 ## Context
 
@@ -23,7 +23,8 @@ Run `uv run pytest -q code_intel/tests/test_java_dead_roots.py code_intel/tests/
 ## Consequences
 
 Run `uv run python -m eval.dead.polyglot.java_methods --repo ./shop` on a local Git checkout to obtain
-candidate file, line and name triples. This command uses its own graph. Ordinary builds keep Java classification disabled.
+candidate file, line and name triples. This command uses its own graph and rules under `eval/dead/polyglot/`.
+Ordinary builds do not load this provider.
 Check each proposed removal with clean javac and JUnit controls before treating it as safe.
 An empty natural report leaves precision undefined.
 

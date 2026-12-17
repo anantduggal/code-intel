@@ -14,11 +14,11 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from eval.dead.polyglot.declarations import Claim
+from eval.dead.polyglot.java_roots import apply_roots
 from pipeline.dead_code import detect_dead_code
 from pipeline.file_walker import walk_repo
 from pipeline.languages.base import RepoCtx
 from pipeline.languages.java import JavaPlugin
-from pipeline.languages.java_roots import apply_roots
 from pipeline.scan import tracked_files
 from pipeline.symbol_table import SymbolTable
 
