@@ -18,7 +18,7 @@ from __future__ import annotations
 import ast
 import re
 import textwrap
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from code_intel.constants import EdgeType, NodeKind
@@ -32,6 +32,7 @@ from code_intel.review.libraries import (
     active,
     context_of,
     effect,
+    own_names,
 )
 from code_intel.review.model import Evidence, Finding
 
@@ -403,22 +404,9 @@ def consumer_libraries(ctx: Context) -> tuple[Library, ...]:
 
 
 def own_packages(ctx: Context) -> set[str]:
-    """The repository's own top-level import names at HEAD (:func:`top_level_names` of its files)."""
-    return top_level_names(n.file_path for n in ctx.hix.nodes.values() if n.kind == NodeKind.FILE)
-
-
-def top_level_names(paths: Iterable[str]) -> set[str]:
-    """The import names a repository's own Python files provide: a root ``pkg/__init__.py`` or ``mod.py``, and each
-    package or module directly under a ``src`` folder at any depth (``src/pkg/``, a monorepo's
-    ``packages/x/src/pkg/``), with or without an ``__init__.py``."""
-    out = set()
-    for parts in (p.split("/") for p in paths if p.endswith(".py")):
-        src = max((i for i, part in enumerate(parts[:-1]) if part == "src"), default=-1)
-        if src >= 0:
-            out.add(parts[src + 1].removesuffix(".py"))
-        elif len(parts) == 1 or (len(parts) == 2 and parts[1] == "__init__.py"):
-            out.add(parts[0].removesuffix(".py"))
-    return out
+    """The repository's own top-level import names at HEAD (:func:`~code_intel.review.libraries.own_names` of its
+    files)."""
+    return own_names(n.file_path for n in ctx.hix.nodes.values() if n.kind == NodeKind.FILE)
 
 
 def _weight(c: Contract) -> int:
