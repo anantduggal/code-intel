@@ -143,6 +143,11 @@ one place from several draws are one decision. A decision that breaks something 
 design note. The JSON has them under `design[]` (`choice`, `alternative`, `why`, `path`, `line`, `text`, `backing`),
 counted in `stats.design`.
 
+A graph rule about the repository's own patterns (a changed function departing from what most of its siblings do) is
+design context, not bug evidence. Its findings never join the facts the model reads as verified. When design notes
+are asked for, the five most confident are listed apart, as the patterns the change departs from; otherwise only the
+report's findings carry them.
+
 `--plain` is the control for an evaluation: the same model, prompt and answer with no code-intel. It has no graph and
 no facts, its only grounding is "is it on the diff", and what depends on the change comes from `git grep`.
 

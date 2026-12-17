@@ -589,3 +589,14 @@ def test_the_agent_arm_without_the_claude_cli_is_an_error_with_what_to_do(shop, 
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
     code, out, err = run(shop, "--backend", "claude-agent")
     assert (code, out) == (2, "") and "Error: the claude-agent backend needs the claude CLI on PATH" in err
+
+
+def test_the_repositorys_patterns_reach_the_model_only_when_it_is_asked_for_design_notes(documented, model, monkeypatch):
+    from code_intel.review import llm
+
+    asked, real = [], llm.pack_context
+    monkeypatch.setattr(llm, "pack_context", lambda report, ctx, **kw: asked.append(kw.get("design")) or real(report, ctx, **kw))
+    run(documented, "--draws", "1")
+    run(documented, "--draws", "1", "--docs-context")
+    run(documented, "--draws", "1", "--docs-context", "--plain")  # the control has no graph, so no pack at all
+    assert asked == [False, True]

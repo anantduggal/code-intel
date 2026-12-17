@@ -424,7 +424,9 @@ def issues_pass(
     timings = report.stats.setdefault("timings", {})
     start = time.perf_counter()
     if facts:
-        diff, context = together(lambda: diff_text(repo, report.base_sha, report.head_sha), lambda: pack_context(report, report.context))
+        diff, context = together(
+            lambda: diff_text(repo, report.base_sha, report.head_sha), lambda: pack_context(report, report.context, design=design)
+        )
     else:
         diff, context = diff_text(repo, report.base_sha, report.head_sha), None
     prompt = build_prompt(
