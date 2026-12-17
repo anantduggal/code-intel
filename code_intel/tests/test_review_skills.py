@@ -254,3 +254,51 @@ def test_nothing_matched_means_no_section(svc):
     p.write_text(ORDERS.replace("return order.total * 1", "return order.total * 2"))
     svc.commit("plain logic")
     assert skills.section(review(svc.path, "HEAD~1..HEAD")) == ("", {"loaded": [], "chars": 0})
+
+
+# -- views: what a skill reads, by fact id, from the review's own facts --------------------------------------------
+
+
+def _blocks(repo, path: str, old: str, new: str) -> str:
+    p = repo.path / path
+    p.write_text(p.read_text().replace(old, new, 1))
+    repo.commit(f"edit {path}")
+    return skills.section(review(repo.path, "HEAD~1..HEAD"))[0]
+
+
+def test_the_async_skill_reads_each_caller_by_fact_id_and_whether_it_is_async(svc):
+    text = _blocks(
+        svc,
+        "svc/orders.py",
+        "def fetch(client, order_id):\n    return client.get(order_id)",
+        "async def fetch(client, order_id):\n    return await client.get(order_id)",
+    )
+    assert "[callers] [caller:svc/api.py:5] in `show`, a sync function; caller, 1 hop, outside the diff" in text
+    assert "[contract] contract of `fetch` (base: sync, returns a value; head: async, returns a value)" in text
+
+
+def test_the_fields_skill_reads_where_the_model_is_constructed(svc):
+    text = _blocks(svc, "svc/orders.py", "    total: float\n", "    total: float\n    currency: str\n")
+    assert "[callers] [caller:svc/api.py:6] in `show`, a sync function" in text
+
+
+def test_a_view_not_in_this_build_renders_nothing_and_the_checks_still_load(svc):
+    text = _blocks(svc, "svc/orders.py", '"ORDER_TIMEOUT", "10"', '"ORDER_TIMEOUT_S", "10"')
+    assert "### config-keys" in text and not any(line.startswith("[config] ") for line in text.splitlines())
+
+
+def test_one_fact_is_cited_once_in_a_run_however_many_skills_read_it(svc):
+    from code_intel.review.views import Views
+
+    p = svc.path / "svc/orders.py"
+    p.write_text(
+        ORDERS.replace(
+            "def fetch(client, order_id):\n    return client.get(order_id)",
+            "async def fetch(client, order_id):\n    return await client.get(order_id)",
+        )
+    )
+    svc.commit("async")
+    views = Views(review(svc.path, "HEAD~1..HEAD"))
+    target = "svc/orders.py:fetch:Function"
+    assert views.fresh("callers", target) and views.fresh("callers", target) == []
+    assert views.get("callers", target)  # the memo still answers; only the repeat citation is left out

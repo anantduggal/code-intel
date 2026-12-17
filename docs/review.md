@@ -357,6 +357,15 @@ shows does not pay is dropped even with no budget. Its plan record (`code-intel.
 report's `stats.plan`. For now `--skills` applies only the plan's skills and checklists; the draws and checker it
 suggests are recorded, not applied.
 
+Under its checks, a skill's block lists what it reads about the symbols it fired on, each line under the view's name:
+- `[callers]`: each call site, by the evidence block's fact id (`[caller:path:line]`), and whether the function it
+  sits in is async;
+- `[contract]`: the function's contract at base and at head: async, what it returns, whether it may return None,
+  what it raises.
+
+Views are made from the review's own facts, and one fact is cited once per run. The views a skill names that this
+build does not have yet (`fields`, `config`, `history`, `siblings`) add nothing.
+
 Kinds no skill replaces yet (database access, exception handling, public API) load as the per-class checklists,
 seen in the change's own lines. The JSON report's `stats.plan` records each skill that loaded, where it fired, the
 trigger that fired it, and its size. A malformed skill (an unknown tag, predicate, view or checklist kind) fails
