@@ -107,6 +107,22 @@ def test_a_file_added_or_deleted_whole_is_changed_on_each_of_its_lines(shop):
     assert ctx.removed_by_file["shop/orders.py"] == set(range(1, len(ORDERS.splitlines()) + 1))
 
 
+def test_a_file_the_parser_drops_removes_none_of_its_symbols(shop):
+    # `async` is a keyword since 3.7: the head pricing.py no longer parses, so the head graph has no symbols from it.
+    _change(shop, "shop/pricing.py", "def round_price(value):", "from shop.async import x\n\n\ndef round_price(value):")
+    report = review(shop.path, "HEAD~1..HEAD")
+    assert not _by_rule(report, "removed-still-referenced") and not _by_rule(report, "public-api-break")
+    assert any("not in the head graph" in p and "shop/pricing.py" in p for p in report.problems)
+
+
+def test_a_file_the_parser_dropped_in_the_base_adds_none_of_its_symbols(shop):
+    _change(shop, "shop/pricing.py", "def round_price(value):", "from shop.async import x\n\n\ndef round_price(value):")
+    _change(shop, "shop/pricing.py", "from shop.async import x\n\n\n", "")
+    report = review(shop.path, "HEAD~1..HEAD")
+    assert not [c for c in report.changed if c.path == "shop/pricing.py" and c.change == "added"]
+    assert any("not in the base graph" in p and "shop/pricing.py" in p for p in report.problems)
+
+
 # ── graph checks ──────────────────────────────────────────────────────────────
 
 

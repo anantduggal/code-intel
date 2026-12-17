@@ -42,6 +42,11 @@ def coverage(diff: Diff, bsnap: Snapshot, hsnap: Snapshot) -> tuple[list[str], l
     return lines[True], lines[False]
 
 
+def unread(snap: Snapshot, paths: list[str]) -> set[str]:
+    """The source files of *paths* present in *snap* that its graph did not parse."""
+    return {path for path, _why, _fatal in _unread(snap, paths, _languages())}
+
+
 def _unread(snap: Snapshot, paths: list[str], languages: dict[str, LanguagePlugin]) -> list[tuple[str, str, bool]]:
     """(path, why, fatal) for each source file of *paths* present in *snap* that its graph did not parse."""
     parsed, present = parsed_languages(snap), set(snap.files)

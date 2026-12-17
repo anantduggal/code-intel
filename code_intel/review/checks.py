@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
+from code_intel.review.coverage import unread
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
 from code_intel.review.signatures import (
@@ -395,7 +396,15 @@ def build_context(base: Snapshot, head: Snapshot, diff: Diff) -> Context:
         if fd.new_path:
             added_by_file[fd.new_path] = fd.added_lines if fd.old_path else _every_line(head, fd.new_path)
     bids, hids = set(bix.symbols), set(hix.symbols)
-    added, removed = hids - bids, bids - hids
+    # A changed file that is in the tree but not in one side's graph (the parser dropped it: a syntax error, or syntax
+    # newer than its grammar) says nothing about its symbols on that side; coverage reports the file instead.
+    unread_head = unread(head, [fd.new_path for fd in diff.files if fd.new_path])
+    unread_base = unread(base, [fd.old_path for fd in diff.files if fd.old_path])
+    by_old, by_new = diff.by_old(), diff.by_new()
+    added = {sid for sid in hids - bids
+             if (by_new[p].old_path if (p := hix.symbols[sid].file_path) in by_new else p) not in unread_base}
+    removed = {sid for sid in bids - hids
+               if (by_old[p].new_path if (p := bix.symbols[sid].file_path) in by_old else p) not in unread_head}
     modified: set[str] = set()
     for sid in bids & hids:
         hn, bn = hix.symbols[sid], bix.symbols[sid]
