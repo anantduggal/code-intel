@@ -7,11 +7,13 @@ per-file line ranges (new side) and returns the innermost Function / Method / Cl
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass, field
 from typing import Any
 
+_GIT_LINE = re.compile(r"^diff --git a/(.*) b/(.*)$")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 # A definition on a removed line: Python def/class, JS/TS function/class, Go func (with or without a receiver).
@@ -45,12 +47,14 @@ def git_diff_args(spec: str | None) -> list[str]:
     ``None``: the working tree against HEAD. ``A..B``: A against B. ``A...B``: the merge base of A and B against B
     (what a pull request shows). A single ref: the working tree against it.
     """
-    if not spec:
-        return ["HEAD"]
-    return [spec]
+    return [spec or "HEAD"]
 
 
 def run_git_diff(repo: str, spec: str | None) -> str:
+    """``git diff -U0`` for ``spec`` in ``repo``: no context lines, so a hunk is exactly the lines that changed.
+
+    Renames are followed (``-M``) and paths are not quoted. :class:`DiffError` when git cannot run or fails.
+    """
     cmd = [
         "git", "-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "-M",
         *git_diff_args(spec), "--",
@@ -72,80 +76,106 @@ def _strip_prefix(p: str) -> str:
 
 
 def parse_unified_diff(text: str) -> list[FileDiff]:
-    """Parse ``git diff -U0`` output into one :class:`FileDiff` per file (binary files keep no ranges)."""
+    """Parse ``git diff -U0`` output into one :class:`FileDiff` per file (binary files keep no ranges).
+
+    Inside a hunk, a line that starts with ``-`` or ``+`` is a removed or added line even when it looks like a header:
+    there, "--- x" is a removed "-- x". Any other line (the next ``@@``, the next file's headers, git's
+    "\\ No newline at end of file") is read as a header, and one that is none is ignored.
+    """
     files: list[FileDiff] = []
-    cur: FileDiff | None = None
-    in_hunk = False  # ---/+++ are headers only before a file's first hunk; inside one, "--- x" is a removed "-- x"
-    old_line = 0
+    old_line: int | None = None  # the old-side number of the next removed line; None until the file's first hunk
     for line in text.splitlines():
         if line.startswith("diff --git "):
-            in_hunk = False
-            cur = FileDiff(path="", old_path="", status="modified")
-            files.append(cur)
-            # Fallback paths for diffs with no ---/+++ lines (pure renames, mode changes, binary files).
-            m = re.match(r"^diff --git a/(.*) b/(.*)$", line)
-            if m:
-                cur.old_path, cur.path = m.group(1), m.group(2)
+            files.append(_file_from(line))
+            old_line = None
+        elif not files:
             continue
-        if cur is None:
-            continue
-        if in_hunk:
-            if line.startswith("-"):
-                cur.removed_idents.update(_IDENT.findall(line[1:]))
-                m = _DEF.match(line[1:])
-                if m:
-                    cur.removed_defs.append((m.group(1), old_line))
-                old_line += 1
-                continue
-            if line.startswith("+"):
-                m = _DEF.match(line[1:])
-                if m:
-                    cur.added_defs.add(m.group(1))
-                continue
-            if line.startswith("\\"):
-                continue
-        if line.startswith("new file mode"):
-            cur.status = "added"
-        elif line.startswith("deleted file mode"):
-            cur.status = "deleted"
-        elif line.startswith("rename from "):
-            cur.old_path, cur.status = line[len("rename from "):], "renamed"
-        elif line.startswith("rename to "):
-            cur.path = line[len("rename to "):]
-        elif line.startswith("--- "):
-            cur.old_path = _strip_prefix(line[4:])
-        elif line.startswith("+++ "):
-            cur.path = _strip_prefix(line[4:])
-        elif line.startswith("@@"):
-            m = _HUNK.match(line)
-            if not m:
-                continue
-            in_hunk = True
-            old_start, old_len = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
-            old_line = old_start
-            new_start, new_len = int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1)
-            cur.added_lines += new_len
-            cur.removed_lines += old_len
-            if old_len:
-                cur.old_ranges.append((old_start, old_start + old_len - 1))
-            if new_len:
-                cur.ranges.append((new_start, new_start + new_len - 1))
-            elif new_start > 0:
-                # Pure deletion: lines went away after new_start; the code around that point changed.
-                cur.ranges.append((new_start, new_start))
+        elif old_line is not None and line.startswith(("-", "+")):
+            old_line = _read_hunk_line(files[-1], line, old_line)
+        elif line.startswith("@@") and (hunk := _HUNK.match(line)):
+            old_line = _start_hunk(files[-1], hunk)
+        else:
+            _read_header(files[-1], line)
     for f in files:
-        if f.status == "added":
-            f.old_path = ""
-        elif f.status == "deleted":
-            f.path = ""
+        _drop_missing_side(f)
     return files
 
 
+def _file_from(git_line: str) -> FileDiff:
+    """The file a ``diff --git a/X b/Y`` line starts.
+
+    X and Y are its paths until ``---``/``+++`` or ``rename`` lines say otherwise; a pure rename, a mode change or a
+    binary file has none of those lines.
+    """
+    paths = _GIT_LINE.match(git_line)
+    if paths is None:
+        return FileDiff(path="", old_path="", status="modified")
+    return FileDiff(path=paths.group(2), old_path=paths.group(1), status="modified")
+
+
+def _read_hunk_line(cur: FileDiff, line: str, old_line: int) -> int:
+    """Note what a removed or added line defines or names. Returns the old-side number of the next removed line."""
+    code = line[1:]
+    defined = _DEF.match(code)
+    if line[0] == "+":
+        if defined:
+            cur.added_defs.add(defined.group(1))
+        return old_line
+    cur.removed_idents.update(_IDENT.findall(code))
+    if defined:
+        cur.removed_defs.append((defined.group(1), old_line))
+    return old_line + 1
+
+
+def _start_hunk(cur: FileDiff, hunk: re.Match[str]) -> int:
+    """Count and record a hunk's line spans from its ``@@ -a,b +c,d @@`` header. Returns ``a``, its first old line.
+
+    A missing length is 1. A pure deletion (``+c,0``) has no new lines, but the code around line ``c`` changed, so
+    ``(c, c)`` is recorded, unless the deletion is at the top of the file (``c`` is 0).
+    """
+    old_start, old_len, new_start, new_len = (int(n) if n is not None else 1 for n in hunk.groups())
+    cur.added_lines += new_len
+    cur.removed_lines += old_len
+    if old_len:
+        cur.old_ranges.append((old_start, old_start + old_len - 1))
+    if new_len:
+        cur.ranges.append((new_start, new_start + new_len - 1))
+    elif new_start > 0:
+        cur.ranges.append((new_start, new_start))
+    return old_start
+
+
+def _read_header(cur: FileDiff, line: str) -> None:
+    """A file header line: the file's status or one of its paths. Other lines say nothing about the file."""
+    if line.startswith("new file mode"):
+        cur.status = "added"
+    elif line.startswith("deleted file mode"):
+        cur.status = "deleted"
+    elif line.startswith("rename from "):
+        cur.old_path, cur.status = line[len("rename from "):], "renamed"
+    elif line.startswith("rename to "):
+        cur.path = line[len("rename to "):]
+    elif line.startswith("--- "):
+        cur.old_path = _strip_prefix(line[4:])
+    elif line.startswith("+++ "):
+        cur.path = _strip_prefix(line[4:])
+
+
+def _drop_missing_side(f: FileDiff) -> None:
+    """An added file has no old path and a deleted file no new path, whatever its header lines said."""
+    if f.status == "added":
+        f.old_path = ""
+    elif f.status == "deleted":
+        f.path = ""
+
+
 def read_diff(repo: str, spec: str | None) -> list[FileDiff]:
+    """The diff ``spec`` names in ``repo`` (see :func:`git_diff_args`), parsed."""
     return parse_unified_diff(run_git_diff(repo, spec))
 
 
 def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    """The inclusive spans ``a`` and ``b`` share a line."""
     return a[0] <= b[1] and b[0] <= a[1]
 
 
@@ -177,35 +207,59 @@ def map_hunks_to_symbols(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, 
     by_file: dict[str, list[dict[str, Any]]] = {}
     for sym in symbols_in_files(adapter, sorted({d.path for d in live})):
         by_file.setdefault(sym["file_path"], []).append(sym)
-
     out: list[dict[str, Any]] = []
     for d in live:
-        syms = by_file.get(d.path, [])
-        if d.status == "added":
-            for s in syms:
-                out.append({**s, "change": "added", "lines_changed": (s["end_line"] or s["start_line"]) - s["start_line"] + 1})
-            continue
-        hits: dict[str, dict[str, Any]] = {}
-        covered = {ln for lo, hi in d.ranges for ln in range(lo, hi + 1)} if d.ranges else set()
-        for rng in d.ranges:
-            over = [s for s in syms if s["start_line"] is not None and _overlaps(rng, (s["start_line"], s["end_line"] or s["start_line"]))]
-            # Innermost: drop a symbol that contains another symbol overlapping the same range.
-            inner = [
-                s for s in over
-                if not any(o is not s and s["start_line"] <= o["start_line"] and (o["end_line"] or 0) <= (s["end_line"] or 0)
-                           and (o["start_line"], o["end_line"]) != (s["start_line"], s["end_line"]) for o in over)
-            ]
-            for s in inner:
-                lo, hi = max(rng[0], s["start_line"]), min(rng[1], s["end_line"] or s["start_line"])
-                entry = hits.get(s["id"])
-                if entry is None:
-                    # New: every line of it is changed and its name is on no removed line.
-                    span = range(s["start_line"], (s["end_line"] or s["start_line"]) + 1)
-                    new = s["name"] not in d.removed_idents and all(ln in covered for ln in span)
-                    entry = hits[s["id"]] = {**s, "change": "added" if new else "modified", "lines_changed": 0}
-                entry["lines_changed"] += max(0, hi - lo + 1)
-        out.extend(sorted(hits.values(), key=lambda s: s["start_line"]))
+        symbols = by_file.get(d.path, [])
+        out.extend(_all_added(symbols) if d.status == "added" else _touched(d, symbols))
     return out
+
+
+def _last_line(sym: dict[str, Any]) -> int:
+    """A symbol's last line; one with no recorded end is taken to be one line long."""
+    return sym["end_line"] or sym["start_line"]
+
+
+def _all_added(symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A new file: each of its symbols is added, and every line of it changed."""
+    return [{**s, "change": "added", "lines_changed": _last_line(s) - s["start_line"] + 1} for s in symbols]
+
+
+def _touched(d: FileDiff, symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The innermost symbols a modified file's changed ranges overlap, in line order, with their changed lines."""
+    covered = {ln for lo, hi in d.ranges for ln in range(lo, hi + 1)}
+    spans = [(s, (s["start_line"], _last_line(s))) for s in symbols if s["start_line"] is not None]  # once, not per range
+    hits: dict[str, dict[str, Any]] = {}
+    for rng in d.ranges:
+        over = [s for s, span in spans if _overlaps(rng, span)]
+        for s in _innermost(over):
+            lines = max(0, min(rng[1], _last_line(s)) - max(rng[0], s["start_line"]) + 1)
+            entry = hits.get(s["id"])
+            if entry is None:
+                entry = hits[s["id"]] = {**s, "change": _change(s, d, covered), "lines_changed": 0}
+            entry["lines_changed"] += lines
+    return sorted(hits.values(), key=lambda s: s["start_line"])
+
+
+def _innermost(over: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop each symbol that contains another one in ``over``: a changed method is listed, not also its class.
+
+    Two symbols with the same span both stay. A missing end line counts as 0 here.
+    """
+    return [
+        s for s in over
+        if not any(o is not s and s["start_line"] <= o["start_line"] and (o["end_line"] or 0) <= (s["end_line"] or 0)
+                   and (o["start_line"], o["end_line"]) != (s["start_line"], s["end_line"]) for o in over)
+    ]
+
+
+def _change(sym: dict[str, Any], d: FileDiff, covered: set[int]) -> str:
+    """``added`` when every line of the symbol changed and its name is on no removed line, else ``modified``.
+
+    A rewritten function keeps its name on a removed line (its old ``def``), so it stays ``modified``.
+    """
+    span = range(sym["start_line"], _last_line(sym) + 1)
+    new = sym["name"] not in d.removed_idents and all(ln in covered for ln in span)
+    return "added" if new else "modified"
 
 
 def line_in_diff(diffs: list[FileDiff], file_path: str, line: int | None) -> bool:
@@ -228,12 +282,7 @@ def removed_definitions(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, A
     defined on a removed line, not re-added by the diff and defined nowhere in the graph, is removed; a file whose
     code still reads that name (the parser's ``name_reads``) probably breaks. A rename shows as removed + added.
     """
-    cands: dict[str, dict[str, Any]] = {}
-    for d in diffs:
-        for name, old_line in d.removed_defs:
-            if name in d.added_defs or (name.startswith("__") and name.endswith("__")):
-                continue
-            cands.setdefault(name, {"name": name, "file_path": d.old_path or d.path, "old_line": old_line})
+    cands = _removed_names(diffs)
     if not cands:
         return []
     names = sorted(cands)
@@ -251,10 +300,21 @@ def removed_definitions(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, A
     return sorted(gone, key=lambda g: (-len(g["referenced_by"]), g["file_path"], g["old_line"]))
 
 
+def _removed_names(diffs: list[FileDiff]) -> dict[str, dict[str, Any]]:
+    """Each name defined on a removed line and not defined again by the same file's added lines, where it first was.
+
+    Dunder names (``__init__``) are left out: Python calls them itself, so no file names them.
+    """
+    cands: dict[str, dict[str, Any]] = {}
+    for d in diffs:
+        for name, old_line in d.removed_defs:
+            if name not in d.added_defs and not (name.startswith("__") and name.endswith("__")):
+                cands.setdefault(name, {"name": name, "file_path": d.old_path or d.path, "old_line": old_line})
+    return cands
+
+
 def name_references(adapter: Any, names: list[str]) -> dict[str, list[dict[str, Any]]]:
     """Files whose code reads each name, with the lines (from File-node ``name_reads`` metadata)."""
-    import json
-
     out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
     for name in names:
         rows = adapter.query(
