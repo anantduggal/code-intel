@@ -119,6 +119,17 @@ def test_a_module_the_changed_file_imports_is_reached_through_its_file_and_the_i
     assert t["b_ref_hops"] is None  # nor do the index's reference edges: the file is reached through containment
 
 
+def test_each_reach_carries_the_size_of_the_neighbourhood_it_was_found_in(case):
+    row = xf.run_case(case[0], case[1] / "cache")
+    near, by_target = row["within"], _by_target(row)
+    assert row["starts"] == 1 and set(near) == {"all", "ref", *xf.HOP_TYPES}
+    assert near["caller"] == [1, 2, 2]  # total <- price <- test_price, and nothing calls the test
+    assert all(a >= r for a, r in zip(near["all"], near["ref"], strict=True))
+    price = by_target[("shop/pricing.py", "price")]
+    assert (price["b_within"], price["b_ref_within"]) == (near["all"][0], near["ref"][0])
+    assert by_target[("shop/report.py", "unrelated")]["b_within"] is None
+
+
 def test_an_unrelated_function_is_unreachable_and_unnamed(case):
     t = _by_target(xf.run_case(case[0], case[1] / "cache"))[("shop/report.py", "unrelated")]
     assert t["b_hops"] is None and set(t["b_by_type"].values()) == {None}
@@ -132,10 +143,13 @@ def test_counts_only_rows_carry_no_names_and_the_summary_counts_the_non_test_tar
     xf.main([str(cases), str(out), "--cache", str(tmp_path / "cache"), "--counts-only", "--summary", str(summary)])
     text = out.read_text()
     assert "shop/" not in text and "price" not in text and '"detail"' not in text
+    assert '"within"' in text and '"b_within"' in text  # neighbourhood sizes are counts: they stay
     s = json.loads(summary.read_text())
     assert (s["cases_ok"], s["primary"]["n"], s["test_targets"]["n"]) == (1, 5, 1)
     assert s["primary"]["b_hops"]["1"] == 3 and s["primary"]["b_hops"]["none"] == 1
     assert s["primary"]["a_file_named"] == 1
+    assert s["primary"]["b_by_type_hops"]["caller"]["1"] == 1 and s["primary"]["b_by_type_hops"]["co_change"]["1"] == 1
+    assert s["within_cases"] == 1 and s["within_median"]["caller"] == [1, 2, 2]
 
 
 def test_a_failing_case_is_reported_not_raised(tmp_path):
