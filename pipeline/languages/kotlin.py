@@ -27,7 +27,7 @@ out instead of calling every function dead.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -85,6 +85,13 @@ def _first(node, types) -> Any:
     return next((c for c in node.children if c.type in types), None)
 
 
+def _descendants(node) -> Iterator[Any]:
+    """Every node under ``node``, in source order."""
+    for child in node.children:
+        yield child
+        yield from _descendants(child)
+
+
 def _simple_type(node, source: bytes) -> str:
     """The class a type names, without package, type arguments or ``?``: ``a.b.Cart<T>?`` -> ``Cart``."""
     while node.type in ("nullable_type", "non_nullable_type", "parenthesized_type") and node.named_children:
@@ -114,9 +121,25 @@ def _modifiers(decl, source: bytes) -> tuple[list[str], list[str]]:
     return words, [text(c, source) for c in mods.named_children if c.type == "annotation"]
 
 
+def _name(node, source: bytes) -> str:
+    """An identifier as the compiler names it, without the backticks that quote a name like ``-DeprecatedUtf8``."""
+    return text(node, source).strip("`")
+
+
+def _delegated_body(decl) -> Any:
+    """The body of ``class C : I by d { .. }``, which tree-sitter-kotlin 1.1.0 reads as a call of ``d`` with a trailing
+    lambda: that lambda. Kotlin reads the braces as the class body."""
+    specifiers = _first(decl, ("delegation_specifiers",))
+    last = specifiers.named_children[-1] if specifiers is not None and specifiers.named_children else None
+    delegation = _first(last, ("explicit_delegation",)) if last is not None else None
+    call = _first(delegation, ("call_expression",)) if delegation is not None else None
+    lam = _first(call, ("annotated_lambda",)) if call is not None else None
+    return _first(lam, ("lambda_literal",)) if lam is not None else None
+
+
 def _type_name(decl, source: bytes) -> str:
     name = decl.child_by_field_name("name")
-    return text(name, source) if name is not None else "Companion"
+    return _name(name, source) if name is not None else "Companion"
 
 
 def _parameters(decl) -> Any:
@@ -176,7 +199,7 @@ class _Walker:
         primary = _first(decl, ("primary_constructor",))
         if primary is not None:
             self.defs.append(_Def(NodeKind.METHOD, "constructor", primary, name, name_node or decl, inner))
-        body = _first(decl, _BODIES)
+        body = _first(decl, _BODIES) or _delegated_body(decl)
         if body is not None:
             self.walk(body, inner)
 
@@ -186,7 +209,7 @@ class _Walker:
             return
         kind, flavour = (NodeKind.METHOD, "method") if owners else (NodeKind.FUNCTION, "function")
         receiver = _receiver(decl, name_node, self.source)
-        self.defs.append(_Def(kind, flavour, decl, text(name_node, self.source), name_node, owners, receiver))
+        self.defs.append(_Def(kind, flavour, decl, _name(name_node, self.source), name_node, owners, receiver))
 
     def _constructor(self, decl, owners: list) -> None:
         if owners:
@@ -196,12 +219,21 @@ class _Walker:
         if _is_constant(decl, owners, self.source):
             name_node = _first(_first(decl, ("variable_declaration",)), ("identifier",))
             if name_node is not None:
-                self.defs.append(_Def(NodeKind.CONSTANT, "constant", decl, text(name_node, self.source), name_node, owners))
+                self.defs.append(_Def(NodeKind.CONSTANT, "constant", decl, _name(name_node, self.source), name_node, owners))
+
+    def _annotated_expression(self, expr, owners: list) -> None:
+        """tree-sitter-kotlin 1.1.0 reads an annotation class with annotations before it (``@Retention(..)
+        annotation class Api``: nearly every annotation class) as an annotated expression over the bare words, with
+        no syntax error. The words ``annotation class Name`` still declare it."""
+        words = [n for n in _descendants(expr) if n.type == "identifier"]
+        for keyword, cls, name in zip(words, words[1:], words[2:]):
+            if text(keyword, self.source) == "annotation" and text(cls, self.source) == "class":
+                self.defs.append(_Def(NodeKind.INTERFACE, "annotation_type", name, _name(name, self.source), name, owners))
 
     def _enum_entry(self, decl, owners: list) -> None:
         name_node = _first(decl, ("identifier",))
         if name_node is not None and owners:
-            self.defs.append(_Def(NodeKind.CONSTANT, "enum_constant", decl, text(name_node, self.source), name_node, owners))
+            self.defs.append(_Def(NodeKind.CONSTANT, "enum_constant", decl, _name(name_node, self.source), name_node, owners))
 
     _VISIT: ClassVar[dict[str, Callable[[_Walker, Any, list], None]]] = {
         "class_declaration": _type,
@@ -211,6 +243,7 @@ class _Walker:
         "secondary_constructor": _constructor,
         "property_declaration": _property,
         "enum_entry": _enum_entry,
+        "annotated_expression": _annotated_expression,
     }
 
 
