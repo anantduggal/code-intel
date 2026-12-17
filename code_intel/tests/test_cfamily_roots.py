@@ -46,7 +46,7 @@ FILES = {
             signal(SIGINT, on_signal);
             REGISTER(alloc);
             real_print();
-            return helper() + lib_open() + util_twice(1) + ae_start();
+            return helper() + lib_open() + util_twice(1) + ae_start() + fp_start();
         }
     """,
     "app/util.h": """
@@ -59,6 +59,7 @@ FILES = {
         MYLIB_FUNC int internal_entry(void);
         int util_twice(int v);
         int ae_start(void);
+        int fp_start(void);
         struct point { int x; };
         extern int counter;
         #endif
@@ -89,6 +90,9 @@ FILES = {
         #endif
         int ae_start(void) { return api_create(); }
     """,
+    "app/fp.h": "#ifdef USE_INTERNAL_FP\nstatic inline void fp_init(void) {}\n#else\nextern void fp_init(void);\n#endif\n",
+    "app/fp.c": "void fp_init(void) {}\n",
+    "app/fp_user.c": '#include "fp.h"\nint fp_start(void) { fp_init(); return 0; }\n',
     "app/ae_epoll.c": "static int api_create(void) { return 12; }\n",
     "app/ae_select.c": "static int api_create(void) { return 13; }\n",
     "lib/Makefile": "install:\n\t$(INSTALL) pub.h $(PREFIX)/include\n",
@@ -189,6 +193,11 @@ def test_each_if_twin_a_call_may_reach_is_alive_and_code_a_default_build_skips_i
         ("app/ae_epoll.c:api_create", "app/ae_select.c:api_create"), "alive"
     )
     assert status(nodes, "app/main.c:windows_only") == {"app/main.c:windows_only": None}
+
+
+def test_when_the_only_definition_a_file_sees_is_skipped_by_default_the_linker_supplies_another_files(nodes) -> None:
+    """fp.h's inline `fp_init` is under `USE_INTERNAL_FP`, which nothing defines: fp_user.c's call links fp.c's."""
+    assert status(nodes, "app/fp.c:fp_init", "app/fp.h:fp_init") == {"app/fp.c:fp_init": "alive", "app/fp.h:fp_init": None}
 
 
 def test_a_constructor_and_a_function_defined_under_an_alias_macro_are_alive(nodes) -> None:
