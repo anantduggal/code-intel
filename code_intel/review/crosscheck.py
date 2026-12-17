@@ -6,8 +6,9 @@ each with the code its cited facts point at (the caller's call, the callee's def
 and at the head around its place, plus the diff. The question: a real defect, introduced or exposed by this change,
 worth fixing before merge? yes or no, with one proof line quoting the code.
 - yes: kept, with the proof line added to its reason.
-- no: moved to NOTES with the checker's reason (never dropped from sight).
-- no verdict for it: kept, marked UNVERIFIED, and counted (never a silent no).
+- no: moved to NOTES with the checker's reason (never dropped from sight). A no must quote code the checker was
+  shown; missing context is not a refutation, so a no without such a quote counts as unsure.
+- unsure, or no verdict for it: kept, marked UNVERIFIED, and counted (never a silent no).
 A check that cannot run at all keeps every issue, marked unverified, and the answer says so first.
 
 :func:`recheck` is the same stage for ANY reviewer's findings (``review --verify``): each finding that grounding kept
@@ -31,15 +32,18 @@ if TYPE_CHECKING:
     from code_intel.review.model import Report
 
 RADIUS = 12  # lines of code on each side of a candidate's place, at the base and at the head
+QUOTE_MIN = 8  # characters: a shorter "quote" would be found in almost any code
 MAX_DIFF = 30_000
 
 QUESTION = """You are checking another reviewer's candidate issues on a code change, before they are posted. For each \
 candidate decide: is it a REAL defect, introduced or exposed by this change, worth fixing before merge? Style, naming, \
 "consider" remarks, missing tests and problems the change did not touch are not. Answer yes only when the code below \
-shows it; quote the line that does. A citation marked "not a code-intel fact" supports nothing.
+shows it, and no only when the code below shows the claim is wrong or harmless; either way, quote the line that shows \
+it. When the claim rests on code that is not shown here, so the code below cannot settle it, answer unsure. A \
+citation marked "not a code-intel fact" supports nothing.
 
 Answer with one JSON object and nothing else:
-{{"verdicts": [{{"id": <candidate id>, "real": "yes|no", "proof": "<one line of the code above that shows it, or why not>"}}]}}
+{{"verdicts": [{{"id": <candidate id>, "real": "yes|no|unsure", "proof": "<one line of the code above that shows it>"}}]}}
 
 ## The change
 ```diff
@@ -79,13 +83,21 @@ def verdicts_for(
     repo: Path, report: Report, issues: list[Issue], complete: Callable[[str, str], str], model: str, diff: str
 ) -> tuple[list[tuple[str, str] | None], str]:
     """The checker's ``(real, proof)`` for each issue, in order (None: no verdict for it), from one batched call, and
-    the error when the call failed (then every verdict is None)."""
-    blocks = "\n\n".join(_candidate(n, i, repo, report) for n, i in enumerate(issues, 1))
+    the error when the call failed (then every verdict is None). A no counts only with its proof quoted from the code
+    that candidate was shown; a no without one is unsure: missing context is not a refutation."""
+    blocks = [_candidate(n, i, repo, report) for n, i in enumerate(issues, 1)]
     try:
-        got = _verdicts(complete(QUESTION.format(diff=diff[:MAX_DIFF], candidates=blocks), model))
+        got = _verdicts(complete(QUESTION.format(diff=diff[:MAX_DIFF], candidates="\n\n".join(blocks)), model))
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, keep the candidates unverified
         return [None] * len(issues), f"{type(exc).__name__}: {exc}"[:300]
-    return [got.get(n) for n in range(1, len(issues) + 1)], ""
+    out = [got.get(n) for n in range(1, len(issues) + 1)]
+    return [("unsure", v[1]) if v and v[0] == "no" and not _shown(v[1], b, diff) else v for v, b in zip(out, blocks, strict=True)], ""
+
+
+def _shown(proof: str, block: str, diff: str) -> bool:
+    """*proof* quotes code the checker was shown (its candidate's block, or the diff), spacing aside."""
+    quote = " ".join(proof.strip().strip("`'\"").split())
+    return len(quote) >= QUOTE_MIN and any(quote in " ".join(text.split()) for text in (block, diff))
 
 
 #: Words in a finding's family / reviewer / model / arm field that say which model family wrote it.

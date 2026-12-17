@@ -161,7 +161,8 @@ def checkers(monkeypatch):
         def complete(prompt, _model):
             seen[who].append(prompt)
             n = prompt.count("### candidate ")
-            return json.dumps({"verdicts": [{"id": k, "real": verdict, "proof": f"{who} says {verdict}"} for k in range(1, n + 1)]})
+            proof = "sum(price(i) for i in items if i)" if verdict == "no" else f"{who} says {verdict}"  # a no quotes shown code
+            return json.dumps({"verdicts": [{"id": k, "real": verdict, "proof": proof} for k in range(1, n + 1)]})
 
         return complete
 
@@ -193,7 +194,8 @@ def test_each_finding_is_checked_by_the_family_that_did_not_write_it_and_a_no_dr
     out = _verify(shop, tmp_path, [BY_CLAUDE, BY_CODEX, NO_FAMILY])
     assert [f["title"] for f in out["kept"]] == [BY_CODEX["title"]] and out["kept"][0]["check"]["by"] == "claude-opus-5-5"
     dropped = {f["title"]: f["verify"]["reason"] for f in out["dropped"]}
-    assert dropped == {"by claude": "rejected by gpt-6.3-astra: codex says no", "no family": "rejected by gpt-6.3-astra: codex says no"}
+    why = "rejected by gpt-6.3-astra: sum(price(i) for i in items if i)"
+    assert dropped == {"by claude": why, "no family": why}
     assert out["counts"] == {"findings": 3, "grounded": 3, "rejected": 2, "unverified": 0, "kept": 1, "dropped": 2}
     (codex,), (claude,) = checkers["codex"], checkers["claude"]  # one batched call per checking model
     assert "by claude" in codex and "no family" in codex and "by codex" not in codex

@@ -67,9 +67,9 @@ def model(monkeypatch):
     def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
         state["checks"].append(prompt)
         n = prompt.count("### candidate ")
-        return json.dumps({"verdicts": [{"id": k, "real": state["real"](k), "proof": "shown"} for k in range(1, n + 1)]})
+        return json.dumps({"verdicts": [{"id": k, "real": state["real"](k), "proof": state["proof"](k)} for k in range(1, n + 1)]})
 
-    state |= {"checks": [], "real": lambda _k: "yes"}
+    state |= {"checks": [], "real": lambda _k: "yes", "proof": lambda _k: "shown"}
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
     monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
     return state
@@ -208,13 +208,23 @@ def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_cont
 def test_the_other_family_keeps_what_it_confirms_and_rejects_the_rest(shop, model):
     model["issues"] = [CALLER, ON_CHANGE]
     model["real"] = lambda k: "yes" if k == 1 else "no"
+    model["proof"] = lambda k: "return total(items) + 1" if k == 1 else "return None"  # lines each was shown
     data = json.loads(run(shop, "--format", "json")[1])
     assert [i["path"] for i in data["issues"]] == ["shop/api.py"]
     assert (data["checked_by"], data["rejected"], data["unverified"], data["unchecked"]) == ("checker-x", 1, 0, "")
-    assert data["issues"][0]["why"].endswith("; confirmed by checker-x: shown")
-    assert "rejected by checker-x (shown): The empty-cart branch returns None, not 0. (shop/cart.py:3)" in data["notes"]
+    assert data["issues"][0]["why"].endswith("; confirmed by checker-x: return total(items) + 1")
+    assert "rejected by checker-x (return None): The empty-cart branch returns None, not 0. (shop/cart.py:3)" in data["notes"]
     asked = model["checks"][0]
     assert "### candidate 1: shop/api.py:5" in asked and "base:" in asked and "head:" in asked and "return None" in asked
+
+
+@pytest.mark.parametrize("real, proof", [("no", "the services file is not shown"), ("unsure", "return None")])
+def test_a_no_without_code_it_was_shown_or_an_unsure_keeps_the_issue_unverified(shop, model, real, proof):
+    model["issues"] = [ON_CHANGE]
+    model["real"], model["proof"] = (lambda _k: real), (lambda _k: proof)
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert [i["path"] for i in data["issues"]] == ["shop/cart.py"]  # missing context is not a refutation
+    assert (data["rejected"], data["unverified"]) == (0, 1) and "UNVERIFIED" in data["issues"][0]["why"]
 
 
 def test_a_check_that_cannot_run_keeps_the_issues_and_says_they_are_unverified(shop, model, monkeypatch):
