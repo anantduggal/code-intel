@@ -4,12 +4,17 @@ Hermetic git: tests that shell out to git must not depend on the developer's
 global or system git config (signing, hooks, includes, an unreadable
 ``~/.gitconfig``). Every test runs with an empty global config, no system
 config and a fixed neutral identity.
+
+An untouched environment: a test that changes the Python environment the tests
+run in (a sync, an install, a rebuild) fails by name.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
+import sysconfig
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -24,6 +29,62 @@ HERMETIC_GIT_ENV = {
     "GIT_COMMITTER_EMAIL": "test@example.com",
     "GIT_TERMINAL_PROMPT": "0",
 }
+
+
+def _environment_state() -> tuple[bytes, frozenset[str], frozenset[str]] | None:
+    """The running virtual environment as files: its interpreter record, its top level and the distributions it
+    holds. None outside a virtual environment. A rebuilt or re-synced environment reads differently."""
+    if sys.prefix == sys.base_prefix:
+        return None
+    prefix = Path(sys.prefix)
+
+    def listing(path: Path, suffix: str = "") -> frozenset[str]:
+        try:
+            return frozenset(name for name in os.listdir(path) if name.endswith(suffix))
+        except OSError:  # gone: the environment was rebuilt for another Python
+            return frozenset()
+
+    try:
+        cfg = (prefix / "pyvenv.cfg").read_bytes()
+    except OSError:
+        cfg = b""
+    return cfg, listing(prefix), listing(Path(sysconfig.get_paths()["purelib"]), ".dist-info")
+
+
+_ENVIRONMENT = {"start": _environment_state(), "reported": False}
+
+
+@pytest.fixture(autouse=True)
+def _environment_untouched(request: pytest.FixtureRequest) -> Iterator[None]:
+    """A test must leave the environment pytest runs in as it found it.
+
+    On CI, three tests started a harness that ran ``uv sync --python 3.12`` in the repository root: under the 3.11
+    and 3.13 jobs that rebuilt ``.venv`` mid-run, every module not yet imported (pyarrow, httpcore, ...) vanished,
+    and 482 tests failed or errored far from the cause, while the 3.12 jobs stayed green. This fails the test that
+    changed the environment, by name, once (later tests on that worker fail on their own imports)."""
+    yield
+    message = _changed_environment(request.node.nodeid)
+    if message:
+        pytest.fail(message, pytrace=False)
+
+
+def _changed_environment(nodeid: str) -> str | None:
+    """The failure for *nodeid* when the environment no longer reads as it did when the session started; once.
+
+    It says what changed. With several workers (pytest -n), the test that changed it fails on its own worker; the
+    others each fail the test they were running at that moment, so the earliest report names the cause."""
+    start = _ENVIRONMENT["start"]
+    now = _environment_state()
+    if start is None or now is None or _ENVIRONMENT["reported"] or now == start:
+        return None
+    _ENVIRONMENT["reported"] = True
+    what = (["its interpreter record (pyvenv.cfg)"] if now[0] != start[0] else []) + [
+        f"{label} {sorted(names)[:5]}" for label, names in (
+            ("added at its top level", now[1] - start[1]), ("removed from its top level", start[1] - now[1]),
+            ("packages added", now[2] - start[2]), ("packages removed", start[2] - now[2])) if names]
+    return (f"{nodeid} ran while the Python environment the tests run in changed ({sys.prefix}: "
+            f"{'; '.join(what)}). A test must not sync, install into, write into or rebuild it. With pytest -n, a "
+            "test on another worker may have done it: the earliest such report names the cause.")
 
 
 @pytest.fixture(autouse=True, scope="session")
