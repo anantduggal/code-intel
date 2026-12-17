@@ -170,6 +170,52 @@ def test_module_page_content(shop, tmp_path):
     assert "- `charge` (`payments/gateway.py:5`)" in payments  # no test reaches it
 
 
+# An example folder as click ships them: a README, and code with no docstring.
+README_EXAMPLE = {
+    "examples/demo/demo.py": "def main():\n    return 1\n",
+    "examples/demo/README": "$ demo_\n\n  demo is a small example that shows how a\n  command reads its options.\n\n"
+    "Usage:\n\n  $ demo --help\n",
+}
+
+
+def test_a_folder_without_a_docstring_takes_its_purpose_from_its_readme(tmp_path):
+    root = tmp_path / "shop-repo"
+    graph = build_python_graph(root, {**SHOP, **README_EXAMPLE})
+    _commit(root)
+    result = generate_docs(graph, root, tmp_path / "docs")
+    page = (tmp_path / "docs/modules/examples/demo.md").read_text()
+    assert "> demo is a small example that shows how a command reads its options." in page
+    assert "— README, `examples/demo/README`" in page
+    fact = next(f for p in result.pages if p.module == "examples/demo" for f in p.facts if f["t"] == "doc")
+    facts = _facts_module()
+    assert facts.check_doc(fact, facts.Checkout(root)) == (True, "")
+
+
+def test_a_docstring_comes_before_the_readme(tmp_path):
+    root = tmp_path / "shop-repo"
+    graph = build_python_graph(root, {**SHOP, "shop/README.md": "# Shop\n\nThis README describes the shop in other words.\n"})
+    _commit(root)
+    generate_docs(graph, root, tmp_path / "docs")
+    page = (tmp_path / "docs/modules/shop.md").read_text()
+    assert "> Shop: carts, orders and checkout." in page
+    assert "in other words" not in page
+
+
+@pytest.mark.parametrize(
+    ("text", "paragraph"),
+    [
+        ("# Shop\n\n[![build](b.svg)](ci)\n\nA tool that turns carts into orders.\n", "A tool that turns carts into orders."),
+        ("Shop\n====\n\n.. note:: read me\n\nIts second   line\nwraps here, and is prose.\n", "Its second line wraps here, and is prose."),
+        ("```\nshop --help\n```\n\n    an indented code block, long enough\n\nUsage:\n", ""),
+    ],
+    ids=["after-a-heading-and-a-badge", "after-an-rst-title-and-a-directive", "no-prose"],
+)
+def test_a_readme_is_quoted_from_its_first_prose_paragraph(text, paragraph):
+    from code_intel.synthesis.module_docs import _readme_paragraph
+
+    assert _readme_paragraph(text) == paragraph
+
+
 def test_test_reach_follows_calls_classes_and_overrides(shop, tmp_path):
     from code_intel.synthesis.module_docs import _Index, _Sources
 

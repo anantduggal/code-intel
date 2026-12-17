@@ -4,7 +4,7 @@ Every page lists its facts in ``docs.json``. This script grades them:
 
   sym      a symbol cited at ``path:line``: the checkout has that file, and a definition of that name
            (``def`` / ``class`` / assignment / TS or Go declaration) starts within the symbol's first lines
-  doc      a quoted module docstring: ``ast`` reads the same text from the file
+  doc      a quoted purpose: ``ast`` reads the same docstring from the file, or a README's text holds the paragraph
   count    files per module: ``git ls-files`` lists the same number of source files directly in that folder, counting
            the extensions a build of the checkout walks (TS/JS only in a ``--frontend`` repository, so not here)
   history  a commit in a module's history: it changed a file now directly in that folder, the reason quoted from

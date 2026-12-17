@@ -64,6 +64,12 @@ logger = logging.getLogger(__name__)
 HISTORY_ROWS = 5  # latest non-mechanical changes listed per module page
 #: Files whose docstring is the package's own, in the order they are looked for.
 _PACKAGE_DOC_FILES = ("__init__.py", "doc.go", "index.ts", "index.js")
+# Examples and tool folders often explain themselves in a README and carry no docstring, so a folder's README is the
+# last place its purpose is read from. Its first prose paragraph is quoted as written, so the grader finds it there.
+_README_FILES = ("README.md", "README.rst", "README.txt", "README")
+# The start of a line that opens no prose: a heading or its underline, a shell line, a badge or an image, a directive,
+# a code fence, HTML, a table row or a list item.
+_NOT_PROSE = re.compile(r"(#|=+$|-+$|~+$|\$ |\[!\[|!\[|\.\. |```|~~~|<|\||[-*+] |\d+\. )")
 
 
 @dataclass(frozen=True)
@@ -640,7 +646,39 @@ def _module_purpose(mod: Module, sources: _Sources, idx: _Index | None = None) -
             doc = sources.module_doc(f.file_path)
             if doc:
                 return doc, f.file_path
+    return _readme_purpose(mod, sources)
+
+
+def _readme_purpose(mod: Module, sources: _Sources) -> tuple[str, str]:
+    """(the first prose paragraph of the folder's README, its path), or ("", "") when it has none."""
+    for name in _README_FILES:
+        rel = posixpath.join(mod.path, name) if mod.path else name
+        paragraph = _readme_paragraph(sources.text(rel))
+        if paragraph:
+            return paragraph, rel
     return "", ""
+
+
+def _readme_paragraph(text: str) -> str:
+    """The first prose paragraph of a README, its words on one line, or "" when it has none."""
+    for block in re.split(r"\n\s*\n", text):
+        lines = block.strip("\n").splitlines()
+        if not lines or all(line.startswith(("    ", "\t")) for line in lines):  # an indented code block
+            continue
+        words = " ".join(block.split())
+        if len(words) >= 20 and not any(_NOT_PROSE.match(line.strip()) for line in lines[:2]):
+            return words
+    return ""
+
+
+def _purpose_source(origin: str, mod: Module) -> str:
+    """How a page names the file its purpose was read from."""
+    name = posixpath.basename(origin)
+    if name in _README_FILES:
+        return "README"
+    if name in _PACKAGE_DOC_FILES or len(mod.files) == 1:
+        return "module docstring"
+    return "docstring of the most-used file"
 
 
 @dataclass
@@ -813,9 +851,7 @@ def _header(p: _ModulePage) -> None:
     if not purpose:
         w.add("_No package docstring. The file summaries below come from each file's own docstring._", "")
         return
-    from_package = posixpath.basename(origin) in _PACKAGE_DOC_FILES or len(p.mod.files) == 1
-    where = "module docstring" if from_package else "docstring of the most-used file"
-    w.add(f"> {_one_line(purpose, 400)}", ">", f"> — {where}, `{origin}`", "")
+    w.add(f"> {_one_line(purpose, 400)}", ">", f"> — {_purpose_source(origin, p.mod)}, `{origin}`", "")
     w.facts.append({"t": "doc", "path": origin, "text": _one_line(purpose, 400)})
 
 

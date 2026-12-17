@@ -16,7 +16,7 @@ A module is a folder of source files. Each page has:
 
 | Section | From |
 |---|---|
-| Purpose | the package docstring (`__init__.py`, `doc.go`, a leading `/** */` in `index.ts`), else the docstring of the module's most-used file, quoted with its source |
+| Purpose | the package docstring (`__init__.py`, `doc.go`, a leading `/** */` in `index.ts`), else the docstring of the module's most-used file, else the first prose paragraph of the folder's README, quoted with its source |
 | At a glance | file, line and symbol counts; calls in and out; test reach; dead and suspected counts |
 | Files | each file's line count, symbol count and docstring summary |
 | Entry points | HTTP routes (`ROUTES_TO`) and symbols kept alive by a framework decorator (CLI commands, tasks, handlers) |
@@ -118,7 +118,7 @@ independent of the graph:
 | Fact | Oracle |
 |---|---|
 | a symbol at `path:line` | the checkout: the file exists and a definition of that name starts there |
-| a quoted docstring | Python's `ast` reads the same text from the file |
+| a quoted docstring or README paragraph | Python's `ast` reads the same docstring from the file; a README's paragraph is in its text |
 | a module's file count | `git ls-files`, counting the languages a build of the checkout parses (TypeScript and JavaScript only in a `--frontend` repository) |
 | a commit in a module's history | git: the commit changed a file now in that folder, its message holds the quoted reason, and (for "Introduced in") no earlier commit changed the folder's files |
 | a call-map edge | the graph holds it, and Jedi resolves the call site to the same callee (`--jedi`) |
