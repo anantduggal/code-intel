@@ -42,6 +42,7 @@ _HOST: dict[str, int | None] = {
     "_WIN32": None,
     "_WIN64": None,
     "_MSC_VER": None,
+    "NDEBUG": None,  # assertions on: it is a build option (`-DNDEBUG`), and a default build passes none
 }
 _TOKEN = re.compile(r"\s*(?:(defined)\b|([A-Za-z_]\w*)|(0[xX][0-9a-fA-F]+|\d+)[uUlL]*|(&&|\|\||[=!<>]=|[!<>()]))")
 _COMPARE: dict[str, Callable[[int, int], bool]] = {
