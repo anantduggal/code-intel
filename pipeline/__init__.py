@@ -12,4 +12,6 @@
 # that declares its ``__iter__``, or of a union whose members' elements agree, has that type; ``for a, b in it``
 # unpacks the declared element of ``it`` (2026-12-17). 6: base classes and annotations resolve as call tracing
 # resolves names (pipeline.type_names): ``click.Group`` is the class, not an ExternalModule ``click`` (2026-12-17).
-GRAPH_FORMAT = 6
+# 7: ``from m import n`` binds only what m binds: m's own import of n is followed, never a same-named definition
+# elsewhere, and a name m doesn't bind is recorded on the importing File as an unbound import (2026-12-17).
+GRAPH_FORMAT = 7
