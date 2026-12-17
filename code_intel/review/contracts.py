@@ -1,0 +1,327 @@
+"""Inbound contracts: what a function a change starts to rely on promises and requires.
+
+A change that newly calls a function, or calls it on a line it rewrote, inherits that function's contract. The
+function may return None as well as a value, raise, need an event loop or a framework context or the caller's
+session, be deprecated, or write files, commit a transaction or call the network. Its own weak spots become the
+change's too: a FIXME, an exception it swallows, a return type its annotation does not promise. None of that is in
+the diff, and a bug that lives in the callee surfaces where the change calls it.
+
+For each changed function, :func:`new_callees` lists the repository functions it calls in the HEAD graph that it did
+not call before, or calls on a line the change added. :func:`contract_of` reads each callee's own body at HEAD with
+Python's ``ast``. Nested functions and classes are skipped: a ``return`` there is not the callee's. Only facts read
+from the callee's own code are reported. Nothing is inferred from names alone, except a parameter named ``session``,
+``db``, ``conn``, ``connection`` or ``cursor``, which is reported as the caller-provided session it is.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import textwrap
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+from code_intel.constants import EdgeType
+from code_intel.models import Node
+from code_intel.review.checks import Context, qual_of
+
+_SESSION_PARAMS = frozenset({"session", "db", "conn", "connection", "cursor"})
+_DEPRECATION = frozenset({"DeprecationWarning", "PendingDeprecationWarning", "FutureWarning"})
+_FLASK_CONTEXT = frozenset({"request", "current_app", "g", "session"})
+_WEAK_COMMENT = re.compile(r"#\s*(TODO|FIXME|XXX|HACK|BUG)\b[:\s]*(.*)", re.IGNORECASE)
+_PRECONDITION = re.compile(r"[^.]*\b(must be called|caller must|callers must|must hold|requires? (?:a|an|the)\b)[^.]*\.", re.IGNORECASE)
+# (dotted call prefix, side effect): what a call does to the world outside the function
+_EFFECTS = (
+    ("requests.", "calls the network"),
+    ("httpx.", "calls the network"),
+    ("urllib.request.urlopen", "calls the network"),
+    ("subprocess.", "runs a process"),
+    ("os.remove", "changes the filesystem"),
+    ("os.unlink", "changes the filesystem"),
+    ("os.rename", "changes the filesystem"),
+    ("os.makedirs", "changes the filesystem"),
+    ("shutil.", "changes the filesystem"),
+    ("sys.exit", "exits the process"),
+)
+_TX_METHODS = {"commit": "commits a transaction", "rollback": "rolls back a transaction", "flush": "flushes a session"}
+
+
+@dataclass(frozen=True)
+class Contract:
+    """What one callee promises and requires, each fact with the line of the callee's code it comes from."""
+
+    callee: str  # graph id
+    returns_none: str = ""  # "returns None at L (and a value elsewhere)" / "annotated Optional"
+    raises: tuple[str, ...] = ()  # exception names it raises itself
+    needs: tuple[str, ...] = ()  # what a caller must provide or be inside
+    deprecated: str = ""
+    effects: tuple[str, ...] = ()
+    weak: tuple[str, ...] = ()  # pre-existing weak spots the change now exercises
+
+    def facts(self) -> list[str]:
+        """The contract as short phrases, strongest first; empty when the callee promises nothing notable."""
+        out = [self.returns_none] if self.returns_none else []
+        out += [f"raises {', '.join(self.raises)}"] if self.raises else []
+        out += [f"needs {n}" for n in self.needs]
+        out += [f"deprecated ({self.deprecated})"] if self.deprecated else []
+        out += [f"side effect: {e}" for e in self.effects]
+        out += [f"known weak: {w}" for w in self.weak]
+        return out
+
+
+@dataclass
+class _Body:
+    """The statements and expressions of one function's own body (no nested function or class)."""
+
+    returns: list[ast.Return] = field(default_factory=list)
+    raises: list[ast.Raise] = field(default_factory=list)
+    calls: list[ast.Call] = field(default_factory=list)
+    names: set[str] = field(default_factory=set)
+    handlers: list[ast.ExceptHandler] = field(default_factory=list)
+    globals_: list[str] = field(default_factory=list)
+
+
+def _own_body(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> _Body:
+    body = _Body()
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            continue
+        _collect(body, node)
+        stack.extend(ast.iter_child_nodes(node))
+    return body
+
+
+def _collect(body: _Body, node: ast.AST) -> None:
+    if isinstance(node, ast.Return):
+        body.returns.append(node)
+    elif isinstance(node, ast.Raise):
+        body.raises.append(node)
+    elif isinstance(node, ast.Call):
+        body.calls.append(node)
+    elif isinstance(node, ast.Name):
+        body.names.add(node.id)
+    elif isinstance(node, ast.ExceptHandler):
+        body.handlers.append(node)
+    elif isinstance(node, ast.Global):
+        body.globals_.extend(node.names)
+
+
+def dotted(node: ast.AST) -> str:
+    """``a.b.c`` for a name or attribute chain, else ""."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        head = dotted(node.value)
+        return f"{head}.{node.attr}" if head else ""
+    return ""
+
+
+def parse_function(lines: list[str], node: Node) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, int] | None:
+    """The function a graph node spans, parsed, with the line offset of its first line; None if it does not parse."""
+    start, end = (node.start_line or 1), (node.end_line or node.start_line or 1)
+    while start > 1 and lines[start - 2].lstrip().startswith("@"):  # decorators sit above the def line
+        start -= 1
+    try:
+        tree = ast.parse(textwrap.dedent("\n".join(lines[start - 1 : end])))
+    except (SyntaxError, ValueError):
+        return None
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)), None)
+    return (fn, start - 1) if fn is not None else None
+
+
+def contract_of(lines: list[str], node: Node) -> Contract:
+    """The contract of the function *node* spans in *lines* (the file's text at HEAD)."""
+    parsed = parse_function(lines, node)
+    if parsed is None:
+        return Contract(node.id)
+    fn, off = parsed
+    body = _own_body(fn)
+    return Contract(
+        node.id,
+        returns_none=_returns_none(fn, body, off),
+        raises=_raises(body),
+        needs=_needs(fn, body, lines),
+        deprecated=_deprecated(fn, body, off),
+        effects=_effects(body, off),
+        weak=_weak(fn, body, lines, node, off),
+    )
+
+
+def _is_none_return(r: ast.Return) -> bool:
+    return r.value is None or (isinstance(r.value, ast.Constant) and r.value.value is None)
+
+
+def _returns_none(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, off: int) -> str:
+    """A function that returns a value on some paths and None on others; or one annotated as Optional."""
+    none, valued = _split_returns(body)
+    if none and valued:
+        return f"returns None at line {none[0].lineno + off} (and a value elsewhere)"
+    note = ast.unparse(fn.returns) if fn.returns is not None else ""
+    return f"annotated `-> {note}`" if valued and _admits_none(note) else ""
+
+
+def _split_returns(body: _Body) -> tuple[list[ast.Return], list[ast.Return]]:
+    """(returns of None, returns of a value)."""
+    none = [r for r in body.returns if _is_none_return(r)]
+    return none, [r for r in body.returns if r not in none]
+
+
+def _admits_none(annotation: str) -> bool:
+    return "Optional" in annotation or "None" in annotation
+
+
+def _raises(body: _Body) -> tuple[str, ...]:
+    names = []
+    for r in body.raises:
+        exc = r.exc.func if isinstance(r.exc, ast.Call) else r.exc
+        name = dotted(exc) if exc is not None else ""
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def _needs(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, lines: list[str]) -> tuple[str, ...]:
+    out = ["to be awaited in a running event loop (async def)"] if isinstance(fn, ast.AsyncFunctionDef) else []
+    params = [a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
+    out += [f"the caller's DB session or connection (`{p}`)" for p in params if p in _SESSION_PARAMS][:1]
+    flask = _FLASK_CONTEXT & body.names if any("from flask import" in ln for ln in lines[:80]) else set()
+    out += [f"a Flask app or request context (uses {', '.join(sorted(flask))})"] if flask else []
+    doc = ast.get_docstring(fn) or ""
+    m = _PRECONDITION.search(doc.replace("\n", " "))
+    out += [f'"{m.group(0).strip()[:110]}" (docstring)'] if m else []
+    return tuple(out)
+
+
+def _deprecated(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, off: int) -> str:
+    """How the callee says it is deprecated: a ``@deprecated`` decorator, a deprecation warning, its docstring."""
+    return _deprecated_decorator(fn, off) or _deprecation_warning(body, off) or _deprecated_docstring(fn)
+
+
+def _deprecated_decorator(fn: ast.FunctionDef | ast.AsyncFunctionDef, off: int) -> str:
+    for dec in fn.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if dotted(target).rsplit(".", 1)[-1] == "deprecated":
+            return f"@deprecated at line {dec.lineno + off}"
+    return ""
+
+
+def _deprecation_warning(body: _Body, off: int) -> str:
+    for call in body.calls:
+        if dotted(call.func) not in ("warnings.warn", "warn"):
+            continue
+        category = next((dotted(a) for a in (*call.args, *(k.value for k in call.keywords)) if dotted(a) in _DEPRECATION), "")
+        if category:
+            return f"warns {category} at line {call.lineno + off}"
+    return ""
+
+
+def _deprecated_docstring(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    doc = ast.get_docstring(fn) or ""
+    return "its docstring says deprecated" if ".. deprecated::" in doc or doc.lower().startswith("deprecated") else ""
+
+
+def _effects(body: _Body, off: int) -> tuple[str, ...]:
+    out: dict[str, int] = {}
+    for call in body.calls:
+        effect = _effect_of(call)
+        if effect and effect not in out:
+            out[effect] = call.lineno + off
+    for name in body.globals_:
+        out.setdefault(f"rebinds the global `{name}`", 0)
+    return tuple(f"{e} (line {ln})" if ln else e for e, ln in out.items())
+
+
+def _effect_of(call: ast.Call) -> str:
+    name = dotted(call.func)
+    for prefix, effect in _EFFECTS:
+        if name.startswith(prefix):
+            return effect
+    method = name.rsplit(".", 1)[-1]
+    if method in _TX_METHODS and "." in name and call.args == [] and call.keywords == []:
+        return _TX_METHODS[method]
+    if name == "open" and _opens_for_writing(call):
+        return "writes files"
+    return ""
+
+
+def _opens_for_writing(call: ast.Call) -> bool:
+    mode = call.args[1] if len(call.args) > 1 else next((k.value for k in call.keywords if k.arg == "mode"), None)
+    return isinstance(mode, ast.Constant) and isinstance(mode.value, str) and bool(set(mode.value) & set("wax+"))
+
+
+def _weak(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, lines: list[str], node: Node, off: int) -> tuple[str, ...]:
+    """Weak spots already in the callee: a FIXME-style comment, an exception it swallows, a None its annotation
+    does not admit."""
+    out = _weak_comments(lines, node)
+    out += [f"swallows exceptions at line {h.lineno + off}" for h in body.handlers if _swallows(h)]
+    out += _annotation_lie(fn, body, off)
+    return tuple(out[:4])
+
+
+def _weak_comments(lines: list[str], node: Node) -> list[str]:
+    out = []
+    for ln in range(node.start_line or 1, min(node.end_line or 0, len(lines)) + 1):
+        m = _WEAK_COMMENT.search(lines[ln - 1])
+        if m:
+            out.append(f"{m.group(1).upper()} at line {ln}: {m.group(2).strip()[:80]}")
+    return out
+
+
+def _annotation_lie(fn: ast.FunctionDef | ast.AsyncFunctionDef, body: _Body, off: int) -> list[str]:
+    """A return annotation that does not admit None, on a function that returns None."""
+    note = ast.unparse(fn.returns) if fn.returns is not None else ""
+    if not note or any(w in note for w in ("None", "Optional", "Any", "object")):
+        return []
+    bare = [r for r in body.returns if _is_none_return(r)]
+    return [f"annotated `-> {note}` but returns None at line {bare[0].lineno + off}"] if bare else []
+
+
+def _swallows(h: ast.ExceptHandler) -> bool:
+    """``except:`` / ``except Exception:`` / ``except BaseException:`` whose body only passes or continues."""
+    broad = h.type is None or dotted(h.type) in ("Exception", "BaseException")
+    return broad and all(
+        isinstance(s, ast.Pass | ast.Continue) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in h.body
+    )
+
+
+def new_callees(ctx: Context, sid: str) -> Iterator[tuple[Node, int | None]]:
+    """(callee, call line at HEAD) for each repository function *sid* calls in HEAD that it did not call in BASE,
+    or calls on a line the change added; each callee once, first call first."""
+    before = {e.target_id for e in _calls(ctx.bix, sid)}
+    path = ctx.hix.file_of(sid)
+    seen: set[str] = set()
+    for e in sorted(_calls(ctx.hix, sid), key=_call_line):
+        callee = ctx.hix.symbols.get(e.target_id)
+        if callee is not None and callee.id not in seen and _relied_on(ctx, callee, e.target_id not in before, path, _call_line(e)):
+            seen.add(callee.id)
+            yield callee, _call_line(e)
+
+
+def _calls(ix, sid: str) -> list:
+    """The CALLS edges out of *sid* to other symbols."""
+    return [e for e in ix.outgoing.get(sid, []) if e.type == EdgeType.CALLS and e.target_id != sid]
+
+
+def _call_line(e) -> int:
+    return (e.metadata or {}).get("call_line") or 0
+
+
+def _relied_on(ctx: Context, callee: Node, new: bool, path: str, line: int | None) -> bool:
+    """A Python function of the repository that the change newly calls, or calls on a line it added."""
+    return callee.file_path.endswith(".py") and (new or ctx.in_diff(path, line))
+
+
+def contract_lines(ctx: Context, sid: str, limit: int = 6) -> list[str]:
+    """The pack's lines for one changed symbol: each newly relied-on callee with a notable contract."""
+    out = []
+    path = ctx.hix.file_of(sid)
+    for callee, line in new_callees(ctx, sid):
+        facts = contract_of(ctx.head.lines(callee.file_path), callee).facts()
+        if facts:
+            where = f"{callee.file_path}:{callee.start_line}"
+            out.append(f"  - `{qual_of(callee.id)}` ({where}), called at {path}:{line}: " + "; ".join(facts))
+        if len(out) >= limit:
+            break
+    return (["callees it newly relies on (their contracts):", *out]) if out else []
