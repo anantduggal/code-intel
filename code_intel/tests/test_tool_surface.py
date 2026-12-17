@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult
 
-from code_intel.mcp.surface import CORE_TOOLS, enabled_tools
+from code_intel.advanced import ADVANCED_TOOLS
+from code_intel.mcp.surface import CORE_TOOLS, OPTIONAL_TOOLS, compact_schema, enabled_tools
 from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
 
 #: Bytes of tools/list + instructions the default surface may use: about 360 tokens at the ~4.7 bytes/token
@@ -71,6 +72,42 @@ def test_extras_are_opt_in(db, monkeypatch):
 def test_unknown_tool_names_are_ignored():
     assert enabled_tools({"CODE_INTEL_TOOLS": "search,no_such_tool"}) == {"search"}
     assert enabled_tools({}) == set(CORE_TOOLS)
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [
+        ("core", set(CORE_TOOLS)),
+        ("all", set(CORE_TOOLS + OPTIONAL_TOOLS)),
+        ("advanced", set(ADVANCED_TOOLS)),
+        ("advanced,search", set(ADVANCED_TOOLS) | {"search"}),
+        (" core , dead_code ,, coupling ", set(CORE_TOOLS) | {"dead_code", "coupling"}),
+        ("dead_code", {"dead_code"}),  # named tools alone: core is not added
+    ],
+)
+def test_groups_and_names_add_up(setting, expected):
+    assert enabled_tools({"CODE_INTEL_TOOLS": setting}) == expected
+
+
+@pytest.mark.parametrize("setting", ["", "  ", " , ,, "])
+def test_an_empty_setting_means_core(setting):
+    assert enabled_tools({"CODE_INTEL_TOOLS": setting}) == set(CORE_TOOLS)
+
+
+def test_an_unknown_name_is_logged_with_the_names_known(caplog):
+    with caplog.at_level("WARNING", logger="code_intel.mcp.surface"):
+        assert enabled_tools({"CODE_INTEL_TOOLS": "Core,nope"}) == frozenset()  # names are case-sensitive
+    messages = sorted(r.getMessage() for r in caplog.records)
+    assert len(messages) == 2
+    assert all(", ".join(CORE_TOOLS + OPTIONAL_TOOLS) in m for m in messages)
+    assert "unknown tool 'Core' ignored" in messages[0] and "unknown tool 'nope' ignored" in messages[1]
+
+
+def test_no_mapping_reads_the_process_environment(monkeypatch):
+    monkeypatch.setenv("CODE_INTEL_TOOLS", "dead_code")
+    assert enabled_tools() == {"dead_code"}
+    monkeypatch.delenv("CODE_INTEL_TOOLS")
+    assert enabled_tools() == set(CORE_TOOLS)
 
 
 def test_default_surface_fits_its_budget(db, monkeypatch):
@@ -141,8 +178,6 @@ def test_search_rows_carry_file_and_line(db, monkeypatch):
 
 
 def test_compact_schema_keeps_meaning():
-    from code_intel.mcp.surface import compact_schema
-
     schema = {
         "title": "searchArguments", "type": "object", "required": ["query"],
         "properties": {
@@ -160,6 +195,64 @@ def test_compact_schema_keeps_meaning():
             "kinds": {"items": {"type": "string"}, "type": "array"}, "top_k": {"default": 10, "type": "integer"},
         },
     }
+
+
+def test_compact_schema_keeps_key_order():
+    """The listing is sent as JSON, so the order of keys is part of what clients see."""
+    schema = {
+        "description": "d",
+        "title": "T",
+        "anyOf": [{"type": "null"}, {"title": "I", "type": "integer"}],
+        "default": None,
+        "examples": [1],
+    }
+    assert json.dumps(compact_schema(schema)) == '{"description": "d", "examples": [1], "type": "integer"}'
+
+
+def test_compact_schema_drops_only_a_null_default():
+    optional = {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": 3}
+    assert list(compact_schema(optional).items()) == [("default", 3), ("type", "integer")]
+
+
+@pytest.mark.parametrize(
+    "any_of",
+    [
+        [{"type": "integer"}, {"type": "string"}],  # no null branch
+        [{"type": "integer"}, {"type": "string"}, {"type": "null"}],  # more than one other branch
+        [{"type": "null"}],  # a null branch alone
+    ],
+)
+def test_compact_schema_keeps_any_other_any_of(any_of):
+    assert compact_schema({"anyOf": any_of, "default": None}) == {"anyOf": any_of, "default": None}
+
+
+def test_compact_schema_keeps_names_in_name_maps_and_compacts_everywhere_else():
+    schema = {
+        "$defs": {"title": {"title": "X", "type": "string"}},
+        "definitions": {"title": {"title": "Item", "type": "object"}},
+        "items": [{"title": "t", "type": "string"}, "plain"],
+        "properties": [{"title": "not a name map"}],  # a list is not a map of names
+        "x": {"title": {"title": "nested"}},  # outside a name map, a "title" key goes
+    }
+    assert compact_schema(schema) == {
+        "$defs": {"title": {"type": "string"}},
+        "definitions": {"title": {"type": "object"}},
+        "items": [{"type": "string"}, "plain"],
+        "properties": [{}],
+        "x": {},
+    }
+
+
+@pytest.mark.parametrize("value", [None, 0, 3, "", "title", False, True, []])
+def test_compact_schema_returns_what_is_not_a_schema_as_is(value):
+    assert compact_schema(value) == value and type(compact_schema(value)) is type(value)
+
+
+def test_compact_schema_leaves_its_input_alone():
+    schema = {"title": "A", "properties": {"q": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}}}
+    before = json.dumps(schema)
+    compact_schema(schema)
+    assert json.dumps(schema) == before
 
 
 def test_compacted_tools_still_take_null_and_omitted_optionals(db, monkeypatch):
