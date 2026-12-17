@@ -62,6 +62,7 @@ def answer(results: list, repo: Path, size: int = ANSWER) -> list[str]:
 
 
 def version() -> str:
+    """The arm and the commit of the code that answers, as the harness records it."""
     return f"{NAME} (arm R, no LLM), code-intel {code_commit() or 'unknown commit'}"
 
 
@@ -76,6 +77,7 @@ def _reexec_under_test() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Answer the harness's prompt, or print ``--version``: the pipeline contract's two calls."""
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["--version"]:
         print(version())

@@ -273,14 +273,19 @@ class SearchEngine:
         if meta_weight > 0:
             lists.add("meta", [d for d, _ in self.meta.search(query, top_k=depth, allow=meta_mask)], meta_weight)
         if self.body is not None:
-            lists.add("body", [d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
-            if long_query and self.key_terms:
-                lists.add("key_terms", self._key_term_list(query, depth, body_mask), self.key_terms_weight)
+            self._body_lists(query, depth, long_query, body_mask, lists)
         if self.literal is None or not looks_like_literal(query):
             return []
         literal_hits = self.literal.search(query, top_k=depth, allow=allowed)
         lists.add("literal", literal_hits, LITERAL_WEIGHT)
         return literal_hits
+
+    def _body_lists(self, query: str, depth: int, long_query: bool, body_mask: np.ndarray | None, lists: _RankedLists) -> None:
+        """Add the body index's ranking of the query and, for an issue-length query, of its key terms."""
+        assert self.body is not None
+        lists.add("body", [d for d, _ in self.body.search(query, top_k=depth, allow=body_mask)])
+        if long_query and self.key_terms:
+            lists.add("key_terms", self._key_term_list(query, depth, body_mask), self.key_terms_weight)
 
     def _key_term_list(self, query: str, depth: int, body_mask: np.ndarray | None) -> list[str]:
         """The body index ranked on the query's ``key_terms`` rarest indexed terms (ties: first mention)."""

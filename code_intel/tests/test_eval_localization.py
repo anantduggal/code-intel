@@ -185,7 +185,7 @@ def test_gold_from_a_patch_takes_existing_innermost_definitions():
     assert gold.files == ["pkg/m.py"]
 
 
-def test_a_run_on_the_shop_fixture(tmp_path):
+def test_a_run_scores_each_task_on_its_sets_gold_or_else_its_patch_and_compares_with_a_baseline(tmp_path):
     run = _load("run")
     sources = tmp_path / "sources"
     root, index_dir, _ = build_shop_repo(sources / "abc123")

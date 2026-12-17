@@ -33,7 +33,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -49,7 +49,22 @@ PRIMARY = ("func@5", "file@5")
 ALPHA = 0.05
 
 
-def load_tasks(path: Path, ids: set[str] | None = None) -> list[dict[str, Any]]:
+class Task(TypedDict):
+    """One task: a row of the set, in LocAgent's columns. The multi-language sets add ``language`` and
+    ``gold_files``; ``patch`` is the fallback gold of a set with neither."""
+
+    instance_id: str
+    repo: str
+    base_commit: str
+    problem_statement: str
+    edit_functions: NotRequired[list[str] | None]
+    gold_files: NotRequired[list[str] | None]
+    patch: NotRequired[str | None]
+    language: NotRequired[str]
+
+
+def load_tasks(path: Path, ids: set[str] | None = None) -> list[Task]:
+    """The tasks of a parquet or JSONL set, those in ``ids`` when given, in instance-id order."""
     if path.suffix == ".parquet":
         import pyarrow.parquet as pq
 
@@ -144,9 +159,9 @@ def definitions_from(index_dir: Path) -> metrics.Definitions:
     return lambda path: by_file.get(path, [])
 
 
-def parse_sets(pairs: list[str]) -> dict[str, Any]:
+def parse_sets(pairs: list[str]) -> dict[str, object]:
     """``FIELD=VALUE`` pairs -> {field: value}, the value read as JSON when it parses (``20``, ``true``) else a string."""
-    out: dict[str, Any] = {}
+    out: dict[str, object] = {}
     for pair in pairs:
         name, _, value = pair.partition("=")
         try:
@@ -158,6 +173,9 @@ def parse_sets(pairs: list[str]) -> dict[str, Any]:
 
 @dataclass
 class TaskResult:
+    """One task's outcome: where its gold came from, the gold, each gold item's rank per level (None: not in the
+    first ``TOP_K``), the task's metrics, its top 20 ids and the search's seconds."""
+
     gold_source: str
     gold: metrics.Gold
     ranks: dict[str, list[int | None]]
@@ -166,13 +184,13 @@ class TaskResult:
     seconds: float
 
 
-def constructors_as_class(task: dict[str, Any]) -> bool:
+def constructors_as_class(task: Task) -> bool:
     """LocAgent's sets write a constructor's gold as its class (``Form``). The multi-language sets, whose rows carry a
     ``language``, write it as the method it is (``Form.__init__``, their rule A11R-2), so a class is not its constructor."""
     return "language" not in task
 
 
-def task_gold(task: dict[str, Any], index_dir: Path) -> tuple[metrics.Gold, str]:
+def task_gold(task: Task, index_dir: Path) -> tuple[metrics.Gold, str]:
     """The set's own gold when it has one, else the gold derived from the task's patch.
 
     The set's gold is ``edit_functions`` (LocAgent's sets, the multi-language ones) plus, at file level, the files of
@@ -197,7 +215,9 @@ def rank(engine: Any, text: str, mode: str) -> tuple[list[str], float]:
     return ids, time.perf_counter() - start
 
 
-def run_tasks(args: argparse.Namespace, tasks: list[dict[str, Any]], sets: dict[str, Any]) -> dict[str, TaskResult]:
+def run_tasks(args: argparse.Namespace, tasks: list[Task], sets: dict[str, object]) -> dict[str, TaskResult]:
+    """Check out and build each task's base commit (or read its prebuilt graph), set ``sets`` on its engine, rank the
+    issue and score it. A checkout or build that fails is a miss at every level, never left out."""
     from search.engine import load_search_engine
 
     results: dict[str, TaskResult] = {}
@@ -265,6 +285,8 @@ def compare(results: dict[str, dict[str, Any]], baseline: dict[str, dict[str, An
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """The command line, checked: one source of code (``--repos``, or ``--graphs`` with ``--sources``), and every
+    ``--set`` names a field of the search engine."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tasks", type=Path, required=True)
     ap.add_argument("--ids", type=Path, help="file of instance ids to keep, one per line")
@@ -298,6 +320,7 @@ def code_commit() -> str | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Score the set, print the summary (and the comparison with ``--baseline``), write ``--out``; exit status 0."""
     args = parse_args(argv)
     ids = set(args.ids.read_text().split()) if args.ids else None
     sets = parse_sets(args.sets)
