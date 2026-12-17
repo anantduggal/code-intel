@@ -38,10 +38,22 @@ def _parse_node_id(node_id: str) -> tuple[str, str, str]:
     return node_id, node_id, ""
 
 
+#: Nodes that group code rather than define it. They have no file of their own, and their ids hold a key, not their name.
+_GROUP_KINDS = frozenset({"Community", "Process"})
+
+
+def _ref_and_kind(result: SearchResult) -> tuple[str, str]:
+    """How a result is named in the answer: ``name [file:line]`` and its kind, or a group's own name and kind."""
+    file_path, name, kind = _parse_node_id(result.node_id)
+    kind = result.kind or kind
+    if kind in _GROUP_KINDS:
+        return result.name or name, kind
+    return format_symbol_ref(name, file_path, result.start_line), kind
+
+
 def _format_single_result(result: SearchResult) -> str:
     """Format a single search result as a markdown bullet."""
-    file_path, name, kind = _parse_node_id(result.node_id)
-    ref = format_symbol_ref(name, file_path, result.start_line)
+    ref, kind = _ref_and_kind(result)
     kind_label = f" ({kind})" if kind else ""
     snippet = result.text_snippet[:_SNIPPET_MAX].replace("\n", " ").strip()
     lines = [f"- **{ref}**{kind_label}{_match_tag(result)} (score: {result.score:.3f}){_matched(result)}"]
@@ -52,9 +64,8 @@ def _format_single_result(result: SearchResult) -> str:
 
 def _format_compact_result(result: SearchResult, rank: int, show_rank_detail: bool = False) -> str:
     """Format a single search result as a compact one-liner (no snippet)."""
-    file_path, name, kind = _parse_node_id(result.node_id)
+    ref, kind = _ref_and_kind(result)
     kind_label = f" ({kind})" if kind else ""
-    ref = format_symbol_ref(name, file_path, result.start_line)
     line = f"{rank}. {ref}{kind_label}{_match_tag(result)} -- score: {result.score:.3f}{_matched(result)}"
     if show_rank_detail:
         line += f" {_format_rank_detail(result)}"
