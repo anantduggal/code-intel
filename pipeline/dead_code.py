@@ -29,6 +29,7 @@ from pathlib import Path
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.unused_imports import mark_dead_imports
@@ -1562,16 +1563,20 @@ def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     )
 
 
-def _public_api_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], library_dirs: list[str]) -> dict[str, str]:
+def _public_api_roots(
+    graph: KnowledgeGraph, symbol_by_id: dict[str, Node], library_dirs: list[str], repo_path: Path
+) -> dict[str, str]:
     """A library's public API: public names in public modules of its packages (no ``_`` component), and the public
-    names a public package's ``__init__`` imports."""
+    names a public package's ``__init__`` imports. A module the repository's own launchers run is a program, not API
+    (pipeline/launchers.py)."""
     package_dirs = {
         str(Path(n.file_path).parent) for n in graph.iter_nodes()
         if n.kind == NodeKind.FILE and n.file_path.endswith("__init__.py")
     }
+    launched = launched_modules(repo_path, {node.file_path for node in symbol_by_id.values()})
     roots: dict[str, str] = {}
     for nid, node in symbol_by_id.items():
-        module = _api_module(node, library_dirs, package_dirs)
+        module = _api_module(node, library_dirs, package_dirs, launched)
         qual = nid.rsplit(":", 2)[1]  # "Cls.method" for methods; Node.name is the bare name
         if module is not None and not any(p.startswith("_") for p in qual.split(".")):
             roots[nid] = f"alive_public_api: public API of a library, in {module}"
@@ -1593,11 +1598,11 @@ def _reexport_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], public
     return roots
 
 
-def _api_module(node: Node, library_dirs: list[str], package_dirs: set[str]) -> str | None:
-    """The dotted public module *node* is defined in, or None: a test, outside every library's packages, or in a
-    private module or package."""
+def _api_module(node: Node, library_dirs: list[str], package_dirs: set[str], launched: set[str]) -> str | None:
+    """The dotted public module *node* is defined in, or None: a test, outside every library's packages, in a
+    private module or package, or in a module a launcher runs."""
     path = Path(node.file_path)
-    if node.is_test or str(path.parent) not in package_dirs or path.suffix != ".py":
+    if node.is_test or str(path.parent) not in package_dirs or path.suffix != ".py" or node.file_path in launched:
         return None
     parts = _project_parts(path.parts, library_dirs, package_dirs)
     if not parts or parts[0] in _NON_PACKAGE_DIRS or _is_private_module(parts[:-1], path.stem):
@@ -1881,7 +1886,7 @@ def detect_dead_code(
     for nid, reason in _export_roots(graph, symbol_by_id).items():
         alive_reasons.setdefault(nid, reason)
     if library_dirs := _library_dirs(graph, repo_path):
-        for nid, reason in _public_api_roots(graph, symbol_by_id, library_dirs).items():
+        for nid, reason in _public_api_roots(graph, symbol_by_id, library_dirs, repo_path).items():
             alive_reasons.setdefault(nid, reason)
 
     # 3a''''. Roots a language plug-in knows and no Python rule can see (a Rust `fn main`, trait impl items, a crate's
