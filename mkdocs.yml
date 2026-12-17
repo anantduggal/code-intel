@@ -9,6 +9,8 @@ strict: true
 validation:
   nav:
     omitted_files: warn
+  # A link to a section that was renamed or removed lands at the top of the page without a word; strict makes it fail.
+  anchors: warn
 
 # Builds the design-decision index and nav from the records, so adding a record is one new file.
 hooks:
