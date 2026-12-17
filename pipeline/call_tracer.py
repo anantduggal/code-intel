@@ -1499,10 +1499,12 @@ def _collect_local_bindings(func_node: Any) -> tuple[frozenset[str], frozenset[s
 
 
 def _collect_local_aliases(body: Any) -> dict[str, Any]:
-    """Find ``name = <identifier>.<attr>`` (or ``self.<attr>.<attr>``) bindings in a function body.
+    """Find ``name = <identifier>.<attr>`` (or ``self.<attr>.<attr>``) and ``name = <identifier>`` bindings in a
+    function body: a call ``name(...)`` is then the call the bound expression names.
 
     Only unambiguous aliases are kept: a name assigned exactly once in the body
-    (not counting nested functions/classes), to a plain attribute (not a call).
+    (not counting nested functions/classes), to a plain attribute or name (not a call). An alias of a
+    parameter or another local value becomes a bare call of that local, which resolution never matches by name.
     """
     candidates: dict[str, Any] = {}
     assigned: dict[str, int] = {}
@@ -1517,7 +1519,9 @@ def _collect_local_aliases(body: Any) -> dict[str, Any]:
                 if left is not None and left.type == "identifier":
                     name = left.text.decode("utf-8", errors="replace")
                     assigned[name] = assigned.get(name, 0) + 1
-                    if child.type == "assignment" and right is not None and right.type == "attribute":
+                    if child.type == "assignment" and right is not None and right.type == "identifier":
+                        candidates[name] = right  # ``_len = cell_len``, ``show = fmt``
+                    elif child.type == "assignment" and right is not None and right.type == "attribute":
                         obj = right.child_by_field_name("object")
                         if obj is not None and (obj.type == "identifier" or (
                             obj.type == "attribute"
