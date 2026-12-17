@@ -7,6 +7,8 @@ non-test functions that do the same kind of job. A sibling is
 - a function registered the same way (the same decorator);
 - a function that calls the same rarely-called functions of the repository (CALLS edges);
 - a function with the same leading name word and mostly the same parameter names.
+- a function whose code reads most like this one's (embedding neighbours, :mod:`code_intel.review.neighbours`; only
+  with the optional local embedding model).
 
 It then reads the PRACTICES of each sibling from its body (what it catches and raises, how it logs, which context
 managers it enters, whether it validates its input early, where it reads configuration, whether it is async, which
@@ -26,6 +28,7 @@ from dataclasses import dataclass
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
+from code_intel.review import neighbours
 from code_intel.review.checks import Context, Index, class_bases, class_id_of, is_test_path, qual_of
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import Snapshot
@@ -395,6 +398,8 @@ def find_siblings(ctx: Context, n: Node, changed: set[str], profiles: dict[str, 
     for m in candidates:
         for score, why in pair_reasons(me, _profile(cache, ix, m, ctx.hub_min), qual):
             add(m, score, why)
+    for m, cos in neighbours.nearest(ctx.head, n, candidates):
+        add(m, 2.0, f"code close to it (embedding cosine {cos:.2f})")
     return sorted(found.values(), key=lambda s: (-s.score, s.node.id))[:MAX_SIBLINGS]
 
 
