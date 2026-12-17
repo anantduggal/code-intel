@@ -11,6 +11,7 @@ headers. `code-intel languages` shows their maturity. Turn either off with `--no
 | L1 symbols | One File node per source file and header. Functions; C++ methods, constructors, destructors, operators and conversion operators, in the class body or out of line (`void DBImpl::Get()` is a method of `DBImpl`, with its DEFINES edge from the class); pure virtual methods (`abstract`); classes, structs, unions and enums (scoped enums marked); typedefs and `using` aliases; variables at file or namespace scope and `static` data members (`Constant`, marked `variable`, `const`, `static`); macros (`NAME!`, function-like ones as `Function` with their parameters); test cases a macro defines (`TEST(Suite, Name) { }` → `Suite.Name`, marked `macro_made`). Each has line spans, the comment above it as its docstring, `access` for class members, `template` for templates, `cfg` for the `#if` branches around it, and `is_test`. |
 | L2 imports | Each `#include` with a literal path, in every `#if` branch, as an IMPORTS edge from the including file: to the repository file it lands on, or to one ExternalModule per header from outside the repository (`<external>:stdio.h`). The edge keeps the path as written, its line, and `angle` for `<...>`. |
 | L3 calls | Each call in a function body, as a CALLS edge to the function, method or macro it reaches, at the line of the call (`call_line`). A macro invocation is a call of the macro, and the functions its body calls are calls of the invoking function too, marked `via_macro`. C++ adds methods through a receiver's declared type, constructors (`T x(..)`, `new T(..)`, `: Base(..)`), and overloads. |
+| L4 heritage (C++) | EXTENDS from each class to the classes it derives from (looked up from its scopes and through aliases), and IMPLEMENTS from each method to the base-class method it overrides: the same name in the nearest base that has it, virtual there or above (`virtual`, `= 0`) or declared `override`/`final`. A non-virtual method of the same name only hides the base's and gets no edge. Destructors pair with destructors. |
 
 Names: C symbols are their plain names; a struct, union or enum tag's node id says which (`struct line`). C++
 symbols are qualified (`leveldb::DBImpl::Get`); an inline namespace adds no segment, and an anonymous one adds none
@@ -169,6 +170,17 @@ depend on the template's arguments. So calls the plug-in reads in template code 
 extra. Outside templates and members of class templates, precision is 0.909. Its misses are mostly overloads that
 differ only in template-typed parameters (fmt's `detail::write` has dozens), receivers typed by a template parameter,
 and annotation macros the index counts as calls (`GTEST_LOCK_EXCLUDED_(mu)` after a method's parameters).
+
+C++ heritage, graded against the inheritance scip-clang records (implementation relationships). The index relates a
+class to every ancestor, so the graph's direct EXTENDS edges are closed transitively first.
+
+| Repository | Class to base (EXTENDS): recall, precision | Override to overridden (IMPLEMENTS): recall, precision |
+|---|---|---|
+| leveldb 1.23 | 0.941 (32 / 34), 1.000 | 0.950 (191 / 201), 0.995 |
+| fmt 12.1.0 | 0.924 (159 / 172), 0.988 | 0.902 (83 / 92), 0.424; 1.000 outside class templates |
+
+fmt's extra overrides are all members of class templates (gmock's matcher implementations), which the index does not
+instantiate.
 
 What is left. In lua (87 pairs): calls of macros whose definition depends on a value the default build does not
 know (`l_mathop` per `LUA_FLOAT_TYPE`, `lisdigit` per `LUA_USE_CTYPE`), and functions passed by value as a macro's
