@@ -1,6 +1,6 @@
 # 0016. Nested defs are their own symbols
 
-**Status:** Accepted (`6b4299c`). Extends [0003](0003-resolution-tiers-and-confidence.md).
+**Status:** Accepted (`558835d`). Extends [0003](0003-resolution-tiers-and-confidence.md).
 
 ## Context
 
@@ -61,9 +61,13 @@ How common nested defs are, in non-test code, by a tree-sitter count:
 
 ## Evidence
 
+Measured on the branch before it merged; each commit named here is main's copy of the branch commit. Main at
+`c0c14dd` builds the same nodes and edges as the branch's final measured graphs on click, rich and
+code-intel (`python -m code_intel.graph_diff <measured graph> <main graph>`).
+
 - **Call-site recall against Jedi** (`python eval/jedi_recall.py --db <graph.db> --src <repo>`, non-test call sites).
-  A call whose caller or callee has no graph node counts as a miss (`4bf18c7`). Graphs before nested defs
-  (`941f982`) → after (`196a2b5`):
+  A call whose caller or callee has no graph node counts as a miss (`35c8be5`). Graphs before nested defs
+  (`3bf21a9`) → after (`118ed62`):
 
   | | Before | After | Callers nested in a def | Callers under a module-level block | Pairs with a node-less end |
   |---|---|---|---|---|---|
@@ -75,10 +79,10 @@ How common nested defs are, in non-test code, by a tree-sitter count:
   - rich: 0.786 → 0.834, with affected tests 0.806 → 0.838.
 - **Precision:** Jedi's precision of all CALLS edges is 1.000 on click, rich and code-intel (`python eval/jedi_calls.py
   edges`). `code-intel check` gives 0 violations on all three.
-- **The A/B cases on code-intel:** each side builds code-intel's own source, this branch at `2edfc19` and main at
-  `127db48`. Depth-3 impact on the four A/B targets reaches the nested caller in 5 of 5 (target, caller) pairs on
-  this branch and in 0 of 5 on main; the earlier mains `ec229bf`, `2cbdfbb`, `8d34098` and `ac7dd61` also gave 0 of 5. A sixth pair from the A/B's older source has no
-  call path in today's source, on either graph.
+- **The A/B cases on code-intel:** each side builds code-intel's own source. Depth-3 impact on the four A/B targets
+  reaches the nested caller in 5 of 5 (target, caller) pairs at `c0c14dd`, which has nested defs, and in 0 of 5 at
+  `127db48`, the main before them. The earlier mains `ec229bf`, `2cbdfbb`, `8d34098` and `ac7dd61` also gave 0 of 5.
+  A sixth pair from the A/B's older source has no call path in today's source, on either graph.
 - **Dead code** (`python eval/score_labels.py`): labelled confirmed-dead precision stays 1.0 on all three repos, and 0
   true dead symbols are lost. The three labelled call edges whose call sits in a nested def are kept, now coming from
   that def. code-intel gains one dead symbol, `register_synthesize_tool.synthesize_feature_tool`, a closure of an

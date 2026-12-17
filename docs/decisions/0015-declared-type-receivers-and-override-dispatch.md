@@ -1,6 +1,6 @@
 # 0015. Receivers typed from declared facts, and calls that dispatch to overrides
 
-**Status:** Accepted (`752e54e`, `941f982`). Extends [0003](0003-resolution-tiers-and-confidence.md).
+**Status:** Accepted (`59029d9`, `3bf21a9`). Extends [0003](0003-resolution-tiers-and-confidence.md).
 
 ## Context
 
@@ -38,9 +38,8 @@ constructed in the same function. Two blind spots followed.
 - **Interprocedural value flow** (a PyCG-style assignment-graph fixpoint). It reaches about 0.94 recall on the
   PyCG micro-benchmark, but it is a whole-program analysis. It belongs to a separate precise mode, not to a build
   that must stay linear and incremental.
-- **Jedi as a fallback resolver for what stays unresolved.** Measured by ci-repos-graphrag: +2 in-repo edges out of
-  58, and tracing slowed from 0.4 to 9.9 s on click and from 1.2 to 14.7 s on rich. Jedi stays the grader
-  (`eval/jedi_calls.py`), and a grader must not be part of what it grades.
+- **Jedi as a fallback resolver for what stays unresolved.** Jedi is the grader (`eval/jedi_calls.py`), and a grader
+  must not be part of what it grades.
 - **Pick one override per call site.** That would be wrong for every call site whose runtime type is the other
   subclass. Leaving overrides out was the status quo, and it hid real callers.
 - **Give dispatch edges the `receiver_method` tier.** Jedi cannot see dispatch, so those edges would have read as
@@ -48,8 +47,12 @@ constructed in the same function. Two blind spots followed.
 
 ## Evidence
 
+Measured on the branch before it merged; each commit named here is main's copy of the branch commit. Main at
+`c0c14dd` builds the same nodes and edges as the branch's final measured graphs on click, rich and
+code-intel (`python -m code_intel.graph_diff <measured graph> <main graph>`).
+
 - **Call-site recall against Jedi** (`python eval/jedi_recall.py --db <graph.db> --src <repo>`, lenient rule), base
-  `d5d1d2c` → declared types and dispatch (`941f982`):
+  `d5d1d2c` → declared types and dispatch (`3bf21a9`):
 
   | | Base | After |
   |---|---|---|
@@ -57,11 +60,11 @@ constructed in the same function. Two blind spots followed.
   | rich | 0.487 | 0.913 |
 
 - **Jedi precision of all CALLS edges** (`python eval/jedi_calls.py edges`): 1.000 on click, 0.999 on rich.
-- **Dispatch edges by verdict** (dispatch is graded as its own DISPATCH verdict, `2139354`):
+- **Dispatch edges by verdict** (dispatch is graded as its own DISPATCH verdict, `c605516`):
   - click: 67 edges; 53 DISPATCH, 0 DISAGREE, 14 unknown.
   - rich: 39 edges; 34 DISPATCH, 1 AGREE, 2 DISAGREE, 2 unknown. The two DISAGREE came from a subscripted generic
-    base, `PromptBase[bool]`, fixed in `dda2719`.
-  - At `196a2b5`, with nested defs: click 67 edges, 53 DISPATCH, 0 DISAGREE; rich 41 edges, 36 DISPATCH, 0 DISAGREE.
+    base, `PromptBase[bool]`, fixed in `f626c50`.
+  - At `118ed62`, with nested defs: click 67 edges, 53 DISPATCH, 0 DISAGREE; rich 41 edges, 36 DISPATCH, 0 DISAGREE.
 - **code-intel, against the pyright oracle** (`eval/oracle`): depth-1 caller recall 0.935 → 0.985 (259 of 263), at
   precision 1.0.
 - **PyCG micro-benchmark** (`python eval/pycg_micro.py`, in-program edges, 696 cases): P 0.886 / R 0.409 → P 0.883 /
