@@ -6,5 +6,6 @@
 # module-level blocks are extracted, override_dispatch edges (2026-12-16). 3: receivers typed through chains,
 # re-exports, aliases, guards and unions (2026-12-17). 4: classes nested in defs are nodes; an import of a name
 # without a node binds nothing to its module's File; receivers typed through unannotated returns and unpacked
-# declared tuples; a function-local import alias binds next to a module-level import (2026-12-17).
-GRAPH_FORMAT = 4
+# declared tuples; a function-local import alias binds next to a module-level import (2026-12-17). 5: a slice of a
+# declared list or sequence keeps its declared type (2026-12-17).
+GRAPH_FORMAT = 5
