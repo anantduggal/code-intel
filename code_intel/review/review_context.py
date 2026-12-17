@@ -1,0 +1,247 @@
+"""Everything code-intel raises about a change, with the code behind each flag, in one fast call.
+
+A model reviewing a change should not have to know which code-intel tool to ask, or ask at all: this call hands it
+every FLAG code-intel's checks raise (a contract a caller still relies on, a field constructions now miss, an async
+contract, an exception callers do not catch, a config key, a repo rule, design drift, ...), each with its PROOF (the
+sites the check found, with the code) and its CONTEXT (the code around those sites, the flagged symbol's definition,
+its callers outside the change), ranked and fitted to a token budget. What does not fit is counted, never dropped: a
+flag's ``more`` names the drill-down calls (callers, references, impact, the next page of this call) that show it.
+
+It runs no model. On warm graphs it costs the checks plus reading lines from the snapshots already in memory. The JSON
+schema is :data:`SCHEMA`; :func:`markdown` renders the same content for a prompt.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from code_intel.advanced.budget import estimate_tokens
+from code_intel.review.checks import qual_of, span
+from code_intel.review.model import Finding, Report
+from code_intel.review.pack import DESIGN_RULES
+
+SCHEMA = "code-intel.review-context/1"
+DEFAULT_TOKENS = 12_000
+SITE_LINES = 6  # lines either side of a proof site
+DEF_LINES = 30  # lines of the flagged symbol's definition
+CALLERS = 5  # callers outside the change shown per flag, nearest first
+PAGE = 8  # context items per flag page
+
+#: the kind a rule's flag belongs to, so a model reads flags by what they are about
+KINDS = {
+    "broken-call": "signature",
+    "removed-still-referenced": "signature",
+    "public-api-break": "signature",
+    "override-drift": "signature",
+    "contract-change": "contract",
+    "unchecked-none": "none",
+    "required-field": "field",
+    "field-contract": "field",
+    "async-contract": "async",
+    "blocking-in-async": "async",
+    "swallowed-exception": "exception",
+    "exception-flow": "exception",
+    "config-key": "config",
+    "design-drift": "design",
+    "repo-rule-unmet": "repo-rule",
+    "undoes-recent-fix": "history",
+    "readds-fixed-code": "history",
+    "logic-flip": "logic",
+    "new-dead-code": "dead",
+    "untested-hub-change": "tests",
+    "test-regression": "tests",
+}
+_SEVERITY = {"error": 0, "warning": 1, "info": 2}
+
+#: a plug-in that adds flags: rv-sec's source → sink paths, the review skills' matches. Each flag is a dict in the
+#: schema's flag shape; one whose id is already a flag adds its proof and context to it.
+Generator = Callable[[Report], list[dict[str, Any]]]
+
+
+def build(
+    report: Report, *, tokens: int = DEFAULT_TOKENS, flag: str | None = None, page: int = 1, generators: Iterable[Generator] = ()
+) -> dict[str, Any]:
+    """The review context of *report* (see :data:`SCHEMA`): every flag, ranked, with its proof and context, within
+    *tokens*. *flag* with *page*: that flag's context alone, the given page of :data:`PAGE` items."""
+    started = time.perf_counter()
+    flags = _merged([flag_of(report, f) for f in report.findings], [g for gen in generators for g in gen(report)])
+    flags.sort(key=_rank)
+    for n, f in enumerate(flags, 1):
+        f["rank"] = n
+    if flag is not None:
+        flags = [_page(f, page) for f in flags if f["id"] == flag]
+        used, omitted = sum(_cost(f) for f in flags), {"flags": 0, "context_items": 0}
+    else:
+        flags, used, omitted = _fit(flags, tokens)
+    out = {
+        "schema": SCHEMA,
+        "base": {"ref": report.base, "sha": report.base_sha},
+        "head": {"ref": report.head, "sha": report.head_sha},
+        "timings": dict(report.stats.get("timings", {})),
+        "budget": {"tokens": tokens, "used": used, "cut": bool(omitted["flags"] or omitted["context_items"])},
+        "changed": [_changed(c) for c in report.changed],
+        "flags": flags,
+        "context": {"tests": [{"symbol": c.id, "tests": c.tests} for c in report.changed if c.tests]},
+        "omitted": omitted,
+        "notes": [f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems],
+    }
+    out["timings"]["context_s"] = round(time.perf_counter() - started, 3)
+    return out
+
+
+def flag_of(report: Report, f: Finding) -> dict[str, Any]:
+    """One finding as a flag: what it says, its proof (the sites its check found) and its context (the code)."""
+    in_pr = report.context.diff.changed_paths() if report.context is not None else set()
+    return {
+        "id": f.id,
+        "rule": f.rule,
+        "kind": KINDS.get(f.rule, "description" if f.rule.startswith("description-") else f.rule),
+        "section": "design" if f.rule in DESIGN_RULES else "in-pr",
+        "severity": f.severity,
+        "confidence": f.confidence,
+        "symbol": f.symbol,
+        "path": f.path,
+        "line": f.line,
+        "title": f.title,
+        "proof": [{"path": e.path, "line": e.line, "in_pr": e.path in in_pr, "note": e.note, "snippet": e.snippet} for e in f.evidence],
+        "context": _context(report, f, in_pr),
+    }
+
+
+def _context(report: Report, f: Finding, in_pr: set[str]) -> list[dict[str, Any]]:
+    """The code behind a flag, nearest first: each proof site with the lines around it, then the flagged symbol's
+    definition, then its callers outside the change."""
+    ctx = report.context
+    if ctx is None:
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for e in f.evidence:
+        if e.line and (e.path, e.line) not in seen:
+            seen.add((e.path, e.line))
+            snap = ctx.base if e.side == "LEFT" else ctx.head
+            items.append(_item("site", snap, e.path, e.line - SITE_LINES, e.line + SITE_LINES, "", e.path in in_pr, e.note))
+    node = ctx.hix.symbols.get(f.symbol) or ctx.bix.symbols.get(f.symbol)
+    if node is not None:
+        a, b = span(node)
+        snap = ctx.head if f.symbol in ctx.hix.symbols else ctx.base
+        items.append(
+            _item("definition", snap, node.file_path, a, min(b, a + DEF_LINES - 1), f.symbol, node.file_path in in_pr, "the flagged symbol")
+        )
+        for e in ctx.hix.callers(f.symbol)[: CALLERS * 2]:
+            path, line = ctx.hix.file_of(e.source_id), (e.metadata or {}).get("call_line")
+            if line and path not in in_pr and (path, line) not in seen and len([i for i in items if i["kind"] == "caller"]) < CALLERS:
+                seen.add((path, line))
+                why = f"calls `{qual_of(f.symbol)}`"
+                items.append(_item("caller", ctx.head, path, line - 3, line + 3, e.source_id, False, why))
+    return [i for i in items if i["code"]]
+
+
+def _item(kind: str, snap: Any, path: str, start: int, end: int, symbol: str, in_pr: bool, why: str) -> dict[str, Any]:
+    lines = snap.lines(path)
+    lo, hi = max(1, start), min(len(lines), end)
+    code = "\n".join(f"{k:>5} | {lines[k - 1]}" for k in range(lo, hi + 1))
+    return {"kind": kind, "path": path, "line": lo, "end_line": hi, "symbol": symbol, "in_pr": in_pr, "why": why, "code": code}
+
+
+def _merged(flags: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The checks' flags, then each generator's: one with a flag's id adds its proof and context to that flag."""
+    by_id = {f["id"]: f for f in flags}
+    for g in extra:
+        if g.get("id") in by_id:
+            by_id[g["id"]]["proof"] += g.get("proof", [])
+            by_id[g["id"]]["context"] += g.get("context", [])
+        else:
+            by_id[g["id"]] = g
+    return list(by_id.values())
+
+
+def _rank(f: dict[str, Any]) -> tuple[Any, ...]:
+    """Most severe first; then a flag whose proof reaches outside the change (what the diff cannot show); then the
+    check's confidence."""
+    outside = any(not p.get("in_pr") for p in f["proof"])
+    return _SEVERITY.get(f["severity"], 3), not outside, -float(f.get("confidence") or 0), f["rule"], f["id"]
+
+
+def _fit(flags: list[dict[str, Any]], tokens: int) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
+    """Every flag's head and proof first, in rank order; then their context items, a page per flag in rank order,
+    while the budget lasts. What does not fit is counted in the flag's ``more`` and in ``omitted``."""
+    used, kept = 0, []
+    for f in flags:
+        head = {k: v for k, v in f.items() if k != "context"} | {"context": []}
+        cost = _cost(head)
+        if used + cost > tokens:
+            continue
+        used += cost
+        kept.append((head, f["context"]))
+    for head, context in kept:
+        for item in context[:PAGE]:
+            cost = estimate_tokens(item["code"]) + 20
+            if used + cost > tokens:
+                break
+            used += cost
+            head["context"].append(item)
+    out = []
+    for head, context in kept:
+        rest = len(context) - len(head["context"])
+        head["more"] = _more(head, rest)
+        out.append(head)
+    dropped = [f for f in flags if f["id"] not in {h["id"] for h in out}]
+    omitted = {"flags": len(dropped), "context_items": sum(f["more"]["remaining"] for f in out) + sum(len(f["context"]) for f in dropped)}
+    return out, used, omitted
+
+
+def _page(f: dict[str, Any], page: int) -> dict[str, Any]:
+    items = f["context"][(page - 1) * PAGE : page * PAGE]
+    rest = max(0, len(f["context"]) - page * PAGE)
+    return f | {"context": items, "more": _more(f, rest, page)}
+
+
+def _more(f: dict[str, Any], remaining: int, page: int = 1) -> dict[str, Any]:
+    tools = [{"tool": "review_context", "args": {"flag": f["id"], "page": page + 1}}] if remaining else []
+    if f.get("symbol"):
+        tools += [{"tool": "callers", "args": {"symbol": f["symbol"]}}, {"tool": "impact", "args": {"symbol": f["symbol"]}}]
+    return {"remaining": remaining, "tools": tools}
+
+
+def _cost(f: dict[str, Any]) -> int:
+    text = " ".join([f["title"], *(f"{p['path']}:{p['line']} {p['note']} {p['snippet']}" for p in f["proof"])])
+    return estimate_tokens(text) + sum(estimate_tokens(i["code"]) + 20 for i in f.get("context", [])) + 30
+
+
+def _changed(c: Any) -> dict[str, Any]:
+    return {
+        "id": c.id,
+        "symbol": qual_of(c.id),
+        "kind": c.kind,
+        "path": c.path,
+        "line": c.line,
+        "change": c.change,
+        "callers": c.callers,
+        "callers_outside_pr": c.callers_outside_diff,
+        "tests": c.tests,
+        "public": c.public,
+        "hub": c.hub,
+    }
+
+
+def markdown(ctx: dict[str, Any]) -> str:
+    """The review context as a prompt section: each flag with its proof and code, most severe first."""
+    flags = ctx["flags"]
+    lines = [
+        f"## CODE-INTEL FLAGS: {len(flags)} raised about this change, ranked (code-intel review_context; "
+        f"{ctx['omitted']['flags']} more did not fit)"
+    ]
+    for f in flags:
+        place = f"{f['path']}:{f['line']}" if f.get("line") else f["path"]
+        lines.append(f"\n### [{f['id']}] {f['severity'].upper()} {f['rule']} ({f['kind']}): {f['title']} ({place})")
+        for p in f["proof"]:
+            where = "in the PR" if p["in_pr"] else "OUTSIDE the PR"
+            lines.append(f"- proof, {where}: {p['path']}:{p['line']} {p['note']}" + (f": `{p['snippet']}`" if p["snippet"] else ""))
+        for i in f["context"]:
+            lines += [f"{i['kind']} {i['path']}:{i['line']}-{i['end_line']} ({i['why']}):", "```", i["code"], "```"]
+        if f["more"]["remaining"]:
+            lines.append(f"({f['more']['remaining']} more context items: review_context(flag={f['id']}, page=2))")
+    return "\n".join(lines)

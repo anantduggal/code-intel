@@ -1,0 +1,51 @@
+"""code-intel review-context (code_intel/review/review_context.py): every flag code-intel raises about a change, with
+its proof and the code behind it, ranked and fitted to a token budget, in one model-free call."""
+
+from __future__ import annotations
+
+from code_intel.review import review_context
+from code_intel.review.engine import review
+
+CART = "def total(items):\n    return sum(items)\n"
+CART_HEAD = "def total(items):\n    if not items:\n        return None\n    return sum(items)\n"
+API = "from shop.cart import total\n\n\ndef checkout(items):\n    return total(items) + 1\n"
+
+
+def _report(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", CART)
+    repo.write("shop/api.py", API)
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD)
+    repo.commit("an empty cart has no total")
+    return review(repo.path, "HEAD~1..HEAD")
+
+
+def test_a_flag_carries_its_proof_outside_the_change_and_the_code_behind_it(git_repo):
+    out = review_context.build(_report(git_repo))
+    assert out["schema"] == review_context.SCHEMA and out["changed"][0]["symbol"] == "total"
+    flag = next(f for f in out["flags"] if f["rule"] == "contract-change")
+    assert (flag["kind"], flag["section"], flag["rank"]) == ("contract", "in-pr", 1)
+    assert any(p["path"] == "shop/api.py" and not p["in_pr"] for p in flag["proof"])  # a caller the diff does not show
+    site = next(i for i in flag["context"] if i["kind"] == "site" and i["path"] == "shop/api.py")
+    assert "    5 |     return total(items) + 1" in site["code"]
+    assert any(i["kind"] == "definition" and "    3 |         return None" in i["code"] for i in flag["context"])
+    assert "context_s" in out["timings"] and out["omitted"] == {"flags": 0, "context_items": 0}
+    md = review_context.markdown(out)
+    assert f"### [{flag['id']}] WARNING contract-change (contract):" in md and "proof, OUTSIDE the PR: shop/api.py:5" in md
+
+
+def test_what_does_not_fit_the_budget_is_counted_and_a_flag_pages_its_context(git_repo):
+    report = _report(git_repo)
+    full = review_context.build(report)["flags"]
+    items = sum(len(f["context"]) + f["more"]["remaining"] for f in full)
+    heads = sum(review_context._cost(f | {"context": []}) for f in full)
+    mid = review_context.build(report, tokens=heads + 5)  # every flag's head and proof, no code
+    assert mid["budget"]["cut"] and [f["id"] for f in mid["flags"]] == [f["id"] for f in full]
+    assert all(f["context"] == [] for f in mid["flags"]) and mid["omitted"] == {"flags": 0, "context_items": items} and items > 0
+    none = review_context.build(report, tokens=10)  # not even one flag: all counted
+    assert none["flags"] == [] and none["omitted"] == {"flags": len(full), "context_items": items}
+    first = review_context.build(report)["flags"][0]
+    paged = review_context.build(report, flag=first["id"], page=1)["flags"]
+    assert [f["id"] for f in paged] == [first["id"]] and paged[0]["context"] == first["context"][: review_context.PAGE]
