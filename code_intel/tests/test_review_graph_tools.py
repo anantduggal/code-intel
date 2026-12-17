@@ -67,6 +67,19 @@ def test_a_name_that_names_several_symbols_lists_them_and_asks_for_one_id(change
     assert "No symbol named `nowhere`" in gt.callers(ix, "nowhere")
 
 
+def test_a_name_that_is_not_a_symbol_says_to_search_the_files_for_it(change):
+    repo, report = change
+    ix = report.context.hix
+    for tool in (gt.callers, gt.context, gt.impact):
+        text = tool(ix, "user_id")  # a column, a field or a key: the graph holds no such symbol
+        assert text.startswith("No symbol named `user_id` in the change's head.")
+        assert "is not a symbol: search the files for it." in text
+    member = gt.callers(ix, "total.items")  # the owner is known, so the reply says where to read it
+    assert "`total` is shop/cart.py:total:Function  (shop/cart.py:1), and it defines no symbol named `items`." in member
+    in_base = gt.why(report.context.bix, repo.path, report.base_sha, "helper")  # two in the base: not "new"
+    assert "names 2 symbols" in in_base and "new in this change" not in in_base
+
+
 def test_context_shows_the_code_and_the_callers_and_callees(change):
     _repo, report = change
     text = gt.context(report.context.hix, "checkout")
