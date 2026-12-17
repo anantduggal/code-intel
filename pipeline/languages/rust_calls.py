@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import ClassVar
 
 from code_intel.constants import EdgeType
@@ -1603,17 +1603,18 @@ class CallTracer:
         kids = args.named_children if args is not None else []
         if not callee.params or not any(c.type == "closure_expression" for c in kids):
             return
-        offset = 1 if len(kids) == len(callee.params) + 1 else 0  # Type::method(receiver, ..)
-        self_ty = recv if recv is not None and recv.kind in ("item", "bound") else (
-            Ty("item", callee.owner_item) if callee.owner_item is not None else None)
-        scope = Scope(callee.module, callee.generics, self_ty, self.subst_of(self_ty) if self_ty is not None else {})
-        for i, c in enumerate(kids):
-            j = i - offset
-            if c.type != "closure_expression" or not 0 <= j < len(callee.params) or not callee.params[j][1]:
-                continue
-            sig = self.fn_sig(parse_type(callee.params[j][1]), callee.generics, 0)
+        scope = self._signature_scope(callee, recv)
+        for c, text in _closures_to_typed_params(kids, callee.params):
+            sig = self.fn_sig(parse_type(text), callee.generics, 0)
             if sig is not None:
                 cache[("hint", c.id)] = [self.resolve_ast(a, scope) for a in sig[3].get("(args)", [])]
+
+    def _signature_scope(self, callee, recv: Ty | None) -> Scope:
+        """The scope a callee's parameter types are read in: ``Self`` is the receiver's type when it is known, else
+        the callee's own type."""
+        self_ty = recv if recv is not None and recv.kind in ("item", "bound") else (
+            Ty("item", callee.owner_item) if callee.owner_item is not None else None)
+        return Scope(callee.module, callee.generics, self_ty, self.subst_of(self_ty) if self_ty is not None else {})
 
     def fn_sig(self, ast, generics, depth: int):
         """The ``Fn(A) -> B`` path a closure-typed parameter names: directly, through a generic's bounds, behind
@@ -1984,6 +1985,16 @@ def _impl_params(ast, args: tuple) -> dict:
         return {}
     pairs = ((_param_name(a), arg) for a, arg in zip(ast[2], args))
     return {name: arg for name, arg in pairs if name is not None and arg is not None}
+
+
+def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
+    """Each closure among a call's arguments with the type text of the parameter it is passed to, for parameters
+    that have one; ``Type::method(receiver, ..)`` passes one argument more than the method's parameters."""
+    offset = 1 if len(kids) == len(params) + 1 else 0
+    for i, c in enumerate(kids):
+        j = i - offset
+        if c.type == "closure_expression" and 0 <= j < len(params) and params[j][1]:
+            yield c, params[j][1]
 
 
 def _is_path(ast) -> bool:
