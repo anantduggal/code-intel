@@ -139,46 +139,45 @@ def _extract_notion_content(notion: NotionClient, page_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Linking one PR
+# Matching one PR to its page
 # ---------------------------------------------------------------------------
 
 # What became of one PR; each outcome is one of EnrichmentResult's counts.
 _Outcome = Literal["high", "medium", "none", "error"]
+_Confidence = Literal["high", "medium"]
 
 
 @dataclass(frozen=True)
 class _LinkedPr:
-    """One PR's saved link, as the Notion tiers read it."""
+    """A PR as its saved link describes it: what the Notion tiers search by, and what its record carries."""
 
-    key: str  # the PR number as the state file keys it
+    key: str  # the state file's key for the PR: its number, as text
     linear_issue_id: str
+    linear_issue_title: str
     title: str
     commit_sha: str
 
 
-def _find_notion_page(
-    notion: NotionClient, pr: _LinkedPr, link: dict[str, str]
-) -> tuple[dict[str, Any] | None, Literal["high", "medium", "none"]]:
+def _find_notion_page(notion: NotionClient, pr: _LinkedPr) -> tuple[dict[str, Any], _Confidence] | None:
     """Search Notion for the PR's design doc: by its Linear issue's title ("high"), else by its own title ("medium")."""
     page: dict[str, Any] | None = None
-    confidence: Literal["high", "medium", "none"] = "none"
-    if pr.linear_issue_id:
-        linear_title = link.get("linear_issue_title", "")
-        if linear_title:
-            pages = _notion_search(notion, linear_title)
-            if pages:
-                page, confidence = pages[0], "high"
+    confidence: _Confidence = "high"
+    if pr.linear_issue_id and pr.linear_issue_title:
+        pages = _notion_search(notion, pr.linear_issue_title)
+        if pages:
+            page = pages[0]
     if page is None and pr.title:
         pages = _notion_search(notion, pr.title)
         if pages:
             page, confidence = pages[0], "medium"
-    return page, confidence
+    return None if page is None else (page, confidence)
 
 
-def _page_record(page: dict[str, Any], page_id: str, content: str, confidence: str, pr: _LinkedPr) -> IntentRecord:
-    """The intent record for a Notion page linked to a PR, its id the first 16 hex digits of the page id's SHA-256."""
-    page_title = _extract_page_title(page)
-    raw_text = _smart_truncate(f"{page_title} {content}", _MAX_CONTENT_BYTES)
+def _page_record(pr: _LinkedPr, page_id: str, page_title: str, content: str, confidence: _Confidence) -> IntentRecord:
+    """The intent record for a PR's Notion page.
+
+    Its id is a digest of the page id, so a re-run overwrites the page's record, and PRs that share a page share it.
+    """
     page_id_hash = hashlib.sha256(page_id.encode()).hexdigest()[:16]
     return IntentRecord(
         _id=f"notion:{page_id_hash}",
@@ -191,29 +190,32 @@ def _page_record(page: dict[str, Any], page_id: str, content: str, confidence: s
         file_paths=[],
         symbol_ids=[],
         annotation_type="",
-        raw_text=raw_text,
+        raw_text=_smart_truncate(f"{page_title} {content}", _MAX_CONTENT_BYTES),
         match_confidence=confidence,
         linear_issue_id=pr.linear_issue_id,
         notion_page_id=page_id,
     )
 
 
-def _link_page(notion: NotionClient, pr: _LinkedPr, link: dict[str, str]) -> tuple[_Outcome, IntentRecord | None]:
-    """Find the Notion page behind one PR: the outcome and, on a match, the record to upsert.
+def _match_pr(notion: NotionClient, pr: _LinkedPr) -> tuple[_Outcome, IntentRecord | None]:
+    """Match one PR to its Notion page: the outcome and, on a match, the record to upsert.
 
-    A page without an id, or one that yields no content, is the "error" outcome; any other failure raises.
+    A page without an id, or one that yields no content, is the "error" outcome. Reading the page and its blocks fails
+    softly inside the content extraction; any other failure raises, for the caller to count.
     """
-    page, confidence = _find_notion_page(notion, pr, link)
-    if page is None:
+    found = _find_notion_page(notion, pr)
+    if found is None:
         logger.debug("No Notion page found for PR #%s: %s", pr.key, pr.title or pr.linear_issue_id)
         return "none", None
+    page, confidence = found
     page_id = page.get("id", "")
     if not page_id:
         return "error", None
     content = _extract_notion_content(notion, page_id)
     if not content:
         return "error", None
-    return confidence, _page_record(page, page_id, content, confidence, pr)
+    # The title is the search hit's, which can differ from the retrieved page's that opens the content.
+    return confidence, _page_record(pr, page_id, _extract_page_title(page), content, confidence)
 
 
 # ---------------------------------------------------------------------------
@@ -270,12 +272,14 @@ def enrich_with_notion_docs(
         pr = _LinkedPr(
             key=pr_key,
             linear_issue_id=link.get("linear_issue_id", ""),
+            linear_issue_title=link.get("linear_issue_title", ""),
             title=link.get("pr_title", ""),
             commit_sha=link.get("commit_sha", ""),
         )
-        # The guard covers the search, the record and the saved page id: one bad PR counts as an error.
+        # The guard covers the search, the record and the saved page id: one bad PR counts as an error. A page id that
+        # fails to save leaves its record queued, so that PR is upserted and also counted as an error.
         try:
-            outcome, record = _link_page(notion, pr, link)
+            outcome, record = _match_pr(notion, pr)
             if record is not None:
                 records.append(record)
                 # Read back by the cross-reference backfill, and by the next incremental run.
