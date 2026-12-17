@@ -314,6 +314,42 @@ fails (or cannot import) at the head. With `--run-tests` the head runs first. On
 tracked files where no selected test runs at the head, the base is skipped, and a note starting `TESTS DID NOT RUN`
 quotes the error. See [ADR 0097](decisions/0097-review-facts-a-model-cites.md).
 
+### Review skills (`--skills`)
+
+With `--skills`, the model also gets short checklists, and only for the kinds of code the change touches. A **review
+skill** is a file in `code_intel/review/skills/`. Its frontmatter names its triggers, the views it reads, and the
+per-class checklist it replaces; its body holds at most six checks. A trigger is data over:
+- the **tags** of a changed symbol, read at review time from the two snapshots;
+- the changed files;
+- the graph rules that fired.
+
+It never names a repository, a file or a symbol. A symbol fires only where its own lines changed, so editing a method
+of a data model does not load the model's field checks.
+
+| Tag | On a symbol that |
+|---|---|
+| `async`, `awaits` | is `async def`; awaits, or uses `async with` / `async for` |
+| `async-caller` | is called from an `async def` |
+| `data-model` | is a class with a model base (followed through the project's own bases) or a model decorator |
+| `config-reader` | reads env, settings or config keys |
+| `db`, `http-client` | calls an ORM, a session or SQL; calls requests, httpx, aiohttp or urllib3 |
+| `handler` | has a route, task or consumer decorator |
+| `exception-boundary`, `raises` | catches `Exception` or everything; raises |
+| `public-api`, `hub`, `test` | is public API; has the repo's top-decile fan-in; is test code |
+
+Skills shipped:
+
+| Skill | Fires on | Replaces |
+|---|---|---|
+| `async-contract` | `async` added or removed; a new await; the `async-contract` rule | async |
+| `model-fields` | a data model's own lines (fields, defaults, bases, decorators); the `field-contract` rule | data-model fields |
+| `config-keys` | a changed config reader; a changed config file; the `config-key` rule | configuration |
+
+Kinds no skill replaces yet (database access, exception handling, public API) load as the per-class checklists,
+seen in the change's own lines. The JSON report's `stats.plan` records each skill that loaded, where it fired, the
+trigger that fired it, and its size. A malformed skill (an unknown tag, predicate, view or checklist kind) fails
+when the catalog loads, never mid-review. See [ADR 0098](decisions/0098-review-skills-fire-on-graph-tags.md).
+
 ## How well it works
 
 `eval/review/` measures the checks on public repositories in two ways:

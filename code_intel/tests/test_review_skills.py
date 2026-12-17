@@ -228,3 +228,29 @@ def test_each_tag_lands_on_the_code_that_shows_it(git_repo, name: str, tags: set
     ctx = review(repo.path, "HEAD~1..HEAD").context
     got = Tagger(ctx.hix, ctx.hub_min).of(f"app/main.py:{name}:Function") - {"public-api", "hub", "test"}
     assert got == tags
+
+
+# -- the routed section: skills first, then the checklists no skill replaces -------------------------------------------
+
+
+def test_the_section_loads_a_skill_in_place_of_the_checklist_it_replaces_and_keeps_the_others(svc):
+    p = svc.path / "svc/orders.py"
+    p.write_text(
+        ORDERS.replace("    total: float\n", "    total: float\n    note: str = ''\n").replace(
+            "    return order.total * 1", "    try:\n        return order.total * 1\n    except Exception:\n        return 0"
+        )
+    )
+    svc.commit("field and a broad handler")
+    text, record = skills.section(review(svc.path, "HEAD~1..HEAD"))
+    assert [s["name"] for s in record["skills"]] == ["model-fields"]
+    assert record["checklists"] == ["exceptions"]  # no skill replaces it yet
+    assert "### model-fields: " in text and "(on Order (svc/orders.py))" in text
+    assert "### Data-model fields" not in text  # the skill replaced the checklist: one kind, one set of checks
+    assert text.index("### model-fields") < text.index("### Exception handling") and record["chars"] == len(text)
+
+
+def test_nothing_matched_means_no_section(svc):
+    p = svc.path / "svc/orders.py"
+    p.write_text(ORDERS.replace("return order.total * 1", "return order.total * 2"))
+    svc.commit("plain logic")
+    assert skills.section(review(svc.path, "HEAD~1..HEAD")) == ("", {"skills": [], "checklists": [], "chars": 0})

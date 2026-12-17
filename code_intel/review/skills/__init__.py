@@ -25,8 +25,8 @@ from typing import Any
 
 import yaml
 
-from code_intel.review.checklists import KINDS
-from code_intel.review.tags import TAGS, Tagged
+from code_intel.review.checklists import KINDS, checklist_section, detect
+from code_intel.review.tags import TAGS, Tagged, tag_change
 
 HERE = Path(__file__).parent
 VIEWS = frozenset({"callers", "contract", "fields", "config", "history", "siblings"})
@@ -115,6 +115,35 @@ def match(change: Change, skills: Iterable[Skill] | None = None) -> list[Match]:
     """The skills whose triggers fire on *change*, in catalog order, each with its targets and reasons."""
     found = (_match_one(s, change) for s in (catalog().values() if skills is None else skills))
     return [m for m in found if m is not None]
+
+
+def section(report, skills: Iterable[Skill] | None = None) -> tuple[str, dict[str, Any]]:
+    """The checks routed to *report*'s change, and the plan record of what was loaded and why.
+
+    The text holds the matched skills, then the per-class checklists of the kinds no skill replaces. A kind that a
+    skill replaces is the skill's to decide, so it never loads twice.
+    """
+    ctx = report.context
+    if ctx is None:
+        return "", {"skills": [], "checklists": [], "chars": 0}
+    pool = list(catalog().values() if skills is None else skills)
+    graph = [f for f in report.findings if f.source == "graph"]
+    facts = {rule: [f.symbol for f in graph if f.rule == rule] for rule in {f.rule for f in graph}}
+    change = Change(tag_change(ctx), sorted({*ctx.added_by_file, *ctx.removed_by_file}), facts)
+    matched = match(change, pool)
+    replaced = {s.replaces for s in pool}
+    left = [f for f in detect(report) if f.kind.name not in replaced]
+    blocks = [block(m) for m in matched]
+    text = checklist_section(left, extra=blocks)
+    record = {
+        "skills": [
+            {"name": m.skill.name, "targets": list(m.targets), "why": list(m.why), "chars": len(b)}
+            for m, b in zip(matched, blocks, strict=True)
+        ],
+        "checklists": [f.kind.name for f in left],
+        "chars": len(text),
+    }
+    return text, record
 
 
 def block(m: Match, shown: int = 3) -> str:
