@@ -155,6 +155,11 @@ class KnowledgeGraph:
                 del self._nodes[nid]
         return removed_ids
 
+    def remove_nodes(self, node_ids: set[str]) -> int:
+        """Remove these nodes (their edges stay: see ``remove_edges_for_sources`` / ``_targets``). Returns count
+        removed."""
+        return sum(self._nodes.pop(nid, None) is not None for nid in node_ids)
+
     def remove_edges_for_sources(self, source_ids: set[str], *, recheck_files: set[str] | None = None) -> int:
         """Drop removed sources' edges and recheck unchanged files without losing their parsed definitions."""
         before = len(self._edges)

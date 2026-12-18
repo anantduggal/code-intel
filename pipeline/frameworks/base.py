@@ -77,7 +77,7 @@ class FrameworkPlugin(Protocol):
         """Cheap gate: does the build use this framework at all? (base classes and alive rules run only if so)"""
 
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
-        """Routes declared in ``ctx.files(...)`` (only the files ``ctx.scan_files`` allows)."""
+        """Routes declared in ``ctx.files(...)``."""
 
     def alive(self, ctx: FrameworkCtx) -> Mapping[str, str]:
         """Symbol id -> reason for every symbol the framework calls."""

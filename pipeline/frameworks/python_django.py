@@ -153,7 +153,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
             return cached
         idx = py_index(ctx)
         out: dict[str, _UrlConf] = {}
-        for fp in ctx.files("python", scan_only=False):
+        for fp in ctx.files("python"):
             src = ctx.source(fp)
             if src is None or b"urlpatterns" not in src:
                 continue
@@ -285,7 +285,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
     def _root_urlconfs(self, ctx: FrameworkCtx, confs: dict[str, _UrlConf]) -> set[str]:
         """URLconf files named by ``ROOT_URLCONF = "pkg.urls"`` anywhere in the repo (settings modules vary)."""
         out: set[str] = set()
-        for fp in ctx.files("python", scan_only=False):
+        for fp in ctx.files("python"):
             src = ctx.source(fp)
             if src is None or b"ROOT_URLCONF" not in src:
                 continue
@@ -304,7 +304,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
             return cached
         idx = py_index(ctx)
         out: dict[tuple[str, str], list] = defaultdict(list)
-        for fp in ctx.files("python", scan_only=False):
+        for fp in ctx.files("python"):
             src = ctx.source(fp)
             if src is None or b".register(" not in src or b"Router" not in src:
                 continue
@@ -385,8 +385,6 @@ class DjangoPlugin(BaseFrameworkPlugin):
         prefixes = self._prefixes(ctx)
         regs = self._router_regs(ctx)
         for fp, conf in confs.items():
-            if ctx.scan_files is not None and fp not in ctx.scan_files:
-                continue
             namespace = _app_name(ctx, fp)
             for pre in prefixes.get(fp, [()]):
                 for e in conf.entries:
@@ -449,7 +447,7 @@ class DjangoPlugin(BaseFrameworkPlugin):
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots = super().alive(ctx)
         idx = py_index(ctx)
-        for fp in ctx.files("python", scan_only=False):
+        for fp in ctx.files("python"):
             base = fp.rsplit("/", 1)[-1]
             if not ("settings" in base or "/settings/" in fp or base in ("celeryconfig.py", "celery.py")):
                 continue

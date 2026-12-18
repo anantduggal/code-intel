@@ -130,7 +130,7 @@ class _Mounts:
         """(file, list name) -> the Mount calls whose ``routes=`` names it, read once."""
         if self._naming is None:
             self._naming = defaultdict(list)
-            for fp in self.ctx.files("python", scan_only=False):
+            for fp in self.ctx.files("python"):
                 src = self.ctx.source(fp)
                 if src and b"Mount(" in src and self.idx.imports_any(fp, self.packages) and self.idx.tree(fp) is not None:
                     for node in pyast.walk(self.idx.tree(fp), frozenset({"call"})):

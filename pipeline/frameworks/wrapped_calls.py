@@ -35,7 +35,7 @@ def link_wrapped_calls(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
     """Replace every unwrap CALLS edge with those the current code gives; return how many."""
     graph.remove_edges([e for e in graph.get_edges(EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == TIER])
     idx, helpers, added = py_index(ctx), _Helpers(ctx), 0
-    for fp in ctx.files("python", scan_only=False):
+    for fp in ctx.files("python"):
         src = ctx.source(fp) or b""
         root = idx.tree(fp) if b"__wrapped__" in src or b"unwrap" in src else None
         if root is not None:

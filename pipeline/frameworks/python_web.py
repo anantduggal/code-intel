@@ -91,7 +91,7 @@ class _RouterFramework(BaseFrameworkPlugin):
         out: dict[tuple[str, str], list] = defaultdict(list)
         needle = self.mount_call.encode()
         idx = py_index(ctx)
-        for fp in ctx.files("python", scan_only=False):
+        for fp in ctx.files("python"):
             src = ctx.source(fp)
             if src is None or needle not in src:
                 continue

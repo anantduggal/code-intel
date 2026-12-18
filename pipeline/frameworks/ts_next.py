@@ -81,7 +81,7 @@ class NextPlugin(BaseFrameworkPlugin):
         if cached is not None:
             return cached
         candidates: dict[str, set[str]] = {}
-        for fp in ctx.files(LANG, scan_only=False):
+        for fp in ctx.files(LANG):
             parts = PurePosixPath(fp).parts
             for i, part in enumerate(parts[:-1]):
                 if part in ("pages", "app"):
@@ -121,7 +121,7 @@ class NextPlugin(BaseFrameworkPlugin):
         for routers in self._apps(ctx).values():
             for kind, rdir in routers.items():
                 prefix = rdir + "/"
-                for fp in ctx.files(LANG, scan_only=False):
+                for fp in ctx.files(LANG):
                     if not fp.startswith(prefix) or not fp.endswith(_PAGE_EXT):
                         continue
                     rel = PurePosixPath(fp[len(prefix) :])
@@ -144,8 +144,6 @@ class NextPlugin(BaseFrameworkPlugin):
     def endpoints(self, ctx: FrameworkCtx) -> Iterable[EndpointHit]:
         idx = ts_index(ctx)
         for fp, kind, path, stem in self._route_files(ctx):
-            if ctx.scan_files is not None and fp not in ctx.scan_files:
-                continue
             canon = routes.canonical(path, "bracket")
             if kind == "pages":
                 is_api = path == "/api" or path.startswith("/api/")
@@ -214,7 +212,7 @@ class NextPlugin(BaseFrameworkPlugin):
 
         routed = {fp: (kind, stem) for fp, kind, _p, stem in self._route_files(ctx)}
         for base, routers in self._apps(ctx).items():
-            for fp in ctx.files(LANG, scan_only=False):
+            for fp in ctx.files(LANG):
                 if not fp.startswith(_join(base, "")):
                     continue
                 kind, stem = routed.get(fp, (None, PurePosixPath(fp).name.rsplit(".", 1)[0]))
