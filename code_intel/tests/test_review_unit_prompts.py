@@ -16,6 +16,7 @@ UNIT = {
     "body": "1 | def total(items):\n2 |     if not items:\n3 |         return None\n4 |     return sum(items)",
     "description": "An empty cart has no total.",
 }
+BASE_BODY = "    1 | def total(items):\n    2 |     return sum(items)"  # the unit before the change
 GRAPH = {"callers": "shop/api.py:5 in checkout:  return total(items) + 1", "callees": "", "tests": "", "linked": ""}
 
 
@@ -56,17 +57,24 @@ def test_the_verify_prompt_asks_if_the_finding_is_wrong_at_the_head_and_at_the_b
     finding = {"finding": "total returns None for an empty cart (shop/cart.py:3)", "code": "3 | return None"}
     cited = "shop/api.py:5 in checkout:  return total(items) + 1"
 
-    prompt = up.verify_prompt(**finding, body=UNIT["body"], diff=UNIT["diff"], evidence=cited)
-    ablation = up.verify_prompt(**finding, body=UNIT["body"], diff=UNIT["diff"], evidence=None)
+    prompt = up.verify_prompt(**finding, body=UNIT["body"], base_body=BASE_BODY, diff=UNIT["diff"], evidence=cited)
+    ablation = up.verify_prompt(**finding, body=UNIT["body"], base_body=BASE_BODY, diff=UNIT["diff"], evidence=None)
 
     example = prompt.split("nothing else:\n", 1)[1]
     answer = json.loads(re.sub(r"<[^>]*>", "", example).replace('"yes" | "no" | "unsure"', '"no"'))
     assert answer == {"wrong_at_this_commit": "no", "proof": "", "at_base": "no"}  # at the head, and paired at the base
     assert cited in prompt and "shop/cart.py:3" in prompt and up.NO_EVIDENCE in ablation and cited not in ablation
+    assert BASE_BODY in prompt and BASE_BODY in ablation  # the base is the change's own code: both arms see it
+
+
+def test_a_unit_new_in_the_change_says_its_base_is_not_shown():
+    prompt = up.verify_prompt(finding="f", code="c", body=UNIT["body"], base_body="", diff=UNIT["diff"], evidence="")
+
+    assert up.NO_BASE_BODY in prompt
 
 
 def test_code_intels_context_cannot_be_left_out_by_omission():
     with pytest.raises(TypeError):
         up.unit_prompt(**UNIT)  # pyright: ignore[reportCallIssue]
     with pytest.raises(TypeError):
-        up.verify_prompt(finding="f", code="c", body="b", diff="d")  # pyright: ignore[reportCallIssue]
+        up.verify_prompt(finding="f", code="c", body="b", base_body="", diff="d")  # pyright: ignore[reportCallIssue]
