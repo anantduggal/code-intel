@@ -8,6 +8,8 @@ Synthetic events; the file under review is shop/cart.py.
 
 from __future__ import annotations
 
+import pytest
+
 from eval.review import shown_events as se
 
 MARKER = "\n[... the runner dropped the middle of this output ...]\n"
@@ -148,3 +150,64 @@ def test_a_runners_own_file_read_is_placed_by_its_numbered_lines():
     m = se.manifest(draw(read))
     assert [(s["path"], s["start"], s["end"], s["by"]) for s in m["shown"]] == [("shop/cart.py", 41, 42, "file_read")]
     assert (m["partial"], m["reasons"]) == (False, {})
+
+
+# -- second pass: a cut in the middle of a row, and a read that printed less than its range ----------------------------
+# A runner cuts by characters, so its tail almost always starts inside a row and its head ends inside one. A grep row
+# names its own place, so a row cut through its path or number names a wrong one, or none. And a read's stated range is
+# only an upper bound: a file can end first. Positions that assume an earlier read printed its whole range credit a
+# subset of what was shown, so they are safe. A length worked out from the line count is not: it then credits lines
+# that were never shown and none that were, with no doubt. Each strict xfail is one gap; the guards pin what holds.
+
+GAP = pytest.mark.xfail(strict=True)
+ROWS = [4000 + 3 * k for k in range(600)]  # the matched lines, all past 4000: a credit below 4000 is a misread
+
+
+def char_cut(output: str, head: int, tail: int) -> tuple[str, dict]:
+    """*output* as a runner that cuts by characters shows it: its first *head* and last *tail* characters."""
+    h, t = output[:head], output[len(output) - tail :]
+    return h + MARKER + t, {"head": len(h), "tail": len(t), "lines": len(output.splitlines())}
+
+
+@GAP
+def test_a_tail_that_starts_inside_a_grep_rows_number_credits_no_line_by_it():
+    out = "".join(f"{n}:    total = total + {n}\n" for n in ROWS)
+    start = out.index("\n5500:") + 2  # the tail starts "500:", inside 5500's number
+    reply, cut = char_cut(out, 1000, len(out) - start)
+    m = se.manifest(draw(cmd("grep -n total shop/cart.py", reply, cut)))
+    assert [s for s in spans(m) if s[0] < 4000] == []
+
+
+@GAP
+def test_a_tail_that_starts_inside_a_grep_rows_path_or_number_puts_no_doubt_on_the_draw():
+    out = "".join(f"shop/cart.py:{n}:    total = total + {n}\n" for n in ROWS)
+    start = out.index("\nshop/cart.py:5500:") + len("\nshop/cart.py:5")  # the tail starts "500:    total"
+    reply, cut = char_cut(out, 1000, len(out) - start)
+    m = se.manifest(draw(cmd("grep -rn total shop", reply, cut)))
+    assert (m["partial"], [s for s in spans(m) if s[0] < 4000]) == (False, [])
+
+
+def test_a_head_that_ends_inside_a_grep_rows_number_credits_no_line_by_it():
+    out = "".join(f"{n}:    total = total + {n}\n" for n in ROWS)
+    reply, cut = char_cut(out, out.index("\n4900:") + 3, 500)  # the head ends "49"
+    m = se.manifest(draw(cmd("grep -n total shop/cart.py", reply, cut)))
+    assert ([s for s in spans(m) if s[0] < 4000], m["partial"]) == ([], False)
+
+
+@GAP
+def test_a_read_that_printed_less_than_its_range_leaves_the_read_of_unknown_length_in_doubt():
+    # head -n 200 of a 120-line file, then all of a 400-line one: the model saw cart.py 1-8 and 301-400
+    reply, cut = runner_cut(lines(120, text="a = 1") + lines(400), 128, 100)
+    m = se.manifest(draw(cmd("head -n 200 shop/a.py; cat shop/cart.py", reply, cut)))
+    truth = set(range(1, 9)) | set(range(301, 401))
+    assert all(set(range(a, b + 1)) <= truth for a, b in spans(m))  # never a line it did not show
+    assert "shop/cart.py" in m["partial_paths"]  # and the lines it did show are credited or in doubt
+
+
+def test_reads_of_stated_length_that_overran_their_files_credit_only_lines_shown():
+    # head -n 200 of a 120-line file, then head -n 300 of a longer one: the model saw cart.py 1-8 and 201-300
+    reply, cut = runner_cut(lines(120, text="a = 1") + lines(300), 128, 100)
+    m = se.manifest(draw(cmd("head -n 200 shop/a.py; head -n 300 shop/cart.py", reply, cut)))
+    truth = set(range(1, 9)) | set(range(201, 301))
+    assert all(set(range(a, b + 1)) <= truth for a, b in spans(m))
+    assert {"shop/a.py", "shop/cart.py"} <= set(m["partial_paths"])
