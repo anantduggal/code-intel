@@ -126,12 +126,15 @@ def file_type(path: str) -> str | None:
 
 
 def find_sites(snap: Snapshot, keys: set[str]) -> dict[str, list[Site]]:
-    """Every place in *snap* where one of *keys* is read, defined, set, named or documented (case-insensitive)."""
+    """Every place in *snap* where one of *keys* is read, defined, set, named or documented (case-insensitive). Every
+    spelling asked for gets the sites of its key, whatever the order of *keys*."""
     sites: dict[str, list[Site]] = {k: [] for k in keys}
     if not keys:
         return sites
     any_key = re.compile("|".join(rf"(?<![\w.-]){re.escape(k)}(?![\w-])" for k in sorted(keys, key=len, reverse=True)), re.IGNORECASE)
-    canon = {k.lower(): k for k in keys}
+    canon: dict[str, list[str]] = {}
+    for k in sorted(keys):
+        canon.setdefault(k.lower(), []).append(k)
     for path, kind, lines in _candidates(snap, set(canon)):
         for key, site in _file_sites(kind, path, lines, any_key, canon):
             sites[key].append(site)
@@ -142,11 +145,11 @@ def find_sites(snap: Snapshot, keys: set[str]) -> dict[str, list[Site]]:
 _ROLE_ORDER = {"defined": 0, "set": 1, "read": 2, "named": 3, "documented": 4}
 
 
-def _file_sites(kind: str, path: str, lines: list[str], any_key: re.Pattern[str], canon: dict[str, str]) -> list[tuple[str, Site]]:
-    """(key, site) for each line of one file that mentions a key, one site per line and key."""
+def _file_sites(kind: str, path: str, lines: list[str], any_key: re.Pattern[str], canon: dict[str, list[str]]) -> list[tuple[str, Site]]:
+    """(key, site) for each line of one file that mentions a key, one site per line and spelling asked for."""
     out: list[tuple[str, Site]] = []
     for i, text in enumerate(lines, 1):
-        for key in {canon[m.group(0).lower()] for m in any_key.finditer(text)}:
+        for key in sorted({k for m in any_key.finditer(text) for k in canon[m.group(0).lower()]}):
             site = _site(kind, path, i, text, key, _class_at(lines, i) if kind == "python" else "")
             if site:
                 out.append((key, site))
@@ -186,11 +189,15 @@ def _site(kind: str, path: str, line: int, text: str, key: str, cls: str) -> Sit
     return None
 
 
+def _assigned(text: str, key: str) -> bool:
+    """Whether *text* assigns *key* into a mapping (``os.environ["KEY"] = ...``): a set, not a read."""
+    return re.search(rf"""['"]{re.escape(key)}['"]\s*\]\s*=[^=]""", text) is not None
+
+
 def _python_site(path: str, line: int, text: str, key: str, cls: str) -> Site | None:
     for use in reads(text):
         if use.key.lower() == key.lower():
-            assigned = re.search(rf"""['"]{re.escape(use.key)}['"]\s*\]\s*=[^=]""", text)
-            return Site(path, line, "set" if assigned else "read", use.default, text.strip())
+            return Site(path, line, "set" if _assigned(text, use.key) else "read", use.default, text.strip())
     field = re.match(rf"^(?P<indent>\s*){re.escape(key)}\s*(?::[^=]+)?=\s*(?P<value>.+)$", text, re.IGNORECASE)
     if field and (_settings_like(cls) if field.group("indent") else _settings_file(path)):
         return Site(path, line, "defined", field.group("value").strip(), text.strip())
@@ -301,7 +308,7 @@ def _uses(snap: Snapshot, changed: dict[str, set[int]]) -> list[_Use]:
             continue
         for n in sorted(lines):
             text = snap.line(path, n)
-            out += [_Use(path, n, text, use) for use in reads(text)]
+            out += [_Use(path, n, text, use) for use in reads(text) if not _assigned(text, use.key)]
     return out
 
 

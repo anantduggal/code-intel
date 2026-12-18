@@ -198,3 +198,51 @@ def test_a_key_renamed_on_two_lines_is_one_finding(shop):
         ),
     )
     assert [f.facts.get("renamed_from") for f in findings] == ["SHOP_API_TIMEOUT"]
+
+
+# ── correctness: the same findings in every run, and an export is not a read ─────────────────────
+
+_SEEDED = """
+import json, sys
+from pathlib import Path
+from code_intel.review.config_keys import check_config_keys
+from code_intel.review.engine import review
+findings = review(Path(sys.argv[1]), "HEAD~1..HEAD", checks=(check_config_keys,)).findings
+print(json.dumps(sorted([f.title, f.severity] for f in findings)))
+"""
+
+
+def test_the_findings_do_not_depend_on_the_hash_seed(shop):
+    """One line reads REGION (the environment) and settings.region. Every spelling asked for must get the key's
+    sites: filing them all under one spelling, picked by a set's order, made the findings change with PYTHONHASHSEED
+    (seeds 0 and 3 disagreed)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import code_intel
+
+    _edit(
+        shop,
+        "shop/client.py",
+        "def owner(user):",
+        'def zone(settings):\n    return os.environ.get("REGION") or settings.region\n\n\ndef owner(user):',
+    )
+    root = str(Path(code_intel.__file__).resolve().parents[1])  # this tree's code-intel
+    runs = {
+        seed: subprocess.run(
+            [sys.executable, "-c", _SEEDED, str(shop.path)],
+            env=os.environ | {"PYTHONHASHSEED": seed, "PYTHONPATH": root},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("0", "3")
+    }
+    assert runs["0"] == runs["3"] and "shop/settings.py" in runs["0"]  # the same finding, with the key's sites
+
+
+def test_an_export_into_the_environment_is_a_set_not_a_read(shop):
+    """``os.environ["SHOP_DEBUG"] = "1"`` hands a value to a child process: the changed line reads nothing."""
+    assert _edit(shop, "shop/client.py", "def owner(user):", 'def spawn():\n    os.environ["SHOP_DEBUG"] = "1"\n\n\ndef owner(user):') == []
