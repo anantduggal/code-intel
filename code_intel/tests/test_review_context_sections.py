@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -219,3 +220,31 @@ def test_sections_and_a_rank_work_together(shop):
     assert text.index("#### Tests that") < text.index("#### hop")  # the sections still go first
     assert text.index("of `total`: `checkout`") < text.index("of `total`: `price`")  # then the code in rank's order
     assert "the symbols graph findings point at first" in text and "Before the code: history, cochange, tests." in text
+
+
+def test_a_slow_clock_blames_the_same_hunks_and_writes_the_same_history(shop, monkeypatch):
+    report = _report(*shop)
+    [plain] = cs.build(report.context, ("history",))
+    now = [0.0]
+
+    def slow() -> float:  # a loaded machine: every look at the clock, eleven seconds later
+        now[0] += 11.0
+        return now[0]
+
+    monkeypatch.setattr(cs, "time", SimpleNamespace(monotonic=slow))  # this module's clock only
+    [slowed] = cs.build(report.context, ("history",))
+    assert plain.text.startswith("#### Why these lines exist") and slowed.text == plain.text and slowed.files == plain.files
+
+
+def test_only_the_history_guard_stops_the_blame_early_and_it_says_so(shop, monkeypatch, caplog):
+    report = _report(*shop)
+    now = [0.0]
+
+    def stuck() -> float:
+        now[0] += cs.HISTORY_GUARD_SECONDS + 1
+        return now[0]
+
+    monkeypatch.setattr(cs, "time", SimpleNamespace(monotonic=stuck))
+    with caplog.at_level("WARNING", logger=cs.__name__):
+        [s] = cs.build(report.context, ("history",))
+    assert s.text == "" and "safety guard stopped the blame" in caplog.text
