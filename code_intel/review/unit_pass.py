@@ -105,12 +105,14 @@ def prompts() -> tuple[str, str]:
     return UNIT_PROMPT, VERIFY_PROMPT
 
 
-def build_units(report: Report, *, graph: bool, repo: Path) -> tuple[list[Any], list[Any]]:
+def build_units(report: Report, *, graph: bool, repo: Path, packages: Any = None) -> tuple[list[Any], list[Any]]:
     """The change's units and the changes no unit holds (:func:`code_intel.review.unit_review.review_units`). *repo*:
-    where the units' blobs are read (without the graph there is no snapshot to read them from)."""
+    where the units' blobs are read (without the graph there is no snapshot to read them from). *packages*: the
+    repository's installed packages, for each unit's package contracts (None: none shown)."""
     from code_intel.review import unit_review  # pyright: ignore[reportAttributeAccessIssue]
 
-    made = unit_review.review_units(report, repo=repo, graph=graph)
+    extra = {"packages": packages} if packages is not None else {}  # a builder without contracts is still served
+    made = unit_review.review_units(report, repo=repo, graph=graph, **extra)
     units, skipped = made if isinstance(made, tuple) else (made, getattr(made, "skipped", []))
     return list(units), list(skipped)
 
@@ -124,6 +126,8 @@ def render_unit(unit: Any, *, graph: bool, description: str = "") -> str:
         return unit_prompt(unit, UNIT_PROMPT, description)
     f = unit.fields()
     parts = {k: (str(f.get(k, "")) if graph else None) for k in ("callers", "callees", "tests", "linked")}
+    if f.get("contracts") is not None and "contracts" in inspect.signature(mod.unit_prompt).parameters:
+        parts["contracts"] = f["contracts"]  # a prompt module without the slot is still served
     return mod.unit_prompt(
         unit=str(f.get("unit", "")), diff=str(f.get("diff", "")), body=str(f.get("body", "")), description=description, **parts
     )
@@ -171,6 +175,8 @@ def unit_prompt(unit: Any, template: str, description: str = "") -> str:
     fields = _Blank(unit.fields())
     fields["description"] = f"\n\nTHE CHANGE'S DESCRIPTION:\n{description}" if description else ""
     blocks = [f"\n{title}:\n{fields[key]}" for key, title in _CONTEXT if fields.get(key)]
+    if fields.get("contracts"):
+        blocks.append(f"\nTHE CONTRACTS OF THE INSTALLED PACKAGE FUNCTIONS IT CALLS:\n{fields['contracts']}")
     fields.setdefault("context", "".join(blocks))
     return template.format_map(fields)
 
@@ -230,6 +236,7 @@ def run(
     max_units: int = MAX_UNITS,
     log: Callable[[str], None] = lambda _m: None,
     workers: int = UNIT_WORKERS,
+    packages: Any = None,
 ) -> UnitRun:
     """Review each unit alone: one call per unit and draw, up to *workers* units at once. A place any draw raised is
     kept once (the first wording), also within one reply; replies are read in unit order, so the result is the same at
@@ -237,7 +244,7 @@ def run(
     once more; a second such reply stops the review with an error (the first such unit's, in unit order), never a unit
     read as "no issues"."""
     started = time.perf_counter()
-    units, skipped = build_units(report, graph=graph, repo=repo)
+    units, skipped = build_units(report, graph=graph, repo=repo, packages=packages)
     if len(units) > max_units:  # the largest changes first; the rest recorded as cut
         order = sorted(units, key=lambda u: -len(str(u.fields().get("diff", "")).splitlines()))
         kept = {id(u) for u in order[:max_units]}

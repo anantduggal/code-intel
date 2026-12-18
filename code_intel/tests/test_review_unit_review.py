@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from code_intel.review.engine import review
-from code_intel.review.unit_review import FIELDS, review_units
+from code_intel.review.unit_review import FIELDS, GRAPH_FIELDS, review_units
 
 PRICING = 'TAX = 0.1\n\n\ndef price_of(item):\n    return item["price"]\n'
 CART = '''from shop.pricing import price_of, TAX
@@ -148,7 +148,8 @@ def test_without_the_graph_the_units_are_the_same_minus_items(shop):
     assert core(with_graph) == core(without) == core(no_graphs)
     for unit in without:
         assert not unit.items and unit.linked == []
-        assert [unit.fields()[k] for k in FIELDS[3:]] == [None, None, None, None]  # nothing outside the unit shown
+        assert [unit.fields()[k] for k in GRAPH_FIELDS] == [None, None, None, None]  # nothing outside the unit shown
+        assert unit.fields()["contracts"] is None  # not asked for
     assert review_units(review(shop.path, "HEAD~1..HEAD", graphs=False)) == []  # no context and no repo: nothing
 
 
