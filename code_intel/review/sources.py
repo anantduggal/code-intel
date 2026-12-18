@@ -1,0 +1,143 @@
+"""Read source evidence after a review graph is built.
+
+Changing how a line is retrieved cannot change graph rows. Keep this module
+outside the tree cache signature so a reader fix costs no reanalysis.
+"""
+
+from __future__ import annotations
+
+import atexit
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from code_intel.graph import KnowledgeGraph
+
+WORKTREE = "WORKTREE"
+
+
+@dataclass
+class Snapshot:
+    """One side of a review: its graph plus the source text the checks quote."""
+
+    ref: str
+    sha: str  # commit sha, or WORKTREE
+    root: Path  # folder holding the files of this side (scratch for a ref, the repo for WORKTREE)
+    graph: KnowledgeGraph
+    files: list[str] = field(default_factory=list)
+    repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
+    _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
+    _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
+
+    def lines(self, rel_path: str) -> list[str]:
+        """Source lines of a file of this side ([] when it is absent or unreadable)."""
+        if rel_path not in self._lines:
+            try:
+                self._lines[rel_path] = (self.root / rel_path).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                self._lines[rel_path] = self._from_git(rel_path)
+        return self._lines[rel_path]
+
+    def _from_git(self, rel_path: str) -> list[str]:
+        known = getattr(self, "_known", None)  # a snapshot pickled before the field has none
+        if known is None:
+            known = self._known = frozenset(self.files)
+        if self.repo is None or self.sha in (WORKTREE, "") or len(self.sha) < 40 or rel_path not in known:
+            return []
+        data = read_blob(self.repo, self.sha, rel_path)
+        return data.decode("utf-8", errors="replace").splitlines() if data is not None else []
+
+    def line(self, rel_path: str, lineno: int | None) -> str:
+        ls = self.lines(rel_path)
+        if lineno is None or not (1 <= lineno <= len(ls)):
+            return ""
+        return ls[lineno - 1]
+
+
+#: blob readers kept open, one per (repository, commit): a review reads two sides, a gate a few reviews at once. Past
+#: this many, idle ones close (a long-running server reviews many commits); a reader in use is never closed
+MAX_READERS = 8
+_READERS: dict[tuple[str, str], _Blobs] = {}
+_READERS_LOCK = threading.Lock()
+
+
+class _Blobs:
+    """The files of one commit, read through one ``git cat-file --batch`` process. A side whose scratch copy is gone
+    (a cached snapshot) reads back every file a check scans: one ``git show`` each took ~10 ms, minutes on a large
+    repository. Not on the snapshot, which is pickled."""
+
+    def __init__(self, repo: Path, sha: str) -> None:
+        self.sha = sha
+        self.lock = threading.Lock()
+        self.proc = subprocess.Popen(
+            ["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+
+    def read(self, rel_path: str) -> bytes | None:
+        """The file's bytes at the commit; None when git says it is absent there or not a file. Raises OSError when
+        the process fails or ends mid-object: its stream is then out of step, and the reader must go."""
+        if self.proc.stdin is None or self.proc.stdout is None:
+            raise OSError("git cat-file has no pipes")
+        with self.lock:
+            self.proc.stdin.write(f"{self.sha}:{rel_path}\n".encode())
+            self.proc.stdin.flush()
+            header = self.proc.stdout.readline().split()  # "<oid> <type> <size>", or "<name> missing"
+            if not header:
+                raise OSError("git cat-file ended")
+            if len(header) != 3 or not header[2].isdigit():
+                return None
+            size = int(header[2])
+            data = self.proc.stdout.read(size + 1)  # the content, then a newline of the protocol's own
+            if len(data) != size + 1:
+                raise OSError("git cat-file ended mid-object")
+        return data[:-1] if header[1] == b"blob" else None
+
+    def close(self) -> None:
+        if self.proc.stdin is not None:
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def read_blob(repo: Path, sha: str, rel_path: str) -> bytes | None:
+    """*rel_path*'s bytes at commit *sha*: None only when git says it is absent there or not a file. A reader that
+    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git show`` reads it."""
+    if "\n" in rel_path:  # the batch protocol is line-based
+        return None
+    for _ in range(2):
+        reader = _reader(repo, sha)
+        try:
+            return reader.read(rel_path)
+        except (OSError, ValueError):
+            _drop(repo, sha, reader)
+    res = subprocess.run(["git", "show", f"{sha}:{rel_path}"], cwd=repo, capture_output=True, timeout=60, check=False)
+    return res.stdout if res.returncode == 0 else None
+
+
+def _reader(repo: Path, sha: str) -> _Blobs:
+    key = (str(repo), sha)
+    with _READERS_LOCK:
+        reader = _READERS.get(key)
+        if reader is None or reader.proc.poll() is not None:
+            reader = _READERS[key] = _Blobs(repo, sha)
+            idle = [(k, r) for k, r in _READERS.items() if r is not reader and r.lock.acquire(blocking=False)]
+            for k, r in idle[: max(0, len(_READERS) - MAX_READERS)]:  # the oldest idle ones
+                del _READERS[k]
+                r.close()
+            for _, r in idle:  # a thread that took a closed one before this fails its write, and retries afresh
+                r.lock.release()
+        return reader
+
+
+def _drop(repo: Path, sha: str, reader: _Blobs) -> None:
+    with _READERS_LOCK:
+        if _READERS.get((str(repo), sha)) is reader:
+            del _READERS[(str(repo), sha)]
+    reader.proc.kill()
+    reader.proc.wait()
+
+
+atexit.register(lambda: [r.close() for r in list(_READERS.values())])

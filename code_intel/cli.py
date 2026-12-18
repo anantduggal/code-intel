@@ -60,7 +60,7 @@ from pipeline.fingerprint import (
 from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import with_parse_session
 from pipeline.process_detector import detect_processes
-from pipeline.scan import ScanContext, build_scan_context
+from pipeline.scan import ScanContext, build_scan_context, disabled_languages
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
@@ -189,17 +189,10 @@ def _build_json(mode: str, revision: Revision | None, elapsed: float, db: str, s
 
 def _disabled_languages(plugins, no_language: tuple[str, ...], scan: ScanContext) -> set[str]:
     """Languages switched off by --no-language, [languages] disabled, or left out of [languages] enabled."""
-    cfg = scan.config
-    disabled = set(no_language) | set(getattr(cfg, "languages_disabled", ()) or ())
-    enabled = set(getattr(cfg, "languages_enabled", ()) or ())
-    if enabled:
-        disabled |= {p.id for p in plugins if p.id not in enabled}
-    known = {p.id for p in plugins}
-    unknown = sorted((set(no_language) | enabled) - known)
-    if unknown:
-        _fail(f"unknown language(s) {', '.join(unknown)}; known: {', '.join(sorted(known))}",
-              "`code-intel languages` lists the plug-ins and whether each grammar is installed")
-    return disabled
+    try:
+        return disabled_languages(scan, {p.id for p in plugins}, no_language)
+    except ValueError as exc:
+        _fail(str(exc), "`code-intel languages` lists the plug-ins and whether each grammar is installed")
 
 
 def _ts_source(
