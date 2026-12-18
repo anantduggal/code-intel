@@ -123,14 +123,14 @@ def body_facts(path: str, base: str | None, head: str | None) -> list[BodyFact]:
         b_tree, h_tree = ast.parse(base or ""), ast.parse(head)  # no base: a new file, all of it new code
     except (SyntaxError, ValueError, RecursionError):
         return []
-    b_funcs, defined = _paired_defs(b_tree), _defined(h_tree)
+    b_funcs, names = _paired_defs(b_tree), _file_names(h_tree)
     out: list[BodyFact] = []
     for key, h_fn in _paired_defs(h_tree).items():
         qual, b_fn = key[0], b_funcs.get(key)
         if b_fn is None:
             out += _added(path, qual, h_fn, h_tree)
         else:
-            out += _Pair(path, qual, b_fn, h_fn, head, defined).facts()
+            out += _Pair(path, qual, b_fn, h_fn, head, names).facts()
     out += _module(path, b_tree, h_tree, head)
     return sorted(set(out), key=lambda f: (f.line, f.kind, f.what))
 
@@ -173,22 +173,28 @@ def _role(fn: Fn) -> str:
 _ROLES = frozenset({"overload", "getter", "setter", "deleter"})
 
 
-def _defined(tree: ast.Module) -> frozenset[str]:
-    """Every name the file defines (a def or class at any depth) or imports (as it is bound)."""
-    out: set[str] = set()
+_Names = tuple[frozenset[str], frozenset[str]]  # a file's (defined, every identifier)
+
+
+def _file_names(tree: ast.Module) -> _Names:
+    """The names the file defines (a def or class at any depth) or imports (as bound), and every identifier it uses
+    at all: those, names, attributes, parameters and keywords."""
+    defined: set[str] = set()
     for n in ast.walk(tree):
         if isinstance(n, (*_FUNCS, ast.ClassDef)):
-            out.add(n.name)
+            defined.add(n.name)
         elif isinstance(n, (ast.Import, ast.ImportFrom)):
-            out |= {(a.asname or a.name).split(".")[0] for a in n.names}
-    return frozenset(out)
+            defined |= {(a.asname or a.name).split(".")[0] for a in n.names}
+    return frozenset(defined), frozenset(defined | _idents(tree))
 
 
-def _renamed_in_file(b: ast.expr, h: ast.expr, defined: frozenset[str]) -> bool:
+def _renamed_in_file(b: ast.expr, h: ast.expr, names: _Names) -> bool:
     """*h* is *b* with one identifier (a name or an attribute) renamed throughout, to a name the head file defines or
-    imports while the old one is gone from it: the helper was renamed, the condition is the same."""
+    imports, while the old one appears nowhere in the head file (not even as a parameter): the helper was renamed, the
+    condition is the same. A parameter or local swapped for an imported name is a real change."""
+    defined, every = names
     old, new = _idents(b) - _idents(h), _idents(h) - _idents(b)
-    if len(old) != 1 or len(new) != 1 or not new <= defined or old <= defined:
+    if len(old) != 1 or len(new) != 1 or not new <= defined or old <= every:
         return False
     (o,), (n,) = old, new
     renamed = copy.deepcopy(b)
@@ -201,7 +207,16 @@ def _renamed_in_file(b: ast.expr, h: ast.expr, defined: frozenset[str]) -> bool:
 
 
 def _idents(e: ast.AST) -> set[str]:
-    return {m.id if isinstance(m, ast.Name) else m.attr for m in ast.walk(e) if isinstance(m, (ast.Name, ast.Attribute))}
+    """The identifiers under *e*: names, attributes, parameters and keyword arguments."""
+    return {i for m in ast.walk(e) for i in [_ident(m)] if i}
+
+
+def _ident(m: ast.AST) -> str | None:
+    if isinstance(m, ast.Name):
+        return m.id
+    if isinstance(m, ast.Attribute):
+        return m.attr
+    return m.arg if isinstance(m, (ast.arg, ast.keyword)) else None
 
 
 def _own(node: ast.AST) -> Iterator[ast.AST]:
@@ -298,13 +313,13 @@ def _range_normal(it: ast.expr) -> ast.expr:
 class _Pair:
     """One function's base and head, compared kind by kind."""
 
-    def __init__(self, path: str, qual: str, base: Fn, head: Fn, head_src: str, defined: frozenset[str]) -> None:
+    def __init__(self, path: str, qual: str, base: Fn, head: Fn, head_src: str, names: _Names) -> None:
         self.path, self.qual = path, qual
         self.b, self.b_back = _canonical(base)
         self.h, self.h_back = _canonical(head)
         self.b_orig, self.h_orig = base, head
         self.head_lines = head_src.splitlines()
-        self.defined = defined  # the names the head file defines or imports
+        self.names = names  # the head file's names (_file_names)
 
     def same(self) -> bool:
         """The same body up to a consistent rename of locals, docstrings and comparison direction aside."""
@@ -351,7 +366,7 @@ class _Pair:
             paired.add(id(ht[2]))
             changed.add(bt[1])
             b_node, h_node = self._orig("b", bt[2]), self._orig("h", ht[2])
-            if _text(b_node) != _text(h_node) and not _renamed_in_file(b_node, h_node, self.defined):
+            if _text(b_node) != _text(h_node) and not _renamed_in_file(b_node, h_node, self.names):
                 kind = "loop_bounds_changed" if bt[0] == "while" else "condition_changed"
                 out.append(self._fact(kind, h_node.lineno, f"{bt[0]} test `{_text(b_node)}` -> `{_text(h_node)}`", b_node.lineno))
         return out, changed
