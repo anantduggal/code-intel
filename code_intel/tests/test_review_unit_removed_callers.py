@@ -1,0 +1,62 @@
+"""A removed unit's callers (code_intel.review.unit_review): found in the BASE graph, and shown where they still call it
+at the HEAD, which is where the change breaks them."""
+
+from __future__ import annotations
+
+import pytest
+
+from code_intel.review.engine import review
+from code_intel.review.unit_review import review_units
+
+LIB = "def keep():\n    return 0\n\n\ndef gone():\n    return 1\n"
+USES = (
+    "from pkg.lib import gone, keep\n"
+    "from pkg.lib import keep as again\n"
+    "\n\n"
+    "def user():\n"
+    "    return gone()\n"
+    "\n\n"
+    "def fixed():\n"
+    "    return gone() + keep()\n"
+)
+OTHER = "from pkg.lib import gone\n\n\ndef other():\n    return gone()\n"
+
+
+@pytest.fixture
+def gone_repo(git_repo):
+    repo = git_repo("gone")
+    for path, text in {"pkg/__init__.py": "", "pkg/lib.py": LIB, "pkg/uses.py": USES, "pkg/other.py": OTHER}.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write("pkg/lib.py", "def keep():\n    return 0\n")
+    # The change drops gone's import line (user moves up one line and still calls gone) and updates fixed.
+    repo.write("pkg/uses.py", USES.replace("from pkg.lib import gone, keep\n", "").replace("gone() + keep()", "again()"))
+    repo.commit("head")
+    return repo
+
+
+def _removed(repo):
+    units = review_units(review(repo.path, "HEAD~1..HEAD", checks=()))
+    return next(u for u in units if u.kind == "removed" and u.symbol == "gone"), units
+
+
+def test_a_removed_units_callers_are_the_ones_still_calling_it_at_the_head(gone_repo):
+    gone, units = _removed(gone_repo)
+    callers = [i for i in gone.items if i["kind"] == "caller"]
+    assert [(i["path"], i["line"], i["side"]) for i in callers] == [("pkg/other.py", 5, "head"), ("pkg/uses.py", 5, "head")]
+    assert gone.fields()["callers"].splitlines() == [
+        "pkg/other.py:5 in other:  return gone()",
+        "pkg/uses.py:5 in user:  return gone()",
+    ]
+
+
+def test_a_caller_the_change_updated_is_a_linked_unit_not_a_caller(gone_repo):
+    gone, units = _removed(gone_repo)
+    fixed = next(u for u in units if u.symbol == "fixed")
+    assert fixed.id in gone.linked and "fixed" not in (gone.fields()["callers"] or "")
+
+
+def test_a_removed_units_own_callees_stay_base_lines(gone_repo):
+    gone, _ = _removed(gone_repo)
+    assert all(i["side"] == "base" for i in gone.items if i["kind"] == "callee")
+    assert ("pkg/uses.py", 5, 5, "caller") in gone.spans()  # a head span: no "base-" prefix
