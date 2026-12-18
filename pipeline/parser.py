@@ -18,6 +18,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import class_attr_types, return_annotation
+from pipeline.py_recover import Gap, recovered
 from pipeline.symbol_table import SymbolTable
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
@@ -66,7 +67,7 @@ def parse_repo(
         extracted = extract_file_symbols(repo_path, file_path, parser)
         if extracted is None:
             continue
-        symbol_nodes, defines_edges, tree = extracted
+        symbol_nodes, defines_edges, tree, gaps = extracted
 
         for sym_node in symbol_nodes:
             graph.add_node(sym_node)
@@ -74,18 +75,27 @@ def parse_repo(
         for edge in defines_edges:
             graph.add_edge(edge)
 
-        # Capture imports on File node metadata (consumed by import_resolver without re-reading file)
-        py_imports = _extract_import_metadata(tree, file_path)
-        if py_imports:
-            if node.metadata is None:
-                node.metadata = {}
-            node.metadata["py_imports"] = py_imports
+        _note_file(node, _extract_import_metadata(tree, file_path), gaps)
 
     return graph, symbol_table
 
 
+def _note_file(node: Node, py_imports: list[Any], gaps: tuple[Gap, ...]) -> None:
+    """Store on a File node its imports (read by import_resolver without re-reading the file) and the statements
+    read edited (``parse_gaps``: [first line, last line, how], :mod:`pipeline.py_recover`)."""
+    notes: dict[str, Any] = {}
+    if py_imports:
+        notes["py_imports"] = py_imports
+    if gaps:
+        notes["parse_gaps"] = [[g.start, g.end, g.how] for g in gaps]
+    if notes:
+        if node.metadata is None:
+            node.metadata = {}
+        node.metadata.update(notes)
+
+
 GENERATED = "generated"  # by path: _SKIP_SUFFIXES, _SKIP_PREFIXES
-UNPARSABLE = "unparsable"  # tree-sitter found an error: a syntax error, or syntax newer than the grammar
+UNPARSABLE = "unparsable"  # a syntax error CPython reports too (pipeline.py_recover reads what only the grammar rejects)
 
 
 def skip_reason(file_path: str, tree: Tree | None = None) -> str | None:
@@ -106,10 +116,10 @@ def parse_tree(source: bytes) -> Tree:
 
 def extract_file_symbols(
     repo_path: Path, file_path: str, parser: Parser | None = None,
-) -> tuple[list[Node], list[Edge], Tree] | None:
-    """The symbol nodes and DEFINES edges a build extracts from one Python file, with its tree. None for a file the
-    build skips (:func:`skip_reason`: generated code, or a parse error anywhere, so no partial entries) or cannot
-    read."""
+) -> tuple[list[Node], list[Edge], Tree, tuple[Gap, ...]] | None:
+    """The symbol nodes and DEFINES edges a build extracts from one Python file, with its tree and the statements
+    read edited because tree-sitter-python cannot parse them as written (:mod:`pipeline.py_recover`). None for a file
+    the build skips (:func:`skip_reason`: generated code, or a syntax error CPython reports too) or cannot read."""
     if skip_reason(file_path) is not None:
         return None
     try:
@@ -120,7 +130,8 @@ def extract_file_symbols(
     if skip_reason(file_path, tree) is not None:
         return None
     nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), _is_test_file(file_path))
-    return nodes, edges, tree
+    recovery = recovered(source)
+    return nodes, edges, tree, recovery.gaps if recovery is not None else ()
 
 
 def _should_skip(file_path: str) -> bool:
