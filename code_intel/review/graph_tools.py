@@ -72,8 +72,8 @@ TOOL_TIMEOUT_S = 60
 #: Each tool says WHEN to call it, not only what it returns: how a tool is described decides whether a model uses it.
 DESCRIPTIONS = {
     "review_context": "Every flag code-intel raises on this change (graph checks, contract and field changes, design "
-    "drift, rules), each with its proof and the code involved, ranked. Its first page is already in your prompt, "
-    "above the diff; call it again for a flag's next page (flag=<id>, page=2) or a flag that did not fit.",
+    "drift, rules), each with its proof and the code involved, ranked. Its first page is already in your prompt; "
+    "call it again for a flag's next page (flag=<id>, page=2) or a flag that did not fit.",
     "context": "Tell me about X: where it is defined (file:line), its first lines of code, its callers and callees, "
     "its parents and subclasses. Call it for any name in the diff you need to place.",
     "callers": "Who calls X, with file:line, across the whole repository. Call it whenever a changed function's "
@@ -88,7 +88,7 @@ DESCRIPTIONS = {
 }
 INSTRUCTIONS = """code-intel's graph of the change's head, read only: who calls what across the whole repository, \
 not only the diff, and every flag code-intel raises. review_context's answer for the change is already in the \
-prompt, above the diff: read it first. Confirm every claim about code outside the diff with these tools, and cite \
+prompt: read it first. Confirm every claim about code outside the diff with these tools, and cite \
 what they returned (its path and line).
 
 Worked example. The diff makes `def total(items)` in shop/cart.py raise ValueError on an empty list.
@@ -103,7 +103,7 @@ Worked example. The diff makes `def total(items)` in shop/cart.py raise ValueErr
 GRAPH_NOTE = (
     "\n\nYou can query code-intel's graph of the change's head with its tools: review_context, context, callers, "
     "impact (direction callers, callees or both; max_depth up to 3), coupling and why. review_context's answer for "
-    "this change is above the diff: the flags code-intel raises, ranked, with their proof and code. Read it first. "
+    "this change is already in this prompt: the flags code-intel raises, ranked, with their proof and code. Read it first. "
     "Call review_context again only for a flag's next page (flag=<id>, page=2) or a flag that did not fit. Confirm "
     "every claim about code outside the diff with callers, impact or context, and cite what the tool returned (its path and "
     "line) in the evidence. A claim about code outside the diff that cites no code-intel result is marked UNVERIFIED."
