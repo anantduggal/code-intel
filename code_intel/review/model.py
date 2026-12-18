@@ -133,6 +133,7 @@ class Report:
     problems: list[str] = field(default_factory=list)  # why there is no change to review (an empty explicit range)
     not_in_graph: list[str] = field(default_factory=list)  # changed files the graphs lack: reviewed from diff + text
     facts: list[Any] = field(default_factory=list)  # review.facts.Fact: what a model review can cite, by id
+    findings_cut: int = 0  # ranked findings past --max-findings, left out (engine.filter_report)
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
 
     def ranked(self) -> list[Finding]:
@@ -157,6 +158,7 @@ class Report:
                 "changed_symbols": len(self.changed),
                 "files": len(self.files),
                 "verdict": self.verdict(),
+                **({"findings_cut": self.findings_cut} if self.findings_cut else {}),  # only when some were left out
             },
             "findings": [f.to_dict() for f in self.ranked()],
             "changed_symbols": [asdict(c) for c in self.changed],

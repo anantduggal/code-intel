@@ -325,7 +325,8 @@ def filter_report(report: Report, min_severity: str = "info", max_findings: int 
     floor = _SEV_RANK[min_severity]
     kept = [f for f in report.ranked() if _SEV_RANK[f.severity] >= floor]
     if max_findings is not None and len(kept) > max_findings:
-        report.notes.append(f"{len(kept) - max_findings} lower-ranked finding(s) not shown")
+        report.findings_cut = len(kept) - max_findings  # the JSON's summary.findings_cut
+        report.notes.append(f"{report.findings_cut} lower-ranked finding(s) not shown")
         kept = kept[:max_findings]
     report.findings = kept
     return report
