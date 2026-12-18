@@ -16,7 +16,10 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from code_intel.review.latency import in_order
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -27,6 +30,9 @@ if TYPE_CHECKING:
 MAX_UNITS = 40  # units reviewed per change; past this the largest changes go first and the rest are recorded as cut
 VERIFY_LINES = 12  # lines each side of a finding shown to its verify call
 ANSWER_CHARS = 300  # of a verify answer's proof kept in the report's unit records
+#: Unit calls, and verify calls, in flight at once. Each is one model call that waits on the model, so a change's units
+#: overlap and the review takes about its slowest calls, not their sum; results are folded in order all the same.
+UNIT_WORKERS = 6
 
 #: The question set when no prompt module is installed (:mod:`code_intel.review.unit_prompts` replaces it): generic,
 #: the same for every unit, keyed to no particular bug.
@@ -180,6 +186,36 @@ class UnitRun:
     calls: int = 0
     retries: int = 0  # unit calls asked again because their reply held no answer object
     seconds: float = 0.0
+    workers: int = 1  # unit calls in flight at once
+
+
+@dataclass
+class _Asked:
+    """One unit's calls, made apart from the other units': each draw's readable reply, and what asking took."""
+
+    replies: list[str]
+    calls: int
+    retries: int
+    seconds: float
+
+
+def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], model: str, draws: int) -> _Asked:
+    """One unit's draws. A reply with no answer is asked once more; a second such reply is an error."""
+    from code_intel.review.llm import _answer_object
+
+    started = time.perf_counter()
+    replies: list[str] = []
+    calls = retries = 0
+    for _ in range(max(1, draws)):
+        text = complete(prompt, model)
+        calls += 1
+        if not _answered(_answer_object(text)):
+            text = complete(prompt, model)
+            calls, retries = calls + 1, retries + 1
+            if not _answered(_answer_object(text)):
+                raise RuntimeError(f"no readable answer for the unit {unit_id}, asked twice: {text.strip()[:120]!r}")
+        replies.append(text)
+    return _Asked(replies, calls, retries, time.perf_counter() - started)
 
 
 def run(
@@ -193,12 +229,13 @@ def run(
     description: str = "",
     max_units: int = MAX_UNITS,
     log: Callable[[str], None] = lambda _m: None,
+    workers: int = UNIT_WORKERS,
 ) -> UnitRun:
-    """Review each unit alone: one call per unit and draw. A place any draw raised is kept once (the first wording),
-    also within one reply. A reply with no answer (cut off, not JSON, or an object with neither a verdict nor issues)
-    is asked once more; a second such reply stops the review with an error, never a unit read as "no issues"."""
-    from code_intel.review.llm import _answer_object, _near, parse_issues
-
+    """Review each unit alone: one call per unit and draw, up to *workers* units at once. A place any draw raised is
+    kept once (the first wording), also within one reply; replies are read in unit order, so the result is the same at
+    any *workers*. A reply with no answer (cut off, not JSON, or an object with neither a verdict nor issues) is asked
+    once more; a second such reply stops the review with an error (the first such unit's, in unit order), never a unit
+    read as "no issues"."""
     started = time.perf_counter()
     units, skipped = build_units(report, graph=graph, repo=repo)
     if len(units) > max_units:  # the largest changes first; the rest recorded as cut
@@ -206,40 +243,41 @@ def run(
         kept = {id(u) for u in order[:max_units]}
         skipped += [{"unit": u.id, "reason": f"past {max_units} units"} for u in units if id(u) not in kept]
         units = [u for u in units if id(u) in kept]
-    out = UnitRun(units=units, skipped=skipped)
-    log(f"unit review: {len(units)} unit(s), {draws} draw(s) each")
-    for unit in units:
-        t = time.perf_counter()
-        prompt = render_unit(unit, graph=graph, description=description)
-        raised: list[dict[str, Any]] = []
-        verdicts: list[str] = []
-        for _ in range(max(1, draws)):
-            text = complete(prompt, model)
-            out.calls += 1
-            if not _answered(answer := _answer_object(text)):
-                text = complete(prompt, model)
-                out.calls, out.retries = out.calls + 1, out.retries + 1
-                if not _answered(answer := _answer_object(text)):
-                    raise RuntimeError(f"no readable answer for the unit {unit.id}, asked twice: {text.strip()[:120]!r}")
-            verdicts.append(str(answer.get("verdict", "")).strip().lower())
-            for claim in parse_issues(text):
-                if not any(_near(claim, r) for r in raised):
-                    raised.append(_claim(claim, unit))
-        out.issues += [c for c in raised if not any(_near(c, d) for d in out.issues)]
-        out.records.append(
-            {
-                "id": unit.id,
-                "kind": getattr(unit, "kind", ""),
-                "path": getattr(unit, "path", ""),
-                "span": list(getattr(unit, "span", ()) or ()),
-                "tokens": getattr(unit, "tokens", 0),
-                "verdict": "bug" if "bug" in verdicts else (verdicts[0] if verdicts else ""),
-                "issues": [{"path": c.get("path", ""), "line": c.get("line"), "what": str(c.get("what", ""))[:160]} for c in raised],
-                "seconds": round(time.perf_counter() - t, 3),
-            }
-        )
+    out = UnitRun(units=units, skipped=skipped, workers=workers)
+    log(f"unit review: {len(units)} unit(s), {draws} draw(s) each, {workers} at a time")
+    prompts = [render_unit(unit, graph=graph, description=description) for unit in units]
+    asked = in_order([partial(_ask_unit, p, u.id, complete, model, draws) for u, p in zip(units, prompts, strict=True)], workers)
+    for unit, got in zip(units, asked, strict=True):
+        _fold(out, unit, got)
     out.seconds = time.perf_counter() - started
     return out
+
+
+def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
+    """One unit's replies into the run: its claims (a place once, the first wording), its record and its calls."""
+    from code_intel.review.llm import _answer_object, _near, parse_issues
+
+    raised: list[dict[str, Any]] = []
+    verdicts: list[str] = []
+    for text in got.replies:
+        verdicts.append(str(_answer_object(text).get("verdict", "")).strip().lower())
+        for claim in parse_issues(text):
+            if not any(_near(claim, r) for r in raised):
+                raised.append(_claim(claim, unit))
+    out.calls, out.retries = out.calls + got.calls, out.retries + got.retries
+    out.issues += [c for c in raised if not any(_near(c, d) for d in out.issues)]
+    out.records.append(
+        {
+            "id": unit.id,
+            "kind": getattr(unit, "kind", ""),
+            "path": getattr(unit, "path", ""),
+            "span": list(getattr(unit, "span", ()) or ()),
+            "tokens": getattr(unit, "tokens", 0),
+            "verdict": "bug" if "bug" in verdicts else (verdicts[0] if verdicts else ""),
+            "issues": [{"path": c.get("path", ""), "line": c.get("line"), "what": str(c.get("what", ""))[:160]} for c in raised],
+            "seconds": round(got.seconds, 3),
+        }
+    )
 
 
 #: How strongly a shown span ties a line to its unit: the unit's own change, then its own body, then any line it shows
@@ -357,6 +395,7 @@ def verify(
     model: str,
     *,
     graph: bool = True,
+    workers: int = UNIT_WORKERS,
 ) -> tuple[list[Issue], list[dict[str, Any]]]:
     """One verify call per finding (:data:`VERIFY_PROMPT`), with code-intel's evidence for it (:func:`evidence`; none
     without the *graph*): kept unless the answer is "yes, wrong at this commit" with a quoted line of the code it was
@@ -364,55 +403,82 @@ def verify(
     reviewer's ``"new": false`` does (a blocker stays one). Code-intel's own findings (source ``graph`` or
     ``model+graph``) are not put to the verifier: they rest on proof or on a rule, and a model's judgement never
     removes one (as in :mod:`code_intel.review.crosscheck`); they are recorded as ``graph``. Returns the kept issues
-    and one record per finding."""
-    from code_intel.review.llm import _answer_object
-
+    and one record per finding, in the findings' order. Up to *workers* calls run at once; a call that fails keeps its
+    finding, as "unsure", and the others go on."""
+    plans = [_plan(repo, report, issue, units, graph=graph) for issue in issues]
+    asks = [partial(_ask_verify, plan.prompt, complete, model) for plan in plans if plan.prompt]
+    answers = iter(in_order(asks, workers))
     kept: list[Issue] = []
     records: list[dict[str, Any]] = []
-    for issue in issues:
-        unit = _unit_of(units, issue)
-        if "graph" in issue.source:
+    for issue, plan in zip(issues, plans, strict=True):
+        unit_id = getattr(plan.unit, "id", "")
+        if not plan.prompt:  # code-intel's own finding: no call
             kept.append(issue)
-            records.append({"unit": getattr(unit, "id", ""), "path": issue.path, "line": issue.line, "outcome": "graph", "kept": True})
+            records.append({"unit": unit_id, "path": issue.path, "line": issue.line, "outcome": "graph", "kept": True})
             continue
-        fields = _Blank(unit.fields()) if unit is not None else _Blank()
-        code = _around(repo, report, issue.path, issue.line, getattr(issue, "side", ""))
-        cited = evidence(report, unit, issue, graph=graph)
-        shown = "\n".join((code, cited or "", fields["body"], fields["diff"]))
-        place = f"{issue.path}:{issue.line}" if issue.line else issue.path
-        base_body = str(getattr(unit, "old_body", "") or "") if unit is not None else ""  # not in `shown`: a proof is head code
-        prompt = render_verify(
-            finding=f"{place}: {issue.what}", code=code, body=fields["body"], diff=fields["diff"], evidence=cited, base_body=base_body
-        )
-        try:
-            answer = _answer_object(complete(prompt, model))
-        except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked
-            answer = {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {type(exc).__name__}"}
-        said = str(answer.get("wrong_at_this_commit", "")).strip().lower()
-        at_base = str(answer.get("at_base", "")).strip().lower()  # "": a prompt that does not ask
-        proof = " ".join(str(answer.get("proof", "")).split())
-        quoted = _quoted(proof, shown)
-        if said == "yes" and quoted:
-            outcome = "dropped"
-        else:
-            outcome = {"no": "confirmed", "yes": "unquoted-yes"}.get(said, "unsure")
-            issue.why += f"; verify ({model}): {outcome}" + (f": {proof}" if proof else "")
-            if at_base == "yes" and issue.severity != "blocker":
-                issue.severity, issue.why = "pre-existing", issue.why + "; verify: the base already had it"
+        records.append({"unit": unit_id, "path": issue.path, "line": issue.line} | _judge(issue, next(answers), plan.shown, model))
+        if records[-1]["kept"]:
             kept.append(issue)
-        records.append(
-            {
-                "unit": getattr(unit, "id", ""),
-                "path": issue.path,
-                "line": issue.line,
-                "outcome": outcome,
-                "kept": outcome != "dropped",
-                "at_base": at_base,
-                # the verify call's own answer, as it said it (proof cut to ANSWER_CHARS), so a read can count it
-                "answer": {"wrong_at_this_commit": said, "proof": proof[:ANSWER_CHARS], "at_base": at_base},
-            }
-        )
     return kept, records
+
+
+@dataclass
+class _Plan:
+    """What one finding's verify call is asked, built before any call: its unit, the code it is shown and the prompt
+    ("" for code-intel's own finding, which is not put to the verifier)."""
+
+    unit: Any
+    shown: str = ""
+    prompt: str = ""
+
+
+def _plan(repo: Path, report: Report, issue: Issue, units: list[Any], *, graph: bool) -> _Plan:
+    unit = _unit_of(units, issue)
+    if "graph" in issue.source:
+        return _Plan(unit)
+    fields = _Blank(unit.fields()) if unit is not None else _Blank()
+    code = _around(repo, report, issue.path, issue.line, getattr(issue, "side", ""))
+    cited = evidence(report, unit, issue, graph=graph)
+    shown = "\n".join((code, cited or "", fields["body"], fields["diff"]))
+    place = f"{issue.path}:{issue.line}" if issue.line else issue.path
+    base_body = str(getattr(unit, "old_body", "") or "") if unit is not None else ""  # not in `shown`: a proof is head code
+    prompt = render_verify(
+        finding=f"{place}: {issue.what}", code=code, body=fields["body"], diff=fields["diff"], evidence=cited, base_body=base_body
+    )
+    return _Plan(unit, shown, prompt)
+
+
+def _ask_verify(prompt: str, complete: Callable[[str, str], str], model: str) -> dict[str, Any]:
+    """One verify call's answer object. A call that fails answers "unsure", so its finding is kept, marked."""
+    from code_intel.review.llm import _answer_object
+
+    try:
+        return _answer_object(complete(prompt, model))
+    except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked
+        return {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {type(exc).__name__}"}
+
+
+def _judge(issue: Issue, answer: dict[str, Any], shown: str, model: str) -> dict[str, Any]:
+    """The verify answer's outcome for *issue*, as its record's fields. Dropped only on "yes" with a quoted line of the
+    code it was shown. A kept finding is marked with the outcome, and one the base already had becomes pre-existing
+    (a blocker stays one)."""
+    said = str(answer.get("wrong_at_this_commit", "")).strip().lower()
+    at_base = str(answer.get("at_base", "")).strip().lower()  # "": a prompt that does not ask
+    proof = " ".join(str(answer.get("proof", "")).split())
+    if said == "yes" and _quoted(proof, shown):
+        outcome = "dropped"
+    else:
+        outcome = {"no": "confirmed", "yes": "unquoted-yes"}.get(said, "unsure")
+        issue.why += f"; verify ({model}): {outcome}" + (f": {proof}" if proof else "")
+        if at_base == "yes" and issue.severity != "blocker":
+            issue.severity, issue.why = "pre-existing", issue.why + "; verify: the base already had it"
+    return {
+        "outcome": outcome,
+        "kept": outcome != "dropped",
+        "at_base": at_base,
+        # the verify call's own answer, as it said it (proof cut to ANSWER_CHARS), so a read can count it
+        "answer": {"wrong_at_this_commit": said, "proof": proof[:ANSWER_CHARS], "at_base": at_base},
+    }
 
 
 def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], *, graph: bool, verify_calls: int) -> None:
@@ -437,4 +503,5 @@ def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], 
         "retries": run_.retries,
         "verify_calls": verify_calls,
         "seconds": round(run_.seconds, 3),
+        "workers": run_.workers,
     }
