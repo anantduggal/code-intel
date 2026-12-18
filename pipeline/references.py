@@ -19,6 +19,7 @@ definition is only *possibly* dead. Reads are stored per file on the File node
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from collections import Counter
@@ -63,11 +64,28 @@ def collect_name_reads(
     files = 0
     tops = repo_tops((n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE), repo_path)
     registered = _registered_names(graph)
+    too_deep = 0
     for node, source in _python_sources(graph, repo_path, changed_files):
         tree = cached_parse(parser, source)
-        reads, import_uses = _file_reads(tree, tops, registered)
         if node.metadata is None:
             node.metadata = {}
+        try:
+            reads, import_uses = _file_reads(tree, tops, registered)
+        except RecursionError:
+            # One expression nested too deep to walk (a generated table, a sum of thousands of terms). Read the file
+            # conservatively instead: a superset of its reads (_every_identifier) and nothing claimed unread, so no
+            # reader of these facts can call a symbol or an import unused because of this file. The build goes on.
+            too_deep += 1
+            node.metadata.pop("name_reads", None)
+            node.metadata["name_reads"] = _every_identifier(tree.root_node)
+            for key in ("unread_imports", "unread_nested"):
+                node.metadata.pop(key, None)
+            try:
+                _set_or_drop(node.metadata, "dunder_all", module_dunder_all(tree.root_node))
+            except RecursionError:
+                node.metadata.pop("dunder_all", None)
+            files += 1
+            continue
         # A reused File can acquire unbound_imports during resolution. Reinsert
         # read facts after it, as in a clean build. The database stores JSON text,
         # so replacing existing dict values in place changes three rows on a rename.
@@ -78,6 +96,10 @@ def collect_name_reads(
         _set_or_drop(node.metadata, "dunder_all", module_dunder_all(tree.root_node))
         files += 1
     logger.info("Name reads collected for %d files", files)
+    if too_deep:
+        logger.warning(
+            "Name reads: %d file(s) nested too deeply to walk were read conservatively (a superset of their reads)", too_deep
+        )
     return graph
 
 
@@ -117,6 +139,53 @@ def _registered_names(graph: KnowledgeGraph) -> frozenset[str]:
 def _registering(decorator: str) -> bool:
     name = decorator.lstrip("@").split("(", 1)[0].strip()
     return name not in _PLAIN_DECORATORS and not name.endswith((".setter", ".getter", ".deleter"))
+
+
+def _every_identifier(root: Any) -> dict[str, list[int]]:
+    """A superset of a file's name reads, found by one tree-sitter query (no Python recursion, however deep the tree),
+    MAX_LINES_PER_NAME distinct lines per name: every identifier; every string that reads as a name (a getattr / hasattr
+    / setattr / delattr name, an ``__all__`` entry), and its leading name run as a getattr prefix ``run*`` (over-broad
+    on purpose: it may keep more alive, never less); ``self.*`` at every ``getattr`` / ``hasattr`` on ``self`` (a method
+    dispatch by computed name may reach any method of the reader's class family)."""
+    from tree_sitter import QueryCursor
+
+    captures = QueryCursor(_identifier_query()).captures(root)
+    found = [(node, key) for key in ("id", "s", "call") for node in captures.get(key, [])]
+    reads: dict[str, list[int]] = {}
+
+    def add(name: str, line: int) -> None:
+        lines = reads.setdefault(name, [])
+        if len(lines) < MAX_LINES_PER_NAME and (not lines or lines[-1] != line):
+            lines.append(line)
+
+    for node, key in sorted(found, key=lambda pair: (pair[0].start_byte, pair[1])):
+        line = node.start_point[0] + 1
+        if key == "id":
+            add(_text(node), line)
+        elif key == "s":
+            text = _text(node)
+            if _IDENT.fullmatch(text):
+                add(text, line)
+            if run := _IDENT.match(text):
+                add(run.group(0) + "*", line)
+        elif _getattr_on_self(node):
+            add("self.*", line)
+    return reads
+
+
+def _getattr_on_self(call: Any) -> bool:
+    fn, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
+    if fn is None or args is None or _text(fn) not in ("getattr", "hasattr"):
+        return False
+    first = next((a for a in args.named_children if a.type not in ("keyword_argument", "comment")), None)
+    return first is not None and _text(first) == "self"
+
+
+@functools.cache
+def _identifier_query() -> Any:
+    from tree_sitter import Query
+
+    return Query(PY_LANGUAGE, "(identifier) @id (string_content) @s (call function: (identifier)) @call")
 
 
 def _file_reads(
