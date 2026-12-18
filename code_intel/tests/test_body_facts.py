@@ -1738,6 +1738,108 @@ def test_a_changed_call_names_the_base_call_it_replaced() -> None:
     assert fact.base_line == line_of(base, "basicConfig") and "logging.INFO" in fact.what and "logging.DEBUG" in fact.what
 
 
+# -- cuts measured on clean public commits (cq-modequiv-f33f6ba): each twin goes quiet, each guard keeps its fact --------
+CUTS_PENDING = "module-fact noise cuts proposed from the clean-commit examples, not built yet"
+
+CUT_TWINS = [  # (name, path, base, head): no module kind may fire
+    ("a type alias modernised", PATH, "from typing import Tuple\n\nSpan = Tuple[int, int]\n", "Span = tuple[int, int]\n"),
+    ("a union alias rewritten with |", PATH, "from typing import Union\n\nValue = Union[int, str]\n", "Value = int | str\n"),
+    ("an alias narrowed to another type", PATH, "Headers = MutableMapping[str, str]\n", "Headers = Mapping[str, str]\n"),
+    (
+        "a typing maker from its other home",
+        PATH,
+        "import typing_extensions as te\n\nP = te.ParamSpec('P')\n",
+        "import typing as t\n\nP = t.ParamSpec('P')\n",
+    ),
+    (
+        "a packaging call changed",
+        "setup.py",
+        "import sys\n\nfrom setuptools import setup\n\nsetup(name='shop', version='1.0')\n",
+        "import sys\n\nfrom setuptools import setup\n\nif sys.version_info < (3, 10):\n    sys.stderr.write('3.10 or later')\n\nsetup(name='shop', version='1.1')\n",
+    ),
+    ("a new pattern compiled from a literal", PATH, "import re\n", "import re\n\nTOKEN = re.compile(r'[a-z]+')\n"),
+    (
+        "a new set built from this module's own names",
+        PATH,
+        "LOW = (1, 2)\nHIGH = (8, 9)\n",
+        "LOW = (1, 2)\nHIGH = (8, 9)\nEDGES = frozenset(LOW + HIGH)\n",
+    ),
+    ("a new string built from builtins over a range", PATH, "", "SAFE = ''.join(chr(i) for i in range(32, 127) if i not in (34, 60))\n"),
+]
+
+CUT_GUARDS = [  # (name, path, kind, base, head, marker): the same shapes reading a runtime value keep their fact
+    (
+        "a module alias swapped to another class",
+        PATH,
+        "module_value_changed",
+        "DEFAULT_CLIENT = Client\n",
+        "DEFAULT_CLIENT = AsyncClient\n",
+        "AsyncClient",
+    ),
+    ("a module map emptied", PATH, "module_value_changed", "ERRORS = {Timeout: ReadTimeout}\n", "ERRORS = {}\n", "ERRORS = {}"),
+    (
+        "a type alias turned into a runtime value",
+        PATH,
+        "module_value_changed",
+        "Handler = Callable[[int], None]\n",
+        "Handler = make_handler()\n",
+        "make_handler()",
+    ),
+    (
+        "an import-time call in a helper next to setup.py",
+        "setup_helpers.py",
+        "import_time_effect",
+        "import sys\n",
+        "import sys\n\nsys.stderr.write('Python 3.10 or later is needed')\n",
+        "sys.stderr.write(",
+    ),
+    (
+        "a new constant read from another module",
+        PATH,
+        "constant_added",
+        "from shop import config\n",
+        "from shop import config\n\nLIMITS = config.load_limits()\n",
+        "LIMITS = config",
+    ),
+    (
+        "a new constant built from another module's setting",
+        PATH,
+        "constant_added",
+        "from shop import settings\n",
+        "from shop import settings\n\nORDERS_URL = settings.HOST + '/orders'\n",
+        "ORDERS_URL =",
+    ),
+    (
+        "a new constant read from the environment",
+        PATH,
+        "constant_added",
+        "import os\n",
+        "import os\n\nDB_URL = os.environ['ORDERS_DB_URL']\n",
+        "DB_URL =",
+    ),
+    (
+        "a new constant from this file's location",
+        PATH,
+        "constant_added",
+        "from pathlib import Path\n",
+        "from pathlib import Path\n\nHERE = Path(__file__).parent\n",
+        "HERE =",
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "path", "base", "head"), CUT_TWINS, ids=[c[0] for c in CUT_TWINS])
+def test_a_noise_shape_from_clean_commits_yields_no_module_fact(name: str, path: str, base: str, head: str) -> None:
+    facts = [f for f in body_facts(path, base or None, head) if f.kind in MODULE_FACT_KINDS]
+    assert facts == []
+
+
+@pytest.mark.parametrize(("name", "path", "kind", "base", "head", "marker"), CUT_GUARDS, ids=[c[0] for c in CUT_GUARDS])
+def test_a_runtime_value_beside_a_cut_keeps_its_fact(name: str, path: str, kind: str, base: str, head: str, marker: str) -> None:
+    want = line_of(head, marker)
+    assert [f for f in body_facts(path, base, head) if f.kind == kind and f.line == want]
+
+
 @pytest.mark.parametrize("case", NOISE, ids=lambda c: c.name)
 def test_an_edit_a_reader_need_not_check_yields_no_fact(case: Case) -> None:
     assert body_facts(PATH, case.base, case.head) == []
