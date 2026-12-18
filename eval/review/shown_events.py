@@ -35,7 +35,8 @@ Either way the lines left uncredited make their file partial (``long_output``).
 - ``unplaced``: code printed from files the record does not name: a file named by a variable or a glob, ``xargs``, a
   python/node/ruby script that printed, a diff of another commit saved cut, a grep over several files without ``-n``,
   a ``$(...)`` whose output may be printed, and any program not known to show no code that printed (tests, linters,
-  build tools, a shell running a script file): the reader defaults to doubt, as it does for an event type it does
+  build tools, a shell running a script file; past a counter too, unless the output holds only counts, since a
+  counter does not count stderr): the reader defaults to doubt, as it does for an event type it does
   not know, and only a program on its list of ones that print names, counts or state (``ls``, ``find``, ``wc``,
   ``git status``, ...) keeps the draw whole;
 - ``relative_path``: a read named a path relative to a working directory the record does not say: after a ``cd`` to
@@ -78,6 +79,7 @@ import shlex
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -389,7 +391,8 @@ def _no_code(argv: Sequence[str]) -> bool:
     if not argv:
         return True
     prog, args = argv[0].rsplit("/", 1)[-1], argv[1:]
-    if prog in _NO_CODE_PROGS or prog in _QUIET or prog in ("source", ".") or (args and all(a in _ABOUT for a in args)):
+    about = _ABOUT - {"version", "help"} if prog in _SCRIPTS else _ABOUT  # a script file may be named "version"
+    if prog in _NO_CODE_PROGS or prog in _QUIET or prog in ("source", ".") or (args and all(a in about for a in args)):
         return not _runs_another(argv)  # find -exec, or a sourced script other than a venv's activate
     if prog == "git":
         operands = _operands(args, frozenset({"-C", "-c", "--git-dir", "--work-tree"}))
@@ -412,21 +415,27 @@ def _unknown(prog: str, args: Sequence[str], *, first: bool) -> str | None:
     return f"program:{prog}"
 
 
-def _counted(stages: Sequence[Sequence[str]]) -> bool:
-    """Whether a later stage of the pipe counts or tests its input instead of printing it (``| wc -l``, ``| grep -q``)."""
+#: A row a counter prints: ``wc``'s count (and file), ``grep -c``'s (``path:count`` over several files).
+_COUNT_ROW = re.compile(r"^\s*(?:\d+(?:\s+\S.*)?|\S+:\d+)\s*$")
+
+
+def _counted(stages: Sequence[Sequence[str]], output: str | None) -> bool:
+    """Whether a later stage of the pipe counts or tests its input instead of printing it (``| wc -l``, ``| grep -q``),
+    and the saved *output* (None: not saved) holds only what a counter prints. A counter counts only stdout: an earlier
+    stage's stderr, a traceback quoting the line it failed on, reaches the screen past it."""
+    counter = False
     for argv in stages:
         prog = argv[0].rsplit("/", 1)[-1]
-        if prog in _QUIET or (prog in ("grep", "egrep", "rg") and any(a in _NO_CODE for a in argv[1:])):
-            return True
-    return False
+        counter |= prog in _QUIET or (prog in ("grep", "egrep", "rg") and any(a in _NO_CODE for a in argv[1:]))
+    return counter and output is not None and all(_COUNT_ROW.match(r) for r in output.splitlines() if r.strip())
 
 
-_HEREDOC = re.compile(r"(?<![<\w])<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_HEREDOC = re.compile(r"(?<![<\w])<<(-?)\s*(?:(\\)|(['\"]))?([A-Za-z_][\w.-]*)(?(3)\3)")
 
 
 def _heredocs(script: str) -> tuple[str, list[str]]:
     """*script* without its here-documents' bodies (they are input, not commands), and the bodies bash expands (the
-    delimiter unquoted): a ``$(...)`` in one runs."""
+    delimiter not quoted, by quotes or a backslash): a ``$(...)`` in one runs."""
     lines: list[str] = []
     live: list[str] = []
     pending: list[tuple[str, bool, bool]] = []  # (delimiter, tabs stripped, expands)
@@ -443,39 +452,64 @@ def _heredocs(script: str) -> tuple[str, list[str]]:
                 body.append(line)
             continue
         lines.append(line)
-        pending.extend((m[3], bool(m[1]), not m[2]) for m in _HEREDOC.finditer(line))
+        pending.extend((m[4], bool(m[1]), not (m[2] or m[3])) for m in _HEREDOC.finditer(line))
     if pending and pending[0][2]:
         live.append("\n".join(body))  # never closed: the rest is its body
     return "\n".join(lines), live
 
 
-def _substitutions(script: str, *, quoted: bool = True) -> Iterator[str]:
-    """The commands of each ``$(...)`` and backquote bash runs in *script* (not inside single quotes; *quoted*: whether
-    quotes count at all, as they do not in a here-document's body). Arithmetic ``$((...))`` is not a command."""
+#: A command or process substitution, once masked: its output may hold code (CODE_SUB) or is known to hold none
+#: (NO_CODE_SUB). Each has a ``$``, so as a file name it names no file the record can place.
+CODE_SUB, NO_CODE_SUB = "$\x00code", "$\x00nocode"
+
+
+def _close(script: str, i: int, depth: int) -> int:
+    """The index just past the parenthesis that closes *depth* open ones, from *i* on."""
+    while i < len(script) and depth:
+        depth += {"(": 1, ")": -1}.get(script[i], 0)
+        i += 1
+    return i
+
+
+def _mask(script: str, *, quoted: bool = True) -> tuple[str, bool]:
+    """*script* with each ``$(...)``, backquote, ``<(...)`` and ``>(...)`` bash runs replaced by one word, CODE_SUB or
+    NO_CODE_SUB by whether its command may print code, and whether any may. What a command inside one prints goes
+    into the command around it, not to the screen, so no read inside one is credited: only what the outer command
+    prints can be. Arithmetic ``$((...))`` becomes ``0``. Nothing inside single quotes runs, nor ``<(`` inside double
+    quotes; *quoted*: whether quotes count at all (not in a here-document's body)."""
+    out: list[str] = []
+    code = False
     i, single, double = 0, False, False
     while i < len(script):
         c = script[i]
         if quoted and c == "\\" and not single:
-            i += 2  # an escaped character is literal
+            out.append(script[i : i + 2])  # an escaped character is literal
+            i += 2
             continue
         if quoted and c == "'" and not double:
             single = not single
         elif quoted and c == '"' and not single:
             double = not double
-        elif not single and script.startswith("$(", i) and not script.startswith("$((", i):
-            depth, j = 1, i + 2
-            while j < len(script) and depth:
-                depth += {"(": 1, ")": -1}.get(script[j], 0)
-                j += 1
-            yield script[i + 2 : j - 1]
+        elif not single and script.startswith("$((", i):
+            out.append("0")
+            i = _close(script, i + 3, 2)
+            continue
+        elif not single and (script.startswith("$(", i) or (not double and script.startswith(("<(", ">("), i)) or c == "`"):
+            if c == "`":
+                k = script.find("`", i + 1)
+                body, j = (script[i + 1 :], len(script)) if k < 0 else (script[i + 1 : k], k + 1)
+            else:
+                j = _close(script, i + 2, 1)
+                body = script[i + 2 : j - 1] if script[j - 1 : j] == ")" else script[i + 2 : j]
+            inner, may = _mask(body)
+            may = may or not all(_no_code(argv) for stages, _ in _pipelines(inner) for argv in stages if argv[0] not in (_OPEN, _CLOSE))
+            out.append(CODE_SUB if may else NO_CODE_SUB)
+            code |= may
             i = j
             continue
-        elif not single and c == "`":
-            j = script.find("`", i + 1)
-            yield script[i + 1 : j if j > i else len(script)]
-            i = len(script) if j < 0 else j + 1
-            continue
+        out.append(c)
         i += 1
+    return "".join(out), code
 
 
 def _named(path: str) -> bool:
@@ -631,11 +665,14 @@ def shown_by_command(
     out = Shown()
     pipe = _Pipe(script, output, saved, cwd, out, cut)
     commands, bodies = _heredocs(script)
-    inner = [*_substitutions(commands), *(s for b in bodies for s in _substitutions(b, quoted=False))]
-    if pipe.printed and not all(
-        _no_code(argv) for s in inner for stages, _ in _pipelines(s) for argv in stages if argv[0] not in (_OPEN, _CLOSE)
+    commands, _ = _mask(commands)
+    words = _words(commands)
+    if pipe.printed and (
+        any(_mask(b, quoted=False)[1] for b in bodies)  # an unquoted here-document prints its $(...)'s output
+        or any(w == "<<<" and CODE_SUB in v for w, v in pairwise(words))  # so does a here-string
+        or any(CODE_SUB in w and "=" in w for w in words)  # kept in a variable a later echo may print
     ):
-        pipe.flag("command_substitution")  # its output may be printed (``echo "$(cat f)"``, ``X=$(...); echo $X``)
+        pipe.flag("command_substitution")
     stack: list[str] = []
     for stages, to_file in _pipelines(commands):
         first = _bare(stages[0])
@@ -700,8 +737,10 @@ class _Pipe:
                 self.flag(launcher)  # it ran commands on files the record does not name
             return None
         for n, argv in enumerate(stages):
+            if argv[0].rsplit("/", 1)[-1] in ("echo", "printf") and any(CODE_SUB in a for a in argv[1:]) and self.printed:
+                self.flag("command_substitution")  # it prints what a command that may print code printed
             if why := _unknown(argv[0].rsplit("/", 1)[-1], argv[1:], first=n == 0):
-                if self.printed and not _counted(stages[n + 1 :]):
+                if self.printed and not _counted(stages[n + 1 :], self.output if self.saved else None):
                     self.flag(why)  # a program not known to show no code: what it printed may be any file's
                 return None
         for n, argv in enumerate(stages):
@@ -767,8 +806,8 @@ class _Pipe:
         if not files:
             return None
         if not all(_named(f) for f in files):
-            if self.printed:
-                self.flag("named_by_variable")  # which files, the record does not say
+            if self.printed:  # which files, the record does not say
+                self.flag("command_substitution" if any(CODE_SUB in f for f in files) else "named_by_variable")
             return None
         if ranges is None:
             for f in files:
@@ -919,7 +958,10 @@ class _Pipe:
                     self.out.partial_paths.setdefault(path, set()).add("long_output")  # its hunk went on past the save
             return None
         line_log = sub == "log" and any(a.startswith("-L") for a in rest)  # a range's history, with its lines
-        if sub in ("show", "log") and (any(a in _PATCH for a in rest) or line_log or sub == "show"):
+        history = sub in ("show", "log", "reflog", "whatchanged") or (sub == "stash" and "show" in rest)
+        printed_patch = history and any(r.startswith(("diff --git ", "diff --cc ", "@@ ", "@@@ ")) for r in self.output.splitlines())
+        if printed_patch or (sub in ("show", "log") and (any(a in _PATCH for a in rest) or line_log or sub == "show")):
+            # a patch, by its options or by what it printed (-U5, --cc, --patch-with-stat print one with no -p)
             if not self.printed:
                 return None
             if whole:
