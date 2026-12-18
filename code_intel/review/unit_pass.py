@@ -257,7 +257,8 @@ def verify(
 ) -> tuple[list[Issue], list[dict[str, Any]]]:
     """One verify call per finding (:data:`VERIFY_PROMPT`), with code-intel's evidence for it (:func:`evidence`; none
     without the *graph*): kept unless the answer is "yes, wrong at this commit" with a quoted line of the code it was
-    shown. Returns the kept issues and one record per finding."""
+    shown. A kept finding the answer says the base already had (``"at_base": "yes"``) becomes pre-existing, as a
+    reviewer's ``"new": false`` does (a blocker stays one). Returns the kept issues and one record per finding."""
     from code_intel.review.llm import _answer_object
 
     kept: list[Issue] = []
@@ -275,6 +276,7 @@ def verify(
         except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked
             answer = {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {type(exc).__name__}"}
         said = str(answer.get("wrong_at_this_commit", "")).strip().lower()
+        at_base = str(answer.get("at_base", "")).strip().lower()  # "": a prompt that does not ask
         proof = " ".join(str(answer.get("proof", "")).split())
         quoted = bool(proof) and proof in " ".join(shown.split())
         if said == "yes" and quoted:
@@ -282,9 +284,18 @@ def verify(
         else:
             outcome = {"no": "confirmed", "yes": "unquoted-yes"}.get(said, "unsure")
             issue.why += f"; verify ({model}): {outcome}" + (f": {proof}" if proof else "")
+            if at_base == "yes" and issue.severity != "blocker":
+                issue.severity, issue.why = "pre-existing", issue.why + "; verify: the base already had it"
             kept.append(issue)
         records.append(
-            {"unit": getattr(unit, "id", ""), "path": issue.path, "line": issue.line, "outcome": outcome, "kept": outcome != "dropped"}
+            {
+                "unit": getattr(unit, "id", ""),
+                "path": issue.path,
+                "line": issue.line,
+                "outcome": outcome,
+                "kept": outcome != "dropped",
+                "at_base": at_base,
+            }
         )
     return kept, records
 
@@ -292,10 +303,10 @@ def verify(
 def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], *, graph: bool, verify_calls: int) -> None:
     """The run in the report's stats: ``unit_review`` (counts) and ``units``: one record per unit, in review order:
     {id, kind, path, span, tokens, verdict, issues: [{path, line, what}] its call raised, verify: [{path, line,
-    outcome, kept}] for each grounded finding in its span, seconds}. Grounding runs before the verify calls."""
+    outcome, kept, at_base}] for each grounded finding in its span, seconds}. Grounding runs before the verify calls."""
     by_unit: dict[str, list[dict[str, Any]]] = {}
     for r in verify_records:
-        by_unit.setdefault(str(r["unit"]), []).append({k: r[k] for k in ("path", "line", "outcome", "kept")})
+        by_unit.setdefault(str(r["unit"]), []).append({k: r[k] for k in ("path", "line", "outcome", "kept", "at_base") if k in r})
     for rec in run_.records:
         rec["verify"] = by_unit.get(str(rec["id"]), [])
     if "" in by_unit:  # findings in no unit (a claim placed outside every unit's span)
