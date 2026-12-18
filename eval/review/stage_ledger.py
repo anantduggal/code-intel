@@ -193,8 +193,9 @@ def silent_units(stats: dict[str, Any]) -> dict[str, str]:
 
 
 def units_at(stats: dict[str, Any], gold: Gold) -> dict[str, Any]:
-    """The units around *gold*: how many units' spans hold it, their verdicts (``silent``: never answered), and how
-    many units that never answered sit in the gold's file with no span in the report. Counts only."""
+    """The units around *gold*: how many units' spans hold it, their verdicts (``silent``: never answered), how many
+    units that never answered sit in the gold's file with no span in the report, and how the holding units answered
+    the unit questions (:func:`answered_at`). Counts and question keys only, never an answer's text."""
     silent = silent_units(stats)
     holding = [u for u in _units(stats) if _holds(u, gold)]
     spanned = {str(u.get("id")) for u in _units(stats) if u.get("span")}
@@ -203,6 +204,26 @@ def units_at(stats: dict[str, Any], gold: Gold) -> dict[str, Any]:
         "covering": len(holding),
         "verdicts": dict(Counter("silent" if str(u.get("id")) in silent else str(u.get("verdict") or "none") for u in holding)),
         "silent_in_file": sum(1 for uid, path in silent.items() if uid not in spanned and _clean(path) in files),
+    } | answered_at(stats, holding)
+
+
+def _draws(unit: dict[str, Any]) -> list[dict[str, Any]]:
+    """A unit record's per-draw answers to the unit questions (``answers``: one {question key: line} per answered
+    draw)."""
+    return [d for d in unit.get("answers") or [] if isinstance(d, dict)]
+
+
+def answered_at(stats: dict[str, Any], holding: list[dict[str, Any]]) -> dict[str, Any]:
+    """How the units holding the gold answered the unit questions: the draws recorded, each question key by the draws
+    that answered it (a non-empty line), and the keys no such draw answered. The questions asked are the keys any unit
+    of the review answered (every unit gets the same question set). Empty when the review records no answers."""
+    asked = {str(k) for u in _units(stats) for d in _draws(u) for k in d}
+    draws = [d for u in holding for d in _draws(u)]
+    answered = Counter(str(k) for d in draws for k, v in d.items() if str(v or "").strip())
+    return {
+        "answer_draws": len(draws),
+        "answered": dict(sorted(answered.items())),
+        "unanswered": sorted(asked - set(answered)) if draws else [],
     }
 
 
@@ -371,12 +392,25 @@ def counts(rows: Sequence[dict[str, Any]], stages: Sequence[str]) -> dict[str, A
             "by_stage": {s: stage[s] for s in stages if stage[s]},
             "never_drafted_hidden": dict(Counter(h for r in never for h in r["hidden"] or ["none"])),
             "never_drafted_units": dict(Counter(_cover(r.get("units_at") or {}) for r in never)),
+            "never_drafted_answers": _answer_counts(never),
             "drafted_in": dict(Counter(s for r in mine for s in r["drafted_in"])),
             "final_cut_disputed": sum(bool(r.get("disputed")) for r in mine),
             "near_at": dict(sorted(Counter(k for r in mine for k in r.get("near_at") or []).items())),
             "items_at": _items_counts(mine),
         }
     return out
+
+
+def _answer_counts(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Over the never-drafted golds whose holding units recorded answers: how many, and per question key, how many
+    golds had it answered by some draw and how many had it answered by none."""
+    at = [r.get("units_at") or {} for r in rows]
+    with_draws = [a for a in at if a.get("answer_draws")]
+    return {
+        "golds_with_answer_draws": len(with_draws),
+        "answered": dict(sorted(Counter(k for a in with_draws for k in a.get("answered") or {}).items())),
+        "unanswered": dict(sorted(Counter(k for a in with_draws for k in a.get("unanswered") or []).items())),
+    }
 
 
 def _cover(at: dict[str, Any]) -> str:
