@@ -6,12 +6,15 @@ description: Review a code change (a PR, a branch, a diff) by querying the code-
 # Review a change with code-intel
 
 code-intel knows this repository's symbols, calls, references, history and checks. Query it in a LOOP. Never judge code
-outside the diff from memory or a guess. Use the tools you are given and skip one that is absent. (The MCP server
-serves every tool named here with `CODE_INTEL_TOOLS=core,advanced,coupling,detect_changes,diff_impact`.)
+outside the diff from memory or a guess. Use the tools you are given and skip one that is absent, except code-intel's
+review context: step 1 says where to get it. (The MCP server serves the other tools named here with
+`CODE_INTEL_TOOLS=core,advanced,coupling,detect_changes,diff_impact`.)
 
-1. **The change.** Call `review_context` for the change. It gives the changed symbols and code-intel's flags. Where it
-   is absent, `detect_changes` for BASE..HEAD gives the changed symbols. Read the diff hunks, and the old version of
-   anything rewritten or moved.
+1. **code-intel's review context, first.** Start from code-intel's answer for the change: the changed symbols, and
+   every flag it raises with its proof and code. If your prompt already holds it (it opens with `## CODE-INTEL FLAGS`
+   or `## FLAGGED PLACES`), read it there. Otherwise call `review_context`; where that tool is absent, run
+   `code-intel review-context BASE..HEAD --format markdown` in the shell. Do not judge before you have read it. Then
+   read the diff hunks, and the old version of anything rewritten or moved.
 2. **Outside the diff, one or two levels.**
    - `callers` of each changed symbol, and `impact` with `max_depth=2` for a public symbol or a hub. Its callers
      follow every reference: calls, imports, subclasses, type uses;
