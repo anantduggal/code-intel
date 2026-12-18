@@ -24,10 +24,15 @@ review context: step 1 says where to get it. (The MCP server serves the other to
 3. **code-intel's flags.** The flags from `review_context` cover the shallow classes: signatures, async, None returns,
    exceptions, required fields, config keys, repo rules. Check each flag's proof lines. At confidence >= 0.9 a flag is
    a graph fact: confirm it, don't re-derive it. `section` says where it belongs (in-pr, pre-existing or design).
+   When the review context has a section headed `## Peers and contracts`, it holds facts outside the diff: what the
+   repository's functions the change calls raise or return (None included), how other code calls them, and the other
+   code that reads or writes the data the change touches. Check first any call that breaks a contract shown, and any
+   reader or writer the change should have updated with it.
 4. **Can you break it?** Spend most of the budget here. For each changed behaviour, work through the angles that can
    apply. Each hypothesis names the scenario that breaks it: the input, the state, and the order of events.
-   - (a) **Invariant.** What must stay true? Find every reader and writer of the state it touches: `impact` on the
-     field or attribute, and `search` for a column, key or table name. Which of them can now see the invariant broken?
+   - (a) **Invariant.** What must stay true? Find every reader and writer of the state it touches: start from those
+     in `## Peers and contracts`, then `impact` on the field or attribute, and `search` for a column, key or table
+     name. Which of them can now see the invariant broken?
    - (b) **Equivalence.** For a refactor or moved logic, is the new code equivalent to the old? Find the input where
      they differ: NULL or empty, case, duplicates, ordering, pagination, time zones, rounding. Logic moved between
      layers (application code to a query, client to server) is where this usually breaks.
