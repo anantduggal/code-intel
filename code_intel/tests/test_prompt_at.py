@@ -186,3 +186,101 @@ def test_a_real_review_is_read_model_free_and_writes_no_text(git_repo, tmp_path,
     assert "return None" in (prompts / f"{own['prompts'][0]}.txt").read_text()  # the very prompt its call carried
     for text in (printed, out.read_text()):
         assert "shop/" not in text and "total" not in text and "rate(" not in text and "return" not in text
+
+
+# -- --units-out: every unit verbatim, the whole-change call, and why callers were not shown --------------------------
+
+
+def test_why_a_units_prompt_showed_no_callers_is_named():
+    """Callers shown, some shown with more left out, all left out by the unit's budget or cap, none found by the graph,
+    or no context attached at all."""
+    from dataclasses import replace
+
+    base = replace(unit(), graph=True)
+    caller = [item("caller", 41)]
+    assert pa.caller_cut(replace(unit(), graph=False)) == "no_graph"
+    assert pa.caller_cut(replace(base, context=caller)) == "shown"
+    assert pa.caller_cut(replace(base, context=caller, more={"callers": 3})) == "shown_some_cut"
+    assert pa.caller_cut(replace(base, more={"callers": 2})) == "budget_or_cap"
+    assert pa.caller_cut(base) == "none_found"
+
+
+def test_a_units_record_carries_what_its_prompt_showed_verbatim():
+    """The shown runs and the items (with their code) as the unit had them, its calls by hash, what it left out, and its
+    own numbered items: None on a pin that numbers none, a list on one that does."""
+    from dataclasses import replace
+
+    u = replace(
+        unit(
+            shown=[(CART, 41, 41, "diff"), (CART, 30, 60, "body"), (CART, 12, 12, "base-diff")],
+            context=[item("callee", 70, 72, code="def rate(x):")],
+            own=[{"n": "E3"}],
+            parts=["p1", "p2"],
+        ),
+        kind="method",
+        more={"callers": 4},
+        cut=["body: 20 of 31 lines shown"],
+        graph=True,
+    )
+    rec = pa.unit_record(u, numbered=True)
+    assert rec["shown"] == [[CART, 41, 41, "diff"], [CART, 30, 60, "body"], [CART, 12, 12, "base-diff"]]
+    assert rec["items"] == [item("callee", 70, 72, code="def rate(x):")] and rec["parts"] == [pa._sha("p1"), pa._sha("p2")]
+    assert (rec["kind"], rec["sent"], rec["more"], rec["cut"], rec["asked"], rec["caller_cut"]) == (
+        "method",
+        True,
+        {"callers": 4},
+        ["body: 20 of 31 lines shown"],
+        ["E3"],
+        "budget_or_cap",
+    )
+    assert pa.unit_record(u, numbered=False)["asked"] is None
+
+
+def test_the_whole_change_call_is_every_prompt_no_unit_sent_and_its_hash_is_checked():
+    u = unit(parts=["unit part"])
+    got = pa.Capture([u], None, "", calls=["whole one", "unit part", "whole one", "whole two"], rebuilt_sha256="abc")
+    assert pa.whole_record(got, "abc") == {
+        "parts": [pa._sha("whole one"), pa._sha("whole two")],
+        "recorded_sha256": "abc",
+        "rebuilt_sha256": "abc",
+        "match": True,
+    }
+    assert pa.whole_record(got, "def")["match"] is False
+    assert pa.whole_record(got, None)["match"] is None
+
+
+def test_units_out_lists_every_unit_and_the_whole_change_call_of_a_real_review(git_repo, tmp_path, capsys):
+    """Whole change plus units: every unit the run built, once per change; the whole-change prompt by hash, with every
+    prompt in --prompt-dir; the arm's recorded hash checked against the rebuilt review's own."""
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/helpers.py", HELPERS)
+    repo.write("shop/cart.py", CART_BASE)
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD)
+    repo.commit("an empty cart has no total")
+    gold = {"repo": str(repo.path), "range": "HEAD~1..HEAD", "gold": ["shop/cart.py", 6, 6], "defect": "d1", "arm": "t", "pr": 7}
+
+    def run(review: dict | None) -> dict:
+        row = gold | ({"review": "arm.json"} if review is not None else {})
+        if review is not None:
+            (tmp_path / "arm.json").write_text(json.dumps(review))
+        (tmp_path / "runs.jsonl").write_text(json.dumps(row) + "\n")
+        argv = ["--runs", str(tmp_path / "runs.jsonl"), "--extra", "--units --no-cache"]
+        assert pa.main([*argv, "--units-out", str(tmp_path / "units.jsonl"), "--prompt-dir", str(tmp_path / "p")]) == 0
+        capsys.readouterr()
+        (change,) = [json.loads(x) for x in (tmp_path / "units.jsonl").read_text().splitlines()]
+        return change
+
+    change = run(None)
+    assert (change["range"], change["pr"], change["ids"], change["error"]) == ("HEAD~1..HEAD", 7, ["d1"], None)
+    total = next(u for u in change["units"] if u["id"].startswith("shop/cart.py:total"))
+    assert total["sent"] and total["kind"] == "function" and any(s[3] == "diff" for s in total["shown"]) and total["asked"] is None
+    assert change["whole"]["parts"], "the whole-change call went out"
+    for sha in [*total["parts"], *change["whole"]["parts"]]:
+        assert (tmp_path / "p" / f"{sha}.txt").is_file()
+    assert change["whole"]["match"] is None  # no arm review named
+    rebuilt = change["whole"]["rebuilt_sha256"]
+    if rebuilt is not None:  # the review records its whole-change prompt's hash
+        assert run({"stats": {"model_prompt": {"sha256": rebuilt}}})["whole"]["match"] is True
+        assert run({"stats": {"model_prompt": {"sha256": "0" * 64}}})["whole"]["match"] is False
