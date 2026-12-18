@@ -1,0 +1,162 @@
+"""The prompts of a unit review. A pull request is split into its changed units (a function, a method or a
+module-level block). A model reviews each unit alone with one general question set, then one call per finding asks
+whether that finding is wrong at the commit. Text only: the units are built and the calls run elsewhere. Nothing
+here names a kind of bug from one repository.
+
+Both arms of an evaluation read the same text. The arm without code-intel's graph gets :data:`NO_CONTEXT` in place
+of the :data:`CONTEXT` block, so the two arms differ in that block alone."""
+
+from __future__ import annotations
+
+#: what a review asks of every unit, in the order it reads the code: the unit's own logic, then what crosses its edge
+#: (callers, errors), then what it shares (state, concurrency), then what should have changed along with it
+UNIT_QUESTIONS: tuple[tuple[str, str], ...] = (
+    (
+        "logic",
+        "Logic: does the new code do what its name, its docstring and the description say, for every input it can "
+        "get (empty, zero, None, one item, the edge of a range or loop, a value of another type)? Check each changed "
+        "condition and each changed computation.",
+    ),
+    (
+        "callers",
+        "Callers: does a caller rely on something this change alters: the return value, its type or None, an "
+        "exception raised or no longer raised, an argument's meaning, order or default, a side effect? Read each "
+        "caller's line, and name the one that breaks.",
+    ),
+    (
+        "errors",
+        "Error paths: when a step here fails (an exception, a None or missing value, an empty result, a timeout), "
+        "does the new code still release what it holds, report the failure and return what its callers handle? Is "
+        "an error now swallowed, or raised where no caller catches it?",
+    ),
+    (
+        "state",
+        "State and data: does every write that needs a matching update still get it? Are counts, caches and indexes "
+        "kept in step? Is nothing left half done when a step fails, and does no reader see a stale or partial value?",
+    ),
+    (
+        "concurrency",
+        "Concurrency: if this runs more than once at the same time (threads, async tasks, requests, retries), can two "
+        "runs interleave badly: a check and then an act on shared state, an await between a read and its write, a "
+        "lock not held, work done twice or lost?",
+    ),
+    (
+        "left_behind",
+        "Left behind: does the change miss something that should change with it: another branch, overload or copy "
+        "of the same logic, a caller or a test still on the old behaviour, a constant, setting, schema or message "
+        "that now disagrees?",
+    ),
+)
+
+#: the context block code-intel's graph gives a unit: direct neighbours only. An empty part reads "none found", which
+#: is a fact about the code (code-intel found none), unlike the arm that is given no context
+CONTEXT = """What code-intel shows around this unit (direct neighbours only):
+Callers, each by its calling line:
+{callers}
+Callees, each by its line:
+{callees}
+Tests that reach it:
+{tests}
+Other units of this change that it calls or that call it:
+{linked}"""
+
+NONE_FOUND = "none found"
+
+NO_CONTEXT = "Nothing outside this unit is shown: judge from the change, the unit's body and the description."
+
+UNIT_PROMPT = """You review ONE unit of a pull request: {unit}. Decide whether this change introduces a bug in this \
+unit, or through it in code that uses it.
+
+The pull request's description:
+{description}
+
+The change to this unit (its hunks, head line numbers):
+{diff}
+
+The unit's whole new body (head line numbers):
+{body}
+
+{context}
+
+Answer each question for this unit, from the code shown:
+{questions}
+
+Report a bug only when the code shown shows how it happens: the changed line, and for a caller, state or concurrency \
+bug the line where it breaks. A doubt the code shown cannot settle is not a bug. A question that does not apply gets \
+"does not apply". Style, naming, comments, type hints and missing tests are not bugs. One defect per issue.
+
+Answer with one JSON object and nothing else, "answers" first:
+{schema}
+Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable \
+assumption about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion. "verdict" is "bug" exactly \
+when "issues" is not empty. Copy each evidence line from the code shown, with its path and line."""
+
+_ISSUE = (
+    '{{"path": "<file>", "line": <head line>, "symbol": "<function or class>", "what": "<ONE sentence: what goes '
+    'wrong, and for which input, caller or interleaving>", "confidence": <0-10>, "evidence": [{{"kind": '
+    '"caller|callee|test|diff", "path": "<file>", "line": <line>, "text": "<the line, copied>"}}], "fix": "<one '
+    'sentence>"}}'
+)
+
+VERIFY_PROMPT = """You check one finding a reviewer reported about a pull request, against the code at the pull \
+request's head.
+
+The finding:
+{finding}
+
+The code around it (head line numbers):
+{code}
+
+The whole body of the unit it is in:
+{body}
+
+The change:
+{diff}
+
+Is this finding wrong at this commit? It is wrong when the code shown makes the failure impossible (a guard, a \
+check, a type, a default, an earlier return) or does not do what the finding says it does. Read the lines the \
+finding names before you answer.
+- "yes": it is wrong. Quote the one line, exactly as shown, that proves it.
+- "no": the code shown lets the failure happen. Quote the line where it happens.
+- "unsure": the code shown settles neither, and "proof" is empty.
+
+Answer with one JSON object and nothing else:
+{{"wrong_at_this_commit": "yes" | "no" | "unsure", "proof": "<one line copied from the code shown, or empty>"}}"""
+
+
+def _schema() -> str:
+    answers = ", ".join(f'"{key}": "<one line: what you checked, and what you found>"' for key, _ in UNIT_QUESTIONS)
+    return '{"answers": {' + answers + '}, "verdict": "bug" | "no bug", "issues": [' + _ISSUE.format() + "]}"
+
+
+def unit_prompt(
+    *,
+    unit: str,
+    diff: str,
+    body: str,
+    description: str = "",
+    callers: str | None = None,
+    callees: str | None = None,
+    tests: str | None = None,
+    linked: str | None = None,
+) -> str:
+    """The prompt for one unit. Every graph part None is the arm without the graph (:data:`NO_CONTEXT`); with the
+    graph, an empty part reads :data:`NONE_FOUND`. Each part is one line per item, as code-intel lists them."""
+    parts = {"callers": callers, "callees": callees, "tests": tests, "linked": linked}
+    shown = any(v is not None for v in parts.values())
+    context = CONTEXT.format(**{k: (v or "").strip() or NONE_FOUND for k, v in parts.items()}) if shown else NO_CONTEXT
+    questions = "\n".join(f"{n}. {text}" for n, (_, text) in enumerate(UNIT_QUESTIONS, 1))
+    return UNIT_PROMPT.format(
+        unit=unit,
+        description=description.strip() or "(none given)",
+        diff=diff,
+        body=body,
+        context=context,
+        questions=questions,
+        schema=_schema(),
+    )
+
+
+def verify_prompt(*, finding: str, code: str, body: str, diff: str) -> str:
+    """The prompt that asks whether one finding is wrong at the commit."""
+    return VERIFY_PROMPT.format(finding=finding, code=code, body=body, diff=diff)

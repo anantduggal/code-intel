@@ -1,0 +1,59 @@
+"""The prompts of a unit review (code_intel/review/unit_prompts.py): one unit, one general question set, an answer
+whose shape the review reads; and one verification call per finding."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from code_intel.review import unit_prompts as up
+
+UNIT = {
+    "unit": "shop.cart.total (shop/cart.py:1-4)",
+    "diff": "@@ -1,2 +1,4 @@\n def total(items):\n+    if not items:\n+        return None\n     return sum(items)",
+    "body": "1 | def total(items):\n2 |     if not items:\n3 |         return None\n4 |     return sum(items)",
+    "description": "An empty cart has no total.",
+}
+
+
+def _schema(prompt: str) -> dict:
+    line = prompt.split('"answers" first:\n', 1)[1].splitlines()[0]
+    filled = re.sub(r"<[^>]*>", "0", line).replace('"bug" | "no bug"', '"bug"')
+    return json.loads(filled)
+
+
+def test_a_unit_prompt_asks_every_question_and_the_answer_has_one_line_per_question_then_the_issues():
+    prompt = up.unit_prompt(**UNIT, callers="shop/api.py:5  return total(items) + 1", callees="", tests=None, linked="")
+
+    assert all(f"{n}. {text}" in prompt for n, (_, text) in enumerate(up.UNIT_QUESTIONS, 1))
+    schema = _schema(prompt)
+    assert list(schema) == ["answers", "verdict", "issues"]
+    assert list(schema["answers"]) == [key for key, _ in up.UNIT_QUESTIONS]
+    assert set(schema["issues"][0]) == {"path", "line", "symbol", "what", "confidence", "evidence", "fix"}
+    assert set(schema["issues"][0]["evidence"][0]) == {"kind", "path", "line", "text"}
+
+
+def test_with_the_graph_an_empty_part_reads_none_found_and_without_it_the_context_is_one_fixed_sentence():
+    with_graph = up.unit_prompt(**UNIT, callers="shop/api.py:5  return total(items) + 1", callees="", tests=None, linked="")
+    without = up.unit_prompt(**UNIT)
+
+    assert "shop/api.py:5  return total(items) + 1" in with_graph and with_graph.count(up.NONE_FOUND) == 3
+    assert up.NO_CONTEXT in without and "Callers, each" not in without and up.NONE_FOUND not in without
+    assert with_graph.replace(up.CONTEXT.split("\n", 1)[0], "").count("\n") > without.count("\n")  # the block alone differs
+    assert without.split(up.NO_CONTEXT)[0] == with_graph.split("What code-intel shows")[0]
+
+
+def test_code_with_braces_is_shown_as_it_is_and_an_empty_description_says_so():
+    prompt = up.unit_prompt(**{**UNIT, "body": "1 | x = {'a': f'{y}'}", "description": " "})
+
+    assert "1 | x = {'a': f'{y}'}" in prompt and "(none given)" in prompt
+
+
+def test_the_verify_prompt_asks_if_the_finding_is_wrong_at_the_commit_with_a_quoted_proof():
+    prompt = up.verify_prompt(
+        finding="total returns None for an empty cart (shop/cart.py:3)", code="3 | return None", body=UNIT["body"], diff=UNIT["diff"]
+    )
+
+    answer = json.loads(re.sub(r"<[^>]*>", "", prompt.rsplit("\n", 1)[1]).replace('"yes" | "no" | "unsure"', '"no"'))
+    assert answer == {"wrong_at_this_commit": "no", "proof": ""}
+    assert "shop/cart.py:3" in prompt and "3 | return None" in prompt
