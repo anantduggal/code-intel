@@ -78,7 +78,7 @@ def entry_point(ix: Index, sid: str) -> str:
 
     A framework calls an entry point, and its tests reach it through a test client or a wrapper, so the graph's count
     of its callers and tests says nothing: "0 callers" there means unknown, never none."""
-    if any(e.type == EdgeType.ROUTES_TO for e in ix.incoming.get(sid, [])):
+    if ix.routes.get(sid):
         return "route handler"
     node = ix.symbols.get(sid)
     for kind, rx in _ENTRY_DECORATORS:
@@ -111,6 +111,7 @@ class Index:
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
+    routes: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))  # handler -> what routes to it
     siblings: SiblingIndex | None = None
     walked: set[str] = field(default_factory=set)
     frameworks: frozenset[str] = frozenset()
@@ -144,6 +145,8 @@ class Index:
             if e.type in REF_EDGES:
                 ix.incoming[e.target_id].append(e)
                 ix.outgoing[e.source_id].append(e)
+            elif e.type == EdgeType.ROUTES_TO and e.source_id in ix.nodes:
+                ix.routes[e.target_id].append(ix.nodes[e.source_id])
         return ix
 
     def callers(self, sid: str) -> list[Edge]:
