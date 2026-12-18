@@ -48,12 +48,18 @@ counts split by it. Relative paths are read from the runs file's folder. Each ch
 Run it in the arm's environment (its ``CODE_INTEL_REVIEW_*`` switches) with the arm's graph cache warm, because the
 review builds a graph when none is cached. It prints counts only. ``--out`` rows hold labels and no text, and stay next
 to the data. A review that fails is counted as ``error`` with the exception's type only.
+
+``--private FILE`` and ``--prompt-dir DIR`` are PRIVATE and stay next to the data. Per gold, ``--private`` lists the
+units that hold it, then the sent units whose calls carried something near it, each with the sha256 of every call's
+prompt in order. ``--prompt-dir`` writes those prompts as ``<sha256>.txt``, so a later read uses exactly the prompts
+the rerun built, which are the model's when the tree, switches and flags are the arm's.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib
 import json
 import re
@@ -520,6 +526,60 @@ def _rows_of(runs: Path) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
     return groups
 
 
+def private_row(units: Sequence[UnitView], gold: Gold, n: int = NEAR) -> dict[str, Any]:
+    """PRIVATE (unit ids hold paths and names): the units that hold the gold, then the sent units whose calls carried
+    something near it, each with the sha256 of every call's prompt in order. The same tree, switches and flags as the
+    arm build the same prompts, so a read of these is a read of the prompts the model saw."""
+    held = [u for u in units if holds(u, gold)]
+    ids = {u.id for u in held}
+    near = [u for u in units if u.id not in ids and any(_carried(p, *_near_in(u, gold, n)) for p in u.parts or [])]
+    listed = [
+        {"unit": u.id, "holds": u.id in ids, "sent": bool(u.parts), "prompts": [_sha(p) for p in u.parts or []]} for u in [*held, *near]
+    ]
+    return {"id": gold.id, "arm": _arm(gold), "units": listed} | ({"stage": gold.stage} if gold.stage else {})
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+@dataclass
+class _Out:
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    private: list[dict[str, Any]] = field(default_factory=list)
+    prompts: dict[str, str] = field(default_factory=dict)  # sha256 -> the prompt, for --prompt-dir only
+
+
+def _run(args: argparse.Namespace) -> _Out:
+    out = _Out()
+    for (repo, rng, desc), mine in _rows_of(Path(args.runs)).items():
+        units, facts, error = capture(repo, rng, description=desc, extra=shlex.split(args.extra))
+        for raw in mine:
+            gold = gold_of(raw)
+            if error:
+                out.rows.append({"id": gold.id, "arm": _arm(gold), "error": error})
+                continue
+            source = head_source(repo, rng, gold.spans[0][0])
+            owner = owner_at(source, gold.spans[0][1]) if source is not None else None
+            out.rows.append(gold_row(units, facts, gold, owner, args.near))
+            out.private.append(private_row(units, gold, args.near))
+            listed = {x["unit"] for x in out.private[-1]["units"]}
+            out.prompts |= {_sha(p): p for u in units if args.prompt_dir and u.id in listed for p in u.parts or []}
+    return out
+
+
+def _write(args: argparse.Namespace, out: _Out) -> None:
+    if args.out:
+        Path(args.out).write_text("".join(json.dumps(r) + "\n" for r in out.rows))
+    if args.private:
+        Path(args.private).write_text("".join(json.dumps(r) + "\n" for r in out.private))
+    if args.prompt_dir:
+        folder = Path(args.prompt_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        for sha, text in out.prompts.items():
+            (folder / f"{sha}.txt").write_text(text)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="prompt_at", description="What each unit's prompt showed at each missed gold. Counts only.")
     parser.add_argument(
@@ -529,23 +589,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--extra", default="", help="the arm's review flags, e.g. '--units --flags-last --peers'")
     parser.add_argument("--near", type=int, default=NEAR, help="the scorer's location window, in lines (default 10)")
     parser.add_argument("--out", help="the per-gold rows (labels only, no text): keep them next to the data")
+    parser.add_argument("--private", help="PRIVATE: per gold, the unit ids at it and the sha256 of each call's prompt")
+    parser.add_argument("--prompt-dir", help="PRIVATE: write those prompts here as <sha256>.txt")
     args = parser.parse_args(argv)
     if args.tree:
         sys.path.insert(0, str(Path(args.tree).resolve()))
-    rows: list[dict[str, Any]] = []
-    for (repo, rng, desc), mine in _rows_of(Path(args.runs)).items():
-        units, facts, error = capture(repo, rng, description=desc, extra=shlex.split(args.extra))
-        for raw in mine:
-            gold = gold_of(raw)
-            if error:
-                rows.append({"id": gold.id, "arm": _arm(gold), "error": error})
-                continue
-            source = head_source(repo, rng, gold.spans[0][0])
-            owner = owner_at(source, gold.spans[0][1]) if source is not None else None
-            rows.append(gold_row(units, facts, gold, owner, args.near))
-    if args.out:
-        Path(args.out).write_text("".join(json.dumps(r) + "\n" for r in rows))
-    print(json.dumps({"near": args.near, "arms": counts(rows)}, indent=1))
+    out = _run(args)
+    _write(args, out)
+    print(json.dumps({"near": args.near, "arms": counts(out.rows)}, indent=1))
     return 0
 
 
