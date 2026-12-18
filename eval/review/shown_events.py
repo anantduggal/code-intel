@@ -33,7 +33,11 @@ Either way the lines left uncredited make their file partial (``long_output``).
 - ``cut``: an MCP reply, or a command output whose places come from its text (grep rows over several files, diff
   rows), was saved cut at :data:`CUT` characters (a grep of one named file saved cut leaves only that file in doubt);
 - ``unplaced``: code printed from files the record does not name: a file named by a variable or a glob, ``xargs``, a
-  python/node/ruby script that printed, a diff of another commit saved cut, a grep over several files without ``-n``;
+  python/node/ruby script that printed, a diff of another commit saved cut, a grep over several files without ``-n``,
+  a ``$(...)`` whose output may be printed, and any program not known to show no code that printed (tests, linters,
+  build tools, a shell running a script file): the reader defaults to doubt, as it does for an event type it does
+  not know, and only a program on its list of ones that print names, counts or state (``ls``, ``find``, ``wc``,
+  ``git status``, ...) keeps the draw whole;
 - ``relative_path``: a read named a path relative to a working directory the record does not say: after a ``cd`` to
   home, ``-``, a variable, or above where the command started (``cd`` to a named folder is followed, back out of a
   subshell too, as is a ``cwd`` the event saved);
@@ -45,9 +49,10 @@ Either way the lines left uncredited make their file partial (``long_output``).
 - ``reads_not_saved``: the draw's own file reads are counted, not saved (a Claude draw's).
 
 ``reason_detail`` says where each draw-wide ``cut`` and ``unplaced`` came from: ``cut:mcp:<tool>``, ``cut:git diff``,
-``cut:grep``; ``unplaced:script:<prog>``, ``unplaced:xargs``, ``unplaced:find_exec``, ``unplaced:nested_shell``,
+``cut:grep``; ``unplaced:script:<prog>``, ``unplaced:program:<prog>`` (``program:git cat-file``), ``unplaced:xargs``,
+``unplaced:find_exec``, ``unplaced:nested_shell``, ``unplaced:shell_script``, ``unplaced:command_substitution``,
 ``unplaced:named_by_variable``, ``unplaced:grep_unnumbered``, ``unplaced:other_commit_cut``, ... So a read-out can tell
-which source to scope next.
+which source to scope next, and which program to read rather than doubt.
 
 ``partial_paths`` lists the repo paths whose unshown lines are unknown for reasons that touch only that file, with
 the reasons counted in ``path_reasons``: ``long_output``, ``cut`` (a grep of that file alone, saved cut), and
@@ -112,8 +117,45 @@ _QUIET = frozenset({"wc", "true", "false", "echo", "printf", "test", "["})
 _SCRIPTS = frozenset({"python", "python3", "ruby", "node"})
 #: Run a script over the files it names: what they print is from those files, unplaced.
 _FILTERS = frozenset({"awk", "gawk", "perl", "jq", "cut", "sort", "uniq", "tr", "column"})
+#: Filters whose first operand is their program, not a file (unless ``-f``/``-e`` gave it).
+_PROGRAM_FIRST = frozenset({"awk", "gawk", "perl", "jq"})
+#: Filter options that take a value.
+_FILTER_OPTS = frozenset({"-F", "-v", "-f", "-e", "-E", "-d", "-c", "-b", "-k", "-t", "-o", "-T", "-S", "-s", "-w", "--arg"})
 #: Words that lead a command without being it.
 _KEYWORDS = frozenset({"if", "then", "do", "else", "elif", "while", "until", "!", "time", "nohup", "command", "exec", "builtin", "{"})
+#: Run the command after them, with the options that take a value.
+_WRAPPERS = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "ionice": frozenset({"-c", "-n", "--class", "--classdata"}),
+}
+#: Programs known to print no code of the repo: names, counts, state, and shell words that print nothing. Any other
+#: program that printed may have printed code from any file (tests, linters, build tools, scripts), so it puts the draw
+#: in doubt, as an event of an unknown type does.
+_NO_CODE_PROGS = frozenset(
+    {
+        *("ls", "find", "fd", "tree", "du", "df", "stat", "file", "pwd", "realpath", "readlink", "basename", "dirname"),
+        *("which", "whereis", "type", "hash", "date", "uname", "whoami", "id", "hostname", "printenv", "nproc", "ps"),
+        *("mkdir", "rmdir", "rm", "cp", "mv", "touch", "chmod", "ln", "sleep", "cmp", "sha256sum", "shasum", "md5sum"),
+        *("cksum", "tokei", "cloc", "pip", "pip3", "clear", "tput", "jobs", "kill", "wait", "trap", "ulimit", "umask"),
+        *("exit", "return", "export", "set", "unset", "shopt", "alias", "unalias", "popd", "dirs", "read", "local"),
+        *("declare", "shift", "break", "continue", ":", "for", "case", "select", "function", "[["),
+    }
+)
+#: Arguments that ask a program about itself, not the repo.
+_ABOUT = frozenset({"--version", "-V", "--help", "-h", "version", "help"})
+#: git commands that print no code of the repo (unless asked for a patch).
+_GIT_NO_CODE = frozenset(
+    {
+        *("status", "log", "branch", "rev-parse", "remote", "config", "ls-files", "ls-tree", "rev-list", "tag"),
+        *("describe", "merge-base", "shortlog", "reflog", "fetch", "checkout", "switch", "add", "commit", "restore"),
+        *("reset", "init", "worktree", "stash", "name-rev", "for-each-ref", "show-ref", "count-objects", "help"),
+        *("version", "clean", "mv", "rm", "pull", "cherry", "merge", "rebase", "cherry-pick"),
+    }
+)
+_PATCH = frozenset({"-p", "--patch", "-u"})
 _CLOSERS = frozenset({"fi", "done", "esac", "}"})
 #: Shell operators, longest first: a run of punctuation is split into them (``);`` is ``)`` then ``;``).
 _OPERATORS = ("&>>", "<<<", "&&", "||", ";;", "|&", ">>", "&>", ">&", "<&", "<<", ">|", ";", "&", "|", "(", ")", "<", ">")
@@ -305,16 +347,19 @@ def _pipelines(script: str) -> Iterator[tuple[list[list[str]], bool]]:
 
 def _bare(argv: Sequence[str]) -> list[str]:
     """*argv* without the keywords, wrappers and assignments that lead it (``then``, ``!``, ``time``, ``timeout 5``,
-    ``env -i X=1``, ``X=1``, ``{``); empty for a closing word (``fi``, ``done``, ``}``)."""
+    ``env -i X=1``, ``nice -n 5``, ``stdbuf -oL``, ``X=1``, ``{``); empty for a closing word (``fi``, ``done``, ``}``)
+    and for ``command -v``."""
     i = 0
     while i < len(argv):
         w = argv[i]
+        if w == "command" and argv[i + 1 : i + 2] in (["-v"], ["-V"]):
+            return []  # looks a command up: prints its path
         if w in _KEYWORDS or _ASSIGN.match(w):
             i += 1
-        elif w in ("env", "timeout"):
+        elif w in _WRAPPERS:
             i += 1
             while i < len(argv) and argv[i].startswith("-"):
-                i += 2 if argv[i] in ("-u", "--unset", "-C", "--chdir", "-s", "--signal", "-k", "--kill-after") else 1
+                i += 2 if argv[i] in _WRAPPERS[w] else 1
             if w == "timeout":
                 i += 1  # its duration
         else:
@@ -331,9 +376,106 @@ def _runs_another(argv: Sequence[str]) -> str | None:
         return prog
     if prog == "find" and any(a in ("-exec", "-execdir", "-ok", "-okdir") for a in argv[1:]):
         return "find_exec"
-    if prog in SHELLS and any(a in ("-c", "-lc", "-ic") for a in argv[1:]):
-        return "nested_shell"
+    if prog in SHELLS:  # a nested script, or a script file (or stdin) run as commands
+        return "nested_shell" if any(a in ("-c", "-lc", "-ic") for a in argv[1:]) else "shell_script"
+    if prog in ("source", ".") and not (len(argv) == 2 and argv[1].endswith("/activate")):  # a venv's prints nothing
+        return "shell_script"
     return None
+
+
+def _no_code(argv: Sequence[str]) -> bool:
+    """Whether a command is known to print no code of the repo (see :data:`_NO_CODE_PROGS`)."""
+    argv = _bare(argv)
+    if not argv:
+        return True
+    prog, args = argv[0].rsplit("/", 1)[-1], argv[1:]
+    if prog in _NO_CODE_PROGS or prog in _QUIET or prog in ("source", ".") or (args and all(a in _ABOUT for a in args)):
+        return not _runs_another(argv)  # find -exec, or a sourced script other than a venv's activate
+    if prog == "git":
+        operands = _operands(args, frozenset({"-C", "-c", "--git-dir", "--work-tree"}))
+        return bool(operands) and operands[0] in _GIT_NO_CODE and not any(a in ("-p", "--patch", "-L") or a.startswith("-L") for a in args)
+    return False
+
+
+def _unknown(prog: str, args: Sequence[str], *, first: bool) -> str | None:
+    """Why a pipe stage may print code from files the record does not name by being a program this reader does not
+    read: ``script:<prog>`` for an interpreter (python names no file in ``python -m pytest``), ``program:<prog>`` for
+    any other (tests, linters, build tools); None for one it reads or knows to show none."""
+    if prog in ("git", "grep", "egrep", "rg") or _no_code([prog, *args]):
+        return None
+    if prog in _SCRIPTS:
+        return f"script:{prog}"
+    if prog in _WHOLE or prog in _FILTERS or prog in ("sed", "head", "tail", "tee"):
+        return None  # read as a source, or as a stage that narrows or reshapes its stream
+    if first and prog == "diff":
+        return None
+    return f"program:{prog}"
+
+
+def _counted(stages: Sequence[Sequence[str]]) -> bool:
+    """Whether a later stage of the pipe counts or tests its input instead of printing it (``| wc -l``, ``| grep -q``)."""
+    for argv in stages:
+        prog = argv[0].rsplit("/", 1)[-1]
+        if prog in _QUIET or (prog in ("grep", "egrep", "rg") and any(a in _NO_CODE for a in argv[1:])):
+            return True
+    return False
+
+
+_HEREDOC = re.compile(r"(?<![<\w])<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+
+
+def _heredocs(script: str) -> tuple[str, list[str]]:
+    """*script* without its here-documents' bodies (they are input, not commands), and the bodies bash expands (the
+    delimiter unquoted): a ``$(...)`` in one runs."""
+    lines: list[str] = []
+    live: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []  # (delimiter, tabs stripped, expands)
+    body: list[str] = []
+    for line in script.split("\n"):
+        if pending:
+            delim, tabs, expands = pending[0]
+            if (line.lstrip("\t") if tabs else line).strip() == delim:
+                pending.pop(0)
+                if expands:
+                    live.append("\n".join(body))
+                body = []
+            else:
+                body.append(line)
+            continue
+        lines.append(line)
+        pending.extend((m[3], bool(m[1]), not m[2]) for m in _HEREDOC.finditer(line))
+    if pending and pending[0][2]:
+        live.append("\n".join(body))  # never closed: the rest is its body
+    return "\n".join(lines), live
+
+
+def _substitutions(script: str, *, quoted: bool = True) -> Iterator[str]:
+    """The commands of each ``$(...)`` and backquote bash runs in *script* (not inside single quotes; *quoted*: whether
+    quotes count at all, as they do not in a here-document's body). Arithmetic ``$((...))`` is not a command."""
+    i, single, double = 0, False, False
+    while i < len(script):
+        c = script[i]
+        if quoted and c == "\\" and not single:
+            i += 2  # an escaped character is literal
+            continue
+        if quoted and c == "'" and not double:
+            single = not single
+        elif quoted and c == '"' and not single:
+            double = not double
+        elif not single and script.startswith("$(", i) and not script.startswith("$((", i):
+            depth, j = 1, i + 2
+            while j < len(script) and depth:
+                depth += {"(": 1, ")": -1}.get(script[j], 0)
+                j += 1
+            yield script[i + 2 : j - 1]
+            i = j
+            continue
+        elif not single and c == "`":
+            j = script.find("`", i + 1)
+            yield script[i + 1 : j if j > i else len(script)]
+            i = len(script) if j < 0 else j + 1
+            continue
+        i += 1
 
 
 def _named(path: str) -> bool:
@@ -488,8 +630,14 @@ def shown_by_command(
     *output_bytes*: the runner's output budget (0: credit only the saved prefix of a cut output)."""
     out = Shown()
     pipe = _Pipe(script, output, saved, cwd, out, cut)
+    commands, bodies = _heredocs(script)
+    inner = [*_substitutions(commands), *(s for b in bodies for s in _substitutions(b, quoted=False))]
+    if pipe.printed and not all(
+        _no_code(argv) for s in inner for stages, _ in _pipelines(s) for argv in stages if argv[0] not in (_OPEN, _CLOSE)
+    ):
+        pipe.flag("command_substitution")  # its output may be printed (``echo "$(cat f)"``, ``X=$(...); echo $X``)
     stack: list[str] = []
-    for stages, to_file in _pipelines(script):
+    for stages, to_file in _pipelines(commands):
         first = _bare(stages[0])
         if stages[0][0] == _OPEN:
             stack.append(pipe.cwd)
@@ -552,6 +700,11 @@ class _Pipe:
                 self.flag(launcher)  # it ran commands on files the record does not name
             return None
         for n, argv in enumerate(stages):
+            if why := _unknown(argv[0].rsplit("/", 1)[-1], argv[1:], first=n == 0):
+                if self.printed and not _counted(stages[n + 1 :]):
+                    self.flag(why)  # a program not known to show no code: what it printed may be any file's
+                return None
+        for n, argv in enumerate(stages):
             prog, args = argv[0].rsplit("/", 1)[-1], argv[1:]
             if prog == "git":
                 return self.git(args)
@@ -581,9 +734,20 @@ class _Pipe:
         one_stream = False  # sed reads several files as one stream: its line numbers run on across them
         if prog in _WHOLE:
             files = [a for a in _operands(args, _WHOLE[prog]) if a != "-"]
-        elif prog == "sed" and _sed_quiet(args):
-            ranges, files = _sed_ranges(args)
-            one_stream = "-s" not in args and "--separate" not in args
+        elif prog == "sed":
+            if any(a.startswith(("-i", "--in-place")) for a in args):
+                return None  # edits the files in place: prints nothing
+            if _sed_quiet(args):
+                ranges, files = _sed_ranges(args)
+                one_stream = "-s" not in args and "--separate" not in args
+            else:  # prints every line, edited: unplaced
+                ranges, files = None, _sed_ranges(args)[1]
+        elif prog == "diff":  # two named files' lines, by its own hunk rows (a folder's files are not named)
+            files, ranges = _operands(args, frozenset({"-U", "--unified", "-C", "--context", "-x", "--exclude", "-L", "--label"})), None
+            if any(a in ("-r", "--recursive") for a in args) or not all(_SOURCE.fullmatch(f) or not _named(f) for f in files):
+                if self.printed:
+                    self.flag("program:diff")
+                return None
         elif prog in ("head", "tail"):
             files = _operands(args, _HEAD_OPTS)
             count = _count(args)
@@ -591,13 +755,15 @@ class _Pipe:
                 ranges = None  # bytes, all but the last lines, or the last lines of a file of unknown length
             else:
                 ranges = [(1, count[0])] if prog == "head" else [(count[0], TO_END)]
-        elif prog in _SCRIPTS:  # a script that names a file and printed something: code, perhaps, from any file
-            text = " ".join(args) + (self.script if "<<" in self.script else "")
-            if self.printed and _SOURCE.search(text):
-                self.flag(f"script:{prog}")
-            return None
         elif prog in _FILTERS:  # it prints from the files it names, reshaped
-            files, ranges = [a for a in args if _SOURCE.fullmatch(a.strip("'\""))], None
+            operands = [] if prog == "tr" else _operands(args, _FILTER_OPTS)
+            if prog in _PROGRAM_FIRST and not any(a in ("-f", "-e", "-E") or a.startswith("-e") for a in args):
+                operands = operands[1:]
+            if not all(_named(a) for a in operands):
+                if self.printed:
+                    self.flag("named_by_variable")
+                return None
+            files, ranges = [a for a in operands if _SOURCE.fullmatch(a)], None
         if not files:
             return None
         if not all(_named(f) for f in files):
@@ -752,12 +918,18 @@ class _Pipe:
                 if not whole:
                     self.out.partial_paths.setdefault(path, set()).add("long_output")  # its hunk went on past the save
             return None
-        if sub in ("show", "log") and ("-p" in rest or "--patch" in rest or sub == "show") and self.printed:
+        line_log = sub == "log" and any(a.startswith("-L") for a in rest)  # a range's history, with its lines
+        if sub in ("show", "log") and (any(a in _PATCH for a in rest) or line_log or sub == "show"):
+            if not self.printed:
+                return None
             if whole:
                 for path in _diff_paths(self.output):
                     self.unsure(path)
             else:
                 self.flag("other_commit_cut")  # its files past the save are not in the record
+            return None
+        if self.printed and (sub not in _GIT_NO_CODE or any(a in ("-p", "--patch") for a in rest)):
+            self.flag(f"program:git {sub}")  # a git command not known to show no code (cat-file -p, add -p, ...)
         return None
 
 

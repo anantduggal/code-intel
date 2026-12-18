@@ -168,12 +168,10 @@ def test_a_hunk_past_the_output_cap_is_capped_like_a_read():
 
 
 # -- fourth pass: a program the reader does not know -------------------------------------------------------------------
-# A program outside the reader's lists that printed is read today as showing no code, so a draw that ran tests, a
-# linter or a script reads as whole although its output can quote any file. The safe default is the one events
+# A program outside the reader's lists that printed was read as showing no code, so a draw that ran tests, a
+# linter or a script read as whole although its output can quote any file. The default is now the one events
 # already have (unknown_events): a program not known to show no code, that printed, puts the draw in doubt, with the
 # program in reason_detail. Programs known to print no repo code keep the draw whole.
-
-GAP = pytest.mark.xfail(strict=True)
 FAILURE = (
     "_____ test_total _____\n    def test_total():\n>       assert total([1, 2]) == 4\nE       assert 3 == 4\n\n"
     "shop/cart.py:41: in total\n    return sum(items)\nshop/test_cart.py:7: AssertionError\n1 failed\n"
@@ -185,7 +183,6 @@ def one_command(script: str, output: str) -> dict:
     return se.manifest({"tool_events": [run(script, output)]})
 
 
-@GAP
 @pytest.mark.parametrize(
     ("script", "output"),
     [
@@ -203,7 +200,6 @@ def test_a_program_not_known_to_show_no_code_that_printed_puts_the_draw_in_doubt
     assert m["partial"] and any(k.startswith("unplaced:") for k in m["reason_detail"])
 
 
-@GAP
 def test_nice_is_a_wrapper_like_timeout():
     m = one_command("nice -n 5 grep -rn total shop", "shop/cart.py:41:    return total\n")
     assert [(s["path"], s["start"]) for s in m["shown"]] == [("shop/cart.py", 41)]
