@@ -219,3 +219,76 @@ def test_nice_is_a_wrapper_like_timeout():
 )
 def test_a_program_known_to_show_no_code_keeps_the_draw_whole(script, output):
     assert one_command(script, output)["partial"] is False
+
+
+# -- fifth pass: lines past a counter, a patch without -p, and reads that never reach the screen -----------------------
+# A counter counts only the stream the pipe hands it: an earlier stage's stderr goes to the screen past it, and a
+# traceback quotes the line it failed on. Some git log options print a patch with no -p. The other way round: a command
+# inside <(...), $(...) or a here-document prints nothing to the screen itself, so the files it reads are not lines the
+# model saw (only what the command around it printed is). Each strict xfail is one gap; its marker comes off with the
+# fix. The guards pin what holds.
+
+GAP = pytest.mark.xfail(strict=True)
+TRACEBACK = (
+    'Traceback (most recent call last):\n  File "shop/cart.py", line 41, in total\n    return sum(items)\n'
+    "TypeError: unsupported operand\n0\n"
+)
+LOG_PATCH = (
+    "commit abc123\n\n    fix totals\n\ndiff --git a/shop/cart.py b/shop/cart.py\n--- a/shop/cart.py\n+++ b/shop/cart.py\n"
+    "@@ -40,3 +40,3 @@\n def total(items):\n-    return sum(items)\n+    return sum(items, 0)\n \n"
+)
+
+
+@GAP
+@pytest.mark.parametrize("script", ["python3 check.py | wc -l", "pytest -q | grep -c FAILED"], ids=["wc", "grep-c"])
+def test_an_earlier_stages_stderr_reaches_the_screen_past_a_counter(script):
+    assert one_command(script, TRACEBACK)["partial"] is True
+
+
+@pytest.mark.parametrize("script", ["pytest -q | wc -l", "pytest -q 2>&1 | wc -l"], ids=["stdout", "both-streams"])
+def test_a_counter_that_printed_only_its_count_keeps_the_draw_whole(script):
+    assert one_command(script, "7\n")["partial"] is False
+
+
+@GAP
+@pytest.mark.parametrize("option", ["-U5", "--unified=5", "--patch-with-stat", "--cc"])
+def test_a_git_log_option_that_prints_a_patch_is_read_like_p(option):
+    shown = se.shown_by_command(f"git log {option} -2", LOG_PATCH)
+    assert (shown.unplaced, sorted(shown.partial_paths)) == (False, ["shop/cart.py"])
+
+
+def test_git_log_p_and_stat_hold():
+    patch = se.shown_by_command("git log -p -2", LOG_PATCH)
+    stat = se.shown_by_command("git log --stat -2", "commit abc123\n shop/cart.py | 2 +-\n")
+    assert (sorted(patch.partial_paths), stat.unplaced, sorted(stat.partial_paths)) == (["shop/cart.py"], False, [])
+
+
+@GAP
+def test_a_process_substitution_is_no_file_and_shows_only_what_its_command_printed():
+    shown = se.shown_by_command("cat <(sed -n 1,50p shop/cart.py)", "def total(items):\n")
+    assert all(path == "shop/cart.py" and end <= 50 for path, _, end in shown.head)  # not "(", "sed", "1,50p", nor 51-
+    assert shown.head or shown.unplaced
+
+
+def test_a_process_substitution_that_is_only_counted_shows_nothing():
+    shown = se.shown_by_command("wc -l <(cat shop/cart.py)", "120 /dev/fd/63\n")
+    assert (shown.head, shown.unplaced) == ([], False)
+
+
+@GAP
+def test_a_here_document_quoted_with_a_backslash_is_input_not_commands():
+    shown = se.shown_by_command("cat > notes.txt <<\\EOF\ncat shop/cart.py\nEOF\necho ok", "ok\n")
+    assert (shown.head, shown.unplaced) == ([], False)
+
+
+def test_a_here_document_quoted_with_quotes_is_input_not_commands():
+    shown = se.shown_by_command("cat > notes.txt <<'EOF'\ncat shop/cart.py\nEOF\necho ok", "ok\n")
+    assert (shown.head, shown.unplaced) == ([], False)
+
+
+@GAP
+@pytest.mark.parametrize(
+    ("script", "output"), [("X=$(cat shop/cart.py)", ""), ("X=$(cat shop/cart.py); echo ok", "ok\n")], ids=["silent", "echo-ok"]
+)
+def test_a_read_inside_a_command_substitution_is_not_a_line_on_the_screen(script, output):
+    assert se.shown_by_command(script, output).head == []
