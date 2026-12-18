@@ -1,7 +1,7 @@
 """Unit review runs its unit calls, and its verify calls, several at once (:data:`unit_pass.UNIT_WORKERS`). What it
 gives must not depend on that: the same claims (each place once, the first unit's wording), records, counts and
 verify outcomes as one call at a time; a failed unit stops the review with the first failed unit's error in unit
-order, and starts no call after it. The fakes answer by prompt, never by call order."""
+order, and the calls queued behind it are cancelled. The fakes answer by prompt, never by call order."""
 
 from __future__ import annotations
 

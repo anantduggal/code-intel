@@ -13,6 +13,7 @@ what a failure does, and how places merge. The models are fakes; the rules pinne
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -293,10 +294,13 @@ def test_past_max_units_the_largest_diffs_are_reviewed_and_the_rest_recorded_as_
 def test_a_unit_call_that_fails_stops_the_whole_review_with_no_partial_result(git_repo, monkeypatch):
     repo = _shop(git_repo("shop"))
     calls: list[str] = []
+    lock = threading.Lock()  # unit calls run several at once: exactly one of them is the second
 
     def complete(prompt: str, _model: str) -> str:
-        calls.append(prompt)
-        if len(calls) == 2:
+        with lock:
+            calls.append(prompt)
+            second = len(calls) == 2
+        if second:
             raise RuntimeError("the model went away")
         return '{"verdict": "bug", "issues": [{"path": "shop/m.py", "line": 1, "what": "LIMIT doubled", "evidence": []}]}'
 
