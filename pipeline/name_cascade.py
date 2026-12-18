@@ -12,9 +12,10 @@ edge:
 
 Both are keyed by a NAME whose set of definitions changed. This module finds
 those names (definitions added or removed in the changed files, plus module
-names of added or removed files) and the unchanged files that mention any of
-them. Mentioning is a textual superset (comments and strings count), which is
-safe: an extra cascade file costs time, a missing one costs correctness.
+names of added or removed files) and the unchanged files whose text may bind
+any of them (:class:`_Matcher`). The match is textual, a superset of what can
+bind (a call inside a string counts), which is safe: an extra cascade file
+costs time, a missing one costs correctness.
 
 Only a module-scope definition can bind such a name: an import binds a module,
 a function, a class or a constant, and a name-only call reaches only a
@@ -126,10 +127,6 @@ def changed_definition_names(
     return ChangedNames(frozenset(changed), frozenset(modules))
 
 
-def _alternation(names: Iterable[str]) -> str:
-    return "|".join(re.escape(n) for n in sorted(names))
-
-
 #: What precedes an ``import`` that starts a statement: the logical line's start (after indentation) or ``;`` or ``:``
 #: (``if TYPE_CHECKING: from m import name``), and ``from <module>`` for a from-import.
 _IMPORT_HEAD = re.compile(r"(?:^|[;:])[ \t]*(?:from[ \t]+[.\w]+[ \t]+)?$", re.MULTILINE)  # ^: a line's start too
@@ -180,6 +177,35 @@ def _import_spans(text: str) -> Iterator[tuple[int, int]]:
         at = text.find("import", after)
 
 
+def _alternation(names: Iterable[str]) -> str:
+    return "|".join(re.escape(n) for n in sorted(names))
+
+
+def _is_word_char(c: str) -> bool:
+    return c.isalnum() or c == "_"  # what ``\w`` matches in a str pattern
+
+
+def _has_identifier(text: str, names: Iterable[str]) -> bool:
+    """Whether any of ``names`` occurs in ``text`` as a whole identifier: one ``str.find`` scan per name."""
+    for name in names:
+        at = text.find(name)
+        while at >= 0:
+            end = at + len(name)
+            if not ((at and _is_word_char(text[at - 1])) or (end < len(text) and _is_word_char(text[end]))):
+                return True
+            at = text.find(name, at + 1)
+    return False
+
+
+def _called_bare(text: str, name: str, call: re.Pattern[str]) -> bool:
+    """Whether ``text`` calls ``name`` bare (``call`` matches ``name(``, whitespace allowed before the ``(``): no
+    identifier character before it, and no dot (``x.name(...)`` calls an attribute)."""
+    at = text.find(name)
+    return at >= 0 and any(
+        m.start() == 0 or not (_is_word_char(text[m.start() - 1]) or text[m.start() - 1] == ".") for m in call.finditer(text, at)
+    )
+
+
 @dataclass
 class _Matcher:
     """Whether a file's text may resolve differently after the change.
@@ -191,30 +217,29 @@ class _Matcher:
     ``x.name`` is a typed receiver or a member of an imported module, which the edge and type-source cascades cover.
     A local variable, a parameter, a comment or a string that only reads like the name binds nothing.
 
-    Cheapest test first: a whole-word search drops most files at once; the file's import statements are found from its
-    few ``import`` words; only then is the text scanned for bare calls.
+    Each test runs only when the ones before it found nothing, and each looks for one way to bind: a module stem as a
+    whole identifier (``str.find``), a bare call as ``name(`` (one pattern per name, whose literal head lets the regex
+    engine skip ahead; a ``\\b`` heading an alternation of every name makes it try each position of the text), a
+    decorator as ``@name``, and the name inside the file's import statements, found from their few ``import`` words.
     """
 
     names: ChangedNames
 
     def __post_init__(self) -> None:
-        defs, stems = self.names.definitions - self.names.modules, self.names.modules
-        self.word = re.compile(r"\b(?:" + _alternation(defs | stems) + r")\b")
-        self.stems = re.compile(r"\b(?:" + _alternation(stems) + r")\b") if stems else None
-        self.defs = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
-        callable_ = defs - BUILTIN_BLOCKLIST
-        alt = _alternation(callable_)
-        self.calls = re.compile(r"\b(?:" + alt + r")\s*\(|@[ \t]*(?:" + alt + r")\b") if callable_ else None
+        defs = self.names.definitions - self.names.modules
+        callable_ = sorted(defs - BUILTIN_BLOCKLIST)
+        self.stems = sorted(self.names.modules)
+        self.imported = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
+        self.calls = [(name, re.compile(re.escape(name) + r"\s*\(")) for name in callable_]
+        self.decorators = re.compile(r"@[ \t]*(?:" + _alternation(callable_) + r")\b") if callable_ else None
 
     def __call__(self, text: str) -> bool:
-        if not self.word.search(text):
-            return False
-        if self.stems is not None and self.stems.search(text):
-            return True
-        if self.defs is not None and any(self.defs.search(text, a, b) for a, b in _import_spans(text)):
-            return True
-        # a bare call or decorator: not ``x.name(...)``, whose name follows a dot
-        return self.calls is not None and any(m.start() == 0 or text[m.start() - 1] != "." for m in self.calls.finditer(text))
+        return (
+            _has_identifier(text, self.stems)
+            or any(_called_bare(text, name, call) for name, call in self.calls)
+            or (self.decorators is not None and self.decorators.search(text) is not None)
+            or (self.imported is not None and any(self.imported.search(text, a, b) for a, b in _import_spans(text)))
+        )
 
 
 def files_mentioning(repo_path: Path, names: ChangedNames, candidates: Iterable[str]) -> set[str]:
