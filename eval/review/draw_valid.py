@@ -25,8 +25,8 @@ Sources, any of them (a draw is the union of what they say about it):
   connected.
 
 A code-intel call counts only when it brought back an answer: a call that failed (an error, a failed or declined
-command, a command whose CLI runs only printed usage, or whose output ends in the CLI's ``Error: <message>``, which a
-pipe's exit code hides; ``command -v code-intel`` runs nothing) is counted
+command, a command whose CLI runs only printed usage, or printed nothing, or whose output ends in the CLI's ``Error:
+<message>``, which a pipe's exit code hides; ``command -v code-intel`` runs nothing) is counted
 apart, in ``failed``, and listed in ``failed_by_tool`` with its error's first words (``cli:<subcommand>`` for the CLI).
 A call whose answer never came (a Codex item that never completed, a Claude tool_use with an id and no tool_result:
 the run was cut) is not counted at all. A git-reading tool that answers ``no_repository`` (the server's folder has no git repository, as an
@@ -98,7 +98,9 @@ _WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
 #: Words that make a CLI run print its usage, never an answer (click's ``--help``; ``--version`` is no option of it)
 _USAGE_ONLY = frozenset({"--help", "--version"})
 #: A shell redirect: ``2>&1``, ``>/dev/null``, or an operator whose target is the next word (``> out.txt``)
-_REDIRECT = re.compile(r"^\d*(?:>>?|<)(&\d+|&-)?(.*)$")
+_REDIRECT = re.compile(r"^\d*(?:>>?|<(?!\w+>$))(&\d+|&-)?(.*)$")  # not a ``<lambda>`` argument
+#: Stdout sent to a file (not ``/dev/null``): a later command may read it, so an empty output there is no failure
+_STDOUT_TO_FILE = re.compile(r"(?:^|[\s;])[1&]?>>?(?!&)\s*(?!/dev/null\b)[^\s;&|]")
 _EVENT_FILE = re.compile(r"^(\d+)-(\d+)$")
 
 
@@ -188,16 +190,21 @@ def cli_call(command: str) -> str | None:
     return None if args is None else args[0] if args else ""
 
 
-def no_answer(runs: Sequence[Sequence[str]], output: str) -> str | None:
+def no_answer(runs: Sequence[Sequence[str]], output: str | None, command: str = "") -> str | None:
     """Why a command's CLI runs (:func:`cli_runs`), none of which failed, brought back no answer about the code, or
-    ``None``. None asked about the code (no subcommand, ``--help``, ``--version``: usage only); or the output ends in
-    the CLI's one error style (``Error: <message>`` and its ``Next:`` lines: cli.py's ``_fail``, or click's usage
-    error), whose exit code a pipe hides; or, when the CLI ran once, its output starts with its usage or its error. A
-    run that asked and the error of another run in one output (``a; b``) read as the later one's."""
-    lines = [x for x in output.splitlines() if x.strip()]
-    first = gist(output)
+    ``None``. None asked about the code (no subcommand, ``--help``, ``--version``: usage only); or its recorded output
+    is empty (``2>/dev/null | head``: the error went away and the exit is head's), unless *command* sent stdout to a
+    file, which a later command may read; or the output ends in the CLI's one error style (``Error: <message>`` and
+    its ``Next:`` lines: cli.py's ``_fail``, or click's usage error), whose exit code a pipe hides; or, when the CLI
+    ran once, its output starts with its usage or its error. A run that asked and the error of another run in one
+    output (``a; b``) read as the later one's. *output* None: none was recorded (an older stream)."""
+    text = output or ""
+    lines = [x for x in text.splitlines() if x.strip()]
+    first = gist(text)
     if not any(asks(a) for a in runs):
         return first if first.startswith(("Error:", "Usage:")) else "usage only: no answer about the code"
+    if output is not None and not lines and not _STDOUT_TO_FILE.search(command):
+        return "empty output: no answer about the code"
     told = [x for x in lines if not x.startswith("  Next:")]
     if told and told[-1].startswith("Error:"):
         return gist(told[-1])
@@ -391,9 +398,10 @@ def _codex_call(item: dict[str, Any], servers: Sequence[str]) -> Call | None:
     args = cli_args(command) if command else None
     if args is None:
         return None
-    status, code, output = item.get("status", "completed"), item.get("exit_code"), str(item.get("aggregated_output") or "")
+    status, code, raw = item.get("status", "completed"), item.get("exit_code"), item.get("aggregated_output")
+    output = str(raw or "")
     ran = status == "completed" and code in (0, None)
-    why = no_answer(cli_runs(command), output) if ran else None
+    why = no_answer(cli_runs(command), raw if isinstance(raw, str) else None, command) if ran else None
     text = why or output or ("" if ran else f"exit {code}" if code is not None else str(status))
     ok = ran and why is None
     sub = args[0] if args else ""
@@ -470,7 +478,8 @@ def _claude_tool(use: dict[str, Any], servers: Sequence[str]) -> str | None:
 
 def _bash_no_answer(use: dict[str, Any], output: str) -> str | None:
     """:func:`no_answer` for a Bash tool_use that ran the CLI and the text of its result."""
-    return no_answer(cli_runs(str((use.get("input") or {}).get("command") or "")), output)
+    command = str((use.get("input") or {}).get("command") or "")
+    return no_answer(cli_runs(command), output, command)
 
 
 def _result_text(result: dict[str, Any]) -> str:
