@@ -197,9 +197,11 @@ What the budget or a cap leaves out is named in the unit ("callers: 3 of 9 shown
 items. A change with more than 40 units has its largest ones reviewed, and the rest are recorded as cut.
 
 The model answers each unit once per draw, with one question set: does the change break what a caller expects, an
-error path, state or data consistency, or concurrency, or leave something that should have changed with it? It
-gives the lines as evidence. A reply with no answer is asked once more, and a second one stops the review with exit
-2; it never reads as "no issues". The claims are grounded and deduplicated like any model review's.
+error path, state or data consistency, or concurrency, or leave something that should have changed with it? It gives
+the lines as evidence. A reply with no answer is asked once more, and a call that fails is made once more after 10
+seconds; a unit still without an answer is left out and listed (`stats.units_failed`), never read as "no issues". When
+every unit fails, `--units-only` stops with exit 2, since nothing was reviewed; with `--units` the whole-change review
+stands alone and a note says so. The claims are grounded and deduplicated like any model review's.
 
 With `--units-only`, each finding then gets one verify call, by the other model family: is it wrong at this commit?
 (`--checker none` skips the call, and so does a missing second family; the report's `unchecked` says which.) A finding

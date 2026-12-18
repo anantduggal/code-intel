@@ -258,7 +258,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
         units_ran = meanwhile(functools.partial(_unit_drafts, repo_path, report, backend, model=review_model, draws=draws, log=log,
                                                 graph=True, packages=packages if package_contracts else None, peers=peers,
-                                                description=told))
+                                                description=told, alone=False))
     try:
         answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                          max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
@@ -410,11 +410,11 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     if extra is not None:
         from code_intel.review.llm import _near
 
-        claims = extra().issues
-        added = [c for c in claims if not any(_near(c, d) for d in drafts.issues)]
-        report.stats["units_added"] = {"claims": len(claims), "added": len(added), "drafts": len(drafts.issues)}
+        units = extra()
+        added = [c for c in units.issues if not any(_near(c, d) for d in drafts.issues)]
+        report.stats["units_added"] = {"claims": len(units.issues), "added": len(added), "drafts": len(drafts.issues)}
         drafts.issues += added
-        name += " + units"
+        name += "" if units.error else " + units"  # a unit review that failed as a whole added nothing
     started = time.perf_counter()
     result = answer(report, drafts.issues, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""),
                   plain=plain, diff=diff, design=drafts.design if design and not plain else None)
@@ -452,9 +452,10 @@ def _units_dump(report: Report, *, graph: bool, repo: Path, packages: Any = None
 
 
 def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws: int, log: Callable[[str], None],
-                 graph: bool, packages: Any, peers: bool, description: str) -> Any:
+                 graph: bool, packages: Any, peers: bool, description: str, alone: bool = True) -> Any:
     """The unit review's calls (:func:`code_intel.review.unit_pass.run`): its claims, records and calls, unverified.
-    A model that cannot answer is an error, as in a whole-change review."""
+    *alone* (``--units-only``): a unit review that cannot answer is an error, as a whole-change review is. Else the
+    whole-change review covers the change by itself: the unit review's failure is a note, and it adds no claims."""
     from code_intel.review import unit_pass
     from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
 
@@ -468,11 +469,12 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
                 name, complete = pick(backend)
             ran = unit_pass.run(report, complete, model, repo=repo, graph=graph, draws=draws, description=description, log=log,
                                 packages=packages, peers=peers)
-    except NoBackend as exc:
-        click.echo(f"Error: {exc}", err=True)
-        sys.exit(2)
-    except Exception as exc:  # noqa: BLE001 -- any model or network failure stops the review, loudly
-        click.echo(f"Error: the unit review failed ({type(exc).__name__}: {exc})", err=True)
+    except Exception as exc:  # noqa: BLE001 -- any model or network failure: loud either way
+        why = f"{type(exc).__name__}: {exc}"
+        if not alone:
+            report.notes.append(f"UNIT REVIEW FAILED: no unit's claims are added ({why[:300]}); the whole-change review stands alone")
+            return unit_pass.UnitRun(error=why[:300])
+        click.echo(f"Error: {exc}" if isinstance(exc, NoBackend) else f"Error: the unit review failed ({why})", err=True)
         sys.exit(2)
     ran.backend = name
     if ran.failed:  # never refused for one unit: the review goes on, and says which units it could not read
