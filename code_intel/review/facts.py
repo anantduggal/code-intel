@@ -42,7 +42,7 @@ from code_intel.review.checks import Context, Index, class_id_of, is_test_path, 
 from code_intel.review.model import ChangedSymbol, Finding, Report, unseen_note
 from code_intel.review.snapshot import git
 
-KINDS = ("caller", "callee", "test", "history", "doc", "check")
+KINDS = ("caller", "callee", "test", "history", "doc", "check", "body")  # body: what the change did inside the changed code
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
 MAX_TESTS = 5  # per changed symbol, closest first
 BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the model reads instead of the change
@@ -213,6 +213,8 @@ def evidence_block(
     (:func:`docs_section`); without them the block is what it was before docs existed."""
     docs = docs_section(report)
     graph = _graph_section(report, cap, code_entries, budget, tools)
+    body = body_section(report)
+    graph = "\n".join([*body, "", graph]) if body else graph
     return "\n".join([graph, "", *docs, "", DOC_RULE]) if docs else graph
 
 
@@ -278,7 +280,19 @@ def docs_section(report: Report, entries: int = DOC_ENTRIES, budget: int = DOC_B
 
 
 def _graph_facts(report: Report) -> list[Fact]:
-    return [f for f in report.facts if f.kind != "doc"]
+    return [f for f in report.facts if f.kind not in ("doc", "body")]
+
+
+def body_section(report: Report) -> list[str]:
+    """Every body fact (never capped: one line each), in line order; [] when the report has none."""
+    body = sorted((f for f in report.facts if f.kind == "body"), key=lambda f: (f.path, f.line or 0))
+    if not body:
+        return []
+    head = (
+        f"INSIDE THE CHANGED CODE (code-intel, base vs head; {len(body)} fact(s): what the change did and what "
+        "can break; confirm or refute each against the diff):"
+    )
+    return [head, *as_lines(body)]
 
 
 @dataclass(frozen=True)
@@ -498,3 +512,46 @@ def check_facts(ctx: Context | None, findings: list[Finding]) -> list[Fact]:
         )
         out.setdefault(fact.id, fact)
     return list(out.values())
+
+
+def in_symbol(ctx: Context) -> tuple[list[Fact], list[Finding]]:
+    """:mod:`code_intel.review.body_facts` for each changed Python file (tests left out), as ``body`` facts for the
+    evidence block and as ``in-symbol-<kind>`` findings (info) for the review's flags and stored findings."""
+    from code_intel.review.body_facts import body_facts
+    from code_intel.review.model import Evidence
+
+    facts: list[Fact] = []
+    findings: list[Finding] = []
+    for fd in ctx.diff.files:
+        path = fd.new_path
+        if not path or not path.endswith(".py") or is_test_path(path):
+            continue
+        base = "\n".join(ctx.base.lines(fd.old_path)) if fd.old_path else None
+        head = "\n".join(ctx.head.lines(path))
+        lines = head.splitlines()
+        by_qual = {qual_of(n.id): n.id for n in ctx.hix.by_file.get(path, [])}
+        for b in body_facts(path, base, head):
+            sid = by_qual.get(b.symbol, f"{path}:{b.symbol}")
+            kind = b.kind.replace("_", " ")
+            code = lines[b.line - 1].strip() if 0 < b.line <= len(lines) else ""
+            facts.append(Fact(f"body:{path}:{b.line}:{b.kind}", "body", sid, path, b.line, code, f"{kind}: {b.what}; can break: {b.risk}"))
+            evidence = [Evidence(path, b.line, b.what, code, "RIGHT", f"in-symbol {kind}", ctx.in_diff(path, b.line))]
+            if b.base_line and fd.old_path:
+                base_lines = ctx.base.lines(fd.old_path)
+                old = base_lines[b.base_line - 1].strip() if 0 < b.base_line <= len(base_lines) else ""
+                evidence.append(Evidence(fd.old_path, b.base_line, "the base code", old, "LEFT", f"in-symbol {kind}", True))
+            findings.append(
+                Finding(
+                    rule=f"in-symbol-{b.kind.replace('_', '-')}",
+                    severity="info",
+                    confidence=0.5,
+                    title=f"{kind} in {b.symbol}: {b.what}"[:300],
+                    message=f"What can break: {b.risk}.",
+                    path=path,
+                    line=b.line,
+                    symbol=sid,
+                    evidence=evidence,
+                    tags=["in-symbol", b.kind],
+                )
+            )
+    return facts, findings

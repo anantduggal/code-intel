@@ -31,6 +31,7 @@ import difflib
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import TypeVar, cast
 
 KINDS = (
     "guard_removed",
@@ -72,6 +73,8 @@ _MUTATORS = frozenset(
 _BROAD = frozenset({"Exception", "BaseException"})
 _QUIET_CALLS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "log", "print", "critical"})
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+Fn = ast.FunctionDef | ast.AsyncFunctionDef
+_N = TypeVar("_N", bound=ast.AST)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
@@ -88,8 +91,9 @@ class BodyFact:
 
 def body_facts(path: str, base: str | None, head: str | None) -> list[BodyFact]:
     """The facts about each function defined on both sides of *path* whose body changed, sorted by (line, kind)."""
-    if not base or not head:
-        return []
+    if not head:
+        return []  # a deleted (or empty) file: nothing to read
+    base = base or ""  # a new file: every function in it is new code (head-only kinds)
     try:
         b_tree, h_tree = ast.parse(base), ast.parse(head)
     except (SyntaxError, ValueError, RecursionError):
@@ -138,24 +142,26 @@ def _dump(node: ast.AST | None) -> str:
     return ast.dump(node, annotate_fields=False, include_attributes=False) if node is not None else ""
 
 
-def _text(node: ast.AST, limit: int = 80) -> str:
+def _ln(node: object) -> int:
+    return int(getattr(node, "lineno", 0) or 0)
+
+
+def _text(node: ast.AST | None, limit: int = 80) -> str:
+    if node is None:
+        return ""
     s = " ".join(ast.unparse(node).split())
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
-def _canonical(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[ast.AST, dict[int, ast.AST]]:
+def _canonical(fn: Fn) -> tuple[Fn, dict[int, ast.AST]]:
     """A copy of *fn* with its docstring dropped and its parameters and locals renamed ``v0, v1, ...`` in order of first
     use, and a map from each copy node's id to the original node (for quoting and lines)."""
     clone = copy.deepcopy(fn)
     back = {id(c): o for c, o in zip(ast.walk(clone), ast.walk(fn), strict=True)}
     body = clone.body
-    if (
-        body
-        and isinstance(body[0], ast.Expr)
-        and isinstance(getattr(body[0], "value", None), ast.Constant)
-        and isinstance(body[0].value.value, str)
-    ):
-        clone.body = body[1:] or [ast.Pass()]
+    first = body[0] if body else None
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        clone.body = body[1:] or [ast.Pass()]  # the docstring
     local = {a.arg for a in ast.walk(clone.args) if isinstance(a, ast.arg)}
     local |= {n.id for n in _own(clone) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     names: dict[str, str] = {}
@@ -189,10 +195,10 @@ def _range_normal(it: ast.expr) -> ast.expr:
 class _Pair:
     """One function's base and head, compared kind by kind."""
 
-    def __init__(self, path: str, qual: str, base: ast.AST, head: ast.AST, head_src: str) -> None:
+    def __init__(self, path: str, qual: str, base: Fn, head: Fn, head_src: str) -> None:
         self.path, self.qual = path, qual
-        self.b, self.b_back = _canonical(base)  # type: ignore[arg-type]
-        self.h, self.h_back = _canonical(head)  # type: ignore[arg-type]
+        self.b, self.b_back = _canonical(base)
+        self.h, self.h_back = _canonical(head)
         self.b_orig, self.h_orig = base, head
         self.head_lines = head_src.splitlines()
 
@@ -219,11 +225,11 @@ class _Pair:
         """The head line where a base line's code would be: same offset from the def, at the next head statement."""
         want = self.h_orig.lineno + (base_line - self.b_orig.lineno)
         end = self.h_orig.end_lineno or self.h_orig.lineno
-        starts = sorted({n.lineno for n in _own(self.h_orig) if isinstance(n, ast.stmt)})
+        starts = sorted({_ln(n) for n in _own(self.h_orig) if isinstance(n, ast.stmt)})
         return next((s for s in starts if s >= want), min(want, end))
 
-    def _orig(self, side: str, node: ast.AST) -> ast.AST:
-        return (self.b_back if side == "b" else self.h_back).get(id(node), node)
+    def _orig(self, side: str, node: _N) -> _N:
+        return cast("_N", (self.b_back if side == "b" else self.h_back).get(id(node), node))
 
     # -- guards and conditions -------------------------------------------------------------------------------------
     def _guards_and_conditions(self) -> list[BodyFact]:
@@ -247,11 +253,11 @@ class _Pair:
             if g[1] in changed_tests:
                 continue  # reported as a changed condition
             node = self._orig("b", g[2])
-            out.append(self._fact("guard_removed", self._head_line(node.lineno), f"base guard `{_text(node, 100)}` is gone", node.lineno))
+            out.append(self._fact("guard_removed", self._head_line(_ln(node)), f"base guard `{_text(node, 100)}` is gone", _ln(node)))
         return out
 
     def _defaults(self) -> list[BodyFact]:
-        b, h = _defaults(self.b_orig.args), _defaults(self.h_orig.args)  # type: ignore[attr-defined]
+        b, h = _defaults(self.b_orig.args), _defaults(self.h_orig.args)
         out = []
         for name in sorted(set(b) & set(h)):
             if _dump(b[name]) != _dump(h[name]):
@@ -310,16 +316,16 @@ class _Pair:
             out.append(
                 self._fact(
                     "return_changed",
-                    o.lineno,
+                    _ln(o),
                     f"a return now gives {shape} (`{_text(o)}`); the base returned {', '.join(sorted(b_shapes))}",
                 )
             )
-        if _ends_in_exit(self.b_orig.body) and not _ends_in_exit(self.h_orig.body) and b_shapes and "None" not in b_shapes:  # type: ignore[attr-defined]
-            last = self.h_orig.body[-1]  # type: ignore[attr-defined]
+        if _ends_in_exit(self.b_orig.body) and not _ends_in_exit(self.h_orig.body) and b_shapes and "None" not in b_shapes:
+            last = self.h_orig.body[-1]
             out.append(
                 self._fact(
                     "return_changed",
-                    last.end_lineno or last.lineno,
+                    last.end_lineno or _ln(last),
                     "the function can now fall off its end and return None; every base path returned a value",
                 )
             )
@@ -332,14 +338,14 @@ class _Pair:
             nested = _nested_assign(self.h_orig, name)
             if nested is None:
                 continue
-            holder = next(s for s in self.h_orig.body if any(m is nested for m in _own(s)))  # type: ignore[attr-defined]
+            holder = next(s for s in self.h_orig.body if any(m is nested for m in _own(s)))
             if _always_assigns(holder, name):
                 continue
             read = next(
                 (
                     n
                     for n in _own(self.h_orig)
-                    if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load) and n.lineno > nested.lineno
+                    if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load) and _ln(n) > _ln(nested)
                 ),
                 None,
             )
@@ -348,8 +354,8 @@ class _Pair:
             out.append(
                 self._fact(
                     "read_before_set",
-                    read.lineno,
-                    f"`{name}` is set only inside a branch (line {nested.lineno}) and read here; the base set it on every path",
+                    _ln(read),
+                    f"`{name}` is set only inside a branch (line {_ln(nested)}) and read here; the base set it on every path",
                     None,
                 )
             )
@@ -366,7 +372,7 @@ class _Pair:
         return out
 
     def _mutations(self) -> list[BodyFact]:
-        params = {a.arg for a in ast.walk(self.h_orig.args) if isinstance(a, ast.arg)}  # type: ignore[attr-defined]
+        params = {a.arg for a in ast.walk(self.h_orig.args) if isinstance(a, ast.arg)}
         globs = {n for g in _own(self.h_orig) if isinstance(g, ast.Global) for n in g.names}
         b = {k for k, _ in _mutates(self.b_orig, params, globs)}
         out, seen = [], set()
@@ -374,7 +380,7 @@ class _Pair:
             if key in b or key in seen:
                 continue
             seen.add(key)
-            out.append(self._fact("state_mutated", node.lineno, f"now mutates `{key}`: `{_text(node)}` (the base did not)"))
+            out.append(self._fact("state_mutated", _ln(node), f"now mutates `{key}`: `{_text(node)}` (the base did not)"))
         return out
 
     def _renames(self) -> list[BodyFact]:
@@ -392,7 +398,7 @@ class _Pair:
             out.append(
                 self._fact(
                     "name_renamed_one_side",
-                    node.lineno,
+                    _ln(node),
                     f"{old[0]} `{old[1]}` -> `{close[0]}` here, while `{old[1]}` is still used elsewhere in the file",
                     b[old].lineno,
                 )
@@ -401,10 +407,10 @@ class _Pair:
 
 
 # -- new code (head only) ----------------------------------------------------------------------------------------------
-def _added(path: str, qual: str, fn: ast.AST, tree: ast.Module) -> list[BodyFact]:
+def _added(path: str, qual: str, fn: Fn, tree: ast.Module) -> list[BodyFact]:
     """Head-only kinds for a function the base does not have."""
     fact = lambda kind, line, what: BodyFact(path, line, qual, kind, what, RISK[kind])  # noqa: E731
-    params = {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}  # type: ignore[attr-defined]
+    params = {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}
     globs = {n for g in _own(fn) if isinstance(g, ast.Global) for n in g.names} | _module_names(tree)
     out = [fact("unguarded_optional", line, what) for line, what in _unguarded(fn)]
     out += [
@@ -420,7 +426,7 @@ def _added(path: str, qual: str, fn: ast.AST, tree: ast.Module) -> list[BodyFact
         if key.startswith("self.") or key in seen:
             continue
         seen.add(key)
-        out.append(fact("state_mutated", node.lineno, f"mutates `{key}`, which it does not own: `{_text(node)}`"))
+        out.append(fact("state_mutated", _ln(node), f"mutates `{key}`, which it does not own: `{_text(node)}`"))
     return out
 
 
@@ -487,7 +493,7 @@ def _module(path: str, base: ast.Module, head: ast.Module, head_src: str) -> lis
 
 
 # -- pure helpers ----------------------------------------------------------------------------------------------------
-def _tests(fn: ast.AST) -> list[tuple[str, str, ast.AST, str]]:
+def _tests(fn: ast.AST) -> list[tuple[str, str, ast.expr, str]]:
     """(statement kind, test dump, test node, what the statement does) for every if / while / ternary / assert."""
     out = []
     for n in _own(fn):
@@ -499,7 +505,7 @@ def _tests(fn: ast.AST) -> list[tuple[str, str, ast.AST, str]]:
     return out
 
 
-def _guards(fn: ast.AST) -> list[tuple[str, str, ast.AST]]:
+def _guards(fn: ast.AST) -> list[tuple[str, str, ast.stmt]]:
     """(kind, signature, node) for every early exit, assert and try in *fn*'s own body."""
     out = []
     for n in _own(fn):
@@ -605,9 +611,9 @@ def _ends_in_exit(body: list[ast.stmt]) -> bool:
     return False
 
 
-def _top_assigned(fn: ast.AST) -> set[str]:
+def _top_assigned(fn: Fn) -> set[str]:
     out = set()
-    for s in fn.body:  # type: ignore[attr-defined]
+    for s in fn.body:
         for t in (
             s.targets
             if isinstance(s, ast.Assign)
@@ -619,10 +625,10 @@ def _top_assigned(fn: ast.AST) -> set[str]:
     return out
 
 
-def _nested_assign(fn: ast.AST, name: str) -> ast.AST | None:
+def _nested_assign(fn: Fn, name: str) -> ast.Name | None:
     """The first assignment of *name* inside a branch, loop, try or with of *fn* (not at its top level)."""
-    top = {id(s) for s in fn.body}  # type: ignore[attr-defined]
-    for s in fn.body:  # type: ignore[attr-defined]
+    top = {id(s) for s in fn.body}
+    for s in fn.body:
         if id(s) in top and isinstance(s, (ast.If, ast.For, ast.While, ast.Try, ast.With, ast.AsyncFor, ast.AsyncWith)):
             for n in _own(s):
                 if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store):
@@ -664,9 +670,9 @@ def _mutates(fn: ast.AST, params: set[str], globs: set[str]) -> Iterator[tuple[s
                 yield key, n
 
 
-def _names_used(fn: ast.AST) -> dict[tuple[str, str], ast.AST]:
+def _names_used(fn: ast.AST) -> dict[tuple[str, str], ast.expr]:
     """String subscript keys and attribute names in *fn*'s own body, first use of each."""
-    out: dict[tuple[str, str], ast.AST] = {}
+    out: dict[tuple[str, str], ast.expr] = {}
     for n in _own(fn):
         if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str):
             out.setdefault(("key", n.slice.value), n)
@@ -706,9 +712,8 @@ def _module_names(tree: ast.Module) -> set[str]:
 
 def _globals_written(fn: ast.AST) -> set[str]:
     """Module names *fn* mutates in place (no ``global`` needed for ``X.append`` or ``X[k] = v``) or declares global."""
-    return {n for g in _own(fn) if isinstance(g, ast.Global) for n in g.names} | {
-        _root(t).id for t in _all_store_targets(fn) if isinstance(_root(t), ast.Name)
-    }
+    roots = [_root(t) for t in _all_store_targets(fn)]
+    return {n for g in _own(fn) if isinstance(g, ast.Global) for n in g.names} | {r.id for r in roots if isinstance(r, ast.Name)}
 
 
 def _all_store_targets(fn: ast.AST) -> Iterator[ast.expr]:
@@ -742,29 +747,29 @@ def _unguarded(scope: ast.AST) -> list[tuple[int, str]]:
     if isinstance(args, ast.arguments):
         for name, d in _defaults(args).items():
             if isinstance(d, ast.Constant) and d.value is None:
-                maybe[name] = scope.lineno  # type: ignore[attr-defined]
+                maybe[name] = _ln(scope)
     for n in _own(scope):
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and _optional_source(n.value):
-            maybe.setdefault(n.targets[0].id, n.lineno)
+            maybe.setdefault(n.targets[0].id, _ln(n))
     tested = {}
     for n in _own(scope):
         test = n.test if isinstance(n, (ast.If, ast.While, ast.IfExp, ast.Assert)) else n if isinstance(n, ast.BoolOp) else None
         if test is not None:
             for m in ast.walk(test):
                 if isinstance(m, ast.Name):
-                    tested.setdefault(m.id, n.lineno)
+                    tested.setdefault(m.id, _ln(n))
     out, seen = [], set()
     for n in _own(scope):
         base = n.value if isinstance(n, (ast.Attribute, ast.Subscript)) else n.func if isinstance(n, ast.Call) else None
-        if isinstance(base, ast.Name) and base.id in maybe and base.id not in seen and n.lineno >= maybe[base.id]:
-            if tested.get(base.id, 10**9) <= n.lineno:
+        if isinstance(base, ast.Name) and base.id in maybe and base.id not in seen and _ln(n) >= maybe[base.id]:
+            if tested.get(base.id, 10**9) <= _ln(n):
                 continue
             seen.add(base.id)
-            out.append((n.lineno, f"`{base.id}` can be None (set line {maybe[base.id]}) and is used unchecked: `{_text(n)}`"))
+            out.append((_ln(n), f"`{base.id}` can be None (set line {maybe[base.id]}) and is used unchecked: `{_text(n)}`"))
     return out
 
 
-def _unset_head(fn: ast.AST, params: set[str]) -> list[tuple[int, str]]:
+def _unset_head(fn: Fn, params: set[str]) -> list[tuple[int, str]]:
     """New code: a local set only inside a branch, loop, try or with, then read at the top level after it."""
     top = _top_assigned(fn)
     out = []
@@ -773,15 +778,15 @@ def _unset_head(fn: ast.AST, params: set[str]) -> list[tuple[int, str]]:
         nested = _nested_assign(fn, name)
         if nested is None:
             continue
-        holder = next(s for s in fn.body if any(m is nested for m in _own(s)))  # type: ignore[attr-defined]
+        holder = next(s for s in fn.body if any(m is nested for m in _own(s)))
         if isinstance(holder, (ast.For, ast.AsyncFor)) and isinstance(holder.target, ast.Name) and holder.target.id == name:
             continue  # a loop variable
-        later = [s for s in fn.body if s.lineno > (holder.end_lineno or holder.lineno)]  # type: ignore[attr-defined]
+        later = [s for s in fn.body if s.lineno > (holder.end_lineno or _ln(holder))]
         read = next(
             (m for s in later for m in [s, *_own(s)] if isinstance(m, ast.Name) and m.id == name and isinstance(m.ctx, ast.Load)), None
         )
         if read is not None and not _always_assigns(holder, name):
-            out.append((read.lineno, f"`{name}` is set only inside the block at line {holder.lineno} and read here"))
+            out.append((_ln(read), f"`{name}` is set only inside the block at line {_ln(holder)} and read here"))
     return out
 
 

@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from code_intel.advanced.budget import estimate_tokens
+from code_intel.review.body_facts import KINDS as BODY_KINDS
 from code_intel.review.checks import qual_of, span
 from code_intel.review.model import Finding, Report, unseen_note
 from code_intel.review.pack import DESIGN_RULES
@@ -55,6 +56,7 @@ KINDS = {
     "new-dead-code": "dead",
     "untested-hub-change": "tests",
     "test-regression": "tests",
+    **{f"in-symbol-{k.replace('_', '-')}": "in-symbol" for k in BODY_KINDS},
 }
 _SEVERITY = {"error": 0, "warning": 1, "info": 2}
 _CONTEXT_ORDER = {"site": 0, "definition": 1, "caller": 3}  # a generator's own kinds (sibling, history, ...) are 2
