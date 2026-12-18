@@ -77,7 +77,9 @@ RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("detect_changes", "diff_impact"),
      "**Before committing**: call `{tool}` to see which symbols the diff touches and what depends on them."),
     (("impact",),
-     "**Reviewing a change (a PR, a branch, a diff)**: never judge code outside the diff from memory. Call `{tool}` "
+     "**Reviewing a change (a PR, a branch, a diff)**: never judge code outside the diff from memory. Start from "
+     "code-intel's answer for the change: run `code-intel review-context <base>...HEAD --format markdown`, which "
+     "lists the flags it raises, ranked, with their proof and code, and read it before judging. Then call `{tool}` "
      "on each changed symbol, depth 1-2, and read the lines it returns. Then, for each way the change could break "
      "(an invariant another reader relies on, moved logic that no longer behaves the same, ordering and retries, "
      "partial failure, caches, existing data, a past fix undone), run the query that could disprove it. Cite a "

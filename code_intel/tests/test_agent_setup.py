@@ -74,9 +74,14 @@ def test_rules_name_only_served_tools_and_stay_short():
         assert block.count("\n") <= st.MAX_BLOCK_LINES and "MUST" in block
 
 
-def test_the_review_rule_starts_from_the_graph_and_asks_for_citations_when_impact_is_served():
+def test_the_review_rule_starts_from_code_intels_review_context_and_asks_for_citations_when_impact_is_served():
     review = st.rules_block(["search", "callers", "impact", "context", "cypher"], "g.db")
     assert "**Reviewing a change" in review and "`impact` on each changed symbol" in review and "UNVERIFIED" in review
+    # the MCP server serves no review context, so the rule names the command, in the form a model reads
+    assert "`code-intel review-context <base>...HEAD --format markdown`" in review
+    assert review.index("review-context") < review.index("`impact` on each changed symbol")
+    fmt = next(p for p in cli.commands["review-context"].params if p.name == "fmt")
+    assert "markdown" in getattr(fmt.type, "choices", ())  # the command the rule names exists, in that form
     assert "**Reviewing a change" not in st.rules_block(["search", "callers", "context"], "g.db")
 
 
