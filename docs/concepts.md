@@ -32,6 +32,21 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `COUPLED_WITH` | files that change together in git history |
 | `GATES`, `SAME_FLAG`, `CALLS_ENDPOINT`, `RENDERS`, `USES_HOOK` | flags, API calls and React structure |
 
+### Python files a grammar cannot read
+
+CPython decides what is Python. The tree-sitter grammar the build parses with lags the language in places: it rejects
+a starred bracketed item in a bare tuple (`return 1, *[x for x in y]`), which CPython accepts, and its error recovery
+then swallows the statements after the error. When tree-sitter rejects a file that CPython parses, the build edits
+the source until tree-sitter reads it, one statement at a time and the least edit first, keeping every line and column:
+
+1. the `*` of each starred expression in the statement becomes a space, so every name and call in it stays;
+2. else a `for`, `while` or `with` header becomes `if 0:`, so its body stays;
+3. else the statement becomes `0` padded with spaces, so the code around it stays.
+
+The File node lists each edit in `metadata.parse_gaps` as `[first line, last line, how]`, where `how` is
+`unstarred`, `header` or `blanked`. A file CPython rejects too is not Python and stays out of the graph;
+`code-intel review` names it with CPython's own error.
+
 ## How far to trust a call edge: resolution tiers
 
 Each `CALLS` edge records how it was resolved (`resolution_tier`) and a confidence:
