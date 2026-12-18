@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 MAX_UNITS = 40  # units reviewed per change; past this the largest changes go first and the rest are recorded as cut
 VERIFY_LINES = 12  # lines each side of a finding shown to its verify call
+ANSWER_CHARS = 300  # of a verify answer's proof kept in the report's unit records
 
 #: The question set when no prompt module is installed (:mod:`code_intel.review.unit_prompts` replaces it): generic,
 #: the same for every unit, keyed to no particular bug.
@@ -295,6 +296,8 @@ def verify(
                 "outcome": outcome,
                 "kept": outcome != "dropped",
                 "at_base": at_base,
+                # the verify call's own answer, as it said it (proof cut to ANSWER_CHARS), so a read can count it
+                "answer": {"wrong_at_this_commit": said, "proof": proof[:ANSWER_CHARS], "at_base": at_base},
             }
         )
     return kept, records
@@ -303,10 +306,12 @@ def verify(
 def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], *, graph: bool, verify_calls: int) -> None:
     """The run in the report's stats: ``unit_review`` (counts) and ``units``: one record per unit, in review order:
     {id, kind, path, span, tokens, verdict, issues: [{path, line, what}] its call raised, verify: [{path, line,
-    outcome, kept, at_base}] for each grounded finding in its span, seconds}. Grounding runs before the verify calls."""
+    outcome, kept, at_base, answer: the verify call's {wrong_at_this_commit, proof, at_base}}] for each grounded
+    finding in its span, seconds}. Grounding runs before the verify calls."""
     by_unit: dict[str, list[dict[str, Any]]] = {}
     for r in verify_records:
-        by_unit.setdefault(str(r["unit"]), []).append({k: r[k] for k in ("path", "line", "outcome", "kept", "at_base") if k in r})
+        keys = ("path", "line", "outcome", "kept", "at_base", "answer")
+        by_unit.setdefault(str(r["unit"]), []).append({k: r[k] for k in keys if k in r})
     for rec in run_.records:
         rec["verify"] = by_unit.get(str(rec["id"]), [])
     if "" in by_unit:  # findings in no unit (a claim placed outside every unit's span)
