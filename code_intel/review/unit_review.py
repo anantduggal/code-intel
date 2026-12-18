@@ -949,8 +949,11 @@ def _caller_item(
 
 
 def _callees(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[dict[str, Any]]:
+    """What the unit calls, each callee once with its call line, outside the change first. The getters of properties
+    it reads come after every call, so under ``MAX_CALLEES`` a read only takes a slot no call needs."""
     snap = ctx.base if unit.kind == "removed" else ctx.head
     out: dict[str, dict[str, Any]] = {}
+    reads: set[str] = set()
     for e in ix.outgoing.get(unit.id, []):
         dst = ix.symbols.get(e.target_id)
         if e.type != EdgeType.CALLS or dst is None or e.target_id in ids or ix.is_test(dst) or dst.id in out:
@@ -962,9 +965,11 @@ def _callees(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[d
         own = snap.lines(unit.path)
         call = f"{unit.path}:{line}:  {_at(own, line).strip()}  ->  " if line else ""
         text = f"{call}{dst.file_path}:{d}:  {_at(snap.lines(dst.file_path), d).strip()}"
-        how = "reads" if (e.metadata or {}).get("call_type") == "property" else "calls"
+        if (e.metadata or {}).get("call_type") == "property":
+            reads.add(dst.id)
+        how = "reads" if dst.id in reads else "calls"
         out[dst.id] = _item("callee", dst.file_path, d, d, dst.id, ctx.changed_file(dst.file_path), f"`{unit.symbol}` {how} it", text)
-    return sorted(out.values(), key=lambda i: (i["in_pr"], i["path"], i["line"]))
+    return sorted(out.values(), key=lambda i: (i["symbol"] in reads, i["in_pr"], i["path"], i["line"]))
 
 
 def _test_item(test: Any) -> dict[str, Any]:

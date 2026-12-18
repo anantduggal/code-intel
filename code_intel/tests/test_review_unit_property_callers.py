@@ -45,3 +45,34 @@ def test_a_changed_reader_lists_the_getter_it_reads_as_a_callee_it_reads(git_rep
     bigger = next(u for u in units if u.symbol == "bigger")
     callees = [i for i in bigger.items if i["kind"] == "callee"]
     assert [(i["path"], i["why"]) for i in callees] == [("pkg/models.py", "`bigger` reads it")]
+
+
+CROWD = (
+    "class Box:\n"
+    "    @property\n"
+    "    def size(self):\n"
+    "        return 1\n"
+    "\n"
+    "    @property\n"
+    "    def name(self):\n"
+    "        return 'b'\n"
+    + "".join(f"\n\ndef a{i}():\n    return {i}\n" for i in range(1, 9))
+    + "\n\ndef work(box: Box):\n"
+    + "    total = box.size + len(box.name)\n"
+    + "".join(f"    total += a{i}()\n" for i in range(1, 9))
+    + "    return total\n"
+)
+
+
+def test_a_units_callees_show_its_calls_first_and_reads_only_in_the_room_left(git_repo):
+    repo = git_repo("crowd")
+    for path, text in {"pkg/__init__.py": "", "pkg/mod.py": CROWD}.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write("pkg/mod.py", CROWD.replace("    return total\n", "    return total + 1\n"))
+    repo.commit("head")
+    units = review_units(review(repo.path, "HEAD~1..HEAD", checks=()))
+    work = next(u for u in units if u.symbol == "work")
+    callees = [i["symbol"].split(":")[1] for i in work.items if i["kind"] == "callee"]
+    assert callees == [f"a{i}" for i in range(1, 9)]  # 8 calls, the cap; the two getters it reads are left out
+    assert "callees: 8 of 10 shown" in work.cut
