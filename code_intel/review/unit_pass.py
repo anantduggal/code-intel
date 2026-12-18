@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 MAX_UNITS = 40  # units reviewed per change; past this the largest changes go first and the rest are recorded as cut
 VERIFY_LINES = 12  # lines each side of a finding shown to its verify call
 ANSWER_CHARS = 300  # of a verify answer's proof kept in the report's unit records
+UNIT_ANSWER_CHARS = 200  # of each question's answer kept in a unit's record: one short line, for reading a miss
+UNIT_ANSWER_KEYS = 12  # answers kept per reply, in its order: the questions asked, and room for a few more
 #: Unit calls, and verify calls, in flight at once. Each is one model call that waits on the model, so a change's units
 #: overlap and the review takes about its slowest calls, not their sum; results are folded in order all the same.
 UNIT_WORKERS = 6
@@ -347,14 +349,27 @@ def run(
     return out
 
 
+def _answers(reply: dict[str, Any]) -> dict[str, str]:
+    """A reply's answer to each question, one short line per key (recording only: which question the model answered,
+    and how, is read later beside a miss). {} when the reply has no answers object."""
+    given = reply.get("answers")
+    if not isinstance(given, dict):
+        return {}
+    kept = list(given.items())[:UNIT_ANSWER_KEYS]
+    return {str(key): " ".join(str(text).split())[:UNIT_ANSWER_CHARS] for key, text in kept}
+
+
 def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
     """One unit's replies into the run: its claims (a place once, the first wording), its record and its calls."""
     from code_intel.review.llm import _answer_object, _near, parse_issues
 
     raised: list[dict[str, Any]] = []
     verdicts: list[str] = []
+    answers: list[dict[str, str]] = []
     for text in got.replies:
-        verdicts.append(str(_answer_object(text).get("verdict", "")).strip().lower())
+        reply = _answer_object(text)
+        verdicts.append(str(reply.get("verdict", "")).strip().lower())
+        answers.append(_answers(reply))
         for claim in parse_issues(text):
             if not any(_near(claim, r) for r in raised):
                 raised.append(_claim(claim, unit))
@@ -373,6 +388,7 @@ def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
             "issues": [{"path": c.get("path", ""), "line": c.get("line"), "what": str(c.get("what", ""))[:160]} for c in raised],
             "seconds": round(got.seconds, 3),
         }
+        | ({"answers": answers} if answers else {})  # one per answered draw, in draw order; a draw left out is in "failed"
         | ({"call_errors": got.errors} if got.errors else {})
         | ({"failed": got.failed} if got.failed else {})
     )

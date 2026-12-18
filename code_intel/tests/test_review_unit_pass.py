@@ -516,3 +516,51 @@ def test_one_replys_claims_a_line_apart_are_one_place(shop, units):
     ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: reply, "m", repo=shop.path)
     total = next(r for r in ran.records if r["id"] == "total")
     assert len(total["issues"]) == 1 and total["issues"][0]["line"] == 3  # the first wording, once
+
+
+def test_each_unit_records_the_models_answer_to_each_question_one_short_line_per_draw(shop, units, monkeypatch):
+    """Recording only: a miss can then be read for whether the model answered the question that covers it. Each
+    answered draw keeps its reply's "answers", one line per question key it answered, whitespace collapsed and capped,
+    in draw order; a reply with no answers object records an empty one. A unit no draw answered records nothing new
+    (its draws are in "failed"). The prompts sent are the same with the record or without it, and the run differs
+    only by the new key."""
+    from code_intel.review.engine import review
+
+    def complete(prompt: str, _model: str) -> str:
+        if "count (shop/cart.py" in prompt:
+            raise RuntimeError("the model is down")  # every call of this unit fails
+        draw = sum("total (shop/cart.py" in p for p in prompts)
+        prompts.append(prompt)
+        return json.dumps(
+            [
+                {
+                    "answers": {"logic": "Checked the empty case:\n  it returns None.", "callers": "x" * 1000},
+                    "verdict": "no bug",
+                    "issues": [],
+                },
+                {"answers": {"logic": "fine", "state": ""}, "verdict": "no bug", "issues": []},
+                {"answers": {f"q{n}": "a" for n in range(30)}, "verdict": "no bug", "issues": []},
+                {"verdict": "no bug", "issues": []},
+            ][draw]
+        )
+
+    monkeypatch.setattr(unit_pass, "UNIT_RETRY_WAIT", 0.0)
+    prompts: list[str] = []
+    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), complete, "m", repo=shop.path, draws=4, workers=1)
+    total, count = (next(r for r in ran.records if r["id"] == u) for u in ("total", "count"))
+    cap = unit_pass.UNIT_ANSWER_CHARS
+    assert total["answers"] == [
+        {"logic": "Checked the empty case: it returns None.", "callers": "x" * cap},
+        {"logic": "fine", "state": ""},  # exactly the keys it answered
+        {f"q{n}": "a" for n in range(unit_pass.UNIT_ANSWER_KEYS)},  # a bounded record, whatever the reply holds
+        {},
+    ]
+    assert "answers" not in count and count["failed"]
+
+    sent, recorded = prompts, ran.records
+    prompts = []
+    monkeypatch.setattr(unit_pass, "_answers", lambda _reply: {})  # as if nothing were recorded
+    again = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), complete, "m", repo=shop.path, draws=4, workers=1)
+    assert prompts == sent  # the record changes nothing the model is asked
+    strip = [{k: v for k, v in r.items() if k not in ("answers", "seconds")} for r in recorded]
+    assert strip == [{k: v for k, v in r.items() if k not in ("answers", "seconds")} for r in again.records]
