@@ -306,3 +306,43 @@ def test_a_claude_error_is_listed_under_its_tool():
     }
     assert dv.cli_call("uvx --from code-intel code-intel review-context A..B") == "review-context"
     assert dv.cli_call("python -m code_intel.cli") == "" and dv.cli_call("rg code-intel") is None
+
+
+def test_a_no_repository_answer_is_the_harness_setup_not_the_model():
+    """A git-reading tool on a server whose folder has no git repository (an exported tree) answers no_repository: the
+    draw's failure is the setup's, reported as a harness error once, whatever the number of calls."""
+    no_repo = {"structuredContent": {"status": "no_repository", "message": "no git repository at /work"}, "isError": True}
+    d = dv.Draw()
+    dv.count_codex(
+        [_event("mcp_tool_call", server="code_intel", tool="detect_changes", status="failed", result=no_repo)] * 3, d, dv.SERVERS
+    )
+    assert (d.failed, d.harness_error) == (3, [dv.SETUP_ERROR])
+    assert d.by_tool() == {"detect_changes": {"count": 3, "errors": {"no_repository": 3}}}
+    c = dv.Draw()
+    lines = [
+        json.dumps({"message": {"content": [{"type": "tool_use", "id": "t1", "name": "mcp__code_intel__diff_impact", "input": {}}]}}),
+        json.dumps(
+            {
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": '{"status": "no_repository"}'}]
+                }
+            }
+        ),
+    ]
+    dv.count_claude(lines, c, dv.SERVERS)
+    assert c.harness_error == [dv.SETUP_ERROR] and c.failed == 1
+    other = dv.Draw()
+    dv.count_codex(
+        [
+            _event(
+                "mcp_tool_call",
+                server="code_intel",
+                tool="callers",
+                status="failed",
+                result={"content": [{"type": "text", "text": "ambiguous name"}]},
+            )
+        ],
+        other,
+        dv.SERVERS,
+    )
+    assert other.harness_error == []  # a model's guess is not the setup
