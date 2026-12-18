@@ -10,6 +10,7 @@ from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.name_cascade import (
     ChangedNames,
     changed_definition_names,
+    changed_directory_names,
     files_mentioning,
     graph_definitions,
     module_names,
@@ -55,29 +56,40 @@ def test_changed_names_added_removed_and_modules(tmp_path) -> None:
     old = {"shop/cart.py": {("total", FUNC), ("add_item", FUNC)}}
     names = changed_definition_names(
         old, tmp_path, present_files={"shop/cart.py", "shop/reminders.py"},
-        added_or_gone_files={"shop/reminders.py"},
+        added_or_gone_files={"shop/reminders.py"}, old_files={"shop/cart.py"},
     )
     # add_item removed, discount added, format_reminder_text added, module "reminders" added.
     assert names == ChangedNames(frozenset({"add_item", "discount", "format_reminder_text"}), frozenset({"reminders"}))
 
 
+def test_changed_directory_names_are_the_directories_a_change_creates_or_empties() -> None:
+    old = {"shop/cart.py", "shop/tax/rates.py", "shop/tax/zones.py", "docs/index.md", "setup.py"}
+    assert changed_directory_names(old, {"extkit/zz_mod.py", "shop/tax/vat.py"}, set()) == {"extkit"}
+    assert changed_directory_names(old, {"shop/api/v1/routes.py"}, set()) == {"api", "v1"}
+    assert changed_directory_names(old, set(), {"shop/tax/rates.py"}) == set()
+    assert changed_directory_names(old, set(), {"shop/tax/rates.py", "shop/tax/zones.py"}) == {"tax"}
+    assert changed_directory_names(old, set(), {"docs/index.md"}) == {"docs"}
+    assert changed_directory_names(old, {"setup2.py"}, {"setup.py"}) == set()  # top-level files: their stems count
+    assert changed_directory_names(old, {"docs/safe-delete/index.md", ".github/ci.yml"}, set()) == set()  # no identifier
+
+
 def test_body_only_change_has_no_changed_names(tmp_path) -> None:
     (tmp_path / "cart.py").write_text("def total():\n    return 2\n")
-    assert not changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set())
+    assert not changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set(), {"cart.py"})
 
 
 def test_a_definition_that_changes_kind_changes_its_name(tmp_path) -> None:
     """A constant that becomes a function (or a class that becomes a function) keeps its name but not its kind."""
     (tmp_path / "cart.py").write_text("def RATE():\n    return 2\n\n\ndef Cart():\n    return 3\n")
     old = {"cart.py": {("RATE", CONST), ("Cart", CLASS)}}
-    assert changed_definition_names(old, tmp_path, {"cart.py"}, set()).definitions == {"RATE", "Cart"}
+    assert changed_definition_names(old, tmp_path, {"cart.py"}, set(), {"cart.py"}).definitions == {"RATE", "Cart"}
 
 
 def test_an_edit_that_leaves_definitions_alone_changes_no_name(tmp_path) -> None:
     """Though the file binds module-level names that are no symbols: a regex over the source saw ``console`` as new on
     every edit of such a file, and re-did every file that mentions it."""
     (tmp_path / "cart.py").write_text("console = Console()\n\n\ndef total():\n    return 2\n")
-    assert not changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set())
+    assert not changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set(), {"cart.py"})
 
 
 def test_graph_definitions_are_module_scope_and_no_dunders() -> None:
@@ -102,9 +114,9 @@ def test_a_method_added_or_removed_changes_no_name(tmp_path) -> None:
     edge into the changed file (subclasses, importers of the class), so the name cascade leaves ``get`` alone."""
     (tmp_path / "cart.py").write_text("class Cart:\n    def get(self):\n        return 1\n\n\ndef total():\n    return 2\n")
     old = {"cart.py": {("Cart", CLASS), ("total", FUNC)}}
-    assert not changed_definition_names(old, tmp_path, {"cart.py"}, set())
+    assert not changed_definition_names(old, tmp_path, {"cart.py"}, set(), {"cart.py"})
     (tmp_path / "cart.py").write_text("class Cart:\n    pass\n\n\ndef total():\n    return 2\n\n\ndef get():\n    return 3\n")
-    assert changed_definition_names(old, tmp_path, {"cart.py"}, set()).definitions == {"get"}
+    assert changed_definition_names(old, tmp_path, {"cart.py"}, set(), {"cart.py"}).definitions == {"get"}
 
 
 def test_files_mentioning_whole_identifiers(tmp_path) -> None:
@@ -237,3 +249,43 @@ def test_a_name_that_changes_kind_counts_as_changed(tmp_path) -> None:
         assert step.incremental_path_taken
         assert not step.strict
         assert not step.db_diff
+
+
+DIRS_SEED = {
+    "shop/__init__.py": "",
+    "src/app/__init__.py": "",
+    "user_top_ns.py": "import extkit\n\n\ndef f():\n    return extkit.helper_fn()\n",
+    "src/app/user_src_ns.py": "import srcext\n\n\ndef f():\n    return srcext.helper_fn()\n",
+    "user_nested.py": "from shop import newns\n\n\ndef f():\n    return newns\n",
+    **{f"filler{i}.py": f"def g{i}():\n    return {i}\n" for i in range(8)},
+}
+DIRS_GAINED = {  # each directory's first file; the modules define a name no importer mentions
+    "extkit/zz_mod.py": "def zz_only():\n    return 1\n",
+    "src/srcext/zz_mod.py": "def zz_only():\n    return 1\n",
+    "shop/newns/zz_mod.py": "def zz_only():\n    return 1\n",
+}
+
+
+def test_a_directory_that_gains_its_first_file_or_loses_its_last_counts_as_a_changed_module(tmp_path) -> None:
+    """``import extkit`` binds an external module until a folder ``extkit/`` holds a file, and no edited file is
+    called ``extkit``: the first module of a namespace package is ``extkit/zz_mod.py``. The same holds for a
+    namespace package under a src/ root and a namespace subpackage (``from shop import newns``). Each step must equal
+    a full build, the lost directories as much as the new ones."""
+
+    def seed(repo: Repo) -> None:
+        for path, text in DIRS_SEED.items():
+            repo.write(path, text)
+
+    def gain(repo: Repo) -> None:
+        for path, text in DIRS_GAINED.items():
+            repo.write(path, text)
+
+    def lose(repo: Repo) -> None:
+        for path in DIRS_GAINED:
+            (repo.path / path).unlink()
+
+    steps = [("seed", seed), ("gain", gain), ("lose", lose), ("gain_again", gain)]
+    for step in run_replay(tmp_path, steps)[1:]:
+        assert step.incremental_path_taken
+        assert not step.strict, step.name
+        assert not step.db_diff, step.name

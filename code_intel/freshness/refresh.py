@@ -522,17 +522,23 @@ class _Cascade:
     reparse: set[str]
 
 
+def _tracked_files(graph: KnowledgeGraph) -> tuple[set[str], set[str]]:
+    """The stored graph's files, and the Python files among them."""
+    files = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
+    return files, {f for f in files if f.endswith(".py")}
+
+
 def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log) -> _Cascade | Fallback:
     """Keep parsed definitions for tracked Python consumers, but recheck all their derived edges."""
     stage("cascade")
     graph = work.graph
     old_defs = graph_definitions(graph, changes.be_paths)
-    tracked_py = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.endswith(".py")}
+    tracked, tracked_py = _tracked_files(graph)
     removed_ids = graph.remove_nodes_for_files(changes.paths)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
     cascade = cascade_files(graph, removed)
-    cascade |= _name_cascade(changes, old_defs, tracked_py - cascade, repo_path, log)
+    cascade |= _name_cascade(changes, old_defs, tracked, tracked_py - cascade, repo_path, log)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
@@ -594,6 +600,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
 def _name_cascade(
     changes: _Changes,
     old_defs: dict[str, set[Definition]],
+    old_files: set[str],
     candidates: set[str],
     repo_path: Path,
     log: Log,
@@ -604,7 +611,8 @@ def _name_cascade(
     because they had no edge into the changed files.
     """
     added_or_gone = set(changes.be.added) | {p for pair in changes.be.renamed for p in pair} | changes.be_gone
-    changed_names = changed_definition_names(old_defs, repo_path, changes.be_paths - changes.be_gone, added_or_gone)
+    present = changes.be_paths - changes.be_gone
+    changed_names = changed_definition_names(old_defs, repo_path, present, added_or_gone, old_files)
     if not changed_names:
         return set()
     named = files_mentioning(repo_path, changed_names, candidates - changes.be_paths)
