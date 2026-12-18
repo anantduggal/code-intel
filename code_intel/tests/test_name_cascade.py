@@ -135,6 +135,27 @@ def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) 
                     "builtin_import.py", "pkg_attr.py", "stem_attr.py"}
 
 
+
+def test_a_name_counts_only_as_a_whole_identifier_wherever_it_stands(tmp_path) -> None:
+    """The scan finds a name as a whole identifier at the text's start or end, next to another changed name, and with
+    whitespace or a line break before its call's ``(``; never inside a longer identifier, ASCII or not."""
+    files = {
+        "first.py": "render_total()\n",
+        "split_call.py": "x = (render_total\n     (1))\n",
+        "spaced_decorator.py": "@ render_total\ndef f():\n    pass\n",
+        "shorter_name.py": "y = render_total.cache\nz = render (2)\n",
+        "longer.py": "x = render_total_v2(1)\ny = prerender_total(2)\n",
+        "unicode.py": "x = \u00f1render_total(1)\ny = render_total\u00e9(2)\n",
+        "last.py": "x = 1; y = render_total",
+        "attribute_first.py": "y = render_total.cache\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    names = ChangedNames(frozenset({"render_total", "render"}))
+    hits = files_mentioning(tmp_path, names, sorted(files))
+    assert hits == {"first.py", "split_call.py", "spaced_decorator.py", "shorter_name.py"}
+
+
 CART_CLASS = "class Cart:\n    def total(self):\n        return 1\n"
 REACHED = {
     "shop/core/__init__.py": "",
