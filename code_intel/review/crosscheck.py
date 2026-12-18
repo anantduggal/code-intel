@@ -297,8 +297,12 @@ def _candidate(n: int, issue: Issue, repo: Path, report: Report, view: CallerVie
     evidence = "; ".join(f"{c.kind} {c.path}:{c.line} {c.text}".strip() for c in issue.evidence[:4])
     head = _excerpt(repo, report.head_sha, issue.path, issue.line)
     base = _excerpt(repo, report.base_sha, issue.path, issue.line)
+    # a line the change removed is the base's: numbered b12 as the units write it, so it is never read as head code
+    place = (
+        f"{issue.path}:b{issue.line} (a line the change removed: read the base)" if issue.side == "LEFT" else f"{issue.path}:{issue.line}"
+    )
     return (
-        f"### candidate {n}: {issue.path}:{issue.line}\nclaim: {issue.what}\n"
+        f"### candidate {n}: {place}\nclaim: {issue.what}\n"
         + (f"evidence: {evidence}\n" if evidence else "")
         + (f"code the cited facts point at:\n{cited}\n" if cited else "")
         + (view.prompt() if view else "")
@@ -307,9 +311,11 @@ def _candidate(n: int, issue: Issue, repo: Path, report: Report, view: CallerVie
 
 
 def _function_of(report: Report, issue: Issue) -> Node | None:
-    """The function or method at the head that holds *issue*'s place (the innermost), else the one its symbol names."""
+    """The function or method at the head that holds *issue*'s place (the innermost), else the one its symbol names.
+    None for a base-side issue (a line the change removed): no head function holds it, and one at the same number is
+    other code, whose callers say nothing about the claim."""
     ctx = report.context
-    if ctx is None:
+    if ctx is None or issue.side == "LEFT":
         return None
     from code_intel.constants import NodeKind
     from code_intel.review.checks import span
