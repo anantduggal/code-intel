@@ -6,14 +6,12 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
 from code_intel.review.anchor import Anchors, functions
 from code_intel.review.linemap import git_diff
-from code_intel.review.llm import _anchored, issues_prompt
+from code_intel.review.llm import issues_prompt
 
 PRICING_BASE = """\
 import math
@@ -105,8 +103,20 @@ def test_an_issue_in_an_unchanged_function_that_names_nothing_stays(shop):
 
 
 def test_an_issue_naming_two_changed_functions_stays(shop):
-    i = issue("shop/checkout.py", 6, what="apply_discount and report disagree")
+    i = issue("shop/checkout.py", 6, what="`apply_discount()` and pricing.report disagree")
     assert anchors(shop).place(i) == i
+
+
+@pytest.mark.parametrize("what", ["the total is wrong after report runs", "the report is built twice"])
+def test_a_function_named_only_in_prose_is_not_cited(shop, what):
+    i = issue("shop/checkout.py", 6, what=what)  # 'report' is also an English word
+    assert anchors(shop).place(i) == i
+
+
+@pytest.mark.parametrize("what", ["`report` drops the header", "report(items) drops the header", "pricing.report drops it"])
+def test_a_function_named_in_code_form_is_cited(shop, what):
+    placed = anchors(shop).place(issue("shop/checkout.py", 6, what=what))
+    assert (placed["path"], placed["line"], placed["anchored"]["rule"]) == ("shop/pricing.py", 16, "cited")
 
 
 def test_an_issue_without_a_line_or_on_a_removed_line_stays(shop):
@@ -115,8 +125,13 @@ def test_an_issue_without_a_line_or_on_a_removed_line_stays(shop):
     assert anchors(shop).place(removed) == removed
 
 
-def test_a_non_python_file_off_its_change_stays_unless_it_cites_a_function(shop):
-    i = issue("README.md", 1, what="the heading")
+def test_an_issue_in_a_non_python_file_stays_even_when_it_cites_a_changed_function(shop):
+    i = issue("docs/usage.md", 40, what="`apply_discount()` may now return None")
+    assert anchors(shop).place(i) == i
+
+
+def test_an_issue_on_the_base_side_stays(shop):
+    i = issue("shop/pricing.py", 29, side="LEFT")  # off the change in head numbering, but it counts in the old file
     assert anchors(shop).place(i) == i
 
 
@@ -183,25 +198,28 @@ def test_with_anchoring_the_prompt_asks_for_the_introducing_line_and_where_it_bi
     assert '<line in the new file, or the old file for removed code>, "symbol"' not in text
 
 
-def test_without_anchoring_the_prompt_and_the_drafts_are_as_before(shop, monkeypatch):
+def test_without_anchoring_the_prompt_is_as_before(monkeypatch):
     monkeypatch.delenv("CODE_INTEL_REVIEW_ANCHOR", raising=False)
     text = issues_prompt(5)
     assert '"line": <line in the new file, or the old file for removed code>, "symbol"' in text and "bites_at" not in text
-    repo, base, head = shop
-    snapshot = SimpleNamespace(lines=lambda p: repo.git("show", f"{head}:{p}").split("\n"))
-    report: Any = SimpleNamespace(base_sha=base, head_sha=head, context=SimpleNamespace(head=snapshot))
-    assert _anchored(repo.path, report, [issue("shop/pricing.py", 29)]) == [issue("shop/pricing.py", 29)]
 
 
-def test_the_review_places_its_drafts_and_leaves_them_without_context(shop, monkeypatch):
+def test_the_issues_pass_leaves_each_draw_where_the_model_put_it(shop, monkeypatch):
+    """Placing is a step on the final issues. On drafts, two caller bugs citing one changed function would land on one
+    line, and the merge of draws by place would keep only one of them."""
+    from code_intel.review import engine, llm
+
     monkeypatch.setenv("CODE_INTEL_REVIEW_ANCHOR", "1")
-    repo, base, head = shop
-    snapshot = SimpleNamespace(lines=lambda p: repo.git("show", f"{head}:{p}").split("\n"))
-    report: Any = SimpleNamespace(base_sha=base, head_sha=head, context=SimpleNamespace(head=snapshot))
-    placed = _anchored(repo.path, report, [issue("shop/pricing.py", 29)])
-    assert placed[0]["line"] == 16 and placed[0]["anchored"]["rule"] == "enclosing"
-    report.context = None
-    assert _anchored(repo.path, report, [issue("shop/pricing.py", 29)]) == [issue("shop/pricing.py", 29)]
+    repo, _base, _head = shop
+    answers = iter(
+        [
+            '{"issues": [{"path": "shop/checkout.py", "line": 1, "what": "`apply_discount()` is imported for a None"}]}',
+            '{"issues": [{"path": "shop/checkout.py", "line": 6, "what": "`apply_discount()` returns None: + 1 fails"}]}',
+        ]
+    )
+    drafts = llm.issues_pass(repo.path, engine.review(repo.path, "HEAD~1..HEAD"), lambda _p, _m: next(answers), draws=2)
+    assert sorted((i["path"], i["line"]) for i in drafts.issues) == [("shop/checkout.py", 1), ("shop/checkout.py", 6)]
+    assert not any("anchored" in i for i in drafts.issues)
 
 
 def test_stored_drafts_are_replaced_by_the_command(shop, tmp_path: Path):
@@ -283,3 +301,14 @@ def test_a_moved_issue_keeps_the_bites_at_the_model_gave(multi):
 def test_an_issue_on_removed_code_stays_even_far_from_where_the_removal_is(multi):
     removed = issue("r.py", 14, what="the removed assignments in `trimmed` were needed")  # base line 14 was removed
     assert multi.place(removed) == removed
+
+
+@pytest.mark.parametrize("line", [18, 19])  # base lines 3-16 were removed: 18 and 19 are within the diff's context
+def test_an_issue_near_removed_code_stays(multi, line):
+    near = issue("r.py", line, what="`trimmed` lost its assignments")
+    assert multi.place(near) == near
+
+
+def test_an_issue_further_from_removed_code_than_the_context_may_move(multi):
+    far = issue("r.py", 20, what="`trimmed` lost its assignments")  # 4 below base line 16; not in head's 3-line file
+    assert (multi.place(far)["line"], multi.place(far)["anchored"]["rule"]) == (2, "cited")
