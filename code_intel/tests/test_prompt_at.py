@@ -254,17 +254,41 @@ def _numbered(n: str, kind: str) -> dict:
     return {"n": n, "kind": kind, "id": f"id-{n}", "path": CART, "line": 4, "unit": "u", "text": f"text {n}"}
 
 
+SENT = "\n".join(["E2 [body:a.py:4] x (a.py:4)", "### C3 [4b5c1189891a] WARNING r (k): t (a.py:4)", "E10 [caller:b.py:9] y"])
+
+
 def test_numbered_lists_every_item_verbatim_in_item_order():
     facts = {"E10": _numbered("E10", "fact:caller"), "E2": _numbered("E2", "fact:body")}
-    got = pa.Capture([], facts, "", items={"F1": _numbered("F1", "finding"), "C3": _numbered("C3", "check")})
-    assert pa.numbered_record(got) == [facts["E2"], facts["E10"], got.items["C3"], got.items["F1"]]
+    items = {"F1": _numbered("F1", "finding"), "C3": _numbered("C3", "check")}
+    got = pa.Capture([], facts, "", calls=[SENT, "Fragment 1 of 2 of F1. Answer F1 for this fragment.\nF1 piece"], items=items)
+    assert pa.numbered_record(got) == [facts["E2"], facts["E10"], items["C3"], items["F1"]]
     assert pa.numbered_record(pa.Capture([], None, "")) == []
 
 
+def test_numbered_keeps_only_items_a_sent_prompt_shows():
+    """A prompt fitted to the window is built again with fewer items: the first build's extra numbers never went out."""
+    facts = {n: _numbered(n, "fact:caller") for n in ("E1", "E2", "E3")}
+    rule = "ADDRESS EVERY NUMBERED CODE-INTEL ITEM: E1..E2 (2 in all).\nE3 SAFE: why this change cannot break there"
+    got = pa.Capture([], facts, "", calls=["E1 [caller:b.py:1] y\nE2 [caller:b.py:2] y\n\n" + rule])
+    assert [i["n"] for i in pa.numbered_record(got)] == ["E1", "E2"]
+
+
 def test_change_record_carries_the_numbered_items(tmp_path):
-    got = pa.Capture([], {"E1": _numbered("E1", "fact:test")}, "")
+    got = pa.Capture([], {"E1": _numbered("E1", "fact:test")}, "", calls=["E1 [test:t.py:4] reaches it"])
     rec = pa.change_record([{"gold": [CART, 4, 4], "defect": "d1"}], got, "a...b", tmp_path)
     assert rec["numbered"] == [_numbered("E1", "fact:test")]
+
+
+def test_the_own_items_seam_passes_on_any_further_argument():
+    """A pin whose _own_items takes more than (report, units), e.g. the units' prompts, still reviews through the seam."""
+
+    class Unit:
+        id = "u1"
+
+    seen = pa._Seen()
+    wrapped = pa._record_own(seen, lambda report, units, prompts, *, ranked=False: [[{"n": "E1", "p": prompts[0]}] for _ in units])
+    assert wrapped(None, [Unit()], ["the prompt"], ranked=True) == [[{"n": "E1", "p": "the prompt"}]]
+    assert seen.own == {"u1": [{"n": "E1", "p": "the prompt"}]}
 
 
 def test_the_flag_and_finding_numbering_is_recorded_through_its_seam():
