@@ -346,14 +346,18 @@ def _all_tests(view: GraphView, rust: set[str]) -> list[NodeInfo]:
 
 
 def _fixture_users(
-    view: GraphView, fixtures: dict[str, tuple[NodeInfo, float, int, bool]]
+    view: GraphView,
+    fixtures: dict[str, tuple[NodeInfo, float, int, bool]],
+    side: tuple[dict[str, set[str]], dict[str, NodeInfo]] | None = None,
 ) -> list[tuple[NodeInfo, NodeInfo, float, int, bool]]:
-    """(test, fixture, fixture score, fixture depth) for every test that takes a reached fixture as a parameter."""
+    """(test, fixture, fixture score, fixture depth) for every test that takes a reached fixture as a parameter.
+    *side*: the test-side nodes' parameter names and infos (:func:`_side_params`), when the caller read them already."""
     if not fixtures:
         return []
     names = {f.name for f, _, _, _ in fixtures.values()}
-    params = {nid: ps for nid, text in view.test_side_params().items() if (ps := set(_PARAM_NAME.findall(text or ""))) & names}
-    infos = view.infos(params)
+    every, known = side if side is not None else _side_params(view)
+    params = {nid: ps for nid, ps in every.items() if ps & names}
+    infos = {nid: known[nid] for nid in params if nid in known}
     out = []
     for fixture, score, depth, may in fixtures.values():
         scope = os.path.dirname(fixture.file_path)
@@ -366,6 +370,12 @@ def _fixture_users(
             if in_scope:
                 out.append((info, fixture, score, depth, may))
     return out
+
+
+def _side_params(view: GraphView) -> tuple[dict[str, set[str]], dict[str, NodeInfo]]:
+    """Each test-side node's parameter names (those with any), in the graph's order, and the infos of those nodes."""
+    every = {nid: ps for nid, text in view.test_side_params().items() if (ps := set(_PARAM_NAME.findall(text or "")))}
+    return every, view.infos(every)
 
 
 _DEP_TYPES = ("CALLS", "EXTENDS", "IMPLEMENTS", "IMPORTS", "USES_TYPE")
@@ -771,6 +781,11 @@ class Selector:
         return _methods_of(self.view, {c for entries in self._typed.values() for _, cs in entries for c in cs})
 
     @cached_property
+    def _side_params(self) -> tuple[dict[str, set[str]], dict[str, NodeInfo]]:
+        """The test-side nodes' parameter names and infos: read once per selector, not once per target."""
+        return _side_params(self.view)
+
+    @cached_property
     def _params(self) -> dict[str, Any]:
         return self.view.field([t.id for t in self._tests], "parameters")
 
@@ -798,7 +813,7 @@ class Selector:
                 hits.offer(SelectedTest(info, score, _reached_by(info, via), depth, label, may))
             elif _is_fixture(info, decos.get(nid)) and (nid not in fixtures or score > fixtures[nid][1]):
                 fixtures[nid] = (info, score, depth, may)
-        for test, fixture, score, depth, may in _fixture_users(self.view, fixtures):
+        for test, fixture, score, depth, may in _fixture_users(self.view, fixtures, self._side_params):
             hits.offer(SelectedTest(test, score * _FIXTURE_FACTOR, "fixture", depth + 1, fixture.name, may))
 
     def _test_side_decorators(self, infos: dict[str, NodeInfo]) -> dict[str, Any]:

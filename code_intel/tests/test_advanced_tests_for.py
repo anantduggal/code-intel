@@ -713,3 +713,20 @@ def test_the_word_index_selects_the_same_tests_for_every_target_and_scans_no_nam
     before = Selector(mem, roots={"": repo})
     assert [_key(before.select([t])) for t in targets] == got
     assert any(hit[1] == "name" for key in got for hit in key)
+
+
+def test_a_selector_reads_the_test_side_parameters_once_however_many_targets_it_answers(shop_both, monkeypatch) -> None:
+    _, mem, graph, repo = shop_both
+    targets = _shop_targets(mem, graph)
+    expected = [_key(select_tests(mem, [t], roots={"": repo})) for t in targets]
+    reads = [0]
+    real = mem.test_side_params
+
+    def counted() -> dict[str, str]:
+        reads[0] += 1
+        return real()
+
+    monkeypatch.setattr(mem, "test_side_params", counted)
+    selector = Selector(mem, roots={"": repo})
+    assert [_key(selector.select([t])) for t in targets] == expected
+    assert reads[0] == 1 and any(hit[1] == "fixture" for key in expected for hit in key)
