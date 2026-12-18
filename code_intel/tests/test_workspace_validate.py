@@ -201,16 +201,19 @@ def test_mount_errors_are_found_even_without_check_dirs(tmp_path: Path, mounts: 
 
 def test_two_roots_are_reported_before_nesting(tmp_path: Path) -> None:
     ws = Workspace((repo(tmp_path, "a", ""), repo(tmp_path, "b", ""), repo(tmp_path, "c", "x/"), repo(tmp_path, "d", "x/y/")))
-    assert error(ws).startswith("only one repo")
+    message = error(ws)
+    assert message is not None and message.startswith("only one repo")
 
 
 def test_nesting_is_reported_before_a_missing_directory(tmp_path: Path) -> None:
     ws = Workspace((repo(tmp_path, "gone", "g/", exists=False), repo(tmp_path, "c", "x/"), repo(tmp_path, "d", "x/y/")))
-    assert "inside mount" in error(ws)
+    message = error(ws)
+    assert message is not None and "inside mount" in message
 
 
 def test_a_missing_directory_is_reported_before_a_clash(tmp_path: Path) -> None:
     root = repo(tmp_path, "site", "")
     (root.root / "web").mkdir()
     ws = Workspace((root, repo(tmp_path, "web", "web/"), repo(tmp_path, "gone", "g/", exists=False)))
-    assert "directory not found" in error(ws)
+    message = error(ws)
+    assert message is not None and "directory not found" in message
