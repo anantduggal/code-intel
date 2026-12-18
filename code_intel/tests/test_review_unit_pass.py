@@ -342,15 +342,55 @@ def test_the_verify_call_of_a_finding_on_a_removed_line_reads_the_base_numbered_
         (")", False),
         ("return None\nreturn sum(items)", False),  # one line, not two
         ("total(items) + 1", True),  # code-intel's evidence line is quotable too
+        ("    3          return None", True),  # copied from the window with its number, "exactly as shown"
+        ("4 |     return sum(items)", True),  # from the body, with its number
+        ("2 +      if not items:", True),  # from the diff, with its number and mark
+        ("3          return", False),  # a numbered fragment is still a fragment
+        ("9          return None", True),  # the number is not checked, the code is
+        ("1 + offset", True),  # code that starts with a number, quoted bare: a whole shown line
+        ("7  1 + offset", True),  # the same line copied with its own number
     ],
 )
 def test_a_proof_quotes_shown_code_only_as_a_whole_line_or_eight_characters_of_one(proof, quoted):
     shown = "\n".join(
         [
-            "    2      if not items:\n    3          return None\n    4      pass",  # the window
+            "    2      if not items:\n    3          return None\n    4      pass\n    7  1 + offset",  # the window
             "shop/api.py:5 in checkout:  return total(items) + 1",  # the evidence
             "    1 | def total(items):\n    4 |     return sum(items)",  # the body
             "     2 +      if not items:",  # the diff
         ]
     )
-    assert unit_pass._quoted(proof, shown) is quoted
+    assert unit_pass._quoted(" ".join(proof.split()), shown) is quoted  # as verify() passes it: whitespace joined
+
+
+@pytest.mark.parametrize(
+    "proof",
+    [
+        "return compute(items, rate)",  # the code alone
+        "12      return compute(items, rate)",  # the window's line, copied with its number
+        "12  return compute(items, rate)",
+        "12 return compute(items, rate)",
+        "b12 |     return compute(items)",  # a base body line, with its number
+        "12 +      return compute(items, rate)",  # a diff line, with its number and mark
+    ],
+)
+def test_a_proof_copied_exactly_as_shown_with_its_numbering_counts_as_quoted(proof):
+    shown = "\n".join(
+        [
+            "   12      return compute(items, rate)",  # the window, as _around writes it
+            "  b12 |     return compute(items)",  # a base body line
+            "   12 +      return compute(items, rate)",  # a diff line
+        ]
+    )
+    assert unit_pass._quoted(" ".join(proof.split()), shown)
+
+
+def test_a_yes_quoting_the_window_line_with_its_number_drops_the_finding(shop, units):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Issue
+
+    report = review(shop.path, "HEAD~1..HEAD")
+    made, _ = unit_pass.build_units(report, graph=True, repo=shop.path)
+    said = json.dumps({"wrong_at_this_commit": "yes", "proof": "    3          return None"})  # copied as shown
+    out, records = unit_pass.verify(shop.path, report, [Issue("minor", "shop/cart.py", 3, "x")], made, lambda _p, _m: said, "c")
+    assert out == [] and records[0]["outcome"] == "dropped"
