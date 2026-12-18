@@ -10,7 +10,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +21,7 @@ from code_intel.review.engine import _merge
 from code_intel.review.model import SEVERITIES, Report
 
 if TYPE_CHECKING:
+    from code_intel.review.context_sections import Section
     from code_intel.review.issues import Answer
     from code_intel.review.router import Plan
 
@@ -106,6 +107,12 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Put these sections ahead of the reach context's code, in the same budget: history (the newest "
                    "commits that wrote each changed hunk), cochange (files outside the change that usually change "
                    "with it), tests (the tests that reach each changed function). Comma-separated; default none")
+@click.option("--peers/--no-peers", "peers", default=False, show_default=True,
+              help="Show the peers and contracts of the change, facts outside the diff: the contracts of the "
+                   "repository's functions it calls (signature, raises, None returns), how other code calls them, and "
+                   "the other code that reads or writes the attributes, keys and fields it reads or writes. A block "
+                   "ahead of the reach context's code (also the JSON's peers key, with --reach), and each unit's own "
+                   "with --units. Off until an A/B measures it")
 @click.option("--verify", "verify_path", default=None, metavar="FILE",
               help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
                    "keep the ones it supports, drop the rest, each with a reason")
@@ -169,7 +176,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False,
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
-                   package_contracts: bool = False, site_packages: tuple[Path, ...] = ()) -> None:
+                   package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -196,8 +203,9 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     report.findings = [f for f in report.findings if f.rule not in rules_off]
     packages = _packages(report, repo_path, site_packages, log) if package_contracts or "contracts" in reach_sections else None
+    report.stats["peers"] = peers
     if dump_units:
-        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path, packages=packages), indent=1))
+        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path, packages=packages, peers=peers), indent=1))
         return
     if verify_path:
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
@@ -209,8 +217,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
-    reach = (_reach(report, reach_tokens, sections=reach_sections, order=reach_order, packages=packages)
-             if with_reach or (not no_model and not units) else None)
+    reach, block = (_reach_peers(report, reach_tokens, reach_sections, reach_order, packages, peers)
+                    if with_reach or (not no_model and not units) else (None, None))
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
@@ -219,7 +227,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
     if units and not no_model:
         answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
-                              graph=not no_graph_context, packages=packages if package_contracts else None,
+                              graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers,
                               description=Path(description).read_text() if description and description != "-" else "")
         report.stats["total_s"] = round(time.perf_counter() - started, 1)
         report = filter_report(report, min_severity, max_findings)
@@ -239,7 +247,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
     report = filter_report(report, min_severity, max_findings)
     _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
-                                          "reach": reach if with_reach else None})
+                                          "reach": reach if with_reach else None} | _peers_key(block, with_reach))
     _exit_on(fail_on, report, answer)
 
 
@@ -381,12 +389,12 @@ def _packages(report: Report, repo: Path, given: tuple[Path, ...], log: Callable
     return packages
 
 
-def _units_dump(report: Report, *, graph: bool, repo: Path, packages: Any = None) -> dict[str, Any]:
+def _units_dump(report: Report, *, graph: bool, repo: Path, packages: Any = None, peers: bool = False) -> dict[str, Any]:
     """``--dump-units``: every unit (its place, kind, tokens, the spans it shows, what its budget cut, and its package
     contracts when asked for) and the changes no unit holds."""
     from code_intel.review.unit_pass import build_units
 
-    made, skipped = build_units(report, graph=graph, repo=repo, packages=packages)
+    made, skipped = build_units(report, graph=graph, repo=repo, packages=packages, peers=peers)
     rows = []
     for u in made:
         spans = u.spans() if hasattr(u, "spans") else []
@@ -394,12 +402,12 @@ def _units_dump(report: Report, *, graph: bool, repo: Path, packages: Any = None
                      "span": list(getattr(u, "span", ()) or ()), "tokens": getattr(u, "tokens", 0),
                      "spans": [list(s) for s in spans], "cut": list(getattr(u, "cut", []) or []),
                      "contracts": getattr(u, "contracts", None)})
-    return {"base": report.base_sha, "head": report.head_sha, "graph": graph, "units": rows,
+    return {"base": report.base_sha, "head": report.head_sha, "graph": graph, "peers": graph and peers, "units": rows,
             "skipped": [s if isinstance(s, dict) else getattr(s, "__dict__", str(s)) for s in skipped]}
 
 
 def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws: int, checker: str, graph: bool,
-                 description: str, log: Callable[[str], None], packages: Any = None) -> Answer:
+                 description: str, log: Callable[[str], None], packages: Any = None, peers: bool = False) -> Answer:
     """``--units``: one model call per unit (:mod:`code_intel.review.unit_pass`), the claims grounded as any model's
     (without the graph: on the diff alone, as the plain control), then one verify call per finding by the other
     family. A model that cannot answer is an error, as in a whole-change review."""
@@ -418,7 +426,7 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
             else:
                 name, complete = pick(backend)
             ran = unit_pass.run(report, complete, model, repo=repo, graph=graph, draws=draws, description=description, log=log,
-                                packages=packages)
+                                packages=packages, peers=peers)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
@@ -509,9 +517,43 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
         sys.exit(1)
 
 
-def _reach(report: Report, tokens: int, *, sections: tuple[str, ...] = (), order: str = "nearest", packages: Any = None) -> str:
-    """The reach context, in *order*; with *sections*, theirs go first, and the files they name are recorded for the
-    verifier."""
+def _reach_peers(
+    report: Report, tokens: int, sections: tuple[str, ...], order: str, packages: Any, peers: bool
+) -> tuple[str, str | None]:
+    """The reach context and, with *peers*, the peers block it starts with (:mod:`code_intel.review.peers`), whose text
+    is also returned alone (the JSON's ``peers``: "" when it found nothing, None when not asked)."""
+    block = _peers_section(report) if peers else None
+    text = _reach(report, tokens, sections=sections, order=order, packages=packages, extra=(block,) if block else ())
+    return text, (block.text if block else None)
+
+
+def _peers_section(report: Report) -> Section | None:
+    from code_intel.review.context_sections import PEERS, Section
+    from code_intel.review.peers import section
+
+    if report.context is None:
+        return None
+    t0 = time.monotonic()
+    text, files = section(report.context)
+    return Section(PEERS, text, files, secs=round(time.monotonic() - t0, 3))
+
+
+def _peers_key(block: str | None, with_reach: bool) -> dict[str, str | None]:
+    """The JSON's ``peers`` key, beside ``reach`` (asked with --reach)."""
+    return {"peers": block if with_reach else None}
+
+
+def _reach(
+    report: Report,
+    tokens: int,
+    *,
+    sections: tuple[str, ...] = (),
+    order: str = "nearest",
+    packages: Any = None,
+    extra: Sequence[Section] = (),
+) -> str:
+    """The reach context, in *order*; with *sections* (and *extra*, sections built before), theirs go first, and the
+    files they name are recorded for the verifier."""
     from code_intel.review.reach import reach_context
 
     if report.context is None:
@@ -522,11 +564,11 @@ def _reach(report: Report, tokens: int, *, sections: tuple[str, ...] = (), order
 
         rank = fact_rank(report)
         report.stats["reach_order"] = describe(report, rank)  # its own key: stats.evidence is the facts block's
-    if not sections:
+    if not sections and not extra:
         return reach_context(report.context, tokens, rank=rank)
     from code_intel.review import context_sections
 
-    built = context_sections.build(report.context, sections, packages)
+    built = context_sections.build(report.context, sections, packages) + list(extra)
     text = reach_context(report.context, tokens, sections=built, rank=rank)
     context_sections.record(report.stats, built)
     return text

@@ -16,6 +16,11 @@ Four sections of the reach context (:func:`code_intel.review.reach.reach_context
   head, raise lines), read from the repository's own site-packages (:mod:`code_intel.review.package_contracts`); it
   has nothing to say unless the review was given the repository's packages (``--package-contracts``).
 
+A further one, ``peers``, comes with ``code-intel review --peers`` (off until an A/B measures it) rather than by name,
+built before the reach context (:mod:`code_intel.review.peers`): the contracts of the change's callees in the
+repository, how other code calls them, and the other code that reads or writes the names it reads or writes. It is
+recorded like the others.
+
 Only the base's own history is read (``git log <base>``, its newest ``LOG_COMMITS`` non-merge commits), so nothing
 after the base can leak in, and a folder snapshot (no git) gets neither history section. Each section is capped, so
 it cannot crowd the code out of the budget it shares, and it records the files it names: the verifier counts a finding
@@ -38,8 +43,9 @@ from code_intel.review.package_contracts import Packages, change_text
 from code_intel.review.reach import changed_symbols
 from code_intel.review.snapshot import WORKTREE, git
 
-SECTIONS = ("history", "cochange", "tests", "contracts")
-LABELS = {"history": "history", "cochange": "co-change", "tests": "tests", "contracts": "package contracts"}
+SECTIONS = ("history", "cochange", "tests", "contracts")  # the ones --reach-sections names
+PEERS = "peers"  # the one --peers adds, built apart (code_intel.review.peers)
+LABELS = {"history": "history", "cochange": "co-change", "tests": "tests", "contracts": "package contracts", PEERS: "peers"}
 MAX_HUNKS = 8  # blamed hunks per review, in diff order; each is one git blame (more past formatting commits)
 COMMITS_PER_HUNK = 3
 HISTORY_SECONDS = 10.0  # no new hunk is blamed after this

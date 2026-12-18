@@ -81,7 +81,11 @@ _CONTEXT = (
     ("callers", "ITS DIRECT CALLERS"),
     ("callees", "ITS DIRECT CALLEES"),
     ("tests", "THE TESTS THAT REACH IT"),
+    ("callee_contracts", "CONTRACTS OF THE REPOSITORY'S FUNCTIONS IT CALLS"),
+    ("fields", "OTHER CODE THAT READS OR WRITES THE SAME ATTRIBUTES, KEYS OR FIELDS (BY NAME)"),
+    ("siblings", "HOW OTHER CODE CALLS WHAT IT CALLS"),
 )
+PEER_PARTS = ("callee_contracts", "fields", "siblings")  # the unit's peers (code_intel.review.peers), a prompt part each
 
 
 class _Blank(dict):
@@ -116,13 +120,15 @@ def prompts() -> tuple[str, str]:
     return UNIT_PROMPT, VERIFY_PROMPT
 
 
-def build_units(report: Report, *, graph: bool, repo: Path, packages: Any = None) -> tuple[list[Any], list[Any]]:
+def build_units(report: Report, *, graph: bool, repo: Path, packages: Any = None, peers: bool = False) -> tuple[list[Any], list[Any]]:
     """The change's units and the changes no unit holds (:func:`code_intel.review.unit_review.review_units`). *repo*:
     where the units' blobs are read (without the graph there is no snapshot to read them from). *packages*: the
-    repository's installed packages, for each unit's package contracts (None: none shown)."""
+    repository's installed packages, for each unit's package contracts (None: none shown). *peers*: with the graph,
+    each unit's peers too (:mod:`code_intel.review.peers`)."""
     from code_intel.review import unit_review  # pyright: ignore[reportAttributeAccessIssue]
 
     extra = {"packages": packages} if packages is not None else {}  # a builder without contracts is still served
+    extra |= {"peers": True} if peers else {}  # likewise a builder without peers
     made = unit_review.review_units(report, repo=repo, graph=graph, **extra)
     units, skipped = made if isinstance(made, tuple) else (made, getattr(made, "skipped", []))
     return list(units), list(skipped)
@@ -139,9 +145,29 @@ def render_unit(unit: Any, *, graph: bool, description: str = "") -> str:
     parts = {k: (str(f.get(k, "")) if graph else None) for k in ("callers", "callees", "tests", "linked")}
     if f.get("contracts") is not None and "contracts" in inspect.signature(mod.unit_prompt).parameters:
         parts["contracts"] = f["contracts"]  # a prompt module without the slot is still served
+    parts |= _peer_parts(f, mod) if graph else {}
     return mod.unit_prompt(
         unit=str(f.get("unit", "")), diff=str(f.get("diff", "")), body=str(f.get("body", "")), description=description, **parts
     )
+
+
+def _parts_not_shown(report: Report, log: Callable[[str], None], graph: bool, peers: bool) -> None:
+    """With the graph and peers, the peer parts the installed prompt module does not take: logged and added to
+    ``stats["unit_parts_not_shown"]`` (another part's check may add its own), so an older prompt module is seen, not run
+    as the arm without peers."""
+    mod = _prompt_module()
+    if not (graph and peers) or mod is None or not callable(getattr(mod, "unit_prompt", None)):
+        return
+    missing = [k for k in PEER_PARTS if k not in inspect.signature(mod.unit_prompt).parameters]
+    if missing:
+        log(f"the unit prompt takes no {', '.join(missing)}: the units' peers of those kinds are not shown")
+        report.stats.setdefault("unit_parts_not_shown", []).extend(missing)  # other parts' checks add theirs
+
+
+def _peer_parts(fields: dict[str, Any], mod: Any) -> dict[str, str | None]:
+    """The unit's peer parts the prompt module takes; one not looked for (None) is not passed."""
+    takes = inspect.signature(mod.unit_prompt).parameters
+    return {k: str(fields[k]) for k in PEER_PARTS if fields.get(k) is not None and k in takes}
 
 
 def render_verify(*, finding: str, code: str, body: str, diff: str, evidence: str | None, base_body: str = "") -> str:
@@ -248,15 +274,17 @@ def run(
     log: Callable[[str], None] = lambda _m: None,
     workers: int = UNIT_WORKERS,
     packages: Any = None,
+    peers: bool = False,
 ) -> UnitRun:
     """Review each unit alone: one call per unit and draw, up to *workers* units at once. A place any draw raised is
     kept once (the first wording), also within one reply; replies are read in unit order, so the result is the same at
     any *workers*. A reply with no answer (cut off, not JSON, or an object with neither a verdict nor issues) is asked
     once more; a second such reply stops the review with an error (the first such unit's, in unit order), never a unit
-    read as "no issues"."""
+    read as "no issues". *peers*: with the graph, each unit also shows its peers (:mod:`code_intel.review.peers`)."""
     started = time.perf_counter()
-    units, skipped = build_units(report, graph=graph, repo=repo, packages=packages)
+    units, skipped = build_units(report, graph=graph, repo=repo, packages=packages, peers=peers)
     _contracts_not_shown(report, log, packages)
+    _parts_not_shown(report, log, graph, peers)
     if len(units) > max_units:  # the largest changes first; the rest recorded as cut
         order = sorted(units, key=lambda u: -len(str(u.fields().get("diff", "")).splitlines()))
         kept = {id(u) for u in order[:max_units]}
