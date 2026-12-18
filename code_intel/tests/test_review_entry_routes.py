@@ -41,3 +41,18 @@ def test_a_route_handler_unit_names_the_routes_that_run_it_as_its_callers(web):
     callers = units["rows"].fields()["callers"]
     assert callers is not None and "GET /rows" in callers and "web/main.py:6" in callers
     assert units["helper"].fields()["callers"] == ""  # no caller and no route: nothing to show
+
+
+def test_an_entry_point_shows_three_routes_and_counts_the_rest(git_repo):
+    repo = git_repo("many")
+    routes = ", ".join(f'Route("/r{n}", rows)' for n in range(5))
+    main = MAIN.replace('Route("/rows", rows)', routes)
+    for path, text in {"web/__init__.py": "", "web/views.py": VIEWS, "web/main.py": main}.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write("web/views.py", VIEWS.replace("return []", "return [1]"))
+    repo.commit("head")
+    units = {u.symbol: u for u in review_units(review(repo.path, "HEAD~1..HEAD", checks=()))}
+    lines = units["rows"].fields()["callers"].splitlines()
+    assert [line.split(" route ")[1].split(":")[0] for line in lines[:3]] == ["GET /r0", "GET /r1", "GET /r2"]
+    assert lines[3:] == ["(2 more routes)"]
