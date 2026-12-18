@@ -316,7 +316,9 @@ def stage_of(
 
 
 def counts(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """How many gold items each stage (and each RAISED-LOST reason) holds, and the misses among them."""
+    """How many gold items each stage (and each RAISED-LOST reason) holds, and the misses among them.
+    ``not_raised_partial``: the NOT-RAISED rows that a whole record would have put in CONTEXT or SHOWN-IGNORED (the
+    manifest was ``partial``), so a reader sees why CONTEXT is rare for reviewers with tools."""
     rows = list(rows)
     by_stage = Counter(r["stage"] for r in rows)
     by_reason = Counter(r["reason"] for r in rows if r["stage"] == "RAISED-LOST")
@@ -333,6 +335,7 @@ def counts(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "stages": {s: by_stage.get(s, 0) for s in STAGES},
         "raised_lost": dict(sorted(by_reason.items())),
         "missed": sum(by_stage.get(s, 0) for s in MISSES),
+        "not_raised_partial": sum(1 for r in rows if r.get("shown_partial")),  # NOT-RAISED only because the record was cut
         "missed_by_kind": dict(by_kind.most_common()),
         "size_median": sizes,
     }

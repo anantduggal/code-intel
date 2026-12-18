@@ -167,6 +167,8 @@ def test_the_counts_keep_a_partial_records_unshown_bug_out_of_context_and_still_
     man = {"shown": [{"path": "shop/cart.py", "start": 40, "end": 42, "by": "mcp_reply"}], "partial": True}
     c = ms.counts(ms.stages(golds, report(), manifest=man))
     assert (c["stages"]["SHOWN-IGNORED"], c["stages"]["NOT-RAISED"], c["stages"]["CONTEXT"], c["missed"]) == (1, 1, 0, 2)
+    assert c["not_raised_partial"] == 1
+    assert ms.counts(ms.stages(golds, report(), manifest=man | {"partial": False}))["not_raised_partial"] == 0
 
 
 def test_the_counts_per_stage_and_reason():
