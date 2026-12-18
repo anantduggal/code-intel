@@ -48,8 +48,7 @@ def run(shop, *extra):
 
 def test_facts_order_shows_the_caller_a_contract_change_puts_at_risk_before_the_nearer_callee(shop):
     default, ranked = run(shop), run(shop, "--reach-order", "facts")
-    graph = [f["rule"] for f in ranked["findings"] if not f["rule"].startswith("in-symbol-")]  # in-symbol: the body's own facts
-    assert graph == ["contract-change"]  # its evidence: the caller at shop/api.py:5
+    assert [f["rule"] for f in ranked["findings"]] == ["contract-change"]  # its evidence: the caller at shop/api.py:5
     assert _headings(default["reach"]) == ["_add", "checkout"]  # nearest first: callees before callers
     assert _headings(ranked["reach"]) == ["checkout", "_add"]  # the caller the graph's finding names, first
     assert ranked["reach"].startswith("Code outside the diff, the symbols graph findings point at first, then nearest first")

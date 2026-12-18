@@ -435,7 +435,7 @@ def _module(path: str, base: ast.Module, head: ast.Module, head_src: str) -> lis
     b_tries = [t for t in base.body if isinstance(t, ast.Try)]
     h_tries = [t for t in head.body if isinstance(t, ast.Try)]
     for bt, bh, hh in _handler_pairs(b_tries, h_tries):
-        out += [fact(*f) for f in _handler_facts(bt, bh, hh, quiet=_silent)]
+        out += [fact(*f) for f in _handler_facts(bt, bh, hh, quiet=_silent, added_handlers=True)]
     out += [fact("unguarded_optional", line, what) for line, what in _unguarded(_new_statements(base, head))]
     return out
 
@@ -486,14 +486,25 @@ def _handler_pairs(
 
 
 def _handler_facts(
-    bt: ast.Try | None, bh: ast.ExceptHandler | None, hh: ast.ExceptHandler, *, quiet: Callable[[ast.ExceptHandler], bool]
+    bt: ast.Try | None,
+    bh: ast.ExceptHandler | None,
+    hh: ast.ExceptHandler,
+    *,
+    quiet: Callable[[ast.ExceptHandler], bool],
+    added_handlers: bool = False,
 ) -> Iterator[_Raw]:
-    """A handler widened, or one that now ends *quiet* where it did not (or a new try whose handler does)."""
+    """A handler widened, or one that now ends *quiet* where it did not: a new try's handler and, with
+    *added_handlers*, a handler added to a try the base had (it swallows what used to propagate)."""
     if bh is not None and _narrower(bh.type, hh.type):
         yield "except_widened", hh.lineno, f"`{_except(bh)}` -> `{_except(hh)}`", bh.lineno
-    if quiet(hh) and (bt is None if bh is None else not quiet(bh)):
-        was = "a new try whose handler" if bh is None else f"the handler that used to `{_text(bh.body[0])}`"
-        yield "except_swallowed", hh.lineno, f"{was} now ends quietly: `{_text(hh.body[0])}`", bh.lineno if bh else None
+    if quiet(hh) and (not quiet(bh) if bh is not None else (bt is None or added_handlers)):
+        yield "except_swallowed", hh.lineno, f"{_was(bt, bh)} now ends quietly: `{_text(hh.body[0])}`", bh.lineno if bh else None
+
+
+def _was(bt: ast.Try | None, bh: ast.ExceptHandler | None) -> str:
+    if bh is not None:
+        return f"the handler that used to `{_text(bh.body[0])}`"
+    return "a new try whose handler" if bt is None else "a handler added to a try the base had"
 
 
 def _except(h: ast.ExceptHandler) -> str:
@@ -656,11 +667,12 @@ def _assign_targets(s: ast.stmt) -> list[ast.expr]:
     return []
 
 
-def _set_in_a_block_then_read(fn: Fn, name: str) -> tuple[int, int] | None:
+def _set_in_a_block_then_read(fn: Fn, name: str, *, skip_loop_variable: bool = False) -> tuple[int, int] | None:
     """(block line, read line) when *name* is set inside a top-level block of *fn* that does not set it on every path,
-    and read after that block ends; None otherwise."""
+    and read after that block ends; None otherwise. *skip_loop_variable*: a for loop's own target does not count (new
+    code reads it after the loop by idiom; changed code whose base set it on every path does not get that pass)."""
     holder = next((s for s in fn.body if isinstance(s, _BLOCKS) and _stores(s, name)), None)
-    if holder is None or _always_assigns(holder, name) or _loop_variable(holder, name):
+    if holder is None or _always_assigns(holder, name) or (skip_loop_variable and _loop_variable(holder, name)):
         return None
     read = _read_after(fn, _end(holder), name)
     return (holder.lineno, read) if read else None
@@ -689,7 +701,7 @@ def _unset_head(fn: Fn, params: set[str]) -> list[tuple[int, str]]:
     stored = {n.id for n in _own(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     out = []
     for name in sorted(stored - _top_assigned(fn) - params):
-        found = _set_in_a_block_then_read(fn, name)
+        found = _set_in_a_block_then_read(fn, name, skip_loop_variable=True)
         if found is not None:
             out.append((found[1], f"`{name}` is set only inside the block at line {found[0]} and read here"))
     return out
