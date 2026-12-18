@@ -7,7 +7,12 @@ stage lost it. This reads one review JSON per missed gold (the answer and its ``
   before grounding (``stats.pre_gate_issues``: every whole-change draw and shard joined by place, the units' added
   claims, the address-all RISK answers), no address-all RISK answer at a placed item. ``hidden`` adds why a draft
   could have existed unrecorded: a redraw replaced a draw's answer (``stats.address_all.redraws``), a looped draw was
-  asked again (``stats.model_loops``), or a unit's numbers were asked again (``address_redraws``);
+  asked again (``stats.model_loops``), a unit's numbers were asked again (``address_redraws``), a unit whose span
+  holds the gold never answered (``unit-unanswered``), or a unit that never answered sits in the gold's file with no
+  span in the report, so whether it held the gold is open (``unit-unanswered-in-file``). A unit never answers when no
+  call of it fits the line (``base_over``: no call made, and no record) or when no draw of it answered
+  (``stats.units_failed``). ``units_at`` says how many units' spans hold the gold and their verdicts (``silent``: never
+  answered), so a gold every covering unit answered "no bug" is told from one no unit was asked about;
 - ``union``: a unit or address-all draft came near it, but no claim before grounding did (lost where the drafts join);
 - ``grounding``: claims came near it, and grounding demoted every one (``gate`` is not ``kept``);
 - then the grounded claims' fate, read from the last stage back (the claim that got furthest names the loss; a stage
@@ -112,9 +117,13 @@ def near(item: Any, gold: Gold, n: int) -> bool:
     """Whether *item* (a dict with ``path`` and ``line``) is within *n* lines of one of *gold*'s spans."""
     if not isinstance(item, dict) or item.get("line") is None:
         return False
-    where = str(item.get("path") or "").removeprefix("./").removeprefix("a/").removeprefix("b/")
+    where = _clean(item.get("path"))
     line = int(item["line"])
     return any(where == p and a - n <= line <= b + n for p, a, b in gold.spans)
+
+
+def _clean(path: Any) -> str:
+    return str(path or "").removeprefix("./").removeprefix("a/").removeprefix("b/")
 
 
 def _units(stats: dict[str, Any]) -> list[dict[str, Any]]:
@@ -149,8 +158,52 @@ def drafts(review: dict[str, Any], gold: Gold, n: int) -> Draft:
     redraws = ((stats.get("address_all") or {}).get("redraws") or {}).get("count") or 0
     loops = (stats.get("model_loops") or {}).get("redrawn") or 0
     unit_redraws = sum(len(u.get("address_redraws") or []) for u in _units(stats))
-    out.hidden = [name for name, count in (("address-redraw", redraws), ("loop-redraw", loops), ("unit-redraw", unit_redraws)) if count]
+    cover = units_at(stats, gold)
+    out.hidden = [
+        name
+        for name, count in (
+            ("address-redraw", redraws),
+            ("loop-redraw", loops),
+            ("unit-redraw", unit_redraws),
+            ("unit-unanswered", cover["verdicts"].get("silent", 0)),
+            ("unit-unanswered-in-file", cover["silent_in_file"]),
+        )
+        if count
+    ]
     return out
+
+
+def _ids(value: Any) -> list[str]:
+    """Unit ids from a map keyed by id (``base_over``: id -> prompt size) or a list of ids or of records."""
+    if isinstance(value, dict):
+        return [str(k) for k in value]
+    return [str(v.get("unit") or v.get("id")) if isinstance(v, dict) else str(v) for v in value or []]
+
+
+def silent_units(stats: dict[str, Any]) -> dict[str, str]:
+    """The units that never answered, id -> file: ``base_over`` (no call of it fits the line, so none was made; the
+    report keeps no record of it) and ``units_failed`` (no draw answered). The graph's unit id starts with the file
+    (``path:qual:Kind``, ``path:<module>``)."""
+    over = [*_ids(_get(stats, "unit_review.base_over")), *_ids(_get(stats, "address_all.units.base_over"))]
+    out = {uid: uid.split(":", 1)[0] for uid in over}
+    for failed in stats.get("units_failed") or []:
+        if isinstance(failed, dict) and failed.get("unit"):
+            out[str(failed["unit"])] = str(failed.get("path") or str(failed["unit"]).split(":", 1)[0])
+    return out
+
+
+def units_at(stats: dict[str, Any], gold: Gold) -> dict[str, Any]:
+    """The units around *gold*: how many units' spans hold it, their verdicts (``silent``: never answered), and how
+    many units that never answered sit in the gold's file with no span in the report. Counts only."""
+    silent = silent_units(stats)
+    holding = [u for u in _units(stats) if _holds(u, gold)]
+    spanned = {str(u.get("id")) for u in _units(stats) if u.get("span")}
+    files = {p for p, _, _ in gold.spans}
+    return {
+        "covering": len(holding),
+        "verdicts": dict(Counter("silent" if str(u.get("id")) in silent else str(u.get("verdict") or "none") for u in holding)),
+        "silent_in_file": sum(1 for uid, path in silent.items() if uid not in spanned and _clean(path) in files),
+    }
 
 
 def _answers(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -188,7 +241,7 @@ def items_at(stats: dict[str, Any], gold: Gold, n: int) -> dict[str, Any]:
 
 def _holds(unit: dict[str, Any], gold: Gold) -> bool:
     lo, hi = [*(unit.get("span") or []), 0, -1][:2]
-    return any(unit.get("path") == p and lo <= b and a <= hi for p, a, b in gold.spans)
+    return any(_clean(unit.get("path")) == p and lo <= b and a <= hi for p, a, b in gold.spans)
 
 
 def first_loss(review: dict[str, Any], gold: Gold, *, near_lines: int, top: int, gates: dict[str, str]) -> str:
@@ -294,14 +347,15 @@ def ledger_row(review: dict[str, Any], gold: Gold, *, near_lines: int, top: int,
     row: dict[str, Any] = {"id": gold.id, "arm": arm, "stage": stage, "drafted_in": found.sources, "hidden": found.hidden}
     row["near_at"] = near_at(review, gold, near_lines)
     row["items_at"] = items_at(review.get("stats") or {}, gold, near_lines)
+    row["units_at"] = units_at(review.get("stats") or {}, gold)
     if stage == "final-cut":
         row["disputed"] = disputed(review, gold, near_lines)
     return row
 
 
 def counts(rows: Sequence[dict[str, Any]], stages: Sequence[str]) -> dict[str, Any]:
-    """Per arm: golds by stage, drafted against never drafted, the hidden reasons among the never drafted, the draft
-    sources among the drafted, and the final cuts that were disputes."""
+    """Per arm: golds by stage, drafted against never drafted, the hidden reasons among the never drafted and their
+    units (:func:`_cover`), the draft sources among the drafted, and the final cuts that were disputes."""
     out: dict[str, Any] = {}
     by_arm: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
@@ -316,12 +370,22 @@ def counts(rows: Sequence[dict[str, Any]], stages: Sequence[str]) -> dict[str, A
             "kept_at_gold": stage["kept"],
             "by_stage": {s: stage[s] for s in stages if stage[s]},
             "never_drafted_hidden": dict(Counter(h for r in never for h in r["hidden"] or ["none"])),
+            "never_drafted_units": dict(Counter(_cover(r.get("units_at") or {}) for r in never)),
             "drafted_in": dict(Counter(s for r in mine for s in r["drafted_in"])),
             "final_cut_disputed": sum(bool(r.get("disputed")) for r in mine),
             "near_at": dict(sorted(Counter(k for r in mine for k in r.get("near_at") or []).items())),
             "items_at": _items_counts(mine),
         }
     return out
+
+
+def _cover(at: dict[str, Any]) -> str:
+    """A never-drafted gold's units: none held it (``no-unit``), one that held it never answered (``unit-silent``),
+    or every one that held it answered (``units-answered``: the model was asked about the gold's code and said nothing
+    near it)."""
+    if not at.get("covering"):
+        return "no-unit"
+    return "unit-silent" if (at.get("verdicts") or {}).get("silent") else "units-answered"
 
 
 def _items_counts(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
