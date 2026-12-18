@@ -165,3 +165,61 @@ def test_a_hunk_past_the_output_cap_is_capped_like_a_read():
     new = "--- /dev/null\n+++ b/shop/new.py\n@@ -0,0 +1,1000 @@\n" + "".join(f"+x{i}\n" for i in range(400))
     shown = se.shown_by_command("git diff", new[:2000])
     assert ("shop/new.py", 1, 1000) not in shown.head and shown.long_output
+
+
+# -- fourth pass: a program the reader does not know -------------------------------------------------------------------
+# A program outside the reader's lists that printed is read today as showing no code, so a draw that ran tests, a
+# linter or a script reads as whole although its output can quote any file. The safe default is the one events
+# already have (unknown_events): a program not known to show no code, that printed, puts the draw in doubt, with the
+# program in reason_detail. Programs known to print no repo code keep the draw whole.
+
+GAP = pytest.mark.xfail(strict=True)
+FAILURE = (
+    "_____ test_total _____\n    def test_total():\n>       assert total([1, 2]) == 4\nE       assert 3 == 4\n\n"
+    "shop/cart.py:41: in total\n    return sum(items)\nshop/test_cart.py:7: AssertionError\n1 failed\n"
+)
+RUFF = "shop/cart.py:41:5: F841 Local variable `x` is assigned to but never used\n   |\n40 | def total(items):\n41 |     x = 1\n"
+
+
+def one_command(script: str, output: str) -> dict:
+    return se.manifest({"tool_events": [run(script, output)]})
+
+
+@GAP
+@pytest.mark.parametrize(
+    ("script", "output"),
+    [
+        ("pytest -q", FAILURE),
+        ("python -m pytest -q", FAILURE),  # python names no file, and still prints the tests' code
+        ("make test", FAILURE),
+        ("bash run_checks.sh", "def total(items):\n    return sum(items)\n"),  # a shell running a script file
+        ("ruff check shop", RUFF),  # a linter quoting the lines it flags
+        ("python -c 'import inspect, shop.cart; print(inspect.getsource(shop.cart))'", "def total(items):\n"),
+    ],
+    ids=["pytest", "python-m-pytest", "make", "shell-script", "linter", "python-c"],
+)
+def test_a_program_not_known_to_show_no_code_that_printed_puts_the_draw_in_doubt(script, output):
+    m = one_command(script, output)
+    assert m["partial"] and any(k.startswith("unplaced:") for k in m["reason_detail"])
+
+
+@GAP
+def test_nice_is_a_wrapper_like_timeout():
+    m = one_command("nice -n 5 grep -rn total shop", "shop/cart.py:41:    return total\n")
+    assert [(s["path"], s["start"]) for s in m["shown"]] == [("shop/cart.py", 41)]
+
+
+@pytest.mark.parametrize(
+    ("script", "output"),
+    [
+        ("ls shop", "cart.py\napi.py\n"),
+        ("find shop -name '*.py'", "shop/cart.py\nshop/api.py\n"),
+        ("git status --short", " M shop/cart.py\n"),
+        ("git log --oneline -3", "abc123 fix totals\n"),
+        ("wc -l shop/cart.py", "120 shop/cart.py\n"),
+        ("pwd", "/work/repo\n"),
+    ],
+    ids=["ls", "find-names", "git-status", "git-log", "wc", "pwd"],
+)
+def test_a_program_known_to_show_no_code_keeps_the_draw_whole(script, output):
+    assert one_command(script, output)["partial"] is False
