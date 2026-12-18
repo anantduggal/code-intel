@@ -158,7 +158,7 @@ def test_the_review_skill_puts_code_intels_review_context_in_front_of_the_model_
     front, body = _review_skill()
     injected = re.search(r"^!`(code-intel review-context [^`]*)`$", body, re.MULTILINE)
     assert injected is not None and body.index(injected.group(0)) < body.index("\n1. **")
-    assert re.search(r"^allowed-tools: Bash\(code-intel review-context \*\)$", front, re.MULTILINE)
+    assert "Bash(code-intel review-context *)" in re.findall(r"Bash\([^)]*\)", front)
 
     _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
     monkeypatch.chdir(shop.path)  # the skill's command runs in the repository, as the agent's shell does
@@ -169,6 +169,96 @@ def test_the_review_skill_puts_code_intels_review_context_in_front_of_the_model_
     first = res.output.splitlines()[0]
     assert first.startswith("## CODE-INTEL FLAGS: ") and not first.startswith("## CODE-INTEL FLAGS: 0 ")
     assert "`code-intel context: MISSING`" in body and "## CODE-INTEL FLAGS:" in body
+
+
+_STORED = {
+    "issues": [
+        {
+            "id": "i-7",  # a stored review's own id, as some outputs carry: the list still numbers it F1
+            "severity": "major",
+            "path": "shop/cart.py",
+            "line": 5,
+            "what": "total is None for an item without a price.",
+            "evidence": [
+                {"kind": "callee", "text": "returns None", "path": "shop/pricing.py", "line": 4, "symbol": "price", "fact": "contract"}
+            ],
+            "fix": "Skip the item.",
+            "symbol": "total",
+            "source": "model",
+        },
+        {
+            "severity": "minor",
+            "path": "shop/pricing.py",
+            "line": 9,
+            "side": "LEFT",
+            "what": "The removed guard let a negative percent through.",
+            "evidence": [],
+            "fix": "",
+            "symbol": "",
+            "source": "graph",
+        },
+    ],
+    "pre_existing": [{"severity": "minor", "path": "shop/old.py", "line": 1, "what": "Already there.", "evidence": []}],
+}
+
+
+def test_the_review_skill_puts_code_intels_own_findings_in_front_of_the_model_and_asks_for_an_answer_to_each(shop, monkeypatch, tmp_path):
+    """The model is checked against code-intel, not left to come across it: the skill shows code-intel's own review
+    findings for the change, numbered, when it loads, and asks for a CONFIRMED or REFUTED line on every one, each with
+    a line of code. A harness counts those lines; a number with no line was not answered."""
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    front, body = _review_skill()
+    commands = re.findall(r"^!`(code-intel [^`]*)`$", body, re.MULTILINE)
+    assert [c.split()[1] for c in commands] == ["review-context", "review-findings"]
+    assert body.index("!`code-intel review-findings") < body.index("\n1. **")
+    # space-separated, as the skills docs' own example writes several patterns
+    assert "\nallowed-tools: Bash(code-intel review-context *) Bash(code-intel review-findings *)\n" in front
+
+    stored = tmp_path / "review.json"
+    stored.write_text(json.dumps(_STORED))
+    monkeypatch.chdir(shop.path)
+    monkeypatch.setenv("CODE_INTEL_REVIEW_FINDINGS", str(stored))
+    res = CliRunner().invoke(cli, shlex.split(commands[1])[1:])
+
+    assert res.exit_code == 0, res.output
+    lines = res.output.splitlines()
+    assert lines[0].startswith("## CODE-INTEL FINDINGS: 2 ")
+    numbered = [ln for ln in lines if re.match(r"F\d+\. ", ln)]
+    assert numbered == [
+        "F1. MAJOR (shop/cart.py:5) in total: total is None for an item without a price. Fix: Skip the item.",
+        "F2. MINOR (shop/pricing.py:9, base) from code-intel's checks: The removed guard let a negative percent through.",
+    ]
+    assert "    evidence: (shop/pricing.py:4) price: returns None [contract]" in lines
+    assert "Already there." not in res.output  # the change's findings, not the bugs already there
+    for rule in ("`code-intel findings: `", "`F<n>: CONFIRMED (path:line)", "`F<n>: REFUTED (path:line)"):
+        assert rule in body
+
+
+def test_review_findings_says_when_none_were_given_and_stops_on_a_file_it_cannot_read(monkeypatch, tmp_path):
+    """No stored review is a fact the model is told, not an error: the skill still loads. A file that is not a review
+    output stops the skill, so a harness never scores a draw that was meant to have findings and had none."""
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    monkeypatch.delenv("CODE_INTEL_REVIEW_FINDINGS", raising=False)
+    none = CliRunner().invoke(cli, ["review-findings"])
+    assert none.exit_code == 0 and none.output.startswith("## CODE-INTEL FINDINGS: none given")
+
+    empty, bad, as_list = tmp_path / "empty.json", tmp_path / "bad.json", tmp_path / "list.json"
+    empty.write_text(json.dumps({"issues": []}))
+    bad.write_text("not json")
+    as_list.write_text(json.dumps(_STORED["issues"]))
+    assert CliRunner().invoke(cli, ["review-findings", "--findings", str(empty)]).output.startswith("## CODE-INTEL FINDINGS: 0 ")
+    assert CliRunner().invoke(cli, ["review-findings", "--findings", str(bad)]).exit_code == 2
+    assert CliRunner().invoke(cli, ["review-findings", "--findings", str(tmp_path / "gone.json")]).exit_code == 2
+    rows = json.loads(CliRunner().invoke(cli, ["review-findings", "--findings", str(as_list), "--format", "json"]).output)
+    assert [(r["id"], r["path"], r["line"]) for r in rows["findings"]] == [("F1", "shop/cart.py", 5), ("F2", "shop/pricing.py", 9)]
+    assert rows["findings"][0]["review_id"] == "i-7" and "review_id" not in rows["findings"][1]
+    assert rows["given"] is True and rows["schema"] == "code-intel.review-findings/1"
 
 
 def test_review_context_takes_its_range_from_the_environment_when_none_is_given(shop, monkeypatch):

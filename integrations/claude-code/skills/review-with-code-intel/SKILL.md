@@ -1,13 +1,14 @@
 ---
 name: review-with-code-intel
 description: Review a code change (a PR, a branch, a diff) by querying the code-intel graph in a loop. First the change, its flags and the code a level or two around it, then deep hypotheses about how the change can break, each decided by more queries, then judgement. Use it for every review where code-intel's tools are available.
-allowed-tools: Bash(code-intel review-context *)
+allowed-tools: Bash(code-intel review-context *) Bash(code-intel review-findings *)
 ---
 
 # Review a change with code-intel
 
-code-intel knows this repository's symbols, calls, references, history and checks. Query it in a LOOP. Never judge code
-outside the diff from memory or a guess. Use the tools you are given and skip one that is absent, except code-intel's
+code-intel knows this repository's symbols, calls, references, history and checks. Query it in a LOOP, for every code
+question, from the first step to the last: callers, definitions, impact, contracts, tests. Never judge code outside
+the diff from memory or a guess. Use the tools you are given and skip one that is absent, except code-intel's
 review context: step 1 says where to get it. (The MCP server serves the other tools named here with
 `CODE_INTEL_TOOLS=core,advanced,coupling,detect_changes,diff_impact`.)
 
@@ -22,6 +23,22 @@ Begin your answer with one log line: `code-intel context: ` followed by the firs
 context is not there (an error or a policy note in its place), begin with `code-intel context: MISSING`: the review
 is then invalid, so say so and stop. If it covers no change, or not this one, run `code-intel review-context
 BASE...HEAD --format markdown` for this change's range first (or call `review_context`), and log its first line instead.
+
+## code-intel's own findings for this change
+
+code-intel's review of this change raised these, numbered F1, F2, ... in its order (from the stored review output in
+`CODE_INTEL_REVIEW_FINDINGS`). It opens with `## CODE-INTEL FINDINGS:`.
+
+!`code-intel review-findings --format markdown`
+
+Your second log line is `code-intel findings: ` followed by the first line of the list above, or
+`code-intel findings: MISSING` when it is not there. You are checking code-intel against the code, not taking it on
+trust. Answer EVERY numbered finding: query code-intel and read the lines until you can decide it. Then give it one line
+in a section `## code-intel findings` of your answer, before your own:
+- `F<n>: CONFIRMED (path:line) <what breaks, for which input or caller>`;
+- `F<n>: REFUTED (path:line) <the code that shows it cannot happen>`.
+Leave no number out, and decide none without a line of code. A CONFIRMED finding also goes into your final report
+(step 6).
 
 1. **code-intel's review context, first.** Read the context above before judging anything: the changed symbols, and
    every flag code-intel raises with its proof and code. If your prompt also holds a review context (it opens with
@@ -69,7 +86,10 @@ BASE...HEAD --format markdown` for this change's range first (or call `review_co
    - DISPROVED: give the result that refutes it;
    - UNSURE: say what would decide it.
    One counterexample refutes. A hypothesis is not queried again once decided.
-6. **Judgement.** Report three sections: bugs in this PR, bugs already there, and design. Each finding gives:
+6. **Judgement.** Report three sections: bugs in this PR, bugs already there, and design. Put code-intel's CONFIRMED
+   findings in them beside your own. Rank each section by true risk: what breaks, how likely it is, and how wide
+   (`impact`: the callers and entry points it reaches). Do not rank by who found it, or by how sure you were at
+   first. Each finding gives:
    - its severity, `path:line`, the breaking scenario in one or two sentences, and a fix;
    - evidence rows `{"kind": "caller|callee|test|diff", "path": ..., "line": ..., "symbol": ..., "fact": ...}`. Here
      `path:line` is a site code-intel returned (each symbol line in a reply carries one), `symbol` is the symbol as
