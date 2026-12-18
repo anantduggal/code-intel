@@ -593,3 +593,59 @@ def test_the_selection_does_not_depend_on_the_order_rows_arrive_in(shop_both) ->
     for t in targets:
         assert _key(select_tests(mem, [t], roots={"": repo})) == _key(select_tests(flipped, [t], roots={"": repo})), t.id
         assert dependents(mem, {t.id}, 6) == dependents(flipped, {t.id}, 6), t.id
+
+
+def _fixture_calls_before(self, reach, hits) -> None:
+    """The selector's fixture-call pass as it was before it read each test body once (verbatim): the reference."""
+    import re
+
+    from code_intel.advanced import tests_for as tf
+
+    for t in self._tests:
+        names = set(tf._PARAM_NAME.findall(self._params.get(t.id) or "")) & self._typed.keys()
+        if names and t.start_line:
+            body = "\n".join(self.source.lines(t.file_path)[t.start_line - 1 : t.end_line or t.start_line])
+            for pname in names:
+                for fixture, class_ids in self._typed[pname]:
+                    if not tf._in_scope(t, fixture):
+                        continue
+                    for called in set(re.findall(rf"\b{re.escape(pname)}\s*\.\s*([A-Za-z_]\w*)\s*\(", body)):
+                        for cid in class_ids:
+                            mid = self._methods.get(cid, {}).get(called)
+                            if mid and mid in reach:
+                                depth, conf, _, may = reach[mid]
+                                score = conf * tf._FIXTURE_FACTOR * tf._HOP_DECAY**depth
+                                hits.offer(SelectedTest(t, score, "fixture call", depth + 1, f"{pname}.{called}", may))
+
+
+def test_reading_each_test_body_once_selects_the_same_tests_for_every_target(shop_both, monkeypatch) -> None:
+    _, mem, graph, repo = shop_both
+    targets = _shop_targets(mem, graph)
+    got = [_key(Selector(mem, roots={"": repo}).select([t])) for t in targets]
+    shared = Selector(mem, roots={"": repo})
+    assert [_key(shared.select([t])) for t in targets] == got
+    monkeypatch.setattr(Selector, "_fixture_calls", _fixture_calls_before)
+    before = Selector(mem, roots={"": repo})
+    assert [_key(before.select([t])) for t in targets] == got
+    assert any(hit[1] == "fixture call" for key in got for hit in key)
+
+
+def test_a_selector_matches_tests_to_fixtures_once_however_many_targets_it_answers(shop_both, monkeypatch) -> None:
+    from code_intel.advanced import tests_for as tf
+
+    _, mem, graph, repo = shop_both
+    targets = _shop_targets(mem, graph)
+    calls = [0]
+    real = tf._in_scope
+
+    def spy(test, fixture) -> bool:
+        calls[0] += 1
+        return real(test, fixture)
+
+    monkeypatch.setattr(tf, "_in_scope", spy)
+    selector = Selector(mem, roots={"": repo})
+    selector.select([targets[0]])
+    once = calls[0]
+    for target in targets:
+        selector.select([target])
+    assert len(targets) > 3 and 0 < once == calls[0]

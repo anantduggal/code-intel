@@ -23,6 +23,7 @@ and the file list for vitest / jest.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -671,6 +672,12 @@ def _methods_of(view: GraphView, class_ids: set[str]) -> dict[str, dict[str, str
     return out
 
 
+@functools.lru_cache(maxsize=1024)
+def _called_on(pname: str) -> re.Pattern[str]:
+    """The methods called on the object named *pname*: ``pname.method(``."""
+    return re.compile(rf"\b{re.escape(pname)}\s*\.\s*([A-Za-z_]\w*)\s*\(")
+
+
 def _in_scope(test: NodeInfo, fixture: NodeInfo) -> bool:
     if os.path.basename(fixture.file_path) != "conftest.py":
         return test.file_path == fixture.file_path
@@ -797,26 +804,43 @@ class Selector:
     def _fixture_calls(self, reach: dict[str, tuple[int, float, str, bool]], hits: _Hits) -> None:
         """Fixture-typed receivers: a test's ``runner`` parameter holds what the ``runner`` fixture constructs, so
         ``runner.invoke(...)`` in its body reaches that class's ``invoke`` (the graph cannot type the parameter)."""
+        for test, pname, called, scoped in self._fixture_uses:
+            for hit in self._calls_on(test, pname, called, scoped, reach):
+                hits.offer(hit)
+
+    @cached_property
+    def _fixture_uses(self) -> list[tuple[NodeInfo, str, set[str], list[tuple[NodeInfo, set[str]]]]]:
+        """Per test and fixture-typed parameter: the methods its body calls on that parameter, and the fixtures of that
+        name in the test's scope. No target changes them, so a selector reads each test's body once and scans it
+        once per parameter, not once per fixture and target."""
+        out: list[tuple[NodeInfo, str, set[str], list[tuple[NodeInfo, set[str]]]]] = []
         for t in self._tests:
             names = set(_PARAM_NAME.findall(self._params.get(t.id) or "")) & self._typed.keys()
             if names and t.start_line:
                 body = "\n".join(self.source.lines(t.file_path)[t.start_line - 1 : t.end_line or t.start_line])
                 for pname in names:
-                    for hit in self._calls_on(t, pname, body, reach):
-                        hits.offer(hit)
+                    scoped = [(fixture, class_ids) for fixture, class_ids in self._typed[pname] if _in_scope(t, fixture)]
+                    if scoped:
+                        out.append((t, pname, set(_called_on(pname).findall(body)), scoped))
+        return out
 
-    def _calls_on(self, test: NodeInfo, pname: str, body: str, reach: dict[str, tuple[int, float, str, bool]]) -> Iterator[SelectedTest]:
-        """The hits from calls on the fixture object ``pname`` in ``test``'s body that reach the walk."""
-        for fixture, class_ids in self._typed[pname]:
-            if not _in_scope(test, fixture):
-                continue
-            for called in set(re.findall(rf"\b{re.escape(pname)}\s*\.\s*([A-Za-z_]\w*)\s*\(", body)):
+    def _calls_on(
+        self,
+        test: NodeInfo,
+        pname: str,
+        called: set[str],
+        scoped: list[tuple[NodeInfo, set[str]]],
+        reach: dict[str, tuple[int, float, str, bool]],
+    ) -> Iterator[SelectedTest]:
+        """The hits from the calls *called* on the fixture object ``pname`` in ``test``'s body that reach the walk."""
+        for _fixture, class_ids in scoped:
+            for name in called:
                 for cid in class_ids:
-                    mid = self._methods.get(cid, {}).get(called)
+                    mid = self._methods.get(cid, {}).get(name)
                     if mid and mid in reach:
                         depth, conf, _, may = reach[mid]
                         score = conf * _FIXTURE_FACTOR * _HOP_DECAY**depth
-                        yield SelectedTest(test, score, "fixture call", depth + 1, f"{pname}.{called}", may)
+                        yield SelectedTest(test, score, "fixture call", depth + 1, f"{pname}.{name}", may)
 
     @cached_property
     def _normalized_names(self) -> list[str]:
