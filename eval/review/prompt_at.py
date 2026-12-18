@@ -53,6 +53,10 @@ to the data. A review that fails is counted as ``error`` with the exception's ty
 units that hold it, then the sent units whose calls carried something near it, each with the sha256 of every call's
 prompt in order. ``--prompt-dir`` writes those prompts as ``<sha256>.txt``, so a later read uses exactly the prompts
 the rerun built, which are the model's when the tree, switches and flags are the arm's.
+
+``--units-out FILE`` is PRIVATE too: one record per reviewed change with every unit, the whole-change call, and
+``numbered``, every numbered item the rerun built ({n, kind, id, path, line, unit, text}, verbatim, in item order; []
+when the switches number none).
 """
 
 from __future__ import annotations
@@ -385,6 +389,7 @@ class _Seen:
     facts: dict[str, dict[str, Any]] | None = None
     calls: list[str] = field(default_factory=list)  # every prompt the stand-in model was sent, in order
     numbered: bool = False  # the pin numbers each unit's own facts (unit_pass._own_items)
+    items: dict[str, dict[str, Any]] = field(default_factory=dict)  # C flags and F findings as numbered, by number
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -407,6 +412,8 @@ def _hooks(seen: _Seen, mods: dict[str, Any]) -> list[tuple[Any, str, Any]]:
     _swap(done, mods["unit_pass"], "render_unit", lambda old: _record_rendered(seen, old))
     _swap(done, mods["unit_pass"], "_own_items", lambda old: _record_own(seen, old))
     _swap(done, mods["address"], "fact_items", lambda old: _record_facts(seen, old))
+    _swap(done, mods["address"], "flag_items", lambda old: _record_items(seen, old))
+    _swap(done, mods["address"], "finding_items", lambda old: _record_items(seen, old))
     if hasattr(mods["unit_pass"], "_ask_parts"):
         _swap(done, mods["unit_pass"], "_ask_parts", lambda old: _record_parts(seen, old, many=True))
     else:
@@ -465,6 +472,16 @@ def _record_facts(seen: _Seen, old: Callable[..., Any]) -> Callable[..., Any]:
     return fact_items
 
 
+def _record_items(seen: _Seen, old: Callable[..., Any]) -> Callable[..., Any]:
+    def numbered(things: Any) -> Any:
+        got = old(things)
+        with seen.lock:
+            seen.items |= {str(i["n"]): dict(i) for i in got}
+        return got
+
+    return numbered
+
+
 def _record_parts(seen: _Seen, old: Callable[..., Any], *, many: bool) -> Callable[..., Any]:
     def ask(prompts: Any, unit_id: str, *args: Any, **kwargs: Any) -> Any:
         with seen.lock:  # the first ask is the plan; a later one (a re-ask of unanswered numbers) is not a new part
@@ -518,6 +535,7 @@ class Capture:
     calls: list[str] = field(default_factory=list)
     rebuilt_sha256: str | None = None
     numbered: bool = False
+    items: dict[str, dict[str, Any]] = field(default_factory=dict)  # the C and F items, by number
 
 
 def capture_change(repo: str, rng: str, *, description: str = "", extra: Sequence[str] = ()) -> Capture:
@@ -540,7 +558,7 @@ def capture_change(repo: str, rng: str, *, description: str = "", extra: Sequenc
             setattr(module, name, old)
     error = "" if res.exit_code == 0 else (type(res.exception).__name__ if res.exception else f"exit {res.exit_code}")
     units = [_view(u, seen) for u in seen.units.values()]
-    return Capture(units, seen.facts, error, list(seen.calls), rebuilt, seen.numbered)
+    return Capture(units, seen.facts, error, list(seen.calls), rebuilt, seen.numbered, dict(seen.items))
 
 
 def capture(
@@ -609,6 +627,17 @@ def whole_record(got: Capture, recorded: str | None) -> dict[str, Any]:
     }
 
 
+def _item_order(item: dict[str, Any]) -> tuple[int, int]:
+    n = str(item.get("n") or "")
+    return "ECF".find(n[:1]) % 4, int(n[1:]) if n[1:].isdigit() else 0
+
+
+def numbered_record(got: Capture) -> list[dict[str, Any]]:
+    """PRIVATE: every numbered item the rerun built, verbatim as code-intel numbered it (facts E.., flags C.., stored
+    findings F..), in item order; [] when it numbered none (every item is numbered only when all must be answered)."""
+    return sorted([*(got.facts or {}).values(), *got.items.values()], key=_item_order)
+
+
 def whole_prompts(got: Capture) -> list[str]:
     units = {p for u in got.units for p in u.parts or []}
     return [p for p in dict.fromkeys(got.calls) if p not in units]
@@ -627,6 +656,7 @@ def change_record(rows: Sequence[dict[str, Any]], got: Capture, rng: str, base: 
         "error": got.error or None,
         "units": [unit_record(u, got.numbered) for u in got.units],
         "whole": whole_record(got, recorded),
+        "numbered": numbered_record(got),
     }
 
 
