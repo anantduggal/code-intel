@@ -50,7 +50,7 @@ from pipeline.fingerprint import (
 )
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
-from pipeline.name_cascade import changed_definition_names, files_mentioning, graph_definition_names
+from pipeline.name_cascade import Definition, changed_definition_names, files_mentioning, graph_definitions
 from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
@@ -526,13 +526,13 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
     """Keep parsed definitions for tracked Python consumers, but recheck all their derived edges."""
     stage("cascade")
     graph = work.graph
-    old_def_names = graph_definition_names(graph, changes.be_paths)
+    old_defs = graph_definitions(graph, changes.be_paths)
     tracked_py = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.endswith(".py")}
     removed_ids = graph.remove_nodes_for_files(changes.paths)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
     cascade = cascade_files(graph, removed)
-    cascade |= _name_cascade(changes, old_def_names, tracked_py - cascade, repo_path, log)
+    cascade |= _name_cascade(changes, old_defs, tracked_py - cascade, repo_path, log)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
@@ -593,7 +593,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
 
 def _name_cascade(
     changes: _Changes,
-    old_def_names: dict[str, set[str]],
+    old_defs: dict[str, set[Definition]],
     candidates: set[str],
     repo_path: Path,
     log: Log,
@@ -604,7 +604,7 @@ def _name_cascade(
     because they had no edge into the changed files.
     """
     added_or_gone = set(changes.be.added) | {p for pair in changes.be.renamed for p in pair} | changes.be_gone
-    changed_names = changed_definition_names(old_def_names, repo_path, changes.be_paths - changes.be_gone, added_or_gone)
+    changed_names = changed_definition_names(old_defs, repo_path, changes.be_paths - changes.be_gone, added_or_gone)
     if not changed_names:
         return set()
     named = files_mentioning(repo_path, changed_names, candidates - changes.be_paths)
