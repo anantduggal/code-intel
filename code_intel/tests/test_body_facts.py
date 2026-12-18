@@ -1132,6 +1132,50 @@ def test_a_planted_bug_in_a_new_file_yields_its_fact(case: Case) -> None:
         assert [f for f in facts if f.kind == case.kind and abs(f.line - want) <= LINE_SLACK], f"{base!r}: {facts}"
 
 
+SAME_NAME_DEFS = src("""
+    import typing as t
+
+
+    @t.overload
+    def conv(x: int) -> int: ...
+
+
+    @t.overload
+    def conv(x: str) -> str: ...
+
+
+    def conv(x):
+        if x is None:
+            raise ValueError("none")
+        return x
+
+
+    class C:
+        @property
+        def size(self):
+            return self._size
+
+        @size.setter
+        def size(self, value):
+            if value < 0:
+                raise ValueError("neg")
+            self._size = value
+""")
+
+
+def test_overloads_and_a_property_setter_unchanged_yield_no_fact() -> None:
+    """Definitions sharing one name (typing overloads, a getter and its setter) pair with their own counterpart."""
+    assert body_facts(PATH, SAME_NAME_DEFS, SAME_NAME_DEFS) == []
+
+
+def test_a_guard_removed_from_a_setter_is_stated_there_and_only_there() -> None:
+    head = SAME_NAME_DEFS.replace('        if value < 0:\n            raise ValueError("neg")\n', "")
+    assert head != SAME_NAME_DEFS
+    facts = body_facts(PATH, SAME_NAME_DEFS, head)
+    assert [(f.kind, f.symbol) for f in facts] == [("guard_removed", "C.size")]
+    assert facts[0].line == line_of(head, "self._size = value")
+
+
 def test_a_removed_guard_points_at_the_code_it_guarded_and_names_the_guard() -> None:
     case = plant("none check removed")
     (fact,) = [f for f in body_facts(PATH, case.base, case.head) if f.kind == "guard_removed"]
