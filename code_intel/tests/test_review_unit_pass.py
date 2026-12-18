@@ -31,6 +31,7 @@ class StandIn:
     tokens: int = 40
     cut: list[str] = field(default_factory=list)
     graph: bool = True
+    old_body: str = ""
 
     def fields(self) -> dict[str, str]:
         callers = "shop/api.py:5  return total(items) + 1" if self.graph else ""
@@ -229,3 +230,47 @@ def test_the_prompt_module_renders_both_arms_and_the_arm_without_the_graph_passe
     assert [without[k] for k in ("callers", "callees", "tests", "linked")] == [None] * 4  # the other arm: not given
     assert unit_pass.render_verify(finding="f", code="", body="", diff="", evidence="e") == "verify f e"
     assert unit_pass.render_verify(finding="f", code="", body="", diff="", evidence=None) == "verify f None"  # the ablation
+
+
+def _verify_module(monkeypatch, verify_prompt):
+    mod = types.ModuleType("code_intel.review.unit_prompts")
+    mod.verify_prompt = verify_prompt  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setitem(sys.modules, "code_intel.review.unit_prompts", mod)
+    monkeypatch.setattr(review_pkg, "unit_prompts", mod, raising=False)
+
+
+def test_the_verify_call_gets_the_units_base_body_and_a_quote_of_it_alone_drops_nothing(shop, monkeypatch):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Issue
+
+    seen: list[dict] = []
+
+    def v4(*, finding, code, body, base_body, diff, evidence):  # a prompt module that asks for the base body
+        seen.append({"base_body": base_body})
+        return f"verify {finding}\nBASE:\n{base_body}"
+
+    _verify_module(monkeypatch, v4)
+    report = review(shop.path, "HEAD~1..HEAD")
+    changed = StandIn("total", "shop/cart.py", (1, 4), old_body="    1  def total(items):\n    2      return sum(items)")
+    new = StandIn("count", "shop/cart.py", (7, 8))  # a new unit: no body before the change
+    issues = [Issue("minor", "shop/cart.py", 3, "total() returns None."), Issue("minor", "shop/cart.py", 8, "count is off by one.")]
+    said = json.dumps({"wrong_at_this_commit": "yes", "proof": "return sum(items)  # base only"})
+    out, records = unit_pass.verify(shop.path, report, issues, [changed, new], lambda _p, _m: said, "checker-x")
+    assert [s["base_body"] for s in seen] == [changed.old_body, ""]  # the changed unit's base body; "" for a new one
+    # the base body is shown, never quoted from: a "yes" quoting a line only it has keeps the finding
+    assert [r["outcome"] for r in records] == ["unquoted-yes", "unquoted-yes"] and len(out) == 2
+
+
+def test_a_prompt_module_without_a_base_body_is_still_served(shop, monkeypatch):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Issue
+
+    def v3(*, finding, code, body, diff, evidence):  # the prompt module before the base body
+        return f"verify {finding}"
+
+    _verify_module(monkeypatch, v3)
+    report = review(shop.path, "HEAD~1..HEAD")
+    unit = StandIn("total", "shop/cart.py", (1, 4), old_body="    1  def total(items):")
+    said = json.dumps({"wrong_at_this_commit": "no", "proof": "return None"})
+    out, records = unit_pass.verify(shop.path, report, [Issue("minor", "shop/cart.py", 3, "x")], [unit], lambda _p, _m: said, "c")
+    assert len(out) == 1 and records[0]["outcome"] == "confirmed"
