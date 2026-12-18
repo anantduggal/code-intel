@@ -41,8 +41,11 @@ Inputs, one change at a time (or ``--batch``, one change per line)::
   reach blocks), or what a reviewer with tools put in front of itself, from ``python -m eval.review.shown_events``:
   ``shown`` (``[{path, side, start, end, by}]``, ``by`` naming what showed it), ``partial`` (a saved reply was cut,
   so a bug shown nowhere in the record may still have been shown: NOT-RAISED, never CONTEXT) and ``partial_paths``
-  (files the record may have shown more of than it places, as a cut read of that file: the same, for a bug in one of
-  them; a bug elsewhere can still be proved unshown); ``--diff``: the diff
+  (files the record may have shown more of than it places, as a cut read of that file: the same, for a bug whose
+  file, or a site listed with it, is one of them; a bug elsewhere can still be proved unshown). A path left absolute
+  outside the root the record was read with, ending in such a file, is another tree or this repo under another
+  spelling, and the record cannot tell which: it never shows the bug, and it keeps the bug out of CONTEXT too (as a
+  span meeting its places, or as a partial path); ``--diff``: the diff
   the model read (both sides of every hunk count as shown). Without either, and with nothing shown in the report,
   ``shown`` is unknown and the CONTEXT stage is skipped (never guessed).
 - ``--votes``: JSON lines, one judge vote each: the gold's ``id`` (``gold``), the comment's ``rank`` (or its ``path``
@@ -230,14 +233,37 @@ def diff_spans(diff: str) -> list[Span]:
     return out
 
 
-def _shown_by(gold: dict[str, Any], spans: Sequence[tuple[Span, str]]) -> list[str]:
-    """What showed the bug: a span meeting its lines or its function, on its side, or meeting a site listed with it."""
+def _places(gold: dict[str, Any]) -> list[Span]:
+    """Where the bug can be shown: its lines and its function, on its side, and each site listed with it."""
     places = [(gold["path"], gold["side"], gold["start"], gold["end"])]
     if gold["function"]:
         places.append((gold["path"], gold["side"], *gold["function"]))
-    places += [(p, "head", a, b) for p, a, b in gold["sites"]]
+    return places + [(p, "head", a, b) for p, a, b in gold["sites"]]
+
+
+def _shown_by(gold: dict[str, Any], spans: Sequence[tuple[Span, str]]) -> list[str]:
+    """What showed the bug: a span meeting one of its places, on that place's side."""
+    places = _places(gold)
     hits = [part for (path, side, a, b), part in spans for p, s, x, y in places if path == p and side == s and a <= y and x <= b]
     return list(dict.fromkeys(hits))
+
+
+def _outside(path: str, target: str) -> bool:
+    """Whether *path* is absolute and ends in the repo path *target* at a folder boundary: a read outside the root the
+    record was read with, of another tree (a base checkout) or of this repo under another spelling (a symlinked
+    folder, a second mount)."""
+    return path.startswith("/") and path.endswith("/" + target)
+
+
+def _in_doubt(gold: dict[str, Any], spans: Sequence[tuple[Span, str]], partial_paths: Collection[str]) -> bool:
+    """Whether the record is unsure of a file the bug can be shown in: the bug's own or a listed site's is in
+    *partial_paths* (as the repo names it, or left absolute outside the root), or a span outside the root meets one of
+    its places. Such a span never shows the bug: it may be another tree."""
+    places = _places(gold)
+    files = {p for p, *_ in places}
+    return any(p in files or any(_outside(p, f) for f in files) for p in partial_paths) or any(
+        side == s and a <= y and x <= b and _outside(path, p) for (path, side, a, b), _ in spans for p, s, x, y in places
+    )
 
 
 # --- the judge --------------------------------------------------------------------------------------------------------
@@ -282,7 +308,8 @@ def stage_of(
     model was shown is unknown, so the CONTEXT stage is skipped. *partial*: the record of what was shown was cut, so
     a bug it does not show was not proved unshown: NOT-RAISED with ``shown_partial``, not CONTEXT (a bug it shows
     stays shown). *partial_paths*: the files of which the record may hold less than was shown; the same holds for a
-    bug in one of them (``partial_scope`` says which applied: ``draw`` or ``path``)."""
+    bug whose file, or a listed site's, is one of them, or that a read outside the root may have shown
+    (``partial_scope`` says which applied: ``draw`` or ``path``)."""
     gold = gold_of(item)
     if gold is None:
         return {"id": str(item.get("id", "")), "kind": item.get("kind"), "stage": "GOLD", "reason": "cannot be placed (no file or line)"}
@@ -305,7 +332,7 @@ def stage_of(
     if any(c["same"] for c in top_in):
         return row | {"stage": "CAUGHT"}
     if shown is not None and not shown and not raised and not in_window:
-        scope = "draw" if partial else "path" if gold["path"] in partial_paths else None
+        scope = "draw" if partial else "path" if _in_doubt(gold, spans or [], partial_paths) else None
         return row | ({"stage": "NOT-RAISED", "shown_partial": True, "partial_scope": scope} if scope else {"stage": "CONTEXT"})
     if not raised and not in_window and not judged_same:
         return row | {"stage": "NOT-RAISED" if shown is None else "SHOWN-IGNORED"}
@@ -323,8 +350,8 @@ def stage_of(
 def counts(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """How many gold items each stage (and each RAISED-LOST reason) holds, and the misses among them.
     ``not_raised_partial``: the NOT-RAISED rows that a whole record would have put in CONTEXT or SHOWN-IGNORED (the
-    manifest was ``partial``, or the bug's file in its ``partial_paths``), so a reader sees why CONTEXT is rare for
-    reviewers with tools; ``not_raised_partial_path`` the part of them that only their file's record put there."""
+    manifest was ``partial``, or a file the bug can be shown in was in doubt), so a reader sees why CONTEXT is rare
+    for reviewers with tools; ``not_raised_partial_path`` the part of them that only such a file's record put there."""
     rows = list(rows)
     by_stage = Counter(r["stage"] for r in rows)
     by_reason = Counter(r["reason"] for r in rows if r["stage"] == "RAISED-LOST")
