@@ -237,6 +237,30 @@ def test_a_codex_draws_manifest_has_every_span_with_what_showed_it():
     assert (m["partial"], m["reasons"], m["calls"], m["commands"]) == (False, {}, 2, {"placed": 1})
 
 
+def test_each_draw_wide_reason_says_where_it_came_from():
+    long = "x" * se.CUT
+    diff = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n" + long
+    draw = codex(
+        {"type": "mcp_tool_call", "tool": "query", "arguments": {}, "reply": REPLY + long},
+        run("git diff origin/main...HEAD", diff),
+        run("grep -rn total shop", "shop/cart.py:41:t\n" + long),
+        run("python3 -c 'print(open(\"shop/cart.py\").read())'", "def total(): ..."),
+        run("rg -l total shop | xargs cat", "def total(): ..."),
+        run("cat $F", "x"),
+    )
+    m = se.manifest(draw)
+    assert m["reasons"] == {"cut": 3, "unplaced": 3}
+    assert m["reason_detail"] == {
+        "cut:git diff": 1,
+        "cut:grep": 1,
+        "cut:mcp:search": 1,
+        "unplaced:named_by_variable": 1,
+        "unplaced:script:python3": 1,
+        "unplaced:xargs": 1,
+    }
+    assert se.summary([m, se.manifest(codex(run("cat $F", "x")))])["reason_detail"]["unplaced:named_by_variable"] == 2
+
+
 def test_a_grep_of_one_file_saved_cut_leaves_only_that_file_in_doubt():
     rows = "".join(f"{k}:total\n" for k in range(1, 400))  # over 2000 chars: saved cut
     m = se.manifest(codex(run("grep -n total shop/cart.py", rows)))
@@ -317,4 +341,5 @@ def test_the_command_line_writes_one_manifest_per_draw_and_prints_counts_only(tm
         "spans_by": {"file_read": 1},
         "commands": {"placed": 1, "unplaced": 1},
         "cap": {"strict:0": 1},
+        "reason_detail": {},
     }
