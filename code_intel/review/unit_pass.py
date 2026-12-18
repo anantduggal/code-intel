@@ -55,6 +55,9 @@ FINDING: {finding}
 THE CODE AROUND IT (head):
 {code}
 
+CODE-INTEL'S EVIDENCE FOR IT (its unit's callers, callees, tests, linked units, and code-intel's flags there):
+{evidence}
+
 ITS UNIT'S BODY:
 {body}
 
@@ -117,12 +120,34 @@ def render_unit(unit: Any, *, graph: bool, description: str = "") -> str:
     )
 
 
-def render_verify(*, finding: str, code: str, body: str, diff: str) -> str:
-    """The verify prompt: the prompt module's ``verify_prompt`` when installed, else this module's template."""
+def render_verify(*, finding: str, code: str, body: str, diff: str, evidence: str | None) -> str:
+    """The verify prompt: the prompt module's ``verify_prompt`` when installed, else this module's template.
+    *evidence*: code-intel's evidence for the finding (:func:`evidence`); None only without the graph."""
     mod = _prompt_module()
     if mod is not None and callable(getattr(mod, "verify_prompt", None)):
-        return mod.verify_prompt(finding=finding, code=code, body=body, diff=diff)
-    return VERIFY_PROMPT.format_map(_Blank(finding=finding, code=code, body=body, diff=diff))
+        return mod.verify_prompt(finding=finding, code=code, body=body, diff=diff, evidence=evidence)
+    shown = "(not given: a review without code-intel's graph)" if evidence is None else evidence or "(none found)"
+    return VERIFY_PROMPT.format_map(_Blank(finding=finding, code=code, body=body, diff=diff, evidence=shown))
+
+
+def evidence(report: Report, unit: Any, issue: Issue, *, graph: bool) -> str | None:
+    """Code-intel's evidence for *issue*, one entry per line: its unit's callers, callees, tests and linked units (as
+    the unit's prompt showed them), then the id of each graph flag in the unit's span, or near the issue's line when it
+    sits in no unit. None without the graph (the ablation); "" when code-intel found none."""
+    if not graph:
+        return None
+    rows: list[str] = []
+    fields = unit.fields() if unit is not None else {}
+    for key, title in _CONTEXT:
+        part = fields.get(key)
+        if part:
+            rows += [f"{title}:", *str(part).splitlines()]
+    span = tuple(getattr(unit, "span", ()) or ()) if unit is not None else ()
+    lo, hi = span if len(span) == 2 else ((issue.line or 0) - VERIFY_LINES, (issue.line or 0) + VERIFY_LINES)
+    for f in report.findings:
+        if f.path == issue.path and f.line is not None and lo <= f.line <= hi:
+            rows.append(f"flag [{f.id}] {f.rule} ({f.path}:{f.line}): {f.title}")
+    return "\n".join(rows)
 
 
 def unit_prompt(unit: Any, template: str, description: str = "") -> str:
@@ -221,10 +246,18 @@ def _around(repo: Path, report: Report, path: str, line: int | None) -> str:
 
 
 def verify(
-    repo: Path, report: Report, issues: list[Issue], units: list[Any], complete: Callable[[str, str], str], model: str
+    repo: Path,
+    report: Report,
+    issues: list[Issue],
+    units: list[Any],
+    complete: Callable[[str, str], str],
+    model: str,
+    *,
+    graph: bool = True,
 ) -> tuple[list[Issue], list[dict[str, Any]]]:
-    """One verify call per finding (:data:`VERIFY_PROMPT`): kept unless the answer is "yes, wrong at this commit" with
-    a quoted line of the code it was shown. Returns the kept issues and one record per finding."""
+    """One verify call per finding (:data:`VERIFY_PROMPT`), with code-intel's evidence for it (:func:`evidence`; none
+    without the *graph*): kept unless the answer is "yes, wrong at this commit" with a quoted line of the code it was
+    shown. Returns the kept issues and one record per finding."""
     from code_intel.review.llm import _answer_object
 
     kept: list[Issue] = []
@@ -233,9 +266,10 @@ def verify(
         unit = _unit_of(units, issue)
         fields = _Blank(unit.fields()) if unit is not None else _Blank()
         code = _around(repo, report, issue.path, issue.line)
-        shown = "\n".join((code, fields["body"], fields["diff"]))
+        cited = evidence(report, unit, issue, graph=graph)
+        shown = "\n".join((code, cited or "", fields["body"], fields["diff"]))
         place = f"{issue.path}:{issue.line}" if issue.line else issue.path
-        prompt = render_verify(finding=f"{place}: {issue.what}", code=code, body=fields["body"], diff=fields["diff"])
+        prompt = render_verify(finding=f"{place}: {issue.what}", code=code, body=fields["body"], diff=fields["diff"], evidence=cited)
         try:
             answer = _answer_object(complete(prompt, model))
         except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked

@@ -413,7 +413,9 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
         result.unchecked = "no verify: " + ("--checker none" if checker == "none" else "no second model family")
     else:
         _, verify_complete, verify_model = picked
-        result.issues, records = unit_pass.verify(repo, report, result.issues, ran.units, verify_complete, verify_model)
+        result.issues, records = unit_pass.verify(
+            repo, report, result.issues, ran.units, verify_complete, verify_model, graph=graph
+        )
         result.checked_by = verify_model
     unit_pass.record(report, ran, records, graph=graph, verify_calls=len(records))
     return result
