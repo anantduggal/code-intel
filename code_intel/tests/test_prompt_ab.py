@@ -131,3 +131,5 @@ def test_a_unit_paged_differently_is_compared_as_a_whole():
     assert ab.repaged(a, [b[0].replace("row two", "row 2")], [BLOCK, KEY]) == "other"
     assert ab.repaged(a, [b[0], FRAME + PAGE.format(k=2, n=2)], [BLOCK, KEY]) == "partial"
     assert ab.repaged(a, [FRAME + "row one\nrow two\n"], [BLOCK, KEY]) == "identical"
+    one_each = [LEVER + PAGE.format(k=k, n=2) + row + RANGE.format(r=f"E{k} (1 in all)") for k, row in ((1, "row one\n"), (2, "row two\n"))]
+    assert ab.repaged(a, one_each, [BLOCK, KEY]) == "exact"  # a shard of one item says "E1 (1 in all)"
