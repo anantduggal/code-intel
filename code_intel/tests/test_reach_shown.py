@@ -156,3 +156,18 @@ def test_the_two_steps_run_from_the_command_line(shop, tmp_path):
     assert reach_shown.main(["where", "--manifest", p["m.json"], "--gold", p["gold.jsonl"], "--out", p["w.jsonl"]]) == 0
     (row,) = [json.loads(line) for line in (tmp_path / "w.jsonl").read_text().splitlines()]
     assert (row["where"], json.loads((tmp_path / "m.json").read_text())["replay_ok"]) == ("reach", True)
+
+
+def test_a_missing_input_names_its_flag_and_out_gets_its_folder(tmp_path, capsys):
+    """A wrapper that hands over a path that is not there gets one line naming the flag and path, not a traceback;
+    ``--out`` in a folder that does not exist yet is written."""
+    (tmp_path / "arm.json").write_text(json.dumps({"findings": []}))
+    gone = str(tmp_path / "nowhere" / "change.diff")
+    out = tmp_path / "pr7" / "m.json"
+    assert reach_shown.main(["manifest", "--arm", str(tmp_path / "arm.json"), "--diff", gone, "--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert f"reach_shown manifest: no such file: --diff: {gone}" in err and "Traceback" not in err and not out.exists()
+    assert reach_shown.main(["manifest", "--arm", str(tmp_path / "arm.json"), "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["diff"] is None
+    assert reach_shown.main(["where", "--manifest", str(out), "--gold", str(tmp_path / "g.jsonl"), "--out", str(tmp_path / "w")]) == 2
+    assert "reach_shown where: no such file: --gold: " in capsys.readouterr().err
