@@ -372,7 +372,6 @@ def test_a_proof_quotes_shown_code_only_as_a_whole_line_or_eight_characters_of_o
         "12      return compute(items, rate)",  # the window's line, copied with its number
         "12  return compute(items, rate)",
         "12 return compute(items, rate)",
-        "b12 |     return compute(items)",  # a base body line, with its number
         "12 +      return compute(items, rate)",  # a diff line, with its number and mark
     ],
 )
@@ -385,6 +384,28 @@ def test_a_proof_copied_exactly_as_shown_with_its_numbering_counts_as_quoted(pro
         ]
     )
     assert unit_pass._quoted(" ".join(proof.split()), shown)
+
+
+@pytest.mark.parametrize(
+    "proof",
+    [
+        "b12 |     return compute(items)",  # a base body line, with its number
+        "return compute(items)",  # the same, bare
+        "b12 -      return compute(items)",  # a removed diff line
+        "b12  return compute(items)",  # a LEFT finding's base window line
+    ],
+)
+def test_a_proof_quoting_only_base_rows_quotes_nothing_at_this_commit(proof):
+    shown = "\n".join(
+        [
+            "[base: these lines as they were before the change; the change removed the finding's line]",
+            "  b12  return compute(items)",  # a LEFT finding's window, as _around writes it
+            "  b12 |     return compute(items)",  # a removed unit's body
+            "  b12 -      return compute(items)",  # the diff's removed line
+            "   12 +      return compute(items, rate)",  # the head line that replaced it
+        ]
+    )
+    assert not unit_pass._quoted(" ".join(proof.split()), shown)  # the code before the change proves nothing now
 
 
 def test_a_yes_quoting_the_window_line_with_its_number_drops_the_finding(shop, units):

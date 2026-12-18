@@ -5,8 +5,8 @@ its whole new body and, with the graph, its direct callers, callees, tests and l
 :func:`code_intel.review.unit_review.review_units`). A reply that shows dozens of places at once is skimmed; a unit
 alone, with one generic question set, is read. Each unit gets its own model call; every claim goes through the
 review's answer as any model's claims do (grounding, the same-place dedupe). Then each finding gets one verify call,
-by the other model family: is it wrong at this commit? A "yes" that quotes code the checker was shown drops it;
-anything else keeps it. What each unit and each verify call did is kept in the report's stats.
+by the other model family: is it wrong at this commit? A "yes" that quotes head code the checker was shown drops it;
+anything else keeps it (base text, a removed line, is not code at this commit). What each unit and each verify call did is kept in the report's stats.
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ THE UNIT'S DIFF:
 {diff}
 
 Answer with one JSON object and nothing else: {{"wrong_at_this_commit": "yes" or "no" or "unsure", "proof": "<one \
-line of the code above that shows it, copied exactly>"}}."""
+line of the head's code above that shows it, copied exactly>"}}."""
 
 _CONTEXT = (
     ("linked", "OTHER CHANGED UNITS IT CALLS OR IS CALLED BY"),
@@ -386,20 +386,23 @@ _EVIDENCE_CODE = re.compile(r"^\S+?:\d+(?: in [^:]+)?:\s+(\S.*)$")
 
 
 def _code_rows(shown: str) -> list[str]:
-    """The rows of *shown* that are code, whitespace joined: the numbered rows of the window, the unit's body and its
-    diff (their numbering left out), and the code in code-intel's caller and callee rows. A file path, a heading, a
-    flag row or a "… N lines …" gap is not code, so a proof cannot quote it."""
+    """The rows of *shown* that are code at this commit, whitespace joined: the head-numbered rows of the window, the
+    unit's body and its diff (their numbering left out), and the code in code-intel's caller and callee rows. A base
+    row (numbered ``b12``: a removed ``-`` line, a removed unit's body, a LEFT finding's base window) is the code before
+    the change, so a proof quoting only it shows nothing about this commit. A file path, a heading, a flag row or a
+    "… N lines …" gap is not code, so a proof cannot quote it."""
     rows: list[str] = []
     for raw in shown.splitlines():
         if m := _NUMBERED.match(raw):
-            rows.append(raw[m.end() :])
+            if not raw.lstrip().startswith("b"):  # a base row: the code before the change
+                rows.append(raw[m.end() :])
             continue
         rows += [e.group(1) for part in raw.split("  ->  ") if (e := _EVIDENCE_CODE.match(part.strip()))]
     return [joined for r in rows if (joined := " ".join(r.split()))]
 
 
 def _quoted(proof: str, shown: str) -> bool:
-    """Whether *proof* quotes code the checker was shown: within one code row (:func:`_code_rows`; whitespace aside),
+    """Whether *proof* quotes head code the checker was shown: within one code row (:func:`_code_rows`; whitespace aside),
     and either that whole row or at least :data:`QUOTE_MIN` non-space characters of it. The proof counts as written or
     with a leading number left out, so a line copied with its number counts and so does code that itself starts with
     one (``1 + offset``). A fragment such as ``return``, a bracket, a line number, a path or a heading quotes nothing,
@@ -445,8 +448,8 @@ def verify(
     workers: int = UNIT_WORKERS,
 ) -> tuple[list[Issue], list[dict[str, Any]]]:
     """One verify call per finding (:data:`VERIFY_PROMPT`), with code-intel's evidence for it (:func:`evidence`; none
-    without the *graph*): kept unless the answer is "yes, wrong at this commit" with a quoted line of the code it was
-    shown. A kept finding the answer says the base already had (``"at_base": "yes"``) becomes pre-existing, as a
+    without the *graph*): kept unless the answer is "yes, wrong at this commit" with a quoted line of the head code it
+    was shown (:func:`_code_rows`). A kept finding the answer says the base already had (``"at_base": "yes"``) becomes pre-existing, as a
     reviewer's ``"new": false`` does (a blocker stays one). Code-intel's own findings (source ``graph`` or
     ``model+graph``) are not put to the verifier: they rest on proof or on a rule, and a model's judgement never
     removes one (as in :mod:`code_intel.review.crosscheck`); they are recorded as ``graph``. Returns the kept issues

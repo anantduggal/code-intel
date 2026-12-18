@@ -214,7 +214,6 @@ def test_a_long_proof_is_cut_in_the_record_only(shop):
     assert len(records[0]["answer"]["proof"]) == unit_pass.ANSWER_CHARS
 
 
-@pytest.mark.xfail(strict=True, reason="known gap the owner deferred (17:2x): the diff's removed rows count as quotable")
 def test_a_yes_quoting_only_code_the_change_removed_drops_nothing(shop):
     """'total: int' is base code, shown only as the class unit's removed diff row: not code at this commit."""
     repo, report, units = shop
