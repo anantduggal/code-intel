@@ -11,11 +11,18 @@ A/B of that lever only if arm B's prompts equal arm A's with exactly those inser
 - ``partial``: B is A with some of the listed insertions, each once, and nothing else;
 - ``other``: any other difference.
 
-A unit is ``missing`` when only one arm has it, ``not_sent`` when either arm sent it no call, and ``parts_differ``
-when the two arms split it into different numbers of calls (a longer prompt can split differently). Such units are
-counted apart and never forced into a pair. A run is ``clean`` when no compared part is ``partial`` or ``other``,
-and, with ``--must-apply`` (a lever that inserts into every unit prompt, e.g. one that adds a step before the
-questions), when none is ``identical`` either.
+A unit is ``missing`` when only one arm has it and ``not_sent`` when either arm sent it no call. Such units are
+counted apart (``unchecked_units``) and never forced into a pair.
+
+A lever's text makes the prompt longer, so a unit split into calls can split differently in B (other pages, another
+number of calls). Such a unit is compared REPAGED, as a whole: B's calls, each with the insertions it holds taken out
+once, must show the same lines as A's calls, as a set. Lines that only say how the prompt was paged (a part header
+"PART k/N" or "PART k OF N", an item shard's "Ek..Em (n in all)", "Context rows reviewed separately") are set aside.
+It is ``exact`` when every B call holds every insertion, ``identical`` when none holds any, ``partial`` when some do,
+and ``other`` when the lines differ. Its row says ``repaged``.
+
+A run is ``clean`` when no compared part is ``partial`` or ``other``, and, with ``--must-apply`` (a lever that
+inserts into every unit prompt, e.g. one that adds a step before the questions), when none is ``identical`` either.
 
     python -I eval/review/prompt_ab.py --a PRIVATE_A --a-prompts DIR_A --b PRIVATE_B --b-prompts DIR_B \\
         --inserts inserts.json [--must-apply] [--out rows.jsonl]
@@ -30,6 +37,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -37,7 +45,9 @@ from pathlib import Path
 from typing import Any
 
 PART_LABELS = ("identical", "exact", "partial", "other")
-UNIT_LABELS = ("missing", "not_sent", "parts_differ")
+UNIT_LABELS = ("missing", "not_sent")
+#: a line that only says how a split prompt was paged: a part header, an item shard's number range
+PAGING = re.compile(r"\bPART \d+\s*(?:/|OF)\s*\d+\b|\b[A-Z]\d+\.\.[A-Z]\d+ \(\d+ in all\)|^Context rows reviewed separately\.")
 MAX_PLACES = 50  # the most occurrences of one insertion tried as its place; past that the pair is "other"
 
 
@@ -96,17 +106,44 @@ def _read(folder: Path, sha: str) -> str | None:
     return path.read_text() if path.is_file() else None
 
 
-def compare_unit(ua: dict[str, Any] | None, ub: dict[str, Any] | None, dirs: tuple[Path, Path], inserts: Sequence[str]) -> list[str]:
-    """The labels of one unit: one unit label (missing / not_sent / parts_differ), or one part label per part."""
+def _content(parts: Sequence[str]) -> set[str]:
+    """The lines a unit's calls showed, across all of them, without the lines that only say how it was paged."""
+    return {line for p in parts for line in p.splitlines() if not PAGING.search(line)}
+
+
+def repaged(a_parts: Sequence[str], b_parts: Sequence[str], inserts: Sequence[str]) -> str:
+    """A unit the two arms paged differently, compared as a whole (see the module's doc)."""
+    stripped: list[str] = []
+    held: list[int] = []
+    for prompt in b_parts:
+        found = [s for s in inserts if s in prompt]
+        for s in found:
+            prompt = prompt.replace(s, "", 1)
+        stripped.append(prompt)
+        held.append(len(found))
+    if _content(a_parts) != _content(stripped):
+        return "other"
+    if all(h == len(inserts) for h in held):
+        return "exact"
+    return "identical" if not any(held) else "partial"
+
+
+def compare_unit(
+    ua: dict[str, Any] | None, ub: dict[str, Any] | None, dirs: tuple[Path, Path], inserts: Sequence[str]
+) -> tuple[list[str], bool]:
+    """The labels of one unit: one unit label (missing / not_sent), one label for the unit compared repaged, or one
+    part label per part; and whether it was compared repaged."""
     if ua is None or ub is None:
-        return ["missing"]
+        return ["missing"], False
     pa, pb = list(ua.get("prompts") or []), list(ub.get("prompts") or [])
     if not (ua.get("sent") and ub.get("sent") and pa and pb):
-        return ["not_sent"]
+        return ["not_sent"], False
+    a_texts, b_texts = [_read(dirs[0], x) for x in pa], [_read(dirs[1], y) for y in pb]
+    if None in a_texts or None in b_texts:
+        return ["missing"], False
     if len(pa) != len(pb):
-        return ["parts_differ"]
-    texts = [(_read(dirs[0], x), _read(dirs[1], y)) for x, y in zip(pa, pb, strict=True)]
-    return ["missing" if a is None or b is None else label(a, b, inserts) for a, b in texts]
+        return [repaged([t for t in a_texts if t is not None], [t for t in b_texts if t is not None], inserts)], True
+    return [label(a, b, inserts) for a, b in zip(a_texts, b_texts, strict=True) if a is not None and b is not None], False
 
 
 def compare(
@@ -120,8 +157,9 @@ def compare(
         ua, ub = _units(row), _units(by_b.get(gid) or {})
         for n, uid in enumerate(dict.fromkeys([*ua, *ub]), 1):
             holds = bool((ua.get(uid) or ub.get(uid) or {}).get("holds"))
-            labels = compare_unit(ua.get(uid), ub.get(uid), dirs, inserts)
-            out += [{"id": gid, "holds": holds, "unit": n, "part": k, "label": lab} for k, lab in enumerate(labels, 1)]
+            labels, paged = compare_unit(ua.get(uid), ub.get(uid), dirs, inserts)
+            again = {"repaged": True} if paged else {}
+            out += [{"id": gid, "holds": holds, "unit": n, "part": k, "label": lab} | again for k, lab in enumerate(labels, 1)]
     return out
 
 
@@ -139,6 +177,7 @@ def counts(rows: Sequence[dict[str, Any]], must_apply: bool = False) -> dict[str
         "units": dict(sorted(verdict.items())),
         "clean": not any(r["label"] in ("partial", "other", *(("identical",) if must_apply else ())) for r in parts),
         "unchecked_units": sum(_unit_verdict([r["label"] for r in mine]) in UNIT_LABELS for mine in units.values()),
+        "repaged_units": sum(bool(mine[0].get("repaged")) for mine in units.values()),
     }
 
 
