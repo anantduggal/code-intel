@@ -6,12 +6,11 @@ points, dead code) and without the slow, repo-global ones (communities, processe
 indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched; the
 folder goes when the review ends, also when it is stopped (:mod:`code_intel.review.scratch`).
 
-Built snapshots are cached by tree id under ``<cache_dir>/<tree>.pickle``: the base side of a PR is built once.
+Cache each graph by Git tree and build code so a source-reader change can reuse both sides.
 """
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import logging
@@ -22,15 +21,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.scratch import ScratchDir
+from code_intel.review.sources import WORKTREE, Snapshot
+from code_intel.review.sources import read_blob as read_blob
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
@@ -38,135 +37,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-WORKTREE = "WORKTREE"  # pseudo-ref: the files on disk, staged or not
 OWN_DIR = ".code-intel/"  # code-intel's own output folder: never part of a reviewed tree
 _CACHE_VERSION = "review-snapshot-1"
-
-
-@dataclass
-class Snapshot:
-    """One side of a review: its graph plus the source text the checks quote."""
-
-    ref: str
-    sha: str  # commit sha, or WORKTREE
-    root: Path  # folder holding the files of this side (scratch for a ref, the repo for WORKTREE)
-    graph: KnowledgeGraph
-    files: list[str] = field(default_factory=list)
-    repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
-    _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
-    _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
-
-    def lines(self, rel_path: str) -> list[str]:
-        """Source lines of a file of this side ([] when it is absent or unreadable)."""
-        if rel_path not in self._lines:
-            try:
-                self._lines[rel_path] = (self.root / rel_path).read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                self._lines[rel_path] = self._from_git(rel_path)
-        return self._lines[rel_path]
-
-    def _from_git(self, rel_path: str) -> list[str]:
-        known = getattr(self, "_known", None)  # a snapshot pickled before the field has none
-        if known is None:
-            known = self._known = frozenset(self.files)
-        if self.repo is None or self.sha in (WORKTREE, "") or len(self.sha) < 40 or rel_path not in known:
-            return []
-        data = read_blob(self.repo, self.sha, rel_path)
-        return data.decode("utf-8", errors="replace").splitlines() if data is not None else []
-
-    def line(self, rel_path: str, lineno: int | None) -> str:
-        ls = self.lines(rel_path)
-        if lineno is None or not (1 <= lineno <= len(ls)):
-            return ""
-        return ls[lineno - 1]
-
-
-#: blob readers kept open, one per (repository, commit): a review reads two sides, a gate a few reviews at once. Past
-#: this many, idle ones close (a long-running server reviews many commits); a reader in use is never closed
-MAX_READERS = 8
-_READERS: dict[tuple[str, str], _Blobs] = {}
-_READERS_LOCK = threading.Lock()
-
-
-class _Blobs:
-    """The files of one commit, read through one ``git cat-file --batch`` process. A side whose scratch copy is gone
-    (a cached snapshot) reads back every file a check scans: one ``git show`` each took ~10 ms, minutes on a large
-    repository. Not on the snapshot, which is pickled."""
-
-    def __init__(self, repo: Path, sha: str) -> None:
-        self.sha = sha
-        self.lock = threading.Lock()
-        self.proc = subprocess.Popen(
-            ["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        )
-
-    def read(self, rel_path: str) -> bytes | None:
-        """The file's bytes at the commit; None when git says it is absent there or not a file. Raises OSError when
-        the process fails or ends mid-object: its stream is then out of step, and the reader must go."""
-        if self.proc.stdin is None or self.proc.stdout is None:
-            raise OSError("git cat-file has no pipes")
-        with self.lock:
-            self.proc.stdin.write(f"{self.sha}:{rel_path}\n".encode())
-            self.proc.stdin.flush()
-            header = self.proc.stdout.readline().split()  # "<oid> <type> <size>", or "<name> missing"
-            if not header:
-                raise OSError("git cat-file ended")
-            if len(header) != 3 or not header[2].isdigit():
-                return None
-            size = int(header[2])
-            data = self.proc.stdout.read(size + 1)  # the content, then a newline of the protocol's own
-            if len(data) != size + 1:
-                raise OSError("git cat-file ended mid-object")
-        return data[:-1] if header[1] == b"blob" else None
-
-    def close(self) -> None:
-        if self.proc.stdin is not None:
-            self.proc.stdin.close()
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-
-
-def read_blob(repo: Path, sha: str, rel_path: str) -> bytes | None:
-    """*rel_path*'s bytes at commit *sha*: None only when git says it is absent there or not a file. A reader that
-    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git show`` reads it."""
-    if "\n" in rel_path:  # the batch protocol is line-based
-        return None
-    for _ in range(2):
-        reader = _reader(repo, sha)
-        try:
-            return reader.read(rel_path)
-        except (OSError, ValueError):
-            _drop(repo, sha, reader)
-    res = subprocess.run(["git", "show", f"{sha}:{rel_path}"], cwd=repo, capture_output=True, timeout=60, check=False)
-    return res.stdout if res.returncode == 0 else None
-
-
-def _reader(repo: Path, sha: str) -> _Blobs:
-    key = (str(repo), sha)
-    with _READERS_LOCK:
-        reader = _READERS.get(key)
-        if reader is None or reader.proc.poll() is not None:
-            reader = _READERS[key] = _Blobs(repo, sha)
-            idle = [(k, r) for k, r in _READERS.items() if r is not reader and r.lock.acquire(blocking=False)]
-            for k, r in idle[: max(0, len(_READERS) - MAX_READERS)]:  # the oldest idle ones
-                del _READERS[k]
-                r.close()
-            for _, r in idle:  # a thread that took a closed one before this fails its write, and retries afresh
-                r.lock.release()
-        return reader
-
-
-def _drop(repo: Path, sha: str, reader: _Blobs) -> None:
-    with _READERS_LOCK:
-        if _READERS.get((str(repo), sha)) is reader:
-            del _READERS[(str(repo), sha)]
-    reader.proc.kill()
-    reader.proc.wait()
-
-
-atexit.register(lambda: [r.close() for r in list(_READERS.values())])
 
 
 def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
@@ -277,14 +149,14 @@ def _plans(
     """Where the build reads TS/JS, and every language's plan: the one choice build_graph and parsed_languages share."""
     from pipeline.build import legacy_plans
     from pipeline.languages import load_plugins
-    from pipeline.scan import build_scan_context
+    from pipeline.scan import build_scan_context, disabled_languages
     from pipeline.ts_real_paths import ts_source
 
     scan = build_scan_context(root)
     if files is not None:
         scan.scanner._cache[root.resolve()] = list(files)
     plugins = load_plugins()
-    disabled: set[str] = set(getattr(scan.config, "languages_disabled", ()) or ())
+    disabled = disabled_languages(scan, {p.id for p in plugins})
     ts, scan = ts_source(root, None, plugins, disabled, scan)
     return ts, legacy_plans(root, ts.root, plugins, disabled=disabled, scan=scan, log=log)
 
@@ -292,7 +164,8 @@ def _plans(
 #: The code that builds or holds a snapshot's graph: a change to any of it makes a cached snapshot stale. The review's
 #: own logic (its checks, facts, prompts, verifier) reads a snapshot and is not here, so two versions of the review
 #: share one cached build of the same tree: a paired comparison of a review change costs no second build.
-_GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/review/snapshot.py")
+_GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/repo_config.py",
+               "code_intel/models.py", "code_intel/constants.py", "code_intel/review/snapshot.py")
 
 
 def _code_version() -> str:
@@ -429,15 +302,22 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
             log: Callable[[str], None]) -> KnowledgeGraph:
     if cache_dir is None:
         return build_graph(root, files, log)
-    key = f"{tree_id(repo, sha)}-{version}"
-    path = cache_dir / f"{key}.pickle"
-    if path.exists():
+    from code_intel.review.cache_versions import GraphReader, compatible_versions
+
+    tree = tree_id(repo, sha)
+    path = cache_dir / f"{tree}-{version}.pickle"
+    for candidate in compatible_versions(version, root):
+        hit = cache_dir / f"{tree}-{candidate}.pickle"
+        if not hit.is_file():
+            continue
         try:
-            with open(path, "rb") as f:
-                return pickle.load(f)
-        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError) as exc:
-            # a corrupt cache file, or one written by code whose classes changed: rebuild it
-            logger.info("review cache %s unreadable (%s); rebuilding", path, exc)
+            with hit.open("rb") as f:
+                graph = GraphReader(f).load()
+            if isinstance(graph, KnowledgeGraph):
+                log(f"Reused review snapshot {tree[:12]} ({candidate})")
+                return graph
+        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError, ValueError) as exc:
+            logger.info("Skipping unreadable review cache %s (%s)", hit, exc)
     graph = build_graph(root, files, log)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)

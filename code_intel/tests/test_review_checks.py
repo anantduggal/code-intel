@@ -742,14 +742,18 @@ def test_the_snapshot_cache_key_follows_the_graph_code_not_the_review_logic_nor_
 
     root = Path(snapshot.__file__).resolve().parents[2]
     copy = tmp_path / "copy"
-    for sub in ("pipeline", "code_intel/graph.py", "code_intel/review/snapshot.py", "code_intel/review/llm.py"):
+    for sub in (*snapshot._GRAPH_CODE, "code_intel/review/sources.py", "code_intel/review/llm.py"):
         src, dst = root / sub, copy / sub
+        if not src.exists():
+            continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         (shutil.copytree if src.is_dir() else shutil.copy)(src, dst)  # a second checkout: same contents, new file times
     monkeypatch.setattr(snapshot, "__file__", str(copy / "code_intel/review/snapshot.py"))
     key = snapshot._code_version()
     (copy / "code_intel/review/llm.py").write_text("# the review's prompt changed\n")
     assert snapshot._code_version() == key  # the review's logic is not graph code
+    (copy / "code_intel/review/sources.py").write_text("# read evidence through another Git process\n")
+    assert snapshot._code_version() == key
     monkeypatch.setattr(snapshot, "__file__", str(root / "code_intel/review/snapshot.py"))
     assert snapshot._code_version() == key  # same contents in another checkout: the same key
     monkeypatch.setattr(snapshot, "__file__", str(copy / "code_intel/review/snapshot.py"))

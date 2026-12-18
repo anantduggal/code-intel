@@ -223,3 +223,14 @@ def repo_scan_context(cfg: RepoConfig, spec: RepoSpec, scanner: Scanner | None =
     """One repository of a several-repository build: the global patterns plus its own, for all its languages."""
     flt = PathFilter(cfg.exclude + spec.exclude, cfg.include + spec.include)
     return ScanContext(be=flt, fe=PathFilter(flt.exclude, flt.include), scanner=scanner or Scanner(), config=cfg)
+
+
+def disabled_languages(scan: ScanContext, known: set[str], excluded: Iterable[str] = ()) -> set[str]:
+    """Apply one language policy to a checkout and to its exported review tree."""
+    enabled = set(getattr(scan.config, "languages_enabled", ()) or ())
+    disabled = set(getattr(scan.config, "languages_disabled", ()) or ())
+    excluded = set(excluded)
+    unknown = sorted((excluded | enabled) - known)
+    if unknown:
+        raise ValueError(f"unknown language(s) {', '.join(unknown)}; known: {', '.join(sorted(known))}")
+    return disabled | excluded | (known - enabled if enabled else set())
