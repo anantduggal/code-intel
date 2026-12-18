@@ -262,3 +262,38 @@ def test_coverage_rows_as_the_builder_writes_them_are_checked_against_the_review
     for bad in (rows(True), rows(False, True)):
         with pytest.raises(ValueError, match="graph"):
             uw.walk(answer, bad, [GOLD | {"id": "g0"}])
+
+
+# -- second pass, on the fixed walk ------------------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(strict=True, reason="one diff-only note at the gold makes it grounding, though another claim there went on")
+def test_a_no_graph_gold_with_one_claim_through_grounding_is_not_grounding():
+    """The no-graph arm's grounding drops each claim on its own: here the claim at 31 is near a changed line and goes
+    on (verified, ranked first), the one at 50 is not and is noted. Both are at the gold (40-42, ten lines either
+    side). The graph arm's rule is "every claim at the gold dropped"; the no-graph arm's must be the same."""
+    u1 = unit("u1", CART, (30, 60), raised=[(CART, 31), (CART, 50)], verify=[checked(CART, 31)])
+    answer = draw([u1], graph=False, final=[(CART, 31)])
+    del answer["stats"]["pre_gate_issues"]
+    answer["notes"] = [f"not on the change (diff only): x ({CART}:50)"]
+    assert where(answer, "u1") == "kept"
+
+
+@pytest.mark.xfail(strict=True, reason="a print whose stdout went to a file, or whose output is only an error, reads as lines")
+@pytest.mark.parametrize(
+    ("command", "output", "exit_code"),
+    [
+        ("bash -lc 'cat shop/cart.py > /tmp/copy.py'", "", 0),  # stdout went to the file: the model saw nothing
+        ("bash -lc 'sed -n 30,60p shop/cart.py > /tmp/snip'", "bash: /tmp/snip: Read-only file system\n", 1),
+    ],
+    ids=["redirect", "failed-redirect"],
+)
+def test_a_print_redirected_away_is_not_a_lines_read(command, output, exit_code):
+    assert uw.read_level(uw.reads([event(command, output, exit_code)]), uw.gold_span(GOLD)) != "lines"
+
+
+@pytest.mark.xfail(strict=True, reason="the 'No such file' search is not anchored: another file's name can end in this one's")
+def test_a_missing_file_whose_name_ends_in_the_golds_does_not_fail_its_print():
+    """cart.py is missing; art.py printed whole (59 lines, not cut)."""
+    out = "cat: cart.py: No such file or directory\n" + "".join(f"l{i}\n" for i in range(1, 60))
+    assert uw.read_level(uw.reads([event("bash -lc 'cat cart.py art.py'", out, 1)]), ("art.py", 40, 42)) == "lines"
