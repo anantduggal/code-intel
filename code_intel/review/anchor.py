@@ -19,8 +19,11 @@ This is a step on a review's FINAL issues, after grounding, the cross-check and 
 issues citing one function would land on one line and merge into one, and grounding would judge a claim about a caller
 at the changed line instead of where its evidence is.
 
-``python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json`` re-places stored drafts (a ``findings`` or
-``issues`` list, or a bare list, of objects with ``path`` and ``line``) and prints how many moved, by rule.
+``python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json`` re-places stored drafts (objects with
+``path`` and ``line``) and prints which list it placed and how many moved, by rule. In a ``code-intel review --format
+json`` output it places ``issues``, the review's answer; its ``findings`` (code-intel's own graph findings) and
+``pre_existing`` stay as they are. Otherwise it places a ``findings`` list (an arm file of any reviewer), or a bare
+list.
 """
 
 from __future__ import annotations
@@ -212,7 +215,7 @@ def main(argv: list[str]) -> int:
 
     anchors = Anchors(git_diff(repo, base, head), read_head)
     data = json.loads(src.read_text())
-    key = next((k for k in ("findings", "issues") if isinstance(data, dict) and isinstance(data.get(k), list)), None)
+    key = _drafts_key(data)
     rows = data[key] if key else data
     placed = place_all(rows, anchors)
     rules: dict[str, int] = {}
@@ -220,8 +223,16 @@ def main(argv: list[str]) -> int:
         if "anchored" in p:
             rules[p["anchored"]["rule"]] = rules.get(p["anchored"]["rule"], 0) + 1
     dst.write_text(json.dumps(data | {key: placed} if key else placed, indent=1))
-    print(json.dumps({"issues": len(placed), "moved": sum(rules.values()), "by_rule": rules}))
+    print(json.dumps({"list": key or "", "issues": len(placed), "moved": sum(rules.values()), "by_rule": rules}))
     return 0
+
+
+def _drafts_key(data: Any) -> str | None:
+    """The list of drafts in *data*: a review's answer (``issues``) before a ``findings`` list, because a review's
+    JSON has both and its ``findings`` are code-intel's graph findings; None for a bare list."""
+    if not isinstance(data, dict):
+        return None
+    return next((k for k in ("issues", "findings") if isinstance(data.get(k), list)), None)
 
 
 if __name__ == "__main__":
