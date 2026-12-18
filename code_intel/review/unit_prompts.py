@@ -64,15 +64,42 @@ Other units of this change that it calls or that call it:
 
 NONE_FOUND = "none found"
 
-#: the contracts of the installed-package functions a unit calls, as code-intel reads them from the environment, one
-#: block per function (where it is defined, its signature, its docstring's first line, what it raises, a None return,
-#: a deprecation). Shown only when given: a unit that calls no package function gets nothing, not "none found".
-CONTRACTS = """The contracts of the installed package functions this unit calls, as their source states them (signature, \
-docstring, what they raise, whether they can return None, deprecation):
-{contracts}
-A call that breaks a contract shown is a bug in this change: an argument the function does not take, a None it can \
-return used as a value, or an error it raises for an input this change now passes, left uncaught. A deprecation alone \
-is not a bug."""
+#: what breaking a contract shown means: the same for the repository's functions and for installed packages
+_CONTRACT_RULE = (
+    "A call that breaks a contract shown is a bug in this change: an argument the function does not take, a None it can "
+    "return used as a value, or an error it raises for an input this change now passes, left uncaught."
+)
+
+#: The parts that follow code-intel's context, each behind its builder's switch: (keyword, title, the one rule that
+#: says what in it is a bug). A part is shown only when it holds rows: None (its switch off) or "" (looked for, none
+#: found) shows nothing, so a switch that is off leaves the prompt byte for byte as it was. Each row starts with the
+#: path:line it quotes, as code-intel writes it.
+EXTRA_PARTS: tuple[tuple[str, str, str], ...] = (
+    (
+        "callee_contracts",
+        "The contracts of the repository's functions this unit calls, as their code states them (signature, docstring, "
+        "where they raise or return None):",
+        _CONTRACT_RULE,
+    ),
+    (
+        "contracts",
+        "The contracts of the installed package functions this unit calls, as their source states them (signature, "
+        "docstring, what they raise, whether they can return None, deprecation):",
+        _CONTRACT_RULE + " A deprecation alone is not a bug.",
+    ),
+    (
+        "fields",
+        "Other places in the repository that read, write or declare the names this unit reads or writes:",
+        "A write that breaks what another reader of the same name expects, or a reader or writer this change should "
+        "have updated with it, is a bug.",
+    ),
+    (
+        "siblings",
+        "How other code calls what this unit calls, and uses the result:",
+        "Where this unit calls or uses a result differently (an argument they pass, a result they check), report it only "
+        "when the code shown shows how it fails.",
+    ),
+)
 
 NO_CONTEXT = "Nothing outside this unit is shown: judge from the change, the unit's body and the description."
 
@@ -177,18 +204,22 @@ def unit_prompt(
     callees: str | None,
     tests: str | None,
     linked: str | None,
+    callee_contracts: str | None = None,
     contracts: str | None = None,
+    fields: str | None = None,
+    siblings: str | None = None,
 ) -> str:
     """The prompt for one unit. Each graph part is one line per item, as code-intel lists them; an empty one reads
     :data:`NONE_FOUND`. Required, so no caller leaves the context out by omission: every part None is the ablation
-    without the graph (:data:`NO_CONTEXT`). *contracts* (:data:`CONTRACTS`) follows the context when it holds any;
-    None or "" leaves the prompt as it is without it. It is optional while its builder is behind a flag; once that is
-    on by default, it becomes required like the graph parts."""
+    without the graph (:data:`NO_CONTEXT`). The parts of :data:`EXTRA_PARTS` follow the context, each only when it
+    holds rows; None or "" leaves the prompt as it is without it. They are optional while their builders are behind
+    a switch; once one is on by default, it becomes required like the graph parts."""
     parts = {"callers": callers, "callees": callees, "tests": tests, "linked": linked}
     shown = any(v is not None for v in parts.values())
     context = CONTEXT.format(**{k: (v or "").strip() or NONE_FOUND for k, v in parts.items()}) if shown else NO_CONTEXT
-    if contracts and contracts.strip():
-        context += "\n\n" + CONTRACTS.format(contracts=contracts.strip())
+    extra = {"callee_contracts": callee_contracts, "contracts": contracts, "fields": fields, "siblings": siblings}
+    shown_rows = [(title, rows.strip(), rule) for key, title, rule in EXTRA_PARTS if (rows := extra[key] or "").strip()]
+    context = "\n\n".join([context, *(f"{title}\n{rows}\n{rule}" for title, rows, rule in shown_rows)])
     questions = "\n".join(f"{n}. {text}" for n, (_, text) in enumerate(UNIT_QUESTIONS, 1))
     return UNIT_PROMPT.format(
         unit=unit,

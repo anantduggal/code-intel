@@ -80,12 +80,40 @@ def test_code_intels_context_cannot_be_left_out_by_omission():
         up.verify_prompt(finding="f", code="c", body="b", base_body="", diff="d")  # pyright: ignore[reportCallIssue]
 
 
-def test_package_contracts_are_shown_only_when_given_and_otherwise_change_nothing():
-    contracts = "pkg.fetch (site-packages/pkg/api.py:62)\n    def fetch(url, params=None, **kwargs)\n    raises: ValueError"
+#: one row of each optional part, as its builder writes it
+ROWS = {
+    "callee_contracts": "total (shop/cart.py:1), called at shop/api.py:5:\n    def total(items):\n    returns at 3: return None",
+    "contracts": "pkg.fetch (site-packages/pkg/api.py:62)\n    def fetch(url, params=None, **kwargs)\n    raises: ValueError",
+    "fields": "shop/jobs.py:6 in fill_thumbnail writes .thumbnail_url:  video.thumbnail_url = url",
+    "siblings": "shop/report.py:9 in summary calls total:  value = total(items) or 0",
+}
 
+
+def _with(**parts: str | None) -> str:
+    """The unit's prompt with the given optional parts and code-intel's context."""
+    return up.unit_prompt(
+        **UNIT,
+        **GRAPH,
+        callee_contracts=parts.get("callee_contracts"),
+        contracts=parts.get("contracts"),
+        fields=parts.get("fields"),
+        siblings=parts.get("siblings"),
+    )
+
+
+@pytest.mark.parametrize("key", sorted(ROWS))
+def test_an_optional_part_is_shown_only_when_it_holds_rows_and_otherwise_changes_nothing(key):
     plain = up.unit_prompt(**UNIT, **GRAPH)
-    shown = up.unit_prompt(**UNIT, **GRAPH, contracts=contracts)
+    shown = _with(**{key: ROWS[key]})
+    title, rule = next((t, r) for k, t, r in up.EXTRA_PARTS if k == key)
 
-    assert up.unit_prompt(**UNIT, **GRAPH, contracts=None) == plain == up.unit_prompt(**UNIT, **GRAPH, contracts=" ")
-    assert contracts in shown and "breaks a contract shown is a bug" in shown and "breaks a contract" not in plain
-    assert shown.index(GRAPH["callers"]) < shown.index(contracts) < shown.index("Answer each question")
+    assert _with(**{key: None}) == plain == _with(**{key: " "})
+    assert title in shown and ROWS[key] in shown and rule in shown and title not in plain
+    assert shown.index(GRAPH["callers"]) < shown.index(title) < shown.index(ROWS[key]) < shown.index("Answer each question")
+
+
+def test_all_optional_parts_follow_the_context_in_one_fixed_order():
+    shown = _with(**ROWS)
+
+    at = [shown.index(ROWS[key]) for key, _, _ in up.EXTRA_PARTS]
+    assert at == sorted(at) and len(up.EXTRA_PARTS) == len(ROWS)
