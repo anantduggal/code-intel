@@ -23,7 +23,8 @@ Each span in ``shown`` is a run of lines with what showed it (``by``):
 - ``relative_path``: a read named a path relative to a working directory the record does not say: after a ``cd`` to
   home, ``-``, a variable, or above where the command started (``cd`` to a named folder is followed, as is a
   ``cwd`` the event saved);
-- ``no_events``: the draw saved no tool events;
+- ``no_events``: the draw saved no tool events, or each only as its type (no command, no reply);
+- ``events_bare``: some events were saved that way;
 - ``reads_not_saved``: the draw's own file reads are counted, not saved (a Claude draw's).
 
 Model-free, stdlib only. Only spans are written, never code.
@@ -101,32 +102,44 @@ def script_of(command: Any) -> str:
     return shlex.join(argv) if isinstance(command, list) else str(command or "")
 
 
-def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str, str]], bool, bool]:
-    """(code-intel MCP calls, (script, output, cwd) of each command, events saved, file reads saved) of one draw JSON:
-    a Codex draw's ``tool_events`` (``cwd`` when an event saved one), or a Claude draw's ``mcp_items`` with replies
-    (its other tools are counted, not saved)."""
+def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str, str]], str | None, bool]:
+    """(code-intel MCP calls, (script, output, cwd) of each command, what of the events the record lacks, file reads
+    saved) of one draw JSON: a Codex draw's ``tool_events`` (``cwd`` when an event saved one), or a Claude draw's
+    ``mcp_items`` with replies (its other tools are counted, not saved).
+
+    An event saved without its content (a bare type string, a command with no ``command``, a call with no ``reply``)
+    showed the model something the record does not hold: ``no_events`` when every event is so, ``events_bare`` when
+    some are. Either way an unshown line is not proved unshown."""
     events = draw.get("tool_events")
     if isinstance(events, list):
         found: list[Call] = []
         commands: list[tuple[str, str, str]] = []
+        bare = 0
         for e in events:
             if not isinstance(e, dict):
+                bare += 1
                 continue
             kind, tool, reply = str(e.get("type") or ""), str(e.get("tool") or ""), str(e.get("reply") or "")
             if kind == "command_execution":
+                if e.get("command") is None:
+                    bare += 1
+                    continue
                 commands.append((script_of(e.get("command")), reply, str(e.get("cwd") or "")))
             elif kind == "mcp_tool_call" or (kind == "tool_call" and ALIASES.get(tool, tool) in CODE_INTEL_TOOLS):
+                if "reply" not in e:
+                    bare += 1
+                    continue
                 found.append(Call("mcp", tool, _args(e.get("arguments")), True, reply, "completed"))
-        return found, commands, True, True
+        return found, commands, ("no_events" if bare == len(events) else "events_bare") if bare else None, True
     items = draw.get("mcp_items")
     if isinstance(items, list) and any(isinstance(i, dict) and "reply" in i for i in items):
+        whole = [i for i in items if isinstance(i, dict) and "reply" in i]
         found = [
             Call("mcp", str(i.get("tool") or ""), _args(i.get("arguments")), not i.get("error"), str(i.get("reply") or ""), "completed")
-            for i in items
-            if isinstance(i, dict)
+            for i in whole
         ]
-        return found, [], True, False
-    return [], [], False, False
+        return found, [], "events_bare" if len(whole) < len(items) else None, False
+    return [], [], "no_events", False
 
 
 # -- what a shell command put on the screen ----------------------------------------------------------------------------
@@ -497,10 +510,10 @@ def manifest(draw: J, injected: str = "", root: str = "") -> J:
     if injected and draw.get("review_context_in_prompt", True):
         for path, a, b in _sites(injected):
             add(path, "head", a, b, "review_context")
-    found, commands, saved, reads = events_of(draw)
-    if not saved:
-        reasons["no_events"] += 1
-    if saved and not reads:
+    found, commands, missing, reads = events_of(draw)
+    if missing:
+        reasons[missing] += 1
+    if missing != "no_events" and not reads:
         reasons["reads_not_saved"] += 1
     for call in found:
         if not call.ok:
