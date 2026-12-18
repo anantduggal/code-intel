@@ -295,6 +295,32 @@ language.
 If the checks cannot run (a tree git cannot read, say), the report says so in `checks.error` and is otherwise
 unchanged.
 
+### Placing an issue on its change (`CODE_INTEL_REVIEW_ANCHOR=1`, off by default)
+
+A model often states a bug where it bites (a caller, a later use) rather than at the change that introduces it, so
+a reader of the diff misses it. With `CODE_INTEL_REVIEW_ANCHOR=1` (exactly `1`), the review's built-in prompt asks
+for the changed line, inside a diff hunk, that introduces each issue, and apart from it, where the issue bites
+(`bites_at`). A prompt given with `--prompt-file` is unchanged. The review does not show `bites_at`, and it never
+moves an issue itself.
+
+A model-free step re-places issues already stored:
+
+```bash
+python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
+```
+
+The input is a JSON object with a `findings` or `issues` list (its other keys are kept), or a bare list, of objects
+with `path` and `line`. An issue stays where it is when it has no line, lies within 3 lines of a changed hunk or of a
+removed line, or is on the base side (`side` LEFT). Otherwise it moves to the nearest changed line of the innermost
+changed Python function that holds its line. Failing that, an issue in a Python file moves to the first changed line
+of the one changed function it names in code form: its `symbol`, a call `name(`, a dotted `x.name`, or a backticked
+name. A name in plain prose does not count. Otherwise it stays. A moved issue gets `bites_at` (its old place),
+`anchored` (`from`, `rule`, `function`) and "(bites at path:line)" in its text. The step reads only git, prints how
+many issues moved and by which rule, and a second run changes nothing.
+
+It is off by default because it is not measured yet: nobody knows whether placing issues on the change helps a
+reader, or a judge, find the bug.
+
 ## Description vs diff
 
 A reviewer reads the description first and the diff through it, so a wrong description does harm. "Refactor, no
