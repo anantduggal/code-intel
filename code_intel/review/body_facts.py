@@ -106,6 +106,27 @@ _QUIET_CALLS = frozenset({"debug", "info", "warning", "warn", "error", "exceptio
 _EXITS = (ast.Raise, ast.Return, ast.Continue, ast.Break)
 _TRY_STAR: tuple[type, ...] = (ast.TryStar,) if hasattr(ast, "TryStar") else ()
 # calls whose result is a module-level helper, not a value read at import: typing constructs and loggers
+# modules whose names compute and read nothing outside the process at import: a constant built only from them is pure
+_PURE_MODULES = frozenset(
+    {
+        "re",
+        "functools",
+        "itertools",
+        "operator",
+        "string",
+        "math",
+        "collections",
+        "typing",
+        "typing_extensions",
+        "enum",
+        "dataclasses",
+        "decimal",
+        "fractions",
+        "abc",
+        "types",
+        "numbers",
+    }
+)
 _TYPING_HOMES = frozenset({"typing", "typing_extensions", "collections.abc", "collections"})
 _QUIET_MAKERS = frozenset(
     {"TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "NamedTuple", "namedtuple", "TypedDict", "TypeAliasType", "getLogger", "get_logger"}
@@ -540,12 +561,12 @@ _Raw = tuple[str, int, str, int | None]  # (kind, line, what, base line)
 def _module_statements(path: str, base: ast.Module, head: ast.Module) -> Iterator[BodyFact]:
     """A module-level statement that now runs at import, a module or class value changed beyond what
     ``constant_changed`` reads, a new computed constant, and an import that binds a name from another module."""
-    if _docs_conf(path):
+    if _docs_conf(path) or path.rsplit("/", 1)[-1] == "setup.py":  # Sphinx settings; packaging, never imported
         return
     b_values, h_values = _scoped_values(base), _scoped_values(head)
     yield from _effects(path, base, head)
     yield from _values(path, b_values, h_values, set(_constants(base)) & set(_constants(head)))
-    yield from _added_constants(path, {k for s, k in b_values if s == MODULE}, head)
+    yield from _added_constants(path, {k for s, k in b_values if s == MODULE}, head, _outside_names(head))
     yield from _retargets(path, _bindings(base), _bindings(head))
 
 
@@ -642,26 +663,74 @@ def _values(path: str, b: _Values, h: _Values, plain: set[str]) -> Iterator[Body
     top-level literal ``NAME = ...`` on both sides, *plain*) does not already state it: one fact per name."""
     for (scope, key), h_vals in h.items():
         b_vals = b.get((scope, key))
-        if not b_vals or (scope == MODULE and key in plain):
-            continue
-        old = {d for d, _ in b_vals}
-        new = next((s for d, s in h_vals if d not in old), None)
-        if new is not None:
-            was = b_vals[0][1]
+        pair = _changed_value(b_vals, h_vals) if b_vals and not (scope == MODULE and key in plain) else None
+        if pair is not None:
+            was, new = pair
             what = f"`{key}` = `{_text(getattr(was, 'value', None))}` -> `{_text(getattr(new, 'value', None))}`"
             name = key.split("[", 1)[0] if scope == MODULE else scope.split(".", 1)[0]
             yield BodyFact(path, new.lineno, scope, "module_value_changed", what, RISK["module_value_changed"], was.lineno, name)
 
 
-def _added_constants(path: str, b_names: set[str], head: ast.Module) -> Iterator[BodyFact]:
-    """New UPPER_CASE module-level names whose value is computed at import (not a literal, a typing helper or a logger)."""
+def _changed_value(b_vals: list[tuple[str, ast.stmt]], h_vals: list[tuple[str, ast.stmt]]) -> tuple[ast.stmt, ast.stmt] | None:
+    """(the base assignment, the first head one whose value the base never had), unless the two are only two
+    spellings of a type or a typing helper (:func:`_same_kind_of_type`)."""
+    old = {d for d, _ in b_vals}
+    new = next((s for d, s in h_vals if d not in old), None)
+    was = b_vals[0][1]
+    if new is None or _same_kind_of_type(getattr(was, "value", None), getattr(new, "value", None)):
+        return None
+    return was, new
+
+
+def _added_constants(path: str, b_names: set[str], head: ast.Module, outside: set[str]) -> Iterator[BodyFact]:
+    """New UPPER_CASE module-level names whose value is computed at import from something outside the module (a name
+    imported from a module that is not pure computation, ``open`` or ``__file__``): not a literal, a typing helper or a
+    logger, and not a pure computation over the module's own names."""
     for s in _flat(head.body):
-        key = _value_key(s)
-        value = getattr(s, "value", None)
-        if key and key.isupper() and "[" not in key and key not in b_names and value is not None and not _literal(value):
-            if not _quiet_maker(value):
-                what = f"new `{key}` = `{_text(value)}`, computed once at import"
-                yield BodyFact(path, s.lineno, MODULE, "constant_added", what, RISK["constant_added"], None, key)
+        key, value = _value_key(s), getattr(s, "value", None)
+        if key and key.isupper() and "[" not in key and key not in b_names and _reads_outside(value, outside):
+            what = f"new `{key}` = `{_text(value)}`, computed once at import"
+            yield BodyFact(path, s.lineno, MODULE, "constant_added", what, RISK["constant_added"], None, key)
+
+
+def _reads_outside(value: ast.expr | None, outside: set[str]) -> bool:
+    """A computed value (not a literal, a typing helper or a logger) that names something from outside the module."""
+    if value is None or _literal(value) or _quiet_maker(value):
+        return False
+    return any(isinstance(n, ast.Name) and n.id in outside for n in ast.walk(value))
+
+
+def _outside_names(tree: ast.Module) -> set[str]:
+    """Names in *tree* that read outside the module at import: those bound by an import from a module that is not
+    pure computation, plus ``open`` and ``__file__``."""
+    imported = {name for name, sources in _bindings(tree).items() if any(not _pure(src) for src in sources)}
+    return imported | {"open", "__file__"}
+
+
+def _pure(source: str) -> bool:
+    return not source.startswith(".") and source.split(".", 1)[0] in _PURE_MODULES
+
+
+def _same_kind_of_type(b: ast.expr | None, h: ast.expr | None) -> bool:
+    """Both values are type expressions (``Tuple[int, int]`` -> ``tuple[int, int]``, ``Union[A, B]`` -> ``A | B``) or
+    both are quiet makers (``te.ParamSpec("P")`` -> ``t.ParamSpec("P")``): a spelling, not a value."""
+    if b is None or h is None:
+        return False
+    return (_type_expr(b) and _type_expr(h)) or (_quiet_maker(b) and _quiet_maker(h))
+
+
+def _type_expr(v: ast.expr) -> bool:
+    nodes = list(ast.walk(v))
+    typed = any(isinstance(n, ast.Subscript) or (isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr)) for n in nodes)
+    return typed and all(_type_node(n) for n in nodes)
+
+
+def _type_node(n: ast.AST) -> bool:
+    if isinstance(n, ast.Constant):
+        return n.value is None or n.value is Ellipsis or isinstance(n.value, str)
+    if isinstance(n, ast.BinOp):
+        return isinstance(n.op, ast.BitOr)
+    return isinstance(n, (ast.Subscript, ast.Name, ast.Attribute, ast.Tuple, ast.List, ast.Load, ast.BitOr))
 
 
 def _quiet_maker(v: ast.expr) -> bool:
