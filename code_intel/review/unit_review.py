@@ -217,8 +217,9 @@ def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
             skipped.append({"path": path, "span": None, "side": None, "reason": why})
             continue
         shares += [(fd.new_path or fd.old_path or "", s) for s in _shares(fd, old(fd.old_path or ""), new(fd.new_path or ""))]
+    sides = (_Side(old), _Side(new))  # each file tokenized and parsed once, however many shares it holds
     for path, share in _join_renames(list(_join_moves(shares)), old, new):
-        why = _skip_reason(share, path, old, new)
+        why = _skip_reason(share, path, sides[0], sides[1])
         if why:
             lines = sorted(share.added) or sorted(share.removed)
             side = "head" if share.added else "base"
@@ -442,7 +443,32 @@ TRIVIAL = "comments, blank lines, docstrings or whitespace only"
 MOVED = "moved within the file, code unchanged"
 
 
-def _skip_reason(share: _Share, path: str, old: Reader, new: Reader) -> str | None:
+class _Side:
+    """One side of a change: its files, and each file's code tokens and syntax tree, each computed once per cut (one
+    change can make many shares in one large file)."""
+
+    def __init__(self, read: Reader) -> None:
+        self.read = read
+        self._tokens: dict[str, list[tuple[int, int, int, str]] | None] = {}
+        self._trees: dict[str, ast.Module | None] = {}
+
+    def tokens(self, path: str) -> list[tuple[int, int, int, str]] | None:
+        """The file's code tokens as (line, block depth, type, text); None when it does not tokenize."""
+        if path not in self._tokens:
+            self._tokens[path] = _code_tokens(self.read(path))
+        return self._tokens[path]
+
+    def tree(self, path: str) -> ast.Module | None:
+        """The file's syntax tree; None when it does not parse."""
+        if path not in self._trees:
+            try:
+                self._trees[path] = ast.parse("\n".join(self.read(path)))
+            except (SyntaxError, ValueError):
+                self._trees[path] = None
+        return self._trees[path]
+
+
+def _skip_reason(share: _Share, path: str, old: _Side, new: _Side) -> str | None:
     """Why the share makes no unit, or None when it is a change of code. Its owner's code is compared as Python tokens
     on both sides: comments, blank lines, the owner's docstring and whitespace inside a line drop out, while the order
     of statements, their indentation (block structure) and every string stay. A def moved to another file is never
@@ -451,16 +477,16 @@ def _skip_reason(share: _Share, path: str, old: Reader, new: Reader) -> str | No
     a change."""
     if share.old_path and share.old_path != path and share.removed and share.added:
         return None
-    old_lines, new_lines = old(share.old_path or path), new(path)
-    base = _tokens(old_lines, share.base, share.base_stubs, share.key[1] == "module")
-    head = _tokens(new_lines, share.head, share.head_stubs, share.key[1] == "module")
+    old_path = share.old_path or path
+    base = _tokens(old, old_path, share.base, share.base_stubs, share.key[1] == "module")
+    head = _tokens(new, path, share.head, share.head_stubs, share.key[1] == "module")
     if base is None or base != head:
         return None
     added = Counter(t.rstrip() for t in share.added.values() if _code(t))
     removed = Counter(t.rstrip() for t in share.removed.values() if _code(t))
     if not added and not removed:  # only comments and blank lines: nothing moved that runs
         return TRIVIAL
-    if not all(_placed_alike(old_lines, new_lines, s) for s in _scopes(share)):
+    if not all(_placed_alike(old.tree(old_path), new.tree(path), s) for s in _scopes(share)):
         return None
     return MOVED if added and added == removed else TRIVIAL
 
@@ -475,23 +501,21 @@ def _scopes(share: _Share) -> list[str]:
     return [parent, qual] if kind == "class" else [parent]
 
 
-def _placed_alike(old_lines: list[str], new_lines: list[str], scope: str) -> bool:
+def _placed_alike(old_tree: ast.Module | None, new_tree: ast.Module | None, scope: str) -> bool:
     """Whether every statement of *scope* has the same defs above it on both sides. Only defs and statements that both
-    sides have count: defs moved past each other are alike, a def or a statement moved across the other is not."""
-    base, head = _defined_before(old_lines, scope), _defined_before(new_lines, scope)
-    if base is None or head is None:
+    sides have count: defs moved past each other are alike, a def or a statement moved across the other is not. A side
+    that does not parse is not alike."""
+    if old_tree is None or new_tree is None:
         return False
+    base, head = _defined_before(old_tree, scope), _defined_before(new_tree, scope)
     names = base[1] & head[1]
     return all(base[0][s] & names == head[0][s] & names for s in base[0].keys() & head[0].keys())
 
 
-def _defined_before(lines: list[str], scope: str) -> tuple[dict[str, frozenset[str]], frozenset[str]] | None:
+def _defined_before(tree: ast.Module, scope: str) -> tuple[dict[str, frozenset[str]], frozenset[str]]:
     """For each statement of *scope* (its syntax tree, without positions, comments or whitespace), the names of the
-    scope's defs and classes above it; and all of their names. None when the file does not parse."""
-    try:
-        body = ast.parse("\n".join(lines)).body
-    except (SyntaxError, ValueError):
-        return None
+    scope's defs and classes above it; and all of their names."""
+    body = tree.body
     for name in filter(None, scope.split(".")):
         body = next((n.body for n in body if isinstance(n, ast.ClassDef) and n.name == name), [])
     seen: set[str] = set()
@@ -513,26 +537,35 @@ def _code(text: str) -> bool:
 _NOT_CODE = {tokenize.COMMENT, tokenize.NL, tokenize.ENCODING, tokenize.ENDMARKER}
 
 
-def _tokens(lines: list[str], owner: _Owner | None, stubs: list[tuple[int, int]], module: bool) -> list[tuple[int, int, str]] | None:
-    """The code tokens of one side of a share: those starting on its region's lines (:func:`_region`), without the
-    owner's docstring, each with its block depth relative to the region's first token. Depth, not INDENT and DEDENT
-    tokens: an indent's width is style and a dedent before a def belongs to the block it closes, while how deep a line
-    sits is the code's structure. None when the file does not tokenize."""
-    region = _region(lines, owner, stubs, module)
-    doc = owner.doc if owner is not None and owner.doc else (0, -1)
+def _code_tokens(lines: list[str]) -> list[tuple[int, int, int, str]] | None:
+    """A file's code tokens as (line, block depth, type, text), without comments, blank lines and INDENT and DEDENT
+    tokens: depth stands for them, since an indent's width is style and a dedent before a def belongs to the block it
+    closes, while how deep a line sits is the code's structure. None when the file does not tokenize."""
     try:
         found = list(tokenize.generate_tokens(iter([t + "\n" for t in lines]).__next__))
     except (tokenize.TokenError, SyntaxError):
         return None
-    out: list[tuple[int, int, str]] = []
-    depth, first = 0, None
+    out: list[tuple[int, int, int, str]] = []
+    depth = 0
     for t in found:
         depth += (t.type == tokenize.INDENT) - (t.type == tokenize.DEDENT)
-        if t.start[0] not in region or t.type in _NOT_CODE | {tokenize.INDENT, tokenize.DEDENT} or doc[0] <= t.start[0] <= doc[1]:
-            continue
-        first = depth if first is None else first
-        out.append((depth - first, t.type, "" if t.type == tokenize.NEWLINE else t.string))
+        if t.type not in _NOT_CODE | {tokenize.INDENT, tokenize.DEDENT}:
+            out.append((t.start[0], depth, t.type, "" if t.type == tokenize.NEWLINE else t.string))
     return out
+
+
+def _tokens(side: _Side, path: str, owner: _Owner | None, stubs: list[tuple[int, int]], module: bool) -> list[tuple[int, int, str]] | None:
+    """The code tokens of one side of a share: those starting on its region's lines (:func:`_region`), without the
+    owner's docstring, each with its block depth relative to the region's first token. None when the file does not
+    tokenize."""
+    found = side.tokens(path)
+    if found is None:
+        return None
+    region = _region(side.read(path), owner, stubs, module)
+    doc = owner.doc if owner is not None and owner.doc else (0, -1)
+    mine = [(depth, kind, text) for line, depth, kind, text in found if line in region and not doc[0] <= line <= doc[1]]
+    first = mine[0][0] if mine else 0
+    return [(depth - first, kind, text) for depth, kind, text in mine]
 
 
 def _region(lines: list[str], owner: _Owner | None, stubs: list[tuple[int, int]], module: bool) -> set[int]:
