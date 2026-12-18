@@ -81,11 +81,12 @@ def test_a_changed_python_file_that_does_not_parse_fails_instead_of_vanishing(sh
     repo.write("shop/cart.py", CART_HEAD.replace("def total(items):", "def total(items:"))
     code, data, _ = review(repo, f"{head}...{repo.commit('a typo')}")
     assert code == 2  # without this, the file's symbols would read as removed and the review would pass
-    assert data["problems"] == [
-        "1 changed source file(s) not in the head graph, so not reviewed: the Python parser drops a file with any "
-        "syntax error (a real error in the change, or syntax newer than its grammar, such as 3.13 type-parameter "
-        "defaults) (e.g. shop/cart.py)"
-    ]
+    [problem] = data["problems"]  # the true cause: CPython's own error (its wording varies by Python version)
+    assert problem.startswith(
+        "1 changed source file(s) not in the head graph, so not reviewed: the Python parser could not read it: "
+        "CPython rejects it too: SyntaxError: "
+    )
+    assert problem.endswith("(e.g. shop/cart.py)")
 
 
 def test_a_changed_migration_the_parser_skips_as_generated_is_a_note(git_repo):

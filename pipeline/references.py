@@ -33,6 +33,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.module_roots import foreign_roots, repo_tops
+from pipeline.parse_cache import cached_parse
 from pipeline.unused_imports import unread_imports
 from pipeline.unused_nested import unread_nested
 
@@ -63,7 +64,7 @@ def collect_name_reads(
     tops = repo_tops((n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE), repo_path)
     registered = _registered_names(graph)
     for node, source in _python_sources(graph, repo_path, changed_files):
-        tree = parser.parse(source)
+        tree = cached_parse(parser, source)
         reads, import_uses = _file_reads(tree, tops, registered)
         if node.metadata is None:
             node.metadata = {}
@@ -164,7 +165,7 @@ def _set_or_drop(meta: dict[str, Any], key: str, value: list[Any]) -> None:
 
 def read_names_in_source(source: bytes, parser: Parser | None = None) -> Iterator[tuple[str, int]]:
     """Yield ``(name, line)`` for every name read in a Python source file (see module docstring)."""
-    tree = (parser or Parser(PY_LANGUAGE)).parse(source)
+    tree = cached_parse(parser or Parser(PY_LANGUAGE), source)
     for name, line, kind in _reads(tree.root_node, store=False):
         if kind not in _NOT_NAME_READS:
             yield name, line

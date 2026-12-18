@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.review.snapshot import parsed_languages
 from pipeline.parser import GENERATED, UNPARSABLE, parse_tree, skip_reason
+from pipeline.py_recover import recover
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Index
@@ -76,18 +77,16 @@ def _file_unread(snap: Snapshot, path: str, plugin: LanguagePlugin) -> tuple[str
     if plugin.id != "python":
         return None  # only the Python parser drops single files today
     try:
-        reason = skip_reason(path, parse_tree((snap.root / path).read_bytes()))
+        source = (snap.root / path).read_bytes()
     except OSError:
         return None
+    reason = skip_reason(path, parse_tree(source))
+    if reason == UNPARSABLE:  # the true cause, in the file's own words: CPython's error, or the grammar's limit
+        return f"the Python parser could not read it: {recover(source).cause}", True
     return None if reason is None else _PYTHON_SKIPS[reason]
 
 
-_PYTHON_SKIPS = {  # the Python parser's skip_reason -> (why, fatal)
-    UNPARSABLE: (
-        "the Python parser drops a file with any syntax error (a real error in the change, or syntax newer "
-        "than its grammar, such as 3.13 type-parameter defaults)",
-        True,
-    ),
+_PYTHON_SKIPS = {  # the Python parser's skip_reason -> (why, fatal); UNPARSABLE is worded per file
     GENERATED: ("the Python parser skips generated code by path (alembic/versions/, *_pb2.py)", False),
 }
 

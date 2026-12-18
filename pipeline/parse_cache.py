@@ -64,13 +64,33 @@ def cached_parse(parser: Parser, source: bytes) -> Tree:
     """``parser.parse(source)``, reusing this session's tree for the same bytes and grammar."""
     session = _session
     if session is None:
-        return parser.parse(source)
+        return _parse(parser, source)
     key = (hashlib.blake2b(source, digest_size=16).digest(), parser.language)
     tree = session.trees.get(key)
     if tree is None:
-        tree = parser.parse(source)
+        tree = _parse(parser, source)
         session.trees[key] = tree
         session.misses += 1
     else:
         session.hits += 1
     return tree
+
+
+def _parse(parser: Parser, source: bytes) -> Tree:
+    """``parser.parse(source)``; Python that CPython parses but the grammar rejects is read through
+    :func:`pipeline.py_recover.recover`, so no stage loses a valid file."""
+    tree = parser.parse(source)
+    if tree.root_node.has_error and parser.language == _python():
+        from pipeline.py_recover import recover
+
+        fixed = recover(source).source
+        if fixed is not None:
+            tree = parser.parse(fixed)
+    return tree
+
+
+@functools.cache
+def _python() -> Language:
+    import tree_sitter_python
+
+    return Language(tree_sitter_python.language())
