@@ -357,3 +357,35 @@ def test_files_the_graph_rule_drops_keep_their_graph_and_the_kept_ones_follow_th
         assert step.incremental_path_taken
         assert not step.strict
         assert not step.db_diff
+
+
+ALIASES = {
+    "shop/__init__.py": "",
+    "shop/pkg/__init__.py": "from .impl import helper as assist  # noqa\n",
+    "shop/pkg/impl.py": "def other():\n    return 0\n",
+    "shop/pkg2/__init__.py": "from shop.pkg import assist as aid  # noqa\n",
+    "shop/uses_alias.py": "from shop.pkg import assist\n\n\ndef f():\n    return assist\n",
+    "shop/uses_chain.py": "from shop.pkg2 import aid\n\n\ndef f():\n    return aid\n",
+    **{f"shop/filler{i}.py": f"def g{i}():\n    return {i}\n" for i in range(8)},
+}
+
+
+def test_an_import_of_a_changed_name_under_an_alias_follows_the_change(tmp_path) -> None:
+    """``from .impl import helper as assist`` re-exports ``helper`` as ``assist``: when impl.py gains ``helper``, an
+    unchanged ``from shop.pkg import assist`` resolves to it instead of the package, though it never names ``helper``.
+    An alias of the alias (``assist as aid``) follows too. Each step must equal a full build."""
+
+    def seed(repo: Repo) -> None:
+        for path, text in ALIASES.items():
+            repo.write(path, text)
+
+    def impl(text: str):
+        return lambda repo: repo.write("shop/pkg/impl.py", text)
+
+    with_helper = ALIASES["shop/pkg/impl.py"] + "\n\ndef helper():\n    return 1\n"
+    steps = [("seed", seed), ("add", impl(with_helper)), ("drop", impl(ALIASES["shop/pkg/impl.py"])),
+             ("add_again", impl(with_helper))]
+    for step in run_replay(tmp_path, steps)[1:]:
+        assert step.incremental_path_taken
+        assert not step.strict, step.name
+        assert not step.db_diff, step.name
