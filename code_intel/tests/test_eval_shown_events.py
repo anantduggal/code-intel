@@ -1,0 +1,212 @@
+"""eval/review/shown_events.py: what a reviewer with tools put in front of itself, from its own saved tool events, as
+the stage tool's "shown" manifest. Synthetic draws; the file under review is shop/cart.py."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from eval.review import shown_events as se
+
+END = se.TO_END
+
+
+@pytest.mark.parametrize(
+    ("script", "output", "head"),
+    [
+        # only the pipe's last stage reaches the screen
+        ("nl -ba shop/cart.py | sed -n '30,80p'", "", [("shop/cart.py", 30, 80)]),
+        ("cat shop/cart.py | head -50", "", [("shop/cart.py", 1, 50)]),
+        ("nl -ba shop/cart.py | sed -n '100,$p'", "", [("shop/cart.py", 100, END)]),
+        ("tail -n +100 shop/cart.py | head -n 5", "", [("shop/cart.py", 100, 104)]),
+        ("sed -n '1,20p;300,320p' shop/cart.py", "", [("shop/cart.py", 1, 20), ("shop/cart.py", 300, 320)]),
+        ("head -n 40 shop/cart.py", "", [("shop/cart.py", 1, 40)]),
+        ("cat -n shop/a.py shop/b.py", "", [("shop/a.py", 1, END), ("shop/b.py", 1, END)]),
+        ("git blame -L 30,50 shop/cart.py", "", [("shop/cart.py", 30, 50)]),
+        # placed by the numbers in the output
+        ("grep -n total shop/cart.py", "41:    return total\n58:total = 1", [("shop/cart.py", 41, 41), ("shop/cart.py", 58, 58)]),
+        (
+            "grep -rn -A 1 total shop",
+            "shop/cart.py:41:  total\nshop/cart.py-42-  pass\n--\nshop/api.py:5:x",
+            [
+                ("shop/cart.py", 41, 41),
+                ("shop/cart.py", 42, 42),
+                ("shop/api.py", 5, 5),
+            ],
+        ),
+        ("nl -ba shop/cart.py | grep total", "    41\treturn total", [("shop/cart.py", 41, 41)]),
+        ("cat shop/cart.py | grep -n total", "41:return total", [("shop/cart.py", 41, 41)]),
+        ("sed -n '30,80p' shop/cart.py | nl | grep total", "     5\ttotal", [("shop/cart.py", 34, 34)]),  # nl counts from 30
+        (
+            "sed -n '1,3p' shop/a.py; grep -n total shop/cart.py",
+            "import x\n\nx = 1\n41:total",
+            [
+                ("shop/a.py", 1, 3),
+                ("shop/cart.py", 41, 41),
+            ],
+        ),
+        # where the command ran, and what it wrote elsewhere
+        ("cd shop && nl -ba cart.py | sed -n '35,45p' 2>/dev/null", "", [("shop/cart.py", 35, 45)]),
+        ("sed -n '1,5p' < shop/cart.py", "", [("shop/cart.py", 1, 5)]),
+        # shows no code
+        ("wc -l shop/cart.py", "120 shop/cart.py", []),
+        ("grep -l total -r shop", "shop/cart.py", []),
+        ("python -m pytest -q", "5 passed", []),
+        ("git log --oneline -3", "abc fix", []),
+        ("sed -n '1,80p' shop/cart.py > /tmp/x; wc -l /tmp/x", "80 /tmp/x", []),  # to a file, not the screen
+        ("head -n 5 shop/cart.py 2>/dev/null >> /tmp/x", "", []),
+    ],
+)
+def test_the_lines_a_command_put_on_the_screen(script, output, head):
+    shown = se.shown_by_command(script, output)
+    assert (shown.head, shown.unplaced) == (head, False)
+
+
+@pytest.mark.parametrize(
+    ("script", "output"),
+    [
+        ("tail -n 30 shop/cart.py", "x"),  # the last lines of a file of unknown length
+        ("sed -n '/def total/,/^def /p' shop/cart.py", "def total(): ..."),
+        ("rg total shop", "shop/cart.py:    return total"),  # no line numbers
+        ("git --no-pager show HEAD~1:shop/cart.py | sed -n '1,40p'", "def total(): ..."),
+        ("cat shop/a.py shop/b.py | grep -n x", "3:x"),  # numbers of a stream of two files
+        ("nl -ba shop/cart.py | awk 'NR>3'", "     4\tx"),
+        ("rg -l total shop | xargs sed -n '1,20p'", "def total(): ..."),  # files the record does not name
+        ("python3 - <<'EOF'\nprint(open('shop/cart.py').read())\nEOF", "def total(): ..."),
+    ],
+)
+def test_code_a_command_printed_with_nothing_to_place_it_is_unplaced(script, output):
+    shown = se.shown_by_command(script, output)
+    assert (shown.head, shown.unplaced) == ([], True)
+
+
+@pytest.mark.parametrize(
+    ("script", "cwd", "head"),
+    [
+        ("cd pkg && cd .. && cat x.py", "", [("x.py", 1, END)]),
+        ("cd pkg && rg -n foo", "", [("pkg/utils.py", 12, 12)]),  # grep's paths are the folder's too
+        ("sed -n '1,5p' utils.py", "pkg", [("pkg/utils.py", 1, 5)]),  # a cwd the event saved
+        ("cd ~ && cat /work/repo/pkg/utils.py", "", [("/work/repo/pkg/utils.py", 1, END)]),  # an absolute path
+        ("cd $X && cd /work/repo && cat pkg/u.py", "", [("/work/repo/pkg/u.py", 1, END)]),
+    ],
+)
+def test_reads_are_placed_from_the_folder_the_command_was_in(script, cwd, head):
+    shown = se.shown_by_command(script, "utils.py:12:foo", cwd)
+    assert (shown.head, shown.relative) == (head, False)
+
+
+@pytest.mark.parametrize(
+    "script",
+    ["cd $PKG && sed -n '30,80p' utils.py", "cd - && cat utils.py", "cd .. && cat x.py", "cd `dirname $F` && cat ../../x.py"],
+)
+def test_a_read_from_a_folder_the_record_does_not_say_is_placed_nowhere_and_makes_the_draw_partial(script):
+    shown = se.shown_by_command(script, "")
+    assert (shown.head, shown.relative) == ([], True)
+    m = se.manifest(codex(run(script)))
+    assert (m["shown"], m["partial"], m["reasons"]) == ([], True, {"relative_path": 1})
+
+
+def test_a_diffs_paths_are_the_repos_whatever_folder_it_ran_in():
+    out = "--- a/pkg/u.py\n+++ b/pkg/u.py\n@@ -1,3 +1,4 @@\n"
+    shown = se.shown_by_command("cd $X && git diff", out)
+    assert (shown.head, shown.base, shown.relative) == ([("pkg/u.py", 1, 4)], [("pkg/u.py", 1, 3)], False)
+
+
+def test_a_cwd_the_event_saved_places_its_reads():
+    m = se.manifest(codex(run("sed -n '1,5p' utils.py") | {"cwd": "/work/repo/pkg"}), root="/work/repo")
+    assert [(s["path"], s["start"], s["end"]) for s in m["shown"]] == [("pkg/utils.py", 1, 5)]
+
+
+def test_a_diff_a_command_printed_shows_both_sides_of_each_hunk():
+    out = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,9 +35,11 @@ def total(items):\n"
+    shown = se.shown_by_command("git diff origin/main...HEAD -- shop/cart.py", out)
+    assert (shown.head, shown.base, shown.from_output) == ([("shop/cart.py", 35, 45)], [("shop/cart.py", 33, 41)], True)
+
+
+def test_a_saved_command_is_its_shell_script_whether_saved_as_a_string_or_an_argv_list():
+    script = "nl -ba f.py | sed -n '1,9p'"
+    assert se.script_of(["bash", "-lc", script]) == se.script_of(f'bash -lc "{script}"') == script
+    assert se.script_of(["rg", "-n", "a|b", "src"]) == "rg -n 'a|b' src"
+
+
+REPLY = "## Results\n1. apply_discount [shop/cart.py:10-14] -- matched: apply discount\n"
+
+
+def codex(*events: dict) -> dict:
+    return {"tool_events": list(events)}
+
+
+def run(script: str, reply: str = "") -> dict:
+    return {"type": "command_execution", "command": ["bash", "-lc", script], "reply": reply}
+
+
+def test_a_codex_draws_manifest_has_every_span_with_what_showed_it():
+    draw = codex(
+        {"type": "mcp_tool_call", "tool": "search", "arguments": '{"query": "apply discount"}', "reply": REPLY},
+        {"type": "mcp_tool_call", "tool": "review_context", "arguments": {}, "reply": "- risky call (shop/api.py:5)"},
+        run("nl -ba shop/cart.py | sed -n '30,80p'"),
+    )
+    m = se.manifest(draw)
+    assert m["shown"] == [
+        {"path": "shop/api.py", "side": "head", "start": 5, "end": 5, "by": "review_context"},
+        {"path": "shop/cart.py", "side": "head", "start": 10, "end": 14, "by": "mcp_reply"},
+        {"path": "shop/cart.py", "side": "head", "start": 30, "end": 80, "by": "file_read"},
+    ]
+    assert (m["partial"], m["reasons"], m["calls"], m["commands"]) == (False, {}, 2, {"placed": 1})
+
+
+def test_a_reply_saved_cut_makes_the_record_partial_but_a_read_whose_range_the_command_says_does_not():
+    long = "x" * se.CUT
+    assert se.manifest(codex(run("sed -n '1,80p' shop/cart.py", long)))["partial"] is False
+    assert se.manifest(codex(run("grep -rn total shop", "shop/cart.py:41:t\n" + long)))["reasons"] == {"cut": 1}
+    cut_reply = {"type": "mcp_tool_call", "tool": "search", "arguments": {}, "reply": REPLY + long}
+    assert se.manifest(codex(cut_reply))["reasons"] == {"cut": 1}
+
+
+def test_a_record_that_cannot_rule_a_line_out_says_why():
+    assert se.manifest({})["reasons"] == {"no_events": 1}
+    claude = {"mcp_items": [{"tool": "search", "arguments": {}, "error": None, "reply": REPLY}]}
+    m = se.manifest(claude)
+    assert (m["partial"], m["reasons"], [s["by"] for s in m["shown"]]) == (True, {"reads_not_saved": 1}, ["mcp_reply"])
+    assert se.manifest(codex(run("tail -n 30 shop/cart.py", "x")))["reasons"] == {"unplaced": 1}
+
+
+def test_review_context_injected_in_the_prompt_counts_unless_the_draw_says_it_was_not():
+    injected = "## Flags\n- total may be None (shop/cart.py:40-42)\n"
+    m = se.manifest(codex(), injected)
+    assert m["shown"] == [{"path": "shop/cart.py", "side": "head", "start": 40, "end": 42, "by": "review_context"}]
+    assert se.manifest(codex() | {"review_context_in_prompt": False}, injected)["shown"] == []
+
+
+def test_a_failed_call_shows_nothing():
+    failed = {"mcp_items": [{"tool": "search", "arguments": {}, "error": "boom", "reply": REPLY}]}
+    assert se.manifest(failed)["shown"] == []
+
+
+def test_paths_are_made_relative_to_the_repo():
+    draw = codex(run("cd /work/repo/shop && cat cart.py"), run("sed -n 1,5p ./shop/api.py"))
+    m = se.manifest(draw, root="/work/repo")
+    assert [(s["path"], s["start"], s["end"]) for s in m["shown"]] == [("shop/api.py", 1, 5), ("shop/cart.py", 1, END)]
+
+
+def test_the_command_line_writes_one_manifest_per_draw_and_prints_counts_only(tmp_path: Path, capsys):
+    draw = tmp_path / "d1.json"
+    draw.write_text(json.dumps(codex(run("head -n 40 shop/cart.py"), run("tail -n 3 shop/cart.py", "x"))))
+    (tmp_path / "rc.txt").write_text("- (shop/api.py:5)")
+    one = tmp_path / "m1.json"
+    assert se.main([str(draw), "--injected", str(tmp_path / "rc.txt"), "--out", str(one)]) == 0
+    assert [s["by"] for s in json.loads(one.read_text())["shown"]] == ["review_context", "file_read"]
+    batch = tmp_path / "batch.jsonl"
+    batch.write_text(json.dumps({"draw": str(draw), "out": str(tmp_path / "out" / "m2.json")}) + "\n")
+    capsys.readouterr()
+    assert se.main(["--batch", str(batch)]) == 0
+    counts = json.loads(capsys.readouterr().out)
+    assert counts == {
+        "draws": 1,
+        "partial": 1,
+        "partial_by_reason": {"unplaced": 1},
+        "spans_by": {"file_read": 1},
+        "commands": {"placed": 1, "unplaced": 1},
+    }

@@ -77,6 +77,21 @@ counted, not listed.
 python -m eval.review.mcp_places manifest.jsonl out/ --gold gold.json   # out/places.jsonl, STRATA.json, CALLS.json
 ```
 
+## What a reviewer with tools showed itself (`shown_events.py`)
+
+The stage tool (`miss_stage.py`) asks whether the model was shown a missed bug's lines. A reviewer that calls tools saw
+more than the diff: code-intel's MCP replies and the files it read itself. This reads one draw's saved tool events and
+writes the manifest `miss_stage --manifest` takes: `shown` spans, each with what showed it (`mcp_reply`,
+`review_context`, `file_read`), and `partial` when the record cannot rule a line out (a reply saved cut, code printed
+with no line numbers, a read from a folder the record does not say, file reads not saved). A read's range follows the
+whole pipe: `nl -ba f | sed -n '30,80p'` shows lines 30-80, not the file; a `cd` to a named folder is followed. Only
+spans are written, never code.
+
+```bash
+python -m eval.review.shown_events draw.json --injected review_context.txt --root /work/repo --out manifest.json
+python -m eval.review.shown_events --batch draws.jsonl   # one {"draw", "out"} per line; counts only on stdout
+```
+
 ## Where a missed bug sat (`reach_shown.py`)
 
 When a reviewer misses a known bug, the first question is whether code-intel ever showed the model its lines. This
