@@ -453,8 +453,8 @@ def _record_rendered(seen: _Seen, old: Callable[..., Any]) -> Callable[..., Any]
 
 
 def _record_own(seen: _Seen, old: Callable[..., Any]) -> Callable[..., Any]:
-    def own_items(report: Any, units: list[Any]) -> Any:
-        got = old(report, units)
+    def own_items(report: Any, units: list[Any], *args: Any, **kwargs: Any) -> Any:  # a pin may pass more, e.g. prompts
+        got = old(report, units, *args, **kwargs)
         with seen.lock:
             seen.own |= {str(u.id): list(mine) for u, mine in zip(units, got, strict=False)}
         return got
@@ -632,10 +632,22 @@ def _item_order(item: dict[str, Any]) -> tuple[int, int]:
     return "ECF".find(n[:1]) % 4, int(n[1:]) if n[1:].isdigit() else 0
 
 
+_ITEM_AT = re.compile(r"^(?:### )?([ECF]\d+) \[|^Fragment \d+ of \d+ of ([ECF]\d+)\.", re.M)
+
+
+def shown_numbers(prompts: Iterable[str]) -> set[str]:
+    """The item numbers a prompt shows as an item: a row or citation ``E7 [..``, a flag heading ``### C3 [..``, or a
+    fragment heading. The rule's example lines (``E7 SAFE: ...``) are not items."""
+    return {a or b for prompt in prompts for a, b in _ITEM_AT.findall(prompt)}
+
+
 def numbered_record(got: Capture) -> list[dict[str, Any]]:
-    """PRIVATE: every numbered item the rerun built, verbatim as code-intel numbered it (facts E.., flags C.., stored
-    findings F..), in item order; [] when it numbered none (every item is numbered only when all must be answered)."""
-    return sorted([*(got.facts or {}).values(), *got.items.values()], key=_item_order)
+    """PRIVATE: every numbered item a SENT prompt shows, verbatim as code-intel numbered it (facts E.., flags C..,
+    stored findings F..), in item order; [] when none went out. A prompt fitted to the model's window is built more
+    than once; the numbers of a build that was never sent are left out."""
+    sent = shown_numbers(got.calls)
+    every = [*(got.facts or {}).values(), *got.items.values()]
+    return sorted([i for i in every if str(i.get("n")) in sent], key=_item_order)
 
 
 def whole_prompts(got: Capture) -> list[str]:
