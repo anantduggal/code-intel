@@ -50,7 +50,13 @@ from pipeline.fingerprint import (
 )
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
-from pipeline.name_cascade import Definition, changed_definition_names, files_mentioning, graph_definitions
+from pipeline.name_cascade import (
+    Definition,
+    GraphBindings,
+    changed_definition_names,
+    files_mentioning,
+    graph_definitions,
+)
 from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
@@ -538,7 +544,7 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
     cascade = cascade_files(graph, removed)
-    cascade |= _name_cascade(changes, old_defs, tracked, tracked_py - cascade, repo_path, log)
+    cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, log)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
@@ -598,6 +604,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
 
 
 def _name_cascade(
+    graph: KnowledgeGraph,
     changes: _Changes,
     old_defs: dict[str, set[Definition]],
     old_files: set[str],
@@ -608,14 +615,16 @@ def _name_cascade(
     """Unchanged files that mention a name whose definitions changed.
 
     An import that now resolves, or a fuzzy call that is now ambiguous: the edge-keyed cascade cannot see these,
-    because they had no edge into the changed files.
+    because they had no edge into the changed files. The graph (its changed files' nodes already removed) says which
+    imports can reach a changed module and which names each file binds itself (:class:`GraphBindings`).
     """
     added_or_gone = set(changes.be.added) | {p for pair in changes.be.renamed for p in pair} | changes.be_gone
     present = changes.be_paths - changes.be_gone
     changed_names = changed_definition_names(old_defs, repo_path, present, added_or_gone, old_files)
     if not changed_names:
         return set()
-    named = files_mentioning(repo_path, changed_names, candidates - changes.be_paths)
+    bindings = GraphBindings.of(graph, changed_names, changes.be_paths)
+    named = files_mentioning(repo_path, changed_names, candidates - changes.be_paths, bindings)
     if named:
         log(f"Name cascade: {len(named)} files mention {len(changed_names)} changed names")
     return named

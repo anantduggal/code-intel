@@ -9,6 +9,7 @@ from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.name_cascade import (
     ChangedNames,
+    GraphBindings,
     changed_definition_names,
     changed_directory_names,
     files_mentioning,
@@ -290,3 +291,69 @@ def test_a_directory_that_gains_its_first_file_or_loses_its_last_counts_as_a_cha
         assert step.incremental_path_taken
         assert not step.strict, step.name
         assert not step.db_diff, step.name
+
+
+HELPERS = "def fmt(x):\n    return str(x)\n"
+BINDINGS = {
+    "shop/__init__.py": "",
+    "shop/helpers.py": HELPERS,
+    "shop/other.py": "def render_total(x):\n    return -x\n",
+    # imports that reach the changed module: directly, relatively, through a module re-exporting it by a star import
+    "shop/reexp/__init__.py": "from .inner import *  # noqa\n",
+    "shop/reexp/inner.py": "from shop.helpers import fmt, render_total  # noqa\n",
+    "shop/via_chain.py": "from shop.reexp import render_total\n\n\ndef f():\n    return render_total(1)\n",
+    "shop/rel.py": "from .helpers import render_total\n",
+    # names bound some way a definition elsewhere cannot change: an unrelated module, outside the repo, its own def
+    "shop/from_other.py": "from shop.other import render_total\n\n\ndef f():\n    return render_total(2)\n",
+    "shop/external.py": "from extlib import render_total\n\n\ndef f():\n    return render_total(3)\n",
+    "shop/own_def.py": "def render_total(x):\n    return x\n\n\ndef f():\n    return render_total(4)\n",
+    # bare calls the call tracer may match by name: unbound, or bound by an assignment (not a def or an import)
+    "shop/bare.py": "def f():\n    return render_total(5)\n",
+    "shop/assigned.py": "render_total = print\n\n\ndef f():\n    return render_total(6)\n",
+}
+
+
+def test_graph_bindings_count_an_import_only_through_a_changed_module(tmp_path) -> None:
+    """An import of a changed name counts when its module is the changed one or re-exports from it, the chain followed
+    to its end; one from an unrelated module or from outside the repository does not. A bare call counts only where
+    the file binds the name neither by a top-level definition nor by a module-scope import."""
+    graph = build_python_graph(tmp_path, BINDINGS)
+    names = ChangedNames(frozenset({"render_total"}))
+    bindings = GraphBindings.of(graph, names, {"shop/helpers.py"})
+    assert bindings.importers == {"shop/reexp/inner.py", "shop/via_chain.py", "shop/rel.py"}
+    assert bindings.bound["shop/own_def.py"] == {"render_total"}
+    candidates = sorted(set(BINDINGS) - {"shop/helpers.py"})
+    hits = files_mentioning(tmp_path, names, candidates, bindings=bindings)
+    assert hits == {"shop/reexp/inner.py", "shop/via_chain.py", "shop/rel.py", "shop/bare.py", "shop/assigned.py"}
+    assert hits < files_mentioning(tmp_path, names, candidates)  # the text rule keeps every one of them
+
+
+AMBIGUOUS = {
+    **BINDINGS,
+    # make_receipt has one definition until helpers.py adds a second: a bare call of it elsewhere turns from resolved
+    # to ambiguous and back, while own_unique.py keeps calling its own copy
+    "shop/own_unique.py": "def make_receipt(x):\n    return [x]\n\n\ndef f():\n    return make_receipt(7)\n",
+    "shop/bare_unique.py": "def f():\n    return make_receipt(8)\n",
+    "shop/assigned_unique.py": "make_receipt = print\n\n\ndef f():\n    return make_receipt(9)\n",
+}
+
+
+def test_files_the_graph_rule_drops_keep_their_graph_and_the_kept_ones_follow_the_change(tmp_path) -> None:
+    """A refresh skips the importers of an unrelated module, a file's own definition, an outside import; it still
+    re-resolves a bare call whose name-only match turns ambiguous (or back), and an import through a re-export chain.
+    Each step must equal a full build."""
+
+    def seed(repo: Repo) -> None:
+        for path, text in AMBIGUOUS.items():
+            repo.write(path, text)
+
+    def helpers(text: str):
+        return lambda repo: repo.write("shop/helpers.py", text)
+
+    total = HELPERS + "\n\ndef render_total(x):\n    return x\n"
+    both = total + "\n\ndef make_receipt(x):\n    return x\n"
+    steps = [("seed", seed), ("add_both", helpers(both)), ("drop_receipt", helpers(total))]
+    for step in run_replay(tmp_path, steps)[1:]:
+        assert step.incremental_path_taken
+        assert not step.strict
+        assert not step.db_diff
