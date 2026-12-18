@@ -100,6 +100,17 @@ def _prompt_module() -> Any | None:
     return unit_prompts
 
 
+def _contracts_not_shown(report: Report, log: Callable[[str], None], packages: Any) -> None:
+    """With package contracts asked for, a prompt module whose ``unit_prompt`` does not take them: logged and added to
+    ``stats["unit_parts_not_shown"]``, so an older prompt module is seen, not run as the arm without contracts."""
+    mod = _prompt_module()
+    if packages is None or mod is None or not callable(getattr(mod, "unit_prompt", None)):
+        return
+    if "contracts" not in inspect.signature(mod.unit_prompt).parameters:
+        log("the unit prompt takes no contracts: the units' package contracts are not shown")
+        report.stats["unit_parts_not_shown"] = [*report.stats.get("unit_parts_not_shown", []), "contracts"]
+
+
 def prompts() -> tuple[str, str]:
     """The unit and verify templates of this module's fallback (the prompt module renders its own)."""
     return UNIT_PROMPT, VERIFY_PROMPT
@@ -245,6 +256,7 @@ def run(
     read as "no issues"."""
     started = time.perf_counter()
     units, skipped = build_units(report, graph=graph, repo=repo, packages=packages)
+    _contracts_not_shown(report, log, packages)
     if len(units) > max_units:  # the largest changes first; the rest recorded as cut
         order = sorted(units, key=lambda u: -len(str(u.fields().get("diff", "")).splitlines()))
         kept = {id(u) for u in order[:max_units]}

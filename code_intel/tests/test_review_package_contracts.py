@@ -136,3 +136,22 @@ def test_without_site_packages_the_contracts_are_left_out_and_the_stats_say_why(
     assert "no .venv, venv or env" in why_none() and why_none([tmp_path / "gone"]) == "no --site-packages directory exists"
     assert _packages(report, shop.path, (_install(tmp_path / "site"),), lambda _m: None) is not None
     assert report.stats["package_contracts"] == {"site_packages": 1}
+
+
+def test_a_prompt_module_without_the_contracts_slot_is_recorded_not_run_as_the_arm_without(shop, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from code_intel.review import unit_pass
+
+    report = review(shop.path, "HEAD~1..HEAD", graphs=False)
+    old = SimpleNamespace(unit_prompt=lambda unit, diff, body, description, callers, callees, tests, linked: "")
+    monkeypatch.setattr(unit_pass, "_prompt_module", lambda: old)
+    unit_pass._contracts_not_shown(report, lambda _m: None, None)  # not asked for: nothing to record
+    assert "unit_parts_not_shown" not in report.stats
+    unit_pass._contracts_not_shown(report, lambda _m: None, Packages([tmp_path]))
+    assert report.stats["unit_parts_not_shown"] == ["contracts"]
+    new = SimpleNamespace(unit_prompt=lambda unit, diff, body, description, callers, callees, tests, linked, contracts=None: "")
+    monkeypatch.setattr(unit_pass, "_prompt_module", lambda: new)
+    report.stats.pop("unit_parts_not_shown")
+    unit_pass._contracts_not_shown(report, lambda _m: None, Packages([tmp_path]))
+    assert "unit_parts_not_shown" not in report.stats
