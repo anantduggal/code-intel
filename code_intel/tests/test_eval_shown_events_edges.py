@@ -128,3 +128,46 @@ def test_a_count_of_grep_rows_shows_no_code(script, output):
 
 def test_bare_strings_of_non_tool_events_are_not_missing_tool_events():
     assert se.manifest({"tool_events": ["agent_message", "reasoning"]})["partial"] is False
+
+
+# -- second pass: the reworked writer ----------------------------------------------------------------------------------
+
+GAP = pytest.mark.xfail(strict=True)
+
+
+@GAP
+@pytest.mark.parametrize(
+    ("script", "output", "head"),
+    [
+        ("if [ -f shop/cart.py ]; then cat shop/cart.py; fi", "x", [("shop/cart.py", 1, END)]),
+        ("time cat shop/cart.py", "x", [("shop/cart.py", 1, END)]),
+        ("timeout 5 cat shop/cart.py", "x", [("shop/cart.py", 1, END)]),
+        ("! grep -n total shop/cart.py", "41:total\n", [("shop/cart.py", 41, 41)]),
+        ("{ cd shop; cat cart.py; }", "x", [("shop/cart.py", 1, END)]),  # a group runs in this shell: its cd stays
+    ],
+)
+def test_a_stage_led_by_a_shell_keyword_is_the_command_after_it(script, output, head):
+    assert se.shown_by_command(script, output).head == head
+
+
+@GAP
+@pytest.mark.parametrize("script", ["for f in shop/a.py shop/b.py; do sed -n 1,40p $f; done", "F=shop/cart.py; cat $F"])
+def test_a_file_named_by_a_variable_is_not_a_file_named_dollar(script):
+    shown = se.shown_by_command(script, "x")
+    assert all("$" not in path for path, _, _ in shown.head) and (shown.unplaced or shown.relative)
+
+
+@GAP
+def test_the_cut_a_caller_gives_is_the_cut_the_diff_reader_uses():
+    body = "".join(f" line{i:04d} padding padding padding\n" for i in range(100))
+    diff = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -1,400 +1,400 @@\n" + body  # whole: 3458 chars, under the cut given
+    shown = se.shown_by_command("git diff | head -103", diff, cut=10**6)
+    assert (shown.head, shown.base) == ([("shop/cart.py", 1, 100)], [("shop/cart.py", 1, 100)])
+
+
+@GAP
+def test_a_hunk_past_the_output_cap_is_capped_like_a_read():
+    # the same 1000 lines through cat are credited 1-128 and long_output; through a new file's hunk, all 1000
+    new = "--- /dev/null\n+++ b/shop/new.py\n@@ -0,0 +1,1000 @@\n" + "".join(f"+x{i}\n" for i in range(400))
+    shown = se.shown_by_command("git diff", new[:2000])
+    assert ("shop/new.py", 1, 1000) not in shown.head and shown.long_output
