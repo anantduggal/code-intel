@@ -171,6 +171,25 @@ def test_the_counts_keep_a_partial_records_unshown_bug_out_of_context_and_still_
     assert ms.counts(ms.stages(golds, report(), manifest=man | {"partial": False}))["not_raised_partial"] == 0
 
 
+def test_a_record_partial_for_one_file_keeps_only_that_files_unshown_bug_out_of_context():
+    golds = [GOLD, {"id": "g5", "path": "shop/far.py", "line": 3}]
+    man = {"shown": [{"path": "shop/api.py", "start": 1, "end": 9, "by": "file_read"}], "partial": False, "partial_paths": ["shop/cart.py"]}
+    rows = {r["id"]: r for r in ms.stages(golds, report(), manifest=man)}
+    assert (rows["g1"]["stage"], rows["g1"]["shown_partial"], rows["g1"]["partial_scope"]) == ("NOT-RAISED", True, "path")
+    assert rows["g5"]["stage"] == "CONTEXT" and "shown_partial" not in rows["g5"]  # its file's record is whole
+    c = ms.counts(rows.values())
+    assert (c["stages"]["NOT-RAISED"], c["stages"]["CONTEXT"], c["not_raised_partial"], c["not_raised_partial_path"]) == (1, 1, 1, 1)
+
+
+def test_a_file_partial_record_that_shows_the_bug_keeps_it_shown_and_a_draw_partial_one_wins():
+    shown = {"shown": [{"path": "shop/cart.py", "start": 41, "end": 41, "by": "file_read"}], "partial_paths": ["shop/cart.py"]}
+    assert one(report(), manifest=shown)["stage"] == "SHOWN-IGNORED"
+    both = {"shown": [], "partial": True, "partial_paths": ["shop/cart.py"]}
+    row = one(report(), manifest=both)
+    assert (row["stage"], row["partial_scope"]) == ("NOT-RAISED", "draw")
+    assert ms.counts([row])["not_raised_partial_path"] == 0
+
+
 def test_the_counts_per_stage_and_reason():
     golds = [GOLD, {"id": "g2", "path": "x.py"}, {"id": "g5", "path": "shop/far.py", "line": 3}]
     rep = report(issues=[{"path": "shop/cart.py", "line": 41, "what": "x"}], facts=[{"path": "shop/cart.py", "line": 1}])

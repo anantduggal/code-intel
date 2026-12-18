@@ -39,8 +39,10 @@ Inputs, one change at a time (or ``--batch``, one change per line)::
 - ``--draft``: each draft's own JSON (the review's answer is its drafts merged); their claims count as raised.
 - ``--manifest``: what code-intel showed, from ``python -m eval.review.reach_shown manifest`` (diff hunks, facts,
   reach blocks), or what a reviewer with tools put in front of itself, from ``python -m eval.review.shown_events``:
-  ``shown`` (``[{path, side, start, end, by}]``, ``by`` naming what showed it) and ``partial`` (a saved reply was cut,
-  so a bug shown nowhere in the record may still have been shown: NOT-RAISED, never CONTEXT); ``--diff``: the diff
+  ``shown`` (``[{path, side, start, end, by}]``, ``by`` naming what showed it), ``partial`` (a saved reply was cut,
+  so a bug shown nowhere in the record may still have been shown: NOT-RAISED, never CONTEXT) and ``partial_paths``
+  (files the record may have shown more of than it places, as a cut read of that file: the same, for a bug in one of
+  them; a bug elsewhere can still be proved unshown); ``--diff``: the diff
   the model read (both sides of every hunk count as shown). Without either, and with nothing shown in the report,
   ``shown`` is unknown and the CONTEXT stage is skipped (never guessed).
 - ``--votes``: JSON lines, one judge vote each: the gold's ``id`` (``gold``), the comment's ``rank`` (or its ``path``
@@ -59,7 +61,7 @@ import re
 import statistics
 import sys
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -274,11 +276,13 @@ def stage_of(
     window: int = WINDOW,
     top: int = TOP,
     partial: bool = False,
+    partial_paths: Collection[str] = (),
 ) -> dict[str, Any]:
     """One gold item's row: its stage, the reason when RAISED-LOST, and every stage's facts. *spans* None: what the
     model was shown is unknown, so the CONTEXT stage is skipped. *partial*: the record of what was shown was cut, so
     a bug it does not show was not proved unshown: NOT-RAISED with ``shown_partial``, not CONTEXT (a bug it shows
-    stays shown)."""
+    stays shown). *partial_paths*: the files of which the record may hold less than was shown; the same holds for a
+    bug in one of them (``partial_scope`` says which applied: ``draw`` or ``path``)."""
     gold = gold_of(item)
     if gold is None:
         return {"id": str(item.get("id", "")), "kind": item.get("kind"), "stage": "GOLD", "reason": "cannot be placed (no file or line)"}
@@ -301,7 +305,8 @@ def stage_of(
     if any(c["same"] for c in top_in):
         return row | {"stage": "CAUGHT"}
     if shown is not None and not shown and not raised and not in_window:
-        return row | ({"stage": "NOT-RAISED", "shown_partial": True} if partial else {"stage": "CONTEXT"})
+        scope = "draw" if partial else "path" if gold["path"] in partial_paths else None
+        return row | ({"stage": "NOT-RAISED", "shown_partial": True, "partial_scope": scope} if scope else {"stage": "CONTEXT"})
     if not raised and not in_window and not judged_same:
         return row | {"stage": "NOT-RAISED" if shown is None else "SHOWN-IGNORED"}
     if top_in:
@@ -318,7 +323,8 @@ def stage_of(
 def counts(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """How many gold items each stage (and each RAISED-LOST reason) holds, and the misses among them.
     ``not_raised_partial``: the NOT-RAISED rows that a whole record would have put in CONTEXT or SHOWN-IGNORED (the
-    manifest was ``partial``), so a reader sees why CONTEXT is rare for reviewers with tools."""
+    manifest was ``partial``, or the bug's file in its ``partial_paths``), so a reader sees why CONTEXT is rare for
+    reviewers with tools; ``not_raised_partial_path`` the part of them that only their file's record put there."""
     rows = list(rows)
     by_stage = Counter(r["stage"] for r in rows)
     by_reason = Counter(r["reason"] for r in rows if r["stage"] == "RAISED-LOST")
@@ -336,6 +342,7 @@ def counts(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "raised_lost": dict(sorted(by_reason.items())),
         "missed": sum(by_stage.get(s, 0) for s in MISSES),
         "not_raised_partial": sum(1 for r in rows if r.get("shown_partial")),  # NOT-RAISED only because the record was cut
+        "not_raised_partial_path": sum(1 for r in rows if r.get("partial_scope") == "path"),
         "missed_by_kind": dict(by_kind.most_common()),
         "size_median": sizes,
     }
@@ -381,8 +388,13 @@ def stages(
     spans = shown_spans(report, manifest, diff)
     known = bool(spans) or manifest is not None or diff is not None
     partial = bool((manifest or {}).get("partial"))
+    partial_paths = frozenset(str(p) for p in (manifest or {}).get("partial_paths") or [])
     votes = list(votes)
-    return [stage_of(g, finals, claims, spans if known else None, votes, window=window, top=top, partial=partial) | size for g in golds]
+    return [
+        stage_of(g, finals, claims, spans if known else None, votes, window=window, top=top, partial=partial, partial_paths=partial_paths)
+        | size
+        for g in golds
+    ]
 
 
 # --- command line -----------------------------------------------------------------------------------------------------
