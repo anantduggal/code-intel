@@ -1175,7 +1175,6 @@ def test_the_same_edit_done_safely_does_not_yield_that_fact(case: Case) -> None:
     assert [f for f in facts if f.kind == case.kind] == []
 
 
-@pytest.mark.xfail(strict=True, reason="the consistent-rename cut waits for a TEST-2 rerun (condition_changed hit 1 gold)")
 @pytest.mark.parametrize("case", PENDING_TWINS, ids=lambda c: c.name)
 def test_a_renamed_helper_alone_does_not_change_a_condition(case: Case) -> None:
     facts = body_facts(PATH, case.base, case.head)
