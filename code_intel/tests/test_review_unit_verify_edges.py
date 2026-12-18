@@ -229,7 +229,7 @@ def test_one_verify_call_per_finding_in_order_each_asked_about_its_own_place(sho
     repo, report, units = shop
     issues = [_issue(18), _issue(9), _issue(9, "LEFT"), _issue(15)]
     complete, asked = _answers(*[_said("no", "if x:")] * len(issues))
-    _, records = unit_pass.verify(repo.path, report, issues, units, complete, "c")
+    _, records = unit_pass.verify(repo.path, report, issues, units, complete, "c", workers=1)  # asked in call order
     assert len(asked) == len(issues) == len(records)
     assert [(r["line"], r["unit"].split(":")[1]) for r in records] == [(18, "Order.double"), (9, "g"), (9, "old_api"), (15, "Order")]
     assert all(f"shop/m.py:{i.line}: something goes wrong at line {i.line}" in p for i, p in zip(issues, asked))

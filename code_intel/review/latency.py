@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from typing import TypeVar
 
 _First = TypeVar("_First")
 _Second = TypeVar("_Second")
+_Result = TypeVar("_Result")
 
 
 def together(first: Callable[[], _First], second: Callable[[], _Second]) -> tuple[_First, _Second]:
@@ -15,3 +16,22 @@ def together(first: Callable[[], _First], second: Callable[[], _Second]) -> tupl
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(second)
         return first(), pending.result()
+
+
+def in_order(calls: Sequence[Callable[[], _Result]], workers: int) -> list[_Result]:
+    """Run *calls* on up to *workers* threads and return their results in the calls' order. A call that raises stops
+    the rest: no call starts after it, the running ones finish, and the error of the first call that failed, in the
+    calls' order, is raised, as a loop over them would raise it. The pool starts calls in order, so a call before a
+    failed one has always started. One worker runs them one after another on this thread."""
+    if workers <= 1 or len(calls) <= 1:
+        return [call() for call in calls]
+    with ThreadPoolExecutor(max_workers=min(workers, len(calls))) as pool:
+        futures = [pool.submit(call) for call in calls]
+        done, _ = wait(futures, return_when=FIRST_EXCEPTION)
+        if any(f.exception() is not None for f in done):
+            for f in futures:
+                f.cancel()  # only the calls not yet started; the pool's exit waits for the running ones
+    for f in futures:
+        if not f.cancelled() and (error := f.exception()) is not None:
+            raise error
+    return [f.result() for f in futures]

@@ -97,7 +97,7 @@ def test_each_unit_is_asked_alone_with_its_own_fields_and_a_place_any_draw_raise
             return json.dumps({"verdict": "no bug", "issues": []})
         return json.dumps({"verdict": "bug", "issues": [NONE_TOTAL]})
 
-    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), complete, "m", repo=shop.path, draws=2)
+    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), complete, "m", repo=shop.path, draws=2, workers=1)  # prompts in call order
     assert len(prompts) == 4 and ran.calls == 4  # one call per unit and draw
     assert "+ changed in total" in prompts[0] and "return total(items) + 1" in prompts[0]  # code-intel's callers, in it
     assert "count (shop/cart.py" not in prompts[0] and "total (shop/cart.py" not in prompts[2]  # each unit alone
@@ -116,6 +116,7 @@ def test_without_the_graph_a_unit_is_its_diff_and_body_alone(shop, units):
         "m",
         repo=shop.path,
         graph=False,
+        workers=1,  # prompts[0] is the first unit's
     )
     assert units == [False] and all("return total(items) + 1" not in p for p in prompts) and "+ changed in total" in prompts[0]
 
@@ -474,7 +475,9 @@ def test_a_unit_reply_with_no_answer_is_asked_once_more_and_twice_stops_the_revi
 
     cut = '{"verdict": "bug", "issues": [{"path": "shop/cart.py", "line": 3, "what": "total() returns None"}, {"pa'
     replies = [cut, json.dumps({"verdict": "bug", "issues": [NONE_TOTAL]}), json.dumps({"verdict": "no bug", "issues": []})]
-    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: replies.pop(0), "m", repo=shop.path)
+    ran = unit_pass.run(
+        review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: replies.pop(0), "m", repo=shop.path, workers=1
+    )  # replies in call order
     assert (ran.calls, ran.retries) == (3, 1) and [c["line"] for c in ran.issues] == [3]  # the second reply is read
     with pytest.raises(RuntimeError, match="no readable answer for the unit total, asked twice"):
         unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: "I could not finish.", "m", repo=shop.path)
