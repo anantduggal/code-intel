@@ -3,6 +3,56 @@
 ## Unreleased
 
 ### Added
+- **`code-intel review`: a change reviewed with the code graph.** It builds the graphs of both sides of a diff in
+  memory (cached by git tree) and compares them, so every finding is a fact about the code with `path:line`
+  evidence, including the call sites in files the change never touched. Its graph rules catch a call that no longer
+  binds, a removed or renamed name still in use, a changed contract where a caller uses the result, a public API
+  break, a data-model field still used elsewhere, and lines that undo a recent fix, among others. `--no-model` runs
+  them alone and offline, `--fail-on` makes them a CI gate, and `code-intel pr` and `code-intel prepush` show the
+  same findings. The checks also hold the description to the diff: they flag a "no behaviour change" that breaks
+  callers, a change the description never names, and a rename or a test it claims that the diff lacks. `--rules`
+  notes the repository's written review rules that the change does not meet (tests, a changelog entry,
+  `versionchanged`). `code-intel setup --review` installs review skills and read-only reviewer agents. See the Code
+  review page, `docs/review.md`, and decisions 0030 to 0032.
+- **By default, a model reviews the change over code-intel's facts, and code-intel checks what it says.** The model
+  gets the diff and, for each changed symbol, its callers, callees and tests, each with an id it cites. A claim the
+  graph contradicts moves to NOTES. A model of the other family (`--checker`) then checks each remaining issue. It
+  can mark one disputed (quoting code), lower its severity or move it to BUGS ALREADY THERE, but never removes it.
+  Severity comes from the evidence, not the model:
+  - blocker: code-intel proved it (a call that no longer binds, or a test that passes at the base and fails at the
+    head);
+  - major: the issue cites a code-intel fact;
+  - minor: anything else.
+
+  `--backend` runs the model through the Anthropic API, the `claude` CLI (restricted mode, or as an agent with
+  read-only tools) or the `codex` CLI (read-only sandbox). With no model available, the review stops with exit 2;
+  it never falls back quietly to the checks alone. A changed file the graphs lack never stops a review. That is a
+  file with a syntax error, with syntax newer than the grammar, or in a language whose grammar is not installed.
+  The model reads it from its diff and text, and the review names it in `not_in_graph`. `--plain` is the same
+  review without code-intel, the control for an evaluation. Two inputs are opt-in. `--docs-context` adds the
+  project's own docs, and DESIGN NOTES. `--skills` adds short checklists for the kinds of code the change touches.
+  See decisions 0097 and 0098.
+- **Unit review, `code-intel review --units`.** The model reads one changed unit at a time: a changed or removed
+  function or method, a class body's own lines, or a file's module-level lines. The units are cut from the diff and
+  both sides' syntax trees. Each unit shows its diff and its whole new body. Within a 6,000-token budget it also
+  shows the changed units one call away, its callers (with how they use the result), its callees and the tests that
+  reach it, and it names what a cap leaves out. An `@overload` stub folds into its implementation, and defs that
+  share a name are paired through the diff, so an implementation that is still there never reads as removed. Each
+  finding then gets one verify call by the other model family. It is dropped only when that call says it is wrong
+  and quotes code the checker was shown. `--dump-units` prints the units and calls no model. `--no-graph-context`
+  is the control without the graph.
+- **Another reviewer's findings, checked: `code-intel review --verify FILE`.** It reads any reviewer's JSON
+  findings and runs the review's last two stages on them. Grounding drops a finding the graph contradicts, with the
+  reason. Then the model family that did not write a finding checks it. That check flags a finding as disputed,
+  pre-existing or unreachable, but never drops it.
+- **Three review inputs, off until measured.** They are built but off by default, because no one has measured yet
+  whether they catch more real bugs or only add wrong comments:
+  - `--peers`: what the changed lines rely on outside the diff, that is, the contracts of the functions they call,
+    other calls of those functions, and other code that uses the same fields;
+  - `--package-contracts`: the contracts of installed-package functions the change calls, read from the
+    repository's site-packages and never imported;
+  - `CODE_INTEL_REVIEW_ANCHOR=1`: the built-in prompt asks for the changed line that introduces each issue, apart
+    from where it bites.
 - **Always-fresh graphs.** Every build publishes a new graph revision atomically, keeps the three newest, and
   leaves the last one current when it fails. Running servers switch to a new revision on their next request.
   `code-intel status` reports how far the graph is behind HEAD and the commit-to-queryable times, and exits 4 when
@@ -73,6 +123,12 @@
 
 ### Fixed
 
+- A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
+  grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed
+  the statements after the error, and the build kept only error-free trees, so the whole file left the graph: its
+  symbols, its callers and its tests. Now the build edits the source until the grammar reads it, one statement at a
+  time, least edit first, keeping every line and column. Each edit is listed in the File node's
+  `metadata.parse_gaps`. A file CPython rejects too stays out, and `code-intel review` quotes CPython's error.
 - Every option of every command now says what it does in `--help` and on the CLI reference page. Four did not:
   `companions --repo` and `--limit`, `review --format` and `--verbose`. A test fails on any new option without a
   help text (`pytest code_intel/tests/test_cli_touches.py`).
