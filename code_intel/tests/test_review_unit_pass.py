@@ -467,3 +467,24 @@ def test_the_flags_a_verify_call_is_shown_are_those_on_the_findings_side():
     assert "removed-still-referenced" in at_base and "contract-change" not in at_base  # base lines: base flags only
     at_head = unit_pass.evidence(report, None, Issue("minor", "shop/m.py", 5, "x"), graph=True) or ""
     assert "contract-change" in at_head and "removed-still-referenced" not in at_head
+
+
+def test_a_unit_reply_with_no_answer_is_asked_once_more_and_twice_stops_the_review(shop, units):
+    from code_intel.review.engine import review
+
+    cut = '{"verdict": "bug", "issues": [{"path": "shop/cart.py", "line": 3, "what": "total() returns None"}, {"pa'
+    replies = [cut, json.dumps({"verdict": "bug", "issues": [NONE_TOTAL]}), json.dumps({"verdict": "no bug", "issues": []})]
+    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: replies.pop(0), "m", repo=shop.path)
+    assert (ran.calls, ran.retries) == (3, 1) and [c["line"] for c in ran.issues] == [3]  # the second reply is read
+    with pytest.raises(RuntimeError, match="no readable answer for the unit total, asked twice"):
+        unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: "I could not finish.", "m", repo=shop.path)
+
+
+def test_one_replys_claims_a_line_apart_are_one_place(shop, units):
+    from code_intel.review.engine import review
+
+    near = NONE_TOTAL | {"line": 4, "what": "the same bug, a line lower"}
+    reply = json.dumps({"verdict": "bug", "issues": [NONE_TOTAL, near]})
+    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: reply, "m", repo=shop.path)
+    total = next(r for r in ran.records if r["id"] == "total")
+    assert len(total["issues"]) == 1 and total["issues"][0]["line"] == 3  # the first wording, once

@@ -178,6 +178,7 @@ class UnitRun:
     units: list[Any] = field(default_factory=list)
     skipped: list[Any] = field(default_factory=list)
     calls: int = 0
+    retries: int = 0  # unit calls asked again because their reply held no answer object
     seconds: float = 0.0
 
 
@@ -193,7 +194,9 @@ def run(
     max_units: int = MAX_UNITS,
     log: Callable[[str], None] = lambda _m: None,
 ) -> UnitRun:
-    """Review each unit alone: one call per unit and draw. A place any draw raised is kept once (the first wording)."""
+    """Review each unit alone: one call per unit and draw. A place any draw raised is kept once (the first wording),
+    also within one reply. A reply with no answer object (cut off, or not JSON) is asked once more; a second such
+    reply stops the review with an error, never a unit read as "no issues"."""
     from code_intel.review.llm import _answer_object, _near, parse_issues
 
     started = time.perf_counter()
@@ -213,8 +216,15 @@ def run(
         for _ in range(max(1, draws)):
             text = complete(prompt, model)
             out.calls += 1
-            verdicts.append(str(_answer_object(text).get("verdict", "")).strip().lower())
-            raised += [_claim(c, unit) for c in parse_issues(text) if not any(_near(c, r) for r in raised)]
+            if not (answer := _answer_object(text)):
+                text = complete(prompt, model)
+                out.calls, out.retries = out.calls + 1, out.retries + 1
+                if not (answer := _answer_object(text)):
+                    raise RuntimeError(f"no readable answer for the unit {unit.id}, asked twice: {text.strip()[:120]!r}")
+            verdicts.append(str(answer.get("verdict", "")).strip().lower())
+            for claim in parse_issues(text):
+                if not any(_near(claim, r) for r in raised):
+                    raised.append(_claim(claim, unit))
         out.issues += [c for c in raised if not any(_near(c, d) for d in out.issues)]
         out.records.append(
             {
@@ -418,6 +428,7 @@ def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], 
         "units": len(run_.units),
         "skipped": len(run_.skipped),
         "model_calls": run_.calls,
+        "retries": run_.retries,
         "verify_calls": verify_calls,
         "seconds": round(run_.seconds, 3),
     }
