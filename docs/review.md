@@ -385,6 +385,26 @@ It is a note on process, not a bug finding, so it is off by default.
   past fix undone. Each hypothesis is decided by the query that could disprove it, and each claim cites a `path:line`
   the graph returned.
 
+When `review-with-code-intel` is invoked, it runs two commands before the model reads anything, so a review never
+starts without code-intel's answer ([decision 0145](decisions/0145-the-review-skill-runs-code-intels-review-context-when-it-loads.md),
+[decision 0146](decisions/0146-the-review-skill-asks-the-model-to-answer-each-of-code-intels-findings.md)):
+- `code-intel review-context`, for the range in `CODE_INTEL_REVIEW_RANGE` (the uncommitted changes when it is
+  unset): every flag code-intel raises, with its proof and code;
+- `code-intel review-findings`: when `CODE_INTEL_REVIEW_FINDINGS` names a stored `code-intel review --format json`
+  output, its issues numbered F1, F2, ... ("none given" otherwise). The model answers each one with a CONFIRMED or a
+  REFUTED line that cites the code, and a confirmed one goes into its report.
+
+The answer opens with `code-intel context: ...` and `code-intel findings: ...` (`MISSING` when either is absent), so a
+reader or a harness can tell a review that had code-intel's answer from one that did not. The commands need
+`code-intel` on the agent's PATH, and one that fails stops the skill rather than letting the review go on without it.
+
+```bash
+export CODE_INTEL_REVIEW_RANGE=main...HEAD          # the change the skill's commands review
+code-intel review main...HEAD --format json > review.json
+export CODE_INTEL_REVIEW_FINDINGS=review.json       # optional: code-intel's own findings, for the model to check
+code-intel review-findings --format json            # the same numbered list, for a harness
+```
+
 `code-intel setup --review` also registers the server with every tool served (`CODE_INTEL_TOOLS=all`, see
 [decision 0143](decisions/0143-setup-review-serves-the-tools-the-pack-calls.md)): the skills and agents call `why`,
 `coupling`, `tests_for`, `detect_changes` and `diff_impact`, which the default core set leaves out. `--tools` names
