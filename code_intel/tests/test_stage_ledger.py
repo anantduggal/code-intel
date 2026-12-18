@@ -122,3 +122,66 @@ def test_where_in_the_json_items_sat_near_the_gold_is_named_whatever_the_pin_cal
     row = sl.ledger_row(r, GOLD, near_lines=10, top=5, gates={})
     assert row["near_at"] == ["stats.none_gate_v2.<key>[]", "stats.pre_gate_issues[]", "stats.units[].issues[]"]
     assert sl.counts([row], sl.STAGES)["now4f"]["near_at"]["stats.pre_gate_issues[]"] == 1
+
+
+# -- NOW5.2: the verify and gates after grounding, the fold, and the split items -----------------------------------------
+
+
+def grounded(**kw):
+    return review(claims=[(CART, 41, "kept")], **kw)
+
+
+def test_the_whole_change_verify_the_none_gate_and_the_unit_verify_are_named():
+    wv = grounded(stats={"whole_verify": {"records": [{"path": CART, "line": 41, "outcome": "not-reached", "action": "demote"}]}})
+    assert stage(wv) == "whole-verify"
+    ng = grounded()
+    ng["notes"] = [f"QUESTION (code-intel shows no None reaching {CART}:41): x"]
+    assert stage(ng) == "none-gate"
+    uv = grounded()
+    uv["stats"]["units"] = [{"id": "u1", "issues": [], "verify": [{"path": CART, "line": 41, "kept": False}]}]
+    assert stage(uv) == "unit-verify"
+
+
+def test_a_fold_out_of_the_scorers_reach_is_named():
+    """A grounded claim at 50 (8 past the gold) folds into a better-ranked issue at 53 (11 past it): out of reach."""
+    r = review(claims=[(CART, 50, "kept")], issues=[(CART, 53)])
+    assert stage(r) == "merged-away"  # the fold did not run
+    r["folded"] = 1
+    assert stage(r) == "fold"
+
+
+def test_the_claim_that_got_furthest_names_the_loss():
+    """One claim at the gold went to the bugs already there; another passed that and was demoted by the whole-change
+    verify: the loss is the later stage."""
+    r = review(claims=[(CART, 40, "kept"), (CART, 42, "kept")], pre_existing=[(CART, 40)])
+    assert stage(r) == "pre-existing"
+    r["stats"]["whole_verify"] = {"records": [{"path": CART, "line": 42, "action": "demote"}]}
+    assert stage(r) == "whole-verify"
+
+
+def test_the_split_items_at_a_gold_are_counted_with_their_shards_and_parts():
+    """E1 (at the gold) was asked in unit u1's call, split into 3 shards: shard 2, part 1 of 2, said RISK; a whole-change
+    draw said SAFE. E3 (also at the gold) was asked nowhere. E2 is elsewhere."""
+    address = {
+        "items": [{"n": "E1", "path": CART, "line": 41}, {"n": "E2", "path": CART, "line": 300}, {"n": "E3", "path": CART, "line": 39}],
+        "asked_whole": ["E2"],
+        "answers": [{"n": "E1", "verdict": "SAFE", "draw": 0}],
+        "units": {
+            "asked": {"u1": ["E1"]},
+            "answers": [{"n": "E1", "unit": "u1", "verdict": "RISK", "shard": 2, "part": 1, "parts": 2, "draw": 0}],
+            "shards": {"u1": 3},
+        },
+    }
+    r = review(stats={"address_all": address})
+    r["stats"]["units"] = [{"id": "u1", "path": CART, "span": [30, 60], "issues": []}]
+    at = sl.items_at(r["stats"], GOLD, 10)
+    assert at == {"items": 2, "asked_nowhere": 1, "verdicts": {"SAFE": 1, "RISK": 1}, "shards": [2], "split_parts": [1], "unit_shards": 3}
+    assert stage(r) == "union"  # the unit's RISK at E1 drafted it; no claim near it reached grounding
+    row = sl.ledger_row(r, GOLD, near_lines=10, top=5, gates={})
+    assert sl.counts([row], sl.STAGES)["now4f"]["items_at"] == {
+        "golds_with_items": 1,
+        "verdicts": {"SAFE": 1, "RISK": 1},
+        "asked_nowhere": 1,
+        "golds_in_split_units": 1,
+        "golds_answered_in_split_parts": 1,
+    }

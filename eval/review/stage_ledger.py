@@ -10,12 +10,20 @@ stage lost it. This reads one review JSON per missed gold (the answer and its ``
   asked again (``stats.model_loops``), or a unit's numbers were asked again (``address_redraws``);
 - ``union``: a unit or address-all draft came near it, but no claim before grounding did (lost where the drafts join);
 - ``grounding``: claims came near it, and grounding demoted every one (``gate`` is not ``kept``);
-- each extra gate a pin records (``--gate NAME=stats.key``: a list of records with ``path``, ``line`` and ``kept``;
-  the None gate and the fold of later pins): it saw claims near the gold and kept none;
-- ``pre-existing``: grounded, then moved to the bugs already there (``pre_existing``);
-- ``merged-away``: grounded, but not among the issues, the bugs already there or the graph flags (folded into another);
-- ``flags-cut``: only among ``graph_flags`` (``--flags-last`` keeps few code-intel flags among the issues);
-- ``final-cut``: among the issues, below the ``top`` the scorer reads; ``disputed`` when the other family said no;
+- then the grounded claims' fate, read from the last stage back (the claim that got furthest names the loss; a stage
+  a review does not record never matches):
+  - ``merged-away``: none of the below (folded into another claim when the answer was assembled);
+  - ``pre-existing``: moved to the bugs already there (``pre_existing``);
+  - ``unit-verify``: the unit review's own verify calls dropped it (``stats.units[].verify``, ``kept`` false);
+  - ``whole-verify``: the whole-change verify demoted it to a question (``stats.whole_verify.records``, ``action``);
+  - each extra gate a pin records (``--gate NAME=stats.key``: records with ``path``, ``line`` and ``kept`` or
+    ``action``);
+  - ``flags-cut``: only among ``graph_flags`` (``--flags-last`` keeps few code-intel flags among the issues);
+  - ``none-gate``: the None gate moved it to a question (its note: "QUESTION (code-intel shows no None reaching
+    path:line)");
+  - ``fold``: the fold (``folded``) merged it into a final issue within :data:`FOLD_LINES` lines, out of the
+    scorer's reach;
+  - ``final-cut``: among the issues, below the ``top`` the scorer reads; ``disputed`` when the other family said no;
 - ``kept``: in the top at the gold: the location was there, and the judge decided.
 
 "Near" is the scorer's rule: the same file, within ``near`` lines of the gold's span or of one of its ``sites``.
@@ -24,6 +32,12 @@ Whatever a pin names its records, each row also says WHERE in the review JSON an
 sat near the gold (``near_at``: key paths such as ``stats.units[].issues[]``, never a value; a key that is not a plain
 identifier shows as ``<key>``), and the counts tally them. So the ledger reads a pin whose field names differ from the
 ones above: its stages show up as key paths even before the stage list is adapted to them.
+
+``items_at`` reads a split review (address-all with numbered items, its calls cut into shards and its rows into
+parts): for the numbered facts and flags placed at the gold, how many there were, how many were asked nowhere, the
+verdicts their answers gave (RISK, SAFE, unanswered), the shards and split parts those answers came from, and how many
+shards the units holding the gold were split into. A gold with facts at it that came back SAFE is the model's miss
+with the evidence in front of it; one whose facts were asked nowhere or left unanswered is the pipeline's.
 
     python -m eval.review.stage_ledger --runs rows.jsonl [--near 10] [--top 5] [--gate none=stats.none_gate] [--out ledger.jsonl]
 
@@ -49,12 +63,18 @@ STAGES = (
     "never-drafted",
     "union",
     "grounding",
-    "pre-existing",
     "merged-away",
+    "pre-existing",
+    "unit-verify",
+    "whole-verify",
     "flags-cut",
+    "none-gate",
+    "fold",
     "final-cut",
     "kept",
 )
+FOLD_LINES = 3  # code_intel.review.fold.LINES: a ranked issue this close to a better-ranked one folds into it
+_NONE_NOTE = re.compile(r"^QUESTION \(code-intel shows no None reaching (?P<path>.+):(?P<line>\d+)\)")
 
 Span = tuple[str, int, int]
 
@@ -131,11 +151,42 @@ def drafts(review: dict[str, Any], gold: Gold, n: int) -> Draft:
     return out
 
 
+def _answers(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every answer to a numbered item: the whole-change draws' and the units' (``address_all.units.answers``)."""
+    units = record.get("units") or {}
+    return [a for a in [*(record.get("answers") or []), *(units.get("answers") or [])] if isinstance(a, dict)]
+
+
 def _risk_near(record: dict[str, Any], gold: Gold, n: int) -> bool:
     """A RISK answer to a numbered item placed near the gold (the item's ``path`` and ``line``)."""
     items = {str(i.get("n")): i for i in record.get("items") or [] if isinstance(i, dict)}
-    risks = [a for a in record.get("answers") or [] if isinstance(a, dict) and a.get("verdict") == "RISK"]
-    return any(near(items.get(str(a.get("n"))), gold, n) for a in risks)
+    return any(a.get("verdict") == "RISK" and near(items.get(str(a.get("n"))), gold, n) for a in _answers(record))
+
+
+def items_at(stats: dict[str, Any], gold: Gold, n: int) -> dict[str, Any]:
+    """The numbered items (address-all facts and flags) placed near *gold*, and what became of them: how many, how
+    many were asked nowhere (in no whole-change call and no unit's), the verdicts their answers gave (unanswered:
+    none), the shards and split parts those answers came from, and how many shards the units holding the gold were
+    split into. Counts only."""
+    record = stats.get("address_all") or {}
+    units = record.get("units") or {}
+    ns = {str(i.get("n")) for i in record.get("items") or [] if isinstance(i, dict) and near(i, gold, n)}
+    asked = {str(x) for x in record.get("asked_whole") or []} | {str(x) for xs in (units.get("asked") or {}).values() for x in xs}
+    mine = [a for a in _answers(record) if str(a.get("n")) in ns]
+    holding = [str(u.get("id")) for u in _units(stats) if _holds(u, gold)]
+    return {
+        "items": len(ns),
+        "asked_nowhere": len(ns - asked) if asked else None,
+        "verdicts": dict(Counter(str(a.get("verdict") or "unanswered") for a in mine)),
+        "shards": sorted({int(a["shard"]) for a in mine if isinstance(a.get("shard"), int)}),
+        "split_parts": sorted({int(a["part"]) for a in mine if isinstance(a.get("part"), int)}),
+        "unit_shards": max([int((units.get("shards") or {}).get(u, 1)) for u in holding] or [0]),
+    }
+
+
+def _holds(unit: dict[str, Any], gold: Gold) -> bool:
+    lo, hi = [*(unit.get("span") or []), 0, -1][:2]
+    return any(unit.get("path") == p and lo <= b and a <= hi for p, a, b in gold.spans)
 
 
 def first_loss(review: dict[str, Any], gold: Gold, *, near_lines: int, top: int, gates: dict[str, str]) -> str:
@@ -149,20 +200,59 @@ def first_loss(review: dict[str, Any], gold: Gold, *, near_lines: int, top: int,
         return "union"
     if not any(c.get("gate") == "kept" for c in claims):
         return "grounding"
-    for name, key in gates.items():
-        seen = [r for r in _get(review, key) or [] if near(r, gold, near_lines)]
-        if seen and not any(r.get("kept") for r in seen):
-            return name
-    return _after_gates(review, gold, near_lines, top)
+    return _fate(review, gold, [c for c in claims if c.get("gate") == "kept"], near_lines, top, gates)
 
 
-def _after_gates(review: dict[str, Any], gold: Gold, n: int, top: int) -> str:
+def _fate(review: dict[str, Any], gold: Gold, grounded: list[dict[str, Any]], n: int, top: int, gates: dict[str, str]) -> str:
+    """Where the grounded claims near *gold* ended, read from the last stage back, so the stage that removed the claim
+    that got furthest names the loss. A stage a review does not record never matches (n/a)."""
     ranks = [k for k, i in enumerate(review.get("issues") or []) if near(i, gold, n)]
     if ranks:
         return "kept" if min(ranks) < top else "final-cut"
-    if any(near(i, gold, n) for i in review.get("pre_existing") or []):
-        return "pre-existing"
-    return "flags-cut" if any(near(i, gold, n) for i in review.get("graph_flags") or []) else "merged-away"
+    late = (
+        ("fold", lambda: _folded(review, grounded)),
+        ("none-gate", lambda: _noted(review, gold, n)),
+        ("flags-cut", lambda: any(near(i, gold, n) for i in review.get("graph_flags") or [])),
+        ("whole-verify", lambda: _dropped(((review.get("stats") or {}).get("whole_verify") or {}).get("records"), gold, n)),
+        ("unit-verify", lambda: _dropped(_verify_records(review), gold, n)),
+        ("pre-existing", lambda: any(near(i, gold, n) for i in review.get("pre_existing") or [])),
+        *((name, lambda key=key: _dropped(_get(review, key), gold, n)) for name, key in gates.items()),
+    )
+    return next((name for name, removed in late if removed()), "merged-away")
+
+
+def _kept(record: dict[str, Any]) -> bool:
+    return bool(record.get("kept")) or record.get("action") == "keep"
+
+
+def _dropped(records: Any, gold: Gold, n: int) -> bool:
+    """Records (path, line, and ``kept`` or ``action``) near *gold*, none of which kept it."""
+    seen = [r for r in records or [] if isinstance(r, dict) and near(r, gold, n)]
+    return bool(seen) and not any(_kept(r) for r in seen)
+
+
+def _verify_records(review: dict[str, Any]) -> list[dict[str, Any]]:
+    stats = review.get("stats") or {}
+    return [v for u in _units(stats) for v in u.get("verify") or []] + list(stats.get("unit_review_unplaced_verify") or [])
+
+
+def _noted(review: dict[str, Any], gold: Gold, n: int) -> bool:
+    """The None gate moved an issue near *gold* to the notes as a question."""
+    hits = (_NONE_NOTE.match(str(note)) for note in review.get("notes") or [])
+    return any(m is not None and near({"path": m.group("path"), "line": int(m.group("line"))}, gold, n) for m in hits)
+
+
+def _folded(review: dict[str, Any], grounded: list[dict[str, Any]]) -> bool:
+    """The fold ran (``folded``) and a final issue sits within :data:`FOLD_LINES` of a grounded claim near the gold:
+    the claim was merged into it, a place the scorer may not count as the gold's."""
+    if not review.get("folded"):
+        return False
+    final = review.get("issues") or []
+    return any(
+        i.get("path") == c.get("path") and abs(int(i.get("line") or 0) - int(c.get("line") or 0)) <= FOLD_LINES
+        for c in grounded
+        for i in final
+    )
 
 
 def disputed(review: dict[str, Any], gold: Gold, n: int) -> bool:
@@ -200,6 +290,7 @@ def ledger_row(review: dict[str, Any], gold: Gold, *, near_lines: int, top: int,
     found = drafts(review, gold, near_lines)
     row: dict[str, Any] = {"id": gold.id, "arm": gold.arm, "stage": stage, "drafted_in": found.sources, "hidden": found.hidden}
     row["near_at"] = near_at(review, gold, near_lines)
+    row["items_at"] = items_at(review.get("stats") or {}, gold, near_lines)
     if stage == "final-cut":
         row["disputed"] = disputed(review, gold, near_lines)
     return row
@@ -225,8 +316,22 @@ def counts(rows: Sequence[dict[str, Any]], stages: Sequence[str]) -> dict[str, A
             "drafted_in": dict(Counter(s for r in mine for s in r["drafted_in"])),
             "final_cut_disputed": sum(bool(r.get("disputed")) for r in mine),
             "near_at": dict(sorted(Counter(k for r in mine for k in r.get("near_at") or []).items())),
+            "items_at": _items_counts(mine),
         }
     return out
+
+
+def _items_counts(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Over the golds: how many had numbered items placed at them, the verdicts of those items' answers, how many
+    items were asked nowhere, and how many golds sat in a unit split into shards or were answered in a split part."""
+    at = [r["items_at"] for r in rows if r.get("items_at")]
+    return {
+        "golds_with_items": sum(bool(a["items"]) for a in at),
+        "verdicts": dict(sum((Counter(a["verdicts"]) for a in at), Counter())),
+        "asked_nowhere": sum(a["asked_nowhere"] or 0 for a in at),
+        "golds_in_split_units": sum(a["unit_shards"] > 1 for a in at),
+        "golds_answered_in_split_parts": sum(bool(a["split_parts"]) for a in at),
+    }
 
 
 def _gates(specs: Sequence[str]) -> dict[str, str]:
