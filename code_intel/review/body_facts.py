@@ -127,6 +127,9 @@ _PURE_MODULES = frozenset(
         "numbers",
     }
 )
+_BUILTIN_TYPES = frozenset(
+    {"list", "dict", "tuple", "set", "frozenset", "type", "int", "str", "bytes", "float", "bool", "complex", "object"}
+)
 _TYPING_HOMES = frozenset({"typing", "typing_extensions", "collections.abc", "collections"})
 _QUIET_MAKERS = frozenset(
     {"TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "NamedTuple", "namedtuple", "TypedDict", "TypeAliasType", "getLogger", "get_logger"}
@@ -702,9 +705,10 @@ def _reads_outside(value: ast.expr | None, outside: set[str]) -> bool:
 
 def _outside_names(tree: ast.Module) -> set[str]:
     """Names in *tree* that read outside the module at import: those bound by an import from a module that is not
-    pure computation, plus ``open`` and ``__file__``."""
+    pure computation, the module's own functions and classes, ``open`` and ``__file__``."""
     imported = {name for name, sources in _bindings(tree).items() if any(not _pure(src) for src in sources)}
-    return imported | {"open", "__file__"}
+    own = {s.name for s in _flat(tree.body) if isinstance(s, (*_FUNCS, ast.ClassDef))}  # calling them runs any code
+    return imported | own | {"open", "__file__"}
 
 
 def _pure(source: str) -> bool:
@@ -720,17 +724,34 @@ def _same_kind_of_type(b: ast.expr | None, h: ast.expr | None) -> bool:
 
 
 def _type_expr(v: ast.expr) -> bool:
-    nodes = list(ast.walk(v))
-    typed = any(isinstance(n, ast.Subscript) or (isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr)) for n in nodes)
-    return typed and all(_type_node(n) for n in nodes)
+    """A type written as a subscript or a ``|`` union of types: ``Tuple[int, int]``, ``A | None``,
+    ``Callable[[int], None]``. Not ``environ["X"]``, ``CONFIG["k"]``, ``re.I | re.M`` or ``Perm.READ | Perm.WRITE``."""
+    return isinstance(v, (ast.Subscript, ast.BinOp)) and _type_like(v, in_slice=False)
 
 
-def _type_node(n: ast.AST) -> bool:
-    if isinstance(n, ast.Constant):
-        return n.value is None or n.value is Ellipsis or isinstance(n.value, str)
-    if isinstance(n, ast.BinOp):
-        return isinstance(n.op, ast.BitOr)
-    return isinstance(n, (ast.Subscript, ast.Name, ast.Attribute, ast.Tuple, ast.List, ast.Load, ast.BitOr))
+def _type_like(v: ast.expr, *, in_slice: bool) -> bool:
+    if isinstance(v, ast.Subscript):
+        return _type_name(v.value, in_slice=False) and _type_like(v.slice, in_slice=True)
+    if isinstance(v, ast.BinOp):
+        return isinstance(v.op, ast.BitOr) and all(_type_like(x, in_slice=in_slice) for x in (v.left, v.right))
+    if isinstance(v, (ast.Tuple, ast.List)):
+        return in_slice and all(_type_like(e, in_slice=True) for e in v.elts)
+    if isinstance(v, ast.Constant):
+        return _type_constant(v, in_slice=in_slice)
+    return _type_name(v, in_slice=in_slice)
+
+
+def _type_constant(v: ast.Constant, *, in_slice: bool) -> bool:
+    """None and ``...``; inside a subscript also a forward reference or a ``Literal`` value."""
+    return v.value is None or v.value is Ellipsis or (in_slice and isinstance(v.value, (str, int, bool)))
+
+
+def _type_name(v: ast.expr, *, in_slice: bool) -> bool:
+    """A name of a type: CamelCase (``Mapping``, ``JsonDict``), a builtin type, or (inside a subscript) a one-letter
+    type variable (``T``); ``CONFIG``, ``READ``, ``environ`` or ``I`` are values."""
+    name = v.id if isinstance(v, ast.Name) else v.attr if isinstance(v, ast.Attribute) else ""
+    camel = name[:1].isupper() and not name.isupper()
+    return camel or name in _BUILTIN_TYPES or (in_slice and len(name) == 1 and name.isupper())
 
 
 def _quiet_maker(v: ast.expr) -> bool:
