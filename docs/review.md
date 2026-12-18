@@ -424,6 +424,29 @@ The model gets the diff, the graph findings and the graph context. Each model fi
 and a lower confidence than firm graph evidence. Without the extra or the key, the review still runs and prints a
 warning that says why the model pass did not run.
 
+### What the changed lines rely on (`--peers`, off by default)
+
+The call graph gives a change's callers and callees, but not what a called function promises, how the rest of the
+code uses it, or which other code fills or reads the data the change touches. `--peers` shows those facts outside
+the diff, in three parts, each ranked and capped:
+- **contracts**: for each function or class of the repository that a changed line calls (one the change also
+  changes is left out, since its code is in the diff), its signature, the first line of its docstring, its raise
+  and assert lines (a raise with its guarding `if`), the returns a caller may not expect (`None`, or a constant or
+  empty value from a function that returns a value elsewhere), and whether it can fall off its end;
+- **siblings**: up to three other calls of each, with the lines that use the result, code before tests;
+- **fields**: the other code that reads, writes or declares the attributes, string keys, record keywords and class
+  fields the changed lines read or write. Method calls, dunders and the attributes of modules from outside the
+  repository are left out. A name with more than 40 other places is named, not listed.
+
+In a whole-change review the block comes ahead of the reach context's code, and with `--reach` it is also the JSON's
+`peers` key, for a harness that adds it to another prompt. With `--units`, each unit gets the rows for its own
+changed lines, which also go into its verify call's evidence. A unit prompt that cannot show a part is recorded in
+`stats.unit_parts_not_shown`.
+
+It is off by default because it is not measured yet: an A/B on real pull requests has to show whether it catches
+more real bugs without adding wrong comments. `--no-peers`, the default, leaves the prompts exactly as they are
+without it.
+
 ### Facts a model review cites
 
 The JSON report's `facts[]` lists, for each changed symbol, the places a reviewer should open, and gives each one an
