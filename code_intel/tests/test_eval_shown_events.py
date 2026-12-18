@@ -109,7 +109,7 @@ def test_a_read_from_a_folder_the_record_does_not_say_is_placed_nowhere_and_make
 
 
 def test_a_diffs_paths_are_the_repos_whatever_folder_it_ran_in():
-    out = "--- a/pkg/u.py\n+++ b/pkg/u.py\n@@ -1,3 +1,4 @@\n"
+    out = "--- a/pkg/u.py\n+++ b/pkg/u.py\n@@ -1,3 +1,4 @@\n x\n-y\n+z\n+w\n v\n"
     shown = se.shown_by_command("cd $X && git diff", out)
     assert (shown.head, shown.base, shown.relative) == ([("pkg/u.py", 1, 4)], [("pkg/u.py", 1, 3)], False)
 
@@ -119,10 +119,59 @@ def test_a_cwd_the_event_saved_places_its_reads():
     assert [(s["path"], s["start"], s["end"]) for s in m["shown"]] == [("pkg/utils.py", 1, 5)]
 
 
-def test_a_diff_a_command_printed_shows_both_sides_of_each_hunk():
-    out = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,9 +35,11 @@ def total(items):\n"
+def test_a_diff_a_command_printed_shows_both_sides_of_the_rows_it_printed():
+    out = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,3 +35,4 @@ def total(items):\n x\n-y\n+z\n+w\n v\n"
     shown = se.shown_by_command("git diff origin/main...HEAD -- shop/cart.py", out)
-    assert (shown.head, shown.base, shown.from_output) == ([("shop/cart.py", 35, 45)], [("shop/cart.py", 33, 41)], True)
+    assert (shown.head, shown.base, shown.from_output) == ([("shop/cart.py", 35, 38)], [("shop/cart.py", 33, 35)], True)
+    rows = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -10,3 +10,3 @@\n a\n-b\n+B\n c\n"
+    shown = se.shown_by_command("git show", rows + "\n--- a/shop/api.py\n+++ b/shop/api.py\n@@ -1 +1 @@\n-p\n+q\n")
+    assert (shown.head, shown.base) == (
+        [("shop/cart.py", 10, 12), ("shop/api.py", 1, 1)],
+        [("shop/cart.py", 10, 12), ("shop/api.py", 1, 1)],
+    )
+
+
+def test_a_diff_saved_cut_is_placed_by_its_hunk_headers():
+    out = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,9 +35,11 @@ def total(items):\n x\n" + "y" * se.CUT
+    shown = se.shown_by_command("git diff", out)
+    assert (shown.head, shown.base) == ([("shop/cart.py", 35, 45)], [("shop/cart.py", 33, 41)])
+
+
+LONG = "x\n" * se.CUT  # a saved output cut at the saver's length: how long the real one was is unknown
+
+
+@pytest.mark.parametrize(
+    ("script", "output", "head", "long"),
+    [
+        ("cat shop/cart.py", "x\n" * 40, [("shop/cart.py", 1, END)], False),  # whole and short: all of it was shown
+        ("sed -n '1,200p' shop/cart.py", LONG, [("shop/cart.py", 1, 200)], False),  # under the cap
+        ("cat shop/cart.py", LONG, [("shop/cart.py", 1, 128)], True),  # its end unknown: only its head is placed
+        ("sed -n '1,400p' shop/cart.py", LONG, [("shop/cart.py", 1, 128), ("shop/cart.py", 273, 400)], True),
+        (
+            "sed -n '1,100p' shop/a.py; sed -n '1,200p' shop/b.py",
+            LONG,
+            [("shop/a.py", 1, 100), ("shop/b.py", 1, 28), ("shop/b.py", 73, 200)],
+            True,
+        ),
+    ],
+)
+def test_a_long_read_saved_cut_shows_only_what_the_runners_output_cap_let_through(script, output, head, long):
+    shown = se.shown_by_command(script, output)
+    assert (shown.head, shown.long_output) == (head, long)
+
+
+def test_the_output_cap_is_the_runners_and_can_be_turned_off():
+    assert se.shown_by_command("sed -n '1,400p' shop/cart.py", LONG, output_lines=0).head == [("shop/cart.py", 1, 400)]
+    m = se.manifest(codex(run("cat shop/cart.py", LONG)))
+    assert (m["reasons"], m["shown"][0]["end"]) == ({"long_output": 1}, 128)
+    assert se.manifest(codex(run("cat shop/cart.py", LONG)), output_lines=0)["partial"] is False
+
+
+def test_a_path_left_absolute_without_a_root_says_so_and_with_one_is_the_repos():
+    draw = codex(run("sed -n '1,80p' shop/cart.py") | {"cwd": "/work/repo"})
+    assert se.manifest(draw)["reasons"] == {"absolute_path": 1}
+    m = se.manifest(draw, root="/work/repo/")
+    assert (m["partial"], m["shown"][0]["path"]) == (False, "shop/cart.py")
 
 
 def test_a_saved_command_is_its_shell_script_whether_saved_as_a_string_or_an_argv_list():
