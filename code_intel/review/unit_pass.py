@@ -230,6 +230,7 @@ class UnitRun:
     retries: int = 0  # unit calls asked again because their reply held no answer object
     seconds: float = 0.0
     workers: int = 1  # unit calls in flight at once
+    backend: str = ""  # the backend that answered (the CLI sets it)
 
 
 @dataclass

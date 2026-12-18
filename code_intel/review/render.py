@@ -134,6 +134,9 @@ def render_answer(report: Report, answer: Answer) -> str:
         out += ["", "BUGS ALREADY THERE (not from this change; real, and worth fixing)"]
         out += [line for n, issue in enumerate(answer.pre_existing, 1) for line in _issue_text(n, issue)]
     out += _design_text(answer)
+    if answer.graph_flags:
+        out += ["", "CODE-INTEL FLAGS (its checks' findings, not ranked with the issues)"]
+        out += [f"  - {_loc(i.path, i.line)}  {_flat(i.what)}" for i in answer.graph_flags]
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
     return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}"]) + "\n"
 
@@ -160,6 +163,9 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
         lines += ["", "**Bugs already there** (not from this change; real, and worth fixing)"]
         lines += [part for i in answer.pre_existing for part in ("", f"- `{_loc(i.path, i.line)}` {issue_comment(i)}")]
     lines += _design_markdown(answer)
+    if answer.graph_flags:
+        lines += ["", "**Code-intel flags** (its checks' findings, not ranked with the issues)", ""]
+        lines += [f"- `{_loc(i.path, i.line)}` {_cell(i.what)}" for i in answer.graph_flags]
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
     counts = {s: answer.counts()[s] for s in ("blocker", "major", "minor")}
     return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "",
