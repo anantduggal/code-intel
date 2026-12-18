@@ -7,7 +7,10 @@ with what a reviewer needs to judge it alone, in one token budget.
 **Boundaries come from the diff and the syntax trees of the two sides, never from the graph,** so the units are the
 same with or without one. A unit is:
 
-- a changed function or method (``function`` / ``method``); a def nested in it folds into it;
+- a changed function or method (``function`` / ``method``); a def nested in it folds into it, and so does an
+  ``@overload`` signature of it (a stub with no implementation in its scope stays its own unit). When a file holds
+  several defs of one name, a base def is paired with the head def the diff aligns it with, so adding or removing
+  one of them never makes another read as removed;
 - a removed one (``removed``, at its base lines); one removed from a file and added under the same name in another is
   one unit, at its new place, with the old lines in its diff;
 - the changed lines of a class body outside its methods (``class``): its header and its field lines;
@@ -180,18 +183,21 @@ class _Owner:
     exits: tuple[int, ...] = ()  # a function: its own return and raise lines
     nth: int = 0  # which definition of this name in its file (a property setter, an overload, if/else alternates)
     last: bool = True  # the last definition of this name in its file: the one the graph names
+    stub: bool = False  # an ``@overload`` signature: it folds into its implementation, if its scope has one
 
 
 @dataclass
 class _Share:
     """One owner's share of a file's change: its added head lines and removed base lines, and the owners."""
 
-    key: tuple[str, str, int]  # (qual or "<module>", kind, nth)
+    key: tuple[str, str, int]  # (qual or "<module>", kind, head nth); a base def with no head def: -1 - its base nth
     head: _Owner | None = None
     base: _Owner | None = None
     added: dict[int, str] = field(default_factory=dict)
     removed: dict[int, str] = field(default_factory=dict)
     old_path: str | None = None
+    head_stubs: list[tuple[int, int]] = field(default_factory=list)  # the head's folded @overload stubs, when one changed
+    base_stubs: list[tuple[int, int]] = field(default_factory=list)  # the base's
 
 
 def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
@@ -272,7 +278,14 @@ def _owner(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, prefix: 
         members = tuple(_span_of(n) for n in node.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef))
         return _Owner(prefix + node.name, kind, start, end, sig_end, doc, members=members)
     exits = tuple(sorted({n.lineno for n in _own(node) if isinstance(n, ast.Return | ast.Raise)}))
-    return _Owner(prefix + node.name, kind, start, end, sig_end, doc, exits=exits)
+    return _Owner(prefix + node.name, kind, start, end, sig_end, doc, exits=exits, stub=any(map(_is_overload, node.decorator_list)))
+
+
+def _is_overload(decorator: ast.expr) -> bool:
+    """``@overload``, ``@typing.overload``, ``@typing_extensions.overload`` (or any module alias of them)."""
+    return (isinstance(decorator, ast.Name) and decorator.id == "overload") or (
+        isinstance(decorator, ast.Attribute) and decorator.attr == "overload"
+    )
 
 
 def _span_of(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> tuple[int, int]:
@@ -306,27 +319,86 @@ def _shares(fd: FileDiff, old_lines: list[str], new_lines: list[str]) -> list[_S
     # module unit (a def still there must not read as removed because its new side cannot be parsed)
     old_owners = parsed_old if parsed_old is not None and parsed_new is not None else []
     new_owners = parsed_new if parsed_old is not None and parsed_new is not None else []
+    old_into, new_into = _folds(old_owners), _folds(new_owners)
+    pair = _pairs(fd, [o for o in old_owners if o not in old_into], [o for o in new_owners if o not in new_into])
     by_key: dict[tuple[str, str, int], _Share] = {}
 
-    def share_of(owner: _Owner | None) -> _Share:
-        key = (owner.qual, owner.kind, owner.nth) if owner else ("<module>", "module", 0)
+    def key_of(owner: _Owner | None, head: bool) -> tuple[str, str, int]:
+        if owner is None:
+            return ("<module>", "module", 0)
+        owner = (new_into if head else old_into).get(owner, owner)
+        if head or owner in pair:
+            o = owner if head else pair[owner]
+            return (o.qual, o.kind, o.nth)
+        return (owner.qual, owner.kind, -1 - owner.nth)
+
+    stubbed: set[tuple[str, str, int]] = set()  # shares a changed line of a folded stub went to
+
+    def share_of(owner: _Owner | None, head: bool) -> _Share:
+        key = key_of(owner, head)
+        if owner is not None and owner in (new_into if head else old_into):
+            stubbed.add(key)
         return by_key.setdefault(key, _Share(key, old_path=fd.old_path))
 
     for h in fd.hunks:
         for n, text in h.added.items():
-            share_of(_innermost(new_owners, n)).added[n] = text
+            share_of(_innermost(new_owners, n), True).added[n] = text
         for n, text in h.removed.items():
-            share_of(_innermost(old_owners, n)).removed[n] = text
+            share_of(_innermost(old_owners, n), False).removed[n] = text
+    heads = {key_of(o, True): o for o in new_owners if o not in new_into}
+    bases = {key_of(o, False): o for o in old_owners if o not in old_into}
     for s in by_key.values():
-        s.head = next((o for o in new_owners if (o.qual, o.kind, o.nth) == s.key), None) if fd.new_path else None
-        s.base = next((o for o in old_owners if (o.qual, o.kind, o.nth) == s.key), None) if fd.old_path else None
+        s.head = heads.get(s.key) if fd.new_path else None
+        s.base = bases.get(s.key) if fd.old_path else None
+        if s.key in stubbed:  # a signature changed: the body shows every stub of each side with its implementation
+            s.head_stubs = [(o.start, o.end) for o, impl in new_into.items() if impl is s.head]
+            s.base_stubs = [(o.start, o.end) for o, impl in old_into.items() if impl is s.base]
     return list(by_key.values())
+
+
+def _folds(found: list[_Owner]) -> dict[_Owner, _Owner]:
+    """Each ``@overload`` stub and the implementation it folds into: the last def of its name in its scope that is not
+    a stub. A stub with none (a Protocol, a stub-only module) folds into nothing and stays its own owner."""
+    impl = {(o.qual, o.kind): o for o in found if not o.stub}
+    return {o: impl[o.qual, o.kind] for o in found if o.stub and (o.qual, o.kind) in impl}
+
+
+def _pairs(fd: FileDiff, old: list[_Owner], new: list[_Owner]) -> dict[_Owner, _Owner]:
+    """Each base def and the head def it became. One def of a name on each side is the same def. Several (overloads with
+    no implementation, if/else alternates, property accessors): the diff's own alignment pairs a base def with the head
+    def its unchanged lines map into; defs the change rewrote whole pair from the end, the last with the last (the one
+    the graph names). Never by count from the start: a def added or removed before others would shift every pair."""
+    by_name: dict[tuple[str, str], tuple[list[_Owner], list[_Owner]]] = {}
+    for side, found in ((0, old), (1, new)):
+        for o in found:
+            by_name.setdefault((o.qual, o.kind), ([], []))[side].append(o)
+    out: dict[_Owner, _Owner] = {}
+    for bs, hs in by_name.values():
+        if len(bs) == 1 and len(hs) == 1:
+            out[bs[0]] = hs[0]
+            continue
+        score: Counter[tuple[int, int]] = Counter()
+        for i, b in enumerate(bs):
+            for line in range(b.start, b.end + 1):
+                at = fd.map_line(line)
+                score.update((i, j) for j, h in enumerate(hs) if at is not None and h.start <= at <= h.end)
+        free_b, free_h = set(range(len(bs))), set(range(len(hs)))
+        for (i, j), _ in score.most_common():
+            if i in free_b and j in free_h:
+                out[bs[i]] = hs[j]
+                free_b.discard(i)
+                free_h.discard(j)
+        for i, j in zip(sorted(free_b, reverse=True), sorted(free_h, reverse=True), strict=False):
+            out[bs[i]] = hs[j]
+    return out
 
 
 def _join_moves(shares: list[tuple[str, _Share]]) -> Iterator[tuple[str, _Share]]:
     """A def only removed in one file and only added under the same name in another is one share, at its new place."""
-    gone = {(s.key, p): s for p, s in shares if s.head is None and s.base is not None and s.key[1] != "class"}
-    born = {s.key: (p, s) for p, s in shares if s.base is None and s.head is not None and s.key[1] != "class"}
+    # by name and kind: a def's position among same-name defs differs between its two files
+    gone = {(s.key[:2], p): s for p, s in shares if s.head is None and s.base is not None and s.key[1] != "class"}
+    births = Counter(s.key[:2] for _, s in shares if s.base is None and s.head is not None and s.key[1] != "class")
+    born = {s.key[:2]: (p, s) for p, s in shares if s.base is None and s.head is not None and births[s.key[:2]] == 1}
     moved = {(k, p): born[k] for k, p in gone if k in born and born[k][0] != p and sum(1 for kk, _ in gone if kk == k) == 1}
     for (_, _), (_, s) in moved.items():
         old = gone[next(gp for gp in moved if moved[gp][1] is s)]
@@ -438,6 +510,7 @@ def _body(unit: ReviewUnit, share: _Share, lines: list[str]) -> tuple[str, list[
         keep = {n for n in range(owner.start, owner.end + 1) if not any(a <= n <= b for a, b in owner.members)}
     else:
         keep = set(range(unit.start, unit.end + 1))
+        keep |= {n for a, b in (share.base_stubs if unit.kind == "removed" else share.head_stubs) for n in range(a, b + 1)}
     keep = {n for n in keep if 1 <= n <= len(lines)}
     if owner is not None and estimate_tokens("\n".join(lines[n - 1] for n in keep)) > BODY_TOKENS:
         whole = len(keep)
