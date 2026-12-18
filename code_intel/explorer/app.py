@@ -44,13 +44,13 @@ from code_intel.mcp.descriptions import (
     SEARCH_DESCRIPTION,
 )
 from code_intel.mcp.envelope import Status, ref_error, tool_error
-from code_intel.mcp.flagged import Flagged
+from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
 from code_intel.mcp.staleness import check_staleness, format_staleness_header
-from code_intel.mcp.surface import compact_tools, enabled_tools, prune_tools
+from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.callers import format_callers
@@ -247,8 +247,10 @@ def register_tools(
         logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
 
     # -- The change under review, when the server is given its review context: the places its checks flagged go first
-    # in every reply that names them (code_intel.mcp.flagged); without it, replies are as they were.
-    flagged = Flagged.load(search_engine.symbols if search_engine is not None else None)
+    # in every reply that names them, and review_context answers from it (code_intel.mcp.flagged); without it, replies
+    # are as they were and there is no review_context tool.
+    review = load_review_context()
+    flagged = Flagged.of(review, search_engine.symbols if search_engine is not None else None)
 
     def marked(text: str) -> str:
         return flagged.mark(text) if flagged is not None else text
@@ -394,6 +396,12 @@ def register_tools(
         if direction != "callers":
             parts.append(format_callees(r.node_id, graph, max_depth, "" if parts else staleness_header, roots=roots))
         return marked(r.message + "\n\n".join(parts))
+
+    if review is not None:
+
+        @mcp.tool(name=REVIEW_TOOL, description=REVIEW_CONTEXT_DESCRIPTION, structured_output=False)
+        async def review_context(tokens: int = 12000, flag: str | None = None, page: int = 1) -> str:
+            return review_context_reply(review, tokens, flag, page)
 
     @mcp.tool(structured_output=False)
     async def detect_changes(
@@ -596,7 +604,7 @@ def register_tools(
     register_resources(mcp, adapter, repo_path or "", db_path)
 
     # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
-    prune_tools(mcp, enabled_tools() | set(advanced))
+    prune_tools(mcp, enabled_tools() | set(advanced) | ({REVIEW_TOOL} if review is not None else set()))
     compact_tools(mcp)
 
 
@@ -736,6 +744,8 @@ def create_mcp_server(
         allowed_origins=allowed_origins if allowed_origins is not None else list(LOOPBACK_ORIGINS),
     )
     served = enabled_tools() | set(enabled_advanced_tools(repo_path))
+    if load_review_context() is not None:
+        served |= {REVIEW_TOOL}
     if not _intent_tools_status()[0]:
         served = served - {"query_intent", "link_doc", "query_feature"}
     settings: dict[str, Any] = {

@@ -711,8 +711,8 @@ _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 @click.option("--cors-origin", "cors_origins", multiple=True, help="Browser origin allowed by CORS (repeatable; default none)")
 @click.option(
     "--review-context", envvar="CODE_INTEL_REVIEW_CONTEXT", default=None, type=click.Path(exists=True, dir_okay=False),
-    help="A change's `code-intel review-context --format json`: every reply puts the places it flagged first "
-    "(env CODE_INTEL_REVIEW_CONTEXT)",
+    help="A change's `code-intel review-context --all --format json`: every reply puts the places it flagged first, "
+    "and the review_context tool answers from it (env CODE_INTEL_REVIEW_CONTEXT)",
 )
 @click.option("--verbose", is_flag=True, default=False, help="Show full request/response logging")
 def serve(

@@ -507,17 +507,21 @@ def _exit_if_incomplete(report: Report) -> None:
 @click.option("--page", type=int, default=1, show_default=True, help="With --flag: which page of its context")
 @click.option("--format", "fmt", type=click.Choice(["json", "markdown"]), default="json", show_default=True,
               help="json (schema code-intel.review-context/1) for a tool or a model; markdown to read")
+@click.option("--all", "every", is_flag=True, default=False,
+              help="Every flag with all its context, no budget: the file `code-intel serve --review-context` pages from")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
 def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_id: str | None, page: int, fmt: str,
-                           cache: bool) -> None:
+                           every: bool, cache: bool) -> None:
     """Every flag code-intel raises about a change, each with its proof and the code behind it (in the change and
     outside it), ranked within a token budget, in one call and with no model: what a model reviewing the change reads
     first. A flag's 'more' names the calls that show what did not fit."""
     from code_intel.review.review_context import build, markdown
 
+    if every and flag_id is not None:
+        raise click.UsageError("--all writes every flag whole; it takes no --flag")
     report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
-    out = build(report, tokens=tokens, flag=flag_id, page=page)
+    out = build(report, tokens=tokens, flag=flag_id, page=page, every=every)
     click.echo(json.dumps(out, indent=1) if fmt == "json" else markdown(out))
 
 
