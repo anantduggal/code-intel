@@ -36,7 +36,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import NodeKind
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.review.callees import Callees, Route
 from code_intel.review.checks import Context, Index, class_id_of, is_test_path, qual_of
 from code_intel.review.model import ChangedSymbol, Finding, Report, unseen_note
@@ -520,37 +520,67 @@ def in_symbol_on() -> bool:
     return os.environ.get("CODE_INTEL_REVIEW_IN_SYMBOL") == "1"
 
 
+def module_facts_on() -> bool:
+    """Whether the review adds facts about module statements: what runs, is bound or is imported at import time
+    (``CODE_INTEL_REVIEW_MODULE_FACTS=1``; ``body_facts.MODULE_KINDS``). Off by default until measured."""
+    return os.environ.get("CODE_INTEL_REVIEW_MODULE_FACTS") == "1"
+
+
 def in_symbol(ctx: Context) -> tuple[list[Fact], list[Finding]]:
     """:mod:`code_intel.review.body_facts` for each changed Python file (tests left out), as ``body`` facts for the
-    evidence block and as ``in-symbol-<kind>`` findings (info) for the review's flags and stored findings; nothing
-    (and nothing computed) unless :func:`in_symbol_on`."""
-    if not in_symbol_on():
+    evidence block and as ``in-symbol-<kind>`` findings (info) for the review's flags and stored findings. Each kind
+    has its switch: :func:`in_symbol_on` for the changed code's own body, :func:`module_facts_on` for module
+    statements (stated with the files that read them); nothing is computed while both are off."""
+    on_body, on_module = in_symbol_on(), module_facts_on()
+    if not (on_body or on_module):
         return [], []
-    from code_intel.review.body_facts import body_facts
+    from code_intel.review.body_facts import MODULE_KINDS, body_facts
 
     facts: list[Fact] = []
     findings: list[Finding] = []
-    for fd in ctx.diff.files:
-        path = fd.new_path
-        if not path or not path.endswith(".py") or is_test_path(path):
-            continue
-        base = "\n".join(ctx.base.lines(fd.old_path)) if fd.old_path else None
-        head = ctx.head.lines(path)
-        by_qual = {qual_of(n.id): n.id for n in ctx.hix.by_file.get(path, [])}
-        for b in body_facts(path, base, "\n".join(head)):
-            fact, finding = _in_symbol_entry(ctx, fd.old_path, head, by_qual.get(b.symbol, f"{path}:{b.symbol}"), b)
+    for fd, base, head in _changed_python(ctx):
+        by_qual = {qual_of(n.id): n.id for n in ctx.hix.by_file.get(fd.new_path, [])}
+        for b in body_facts(fd.new_path, base, "\n".join(head)):
+            if not (on_module if b.kind in MODULE_KINDS else on_body):
+                continue
+            readers = _readers(ctx, b.path, b.name) if b.kind in MODULE_KINDS else None
+            fact, finding = _in_symbol_entry(ctx, fd.old_path, head, by_qual.get(b.symbol, f"{b.path}:{b.symbol}"), b, readers)
             facts.append(fact)
             findings.append(finding)
     return facts, findings
 
 
-def _in_symbol_entry(ctx: Context, old_path: str | None, head: list[str], sid: str, b: Any) -> tuple[Fact, Finding]:
-    """One body fact as a ``body`` Fact and an ``in-symbol-<kind>`` Finding, with the base line for a removed guard."""
+def _changed_python(ctx: Context) -> Iterator[tuple[Any, str | None, list[str]]]:
+    """Each changed non-test ``.py`` file with its base text (None when new) and its head lines."""
+    for fd in ctx.diff.files:
+        if fd.new_path and fd.new_path.endswith(".py") and not is_test_path(fd.new_path):
+            yield fd, ("\n".join(ctx.base.lines(fd.old_path)) if fd.old_path else None), ctx.head.lines(fd.new_path)
+
+
+def _readers(ctx: Context, path: str, name: str) -> list[str]:
+    """Other files that import *path*: those importing *name* from it when the graph has that symbol, else any."""
+    ix = ctx.hix
+
+    def importers(ids: list[str]) -> list[str]:
+        files = {ix.file_of(e.source_id) for i in ids for e in ix.incoming.get(i, []) if e.type == EdgeType.IMPORTS}
+        return sorted(files - {path})
+
+    own = [i for i in ix.incoming if i.startswith(f"{path}:")]  # the file and every node in it: constants too
+    named = [i for i in own if name and i[len(path) + 1 :].split(":", 1)[0] == name]
+    return importers(named) or importers(own)
+
+
+def _in_symbol_entry(
+    ctx: Context, old_path: str | None, head: list[str], sid: str, b: Any, readers: list[str] | None = None
+) -> tuple[Fact, Finding]:
+    """One body fact as a ``body`` Fact and an ``in-symbol-<kind>`` Finding, with the base line for a removed guard and,
+    for a module statement, the files that read it (*readers*)."""
     from code_intel.review.model import Evidence
 
     kind = b.kind.replace("_", " ")
     code = _line_text(head, b.line)
-    fact = Fact(f"body:{b.path}:{b.line}:{b.kind}", "body", sid, b.path, b.line, code, f"{kind}: {b.what}; can break: {b.risk}")
+    read = _read_by(readers)
+    fact = Fact(f"body:{b.path}:{b.line}:{b.kind}", "body", sid, b.path, b.line, code, f"{kind}: {b.what}{read}; can break: {b.risk}")
     evidence = [Evidence(b.path, b.line, b.what, code, "RIGHT", f"in-symbol {kind}", ctx.in_diff(b.path, b.line))]
     if b.base_line and old_path:
         old = _line_text(ctx.base.lines(old_path), b.base_line)
@@ -560,7 +590,7 @@ def _in_symbol_entry(ctx: Context, old_path: str | None, head: list[str], sid: s
         severity="info",
         confidence=0.5,
         title=f"{kind} in {b.symbol}: {b.what}"[:300],
-        message=f"What can break: {b.risk}.",
+        message=f"What can break: {b.risk}.{read}",
         path=b.path,
         line=b.line,
         symbol=sid,
@@ -568,6 +598,16 @@ def _in_symbol_entry(ctx: Context, old_path: str | None, head: list[str], sid: s
         tags=["in-symbol", b.kind],
     )
     return fact, finding
+
+
+def _read_by(readers: list[str] | None) -> str:
+    """``; read by 3 files: a.py, b.py, c.py`` (five named at most), ``; no other file imports it``, or '' (not asked)."""
+    if readers is None:
+        return ""
+    if not readers:
+        return "; no other file imports it"
+    more = f" and {len(readers) - 5} more" if len(readers) > 5 else ""
+    return f"; read by {len(readers)} file(s): {', '.join(readers[:5])}{more}"
 
 
 def _line_text(lines: list[str], line: int) -> str:
