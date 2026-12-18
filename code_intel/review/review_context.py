@@ -14,6 +14,7 @@ schema is :data:`SCHEMA`; :func:`markdown` renders the same content for a prompt
 from __future__ import annotations
 
 import importlib
+import re
 import time
 import weakref
 from collections.abc import Callable, Iterable
@@ -111,12 +112,16 @@ def build(
     page: int = 1,
     generators: Iterable[Generator] | None = None,
     every: bool = False,
+    peers: bool = False,
 ) -> dict[str, Any]:
     """The review context of *report* (see :data:`SCHEMA`): every flag, ranked, with its proof and context, within
     *tokens*. *flag* with *page*: that flag's context alone, the given page of :data:`PAGE` items. *generators*: the
     plug-ins that add flags; None runs :func:`default_generators`, ``()`` none. One that fails is named in the notes;
     the other flags are still built. *every*: every flag with every context item, nothing fitted or paged: the file a
-    process without the review answers this call from (:func:`answer_from`)."""
+    process without the review answers this call from (:func:`answer_from`). *peers*: the change's peers and contracts
+    block under ``peers`` (:func:`peers_text`), in the whole answer, not in one flag's page. Off by default: the
+    review's own prompts already carry the block in their reach context; ``code-intel review-context --peers`` turns it
+    on, so an agent that reads this answer sees it too."""
     started = time.perf_counter()
     extra: list[dict[str, Any]] = []
     failed: list[str] = []
@@ -148,6 +153,8 @@ def build(
         "omitted": fitted["omitted"],
         "notes": [f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems] + list(map(unseen_note, report.not_in_graph)) + failed,
     }
+    if peers and flag is None:
+        out["peers"] = peers_text(report)
     out["timings"]["context_s"] = round(time.perf_counter() - started, 3)
     return out
 
@@ -155,9 +162,23 @@ def build(
 def answer_from(full: dict[str, Any], *, tokens: int = DEFAULT_TOKENS, flag: str | None = None, page: int = 1) -> dict[str, Any]:
     """:func:`build`'s answer for *tokens*, *flag* and *page*, made from *full*, an earlier ``build(..., every=True)``
     (``code-intel review-context --all --format json``) instead of the review: the same flags, fitted and paged the
-    same way. A *full* written without ``every`` holds only each flag's first page; it still answers, from that."""
+    same way. A *full* written without ``every`` holds only each flag's first page; it still answers, from that. Its
+    peers block comes with the whole answer, not with one flag's page, as :func:`build` gives it."""
     flags = sorted((dict(f) for f in full.get("flags") or []), key=lambda f: f.get("rank", 10**6))
-    return {k: v for k, v in full.items() if k not in ("budget", "flags", "omitted")} | _answer(flags, tokens, flag, page)
+    per_answer = {"budget", "flags", "omitted"} | ({"peers"} if flag is not None else set())
+    return {k: v for k, v in full.items() if k not in per_answer} | _answer(flags, tokens, flag, page)
+
+
+def peers_text(report: Report) -> str:
+    """The change's peers and contracts block (:func:`code_intel.review.peers.section`): the contracts of the
+    repository's functions it calls, how other code calls them, and the other code that reads or writes the data it
+    touches. "" when it found nothing, or when the review has no graphs to look in (its notes say why). The block has
+    its own caps, apart from the flags' token budget."""
+    if report.context is None:
+        return ""
+    from code_intel.review.peers import section  # the graph walks; only a review that asks for the block loads them
+
+    return section(report.context)[0]
 
 
 def _answer(flags: list[dict[str, Any]], tokens: int, flag: str | None, page: int) -> dict[str, Any]:
@@ -368,4 +389,15 @@ def markdown(ctx: dict[str, Any]) -> str:
             lines += [f"{i['kind']} ({place}), {i['why']}:", "```", i["code"], "```"]
         if f["more"]["remaining"]:
             lines.append(f"({f['more']['remaining']} more context items: review_context(flag={f['id']}, page=2))")
+    if ctx.get("peers"):  # the block's own heading, raised to this answer's level so a reader sees one heading
+        heading, _, rest = ctx["peers"].partition("\n")
+        lines += ["", "## " + heading.lstrip("#").strip(), _ROW_SITE.sub(r"\1(\2)", rest.rstrip())]
     return "\n".join(lines)
+
+
+#: the place a peers row starts with (``- path:line in ...``, ``also path:line in ...``). Written ``(path:line)`` here,
+#: as every other site of this answer, so a relay that keeps the sites a reply showed keeps these too. The JSON's
+#: ``peers`` keeps the builder's rows as they are. Rows sit at most 4 spaces in (a contract head at 0, a field site at
+#: 2, an ``also`` at 4); a sibling's quoted code sits at 8, and a line of it can begin like a place
+#: (``self.data[start.x:10``), so it is never read as a row.
+_ROW_SITE = re.compile(r"^( {0,4}(?:- )?(?:also )?)([^\s():`\[\]]+\.\w+:\d+)(?= )", re.MULTILINE)

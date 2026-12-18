@@ -759,8 +759,13 @@ def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) 
               help="Every flag with all its context, no budget: the file `code-intel serve --review-context` pages from")
 @click.option("--cache/--no-cache", default=True, show_default=True,
               help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
+@click.option("--peers/--no-peers", "peers", default=False, show_default=True,
+              help="After the flags, the peers and contracts of the change, as `code-intel review --peers` shows them: "
+                   "the contracts of the repository's functions it calls, how other code calls them, and the other "
+                   "code that reads or writes the data it touches (the JSON's peers key). Off until an A/B measures "
+                   "it, as in review")
 def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_id: str | None, page: int, fmt: str,
-                           every: bool, cache: bool) -> None:
+                           every: bool, cache: bool, peers: bool = False) -> None:
     """Every flag code-intel raises about a change, each with its proof and the code behind it (in the change and
     outside it), ranked within a token budget, in one call and with no model: what a model reviewing the change reads
     first. A flag's 'more' names the calls that show what did not fit. The review skill runs it with no RANGE when it
@@ -770,7 +775,7 @@ def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_
     if every and flag_id is not None:
         raise click.UsageError("--all writes every flag whole; it takes no --flag")
     report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
-    out = build(report, tokens=tokens, flag=flag_id, page=page, every=every)
+    out = build(report, tokens=tokens, flag=flag_id, page=page, every=every, peers=peers)
     click.echo(json.dumps(out, indent=1) if fmt == "json" else markdown(out))
 
 
