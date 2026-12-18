@@ -1,0 +1,114 @@
+"""eval/review/stage_ledger.py: was a missed gold ever drafted, and which stage dropped it? Model-free, counts only."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from eval.review import stage_ledger as sl
+
+CART = "shop/cart.py"
+GOLD = sl.gold_of({"gold": [CART, 40, 42], "defect": "g1", "arm": "now4f"})
+
+
+def review(*, units=(), claims=(), issues=(), pre_existing=(), flags=(), stats=None):
+    """One review JSON in the pin's shape: unit drafts, claims before grounding (path, line, gate), the final issues."""
+    return {
+        "issues": [{"path": p, "line": n} | extra for p, n, *rest in issues for extra in [rest[0] if rest else {}]],
+        "pre_existing": [{"path": p, "line": n} for p, n in pre_existing],
+        "graph_flags": [{"path": p, "line": n} for p, n in flags],
+        "stats": {
+            "units": [{"id": f"u{k}", "issues": [{"path": p, "line": n, "what": "x"}]} for k, (p, n) in enumerate(units)],
+            "pre_gate_issues": [{"path": p, "line": n, "what": "x", "gate": g} for p, n, g in claims],
+        }
+        | (stats or {}),
+    }
+
+
+def stage(r, gold=GOLD, **kw):
+    return sl.first_loss(r, gold, near_lines=10, top=kw.get("top", 5), gates=kw.get("gates", {}))
+
+
+@pytest.mark.parametrize(
+    ("r", "where"),
+    [
+        (review(), "never-drafted"),
+        (review(units=[(CART, 120)], claims=[(CART, 120, "kept")]), "never-drafted"),  # drafts elsewhere in the file
+        (review(units=[(CART, 41)]), "union"),  # a unit drafted it; no claim near it reached grounding
+        (review(claims=[(CART, 41, "not grounded: not on or near a changed line")]), "grounding"),
+        (review(claims=[(CART, 41, "kept")], pre_existing=[(CART, 41)]), "pre-existing"),
+        (review(claims=[(CART, 41, "kept")], issues=[(CART, 90)]), "merged-away"),
+        (review(claims=[(CART, 41, "kept")], flags=[(CART, 41)]), "flags-cut"),
+        (review(claims=[(CART, 41, "kept")], issues=[(CART, 1), (CART, 2), (CART, 3), (CART, 4), (CART, 5), (CART, 41)]), "final-cut"),
+        (review(claims=[(CART, 50, "kept")], issues=[(CART, 50)]), "kept"),  # 8 past the span: within the scorer's 10
+    ],
+)
+def test_each_missed_gold_gets_the_first_stage_that_lost_it(r, where):
+    assert stage(r) == where
+
+
+def test_a_draft_near_one_of_the_golds_sites_counts():
+    gold = sl.gold_of({"gold": [CART, 40, 42], "sites": [["shop/api.py", 7, 7]], "id": "g2"})
+    assert (gold.id, stage(review(claims=[("shop/api.py", 9, "kept")], issues=[("shop/api.py", 9)]), gold)) == ("g2", "kept")
+
+
+def test_an_address_all_risk_at_a_placed_item_is_a_draft():
+    """A RISK answer to a numbered fact placed at the gold drafted it, even if its issue never reached grounding."""
+    record = {
+        "items": [{"n": "E7", "path": CART, "line": 41}, {"n": "C1", "path": CART, "line": 300}],
+        "answers": [{"n": "E7", "verdict": "RISK", "draw": 0}, {"n": "C1", "verdict": "SAFE", "draw": 0}],
+    }
+    r = review(stats={"address_all": record})
+    assert stage(r) == "union" and sl.drafts(r, GOLD, 10).sources == ["address-risk"]
+    record["answers"][0]["verdict"] = "SAFE"
+    assert stage(r) == "never-drafted"
+
+
+def test_a_never_drafted_gold_says_what_could_have_hidden_a_draft():
+    """A redraw that answered more replaced a draw's answer, a looped draw was asked again, a unit's numbers were
+    asked again: the replaced answer's drafts are recorded nowhere."""
+    stats = {"address_all": {"redraws": {"count": 2}}, "model_loops": {"redrawn": 1}}
+    r = review(stats=stats)
+    r["stats"]["units"] = [{"id": "u1", "issues": [], "address_redraws": ["u1"]}]
+    assert sl.drafts(r, GOLD, 10).hidden == ["address-redraw", "loop-redraw", "unit-redraw"]
+    assert sl.drafts(review(), GOLD, 10).hidden == []
+
+
+def test_an_extra_gate_of_a_later_pin_is_read_after_grounding():
+    gates = {"none-gate": "stats.none_gate"}
+    r = review(claims=[(CART, 41, "kept")], stats={"none_gate": [{"path": CART, "line": 41, "kept": False}]})
+    assert stage(r, gates=gates) == "none-gate"
+    r["stats"]["none_gate"][0]["kept"] = True
+    assert stage(r, gates=gates) == "merged-away"
+    assert stage(review(claims=[(CART, 41, "kept")], issues=[(CART, 41)]), gates=gates) == "kept"  # no records: n/a
+
+
+def test_a_final_cut_says_whether_the_other_family_disputed_it():
+    issues = [(CART, k) for k in (1, 2, 3, 4, 5)] + [(CART, 41, {"disputed": True})]
+    row = sl.ledger_row(review(claims=[(CART, 41, "kept")], issues=issues), GOLD, near_lines=10, top=5, gates={})
+    assert (row["stage"], row["disputed"], row["drafted_in"]) == ("final-cut", True, ["claim"])
+
+
+def test_the_command_line_prints_counts_and_keeps_no_text(tmp_path, capsys):
+    reviews = {
+        "a.json": review(),
+        "b.json": review(units=[(CART, 41)], claims=[(CART, 41, "not grounded: no such symbol")]),
+        "c.json": review(claims=[(CART, 41, "kept")], issues=[(CART, 41)]),
+    }
+    for name, r in reviews.items():
+        (tmp_path / name).write_text(json.dumps(r))
+    runs = [{"review": name, "gold": {"path": CART, "start": 40, "end": 42}, "gold_id": name[0], "arm": "now4f"} for name in reviews]
+    (tmp_path / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in runs))
+    out = tmp_path / "rows.jsonl"
+    assert sl.main(["--runs", str(tmp_path / "runs.jsonl"), "--out", str(out)]) == 0
+    arm = json.loads(capsys.readouterr().out)["arms"]["now4f"]
+    assert (arm["golds"], arm["never_drafted"], arm["drafted_then_dropped"], arm["kept_at_gold"]) == (3, 1, 1, 1)
+    assert arm["by_stage"] == {"never-drafted": 1, "grounding": 1, "kept": 1} and arm["drafted_in"] == {"unit": 1, "claim": 2}
+    rows = out.read_text()
+    assert "what" not in rows and CART not in rows  # stage and sources only: no text, no path
+
+
+def test_a_bad_gate_spec_is_refused():
+    with pytest.raises(ValueError, match=r"NAME=stats\.key"):
+        sl.main(["--runs", "x.jsonl", "--gate", "none"])
