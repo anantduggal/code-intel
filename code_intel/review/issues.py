@@ -287,6 +287,7 @@ def _graph_issue(f: Finding) -> Issue:
         "blocker" if proof else "major", f.path, f.line, f.title, cites, f.suggestion, qual_of(f.symbol) if f.symbol else "", "graph", why
     )
     issue.fix_at = [f"{e.path}:{e.line}" for e in f.evidence if e.line and not e.in_diff and e.note.startswith("ImportError")]
+    issue.side = "LEFT" if f.side == "LEFT" else ""  # a finding on removed code keeps its base line as a base line
     return issue
 
 
@@ -295,7 +296,7 @@ def fix_here(issues: list[Issue], report: Report) -> list[Issue]:
     already holds (within ``_SAME_PLACE`` lines). A review comment on the change says what breaks; this one, at the
     importer a removal breaks or the docstring a list now validates, says where to change it."""
     ctx = report.context
-    held = [(i.path, i.line or 0) for i in issues]
+    held = [(i.path, i.line or 0) for i in issues if i.side != "LEFT"]  # a fix site is a head line: base lines hold none
     out: list[Issue] = []
     for issue in issues:
         for site in issue.fix_at:
@@ -531,10 +532,11 @@ def confidence_of(raw: dict[str, Any]) -> int | None:
 
 def _joined(graph: list[Issue], model: list[Issue]) -> list[Issue]:
     """The graph's issues, each taking the model's clearer sentence, fix and evidence when the model found the same
-    place, then the model's other issues. The graph's severity stands: it rests on proof or on a rule."""
+    place (same path, same side, within ``_SAME_PLACE`` lines: a base line and a head line of one number are different
+    code), then the model's other issues. The graph's severity stands: it rests on proof or on a rule."""
     out, rest = list(graph), []
     for m in model:
-        g = next((g for g in graph if g.path == m.path and abs((g.line or 0) - (m.line or 0)) <= _SAME_PLACE), None)
+        g = next((g for g in graph if g.path == m.path and g.side == m.side and abs((g.line or 0) - (m.line or 0)) <= _SAME_PLACE), None)
         if g is None:
             rest.append(m)
             continue
