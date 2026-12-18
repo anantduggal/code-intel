@@ -110,11 +110,13 @@ def build(
     flag: str | None = None,
     page: int = 1,
     generators: Iterable[Generator] | None = None,
+    every: bool = False,
 ) -> dict[str, Any]:
     """The review context of *report* (see :data:`SCHEMA`): every flag, ranked, with its proof and context, within
     *tokens*. *flag* with *page*: that flag's context alone, the given page of :data:`PAGE` items. *generators*: the
     plug-ins that add flags; None runs :func:`default_generators`, ``()`` none. One that fails is named in the notes;
-    the other flags are still built."""
+    the other flags are still built. *every*: every flag with every context item, nothing fitted or paged: the file a
+    process without the review answers this call from (:func:`answer_from`)."""
     started = time.perf_counter()
     extra: list[dict[str, Any]] = []
     failed: list[str] = []
@@ -128,25 +130,45 @@ def build(
     flags.sort(key=_rank)
     for n, f in enumerate(flags, 1):
         f["rank"] = n
-    if flag is not None:
-        flags = [_page(f, page) for f in flags if f["id"] == flag]
-        used, omitted = sum(_cost(f) for f in flags), {"flags": 0, "context_items": 0}
+    if every:
+        flags = [f | {"more": _more(f, 0)} for f in flags]
+        budget = {"tokens": None, "used": sum(_cost(f) for f in flags), "cut": False, "every": True}
+        fitted = {"budget": budget, "flags": flags, "omitted": {"flags": 0, "context_items": 0}}
     else:
-        flags, used, omitted = _fit(flags, tokens)
+        fitted = _answer(flags, tokens, flag, page)
     out = {
         "schema": SCHEMA,
         "base": {"ref": report.base, "sha": report.base_sha},
         "head": {"ref": report.head, "sha": report.head_sha},
         "timings": dict(report.stats.get("timings", {})),
-        "budget": {"tokens": tokens, "used": used, "cut": bool(omitted["flags"] or omitted["context_items"])},
+        "budget": fitted["budget"],
         "changed": [_changed(c) for c in report.changed],
-        "flags": flags,
+        "flags": fitted["flags"],
         "context": {"tests": [{"symbol": c.id, "tests": c.tests} for c in report.changed if c.tests]},
-        "omitted": omitted,
+        "omitted": fitted["omitted"],
         "notes": [f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems] + failed,
     }
     out["timings"]["context_s"] = round(time.perf_counter() - started, 3)
     return out
+
+
+def answer_from(full: dict[str, Any], *, tokens: int = DEFAULT_TOKENS, flag: str | None = None, page: int = 1) -> dict[str, Any]:
+    """:func:`build`'s answer for *tokens*, *flag* and *page*, made from *full*, an earlier ``build(..., every=True)``
+    (``code-intel review-context --all --format json``) instead of the review: the same flags, fitted and paged the
+    same way. A *full* written without ``every`` holds only each flag's first page; it still answers, from that."""
+    flags = sorted((dict(f) for f in full.get("flags") or []), key=lambda f: f.get("rank", 10**6))
+    return {k: v for k, v in full.items() if k not in ("budget", "flags", "omitted")} | _answer(flags, tokens, flag, page)
+
+
+def _answer(flags: list[dict[str, Any]], tokens: int, flag: str | None, page: int) -> dict[str, Any]:
+    """The budget, flags and omitted counts of one answer over the ranked *flags*: one flag's page, or all fitted."""
+    if flag is not None:
+        flags = [_page(f, page) for f in flags if f["id"] == flag]
+        used, omitted = sum(_cost(f) for f in flags), {"flags": 0, "context_items": 0}
+    else:
+        flags, used, omitted = _fit(flags, tokens)
+    cut = bool(omitted["flags"] or omitted["context_items"])
+    return {"budget": {"tokens": tokens, "used": used, "cut": cut}, "flags": flags, "omitted": omitted}
 
 
 def flag_of(report: Report, f: Finding, *, context: bool = True) -> dict[str, Any]:

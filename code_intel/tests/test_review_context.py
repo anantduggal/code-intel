@@ -162,3 +162,57 @@ def test_a_generator_runs_once_per_report_and_a_block_that_shows_a_site_replaces
     elsewhere = block | {"line": cited + 40, "end_line": cited + 45}  # same file, not the cited line: the site stays
     kept = review_context.build(report, generators=(lambda _r: [base | {"proof": [], "context": [elsewhere]}],))
     assert site in next(f for f in kept["flags"] if f["id"] == base["id"])["context"]
+
+
+def test_all_keeps_every_context_item_and_a_file_of_it_answers_as_the_review_does(git_repo):
+    import json
+
+    report = _report(git_repo)
+    base = next(f for f in review_context.build(report, generators=())["flags"] if f["rule"] == "contract-change")
+    many = [
+        {"kind": "caller", "path": f"shop/m{n}.py", "line": 3, "end_line": 5, "symbol": "", "in_pr": False, "why": "w", "code": f"c{n}"}
+        for n in range(review_context.PAGE + 3)
+    ]
+
+    def gen(_report):
+        return [base | {"id": "many", "rule": "contract-change", "proof": [], "context": many}]
+
+    every = review_context.build(report, generators=(gen,), every=True)
+    flag = next(f for f in every["flags"] if f["id"] == "many")
+    assert len(flag["context"]) == len(many) and flag["more"]["remaining"] == 0 and every["budget"]["every"]
+    full = json.loads(json.dumps(every))  # as a server reads it from the file
+
+    def same(answer, built):
+        return (
+            json.dumps(answer["flags"], sort_keys=True) == json.dumps(built["flags"], sort_keys=True)
+            and answer["omitted"] == built["omitted"]
+        )
+
+    for tokens in (review_context.DEFAULT_TOKENS, 200):  # the first page as the review's call gives it, cut or not
+        assert same(review_context.answer_from(full, tokens=tokens), review_context.build(report, generators=(gen,), tokens=tokens))
+    page2 = review_context.answer_from(full, flag="many", page=2)
+    assert same(page2, review_context.build(report, generators=(gen,), flag="many", page=2))
+    assert [i["code"] for i in page2["flags"][0]["context"]] == [f"c{n}" for n in range(review_context.PAGE, len(many))]
+
+
+def test_the_cli_writes_every_flag_whole_with_all_and_refuses_all_with_a_flag(git_repo):
+    import json
+
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", CART)
+    repo.write("shop/api.py", API)
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD)
+    repo.commit("an empty cart has no total")
+    args = ["review-context", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--all"]
+    res = CliRunner().invoke(cli, args)
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["budget"]["every"] and all(f["more"]["remaining"] == 0 for f in data["flags"])
+    res = CliRunner().invoke(cli, [*args, "--flag", data["flags"][0]["id"]])
+    assert res.exit_code == 2 and "--all" in res.output

@@ -10,6 +10,11 @@ reply that names none, and every reply without the file, is unchanged.
 
 A place is flagged when it is within :data:`NEAR` lines of a flag's proof site or its own place, or when it is the
 first line of the symbol that holds one (a row names a symbol by its definition's line).
+
+The same file lets the server answer review_context itself (:func:`review_context_reply`): every flag, ranked, with its
+proof and code, or one flag's next page, as the review's own review_context call gives them. A model whose prompt
+carries the first page can follow its "review_context(flag=<id>, page=2)" pointers. The file pages fully when written
+with ``--all``.
 """
 
 from __future__ import annotations
@@ -34,6 +39,11 @@ NEAR = 2
 #: At most this many flagged places are put first in one reply.
 TOP = 8
 DIVIDER = "--- the full reply ---"
+REVIEW_CONTEXT_DESCRIPTION = (
+    "Every flag code-intel's checks raise on the change under review, ranked, each with its proof sites and the code "
+    "involved. If your prompt already carries its first page, call it for a flag's next page (flag=<id>, page=2) or a "
+    "flag that did not fit; otherwise call it before judging the change."
+)
 #: ``path:line`` as the replies write a place: ``name [path:line]``, ``(path:line)``, ``path:line-last``.
 _PLACE = re.compile(r"((?:[\w.@+-]+/)*[\w.@+-]+\.[A-Za-z]\w*):(\d+)")
 #: A row's own list number or heading marks, dropped when the row is listed again under FLAGGED PLACES.
@@ -79,13 +89,17 @@ class Flagged:
     @classmethod
     def load(cls, symbols: SymbolIndex | None = None, env: Mapping[str, str] | None = None) -> Flagged | None:
         """The flagged places of the file :data:`ENV` names, or None when it names none (replies stay as they are)."""
-        name = (os.environ if env is None else env).get(ENV)
-        if not name:
+        return cls.of(load_review_context(env), symbols)
+
+    @classmethod
+    def of(cls, ctx: Mapping[str, Any] | None, symbols: SymbolIndex | None = None) -> Flagged | None:
+        """The flagged places of the review context *ctx* (:func:`load_review_context`), or None without one."""
+        if ctx is None:
             return None
         try:
-            return cls(json.loads(Path(name).read_text()), symbols)
-        except (OSError, ValueError, TypeError, AttributeError):
-            logger.warning("%s=%s is not a review context; replies are not marked", ENV, name, exc_info=True)
+            return cls(ctx, symbols)
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("%s is not a review context; replies are not marked", ENV, exc_info=True)
             return None
 
     def flags_at(self, path: str, line: int) -> list[Flag]:
@@ -113,6 +127,40 @@ class Flagged:
         head += [f"FLAG {n}. {_ROW_MARK.sub('', lines[i].strip())}  {marks(i)}" for n, i in enumerate(first, 1)]
         body = [f"{line.rstrip()}  FLAG {marks(i)}" if i in marked else line for i, line in enumerate(lines)]
         return "\n".join([*head, "", DIVIDER, "", *body])
+
+
+def load_review_context(env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """The review context in the file :data:`ENV` names, or None when it names none or the file is not one."""
+    name = (os.environ if env is None else env).get(ENV)
+    if not name:
+        return None
+    try:
+        ctx = json.loads(Path(name).read_text())
+    except (OSError, ValueError):
+        logger.warning("%s=%s is not a review context; replies are not marked", ENV, name, exc_info=True)
+        return None
+    if not isinstance(ctx, dict):
+        logger.warning("%s=%s is not a review context; replies are not marked", ENV, name)
+        return None
+    return ctx
+
+
+def review_context_reply(ctx: Mapping[str, Any], tokens: int, flag: str | None, page: int) -> str:
+    """The review_context tool's reply from the review context *ctx*: what the review's own call gives for *tokens*
+    (at most the review's cap), or *flag*'s *page*. A page the file does not hold (written without ``--all``) and a
+    flag it does not have are said so, never answered with an empty page."""
+    from code_intel.review.graph_tools import MAX_REVIEW_CONTEXT_TOKENS
+    from code_intel.review.review_context import answer_from, markdown
+
+    ids = [str(f.get("id")) for f in ctx.get("flags") or []]
+    if flag is not None and flag not in ids:
+        return f"No flag `{flag}` on this change. Its flags, by rank: {', '.join(ids) or 'none'}."
+    if flag is not None and page > 1 and not (ctx.get("budget") or {}).get("every"):
+        return (
+            f"Page {page} of flag `{flag}` is not in this server's review context: it was written without --all, so it "
+            "holds each flag's first page. Read the flagged code with context, callers or impact instead."
+        )
+    return markdown(answer_from(dict(ctx), tokens=min(int(tokens), MAX_REVIEW_CONTEXT_TOKENS), flag=flag, page=int(page)))
 
 
 def _int(x: Any) -> int | None:

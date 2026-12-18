@@ -46,6 +46,10 @@ OPTIONAL_TOOLS: tuple[str, ...] = (
     *ADVANCED_TOOLS,  # trace, ...: code_intel/advanced (group name "advanced")
 )
 
+#: Served whenever the server is given a change's review context (code_intel.mcp.flagged), whatever
+#: CODE_INTEL_TOOLS says: a model reviewing that change always has code-intel's flags.
+REVIEW_TOOL = "review_context"
+
 
 def enabled_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
     """The tool names to serve, from ``CODE_INTEL_TOOLS`` (comma-separated names, ``core`` and ``all``)."""
@@ -120,8 +124,10 @@ def prune_tools(mcp: object, enabled: Iterable[str]) -> list[str]:
 def instructions(enabled: Iterable[str]) -> str:
     """Short server instructions: when to reach for these tools. The tool descriptions say what each one does."""
     on = set(enabled)
-    extra = sorted(on - set(CORE_TOOLS))
+    extra = sorted(on - set(CORE_TOOLS) - {REVIEW_TOOL})
     text = "Code graph of this repo: definitions, callers, change impact. Faster than grep."
+    if REVIEW_TOOL in on:
+        text += f" {REVIEW_TOOL}: every flag code-intel's checks raise on the change under review, with its code."
     if extra:
         text += " Also: " + ", ".join(extra) + "."
         text += " Their scope argument takes 'fe' (frontend), 'be' (backend), 'cross' (shared flags) or null (all)."
