@@ -350,6 +350,11 @@ It is a note on process, not a bug finding, so it is off by default.
   past fix undone. Each hypothesis is decided by the query that could disprove it, and each claim cites a `path:line`
   the graph returned.
 
+`code-intel setup --review` also registers the server with every tool served (`CODE_INTEL_TOOLS=all`, see
+[decision 0143](decisions/0143-setup-review-serves-the-tools-the-pack-calls.md)): the skills and agents call `why`,
+`coupling`, `tests_for`, `detect_changes` and `diff_impact`, which the default core set leaves out. `--tools` names
+another set. A later `code-intel setup` without `--review` or `--tools` registers the default again.
+
 `code-intel setup` itself writes the same loop as a short rule into CLAUDE.md, AGENTS.md and the Cursor rules, whenever
 `impact` is served.
 

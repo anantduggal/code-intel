@@ -43,6 +43,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+ENV_TOOLS = "CODE_INTEL_TOOLS"  # the server reads its tool groups from this variable
 SERVER_NAME = "codeintel"  # Claude Code shows the tools as mcp__codeintel__<tool>
 BLOCK_START = "<!-- code-intel:start -->"
 BLOCK_END = "<!-- code-intel:end -->"
@@ -198,10 +199,12 @@ def apply_claude_hook(path: Path, command: str | None, dry_run: bool) -> Change:
     return Change(path, "updated" if exists else "created", "PostToolUse Grep hook")
 
 
-def server_entry(python: str, db: str) -> dict:
+def server_entry(python: str, db: str, tools: str | None = None) -> dict:
     """The stdio server definition. ``-P`` keeps the project directory off ``sys.path``, so a repository that has
-    its own ``code_intel/`` package (or any package the server imports) cannot shadow the installed one."""
-    return {"command": python, "args": ["-P", "-m", "code_intel.mcp.server", "--db", db], "env": {}}
+    its own ``code_intel/`` package (or any package the server imports) cannot shadow the installed one. *tools*
+    (``CODE_INTEL_TOOLS``) is written into the entry: the agent starts the server, so a value in the shell that ran
+    setup would not reach it."""
+    return {"command": python, "args": ["-P", "-m", "code_intel.mcp.server", "--db", db], "env": {ENV_TOOLS: tools} if tools else {}}
 
 
 @dataclass
@@ -308,8 +311,9 @@ def _toml_str(s: str) -> str:
 
 def codex_block(entry: dict) -> str:
     args = ", ".join(_toml_str(a) for a in entry["args"])
+    env = ", ".join(f"{k} = {_toml_str(v)}" for k, v in entry["env"].items())
     return (f"{TOML_START}\n[mcp_servers.{SERVER_NAME}]\ncommand = {_toml_str(entry['command'])}\n"
-            f"args = [{args}]\n{TOML_END}\n")
+            f"args = [{args}]\n" + (f"env = {{ {env} }}\n" if env else "") + f"{TOML_END}\n")
 
 
 def apply_codex(path: Path, entry: dict | None, dry_run: bool) -> Change:
@@ -367,11 +371,12 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
 
 def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = None, dry_run: bool = False,
               remove: bool = False, env: dict[str, str] | None = None, grep_hook: bool = False,
-              no_mcp: bool = False) -> tuple[list[Change], str]:
+              no_mcp: bool = False, tools: str | None = None) -> tuple[list[Change], str]:
     """Apply (or with ``remove`` undo) the setup in ``repo``. Returns the changes and the rules block.
 
     ``grep_hook`` adds the Claude Code Grep hook (``--remove`` always takes it out). ``no_mcp`` leaves the MCP
-    registrations and the rules blocks untouched."""
+    registrations and the rules blocks untouched. ``tools`` is the server's ``CODE_INTEL_TOOLS``, written into every
+    registration; the rules then name the tools it serves."""
     repo = repo.resolve()
     agents = [a.strip().lower() for a in agents if a.strip()]
     bad = [a for a in agents if a not in AGENTS]
@@ -387,8 +392,8 @@ def run_setup(repo: Path, db: str, agents: Iterable[str], python: str | None = N
         raise ValueError("--grep-hook is a Claude Code hook: include claude in --agents")
     if no_mcp and not grep_hook and not remove:
         raise ValueError("--no-mcp with nothing else to set up: add --grep-hook")
-    entry = None if remove else server_entry(python or sys.executable, db_ref)
-    block = None if remove else rules_block(served_tools(env), db_ref, grep_hook=grep_hook)
+    entry = None if remove else server_entry(python or sys.executable, db_ref, tools)
+    block = None if remove else rules_block(served_tools({ENV_TOOLS: tools} if tools else env), db_ref, grep_hook=grep_hook)
     changes: list[Change] = []
     if no_mcp:
         agents = []  # MCP registrations and rules untouched

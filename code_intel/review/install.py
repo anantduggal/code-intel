@@ -14,6 +14,12 @@ from pathlib import Path
 
 MARKER = "<!-- managed by `code-intel setup --review`; rewritten on every run -->"
 
+#: what ``setup --review`` serves unless ``--tools`` says otherwise. The pack's skills and agents call tools beyond the
+#: default core (why, coupling, tests_for, detect_changes, diff_impact), and a tool the server does not serve is
+#: skipped without a word. "all" is also the set the review's agent runs are measured with, so a user gets the
+#: review that was measured.
+REVIEW_TOOLS = "all"
+
 
 @dataclass
 class Change:
