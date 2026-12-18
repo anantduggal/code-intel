@@ -328,3 +328,64 @@ def test_gh_eval_reads_expressions_as_github_does() -> None:
     for broken in ("github.ref (", "github.ref ==", "&& github.ref"):
         with pytest.raises(ValueError):
             gh_eval(broken, ctx)
+
+
+def _rerun_script():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("rerun_unacquired", ROOT / ".github" / "scripts" / "rerun_unacquired.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# What GitHub's jobs API says of a job no runner picked up (no runner name, no step), one that ran green, one that ran red.
+NO_RUNNER = {"name": "pytest (macos-latest, Python 3.12)", "conclusion": "cancelled", "runner_name": "", "steps": []}
+GREEN = {"name": "lint", "conclusion": "success", "runner_name": "GitHub Actions 7", "steps": [{"name": "ruff", "conclusion": "success"}]}
+RAN_RED = {"name": "pytest (macos-latest, Python 3.12)", "conclusion": "failure", "runner_name": "GitHub Actions 9",
+           "steps": [{"name": "Tests", "conclusion": "failure"}]}  # fmt: skip
+
+
+def test_a_run_whose_failed_jobs_never_got_a_runner_is_re_run() -> None:
+    rerun, why = _rerun_script().decide([GREEN, NO_RUNNER])
+    assert rerun and "never got a runner" in why
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [[GREEN, RAN_RED], [NO_RUNNER, RAN_RED], [GREEN], [{**NO_RUNNER, "runner_name": "GitHub Actions 3"}]],
+    ids=["a job ran and failed", "one never got a runner, another ran and failed", "nothing failed", "a runner, no step"],
+)
+def test_a_real_failure_or_no_failure_is_never_re_run(jobs: list) -> None:
+    rerun, _ = _rerun_script().decide(jobs)
+    assert not rerun
+
+
+def test_the_re_run_is_asked_only_when_decided() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fetch_with(jobs: list):
+        def fetch(method: str, path: str):
+            calls.append((method, path))
+            return {"jobs": jobs} if method == "GET" else None
+
+        return fetch
+
+    mod = _rerun_script()
+    mod.run(fetch_with([GREEN, NO_RUNNER]), "o/r", "42")
+    assert calls[-1] == ("POST", "/repos/o/r/actions/runs/42/rerun-failed-jobs")
+    calls.clear()
+    mod.run(fetch_with([GREEN, RAN_RED]), "o/r", "42")
+    assert [m for m, _ in calls] == ["GET"]  # a real failure: nothing re-run, the run stays failed
+
+
+def test_the_re_run_workflow_acts_only_on_failed_tests_runs_on_main() -> None:
+    wf = _load("rerun-unacquired.yml")
+    trigger = _triggers(wf)["workflow_run"]
+    assert trigger["workflows"] == [_load("test.yml")["name"]] and trigger["types"] == ["completed"]
+    assert wf["permissions"] == {"actions": "write", "contents": "read"}
+    condition = wf["jobs"]["rerun"]["if"]
+    for part in ("conclusion == 'failure'", "event == 'push'", "head_branch == 'main'", "run_attempt < 3"):
+        assert part in condition, part
+    assert "secrets." not in (WORKFLOWS / "rerun-unacquired.yml").read_text()
