@@ -42,7 +42,8 @@ with the evidence in front of it; one whose facts were asked nowhere or left una
     python -m eval.review.stage_ledger --runs rows.jsonl [--near 10] [--top 5] [--gate none=stats.none_gate] [--out ledger.jsonl]
 
 ``--runs``: one line per missed gold, ``{"review": path, "gold": [path, lo, hi] | {"path", "start", "end"}, "sites"?:
-[[path, lo, hi], ...], "id"? | "defect"? | "gold_id"?, "arm"?}`` (a relative path from the runs file's folder). It
+[[path, lo, hi], ...], "id"? | "defect"? | "gold_id"?, "arm"?, "valid"?}`` (``"valid": false``: an INVALID draw, counted
+under its arm with " (INVALID)", never mixed with the valid ones) (a relative path from the runs file's folder). It
 prints counts only: per arm, golds by stage, drafted against never drafted, and the hidden reasons among the never
 drafted. ``--out`` (rows with the stage and the draft sources, no text) stays next to the data.
 """
@@ -86,6 +87,7 @@ class Gold:
     id: str
     spans: tuple[Span, ...]
     arm: str = ""
+    valid: bool = True  # False: the draw was INVALID (counted apart, never mixed with the valid ones)
 
 
 def _span(value: Any) -> Span:
@@ -103,7 +105,7 @@ def gold_of(row: dict[str, Any]) -> Gold:
     """A runs row's gold: ``gold`` and its ``sites``, the id from ``id``, ``defect`` or ``gold_id``."""
     spans = (_span(row["gold"]), *(_span(s) for s in row.get("sites") or []))
     gid = row.get("id", row.get("defect", row.get("gold_id", "")))
-    return Gold(str(gid), tuple(dict.fromkeys(spans)), str(row.get("arm") or ""))
+    return Gold(str(gid), tuple(dict.fromkeys(spans)), str(row.get("arm") or ""), row.get("valid", True) is not False)
 
 
 def near(item: Any, gold: Gold, n: int) -> bool:
@@ -288,7 +290,8 @@ def ledger_row(review: dict[str, Any], gold: Gold, *, near_lines: int, top: int,
     whether a final cut was a dispute."""
     stage = first_loss(review, gold, near_lines=near_lines, top=top, gates=gates)
     found = drafts(review, gold, near_lines)
-    row: dict[str, Any] = {"id": gold.id, "arm": gold.arm, "stage": stage, "drafted_in": found.sources, "hidden": found.hidden}
+    arm = gold.arm if gold.valid else f"{gold.arm or '-'} (INVALID)"
+    row: dict[str, Any] = {"id": gold.id, "arm": arm, "stage": stage, "drafted_in": found.sources, "hidden": found.hidden}
     row["near_at"] = near_at(review, gold, near_lines)
     row["items_at"] = items_at(review.get("stats") or {}, gold, near_lines)
     if stage == "final-cut":

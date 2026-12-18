@@ -185,3 +185,10 @@ def test_the_split_items_at_a_gold_are_counted_with_their_shards_and_parts():
         "golds_in_split_units": 1,
         "golds_answered_in_split_parts": 1,
     }
+
+
+def test_an_invalid_draw_is_counted_apart_from_the_valid_ones():
+    bad = sl.gold_of({"gold": [CART, 40, 42], "defect": "g9", "arm": "now5.2", "valid": False})
+    good = sl.gold_of({"gold": [CART, 40, 42], "defect": "g8", "arm": "now5.2"})
+    rows = [sl.ledger_row(review(), g, near_lines=10, top=5, gates={}) for g in (bad, good)]
+    assert sorted(sl.counts(rows, sl.STAGES)) == ["now5.2", "now5.2 (INVALID)"]
