@@ -23,7 +23,8 @@ Sources, any of them (a draw is the union of what they say about it):
 
 A code-intel call counts only when it brought back an answer: a call that failed (an error, a failed command) is
 counted apart, in ``failed``, and listed in ``failed_by_tool`` with its error's first words (``cli:<subcommand>`` for
-the CLI). A Codex item is read once, from its ``item.completed`` event. A server counts as
+the CLI). A git-reading tool that answers ``no_repository`` (the server's folder has no git repository, as an
+exported tree) is also a harness error: the setup's, not the model's. A Codex item is read once, from its ``item.completed`` event. A server counts as
 code-intel's when its name is ``code_intel``, ``codeintel`` or ``code-intel`` (``--server`` adds
 another). Draws are numbered from 1, as the review numbers them.
 
@@ -49,6 +50,9 @@ from typing import Any
 
 SERVERS = ("code_intel", "codeintel", "code-intel")
 PLAIN = "plain: no code-intel"  # the plain control's mark in the answer's model name
+# A git-reading tool's answer when the server's folder has no git repository (an exported tree): the harness's setup
+NO_REPOSITORY = "no_repository"
+SETUP_ERROR = "the code-intel server's folder has no git repository (no_repository): the harness's setup, not the model"
 # A command runs the CLI when the PROGRAM of one of its segments is code-intel (any path) or ``python -m code_intel``.
 # Segments: split on ``&&``, ``||``, ``;``, ``|``, ``$(`` and backticks. Before the program: env assignments
 # (``X=1``) and wrappers (``bash -lc``, ``uv run``/``uvx`` with their options, ``env``, ``time``...). Never an argument
@@ -150,9 +154,12 @@ class Draw:
     harness_error: list[str] = field(default_factory=list)
     failures: Counter[tuple[str, str]] = field(default_factory=Counter)  # (tool, the error's first words) -> calls
 
-    def fail(self, tool: str, error: str) -> None:
+    def fail(self, tool: str, error: str, *, setup: bool = False) -> None:
+        """Count a failed call; *setup*: it failed for the harness's setup, which is also a harness error."""
         self.failed += 1
-        self.failures[(tool, gist(error))] += 1
+        self.failures[(tool, gist(error) or (NO_REPOSITORY if setup else ""))] += 1
+        if setup and SETUP_ERROR not in self.harness_error:
+            self.harness_error.append(SETUP_ERROR)
 
     def by_tool(self) -> dict[str, dict[str, Any]]:
         """The failed calls per tool: how many, and how many per error's first words."""
@@ -238,7 +245,7 @@ def count_codex(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
             continue
         kind, tool, ok, error = call
         if not ok:
-            d.fail(tool, error)
+            d.fail(tool, error, setup=any(x.get("status") == NO_REPOSITORY for x in _dicts(item.get("result"))))
         elif kind == "mcp":
             d.mcp += 1
         else:
@@ -300,7 +307,7 @@ def count_claude(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
             if tool is None:
                 continue
             if use.get("id") is not None and use.get("id") in errors:
-                d.fail(tool, errors[use.get("id")])
+                d.fail(tool, errors[use.get("id")], setup=NO_REPOSITORY in errors[use.get("id")])
             elif tool.startswith("cli:"):
                 d.cli += 1
             else:
