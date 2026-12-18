@@ -231,6 +231,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
+    _check_facts(report)
     alone = units and (units_only or no_graph_context)  # the unit review alone; else units add to the whole-change review
     reach, block = (_reach_peers(report, reach_tokens, reach_sections, reach_order, packages, peers)
                     if with_reach or (not no_model and not alone) else (None, None))
@@ -734,8 +735,26 @@ def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, secti
 
 
 def _json(report: Report, answer: Answer) -> dict[str, Any]:
-    """The answer first (verdict, headline, issues, notes), then every key of the report (``code-intel.review/1``)."""
-    return answer.to_dict() | {k: v for k, v in report.to_dict().items() if k != "notes"}
+    """The answer first (verdict, headline, issues, notes), then every key of the report (``code-intel.review/1``);
+    with ``CODE_INTEL_REVIEW_CHECK_FACTS=1``, ``check_issues``: every check finding on a changed line, as an issue."""
+    from code_intel.review.facts import check_facts_on
+    from code_intel.review.issues import check_issues
+
+    out = answer.to_dict() | {k: v for k, v in report.to_dict().items() if k != "notes"}
+    return out | ({"check_issues": [i.to_dict() for i in check_issues(report)]} if check_facts_on() else {})
+
+
+def _check_facts(report: Report) -> None:
+    """With ``CODE_INTEL_REVIEW_CHECK_FACTS=1``: every check finding on a changed line becomes a fact too (once all
+    the findings are in: the rules and the description add theirs after the review), and the stats count them."""
+    from code_intel.review.facts import check_facts, check_facts_on, merge, on_changed_lines
+
+    if not check_facts_on():
+        return
+    found = check_facts(report.context, report.findings)
+    report.facts = merge(report.facts, found)
+    graph = sum(f.source == "graph" for f in report.findings)
+    report.stats["check_facts"] = {"facts": len(found), "on_changed_lines": len(on_changed_lines(report.context, report.findings)), "checks": graph}
 
 
 def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) -> None:
