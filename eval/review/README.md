@@ -96,6 +96,31 @@ python -m eval.review.shown_events draw.json --injected review_context.txt --roo
 python -m eval.review.shown_events --batch draws.jsonl   # one {"draw", "out"} per line; counts only on stdout
 ```
 
+### What a runner saves for each tool call (format 2)
+
+A reply saved cut at a fixed length cannot say what the model saw: everything past the cut is doubt, and a review
+that opens with a long `git diff` leaves the whole draw in doubt. A runner that saves what the model was shown makes
+the record exact. A draw in this format carries `"tool_events_format": 2`, and each tool event (`command_execution`,
+`mcp_tool_call`, `tool_call`, `file_read`) has:
+
+| field | meaning |
+|---|---|
+| `reply` | the text the model was shown for this call, verbatim: the whole output, or, when the runner cut it, the head it kept, its own marker, and the tail it kept. The saver never cuts it further. |
+| `reply_cut` | `null` when the model was shown the whole output. Otherwise `{"head": H, "tail": T, "lines": L}`: `reply[:H]` is the output's first H characters, `reply[len(reply) - T:]` its last T characters (between them is the runner's marker), and L the full output's line count (newline-ended lines, plus one for a last line without one). |
+| `command`, `cwd`, `tool`, `arguments` | as before. |
+
+`shown_events` then credits exactly what the model saw: the head's lines and the tail's lines (a line the cut went
+through counts as shown), each placed by the read it came from (the tail is output lines L - t + 1 to L, which also
+places one read of unknown length). The middle is proved unshown, so a runner's cut puts nothing in doubt: no `cut`,
+no `long_output`. Rows that cannot be placed without what the runner dropped still can't: diff rows at the top of the
+tail, before any file or hunk header, are draw-wide `unplaced` (`diff_tail`), unless the output is the change's own
+diff (`change=`), whose text places them. A `reply_cut` that does not fit its `reply` (H + T longer than it) is
+`bad_reply_cut`. A draw without the marker is read as before, with `--cut`.
+
+A runner that reads files with its own tool (not a shell) saves each read as `{"type": "file_read", "path": P,
+"reply": ...}`, the numbered lines it returned (`    41\tcode`): they are placed by their numbers, so its draws are no
+longer `reads_not_saved`. The manifest records the format it read in `events_format`.
+
 ## Where a missed bug sat (`reach_shown.py`)
 
 When a reviewer misses a known bug, the first question is whether code-intel ever showed the model its lines. This
