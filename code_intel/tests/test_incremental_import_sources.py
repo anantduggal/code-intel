@@ -118,6 +118,24 @@ def test_an_import_follows_a_moved_aliased_re_export(tmp_path: Path) -> None:
     assert "stock/b.py:Cart:Class" in _targets(last.incremental, EdgeType.IMPORTS, "use.py:use.py:File")
 
 
+def test_an_import_gains_a_name_a_star_re_export_brings_in(tmp_path: Path) -> None:
+    # the package re-exports whatever its core module binds (``from .core import *``), and core comes to import n.
+    # An import changed, no definition did, and the importer's unbound import points at the unchanged package: only
+    # the modules its lookup read reach it.
+    impl = "def other():\n    return 0\n\n\ndef n():\n    return 1\n"
+    use = "from stock import n\n\n\ndef run():\n    return n()\n"
+    base = {
+        "stock/__init__.py": "from .core import *\n",
+        "stock/core.py": "from .impl import other\n",
+        "stock/impl.py": impl,
+        "use.py": use,
+    }
+    _, last = _replay(tmp_path, base, {"stock/core.py": "from .impl import other, n\n"})
+    assert "stock/impl.py:n:Function" in _targets(last.incremental, EdgeType.IMPORTS, "use.py:use.py:File")
+    assert "stock/impl.py:n:Function" in _targets(last.incremental, EdgeType.CALLS, "use.py:run:Function")
+    assert "use.py" in last.full.files_reading({"stock/core.py"})
+
+
 def test_sources_name_other_files_and_go_with_their_file() -> None:
     graph = KnowledgeGraph()
     graph.set_import_sources("box.py", ["box.py", "stock/__init__.py"])
