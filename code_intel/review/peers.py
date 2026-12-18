@@ -24,6 +24,7 @@ in the graph and are not listed (their contracts are another part's).
 from __future__ import annotations
 
 import ast
+import threading
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -79,9 +80,22 @@ class Peers:
     sites: data_sites.Sites
 
 
+_FOUND, _FOUND_LOCK = "_review_peers", "_review_peers_lock"  # where find keeps a review's peers on its context
+
+
 def find(ctx: Context) -> Peers:
-    """The change's callees (contracts and siblings) and its names' other readers and writers, once per review."""
-    return Peers(callees=callees(ctx), sites=data_sites.find(ctx))
+    """The change's callees (contracts and siblings) and its names' other readers and writers, once per review: the
+    first call keeps them on the review's own context, and every later call, the whole-change block's or the units'
+    in any thread, gets the same. A context is built for one review and never shared, so no other review sees them;
+    a copy of one (``dataclasses.replace``) starts without them."""
+    found = ctx.__dict__.get(_FOUND)
+    if found is not None:
+        return found
+    with ctx.__dict__.setdefault(_FOUND_LOCK, threading.Lock()):  # one search, even when both passes ask at once
+        found = ctx.__dict__.get(_FOUND)
+        if found is None:
+            found = ctx.__dict__[_FOUND] = Peers(callees=callees(ctx), sites=data_sites.find(ctx))
+    return found
 
 
 # --- the callees of the changed lines --------------------------------------------------------------------------------

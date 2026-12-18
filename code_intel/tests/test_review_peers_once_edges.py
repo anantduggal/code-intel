@@ -111,7 +111,6 @@ def _shown(prompts: list[str], helper: str) -> bool:
     return any(f"return {helper}(v) + 0" in p for p in prompts)  # the first sibling: shown whatever the cap on them
 
 
-@pytest.mark.xfail(strict=True, reason="the whole-change block and the units each search for the peers")
 def test_a_review_with_units_and_peers_searches_once(git_repo, monkeypatch):
     repo = _shop(git_repo)
     n, prompts, _ = _review(repo, monkeypatch, "--units", "--peers")
