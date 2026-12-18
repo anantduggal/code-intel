@@ -48,7 +48,7 @@ def _arm(tmp_path, name, units):
 
 def test_units_are_paired_by_gold_unit_and_part_and_odd_units_are_counted_apart(tmp_path):
     """u1 (holds the gold) got both insertions; u2 (no peers) is identical; u3 split into 2 calls in A and 3 in B; u4
-    got no call in B; u5 is only in A; u6's second part has an extra change."""
+    got no call in B; u5 is only in A; u6's second part has an extra change. u3 is compared repaged, as a whole."""
     a_rows, a_dir = _arm(
         tmp_path,
         "a",
@@ -74,9 +74,9 @@ def test_units_are_paired_by_gold_unit_and_part_and_odd_units_are_counted_apart(
     )
     rows = ab.compare(a_rows, b_rows, (a_dir, b_dir), [BLOCK, KEY])
     got = ab.counts(rows)
-    assert got["parts"] == {"identical": 1, "exact": 2, "partial": 0, "other": 1}
-    assert got["units"] == {"exact (holds)": 1, "identical": 1, "parts_differ": 1, "not_sent": 1, "missing": 1, "other": 1}
-    assert (got["clean"], got["unchecked_units"]) == (False, 3)
+    assert got["parts"] == {"identical": 1, "exact": 3, "partial": 0, "other": 1}
+    assert got["units"] == {"exact": 1, "exact (holds)": 1, "identical": 1, "missing": 1, "not_sent": 1, "other": 1}
+    assert (got["clean"], got["unchecked_units"], got["repaged_units"]) == (False, 2, 1)
     assert all("u1" not in json.dumps(r) and "Answer" not in json.dumps(r) for r in rows)  # no unit id, no text
 
 
@@ -112,3 +112,22 @@ def test_the_command_line_prints_counts_and_refuses_a_bad_insertions_file(tmp_pa
     assert (out["clean"], out["parts"]["exact"], out["must_apply"]) == (True, 1, True)
     (tmp_path / "bad.json").write_text(json.dumps([{"text": KEY, "sha256": "f" * 64}]))
     assert ab.main([*argv, "--inserts", str(tmp_path / "bad.json")]) == 2
+
+
+PAGE = "UNIT CONTEXT PART {k}/{n} (other rows are reviewed separately):\n"
+RANGE = "ADDRESS EVERY NUMBERED CODE-INTEL ITEM: {r}. Before your JSON answer, write one line per number:\n"
+
+
+def test_a_unit_paged_differently_is_compared_as_a_whole():
+    """A's context went out in 2 calls, B's in 1 (the lever's text made the frame longer). Part headers and the item
+    shards' number ranges only say how it was paged. B's call, with its insertions taken out, shows the same lines: exact.
+    A changed row is other; a B call without the insertions is partial; no insertions at all is identical."""
+    a = [
+        FRAME + PAGE.format(k=1, n=2) + "row one\n" + RANGE.format(r="E1..E8 (8 in all)"),
+        FRAME + PAGE.format(k=2, n=2) + "row two\n" + RANGE.format(r="E9..E12 (4 in all)"),
+    ]
+    b = [LEVER + PAGE.format(k=1, n=1) + "row one\nrow two\n" + RANGE.format(r="E1..E12 (12 in all)")]
+    assert ab.repaged(a, b, [BLOCK, KEY]) == "exact"
+    assert ab.repaged(a, [b[0].replace("row two", "row 2")], [BLOCK, KEY]) == "other"
+    assert ab.repaged(a, [b[0], FRAME + PAGE.format(k=2, n=2)], [BLOCK, KEY]) == "partial"
+    assert ab.repaged(a, [FRAME + "row one\nrow two\n"], [BLOCK, KEY]) == "identical"
