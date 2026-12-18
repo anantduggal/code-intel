@@ -394,3 +394,12 @@ def test_a_yes_quoting_the_window_line_with_its_number_drops_the_finding(shop, u
     said = json.dumps({"wrong_at_this_commit": "yes", "proof": "    3          return None"})  # copied as shown
     out, records = unit_pass.verify(shop.path, report, [Issue("minor", "shop/cart.py", 3, "x")], made, lambda _p, _m: said, "c")
     assert out == [] and records[0]["outcome"] == "dropped"
+
+
+def test_a_units_claim_names_its_unit_unless_the_model_named_a_symbol():
+    unit = StandIn("shop/cart.py:total:Function", "shop/cart.py", (1, 4), qual="total")
+    module = StandIn("shop/cart.py:<module>", "shop/cart.py", (1, 2), qual="<module>")
+    claim = {"path": "shop/api.py", "line": 5, "what": "checkout adds 1 to None"}
+    assert unit_pass._claim(claim, unit) == claim | {"symbol": "total", "unit": unit.id}  # about the change, by its unit
+    assert unit_pass._claim(claim | {"symbol": "checkout"}, unit)["symbol"] == "checkout"  # the model's own stands
+    assert "symbol" not in unit_pass._claim(claim, module)  # a module block names no symbol
