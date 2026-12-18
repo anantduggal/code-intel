@@ -171,8 +171,11 @@ no facts, its only grounding is "is it on the diff", and what depends on the cha
 
 ## Unit review (`--units`)
 
-`--units` asks the model about one changed unit at a time instead of the whole change at once. A reply that has to
-weigh dozens of places at once skims them; one unit alone, with one generic question set, gets read. code-intel cuts
+`--units` adds a review of one changed unit at a time to the review of the whole change. A reply that has to weigh
+dozens of places at once skims them; one unit alone, with one generic question set, gets read. The units' claims join
+the whole-change drafts, each place once (where both name a place, the whole-change wording is kept), and go through
+the same grounding and cross-check. The unit calls run while the whole-change draws do, so the review waits for the
+longer of the two, not for both one after the other. `--units-only` reviews the units alone. code-intel cuts
 the change into units from the diff and the syntax trees of both sides, never from the graph, so the units are the
 same with or without one:
 
@@ -198,14 +201,14 @@ error path, state or data consistency, or concurrency, or leave something that s
 gives the lines as evidence. A reply with no answer is asked once more, and a second one stops the review with exit
 2; it never reads as "no issues". The claims are grounded and deduplicated like any model review's.
 
-Then each finding gets one verify call, by the other model family: is it wrong at this commit? (`--checker none`
-skips the call, and so does a missing second family; the report's `unchecked` says which.) A finding is dropped only
-on a "yes" whose proof quotes code the checker was shown: a whole shown line, or at least 8 characters of one. A "yes"
-without such a quote keeps the finding, marked, and so does a verify call that fails ("unsure"). A kept finding the
-checker says the base already had becomes pre-existing (a blocker stays a blocker). code-intel's own findings are
-never put to the checker. Unit calls and verify calls run up to 6 at once, and their results are read in unit and
-finding order, so the answer is the one that calls made one at a time would give. The report's `stats` record what
-each unit and each verify call did.
+With `--units-only`, each finding then gets one verify call, by the other model family: is it wrong at this commit?
+(`--checker none` skips the call, and so does a missing second family; the report's `unchecked` says which.) A finding
+is dropped only on a "yes" whose proof quotes code the checker was shown: a whole shown line, or at least 8 characters
+of one. A "yes" without such a quote keeps the finding, marked, and so does a verify call that fails ("unsure"). A
+kept finding the checker says the base already had becomes pre-existing (a blocker stays a blocker). code-intel's own
+findings are never put to the checker. Unit calls and verify calls run up to 6 at once, and their results are read in
+unit and finding order, so the answer is the one that calls made one at a time would give. The report's `stats` record
+what each unit and each verify call did.
 
 ```
 $ code-intel review main...HEAD --units

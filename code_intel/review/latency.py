@@ -18,6 +18,15 @@ def together(first: Callable[[], _First], second: Callable[[], _Second]) -> tupl
         return first(), pending.result()
 
 
+def meanwhile(call: Callable[[], _Result]) -> Callable[[], _Result]:
+    """Start *call* on its own thread now; the function returned waits for its result, or raises what it raised (an
+    exit too). For work that needs nothing from what the caller does meanwhile."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    pending = pool.submit(call)
+    pool.shutdown(wait=False)  # the thread ends with the call; nothing else is queued on it
+    return pending.result
+
+
 def in_order(calls: Sequence[Callable[[], _Result]], workers: int) -> list[_Result]:
     """Run *calls* on up to *workers* threads and return their results in the calls' order. A call that raises stops
     the rest: once the failure is seen, the calls not yet started are cancelled (a worker may have taken one more in
