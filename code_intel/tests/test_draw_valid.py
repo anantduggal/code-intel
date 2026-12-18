@@ -473,3 +473,24 @@ def test_a_draw_with_events_is_judged_by_them_and_the_reviews_record_stands_in_f
 )
 def test_each_run_of_the_cli_in_a_command_is_judged(command, output, cli):
     assert _ran(command, output).cli == cli
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "cli"),
+    [
+        ("code-intel callers x 2>/dev/null | head -20", "", 0),  # nothing came back
+        ("code-intel callers x > /dev/null", "", 0),
+        ("code-intel callers x > /tmp/callers.txt", "", 1),  # sent to a file a later command may read: not judged
+        ("code-intel callers x >> out.txt 2>&1", "", 1),
+        ("code-intel callers x", None, 1),  # no output recorded (an older stream): the run counts
+    ],
+)
+def test_a_cli_run_that_printed_nothing_is_no_answer_unless_it_wrote_a_file(command, output, cli):
+    item = {"command": command, "exit_code": 0} | ({} if output is None else {"aggregated_output": output})
+    d = dv.Draw()
+    dv.count_codex([_event("command_execution", **item)], d, dv.SERVERS)
+    assert d.cli == cli
+
+
+def test_a_symbol_in_angle_brackets_is_an_argument_not_a_redirect():
+    assert dv.cli_runs("code-intel callers '<lambda>' 2>&1 > out.txt") == [["callers", "<lambda>"]]

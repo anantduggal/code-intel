@@ -168,7 +168,6 @@ def test_a_cli_error_after_another_segments_output_is_a_failed_call():
 # -- third pass ----------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="a CLI run that printed nothing, its error sent to /dev/null and its exit hidden, counts")
 def test_a_cli_run_whose_output_is_empty_is_not_an_answer():
     """``2>/dev/null`` drops the CLI's ``Error:`` and ``| head`` exits 0: the event records an empty output, so the
     model got nothing. (A run whose stdout went to a file is left to the owner: a later ``cat`` of it is the answer.)"""
