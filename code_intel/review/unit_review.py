@@ -322,31 +322,21 @@ def _shares(fd: FileDiff, old_lines: list[str], new_lines: list[str]) -> list[_S
     old_into, new_into = _folds(old_owners), _folds(new_owners)
     pair = _pairs(fd, [o for o in old_owners if o not in old_into], [o for o in new_owners if o not in new_into])
     by_key: dict[tuple[str, str, int], _Share] = {}
-
-    def key_of(owner: _Owner | None, head: bool) -> tuple[str, str, int]:
-        if owner is None:
-            return ("<module>", "module", 0)
-        owner = (new_into if head else old_into).get(owner, owner)
-        if head or owner in pair:
-            o = owner if head else pair[owner]
-            return (o.qual, o.kind, o.nth)
-        return (owner.qual, owner.kind, -1 - owner.nth)
-
     stubbed: set[tuple[str, str, int]] = set()  # shares a changed line of a folded stub went to
 
-    def share_of(owner: _Owner | None, head: bool) -> _Share:
-        key = key_of(owner, head)
-        if owner is not None and owner in (new_into if head else old_into):
+    def share_of(owner: _Owner | None, into: dict[_Owner, _Owner], paired: dict[_Owner, _Owner] | None) -> _Share:
+        key = _key(owner, into, paired)
+        if owner is not None and owner in into:
             stubbed.add(key)
         return by_key.setdefault(key, _Share(key, old_path=fd.old_path))
 
     for h in fd.hunks:
         for n, text in h.added.items():
-            share_of(_innermost(new_owners, n), True).added[n] = text
+            share_of(_innermost(new_owners, n), new_into, None).added[n] = text
         for n, text in h.removed.items():
-            share_of(_innermost(old_owners, n), False).removed[n] = text
-    heads = {key_of(o, True): o for o in new_owners if o not in new_into}
-    bases = {key_of(o, False): o for o in old_owners if o not in old_into}
+            share_of(_innermost(old_owners, n), old_into, pair).removed[n] = text
+    heads = {_key(o, new_into, None): o for o in new_owners if o not in new_into}
+    bases = {_key(o, old_into, pair): o for o in old_owners if o not in old_into}
     for s in by_key.values():
         s.head = heads.get(s.key) if fd.new_path else None
         s.base = bases.get(s.key) if fd.old_path else None
@@ -354,6 +344,20 @@ def _shares(fd: FileDiff, old_lines: list[str], new_lines: list[str]) -> list[_S
             s.head_stubs = [(o.start, o.end) for o, impl in new_into.items() if impl is s.head]
             s.base_stubs = [(o.start, o.end) for o, impl in old_into.items() if impl is s.base]
     return list(by_key.values())
+
+
+def _key(owner: _Owner | None, into: dict[_Owner, _Owner], paired: dict[_Owner, _Owner] | None) -> tuple[str, str, int]:
+    """The key of the share a changed line goes to. Outside every def it is the module's. A folded stub's line goes to
+    its implementation (*into*). On the head side (*paired* None) it is the def's ``(qual, kind, nth)``. On the base
+    side, it is the head def the base def is paired with; a base def with none gets ``-1 - nth``, which no head key
+    has."""
+    if owner is None:
+        return ("<module>", "module", 0)
+    owner = into.get(owner, owner)
+    if paired is not None and owner not in paired:
+        return (owner.qual, owner.kind, -1 - owner.nth)
+    o = owner if paired is None else paired[owner]
+    return (o.qual, o.kind, o.nth)
 
 
 def _folds(found: list[_Owner]) -> dict[_Owner, _Owner]:
