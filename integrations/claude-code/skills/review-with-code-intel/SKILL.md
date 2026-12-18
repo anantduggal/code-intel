@@ -15,9 +15,9 @@ review context: step 1 says where to get it. (The MCP server serves the other to
 ## code-intel's review context for this change
 
 code-intel ran this when the skill loaded, for the range in `CODE_INTEL_REVIEW_RANGE` (the uncommitted changes when
-that is unset). It opens with `## CODE-INTEL FLAGS:`.
+that is unset): every flag it raised, each whole, with nothing cut for length. It opens with `## CODE-INTEL FLAGS:`.
 
-!`code-intel review-context --format markdown`
+!`code-intel review-context --all --format markdown`
 
 Begin your answer with one log line: `code-intel context: ` followed by the first line of the context above. If the
 context is not there (an error or a policy note in its place), begin with `code-intel context: MISSING`: the review
@@ -26,8 +26,8 @@ BASE...HEAD --format markdown` for this change's range first (or call `review_co
 
 ## code-intel's own findings for this change
 
-code-intel's review of this change raised these, numbered F1, F2, ... in its order (from the stored review output in
-`CODE_INTEL_REVIEW_FINDINGS`). It opens with `## CODE-INTEL FINDINGS:`.
+code-intel's review of this change raised these, numbered F1, F2, ... in its order, each with all its evidence (from
+the stored review output in `CODE_INTEL_REVIEW_FINDINGS`). It opens with `## CODE-INTEL FINDINGS:`.
 
 !`code-intel review-findings --format markdown`
 

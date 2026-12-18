@@ -375,8 +375,8 @@ def markdown(ctx: dict[str, Any]) -> str:
     showed and a finding that cites one counts as resting on code-intel (:class:`code_intel.review.issues.Facts`)."""
     flags = ctx["flags"]
     lines = [
-        f"## CODE-INTEL FLAGS: {len(flags)} raised about this change, ranked (code-intel review_context; "
-        f"{ctx['omitted']['flags']} more did not fit)"
+        f"## CODE-INTEL FLAGS: {len(flags)} of {len(flags) + ctx['omitted']['flags']} raised about this change, ranked "
+        f"(code-intel review_context; {ctx['omitted']['flags']} more did not fit)"
     ]
     for f in flags:
         place = f"{f['path']}:{f['line']}" if f.get("line") else f["path"]

@@ -168,6 +168,11 @@ def test_the_review_skill_puts_code_intels_review_context_in_front_of_the_model_
     assert res.exit_code == 0, res.output
     first = res.output.splitlines()[0]
     assert first.startswith("## CODE-INTEL FLAGS: ") and not first.startswith("## CODE-INTEL FLAGS: 0 ")
+    # nothing code-intel raised is cut: every flag whole, and the heading says so ("N of N")
+    assert "--all" in shlex.split(injected.group(1))
+    heading = re.match(r"## CODE-INTEL FLAGS: (\d+) of (\d+) raised", first)
+    assert heading is not None and heading.group(1) == heading.group(2)
+    assert "(code-intel review_context; 0 more did not fit)" in first
     assert "`code-intel context: MISSING`" in body and "## CODE-INTEL FLAGS:" in body
 
 
@@ -180,7 +185,8 @@ _STORED = {
             "line": 5,
             "what": "total is None for an item without a price.",
             "evidence": [
-                {"kind": "callee", "text": "returns None", "path": "shop/pricing.py", "line": 4, "symbol": "price", "fact": "contract"}
+                {"kind": "callee", "text": "returns None", "path": "shop/pricing.py", "line": 4, "symbol": "price", "fact": "contract"},
+                *({"kind": "caller", "text": f"caller {n}", "path": "shop/many.py", "line": n} for n in range(1, 7)),
             ],
             "fix": "Skip the item.",
             "symbol": "total",
@@ -225,13 +231,16 @@ def test_the_review_skill_puts_code_intels_own_findings_in_front_of_the_model_an
 
     assert res.exit_code == 0, res.output
     lines = res.output.splitlines()
-    assert lines[0].startswith("## CODE-INTEL FINDINGS: 2 ")
+    assert lines[0].startswith("## CODE-INTEL FINDINGS: 2 of 2 raised")
     numbered = [ln for ln in lines if re.match(r"F\d+\. ", ln)]
     assert numbered == [
         "F1. MAJOR (shop/cart.py:5) in total: total is None for an item without a price. Fix: Skip the item.",
         "F2. MINOR (shop/pricing.py:9, base) from code-intel's checks: The removed guard let a negative percent through.",
     ]
     assert "    evidence: (shop/pricing.py:4) price: returns None [contract]" in lines
+    assert [ln for ln in lines if ln.startswith("    evidence: (shop/many.py:")] == [
+        f"    evidence: (shop/many.py:{n}) caller {n}" for n in range(1, 7)
+    ]  # every row, none cut
     assert "Already there." not in res.output  # the change's findings, not the bugs already there
     for rule in ("`code-intel findings: `", "`F<n>: CONFIRMED (path:line)", "`F<n>: REFUTED (path:line)"):
         assert rule in body
