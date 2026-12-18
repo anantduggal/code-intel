@@ -239,10 +239,43 @@ def test_stored_drafts_are_replaced_by_the_command(shop, tmp_path: Path):
         text=True,
         check=True,
     )
-    assert json.loads(out.stdout) == {"issues": 2, "moved": 1, "by_rule": {"cited": 1}}
+    assert json.loads(out.stdout) == {"list": "findings", "issues": 2, "moved": 1, "by_rule": {"cited": 1}}
     got = json.loads(dst.read_text())
     assert got["secs"] == 3 and got["findings"][1] == drafts["findings"][1]
     assert (got["findings"][0]["path"], got["findings"][0]["line"]) == ("shop/pricing.py", 8)
+
+
+def test_in_a_review_output_the_command_places_the_answer_not_the_graph_findings(shop, tmp_path: Path):
+    """A ``code-intel review --format json`` output has both lists: ``findings`` are code-intel's graph findings, and
+    ``issues`` the review's answer, which is what a reader sees and a judge scores."""
+    repo, base, head = shop
+    caller = {"path": "shop/checkout.py", "line": 6, "what": "`apply_discount()` returns None: + 1 fails"}
+    review = {"verdict": "x", "findings": [dict(caller)], "issues": [dict(caller)], "pre_existing": [dict(caller)]}
+    src, dst = tmp_path / "review.json", tmp_path / "out.json"
+    src.write_text(json.dumps(review))
+    out = subprocess.run(
+        [sys.executable, "-m", "code_intel.review.anchor", str(repo.path), base, head, str(src), str(dst)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(out.stdout) == {"list": "issues", "issues": 1, "moved": 1, "by_rule": {"cited": 1}}
+    got = json.loads(dst.read_text())
+    assert (got["issues"][0]["path"], got["issues"][0]["line"]) == ("shop/pricing.py", 8)
+    assert got["findings"] == [caller] and got["pre_existing"] == [caller] and got["verdict"] == "x"
+
+
+def test_a_bare_list_of_drafts_is_placed(shop, tmp_path: Path):
+    repo, base, head = shop
+    src, dst = tmp_path / "in.json", tmp_path / "out.json"
+    src.write_text(json.dumps([{"path": "shop/checkout.py", "line": 6, "what": "`apply_discount()` returns None"}]))
+    out = subprocess.run(
+        [sys.executable, "-m", "code_intel.review.anchor", str(repo.path), base, head, str(src), str(dst)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(out.stdout)["list"] == "" and json.loads(dst.read_text())[0]["line"] == 8
 
 
 # -- the rules that pick a line -------------------------------------------------------------------------------------
