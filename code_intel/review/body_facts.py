@@ -9,7 +9,8 @@ A function on both sides (base vs head):
 
 - ``guard_removed``: an early exit (``if ..: raise/return/continue/break``), an ``assert`` or a ``try`` is gone (only
   the outermost of guards removed together);
-- ``condition_changed``: an ``if`` / ternary / ``assert`` test is different (``<`` to ``<=``, ``and`` to ``or``, ...);
+- ``condition_changed``: an ``if`` / ternary / ``assert`` test is different (``<`` to ``<=``, ``and`` to ``or``, ...),
+  not when one helper it names was only renamed in the file;
 - ``default_changed``: a parameter's default is different or dropped (one added changes no existing caller);
 - ``except_widened``: a handler now catches a broader class (``Exception``, ``BaseException``, bare);
 - ``except_swallowed``: a handler that raised now ends quietly, or a new ``try`` does;
@@ -122,14 +123,14 @@ def body_facts(path: str, base: str | None, head: str | None) -> list[BodyFact]:
         b_tree, h_tree = ast.parse(base or ""), ast.parse(head)  # no base: a new file, all of it new code
     except (SyntaxError, ValueError, RecursionError):
         return []
-    b_funcs = _paired_defs(b_tree)
+    b_funcs, defined = _paired_defs(b_tree), _defined(h_tree)
     out: list[BodyFact] = []
     for key, h_fn in _paired_defs(h_tree).items():
         qual, b_fn = key[0], b_funcs.get(key)
         if b_fn is None:
             out += _added(path, qual, h_fn, h_tree)
         else:
-            out += _Pair(path, qual, b_fn, h_fn, head).facts()
+            out += _Pair(path, qual, b_fn, h_fn, head, defined).facts()
     out += _module(path, b_tree, h_tree, head)
     return sorted(set(out), key=lambda f: (f.line, f.kind, f.what))
 
@@ -170,6 +171,37 @@ def _role(fn: Fn) -> str:
 
 
 _ROLES = frozenset({"overload", "getter", "setter", "deleter"})
+
+
+def _defined(tree: ast.Module) -> frozenset[str]:
+    """Every name the file defines (a def or class at any depth) or imports (as it is bound)."""
+    out: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, (*_FUNCS, ast.ClassDef)):
+            out.add(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            out |= {(a.asname or a.name).split(".")[0] for a in n.names}
+    return frozenset(out)
+
+
+def _renamed_in_file(b: ast.expr, h: ast.expr, defined: frozenset[str]) -> bool:
+    """*h* is *b* with one identifier (a name or an attribute) renamed throughout, to a name the head file defines or
+    imports while the old one is gone from it: the helper was renamed, the condition is the same."""
+    old, new = _idents(b) - _idents(h), _idents(h) - _idents(b)
+    if len(old) != 1 or len(new) != 1 or not new <= defined or old <= defined:
+        return False
+    (o,), (n,) = old, new
+    renamed = copy.deepcopy(b)
+    for m in ast.walk(renamed):
+        if isinstance(m, ast.Name) and m.id == o:
+            m.id = n
+        elif isinstance(m, ast.Attribute) and m.attr == o:
+            m.attr = n
+    return _dump(renamed) == _dump(h)
+
+
+def _idents(e: ast.AST) -> set[str]:
+    return {m.id if isinstance(m, ast.Name) else m.attr for m in ast.walk(e) if isinstance(m, (ast.Name, ast.Attribute))}
 
 
 def _own(node: ast.AST) -> Iterator[ast.AST]:
@@ -266,12 +298,13 @@ def _range_normal(it: ast.expr) -> ast.expr:
 class _Pair:
     """One function's base and head, compared kind by kind."""
 
-    def __init__(self, path: str, qual: str, base: Fn, head: Fn, head_src: str) -> None:
+    def __init__(self, path: str, qual: str, base: Fn, head: Fn, head_src: str, defined: frozenset[str]) -> None:
         self.path, self.qual = path, qual
         self.b, self.b_back = _canonical(base)
         self.h, self.h_back = _canonical(head)
         self.b_orig, self.h_orig = base, head
         self.head_lines = head_src.splitlines()
+        self.defined = defined  # the names the head file defines or imports
 
     def same(self) -> bool:
         """The same body up to a consistent rename of locals, docstrings and comparison direction aside."""
@@ -318,7 +351,7 @@ class _Pair:
             paired.add(id(ht[2]))
             changed.add(bt[1])
             b_node, h_node = self._orig("b", bt[2]), self._orig("h", ht[2])
-            if _text(b_node) != _text(h_node):
+            if _text(b_node) != _text(h_node) and not _renamed_in_file(b_node, h_node, self.defined):
                 kind = "loop_bounds_changed" if bt[0] == "while" else "condition_changed"
                 out.append(self._fact(kind, h_node.lineno, f"{bt[0]} test `{_text(b_node)}` -> `{_text(h_node)}`", b_node.lineno))
         return out, changed
