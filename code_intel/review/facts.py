@@ -518,7 +518,6 @@ def in_symbol(ctx: Context) -> tuple[list[Fact], list[Finding]]:
     """:mod:`code_intel.review.body_facts` for each changed Python file (tests left out), as ``body`` facts for the
     evidence block and as ``in-symbol-<kind>`` findings (info) for the review's flags and stored findings."""
     from code_intel.review.body_facts import body_facts
-    from code_intel.review.model import Evidence
 
     facts: list[Fact] = []
     findings: list[Finding] = []
@@ -527,31 +526,40 @@ def in_symbol(ctx: Context) -> tuple[list[Fact], list[Finding]]:
         if not path or not path.endswith(".py") or is_test_path(path):
             continue
         base = "\n".join(ctx.base.lines(fd.old_path)) if fd.old_path else None
-        head = "\n".join(ctx.head.lines(path))
-        lines = head.splitlines()
+        head = ctx.head.lines(path)
         by_qual = {qual_of(n.id): n.id for n in ctx.hix.by_file.get(path, [])}
-        for b in body_facts(path, base, head):
-            sid = by_qual.get(b.symbol, f"{path}:{b.symbol}")
-            kind = b.kind.replace("_", " ")
-            code = lines[b.line - 1].strip() if 0 < b.line <= len(lines) else ""
-            facts.append(Fact(f"body:{path}:{b.line}:{b.kind}", "body", sid, path, b.line, code, f"{kind}: {b.what}; can break: {b.risk}"))
-            evidence = [Evidence(path, b.line, b.what, code, "RIGHT", f"in-symbol {kind}", ctx.in_diff(path, b.line))]
-            if b.base_line and fd.old_path:
-                base_lines = ctx.base.lines(fd.old_path)
-                old = base_lines[b.base_line - 1].strip() if 0 < b.base_line <= len(base_lines) else ""
-                evidence.append(Evidence(fd.old_path, b.base_line, "the base code", old, "LEFT", f"in-symbol {kind}", True))
-            findings.append(
-                Finding(
-                    rule=f"in-symbol-{b.kind.replace('_', '-')}",
-                    severity="info",
-                    confidence=0.5,
-                    title=f"{kind} in {b.symbol}: {b.what}"[:300],
-                    message=f"What can break: {b.risk}.",
-                    path=path,
-                    line=b.line,
-                    symbol=sid,
-                    evidence=evidence,
-                    tags=["in-symbol", b.kind],
-                )
-            )
+        for b in body_facts(path, base, "\n".join(head)):
+            fact, finding = _in_symbol_entry(ctx, fd.old_path, head, by_qual.get(b.symbol, f"{path}:{b.symbol}"), b)
+            facts.append(fact)
+            findings.append(finding)
     return facts, findings
+
+
+def _in_symbol_entry(ctx: Context, old_path: str | None, head: list[str], sid: str, b: Any) -> tuple[Fact, Finding]:
+    """One body fact as a ``body`` Fact and an ``in-symbol-<kind>`` Finding, with the base line for a removed guard."""
+    from code_intel.review.model import Evidence
+
+    kind = b.kind.replace("_", " ")
+    code = _line_text(head, b.line)
+    fact = Fact(f"body:{b.path}:{b.line}:{b.kind}", "body", sid, b.path, b.line, code, f"{kind}: {b.what}; can break: {b.risk}")
+    evidence = [Evidence(b.path, b.line, b.what, code, "RIGHT", f"in-symbol {kind}", ctx.in_diff(b.path, b.line))]
+    if b.base_line and old_path:
+        old = _line_text(ctx.base.lines(old_path), b.base_line)
+        evidence.append(Evidence(old_path, b.base_line, "the base code", old, "LEFT", f"in-symbol {kind}", True))
+    finding = Finding(
+        rule=f"in-symbol-{b.kind.replace('_', '-')}",
+        severity="info",
+        confidence=0.5,
+        title=f"{kind} in {b.symbol}: {b.what}"[:300],
+        message=f"What can break: {b.risk}.",
+        path=b.path,
+        line=b.line,
+        symbol=sid,
+        evidence=evidence,
+        tags=["in-symbol", b.kind],
+    )
+    return fact, finding
+
+
+def _line_text(lines: list[str], line: int) -> str:
+    return lines[line - 1].strip() if 0 < line <= len(lines) else ""
