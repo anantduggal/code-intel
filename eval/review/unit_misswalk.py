@@ -30,7 +30,8 @@ Inputs:
   :func:`unit_records` and :func:`verify_records` are the only readers of that shape.
 - ``--coverage``: the unit-coverage rows, one per gold item: ``{"gold_id", "unit", "part", "class", ...}``, the unit
   whose parts show it (diff, body, callers, callees, tests, linked units) or null for none. ``part`` and ``class`` are
-  passed through. Rows from the stand-in builder are refused: their unit ids match no unit of the review. A gold item
+  passed through. Rows from the stand-in builder are refused: their unit ids match no unit of the review; so are rows
+  built with the other graph setting than the review's (``stats.unit_review.graph``). A gold item
   with no row falls back to the unit whose own span holds it (``unit_from``: ``span``), which misses the parts around
   the body.
 - ``--gold``: the gold items this draw missed, one per line: ``{"id", "path", "start", "end"}`` (or ``"line"``).
@@ -178,6 +179,16 @@ def coverage_rows(rows: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def check_graph(answer: dict[str, Any], coverage: dict[str, dict[str, Any]]) -> None:
+    """Refuse coverage rows built with the other graph setting than the review's (``stats.unit_review.graph``): unit
+    ids match either way, but which unit SHOWS a gold differs (a caller is shown only with the graph), so a gold in a
+    caller would silently read as ``not-in-unit``."""
+    graph = ((answer.get("stats") or {}).get("unit_review") or {}).get("graph")
+    built = {m[1] == "True" for r in coverage.values() if (m := re.search(r"graph=(True|False)", str(r.get("builder"))))}
+    if isinstance(graph, bool) and built and built != {graph}:
+        raise ValueError(f"coverage rows built with graph={sorted(built)} for a review run with graph={graph}")
+
+
 def walk(
     answer: dict[str, Any],
     coverage: dict[str, dict[str, Any]],
@@ -189,6 +200,7 @@ def walk(
 ) -> list[dict[str, Any]]:
     """Each gold item with ``where`` (its first loss), ``unit`` (``unit_from``: ``coverage`` or ``span``), the coverage
     row's ``part`` and ``class``, and ``read`` (``None`` without an event stream)."""
+    check_graph(answer, coverage)
     units = unit_records(answer)
     rows = []
     for item in gold:
