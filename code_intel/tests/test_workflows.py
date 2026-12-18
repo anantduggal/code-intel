@@ -227,3 +227,104 @@ def test_a_composite_action_cannot_read_secrets() -> None:
     assert is_composite(step) and not is_composite("on: push\njobs: {}\n")
     assert expression_problems(step, composite=True) == ["unknown name 'secrets' in ${{ secrets.TOKEN }}"]
     assert expression_problems(step) == []
+
+
+_GH_TOKEN = re.compile(r"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<op>==|!=|&&|\|\||!)|(?P<name>[A-Za-z_][\w.\-]*))")
+
+
+def gh_eval(expr: str, ctx: dict[str, str]) -> object:
+    """A GitHub Actions expression of context names, 'strings', ==, !=, !, && and ||, evaluated as GitHub does.
+
+    Strings compare without regard to case, and && / || return one of their operands, so `a && b || c` picks b or c.
+    Enough for test.yml's concurrency keys; anything else it cannot read raises ValueError rather than guessing.
+    """
+    tokens, pos = [], 0
+    while expr[pos:].strip():
+        m = _GH_TOKEN.match(expr, pos)
+        kind = m.lastgroup if m else None
+        if m is None or kind is None:
+            raise ValueError(f"cannot read {expr[pos:]!r}")
+        tokens.append((kind, m[kind]))
+        pos = m.end()
+    value, rest = _gh_or(tokens, ctx)
+    if rest:
+        raise ValueError(f"cannot read {rest!r}")
+    return value
+
+
+def _gh_truthy(value: object) -> bool:
+    return value not in (None, False, "", 0)
+
+
+def _gh_or(tokens: list, ctx: dict[str, str]) -> tuple[object, list]:
+    value, tokens = _gh_and(tokens, ctx)
+    while tokens[:1] == [("op", "||")]:
+        right, tokens = _gh_and(tokens[1:], ctx)
+        value = value if _gh_truthy(value) else right
+    return value, tokens
+
+
+def _gh_and(tokens: list, ctx: dict[str, str]) -> tuple[object, list]:
+    value, tokens = _gh_compare(tokens, ctx)
+    while tokens[:1] == [("op", "&&")]:
+        right, tokens = _gh_compare(tokens[1:], ctx)
+        value = right if _gh_truthy(value) else value
+    return value, tokens
+
+
+def _gh_compare(tokens: list, ctx: dict[str, str]) -> tuple[object, list]:
+    left, tokens = _gh_atom(tokens, ctx)
+    if tokens[:1] in ([("op", "==")], [("op", "!=")]):
+        right, rest = _gh_atom(tokens[1:], ctx)
+        same = str(left).lower() == str(right).lower()
+        return same if tokens[0][1] == "==" else not same, rest
+    return left, tokens
+
+
+def _gh_atom(tokens: list, ctx: dict[str, str]) -> tuple[object, list]:
+    if not tokens:
+        raise ValueError("an operand is missing")
+    kind, text = tokens[0]
+    if (kind, text) == ("op", "!"):
+        value, rest = _gh_atom(tokens[1:], ctx)
+        return not _gh_truthy(value), rest
+    if kind == "str":
+        return text[1:-1].replace("''", "'"), tokens[1:]
+    if kind == "name":
+        return {"true": True, "false": False, "null": None}.get(text, ctx.get(text)), tokens[1:]
+    raise ValueError(f"an operand is missing before {text!r}")
+
+
+def concurrency(event: str, ref: str, sha: str) -> tuple[str, bool]:
+    """test.yml's concurrency group and whether it cancels the run in progress, for one run, as GitHub works them out."""
+    conc = _load("test.yml")["concurrency"]
+    ctx = {"github.event_name": event, "github.ref": ref, "github.sha": sha}
+    group = _EXPR.sub(lambda m: str(gh_eval(m[1], ctx)), conc["group"])
+    cancel = conc["cancel-in-progress"]
+    if isinstance(cancel, str):
+        match = _EXPR.fullmatch(cancel.strip())
+        cancel = gh_eval(match[1], ctx) if match else cancel
+    return group, cancel is True
+
+
+def test_a_run_on_main_is_never_cancelled_and_a_pull_request_keeps_only_its_newest_run() -> None:
+    # Merges land on main every few minutes, and each needs a complete run: keyed by ref with cancelling on, the next
+    # merge cancelled the run before it, 10 times in a row.
+    first, second = (concurrency("push", "refs/heads/main", sha) for sha in ("a" * 40, "b" * 40))
+    assert first[0] != second[0] and not first[1] and not second[1]
+    assert not concurrency("workflow_dispatch", "refs/heads/main", "a" * 40)[1]
+    one, two = (concurrency("pull_request", "refs/pull/7/merge", sha) for sha in ("c" * 40, "d" * 40))
+    assert one == two and one[1]  # one group per pull request: its next push replaces the run before it
+    assert concurrency("pull_request", "refs/pull/8/merge", "c" * 40)[0] != one[0]
+
+
+def test_gh_eval_reads_expressions_as_github_does() -> None:
+    ctx = {"github.event_name": "Push", "github.ref": "r", "github.sha": "s"}
+    assert gh_eval("github.event_name == 'push'", ctx) is True  # without regard to case
+    assert gh_eval(" github.event_name == 'pull_request' && github.ref || github.sha ", ctx) == "s"
+    assert gh_eval("github.ref && github.sha", ctx) == "s" and gh_eval("'' || github.ref", ctx) == "r"
+    assert gh_eval("github.missing != 'x'", ctx) is True and gh_eval("!github.missing", ctx) is True
+    assert gh_eval("'it''s'", ctx) == "it's" and gh_eval("false || null", ctx) is None
+    for broken in ("github.ref (", "github.ref ==", "&& github.ref"):
+        with pytest.raises(ValueError):
+            gh_eval(broken, ctx)

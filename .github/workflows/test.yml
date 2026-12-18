@@ -9,9 +9,13 @@ on:
 permissions:
   contents: read
 
+# A pull request's run is replaced by the run of its next push: only its newest commit matters. A run on main is never
+# cancelled: every merged commit gets its own group (its sha) and runs to the end. Keyed by ref with cancelling on, the
+# next merge (one every ~5 min) cancelled main's run, and 10 runs in a row on main ended cancelled, unverified. A shared
+# group without cancelling would not help: GitHub keeps one pending run per group and drops the older one.
 concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
