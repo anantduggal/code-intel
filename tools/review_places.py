@@ -2,11 +2,14 @@
 
 A review's JSON (``code-intel review --format json``) holds the check findings with their evidence sites and the facts
 about each changed symbol (callers, callees, tests, history); ``code-intel review-context --format json`` holds the
-flags the model reads first, with their proof sites and code. Each place becomes one row:
+flags the model reads first, with their proof sites and code; the code outside the diff that a model's prompt shows
+(the reach walk: a review JSON's ``reach`` text, from ``review --no-model --reach --format json`` at the same tree)
+gives one place per symbol block. Each place becomes one row:
 
 - ``item``: ``case``, ``path``, ``line``, ``side`` ("LEFT" for a base-side place) and ``text``: only what code-intel
   stated about that one place, in neutral words (no rule, tool or severity names: the audit's leak-marker scan);
-- ``key``: ``strata`` (``check/<rule>``, ``review_context/<kind>``, ``evidence/<fact kind>``), ``rules`` (for the
+- ``key``: ``strata`` (``check/<rule>``, ``review_context/<kind>``, ``evidence/<fact kind>``, ``reach/<caller |
+  callee>``), ``rules`` (for the
   leak scan), ``span`` and ``occurrences`` (``generator``/``check``/``section``, ``draw``, ``rank`` in its list,
   ``source``).
 
@@ -15,7 +18,7 @@ Rows are deduped per (case, path, line, text), keeping every occurrence. The mod
 
 usage: python tools/review_places.py MANIFEST.jsonl OUT_DIR [--gold GOLD.json]
   MANIFEST: one reply per line: {"case": "c001", "review": "<review JSON>", "context": "<review-context JSON>"
-            (optional), "draw": <any> (optional)}
+            (optional), "reach": "<review JSON with a reach text>" (optional), "draw": <any> (optional)}
   GOLD:     {"c001": ["<gold path>", ...]} (optional), for STRATA.json's bug_file
   OUT_DIR:  places.jsonl and STRATA.json
 """
@@ -114,22 +117,35 @@ def _some(place: J | None) -> Iterator[J]:
         yield place
 
 
+# reach.py's block heading: "#### hop 1, caller of `total`: `price` (Function) at shop/pricing.py:4-5"
+_HOP = re.compile(r"^#### hop (\d+), (caller|callee) of `([^`]*)`: `([^`]*)` \((\w+)\) at (\S+):(\d+)-(\d+)\s*$", re.M)
+
+
+def reach_places(reach: str) -> Iterator[J]:
+    """One place per symbol block of the reach walk, in the order shown."""
+    for rank, m in enumerate(_HOP.finditer(reach or ""), 1):
+        hop, direction, via, sym, kind, path, first, last = m.groups()
+        text = f"`{sym}` ({kind}) is a {direction} of `{via}`, {hop} hop(s) from the change"
+        yield from _some(_place(path, int(first), "RIGHT", text, f"reach/{direction}", "reach", rank, span=[int(first), int(last)]))
+
+
 def _rules_of(review: J, context: J) -> set[str]:
     return {str(x.get("rule")) for x in [*(review.get("findings") or []), *(context.get("flags") or [])] if x.get("rule")}
 
 
 def _occurrence(p: J, draw: Any) -> J:
     kind, _, name = p["stratum"].partition("/")
-    dim = {"check": "check", "review_context": "generator", "evidence": "section"}.get(kind, "section")
+    dim = {"check": "check", "review_context": "generator", "evidence": "section", "reach": "section"}.get(kind, "section")
     return {dim: name, "stratum": p["stratum"], "draw": draw, "rank": p["rank"], "source": p["source"]}
 
 
-def rows_of(case: str, replies: list[tuple[J, J, Any]]) -> list[J]:
+def rows_of(case: str, replies: list[tuple[J, J, J, Any]]) -> list[J]:
     """One case's places over all its replies, deduped per (path, line, text), every occurrence kept."""
     merged: dict[tuple[str, Any, str, str], J] = {}
-    for review, context, draw in replies:
+    for review, context, reach, draw in replies:
         rules = _rules_of(review, context)
-        for p in [*review_places(review, rules), *context_places(context, rules)]:
+        shown = str(reach.get("reach") or review.get("reach") or "")
+        for p in [*review_places(review, rules), *context_places(context, rules), *reach_places(shown)]:
             k = (p["path"], p["line"], p["text"], p["side"])
             row = merged.setdefault(
                 k,
@@ -187,11 +203,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("out_dir", type=Path)
     ap.add_argument("--gold", type=Path, default=None, help="{case: [gold paths]}, for STRATA.json's bug_file")
     args = ap.parse_args(argv)
-    by_case: dict[str, list[tuple[J, J, Any]]] = defaultdict(list)
+    by_case: dict[str, list[tuple[J, J, J, Any]]] = defaultdict(list)
     for line in args.manifest.read_text().splitlines():
         if line.strip():
             m = json.loads(line)
-            by_case[str(m["case"])].append((_load(m["review"]), _load(m.get("context")), m.get("draw")))
+            by_case[str(m["case"])].append((_load(m["review"]), _load(m.get("context")), _load(m.get("reach")), m.get("draw")))
     rows = [row for case, replies in sorted(by_case.items()) for row in rows_of(case, replies)]
     gold = json.loads(args.gold.read_text()) if args.gold else {}
     args.out_dir.mkdir(parents=True, exist_ok=True)
