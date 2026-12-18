@@ -11,10 +11,12 @@ from pipeline.name_cascade import (
     ChangedNames,
     changed_definition_names,
     files_mentioning,
-    graph_definition_names,
+    graph_definitions,
     module_names,
-    parsed_definition_names,
+    parsed_definitions,
 )
+
+CONST, CLASS, FUNC = NodeKind.CONSTANT, NodeKind.CLASS, NodeKind.FUNCTION
 
 CART = (
     "TAX_RATE = 0.2\n"
@@ -28,16 +30,16 @@ CART = (
 )
 
 
-def test_parsed_definition_names_are_what_a_build_puts_in_the_graph(tmp_path) -> None:
+def test_parsed_definitions_are_what_a_build_puts_in_the_graph(tmp_path) -> None:
     """The parser's own view: a module-level name that is no constant (``items``, ``console``) and a ``def`` line in a
     docstring are no definitions, and a file the build skips (a parse error, a missing file) has none. A method
     (``checkout``) binds no name another file can import or call bare, so it is none either."""
     files = {"shop/__init__.py": "", "shop/cart.py": CART, "shop/broken.py": "def total(:\n"}
     graph = build_python_graph(tmp_path, files, dead_code=False)
-    assert parsed_definition_names(tmp_path, "shop/cart.py") == {"TAX_RATE", "Cart", "total"}
+    assert parsed_definitions(tmp_path, "shop/cart.py") == {("TAX_RATE", CONST), ("Cart", CLASS), ("total", FUNC)}
     for path in ("shop/cart.py", "shop/broken.py"):
-        assert graph_definition_names(graph, {path}) == {path: parsed_definition_names(tmp_path, path)}
-    assert parsed_definition_names(tmp_path, "shop/missing.py") == set()
+        assert graph_definitions(graph, {path}) == {path: parsed_definitions(tmp_path, path)}
+    assert parsed_definitions(tmp_path, "shop/missing.py") == set()
 
 
 def test_module_names() -> None:
@@ -50,7 +52,7 @@ def test_changed_names_added_removed_and_modules(tmp_path) -> None:
     (tmp_path / "shop").mkdir()
     (tmp_path / "shop/cart.py").write_text("def total():\n    pass\ndef discount():\n    pass\n")
     (tmp_path / "shop/reminders.py").write_text("def format_reminder_text():\n    pass\n")
-    old = {"shop/cart.py": {"total", "add_item"}}
+    old = {"shop/cart.py": {("total", FUNC), ("add_item", FUNC)}}
     names = changed_definition_names(
         old, tmp_path, present_files={"shop/cart.py", "shop/reminders.py"},
         added_or_gone_files={"shop/reminders.py"},
@@ -61,17 +63,24 @@ def test_changed_names_added_removed_and_modules(tmp_path) -> None:
 
 def test_body_only_change_has_no_changed_names(tmp_path) -> None:
     (tmp_path / "cart.py").write_text("def total():\n    return 2\n")
-    assert not changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set())
+    assert not changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set())
+
+
+def test_a_definition_that_changes_kind_changes_its_name(tmp_path) -> None:
+    """A constant that becomes a function (or a class that becomes a function) keeps its name but not its kind."""
+    (tmp_path / "cart.py").write_text("def RATE():\n    return 2\n\n\ndef Cart():\n    return 3\n")
+    old = {"cart.py": {("RATE", CONST), ("Cart", CLASS)}}
+    assert changed_definition_names(old, tmp_path, {"cart.py"}, set()).definitions == {"RATE", "Cart"}
 
 
 def test_an_edit_that_leaves_definitions_alone_changes_no_name(tmp_path) -> None:
     """Though the file binds module-level names that are no symbols: a regex over the source saw ``console`` as new on
     every edit of such a file, and re-did every file that mentions it."""
     (tmp_path / "cart.py").write_text("console = Console()\n\n\ndef total():\n    return 2\n")
-    assert not changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set())
+    assert not changed_definition_names({"cart.py": {("total", FUNC)}}, tmp_path, {"cart.py"}, set())
 
 
-def test_graph_definition_names_are_module_scope_and_no_dunders() -> None:
+def test_graph_definitions_are_module_scope_and_no_dunders() -> None:
     g = KnowledgeGraph()
     g.add_node(Node(id="shop/cart.py:Cart:Class", name="Cart", kind=NodeKind.CLASS, file_path="shop/cart.py"))
     g.add_node(Node(id="shop/cart.py:Cart.add:Method", name="Cart.add", kind=NodeKind.METHOD,
@@ -85,16 +94,17 @@ def test_graph_definition_names_are_module_scope_and_no_dunders() -> None:
                     file_path="shop/cart.py", metadata={"nested_in": "shop/cart.py:total:Function"}))
     g.add_node(Node(id="shop/x.py:y:Function", name="y", kind=NodeKind.FUNCTION, file_path="shop/x.py"))
     # a method, a class attribute and a def nested in a def bind no name outside their file
-    assert graph_definition_names(g, {"shop/cart.py"}) == {"shop/cart.py": {"Cart", "total"}}
+    assert graph_definitions(g, {"shop/cart.py"}) == {"shop/cart.py": {("Cart", CLASS), ("total", FUNC)}}
 
 
 def test_a_method_added_or_removed_changes_no_name(tmp_path) -> None:
     """A method is reached through its class, never by its bare name: the files that can call it already have an
     edge into the changed file (subclasses, importers of the class), so the name cascade leaves ``get`` alone."""
     (tmp_path / "cart.py").write_text("class Cart:\n    def get(self):\n        return 1\n\n\ndef total():\n    return 2\n")
-    assert not changed_definition_names({"cart.py": {"Cart", "total"}}, tmp_path, {"cart.py"}, set())
+    old = {"cart.py": {("Cart", CLASS), ("total", FUNC)}}
+    assert not changed_definition_names(old, tmp_path, {"cart.py"}, set())
     (tmp_path / "cart.py").write_text("class Cart:\n    pass\n\n\ndef total():\n    return 2\n\n\ndef get():\n    return 3\n")
-    assert changed_definition_names({"cart.py": {"Cart", "total"}}, tmp_path, {"cart.py"}, set()).definitions == {"get"}
+    assert changed_definition_names(old, tmp_path, {"cart.py"}, set()).definitions == {"get"}
 
 
 def test_files_mentioning_whole_identifiers(tmp_path) -> None:
@@ -191,6 +201,38 @@ def test_a_method_added_or_removed_reaches_its_callers_without_the_name_cascade(
 
     with_get = CART_CLASS + "\n    def get(self):\n        return 2\n"
     steps = [("seed", seed), ("add_get", cart(with_get)), ("drop_get", cart(CART_CLASS))]
+    for step in run_replay(tmp_path, steps)[1:]:
+        assert step.incremental_path_taken
+        assert not step.strict
+        assert not step.db_diff
+
+
+KIND_CONSTS = "RENDER = 1\nBUILD = 2\nMAKE = 3\n"
+KIND_DEFS = "def RENDER():\n    return 1\n\n\nclass BUILD:\n    pass\n\n\ndef MAKE():\n    return 3\n"
+
+
+def test_a_name_that_changes_kind_counts_as_changed(tmp_path) -> None:
+    """``RENDER = 1`` becoming ``def RENDER()`` keeps the name, yet an unimported bare ``RENDER()`` elsewhere gains a
+    candidate: the name-only tier indexes functions and classes, not constants. A bare ``MAKE()`` that reached the
+    only other ``MAKE`` becomes ambiguous. Each step must equal a full build."""
+    files = {
+        "shop/__init__.py": "",
+        "shop/helpers.py": KIND_CONSTS,
+        "shop/other.py": "def MAKE():\n    return 30\n",
+        "shop/bare_call.py": "def f():\n    return RENDER()\n",
+        "shop/bare_class.py": "def f():\n    return BUILD()\n",
+        "shop/bare_ambiguous.py": "def f():\n    return MAKE()\n",
+    }
+
+    def seed(repo: Repo) -> None:
+        for path, text in files.items():
+            repo.write(path, text)
+
+    def helpers(text: str):
+        return lambda repo: repo.write("shop/helpers.py", text)
+
+    steps = [("seed", seed), ("to_defs", helpers(KIND_DEFS)), ("to_consts", helpers(KIND_CONSTS)),
+             ("to_defs_again", helpers(KIND_DEFS))]
     for step in run_replay(tmp_path, steps)[1:]:
         assert step.incremental_path_taken
         assert not step.strict
