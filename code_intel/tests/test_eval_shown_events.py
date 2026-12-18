@@ -446,3 +446,29 @@ def test_a_program_that_printed_nothing_puts_nothing_in_doubt():
     assert why("pytest -q", "")[0] is False
     m = se.manifest(codex(run("pytest -q", "1 failed\nshop/cart.py:41: in total\n    return sum(items)\n")))
     assert (m["partial"], m["reason_detail"]) == (True, {"unplaced:program:pytest": 1})
+
+
+@pytest.mark.parametrize(
+    ("script", "reason"),
+    [
+        ('cat <<< "$(sed -n 1,9p shop/cart.py)"', "command_substitution"),  # a here-string of it
+        ("python3 version", "script:python3"),  # a script file named "version", not a question about python
+        ("sed -n 1,9p shop/cart.py; python3 check.py | wc -l", "script:python3"),  # rows past the counter, not counts
+    ],
+)
+def test_substitutions_and_counters_that_may_still_show_code(script, reason):
+    assert reason in why(script, "def total(): ...\n3\n")[1]
+
+
+@pytest.mark.parametrize(
+    "script",
+    ["echo $((1 + 2))", "wc -l $(git ls-files shop)", "git stash show --stat", "printf '%s\\n' $(date +%s)"],
+)
+def test_arithmetic_and_substitutions_known_to_print_no_code_keep_the_draw_whole(script):
+    assert why(script, "3\n")[0] is False
+
+
+def test_a_history_command_that_printed_a_patch_doubts_only_its_files():
+    patch = "diff --git a/shop/cart.py b/shop/cart.py\n--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -1 +1 @@\n-a\n+b\n"
+    shown = se.shown_by_command("git stash show -p", patch)
+    assert (shown.unplaced, sorted(shown.partial_paths)) == (False, ["shop/cart.py"])

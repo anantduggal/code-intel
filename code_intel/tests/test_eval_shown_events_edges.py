@@ -338,7 +338,6 @@ LOG_PATCH = (
 )
 
 
-@GAP
 @pytest.mark.parametrize("script", ["python3 check.py | wc -l", "pytest -q | grep -c FAILED"], ids=["wc", "grep-c"])
 def test_an_earlier_stages_stderr_reaches_the_screen_past_a_counter(script):
     assert one_command(script, TRACEBACK)["partial"] is True
@@ -349,7 +348,6 @@ def test_a_counter_that_printed_only_its_count_keeps_the_draw_whole(script):
     assert one_command(script, "7\n")["partial"] is False
 
 
-@GAP
 @pytest.mark.parametrize("option", ["-U5", "--unified=5", "--patch-with-stat", "--cc"])
 def test_a_git_log_option_that_prints_a_patch_is_read_like_p(option):
     shown = se.shown_by_command(f"git log {option} -2", LOG_PATCH)
@@ -362,7 +360,6 @@ def test_git_log_p_and_stat_hold():
     assert (sorted(patch.partial_paths), stat.unplaced, sorted(stat.partial_paths)) == (["shop/cart.py"], False, [])
 
 
-@GAP
 def test_a_process_substitution_is_no_file_and_shows_only_what_its_command_printed():
     shown = se.shown_by_command("cat <(sed -n 1,50p shop/cart.py)", "def total(items):\n")
     assert all(path == "shop/cart.py" and end <= 50 for path, _, end in shown.head)  # not "(", "sed", "1,50p", nor 51-
@@ -374,7 +371,6 @@ def test_a_process_substitution_that_is_only_counted_shows_nothing():
     assert (shown.head, shown.unplaced) == ([], False)
 
 
-@GAP
 def test_a_here_document_quoted_with_a_backslash_is_input_not_commands():
     shown = se.shown_by_command("cat > notes.txt <<\\EOF\ncat shop/cart.py\nEOF\necho ok", "ok\n")
     assert (shown.head, shown.unplaced) == ([], False)
@@ -385,7 +381,6 @@ def test_a_here_document_quoted_with_quotes_is_input_not_commands():
     assert (shown.head, shown.unplaced) == ([], False)
 
 
-@GAP
 @pytest.mark.parametrize(
     ("script", "output"), [("X=$(cat shop/cart.py)", ""), ("X=$(cat shop/cart.py); echo ok", "ok\n")], ids=["silent", "echo-ok"]
 )
