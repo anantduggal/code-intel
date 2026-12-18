@@ -1,0 +1,97 @@
+"""The Action's "Build the graph" step builds on the cached base graph, and reports the mode the build really ran.
+
+The step's shell script is run as written in action.yml, with the two inputs it reads filled in, so the step itself is
+tested, not a copy of it. Before this test, the step looked for graph-dir/manifest.json. A build publishes its files
+under graphs/<rev>/ behind CURRENT, so that file never existed and every pull request paid a full build.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+from code_intel.tests.graph_fixture import write_repo
+
+ROOT = Path(__file__).resolve().parents[2]
+ACTION = ROOT / ".github" / "actions" / "code-intel-pr" / "action.yml"
+INPUTS = {"${{ inputs.graph-dir }}": ".code-intel", "${{ inputs.build-args }}": ""}
+_GIT = {
+    "GIT_AUTHOR_NAME": "Dana Shop",
+    "GIT_AUTHOR_EMAIL": "dana@example.com",
+    "GIT_COMMITTER_NAME": "Dana Shop",
+    "GIT_COMMITTER_EMAIL": "dana@example.com",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+# Five modules, so changing one stays under the share of changed files at which an incremental build falls back.
+SHOP = {
+    ".gitignore": ".code-intel/\n",
+    "shop/__init__.py": '"""A tiny shop."""\n',
+    "shop/cart.py": "def total(items):\n    return sum(items)\n",
+    "shop/tax.py": "from shop.cart import total\n\n\ndef tax(items):\n    return total(items) // 10\n",
+    "shop/orders.py": "from shop.tax import tax\n\n\ndef place(items):\n    return tax(items)\n",
+    "shop/refunds.py": "from shop.cart import total\n\n\ndef refund(items):\n    return -total(items)\n",
+}
+
+
+def _script() -> str:
+    (step,) = [s for s in yaml.safe_load(ACTION.read_text(encoding="utf-8"))["runs"]["steps"] if s.get("id") == "build"]
+    script = step["run"]
+    for expression, value in INPUTS.items():
+        script = script.replace(expression, value)
+    assert "${{" not in script, "the build step reads an input this test does not fill in"
+    return script
+
+
+def _bin(tmp: Path) -> Path:
+    """`code-intel` and `python`, both this interpreter (the Action installs code-intel into setup-python's)."""
+    b = tmp / "bin"
+    b.mkdir()
+    (b / "code-intel").write_text(f'#!/bin/sh\nexec "{sys.executable}" -m code_intel.cli "$@"\n')
+    (b / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    for f in b.iterdir():
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    return b
+
+
+def _commit(repo: Path, message: str) -> None:
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, env={**os.environ, **_GIT})
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=repo, check=True, env={**os.environ, **_GIT})
+
+
+def _run_build_step(repo: Path, bindir: Path, output: Path) -> dict[str, str]:
+    """Run the step in *repo* as GitHub does (bash -eo pipefail); what it wrote to $GITHUB_OUTPUT."""
+    env = {**os.environ, **_GIT, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)}
+    res = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", _script()],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr[-2000:]
+    return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+
+
+def test_a_later_build_runs_incrementally_on_the_cached_graph(tmp_path: Path) -> None:
+    repo = write_repo(tmp_path / "shop", SHOP)
+    _commit(repo, "shop")
+    bindir = _bin(tmp_path)
+
+    first = _run_build_step(repo, bindir, tmp_path / "out1")
+    assert first["mode"] == "full"  # nothing cached yet
+    assert first["seconds"].isdigit()
+
+    (repo / "shop" / "cart.py").write_text("def total(items):\n    return sum(items) + 0\n", encoding="utf-8")
+    _commit(repo, "cart: total")
+    assert _run_build_step(repo, bindir, tmp_path / "out2")["mode"] == "incremental"
+
+    # Nothing changed since: the build says so instead of claiming a build it did not run.
+    assert _run_build_step(repo, bindir, tmp_path / "out3")["mode"] == "current"
