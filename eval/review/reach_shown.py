@@ -36,6 +36,9 @@ end]``), the first place it was, in this order::
   ``--reach-tokens`` that would have shown it, in this order);
 - ``absent``: none of code-intel's context held it (further than the walk goes, a test, or not code).
 
+A missing input file stops either step with one line, the flag and path it could not find (a relative path is read
+from the working directory, which the line names), and exit code 2. ``--out``'s folder is made when it does not exist.
+
 The first three put the lines in front of the model (a miss there is the model's: shown and not seen, or read and
 judged safe); the last three are where code-intel lost it.
 """
@@ -237,7 +240,19 @@ def _read_json(path: str) -> dict[str, Any]:
 
 
 def _write(path: str, text: str) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(text)
+
+
+def _missing(args: argparse.Namespace) -> str | None:
+    """The first input file of the step that does not exist, as ``--flag: path``; None when all do."""
+    flags = ("arm", "full", "diff") if args.step == "manifest" else ("manifest", "gold")
+    for flag in flags:
+        value = getattr(args, flag)
+        for path in value if isinstance(value, list) else [value]:
+            if path is not None and not Path(path).is_file():
+                return f"--{flag}: {path}"
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -257,6 +272,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     w.add_argument("--gold", required=True, help="JSON lines, one gold item each")
     w.add_argument("--out", required=True)
     args = parser.parse_args(argv)
+    if missing := _missing(args):
+        print(f"reach_shown {args.step}: no such file: {missing} (from {Path.cwd()})", file=sys.stderr)
+        return 2
     if args.step == "manifest":
         full = _read_json(args.full) if args.full else None
         diff = Path(args.diff).read_text() if args.diff else None
