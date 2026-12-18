@@ -823,6 +823,39 @@ def review_findings_command(path: Path | None, fmt: str) -> None:
     click.echo(json.dumps(out, indent=1) if fmt == "json" else stored_findings.markdown(rows))
 
 
+@click.command("review-blast", epilog=_RANGE_HELP)
+@click.argument("range_spec", metavar="[RANGE]", required=False)
+@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--findings", "path", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True,
+              help="A stored review output (any top-level list of findings with a path and line), or a list of them")
+@click.option("--cache/--no-cache", default=True, show_default=True,
+              help="Reuse graph snapshots of unchanged trees (in <repo>/.code-intel/review-cache)")
+@click.option("--format", "fmt", type=click.Choice(["json"]), default="json", show_default=True,
+              help="json: the stored output as it was, each finding with its `blast`")
+def review_blast_command(range_spec: str | None, repo: str, path: Path, cache: bool, fmt: str) -> None:
+    """Print the stored findings with each one's blast radius added (``blast``: the callers, entry points, tests and
+    data paths its changed symbol reaches), from the change's graphs and with no model. The file itself is not
+    changed, and nothing else in what is printed differs from it."""
+    from code_intel.review.blast import blast_all
+
+    try:
+        data = json.loads(path.read_text())
+    except ValueError as exc:
+        click.echo(f"Error: {path} is not JSON: {exc}", err=True)
+        sys.exit(2)
+    lists = [data] if isinstance(data, list) else [v for v in data.values() if _findings(v)] if isinstance(data, dict) else []
+    report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
+    every = [f for found in lists for f in found if isinstance(f, dict)]
+    for finding, radius in zip(every, blast_all(report, every), strict=True):
+        finding["blast"] = radius.to_dict()
+    click.echo(json.dumps(data, indent=1))
+
+
+def _findings(value: object) -> bool:
+    """A list of findings: dicts that name a path."""
+    return isinstance(value, list) and bool(value) and all(isinstance(f, dict) and "path" in f for f in value)
+
+
 def register(cli: click.Group) -> None:
     """Add ``code-intel review`` and ``code-intel setup --review`` to the main CLI.
 
@@ -832,6 +865,7 @@ def register(cli: click.Group) -> None:
     cli.add_command(review_command)
     cli.add_command(review_context_command)
     cli.add_command(review_findings_command)
+    cli.add_command(review_blast_command)
     setup = cli.commands.get("setup")
     if setup is not None and setup.callback is not None and not any(p.name == "review" for p in setup.params):
         _add_review_option(setup, setup.callback)
