@@ -385,3 +385,20 @@ def test_a_here_document_quoted_with_quotes_is_input_not_commands():
 )
 def test_a_read_inside_a_command_substitution_is_not_a_line_on_the_screen(script, output):
     assert se.shown_by_command(script, output).head == []
+
+
+# -- sixth pass: what a counter prints -----------------------------------------------------------------------------------
+# A counted pipe keeps the draw whole only when its output holds only count rows. A row that starts with a number is not
+# a count row when the rest of it is code: a numbered source line, or a linter's "41 |" gutter, reached the screen past
+# the counter on stderr.
+
+
+@GAP
+@pytest.mark.parametrize("output", ["    41\treturn sum(items)\n3\n", "41 |     x = 1\n3\n"], ids=["numbered-line", "linter-gutter"])
+def test_a_numbered_code_row_past_a_counter_is_not_a_count(output):
+    assert one_command("python3 check.py | wc -l", output)["partial"] is True
+
+
+@pytest.mark.parametrize("output", ["3\n", "  12  40 300 shop/cart.py\n", "shop/cart.py:4\n"], ids=["count", "wc-all", "grep-c"])
+def test_a_counters_own_rows_keep_the_draw_whole(output):
+    assert one_command("python3 check.py | wc -l", output)["partial"] is False
