@@ -28,9 +28,9 @@ the file its own command segment names (``a && b``, ``a; b``), by the command wo
 A,Bp``, ``head -n N``, ``cat``/``nl`` for the whole file; ``rg cat x.py`` prints nothing of x.py), through its later
 stages (``| cat`` passes what came in, ``| head -n N`` keeps its first N lines, ``| sed -n A,Bp`` its lines A to B).
 A segment whose output goes to a file (``> f``, ``>> f``) prints nothing.
-With the event's output: a print that failed (a nonzero exit and no output, or "No such file" for that path) does not
-count, nor do lines Codex cut from a long output before the model saw it (:data:`CODEX_CUT`). An event with no output
-recorded counts as seen.
+With the event's output: a print whose recorded output is empty, or says "No such file" for that path (whatever the
+exit code: a pipe's last stage hides it), does not count, nor do lines Codex cut from a long output before the model
+saw it (:data:`CODEX_CUT`). An event with no output recorded counts as seen.
 
     python -m eval.review.unit_misswalk --answer draw1.json --coverage coverage.jsonl --gold missed.jsonl \\
         [--events DIR] [--near 10] [--top 5] --out walk.jsonl
@@ -81,12 +81,15 @@ _NUMBERED = re.compile(r"(?:^|[\s'\"(])(?:nl|cat\s+-\w*n)(?=\s)")  # a print tha
 _SEGMENTS = re.compile(r"&&|\|\||;|\n")
 _SHELL = re.compile(r"^\s*(?:\S*/)?(?:ba|z)?sh\s+-\w*c\s+")  # bash -lc '...', /bin/zsh -lc "..."
 _SINKS = ("cat", "nl", "less", "more", "tee")  # a pipe stage that passes what came in through
-_STDOUT_TO_FILE = re.compile(r"(?:^|[\s;])[1&]?>>?(?!&)")  # ``> f``, ``>> f``, ``1> f``, ``&> f``; not ``2> f``, ``>&2``
+_STDOUT_TO_FILE = re.compile(r"(?:^|[^\d<>&])[1&]?>>?(?!&)")  # ``> f``, ``f>g``, ``1> f``, ``&> f``; not ``2> f``, ``>&2``
 _DIFF_ONLY = re.compile(r"^not on the change \(diff only\): .* \(([^()]+):(\d+)\)$")
 #: Codex's cut of a long command output before the model sees it: past MAX lines or bytes, only a head and a tail
 #: (each at most half the lines and half the bytes). The policy has changed between Codex versions: an approximation.
 CODEX_CUT = {"max_lines": 256, "max_bytes": 10_240}
 INF = 10**9
+#: The review's fold window (``code_intel.review.llm.NEAR_LINES``): unit_pass._fold passes a claim on to grounding only
+#: when no earlier one is within this many lines of it in the same file.
+FOLD_LINES = 2
 
 Span = tuple[str, int, int]
 
@@ -156,14 +159,15 @@ def _unit_stage(units: dict[str, dict[str, Any]], uid: Any, span: Span, near: in
 def _grounded_away(answer: dict[str, Any], units: dict[str, dict[str, Any]], span: Span, near: int) -> bool:
     """Whether grounding dropped every claim at *span*: its gate records say so, or, with none at *span* (the no-graph
     arm writes none), a "not on the change (diff only)" note at each place a unit raised at *span* does (that arm
-    drops claims one by one: a claim it kept there goes on)."""
+    drops claims one by one: a claim it kept there goes on). A place within :data:`FOLD_LINES` of a noted one in the
+    same file was folded into it before grounding, so that note is its own."""
     gated = [i for i in (answer.get("stats") or {}).get("pre_gate_issues") or [] if at(i, span, near)]
     if gated:
         return not any(i.get("gate") == "kept" for i in gated)
     noted = [m for note in answer.get("notes") or [] if (m := _DIFF_ONLY.match(str(note)))]
     raised = [i for u in units.values() for i in u.get("issues") or [] if at(i, span, near)]
     places = [(str(m[1]), int(m[2])) for m in noted]
-    return bool(raised) and all(any(at(i, (p, n, n), 0) for p, n in places) for i in raised)
+    return bool(raised) and all(any(at(i, (p, n, n), FOLD_LINES) for p, n in places) for i in raised)
 
 
 def first_loss(answer: dict[str, Any], units: dict[str, dict[str, Any]], uid: Any, span: Span, *, near: int, top: int) -> str:
@@ -272,11 +276,12 @@ def prints(command: str, path: str) -> list[tuple[int, int]]:
 
 
 def _failed(ran: Ran, path: str) -> bool:
-    """A print that showed nothing of *path*: a nonzero exit with no output, or "No such file" for it."""
-    if ran.exit_code in (None, 0):
+    """A print that showed nothing of *path*: its recorded output is empty, or says "No such file" for it, whatever the
+    exit code (``nl f | sed -n A,Bp`` exits as sed does)."""
+    if ran.output is None:
         return False
-    out = ran.output or ""
-    return not out.strip() or re.search(rf"(?:^|[\s/:'\"]){re.escape(path)}: No such file", out) is not None
+    found = re.search(rf"(?:^|[\s/:'\"]){re.escape(path)}: No such file", ran.output)
+    return not ran.output.strip() or found is not None
 
 
 def _kept(lines: Sequence[str], max_lines: int, max_bytes: int) -> int:
@@ -322,7 +327,7 @@ def saw(ran: Ran, span: Span) -> bool:
 def names(command: str, path: str) -> bool:
     """Whether *command* names *path*: as a whole path, alone or at the end of a longer one (``/work/src/x.py``),
     never as part of another name (``x.py`` in ``max.py``)."""
-    return re.search(rf"(?:^|[\s/'\"=]){re.escape(path)}(?:$|[\s'\":;|)])", command) is not None
+    return re.search(rf"(?:^|[\s/'\"=]){re.escape(path)}(?:$|[\s'\":;|)<>&])", command) is not None
 
 
 def read_level(commands: Sequence[Ran | str], span: Span) -> str:

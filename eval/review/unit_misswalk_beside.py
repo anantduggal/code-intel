@@ -16,7 +16,8 @@ table of the draws with events, and why rows moved, by this walk's reading:
   it, or none does (grounding graded it so);
 - ``diff_only``: newly grounding with no gate record at the gold (the no-graph arm's "not on the change" note);
 - ``read_cut`` / ``read_failed`` / ``read_parse``: the old walk read the gold's lines and this one does not; some print
-  of them was cut by Codex before the model saw it, else failed, else no command printed them (a search through a
+  of them was cut by Codex before the model saw it, else failed (no such file, or an empty output), else no command
+  printed them (a search through a
   ``| cat``, another segment's range, a pattern that reads as ``cat``).
 
 A draw either walk refuses (stand-in coverage, the other graph setting, a malformed gold) is counted by its message and
@@ -86,7 +87,7 @@ def _read_lost(commands: Sequence[uw.Ran], span: uw.Span) -> str:
     """Why no command put *span*'s lines in front of the model, by this walk: cut, failed, or never printed."""
     path, a, b = span
     printed = [c for c in commands if uw.names(c.text, path) and any(x <= b and a <= y for x, y in uw.prints(c.text, path))]
-    if any(not uw._failed(c, path) for c in printed):
+    if any(not uw._failed(c, path) for c in printed):  # it showed something: Codex's cut took the gold's lines
         return "read_cut"
     return "read_failed" if printed else "read_parse"
 
