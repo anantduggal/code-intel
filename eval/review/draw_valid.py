@@ -235,33 +235,83 @@ def _finished(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
                 yield item
 
 
+@dataclass(frozen=True)
+class Call:
+    """One code-intel call a model made: an MCP tool or the CLI (``kind``), the tool (``cli:<subcommand>`` for the
+    CLI), its arguments, whether it brought back an answer (``ok``), the reply's text (the error's, when it failed),
+    and ``status``: completed, failed, or no_repository (the server's folder has no git repository)."""
+
+    kind: str
+    tool: str
+    args: dict[str, Any]
+    ok: bool
+    text: str
+    status: str
+    id: str | None = None
+
+
+def calls(lines: Iterable[str], servers: Sequence[str] = SERVERS, fmt: str = "codex") -> Iterator[Call]:
+    """Every code-intel call of one Codex call's event stream (``fmt`` codex: a ``CODE_INTEL_CODEX_EVENTS`` file) or
+    of one Claude Code stream-json run (``fmt`` claude), in order."""
+    if fmt == "codex":
+        for item in _finished(lines):
+            call = _codex_call(item, servers)
+            if call is not None:
+                yield call
+    elif fmt == "claude":
+        yield from _claude_calls([e for e in _decoded(lines) if isinstance(e, dict)], servers)
+    else:
+        raise ValueError(f"fmt is codex or claude, not {fmt!r}")
+
+
+def _count(call: Call, d: Draw) -> None:
+    if not call.ok:
+        d.fail(call.tool, call.text, setup=call.status == NO_REPOSITORY)
+    elif call.kind == "mcp":
+        d.mcp += 1
+    else:
+        d.cli += 1
+
+
 def count_codex(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
     """Add one Codex call's code-intel calls to *d*: MCP calls of a code-intel server (or of an unnamed one: the
     review's codex runs have no other), and commands that run the CLI. A call that failed (``status`` failed: no
     answer, or an answer that is an error) or a command that exited non-zero counts in ``failed``, not as a call."""
-    for item in _finished(lines):
-        call = _codex_call(item, servers)
-        if call is None:
-            continue
-        kind, tool, ok, error = call
-        if not ok:
-            d.fail(tool, error, setup=any(x.get("status") == NO_REPOSITORY for x in _dicts(item.get("result"))))
-        elif kind == "mcp":
-            d.mcp += 1
-        else:
-            d.cli += 1
+    for call in calls(lines, servers, "codex"):
+        _count(call, d)
 
 
-def _codex_call(item: dict[str, Any], servers: Sequence[str]) -> tuple[str, str, bool, str] | None:
-    """``(kind, tool, ok, error)`` of a Codex item that is a code-intel call (``mcp`` or ``cli``), else ``None``."""
+def _args(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {"raw": value}
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _all_text(node: Any) -> str:
+    """Every text block of an answer, joined (a string is its own text)."""
+    if isinstance(node, str):
+        return node
+    return "\n".join(str(x["text"]) for x in _dicts(node) if isinstance(x.get("text"), str))
+
+
+def _codex_call(item: dict[str, Any], servers: Sequence[str]) -> Call | None:
+    """The code-intel call a Codex item is (an MCP tool of a code-intel server, or a command running the CLI)."""
     if item.get("type") == "mcp_tool_call" and ours(str(item.get("server") or servers[0]), servers):
         ok = item.get("status", "completed") == "completed" and not item.get("error")
-        return "mcp", str(item.get("tool") or "?"), ok, "" if ok else _item_error(item)
-    sub = cli_call(_command(item.get("command"))) if item.get("type") == "command_execution" else None
+        setup = any(x.get("status") == NO_REPOSITORY for x in _dicts(item.get("result")))
+        status = "completed" if ok else NO_REPOSITORY if setup else "failed"
+        text = _all_text(item.get("result")) if ok else _item_error(item)
+        return Call("mcp", str(item.get("tool") or "?"), _args(item.get("arguments")), ok, text, status, item.get("id"))
+    command = _command(item.get("command")) if item.get("type") == "command_execution" else ""
+    sub = cli_call(command) if command else None
     if sub is None:
         return None
     ok = item.get("status") != "failed" and item.get("exit_code") in (0, None)
-    return "cli", f"cli:{sub}", ok, "" if ok else str(item.get("aggregated_output") or f"exit {item.get('exit_code')}")
+    text = str(item.get("aggregated_output") or ("" if ok else f"exit {item.get('exit_code')}"))
+    return Call("cli", f"cli:{sub}", {"command": command}, ok, text, "completed" if ok else "failed", item.get("id"))
 
 
 def _item_error(item: dict[str, Any]) -> str:
@@ -291,27 +341,30 @@ def _tool(name: str, servers: Sequence[str]) -> bool:
     return len(parts) >= 3 and parts[0] == "mcp" and ours(parts[1], servers)
 
 
+def _claude_calls(events: list[dict[str, Any]], servers: Sequence[str]) -> Iterator[Call]:
+    """The code-intel calls of a Claude Code run, each with its tool_result: an error result is a failed call."""
+    results = {r.get("tool_use_id"): r for e in events for r in _dicts(e) if r.get("type") == "tool_result"}
+    for use in (i for e in events for i in _dicts(e) if i.get("type") == "tool_use"):
+        tool = _claude_tool(use, servers)
+        if tool is None:
+            continue
+        result = results.get(use.get("id")) if use.get("id") is not None else None
+        ok = not (result is not None and result.get("is_error"))
+        text = "" if result is None else _all_text(result.get("content")) if ok else _result_text(result)
+        status = "completed" if ok else NO_REPOSITORY if NO_REPOSITORY in text else "failed"
+        yield Call("cli" if tool.startswith("cli:") else "mcp", tool, _args(use.get("input")), ok, text, status, use.get("id"))
+
+
 def count_claude(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
     """Add a Claude Code stream-json run's code-intel calls to *d*, and a code-intel server that did not connect. A
     call whose ``tool_result`` is an error counts in ``failed``, not as a call."""
     events = [e for e in _decoded(lines) if isinstance(e, dict)]
-    errors = {
-        r.get("tool_use_id"): _result_text(r) for e in events for r in _dicts(e) if r.get("type") == "tool_result" and r.get("is_error")
-    }
     for event in events:
         for s in (event.get("mcp_servers") or []) if event.get("subtype") == "init" else []:
             if ours(str(s.get("name")), servers) and s.get("status") != "connected":
                 d.harness_error.append(f"the code-intel MCP server is {s.get('status')}")
-        for use in (i for i in _dicts(event) if i.get("type") == "tool_use"):
-            tool = _claude_tool(use, servers)
-            if tool is None:
-                continue
-            if use.get("id") is not None and use.get("id") in errors:
-                d.fail(tool, errors[use.get("id")], setup=NO_REPOSITORY in errors[use.get("id")])
-            elif tool.startswith("cli:"):
-                d.cli += 1
-            else:
-                d.mcp += 1
+    for call in _claude_calls(events, servers):
+        _count(call, d)
 
 
 def _claude_tool(use: dict[str, Any], servers: Sequence[str]) -> str | None:

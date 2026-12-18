@@ -346,3 +346,50 @@ def test_a_no_repository_answer_is_the_harness_setup_not_the_model():
         dv.SERVERS,
     )
     assert other.harness_error == []  # a model's guess is not the setup
+
+
+def test_calls_yields_each_code_intel_call_with_its_arguments_and_reply():
+    """The one parser other tools read code-intel's replies through (the answer audit's places)."""
+    codex = [
+        json.dumps({"type": "item.started", "item": {"type": "mcp_tool_call", "server": "code_intel", "tool": "callers"}}),
+        _event(
+            "mcp_tool_call",
+            id="i1",
+            server="code_intel",
+            tool="callers",
+            arguments={"symbol": "shop.cart.total"},
+            status="completed",
+            result={"content": [{"type": "text", "text": "2 callers:"}, {"type": "text", "text": "shop/api.py:5"}]},
+        ),
+        _event(
+            "mcp_tool_call",
+            id="i2",
+            server="code_intel",
+            tool="detect_changes",
+            arguments='{"base": "A"}',
+            status="failed",
+            result={"structuredContent": {"status": "no_repository"}, "isError": True},
+        ),
+        _event("command_execution", id="i3", command="code-intel why total", exit_code=0, status="completed", aggregated_output="why: ..."),
+        _event("mcp_tool_call", id="i4", server="github", tool="search"),
+    ]
+    got = list(dv.calls(codex, dv.SERVERS, "codex"))
+    assert [(c.kind, c.tool, c.ok, c.status, c.id) for c in got] == [
+        ("mcp", "callers", True, "completed", "i1"),
+        ("mcp", "detect_changes", False, "no_repository", "i2"),
+        ("cli", "cli:why", True, "completed", "i3"),
+    ]
+    assert got[0].args == {"symbol": "shop.cart.total"} and got[0].text == "2 callers:\nshop/api.py:5"
+    assert got[1].args == {"base": "A"} and got[2].args == {"command": "code-intel why total"} and got[2].text == "why: ..."
+    claude = [
+        json.dumps(
+            {"message": {"content": [{"type": "tool_use", "id": "t1", "name": "mcp__codeintel__impact", "input": {"symbol": "x"}}]}}
+        ),
+        json.dumps(
+            {"message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "3 sites"}]}]}}
+        ),
+    ]
+    (one,) = dv.calls(claude, dv.SERVERS, "claude")
+    assert (one.kind, one.tool, one.args, one.ok, one.text, one.status) == ("mcp", "impact", {"symbol": "x"}, True, "3 sites", "completed")
+    with pytest.raises(ValueError):
+        list(dv.calls([], dv.SERVERS, "gemini"))
