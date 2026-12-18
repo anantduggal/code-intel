@@ -8,6 +8,7 @@ from code_intel.models import Node
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.name_cascade import (
+    ChangedNames,
     changed_definition_names,
     files_mentioning,
     graph_definition_names,
@@ -55,19 +56,19 @@ def test_changed_names_added_removed_and_modules(tmp_path) -> None:
         added_or_gone_files={"shop/reminders.py"},
     )
     # add_item removed, discount added, format_reminder_text added, module "reminders" added.
-    assert names == {"add_item", "discount", "format_reminder_text", "reminders"}
+    assert names == ChangedNames(frozenset({"add_item", "discount", "format_reminder_text"}), frozenset({"reminders"}))
 
 
 def test_body_only_change_has_no_changed_names(tmp_path) -> None:
     (tmp_path / "cart.py").write_text("def total():\n    return 2\n")
-    assert changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set()) == set()
+    assert not changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set())
 
 
 def test_an_edit_that_leaves_definitions_alone_changes_no_name(tmp_path) -> None:
     """Though the file binds module-level names that are no symbols: a regex over the source saw ``console`` as new on
     every edit of such a file, and re-did every file that mentions it."""
     (tmp_path / "cart.py").write_text("console = Console()\n\n\ndef total():\n    return 2\n")
-    assert changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set()) == set()
+    assert not changed_definition_names({"cart.py": {"total"}}, tmp_path, {"cart.py"}, set())
 
 
 def test_graph_definition_names_are_module_scope_and_no_dunders() -> None:
@@ -91,18 +92,46 @@ def test_a_method_added_or_removed_changes_no_name(tmp_path) -> None:
     """A method is reached through its class, never by its bare name: the files that can call it already have an
     edge into the changed file (subclasses, importers of the class), so the name cascade leaves ``get`` alone."""
     (tmp_path / "cart.py").write_text("class Cart:\n    def get(self):\n        return 1\n\n\ndef total():\n    return 2\n")
-    assert changed_definition_names({"cart.py": {"Cart", "total"}}, tmp_path, {"cart.py"}, set()) == set()
+    assert not changed_definition_names({"cart.py": {"Cart", "total"}}, tmp_path, {"cart.py"}, set())
     (tmp_path / "cart.py").write_text("class Cart:\n    pass\n\n\ndef total():\n    return 2\n\n\ndef get():\n    return 3\n")
-    assert changed_definition_names({"cart.py": {"Cart", "total"}}, tmp_path, {"cart.py"}, set()) == {"get"}
+    assert changed_definition_names({"cart.py": {"Cart", "total"}}, tmp_path, {"cart.py"}, set()).definitions == {"get"}
 
 
 def test_files_mentioning_whole_identifiers(tmp_path) -> None:
     (tmp_path / "a.py").write_text("from shop.invoice.render import render_invoice\n")
     (tmp_path / "b.py").write_text("x = prerender_invoice_x\n")
     (tmp_path / "c.py").write_text("print('render_invoice')\n")
-    hits = files_mentioning(tmp_path, {"render_invoice"}, ["a.py", "b.py", "c.py", "missing.py"])
-    assert hits == {"a.py", "c.py"}  # strings count (safe superset); substrings do not
-    assert files_mentioning(tmp_path, set(), ["a.py"]) == set()
+    hits = files_mentioning(tmp_path, ChangedNames(frozenset({"render_invoice"})), ["a.py", "b.py", "c.py", "missing.py"])
+    assert hits == {"a.py"}  # an import of the whole identifier; a string or a longer identifier binds nothing
+    assert files_mentioning(tmp_path, ChangedNames(), ["a.py"]) == set()
+
+
+def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) -> None:
+    """An added or removed module-scope name rebinds an import of it, and a bare call or decorator the call tracer
+    may match by name alone (not a blocklisted builtin). An attribute, a parameter, a local, a comment, a string, or a
+    bare base the file does not import (heritage resolves only the file's own names and imports) binds nothing.
+    A module stem counts anywhere."""
+    files = {
+        "attr.py": "def f(d):\n    return d.render_total(1)\n",
+        "local.py": "def f(render_total):\n    x = render_total\n    return x  # render_total\n",
+        "string.py": 'NAME = "render_total"\n',
+        "base.py": "class C(render_total):\n    pass\n",
+        "builtin_call.py": "def f(x):\n    return len(x)\n",
+        "bare.py": "def f():\n    return render_total(1)\n",
+        "decorated.py": "@render_total\ndef f():\n    pass\n",
+        "imported.py": "from shop.helpers import render_total\n",
+        "multiline.py": "from shop.helpers import (\n    fmt,  # see (a)\n    render_total,\n)\n",
+        "inline.py": "if TYPE_CHECKING: from shop.helpers import render_total\n",
+        "builtin_import.py": "from shop.helpers import len\n",
+        "pkg_attr.py": "import reminders\n\nreminders.send()\n",
+        "stem_attr.py": "def f(shop):\n    return shop.reminders.send()\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    names = ChangedNames(frozenset({"render_total", "len"}), frozenset({"reminders"}))
+    hits = files_mentioning(tmp_path, names, sorted(files))
+    assert hits == {"bare.py", "decorated.py", "imported.py", "multiline.py", "inline.py", "builtin_import.py",
+                    "pkg_attr.py", "stem_attr.py"}
 
 
 CART_CLASS = "class Cart:\n    def total(self):\n        return 1\n"
