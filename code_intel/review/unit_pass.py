@@ -260,21 +260,23 @@ def _unit_of(units: list[Any], issue: Issue) -> Any | None:
 
 #: A shown line's numbering, as the window ("   12  "), the units' bodies ("  b12 | ") and diffs ("   12 +  ") write it.
 _NUMBERED = re.compile(r"^\s*b?\d+(?:\s+[-+|]\s+|\s{2,})")
+#: The same numbering at the head of a proof the checker copied "exactly as shown". The verify call has already
+#: joined the proof's whitespace, so one space may stand where the window had two.
+_PROOF_NUMBER = re.compile(r"^\s*b?\d+(?:\s+[-+|])?\s+")
 #: The fewest non-space characters a proof that is not a whole shown line must have to count as quoted.
 QUOTE_MIN = 8
 
 
 def _quoted(proof: str, shown: str) -> bool:
-    """Whether *proof* quotes code the checker was shown: within one shown line (its numbering left out, whitespace
-    aside), and either that whole line or at least :data:`QUOTE_MIN` non-space characters of it. A fragment such as
-    ``return``, a bracket or a line number quotes nothing, so it cannot drop a finding."""
-    said = " ".join(proof.split())
-    if not said:
-        return False
-    enough = len(said.replace(" ", "")) >= QUOTE_MIN
-    for raw in shown.splitlines():
-        line = " ".join(_NUMBERED.sub("", raw, count=1).split())
-        if said == line or (enough and said in line):
+    """Whether *proof* quotes code the checker was shown: within one shown line (whitespace aside), and either that
+    whole line or at least :data:`QUOTE_MIN` non-space characters of it. The shown lines' numbering is left out, and
+    the proof counts as written or with a leading number left out, so a line copied with its number counts and so does
+    code that itself starts with one (``1 + offset``). A fragment such as ``return``, a bracket or a line number quotes
+    nothing, so it cannot drop a finding."""
+    lines = [" ".join(_NUMBERED.sub("", raw, count=1).split()) for raw in shown.splitlines()]
+    for said in {" ".join(proof.split()), " ".join(_PROOF_NUMBER.sub("", proof.strip(), count=1).split())}:
+        enough = len(said.replace(" ", "")) >= QUOTE_MIN
+        if said and any(said == line or (enough and said in line) for line in lines):
             return True
     return False
 
