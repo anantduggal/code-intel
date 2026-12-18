@@ -45,8 +45,9 @@ Either way the lines left uncredited make their file partial (``long_output``).
 - ``reads_not_saved``: the draw's own file reads are counted, not saved (a Claude draw's).
 
 ``reason_detail`` says where each draw-wide ``cut`` and ``unplaced`` came from: ``cut:mcp:<tool>``, ``cut:git diff``,
-``cut:grep``; ``unplaced:script:<prog>``, ``unplaced:xargs``, ``unplaced:named_by_variable``, ``unplaced:grep_unnumbered``,
-``unplaced:other_commit_cut``, ... So a read-out can tell which source to scope next.
+``cut:grep``; ``unplaced:script:<prog>``, ``unplaced:xargs``, ``unplaced:find_exec``, ``unplaced:nested_shell``,
+``unplaced:named_by_variable``, ``unplaced:grep_unnumbered``, ``unplaced:other_commit_cut``, ... So a read-out can tell
+which source to scope next.
 
 ``partial_paths`` lists the repo paths whose unshown lines are unknown for reasons that touch only that file, with
 the reasons counted in ``path_reasons``: ``long_output``, ``cut`` (a grep of that file alone, saved cut), and
@@ -322,6 +323,19 @@ def _bare(argv: Sequence[str]) -> list[str]:
     return [] if rest and rest[0] in _CLOSERS else rest
 
 
+def _runs_another(argv: Sequence[str]) -> str | None:
+    """Why a stage runs other commands on files the record does not name (``xargs``, ``parallel``, ``find -exec``, a
+    nested ``sh -c``, ``eval``, ``watch``), or None: what those print cannot be placed."""
+    prog = argv[0].rsplit("/", 1)[-1]
+    if prog in ("xargs", "parallel", "eval", "watch"):
+        return prog
+    if prog == "find" and any(a in ("-exec", "-execdir", "-ok", "-okdir") for a in argv[1:]):
+        return "find_exec"
+    if prog in SHELLS and any(a in ("-c", "-lc", "-ic") for a in argv[1:]):
+        return "nested_shell"
+    return None
+
+
 def _named(path: str) -> bool:
     """Whether *path* names one file as written: no variable, command, glob or home to expand."""
     return not any(c in path for c in "$`*?[{~")
@@ -532,9 +546,10 @@ class _Pipe:
         stages = [s for s in (stages[0], *(_bare(s) for s in stages[1:])) if s]
         last = len(stages) - 1
         stream: _Stream | None = None
-        if any(argv[0].rsplit("/", 1)[-1] == "xargs" for argv in stages):
+        launcher = next((why for argv in stages if (why := _runs_another(argv))), None)
+        if launcher:
             if self.printed:
-                self.flag("xargs")  # files named by the stream: not in the record
+                self.flag(launcher)  # it ran commands on files the record does not name
             return None
         for n, argv in enumerate(stages):
             prog, args = argv[0].rsplit("/", 1)[-1], argv[1:]

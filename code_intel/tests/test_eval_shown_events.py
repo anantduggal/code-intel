@@ -237,6 +237,36 @@ def test_a_codex_draws_manifest_has_every_span_with_what_showed_it():
     assert (m["partial"], m["reasons"], m["calls"], m["commands"]) == (False, {}, 2, {"placed": 1})
 
 
+ROWS_MANY = "".join(f"shop/cart.py:{k}:total\n" for k in range(1, 200))  # saved cut
+ROWS_ONE = "".join(f"{k}:total\n" for k in range(1, 400))  # saved cut
+
+
+@pytest.mark.parametrize(
+    ("script", "rows", "paths"),
+    [
+        ("grep -n total shop/cart.py", ROWS_ONE, ["shop/cart.py"]),  # literally one file: only it is in doubt
+        ("rg -n total shop/cart.py", ROWS_ONE, ["shop/cart.py"]),
+        ("git grep -n total -- shop/cart.py", ROWS_ONE, ["shop/cart.py"]),
+        ("grep -rn total shop", ROWS_MANY, None),  # recursive
+        ("grep -Rn total shop", ROWS_MANY, None),
+        ("grep -n total shop", ROWS_ONE, None),  # a folder argument
+        ("grep -n total shop/*.py", ROWS_MANY, None),  # an unexpanded glob
+        ("grep -n total shop/a.py shop/b.py", ROWS_MANY, None),  # two files
+        ("rg -n total shop", ROWS_MANY, None),  # rg searches a folder
+        ("git grep -n total", ROWS_MANY, None),  # the whole repo
+        ("find shop -name '*.py' | xargs grep -n total", ROWS_MANY, None),
+        ("find shop -name '*.py' -exec grep -n total {} +", ROWS_MANY, None),
+        ("bash -c 'grep -n total shop/*.py'", ROWS_MANY, None),  # a nested shell
+    ],
+)
+def test_only_a_literally_single_file_grep_saved_cut_keeps_the_draw_whole(script, rows, paths):
+    m = se.manifest(codex(run(script, rows)))
+    if paths is None:
+        assert m["partial"] is True  # its rows could be any file's: the whole draw is in doubt
+    else:
+        assert (m["partial"], m["partial_paths"]) == (False, paths)
+
+
 def test_each_draw_wide_reason_says_where_it_came_from():
     long = "x" * se.CUT
     diff = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n" + long
