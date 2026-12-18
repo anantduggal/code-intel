@@ -12,6 +12,7 @@ anything else keeps it. What each unit and each verify call did is kept in the r
 from __future__ import annotations
 
 import inspect
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -228,19 +229,22 @@ def run(
     return out
 
 
-_OWN_PARTS = ("diff", "body")  # a unit's own code; caller, callee and linked lines are its neighbours'
+#: How strongly a shown span ties a line to its unit: the unit's own change, then its own body, then any line it shows
+#: of a neighbour (a caller, a callee, a linked unit). A body also shows context lines around the unit's own lines.
+_TIER = {"diff": 0, "body": 1}
 
 
 def _unit_of(units: list[Any], issue: Issue) -> Any | None:
     """The unit whose shown lines hold the issue's place, on the issue's side, or None. A base-side issue (``LEFT``: a
     line the change removed) matches a span whose part starts with ``base-``; a head-side one, any other span, so a
-    removed unit's callers, shown at the head, hold the finding that a call to it now breaks. A unit's own code (its
-    diff or body) wins over lines it shows of its neighbours. A unit without spans matches by its head span."""
+    removed unit's callers, shown at the head, hold the finding that a call to it now breaks. Of the units that show
+    the line, the one whose own diff holds it wins, then the one whose own body does, then a neighbour's; within a
+    tier the narrowest span, then the builder's order. A unit without spans matches by its head span."""
     if issue.line is None:
         return None
     base = getattr(issue, "side", "") == "LEFT"
-    neighbour = None
-    for u in units:
+    best: tuple[tuple[int, int, int], Any] | None = None
+    for order, u in enumerate(units):
         spans = u.spans() if callable(getattr(u, "spans", None)) else []
         if not spans:
             span = tuple(getattr(u, "span", ()) or ())
@@ -248,10 +252,31 @@ def _unit_of(units: list[Any], issue: Issue) -> Any | None:
         for path, lo, hi, part in spans:
             if path != issue.path or not lo <= issue.line <= hi or str(part).startswith("base-") is not base:
                 continue
-            if str(part).removeprefix("base-") in _OWN_PARTS:
-                return u
-            neighbour = neighbour or u
-    return neighbour
+            key = (_TIER.get(str(part).removeprefix("base-"), 2), hi - lo, order)
+            if best is None or key < best[0]:
+                best = (key, u)
+    return best[1] if best is not None else None
+
+
+#: A shown line's numbering, as the window ("   12  "), the units' bodies ("  b12 | ") and diffs ("   12 +  ") write it.
+_NUMBERED = re.compile(r"^\s*b?\d+(?:\s+[-+|]\s+|\s{2,})")
+#: The fewest non-space characters a proof that is not a whole shown line must have to count as quoted.
+QUOTE_MIN = 8
+
+
+def _quoted(proof: str, shown: str) -> bool:
+    """Whether *proof* quotes code the checker was shown: within one shown line (its numbering left out, whitespace
+    aside), and either that whole line or at least :data:`QUOTE_MIN` non-space characters of it. A fragment such as
+    ``return``, a bracket or a line number quotes nothing, so it cannot drop a finding."""
+    said = " ".join(proof.split())
+    if not said:
+        return False
+    enough = len(said.replace(" ", "")) >= QUOTE_MIN
+    for raw in shown.splitlines():
+        line = " ".join(_NUMBERED.sub("", raw, count=1).split())
+        if said == line or (enough and said in line):
+            return True
+    return False
 
 
 def _around(repo: Path, report: Report, path: str, line: int | None, side: str = "") -> str:
@@ -311,7 +336,7 @@ def verify(
         said = str(answer.get("wrong_at_this_commit", "")).strip().lower()
         at_base = str(answer.get("at_base", "")).strip().lower()  # "": a prompt that does not ask
         proof = " ".join(str(answer.get("proof", "")).split())
-        quoted = bool(proof) and proof in " ".join(shown.split())
+        quoted = _quoted(proof, shown)
         if said == "yes" and quoted:
             outcome = "dropped"
         else:
