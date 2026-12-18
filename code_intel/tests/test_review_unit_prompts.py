@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import re
 
+import pytest
+
 from code_intel.review import unit_prompts as up
 
 UNIT = {
@@ -14,6 +16,7 @@ UNIT = {
     "body": "1 | def total(items):\n2 |     if not items:\n3 |         return None\n4 |     return sum(items)",
     "description": "An empty cart has no total.",
 }
+GRAPH = {"callers": "shop/api.py:5 in checkout:  return total(items) + 1", "callees": "", "tests": "", "linked": ""}
 
 
 def _schema(prompt: str) -> dict:
@@ -23,7 +26,7 @@ def _schema(prompt: str) -> dict:
 
 
 def test_a_unit_prompt_asks_every_question_and_the_answer_has_one_line_per_question_then_the_issues():
-    prompt = up.unit_prompt(**UNIT, callers="shop/api.py:5  return total(items) + 1", callees="", tests=None, linked="")
+    prompt = up.unit_prompt(**UNIT, **GRAPH)
 
     assert all(f"{n}. {text}" in prompt for n, (_, text) in enumerate(up.UNIT_QUESTIONS, 1))
     schema = _schema(prompt)
@@ -34,26 +37,35 @@ def test_a_unit_prompt_asks_every_question_and_the_answer_has_one_line_per_quest
 
 
 def test_with_the_graph_an_empty_part_reads_none_found_and_without_it_the_context_is_one_fixed_sentence():
-    with_graph = up.unit_prompt(**UNIT, callers="shop/api.py:5  return total(items) + 1", callees="", tests=None, linked="")
-    without = up.unit_prompt(**UNIT)
+    with_graph = up.unit_prompt(**UNIT, **GRAPH)
+    without = up.unit_prompt(**UNIT, callers=None, callees=None, tests=None, linked=None)  # the ablation, on purpose
 
-    assert "shop/api.py:5  return total(items) + 1" in with_graph and with_graph.count(up.NONE_FOUND) == 3
+    assert GRAPH["callers"] in with_graph and with_graph.count(up.NONE_FOUND) == 3
     assert up.NO_CONTEXT in without and "Callers, each" not in without and up.NONE_FOUND not in without
     assert with_graph.replace(up.CONTEXT.split("\n", 1)[0], "").count("\n") > without.count("\n")  # the block alone differs
     assert without.split(up.NO_CONTEXT)[0] == with_graph.split("What code-intel shows")[0]
 
 
 def test_code_with_braces_is_shown_as_it_is_and_an_empty_description_says_so():
-    prompt = up.unit_prompt(**{**UNIT, "body": "1 | x = {'a': f'{y}'}", "description": " "})
+    prompt = up.unit_prompt(**{**UNIT, "body": "1 | x = {'a': f'{y}'}", "description": " "}, **GRAPH)
 
     assert "1 | x = {'a': f'{y}'}" in prompt and "(none given)" in prompt
 
 
-def test_the_verify_prompt_asks_if_the_finding_is_wrong_at_the_commit_with_a_quoted_proof():
-    prompt = up.verify_prompt(
-        finding="total returns None for an empty cart (shop/cart.py:3)", code="3 | return None", body=UNIT["body"], diff=UNIT["diff"]
-    )
+def test_the_verify_prompt_asks_if_the_finding_is_wrong_at_the_commit_with_code_intels_evidence_and_a_quoted_proof():
+    finding = {"finding": "total returns None for an empty cart (shop/cart.py:3)", "code": "3 | return None"}
+    cited = "shop/api.py:5 in checkout:  return total(items) + 1"
+
+    prompt = up.verify_prompt(**finding, body=UNIT["body"], diff=UNIT["diff"], evidence=cited)
+    ablation = up.verify_prompt(**finding, body=UNIT["body"], diff=UNIT["diff"], evidence=None)
 
     answer = json.loads(re.sub(r"<[^>]*>", "", prompt.rsplit("\n", 1)[1]).replace('"yes" | "no" | "unsure"', '"no"'))
     assert answer == {"wrong_at_this_commit": "no", "proof": ""}
-    assert "shop/cart.py:3" in prompt and "3 | return None" in prompt
+    assert cited in prompt and "shop/cart.py:3" in prompt and up.NO_EVIDENCE in ablation and cited not in ablation
+
+
+def test_code_intels_context_cannot_be_left_out_by_omission():
+    with pytest.raises(TypeError):
+        up.unit_prompt(**UNIT)  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError):
+        up.verify_prompt(finding="f", code="c", body="b", diff="d")  # pyright: ignore[reportCallIssue]
