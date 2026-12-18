@@ -553,15 +553,21 @@ def _call_site(ix: Index, e: Any, ids: set[str], seen: set[tuple[str, int]]) -> 
 
 
 def _still_calling(ctx: Context, src: Any, line: int) -> tuple[Any, int] | None:
-    """A base caller of a removed unit at the head: the same symbol, its call line moved by as much as its def moved.
-    A caller that is not a unit has no changed line, so the shift is the same all through it."""
-    head = ctx.hix.symbols.get(src.id)
+    """A base caller of a removed unit at the head: the same symbol (in its file's new path, if the change renamed the
+    file) and its call line mapped through the diff, which places it exactly even past a comment or docstring the
+    change added above it. A call line the change rewrote without making a unit (a comment or whitespace edit) has no
+    mapped line: it moves by as much as its def moved. None when the caller is gone at the head."""
+    path, at = ctx.diff.map_line(src.file_path, line)
+    sid = src.id if path in (None, src.file_path) else path + src.id[len(src.file_path) :]
+    head = ctx.hix.symbols.get(sid)
     if head is None:
         return None
-    return head, line + (head.start_line or 0) - (src.start_line or 0)
+    return head, at if at is not None else line + (head.start_line or 0) - (src.start_line or 0)
 
 
 def _caller_item(ctx: Context, unit: ReviewUnit, src: Any, line: int) -> tuple[bool, str, int, dict[str, Any]]:
+    """A caller at its head call line, with the lines after it that show how the result is used, behind its sort key
+    (whether its file is in the change, its path, its line)."""
     b = min(span(src)[1], line + CALL_AFTER)
     in_pr = ctx.changed_file(src.file_path)
     lines = ctx.head.lines(src.file_path)
