@@ -17,7 +17,8 @@ counted apart (``unchecked_units``) and never forced into a pair.
 A lever's text makes the prompt longer, so a unit split into calls can split differently in B (other pages, another
 number of calls). Such a unit is compared REPAGED, as a whole: B's calls, each with the insertions it holds taken out
 once, must show the same lines as A's calls, as a set. Lines that only say how the prompt was paged (a part header
-"PART k/N" or "PART k OF N", an item shard's "Ek..Em (n in all)", "Context rows reviewed separately") are set aside.
+"PART k/N" or "PART k OF N", an item shard's "Ek..Em (n in all)" or "Ek (1 in all)", "Context rows reviewed
+separately") are set aside.
 It is ``exact`` when every B call holds every insertion, ``identical`` when none holds any, ``partial`` when some do,
 and ``other`` when the lines differ. Its row says ``repaged``.
 
@@ -47,7 +48,7 @@ from typing import Any
 PART_LABELS = ("identical", "exact", "partial", "other")
 UNIT_LABELS = ("missing", "not_sent")
 #: a line that only says how a split prompt was paged: a part header, an item shard's number range
-PAGING = re.compile(r"\bPART \d+\s*(?:/|OF)\s*\d+\b|\b[A-Z]\d+\.\.[A-Z]\d+ \(\d+ in all\)|^Context rows reviewed separately\.")
+PAGING = re.compile(r"\bPART \d+\s*(?:/|OF)\s*\d+\b|\b[A-Z]\d+(?:\.\.[A-Z]\d+)? \(\d+ in all\)|^Context rows reviewed separately\.")
 MAX_PLACES = 50  # the most occurrences of one insertion tried as its place; past that the pair is "other"
 
 
