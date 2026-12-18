@@ -73,7 +73,7 @@ def resolve_imports(
     """
     # Pass 1: build indexes
     file_index = _build_file_index(graph)
-    suffix_index = _build_suffix_index(file_index)
+    suffix_index = _build_suffix_index(file_index, _first_paths(graph))
     root_packages = _build_root_packages(graph)
     source_root_packages = _build_source_root_packages(file_index, root_packages)
 
@@ -179,7 +179,17 @@ def _build_file_index(graph: KnowledgeGraph) -> dict[str, str]:
     return index
 
 
-def _build_suffix_index(file_index: dict[str, str]) -> dict[str, list[str]]:
+def _first_paths(graph: KnowledgeGraph) -> dict[str, str]:
+    """Each module's smallest file path: where a full build first walks it (``a.py`` before ``a/__init__.py``)."""
+    first: dict[str, str] = {}
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE and node.file_path.endswith(".py"):
+            module_path = _file_to_module(node.file_path)
+            first[module_path] = min(first.get(module_path, node.file_path), node.file_path)
+    return first
+
+
+def _build_suffix_index(file_index: dict[str, str], first_paths: dict[str, str]) -> dict[str, list[str]]:
     """Build base_name -> [full_module_path, ...] for suffix matching.
 
     Enables resolving bare imports like 'import utils' when multiple
@@ -189,6 +199,11 @@ def _build_suffix_index(file_index: dict[str, str]) -> dict[str, list[str]]:
     for module_path in file_index:
         base = module_path.rsplit(".", 1)[-1]
         suffix_idx.setdefault(base, []).append(module_path)
+    # Candidates in the order a full build walks them in (git ls-files: by each module's first path), whatever order
+    # the graph holds its files in: a refresh re-adds the files it re-parses last, and _resolve_suffix breaks distance
+    # ties by position.
+    for candidates in suffix_idx.values():
+        candidates.sort(key=first_paths.__getitem__)
     return suffix_idx
 
 
@@ -1064,6 +1079,6 @@ def _resolve_suffix(
         return None
     if len(candidates) == 1:
         return candidates[0], 0.8
-    # Multiple candidates: pick nearest by directory distance
+    # Multiple candidates: pick nearest by directory distance; a tie goes to the first in file path order
     best = min(candidates, key=lambda c: _directory_distance(importing_file, c.replace(".", "/")))
     return best, 0.5
