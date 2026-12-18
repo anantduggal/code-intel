@@ -18,9 +18,9 @@ from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import ROUTE_NODE_KINDS
 from pipeline.fingerprint import ChangedFileSet
 from pipeline.languages import load_plugins
-from pipeline.module_roots import repo_tops
+from pipeline.module_roots import ANY_NAME, repo_tops
 from pipeline.parse_cache import with_parse_session
-from pipeline.references import _registered_names, collect_name_reads
+from pipeline.references import _python_sources, _registered_names, collect_name_reads
 from pipeline.scan import disabled_languages
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_real_paths import TsSource
@@ -120,6 +120,17 @@ def _read_inputs(graph: KnowledgeGraph, root: Path) -> tuple[frozenset[str], fro
     return repo_tops(files, root), _registered_names(graph)
 
 
+def _naming(graph: KnowledgeGraph, root: Path, names: frozenset[str]) -> set[str] | None:
+    """The Python files whose bytes contain one of *names*. A read is spelled in the file that makes it, so only these
+    files' name reads can change when *names* become (or stop being) package roots or registered names. None (every
+    file) when the root becomes or stops being a package (ANY_NAME: then no import names an outside module, in any
+    file), or when a name was decoded from a non-UTF-8 source (U+FFFD), which raw bytes cannot match."""
+    if ANY_NAME in names or any("\ufffd" in name for name in names):
+        return None
+    needles = [name.encode() for name in names]
+    return {node.file_path for node, source in _python_sources(graph, root, None) if any(n in source for n in needles)}
+
+
 @build_collection_interval()
 @with_parse_session
 def update(
@@ -139,8 +150,11 @@ def update(
     if refused:
         return refused
     graph = work.graph
-    if _read_inputs(base, root) != _read_inputs(graph, root):
-        # A new package or registering decorator can change foreign-name reads in unrelated files.
-        collect_name_reads(graph, root)
+    (tops, registered), (new_tops, new_registered) = _read_inputs(base, root), _read_inputs(graph, root)
+    if (tops, registered) != (new_tops, new_registered):
+        # A new package or registering decorator can change foreign-name reads in unrelated files: in the files that
+        # name it. The changed and cascade files were read with the new inputs already.
+        changed = (tops ^ new_tops) | (registered ^ new_registered)
+        collect_name_reads(graph, root, changed_files=_naming(graph, root, changed))
     _finish(graph)
     return detect_dead_code(graph, root)

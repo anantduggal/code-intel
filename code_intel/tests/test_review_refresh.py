@@ -1,11 +1,12 @@
 """Graph reuse must preserve review evidence, including multiplicity, order and the base."""
 
 import json
+import sys
 from collections import Counter
 
 import pytest
 
-from code_intel.constants import EdgeType
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, tree_id
 
 
@@ -148,3 +149,99 @@ def test_edit_preserves_enabled_language_scope_during_the_file_walk(git_repo):
         _, actual, _ = builder.pair(base, head)
     assert any(event.startswith("Review graph refreshed") for event in events)
     assert _shape(actual.graph) == _clean(repo, head)
+
+
+def _name_reads(graph, path):
+    node = next(n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path == path)
+    return set((node.metadata or {}).get("name_reads") or ())
+
+
+def _edit_reading(monkeypatch, repo, base, head):
+    """The head edited from the base, and every file whose name reads the edit collected."""
+    import pipeline.references as references
+
+    events, read = [], []
+    original = references._python_sources
+
+    def recording(graph, root, changed):
+        # only the files whose name reads are collected again: a scan that just looks for names is not a re-read
+        collecting = sys._getframe(1).f_code.co_name == "collect_name_reads"
+        for node, source in original(graph, root, changed):
+            if collecting:
+                read.append(node.file_path)
+            yield node, source
+
+    with SnapshotBuilder(repo.path, log=events.append) as builder:
+        before = builder.at(base)
+        monkeypatch.setattr(references, "_python_sources", recording)
+        after = builder.at(head, seed=before)
+    assert f"Review graph refreshed from {base[:12]} to {head[:12]}" in events
+    return before.graph, after.graph, set(read)
+
+
+# A read through an outside module (`torch.special`) is kept only for a registered name, and a read through a module is
+# foreign until the repository has that top-level package; a root `__init__.py` makes no module foreign. Each shape
+# flips the reads of an unchanged reader (`user.py`), so its stored facts go stale unless the edit re-reads it.
+_LIB = "import torch\n\n\ndef plain():\n    return 1\n"
+_LIB_REGISTERED = _LIB + '\n\n@torch.library.custom_op("ns::special", mutates_args=())\ndef special(x):\n    return x\n'
+_LIB_SPECIAL = _LIB + "\n\ndef special(x):\n    return x\n"  # the same def, without its registering decorator
+_TORCH_READER = "import torch\n\n\ndef use():\n    return torch.special(1)\n"
+_PACKAGE_READER = "import newpkg\n\n\ndef use():\n    return newpkg.thing()\n"
+_OUTSIDE_READER = "import requests\n\n\ndef use():\n    return requests.fetchit()\n"
+_PACKAGE = "def thing():\n    return 1\n"
+# (base files, head writes, head removals, the name whose read flips, read in the base, every file re-read)
+_SHAPES = {
+    "registered name added": ({"lib.py": _LIB, "user.py": _TORCH_READER}, {"lib.py": _LIB_REGISTERED}, (), "special", False, False),
+    "registered name removed": ({"lib.py": _LIB_REGISTERED, "user.py": _TORCH_READER}, {"lib.py": _LIB}, (), "special", True, False),
+    # the def stays and only its decorator comes or goes: no name changes, so only the narrowing can reach the reader
+    "decorator added to a def": (
+        {"lib.py": _LIB_SPECIAL, "user.py": _TORCH_READER},
+        {"lib.py": _LIB_REGISTERED},
+        (),
+        "special",
+        False,
+        False,
+    ),
+    "decorator removed from a def": (
+        {"lib.py": _LIB_REGISTERED, "user.py": _TORCH_READER},
+        {"lib.py": _LIB_SPECIAL},
+        (),
+        "special",
+        True,
+        False,
+    ),
+    "package root added": ({"user.py": _PACKAGE_READER}, {"newpkg/__init__.py": _PACKAGE}, (), "thing", False, False),
+    "package root removed": (
+        {"user.py": _PACKAGE_READER, "newpkg/__init__.py": _PACKAGE},
+        {},
+        ("newpkg/__init__.py",),
+        "thing",
+        True,
+        False,
+    ),
+    # the root turns into a package: no import names an outside module any more, so every reader through one changes
+    "root becomes a package": ({"user.py": _OUTSIDE_READER}, {"__init__.py": ""}, (), "fetchit", False, True),
+}
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_changed_read_inputs_reread_only_files_that_name_them(git_repo, monkeypatch, shape):
+    first, writes, removals, name, read_in_base, every = _SHAPES[shape]
+    repo = git_repo()
+    for path, text in first.items():
+        repo.write(path, text)
+    bystanders = {f"bystander{i}.py" for i in range(3)}
+    for i in range(3):  # each reads through an outside module too, so a root package changes it as well
+        repo.write(f"bystander{i}.py", f"import json\n\n\ndef other{i}():\n    return json.loads{i}('1')\n")
+    base = repo.commit("a reader of a name")
+    for path, text in writes.items():
+        repo.write(path, text)
+    for path in removals:
+        repo.remove(path)
+    head = repo.commit("the repository starts or stops providing it")
+    before, after, read = _edit_reading(monkeypatch, repo, base, head)
+    assert (name in _name_reads(before, "user.py")) is read_in_base
+    assert (name in _name_reads(after, "user.py")) is not read_in_base
+    assert _shape(after) == _clean(repo, head)
+    assert "user.py" in read
+    assert (read >= bystanders) if every else not (read & bystanders)
