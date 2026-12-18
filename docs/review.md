@@ -164,6 +164,56 @@ report's findings carry them.
 `--plain` is the control for an evaluation: the same model, prompt and answer with no code-intel. It has no graph and
 no facts, its only grounding is "is it on the diff", and what depends on the change comes from `git grep`.
 
+## Unit review (`--units`)
+
+`--units` asks the model about one changed unit at a time instead of the whole change at once. A reply that has to
+weigh dozens of places at once skims them; one unit alone, with one generic question set, gets read. code-intel cuts
+the change into units from the diff and the syntax trees of both sides, never from the graph, so the units are the
+same with or without one:
+
+- a changed function or method (a def nested in it folds into it);
+- a removed function or method, at its base lines;
+- a class body's changed lines outside its methods (its header and fields);
+- per file, the changed lines outside every def (module code).
+
+The changes that make no unit are listed with the reason: comment, blank-line, docstring or whitespace-only changes;
+tests (they appear as the tests of the units they reach); non-Python files; generated files. A file whose old or new
+side does not parse is one module unit.
+
+Each unit shows its diff (both sides; a removed line carries its base number, `b12`) and its whole new body, numbered.
+With the graph, these follow in this order while they fit the unit's 6,000 tokens: the other changed units one call
+away, its callers (outside the change first: the call line and the three lines after it, which show how the result is
+used), its callees, and the tests that reach it, by id. At most 8 callers, 8 callees and 5 tests are shown. A body
+over 3,000 tokens keeps its signature, each changed line with 20 lines around it, and its return and raise lines.
+What the budget or a cap leaves out is named in the unit ("callers: 3 of 9 shown"). A module unit has no graph
+items. A change with more than 40 units has its largest ones reviewed, and the rest are recorded as cut.
+
+The model answers each unit once per draw, with one question set: does the change break what a caller expects, an
+error path, state or data consistency, or concurrency, or leave something that should have changed with it? It
+gives the lines as evidence. A reply with no answer is asked once more, and a second one stops the review with exit
+2; it never reads as "no issues". The claims are grounded and deduplicated like any model review's.
+
+Then each finding gets one verify call, by the other model family: is it wrong at this commit? (`--checker none`
+skips the call, and so does a missing second family; the report's `unchecked` says which.) A finding is dropped only
+on a "yes" whose proof quotes code the checker was shown: a whole shown line, or at least 8 characters of one. A "yes"
+without such a quote keeps the finding, marked, and so does a verify call that fails ("unsure"). A kept finding the
+checker says the base already had becomes pre-existing (a blocker stays a blocker). code-intel's own findings are
+never put to the checker. Unit calls and verify calls run up to 6 at once, and their results are read in unit and
+finding order, so the answer is the one that calls made one at a time would give. The report's `stats` record what
+each unit and each verify call did.
+
+```
+$ code-intel review main...HEAD --units
+$ code-intel review main...HEAD --units --dump-units
+$ code-intel review main...HEAD --units --no-graph-context
+```
+
+`--dump-units` prints the units as JSON (the spans each shows, its tokens, what its budget cut) and the skipped
+changes, and calls no model. `--no-graph-context` makes each unit its diff and body alone and builds no graph: it is
+the measurement control (does the split help, or the graph?), not a mode to use. `--units` does not combine with
+`--plain`, `--graph-tools` or `--prompt-file`: unit review has its own prompt, and `--no-graph-context` is its
+no-graph control.
+
 ## Checking another reviewer's findings (`--verify`)
 
 `code-intel review BASE...HEAD --verify findings.json` reads any reviewer's JSON: a list, or the list under a key
