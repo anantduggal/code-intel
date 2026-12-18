@@ -141,3 +141,71 @@ def test_coverage_built_with_the_other_graph_setting_is_refused():
         uw.walk(draw, off, [GOLD])
     on = {"g": {"gold_id": "g", "unit": "u1", "builder": "review-units graph=True"}}
     assert uw.walk(draw, on, [GOLD])[0]["where"] == "unit-no-bug"
+
+
+def _other(uid, *lines):
+    """A unit of another file (shop/api.py 1-20) whose call raised issues at *lines* of shop/cart.py."""
+    issues = [{"path": "shop/cart.py", "line": n, "what": "x"} for n in lines]
+    return {"id": uid, "path": "shop/api.py", "span": [1, 20], "verdict": "bug", "issues": issues, "verify": []}
+
+
+@pytest.mark.parametrize(("unit", "fallback"), [(None, "not-in-unit"), ("u9", "unit-skipped"), ("u1", "unit-no-bug")])
+def test_a_gold_some_unit_raised_is_not_lost_at_the_unit_stage_whatever_the_row_names(unit, fallback):
+    """The coverage row names one unit, or none (a builder that missed the caller's view): the walk reads every unit's
+    issues, and the row says which units raised the gold. Without them the row's own unit stage stands."""
+    draw = answer(verdict="no bug", final=[41])
+    draw["stats"]["units"] += [_other("u2", 41), _other("u3", 45), _other("u4", 90)]
+    draw["stats"]["pre_gate_issues"] = [{"path": "shop/cart.py", "line": 41, "gate": "kept"}]
+    (row,) = uw.walk(draw, {"g": {"unit": unit}}, [GOLD])
+    assert (row["where"], row["raised_by"]) == ("kept", ["u2", "u3"])
+    draw["stats"]["units"][1:] = [_other("u4", 90)]
+    (row,) = uw.walk(draw, {"g": {"unit": unit}}, [GOLD])
+    assert (row["where"], row["raised_by"]) == (fallback, [])
+
+
+def test_the_stages_after_the_unit_go_in_pipeline_order():
+    """Gate records rule over a diff-only note; a note at other lines drops nothing here; a gold in the final issues
+    is ranked, even when the bugs already there hold it too."""
+    draw = answer(raised=[41])
+    draw["notes"] = ["not on the change (diff only): x (shop/cart.py:41)"]
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "merged-away"  # its gate record says kept
+    del draw["stats"]["pre_gate_issues"]
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "grounding"
+    draw["notes"] = ["not on the change (diff only): x (shop/cart.py:90)", "not on the change: x (shop/cart.py:41)"]
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "merged-away"
+    draw["issues"], draw["pre_existing"] = [{"path": "shop/cart.py", "line": 41}], [{"path": "shop/cart.py", "line": 41}]
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "kept"
+    draw["issues"] = []
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "pre-existing"
+
+
+def _event(kind, command, output=None, exit_code=None):
+    item = {"type": "command_execution", "command": command, "aggregated_output": output, "exit_code": exit_code}
+    return json.dumps({"type": kind, "item": item})
+
+
+def test_only_a_commands_completed_event_is_read():
+    """Codex streams item.started (no output yet) and item.updated before item.completed: read alone, the started
+    event of a print that then failed would count as seen."""
+    cmd = "bash -lc 'cat src/shop/cart.py'"
+    gone = "cat: src/shop/cart.py: No such file or directory\n"
+    events = [_event("item.started", cmd, ""), _event("item.updated", cmd, ""), _event("item.completed", cmd, gone, 1)]
+    commands = uw.reads(events)
+    assert commands == [uw.Ran(cmd, gone, 1)]
+    assert uw.read_level(commands, ("src/shop/cart.py", 40, 42)) == "file"
+
+
+@pytest.mark.parametrize(
+    ("command", "level"),
+    [
+        ("bash -lc 'rg -n cat shop/cart.py'", "file"),  # cat is the search's pattern, not its command
+        ("bash -lc 'rg -n nl shop/cart.py | head -n 80'", "file"),
+        ("bash -lc 'cat shop/cat.py && rg -n total shop/cart.py'", "file"),  # cat.py is a file name
+        ('/bin/zsh -lc "nl -ba shop/cart.py | sed -n 30,60p"', "lines"),  # a later sed keeps lines 30 to 60
+        ("bash -lc 'nl -ba shop/cart.py | sed -n 100,140p'", "file"),
+        ("bash -lc 'cd /work && /usr/bin/head -n 50 shop/cart.py'", "lines"),
+        ("bash -lc 'sed -n 1,200p shop/cart.py | head -n 39'", "file"),  # head stops at 39, the gold starts at 40
+    ],
+)
+def test_a_print_is_read_off_its_command_word(command, level):
+    assert uw.read_level(uw.reads([_event("item.completed", command)]), uw.gold_span(GOLD)) == level

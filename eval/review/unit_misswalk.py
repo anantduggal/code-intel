@@ -8,16 +8,28 @@ first stage that lost it, in pipeline order:
 - ``unit-skipped``: a unit showed them, but the review never asked the model about that unit;
 - ``unit-no-bug``: its unit was reviewed and the model raised nothing there;
 - ``unit-other-line``: the model raised issues in its unit, none at its lines;
-- ``grounding``: an issue at its lines was raised, and grounding dropped every one;
+- ``grounding``: an issue at its lines was raised, and grounding dropped every one (a gate record says so; in the
+  no-graph arm, which writes no gate records, its "not on the change (diff only)" note does);
 - ``verify``: grounded, then the verify call dropped it ("wrong at this commit");
-- ``merged-away``: verified, but not among the final issues (folded into another);
+- ``pre-existing``: kept, but moved to the bugs already there (the verify call said the base had it, or grounding
+  graded it so), not among the change's issues;
+- ``merged-away``: verified, but not among the final issues nor the bugs already there (folded into another);
 - ``ranked-out``: kept, but below the top ``top`` issues the scorer reads;
 - ``kept``: kept in the top at its lines, so the scorer or its judge decided (another defect, other wording).
 
-"At its lines" is the scorer's location rule: same file, within ``near`` lines of the gold's span.
+"At its lines" is the scorer's location rule: same file, within ``near`` lines of the gold's span. A bug any unit
+raised at its lines was not lost at the unit stage, whichever unit the coverage row names: the walk reads every unit's
+issues and verify records (a caller unit may raise a bug in a callee it shows, and a verify record is filed under the
+unit whose view ties it closest), and ``raised_by`` lists the units that raised it.
 
 With Codex's events (``CODE_INTEL_CODEX_EVENTS``), ``read`` says whether the model went to the gold's code itself:
-``lines`` (a command printed them), ``file`` (it named the file), ``none``.
+``lines`` (a command printed them and the model saw them), ``file`` (it named the file), ``none``. A print counts for
+the file its own command segment names (``a && b``, ``a; b``), by the command word of a pipe's first stage (``sed -n
+A,Bp``, ``head -n N``, ``cat``/``nl`` for the whole file; ``rg cat x.py`` prints nothing of x.py), through its later
+stages (``| cat`` passes what came in, ``| head -n N`` keeps its first N lines, ``| sed -n A,Bp`` its lines A to B).
+With the event's output: a print that failed (a nonzero exit and no output, or "No such file" for that path) does not
+count, nor do lines Codex cut from a long output before the model saw it (:data:`CODEX_CUT`). An event with no output
+recorded counts as seen.
 
     python -m eval.review.unit_misswalk --answer draw1.json --coverage coverage.jsonl --gold missed.jsonl \\
         [--events DIR] [--near 10] [--top 5] --out walk.jsonl
@@ -27,7 +39,7 @@ Inputs:
   ``gate``: grounding runs first), ``stats.units`` (a list in review order; per unit its ``id``, ``path``, ``span``,
   ``verdict``, the ``issues`` its call raised, and ``verify``: per grounded finding in its span, ``outcome`` and
   ``kept``) and ``stats.unit_review_unplaced_verify`` (the verify records of findings in no unit's span).
-  :func:`unit_records` and :func:`verify_records` are the only readers of that shape.
+  :func:`unit_records`, :func:`verify_records` and :func:`raised_by` are the only readers of that shape.
 - ``--coverage``: the unit-coverage rows, one per gold item: ``{"gold_id", "unit", "part", "class", ...}``, the unit
   whose parts show it (diff, body, callers, callees, tests, linked units) or null for none. ``part`` and ``class`` are
   passed through. Rows from the stand-in builder are refused: their unit ids match no unit of the review; so are rows
@@ -35,7 +47,7 @@ Inputs:
   with no row falls back to the unit whose own span holds it (``unit_from``: ``span``), which misses the parts around
   the body.
 - ``--gold``: the gold items this draw missed, one per line: ``{"id", "path", "start", "end"}`` (or ``"line"``).
-The output has one row per gold item (``where``, ``unit``, ``read``) and prints the count per stage.
+The output has one row per gold item (``where``, ``unit``, ``raised_by``, ``read``) and prints the count per stage.
 """
 
 from __future__ import annotations
@@ -46,13 +58,33 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-STAGES = ("not-in-unit", "unit-skipped", "unit-no-bug", "unit-other-line", "grounding", "verify", "merged-away", "ranked-out", "kept")
+STAGES = (
+    "not-in-unit",
+    "unit-skipped",
+    "unit-no-bug",
+    "unit-other-line",
+    "grounding",
+    "verify",
+    "pre-existing",
+    "merged-away",
+    "ranked-out",
+    "kept",
+)
 _SED = re.compile(r"sed\s+-n\s+['\"]?(\d+)\s*,\s*(\d+)\s*p")
 _HEAD = re.compile(r"head\s+-n\s*(\d+)")
-_WHOLE = re.compile(r"\b(cat|nl)\b")
+_NUMBERED = re.compile(r"(?:^|[\s'\"(])(?:nl|cat\s+-\w*n)(?=\s)")  # a print that prefixes each line with its number
+_SEGMENTS = re.compile(r"&&|\|\||;|\n")
+_SHELL = re.compile(r"^\s*(?:\S*/)?(?:ba|z)?sh\s+-\w*c\s+")  # bash -lc '...', /bin/zsh -lc "..."
+_SINKS = ("cat", "nl", "less", "more", "tee")  # a pipe stage that passes what came in through
+_DIFF_ONLY = re.compile(r"^not on the change \(diff only\): .* \(([^()]+):(\d+)\)$")
+#: Codex's cut of a long command output before the model sees it: past MAX lines or bytes, only a head and a tail
+#: (each at most half the lines and half the bytes). The policy has changed between Codex versions: an approximation.
+CODEX_CUT = {"max_lines": 256, "max_bytes": 10_240}
+INF = 10**9
 
 Span = tuple[str, int, int]
 
@@ -82,11 +114,18 @@ def unit_records(answer: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {str(r.get("id")): r for r in units}
 
 
-def verify_records(answer: dict[str, Any], unit: dict[str, Any]) -> list[dict[str, Any]]:
-    """The verify records that can be about a gold in *unit*: its own, and those of findings placed in no unit (one
-    raised in a caller or callee the unit showed)."""
+def verify_records(answer: dict[str, Any], units: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every verify record of the draw: each unit's own and those of findings placed in no unit. A record is filed
+    under the unit whose view ties its place closest (its diff, then its body, then a neighbour it shows), which
+    need not be the unit a coverage row names for a gold there."""
     stats = answer.get("stats") or {}
-    return [*(unit.get("verify") or []), *(stats.get("unit_review_unplaced_verify") or [])]
+    own = [v for u in units.values() for v in u.get("verify") or []]
+    return [*own, *(stats.get("unit_review_unplaced_verify") or [])]
+
+
+def raised_by(units: dict[str, dict[str, Any]], span: Span, near: int) -> list[str]:
+    """The units whose model call raised an issue at *span* (a caller unit can raise one in a callee it shows)."""
+    return [uid for uid, u in units.items() if any(at(i, span, near) for i in u.get("issues") or [])]
 
 
 def unit_at(units: dict[str, dict[str, Any]], span: Span) -> str | None:
@@ -99,21 +138,44 @@ def unit_at(units: dict[str, dict[str, Any]], span: Span) -> str | None:
     return None
 
 
-def first_loss(answer: dict[str, Any], unit: dict[str, Any], span: Span, *, near: int, top: int) -> str:
-    """The first stage of :data:`STAGES` after the unit that lost the gold at *span* in this draw."""
-    raised = unit.get("issues") or []
-    if not any(at(i, span, near) for i in raised):
-        return "unit-other-line" if raised else "unit-no-bug"
+def _unit_stage(units: dict[str, dict[str, Any]], uid: Any, span: Span, near: int) -> str | None:
+    """The unit stage's loss of the gold at *span*, or None when some unit raised it there (whichever unit the
+    coverage row names: then the unit stage did not lose it)."""
+    if raised_by(units, span, near):
+        return None
+    if uid is None:
+        return "not-in-unit"
+    unit = units.get(str(uid))
+    if unit is None:
+        return "unit-skipped"
+    return "unit-other-line" if unit.get("issues") else "unit-no-bug"
+
+
+def _grounded_away(answer: dict[str, Any], span: Span, near: int) -> bool:
+    """Whether grounding dropped every claim at *span*: its gate records say so, or, with none at *span* (the no-graph
+    arm writes none), a "not on the change (diff only)" note at *span* does."""
     gated = [i for i in (answer.get("stats") or {}).get("pre_gate_issues") or [] if at(i, span, near)]
-    if gated and not any(i.get("gate") == "kept" for i in gated):
+    if gated:
+        return not any(i.get("gate") == "kept" for i in gated)
+    noted = (_DIFF_ONLY.match(str(note)) for note in answer.get("notes") or [])
+    return any(m is not None and at({"path": m[1], "line": int(m[2])}, span, near) for m in noted)
+
+
+def first_loss(answer: dict[str, Any], units: dict[str, dict[str, Any]], uid: Any, span: Span, *, near: int, top: int) -> str:
+    """The first stage of :data:`STAGES` that lost the gold at *span* in this draw; *uid*: the unit the coverage row
+    (or the span fallback) names for it."""
+    stage = _unit_stage(units, uid, span, near)
+    if stage is not None:
+        return stage
+    if _grounded_away(answer, span, near):
         return "grounding"
-    checked = [v for v in verify_records(answer, unit) if at(v, span, near)]
+    checked = [v for v in verify_records(answer, units) if at(v, span, near)]
     if checked and not any(v.get("kept") for v in checked):
         return "verify"
     ranks = [n for n, i in enumerate(answer.get("issues") or []) if at(i, span, near)]
-    if not ranks:
-        return "merged-away"
-    return "kept" if min(ranks) < top else "ranked-out"
+    if ranks:
+        return "kept" if min(ranks) < top else "ranked-out"
+    return "pre-existing" if any(at(i, span, near) for i in answer.get("pre_existing") or []) else "merged-away"
 
 
 def _items(node: Any) -> Iterator[dict[str, Any]]:
@@ -127,31 +189,129 @@ def _items(node: Any) -> Iterator[dict[str, Any]]:
             yield from _items(v)
 
 
-def reads(events: Iterable[str]) -> list[str]:
-    """The text of each command the model ran and each tool call it made, from Codex's JSONL event lines."""
-    out: list[str] = []
+@dataclass(frozen=True)
+class Ran:
+    """One command the model ran, or tool call it made: its text and, for a finished command, what it printed."""
+
+    text: str
+    output: str | None = None  # the event's aggregated_output; None when it has none (a tool call, an older stream)
+    exit_code: int | None = None
+
+
+def _ran(item: dict[str, Any]) -> Ran | None:
+    if item.get("type") == "command_execution":
+        cmd, output, code = item.get("command"), item.get("aggregated_output"), item.get("exit_code")
+        text = " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
+        return Ran(text, output if isinstance(output, str) else None, code if isinstance(code, int) else None)
+    if item.get("type") == "mcp_tool_call":
+        return Ran(json.dumps(item.get("arguments") or {}))
+    return None
+
+
+def reads(events: Iterable[str]) -> list[Ran]:
+    """Each command the model ran and each tool call it made, from Codex's JSONL event lines. A started or updated
+    item is skipped: the same item's completed event carries its output and exit code."""
+    out: list[Ran] = []
     for line in events:
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        for item in _items(event):
-            if item.get("type") == "command_execution":
-                cmd = item.get("command")
-                out.append(" ".join(cmd) if isinstance(cmd, list) else str(cmd or ""))
-            elif item.get("type") == "mcp_tool_call":
-                out.append(json.dumps(item.get("arguments") or {}))
+        if isinstance(event, dict) and event.get("type") in ("item.started", "item.updated"):
+            continue
+        out += [r for item in _items(event) if (r := _ran(item)) is not None]
     return out
 
 
-def _printed(command: str, span: Span) -> bool:
-    """Whether *command* printed lines of *span*'s file that overlap the span: a ``sed -n A,Bp`` range, ``head -n``,
-    or the whole file (``cat``/``nl`` with no range)."""
-    _path, a, b = span
-    ranges = [(int(m[1]), int(m[2])) for m in _SED.finditer(command)] + [(1, int(m[1])) for m in _HEAD.finditer(command)]
-    if ranges:
-        return any(x <= b and a <= y for x, y in ranges)
-    return bool(_WHOLE.search(command))
+def _verb(stage: str) -> str:
+    """A pipe stage's command word, past a shell wrapper (``bash -lc '...'``) and any quote or bracket."""
+    words = _SHELL.sub("", stage).lstrip(" \t'\"(").split(maxsplit=1)
+    return words[0].rsplit("/", 1)[-1] if words else ""
+
+
+def _cuts(stage: str) -> list[tuple[int, int]]:
+    """The lines a ``sed -n A,Bp`` or ``head -n N`` stage keeps of what it reads, 1-based; [] for any other verb."""
+    verb = _verb(stage)
+    if verb == "sed":
+        return [(int(m[1]), int(m[2])) for m in _SED.finditer(stage)]
+    return [(1, int(m[1])) for m in _HEAD.finditer(stage)] if verb == "head" else []
+
+
+def _ranges(stage: str) -> list[tuple[int, int]]:
+    """The lines of its file a pipe's first stage prints: ``sed -n A,Bp`` ranges, ``head -n N``, the whole file
+    (``cat``/``nl``), or none (a search or a listing is not a print)."""
+    return _cuts(stage) or ([(1, INF)] if _verb(stage) in ("cat", "nl") else [])
+
+
+def _through(stage: str, ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """What a later pipe stage leaves of *ranges*: ``sed -n A,Bp`` lines A to B of what came in, ``head -n N`` the
+    first N, a sink all, a filter none known."""
+    if cut := _cuts(stage):
+        return [(a + x - 1, min(b, a + y - 1)) for a, b in ranges for x, y in cut if a + x - 1 <= b]
+    return ranges if _verb(stage) in _SINKS else []
+
+
+def prints(command: str, path: str) -> list[tuple[int, int]]:
+    """The line ranges of *path* that *command* prints: from each segment (``&&``, ``||``, ``;``, a new line) whose
+    pipe's first stage names the file, through its later stages."""
+    out: list[tuple[int, int]] = []
+    for segment in _SEGMENTS.split(command):
+        first, *rest = segment.split("|")
+        if not names(first, path):
+            continue
+        ranges = _ranges(first)
+        for stage in rest:
+            ranges = _through(stage, ranges)
+        out += ranges
+    return out
+
+
+def _failed(ran: Ran, path: str) -> bool:
+    """A print that showed nothing of *path*: a nonzero exit with no output, or "No such file" for it."""
+    if ran.exit_code in (None, 0):
+        return False
+    out = ran.output or ""
+    return not out.strip() or re.search(rf"{re.escape(path)}: No such file", out) is not None
+
+
+def _kept(lines: Sequence[str], max_lines: int, max_bytes: int) -> int:
+    """How many of *lines*, from the first, fit in *max_lines* and *max_bytes*."""
+    n = size = 0
+    for line in lines[:max_lines]:
+        size += len(line.encode())
+        if size > max_bytes:
+            break
+        n += 1
+    return n
+
+
+def shown(output: str) -> set[int]:
+    """The 0-based indices of *output*'s lines the model saw after Codex's cut (:data:`CODEX_CUT`)."""
+    lines = output.splitlines(keepends=True)
+    cap_lines, cap_bytes = CODEX_CUT["max_lines"], CODEX_CUT["max_bytes"]
+    if len(lines) <= cap_lines and len(output.encode()) <= cap_bytes:
+        return set(range(len(lines)))
+    head = _kept(lines, cap_lines // 2, cap_bytes // 2)
+    tail = _kept(lines[::-1], cap_lines - cap_lines // 2, cap_bytes - cap_bytes // 2)
+    return set(range(head)) | {len(lines) - 1 - i for i in range(tail)}
+
+
+def saw(ran: Ran, span: Span) -> bool:
+    """Whether *ran* put *span*'s lines in front of the model: a print of them that did not fail and, with its output,
+    that Codex's cut kept (line numbers read off an ``nl``/``cat -n`` print, else counted from the range's start)."""
+    path, a, b = span
+    regions = [(x, y) for x, y in prints(ran.text, path) if x <= b and a <= y]
+    if not regions or _failed(ran, path):
+        return False
+    if ran.output is None:
+        return True  # no output recorded (an older stream): the print counts as seen
+    lines, seen = ran.output.splitlines(), shown(ran.output)
+    if len(seen) >= len(lines):
+        return True
+    if _NUMBERED.search(ran.text):
+        numbers = {int(m[1]) for i in seen if (m := re.match(r"\s*(\d+)\s", lines[i]))}
+        return any(a <= n <= b for n in numbers)
+    return any(n - x in seen for x, y in regions for n in range(max(a, x), min(b, y) + 1))
 
 
 def names(command: str, path: str) -> bool:
@@ -160,10 +320,11 @@ def names(command: str, path: str) -> bool:
     return re.search(rf"(?:^|[\s/'\"=]){re.escape(path)}(?:$|[\s'\":;|)])", command) is not None
 
 
-def read_level(commands: Sequence[str], span: Span) -> str:
-    """``lines`` when a command printed the span, ``file`` when one named its file, else ``none``."""
-    mine = [c for c in commands if names(c, span[0])]
-    if any(_printed(c, span) for c in mine):
+def read_level(commands: Sequence[Ran | str], span: Span) -> str:
+    """``lines`` when a command put the span in front of the model, ``file`` when one named its file, else ``none``."""
+    ran = [c if isinstance(c, Ran) else Ran(c) for c in commands]
+    mine = [c for c in ran if names(c.text, span[0])]
+    if any(saw(c, span) for c in mine):
         return "lines"
     return "file" if mine else "none"
 
@@ -193,13 +354,13 @@ def walk(
     answer: dict[str, Any],
     coverage: dict[str, dict[str, Any]],
     gold: Sequence[dict[str, Any]],
-    commands: Sequence[str] | None = None,
+    commands: Sequence[Ran | str] | None = None,
     *,
     near: int = 10,
     top: int = 5,
 ) -> list[dict[str, Any]]:
-    """Each gold item with ``where`` (its first loss), ``unit`` (``unit_from``: ``coverage`` or ``span``), the coverage
-    row's ``part`` and ``class``, and ``read`` (``None`` without an event stream)."""
+    """Each gold item with ``where`` (its first loss), ``unit`` (``unit_from``: ``coverage`` or ``span``), ``raised_by``
+    (the units that raised it), the coverage row's ``part`` and ``class``, and ``read`` (``None`` without events)."""
     check_graph(answer, coverage)
     units = unit_records(answer)
     rows = []
@@ -209,17 +370,12 @@ def walk(
         uid = cov.get("unit") if cov is not None else unit_at(units, span)
         source = "coverage" if cov is not None else "span" if uid is not None else None
         read = read_level(commands, span) if commands is not None else None
-        where = _stage(answer, units, uid, span, near=near, top=top)
+        where = first_loss(answer, units, uid, span, near=near, top=top)
         part = {"part": cov.get("part"), "class": cov.get("class")} if cov is not None else {"part": None, "class": None}
-        rows.append(item | {"where": where, "unit": uid, "unit_from": source, "read": read} | part)
+        rows.append(
+            item | {"where": where, "unit": uid, "unit_from": source, "raised_by": raised_by(units, span, near), "read": read} | part
+        )
     return rows
-
-
-def _stage(answer: dict[str, Any], units: dict[str, dict[str, Any]], uid: Any, span: Span, *, near: int, top: int) -> str:
-    if uid is None:
-        return "not-in-unit"
-    unit = units.get(str(uid))
-    return "unit-skipped" if unit is None else first_loss(answer, unit, span, near=near, top=top)
 
 
 def _jsonl(path: str) -> list[dict[str, Any]]:
