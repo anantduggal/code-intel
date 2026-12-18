@@ -45,14 +45,17 @@
   findings and runs the review's last two stages on them. Grounding drops a finding the graph contradicts, with the
   reason. Then the model family that did not write a finding checks it. That check flags a finding as disputed,
   pre-existing or unreachable, but never drops it.
-- **Three review inputs, off until measured.** They are built but off by default, because no one has measured yet
+- **Four review inputs, off until measured.** They are built but off by default, because no one has measured yet
   whether they catch more real bugs or only add wrong comments:
   - `--peers`: what the changed lines rely on outside the diff, that is, the contracts of the functions they call,
     other calls of those functions, and other code that uses the same fields;
   - `--package-contracts`: the contracts of installed-package functions the change calls, read from the
     repository's site-packages and never imported;
   - `CODE_INTEL_REVIEW_ANCHOR=1`: the built-in prompt asks for the changed line that introduces each issue, apart
-    from where it bites.
+    from where it bites;
+  - `CODE_INTEL_REVIEW_CHECK_FACTS=1`: each of code-intel's own check findings on an added or removed line is
+    also a fact in the evidence block, right after the proofs, and an issue in the review JSON's `check_issues`,
+    whatever its rank. `stats.check_facts` counts them.
 - **Always-fresh graphs.** Every build publishes a new graph revision atomically, keeps the three newest, and
   leaves the last one current when it fails. Running servers switch to a new revision on their next request.
   `code-intel status` reports how far the graph is behind HEAD and the commit-to-queryable times, and exits 4 when
