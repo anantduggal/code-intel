@@ -310,11 +310,15 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
 
 
-def _name_pattern(name: str) -> re.Pattern[str] | None:
+def _name_leaf(name: str) -> str | None:
+    """The snake-case last part of *name* a test can be named after; None when it is under 4 characters."""
     leaf = _snake(name.rsplit(".", 1)[-1]).strip("_")
-    if len(leaf) < 4:
-        return None
-    return re.compile(rf"(^|_){re.escape(leaf)}(_|$)")
+    return leaf if len(leaf) >= 4 else None
+
+
+def _name_pattern(name: str) -> re.Pattern[str] | None:
+    leaf = _name_leaf(name)
+    return None if leaf is None else re.compile(rf"(^|_){re.escape(leaf)}(_|$)")
 
 
 def _target_stems(target: NodeInfo) -> set[str]:
@@ -847,14 +851,33 @@ class Selector:
         """Test names in the same order as _tests, shared by all targets on this snapshot."""
         return [_snake(t.qualified.rsplit(".", 1)[-1]) for t in self._tests]
 
+    @cached_property
+    def _name_words(self) -> tuple[list[list[str]], dict[str, list[tuple[int, int]]]]:
+        """Each test's snake name split on ``_`` (in _tests' order), and each word -> (test index, word position)."""
+        words = [name.split("_") for name in self._normalized_names]
+        index: dict[str, list[tuple[int, int]]] = {}
+        for k, ws in enumerate(words):
+            for pos, w in enumerate(ws):
+                index.setdefault(w, []).append((k, pos))
+        return words, index
+
+    def _named_after(self, leaf: str) -> list[int]:
+        """The indexes, in order, of the tests whose snake name holds *leaf* as whole ``_``-separated words: exactly
+        the names ``(^|_)leaf(_|$)`` matches (:func:`_name_pattern`), found through the word index, not by scanning
+        every name."""
+        words, index = self._name_words
+        want = leaf.split("_")
+        return sorted({k for k, pos in index.get(want[0], ()) if words[k][pos : pos + len(want)] == want})
+
     def _name_guesses(self, targets: list[NodeInfo], hits: _Hits) -> None:
         """Name and file heuristics: tests named after a target, among those the graph did not already select."""
         for target in targets:
-            pattern = _name_pattern(target.qualified if target.kind != "File" else _module_stem(target.file_path))
-            if pattern is None:
+            leaf = _name_leaf(target.qualified if target.kind != "File" else _module_stem(target.file_path))
+            if leaf is None:
                 continue
-            for t, name in zip(self._tests, self._normalized_names, strict=True):
-                if t.id not in hits.best and pattern.search(name):
+            for k in self._named_after(leaf):
+                t = self._tests[k]
+                if t.id not in hits.best:
                     hits.offer(SelectedTest(t, _NAME_SCORE, "name", None, target.qualified))
 
 

@@ -649,3 +649,67 @@ def test_a_selector_matches_tests_to_fixtures_once_however_many_targets_it_answe
     for target in targets:
         selector.select([target])
     assert len(targets) > 3 and 0 < once == calls[0]
+
+
+_NAMES = [
+    "test_total",
+    "test_cart_total_rounds",
+    "test_total_of_empty_cart",
+    "test_subtotal",
+    "test_totals",
+    "test__cart__total",
+    "test_cart_total",
+    "cart_total",
+    "test_add_item_twice",
+    "test_item_2_add_item",
+    "test_price_of_rounding",
+    "test_v2_price_of",
+]
+
+
+def test_the_word_index_finds_exactly_the_names_the_word_pattern_matches() -> None:
+    from code_intel.advanced import tests_for as tf
+
+    selector = Selector.__new__(Selector)
+    selector.__dict__["_normalized_names"] = _NAMES
+    for name in ["total", "Cart.total", "cart_total", "CartTotal", "add_item", "item_2", "price_of", "v2_price", "of_empty_cart"]:
+        leaf = tf._name_leaf(name)
+        pattern = tf._name_pattern(name)
+        assert (leaf is None) == (pattern is None)
+        if pattern is not None and leaf is not None:
+            assert selector._named_after(leaf) == [k for k, n in enumerate(_NAMES) if pattern.search(n)], name
+
+
+def _name_guesses_before(self, targets, hits) -> None:
+    """The name pass as it was before the word index (verbatim): the reference."""
+    from code_intel.advanced import tests_for as tf
+
+    for target in targets:
+        pattern = tf._name_pattern(target.qualified if target.kind != "File" else tf._module_stem(target.file_path))
+        if pattern is None:
+            continue
+        for t, name in zip(self._tests, self._normalized_names, strict=True):
+            if t.id not in hits.best and pattern.search(name):
+                hits.offer(SelectedTest(t, tf._NAME_SCORE, "name", None, target.qualified))
+
+
+def test_the_word_index_selects_the_same_tests_for_every_target_and_scans_no_name(shop_both, monkeypatch) -> None:
+    from code_intel.advanced import tests_for as tf
+
+    _, mem, graph, repo = shop_both
+    targets = _shop_targets(mem, graph)
+    scans = [0]
+    real = tf._name_pattern
+
+    def counted(name: str):
+        scans[0] += 1
+        return real(name)
+
+    monkeypatch.setattr(tf, "_name_pattern", counted)
+    shared = Selector(mem, roots={"": repo})
+    got = [_key(shared.select([t])) for t in targets]
+    assert scans[0] == 0  # no per-target pattern scanned over every test name
+    monkeypatch.setattr(Selector, "_name_guesses", _name_guesses_before)
+    before = Selector(mem, roots={"": repo})
+    assert [_key(before.select([t])) for t in targets] == got
+    assert any(hit[1] == "name" for key in got for hit in key)
