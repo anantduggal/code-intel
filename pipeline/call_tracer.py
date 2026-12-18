@@ -13,6 +13,7 @@ Resolution tiers (first match wins):
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from collections.abc import Callable, Iterator, Sequence
@@ -530,39 +531,49 @@ def _unimported_file_defs(root: Any) -> frozenset[str]:
     name is that local def: it must not be name-matched to a same-named symbol elsewhere. A name
     the file also imports (e.g. ``try: from x import f`` / ``except ImportError: def f``) stays
     ambiguous, and methods never count, since a bare name cannot reach a method.
+
+    A tree-sitter query finds the definitions and imports (in C: a Python walk of every node cost more than the rest
+    of this function); only the definitions are walked up, to tell methods apart.
     """
+    from tree_sitter import QueryCursor
+
+    captures: dict[str, list[Any]] = QueryCursor(_file_defs_query()).captures(root)
     defs: set[str] = set()
+    for node in captures.get("def", []):
+        name = node.child_by_field_name("name")
+        if name is not None and not _in_class_body(node):
+            defs.add(name.text.decode("utf-8", errors="replace"))
     imported: set[str] = set()
-    stack = [(root, False)]
-    while stack:
-        node, in_class_body = stack.pop()
-        kind = node.type
-        if kind in ("function_definition", "class_definition"):
-            name = node.child_by_field_name("name")
-            if name is not None and not in_class_body:
-                defs.add(name.text.decode("utf-8", errors="replace"))
-            body = node.child_by_field_name("body")
-            for child in node.children:
-                if kind == "class_definition" and body is not None and child.id == body.id:
-                    stack.extend((stmt, True) for stmt in child.children)  # direct class-body statements
-                else:
-                    stack.append((child, False))
-            continue
-        if kind in ("import_statement", "import_from_statement"):
-            for child in node.named_children:
-                if child.type == "aliased_import":
-                    alias = child.child_by_field_name("alias")
-                    if alias is not None:
-                        imported.add(alias.text.decode("utf-8", errors="replace"))
-                elif child.type == "dotted_name" and child != node.child_by_field_name("module_name"):
-                    imported.add(child.text.decode("utf-8", errors="replace").split(".")[0])
-                elif child.type == "dotted_name" and kind == "import_statement":
-                    imported.add(child.text.decode("utf-8", errors="replace").split(".")[0])
-            continue
-        # a def under a decorator, ``if`` or ``try`` in a class body is still a method
-        for child in node.children:
-            stack.append((child, in_class_body))
+    for node in captures.get("imp", []):
+        for child in node.named_children:
+            if child.type == "aliased_import":
+                alias = child.child_by_field_name("alias")
+                if alias is not None:
+                    imported.add(alias.text.decode("utf-8", errors="replace"))
+            elif child.type == "dotted_name" and child != node.child_by_field_name("module_name"):
+                imported.add(child.text.decode("utf-8", errors="replace").split(".")[0])
+            elif child.type == "dotted_name" and node.type == "import_statement":
+                imported.add(child.text.decode("utf-8", errors="replace").split(".")[0])
     return frozenset(defs - imported)
+
+
+@functools.cache
+def _file_defs_query() -> Any:
+    from tree_sitter import Query
+
+    return Query(PY_LANGUAGE, "[(function_definition) (class_definition)] @def [(import_statement) (import_from_statement)] @imp")
+
+
+def _in_class_body(node: Any) -> bool:
+    """Whether the nearest ``def``/``class`` around *node* is a class whose body holds it: a method or a nested class,
+    also under a decorator, ``if`` or ``try`` in that body."""
+    child, parent = node, node.parent
+    while parent is not None and parent.type not in ("function_definition", "class_definition"):
+        child, parent = parent, parent.parent
+    if parent is None or parent.type != "class_definition":
+        return False
+    body = parent.child_by_field_name("body")
+    return body is not None and child.id == body.id
 
 
 def _extract_from_children(

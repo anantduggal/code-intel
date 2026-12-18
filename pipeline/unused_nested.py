@@ -11,8 +11,12 @@ defs; the File node keeps them as ``unread_nested`` and ``_nested_uses`` gives t
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+import functools
+from collections.abc import Mapping
+from typing import Any
 
+import tree_sitter_python
+from tree_sitter import Language
 from tree_sitter import Node as SyntaxNode
 
 #: Calls that read a function's local names by string: when one appears in the enclosing function, keep its defs.
@@ -27,40 +31,47 @@ def unread_nested(root: SyntaxNode, uses: Mapping[str, list[int]]) -> list[int]:
     ``nonlocal``, and every def of an owner that calls ``locals()``, ``vars()``, ``eval`` or ``exec``.
     """
     lines = []
-    for fn in _functions(root):
+    for fn, inner_defs in _local_defs(root):
         if any(_read_in(uses, call, fn) for call in _DYNAMIC_SCOPE):
             continue
         rebound = _declared(fn, ("global_statement", "nonlocal_statement"))
-        for inner in _local_defs(fn):
+        for inner in inner_defs:
             name = _text(inner.child_by_field_name("name"))
             if name not in rebound and not _read_in(uses, name, fn, outside=inner):
                 lines.append(inner.start_point[0] + 1)
     return sorted(lines)
 
 
-def _functions(parent: SyntaxNode) -> Iterator[SyntaxNode]:
-    """Every function definition under *parent*, in class bodies and other functions too."""
-    for child in parent.children:
-        node = child.child_by_field_name("definition") if child.type == "decorated_definition" else child
-        if node is None or node.type not in ("function_definition", "class_definition"):
-            yield from _functions(child)
-            continue
-        if node.type == "function_definition":
-            yield node
-        if (body := node.child_by_field_name("body")) is not None:
-            yield from _functions(body)
+def _functions(root: SyntaxNode) -> list[SyntaxNode]:
+    """Every function definition under *root*, in class bodies and other functions too: found by a tree-sitter query,
+    in C, instead of a Python walk of every node (a def can stand only where a statement can, never in an expression)."""
+    from tree_sitter import QueryCursor
+
+    return QueryCursor(_query("(function_definition) @fn")).captures(root).get("fn", [])
 
 
-def _local_defs(fn: SyntaxNode) -> Iterator[SyntaxNode]:
-    """The undecorated defs bound in *fn*'s own scope: in its body or a block of it, not in a nested def or class."""
-    body = fn.child_by_field_name("body")
-    stack = list(body.children) if body is not None else []
-    while stack:
-        node = stack.pop()
-        if node.type == "function_definition":
-            yield node
-        elif node.type not in ("class_definition", "decorated_definition", "lambda"):
-            stack.extend(node.children)
+@functools.cache
+def _query(source: str) -> Any:
+    from tree_sitter import Query
+
+    return Query(Language(tree_sitter_python.language()), source)
+
+
+#: What ends a def's own scope on the way up: a def or class around it, a decorator over it, a lambda.
+_SCOPES = ("function_definition", "class_definition", "decorated_definition", "lambda")
+
+
+def _local_defs(root: SyntaxNode) -> list[tuple[SyntaxNode, list[SyntaxNode]]]:
+    """Each function that binds undecorated defs in its own scope (its body or a block of it, not in a nested def,
+    class or lambda), with those defs. Only the defs are walked, up to the nearest scope; most functions have none."""
+    owners: dict[int, tuple[SyntaxNode, list[SyntaxNode]]] = {}
+    for node in _functions(root):
+        parent = node.parent
+        while parent is not None and parent.type not in _SCOPES:
+            parent = parent.parent
+        if parent is not None and parent.type == "function_definition":
+            owners.setdefault(parent.id, (parent, []))[1].append(node)
+    return list(owners.values())
 
 
 def _declared(scope: SyntaxNode, statements: tuple[str, ...]) -> set[str]:
