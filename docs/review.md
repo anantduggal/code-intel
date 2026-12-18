@@ -169,6 +169,27 @@ report's findings carry them.
 `--plain` is the control for an evaluation: the same model, prompt and answer with no code-intel. It has no graph and
 no facts, its only grounding is "is it on the diff", and what depends on the change comes from `git grep`.
 
+### code-intel's own checks in a model review (`--flags-last`, `CODE_INTEL_REVIEW_CHECK_FACTS=1`, off by default)
+
+A model review's issues include the findings of code-intel's own [checks](#rules). When the model raises few issues,
+unproven check findings, such as new dead code or a description check, can fill the first lines of the answer, ahead
+of the model's issues. Two switches change where those findings go:
+
+- `--flags-last` runs as the review's last step, after the cross-check. It ranks every unproven check finding after
+  every model issue, and keeps at most one of them among the ranked issues. The rest are listed apart and never
+  ranked: `graph_flags` in the JSON, "CODE-INTEL FLAGS" in text, and "**Code-intel flags**" in markdown. A finding
+  that code-intel proved (a blocker with its proof) keeps its place.
+- `CODE_INTEL_REVIEW_CHECK_FACTS=1` also makes each check finding anchored on a line the change added or removed (side
+  `LEFT`, a base line) a `check` fact. The fact sits in the evidence block right after the proofs, with its line's
+  code. A removed line's code comes from the base, with the base's line number, because the head's numbers name
+  other code. A finding from a proven rule is a proof. The review JSON also lists each such finding in
+  `check_issues`, whether or not it ranked among the issues. `stats.check_facts` counts the facts, the checks on
+  changed lines, and all checks. A check off the changed lines is not a fact. Without the variable, every output is
+  as before.
+
+Both are off by default because neither is measured yet: nobody knows whether moving check findings out of the
+ranked issues, or showing them to the model as facts, catches more real bugs or only adds wrong comments.
+
 ## Unit review (`--units`)
 
 `--units` adds a review of one changed unit at a time to the review of the whole change. A reply that has to weigh
