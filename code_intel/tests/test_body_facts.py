@@ -348,22 +348,22 @@ MODIFIED_PLANTS = [
         mentions=("scores",),
     ),
     Case(
-        "shared attribute reassigned",
+        "argument updated in place",
         "state_mutated",
         src("""
-            class Cart:
-                def total(self):
-                    return sum(i.price for i in self.items)
+            def merged(defaults, overrides):
+                out = dict(defaults)
+                out.update(overrides)
+                return out
         """),
         src("""
-            class Cart:
-                def total(self):
-                    self.items = [i for i in self.items if i.price]
-                    return sum(i.price for i in self.items)
+            def merged(defaults, overrides):
+                defaults.update(overrides)
+                return defaults
         """),
-        "Cart.total",
-        at="self.items = [i for i",
-        mentions=("items",),
+        "merged",
+        at="defaults.update(overrides)",
+        mentions=("defaults",),
     ),
     Case(
         "key renamed in the writer only",
@@ -731,6 +731,35 @@ CLEAN_TWINS = [
         "g",
     ),
     Case(
+        "a parameter gains a default",
+        "default_changed",
+        src("""
+            def fetch(url, timeout):
+                return http_get(url, timeout=timeout)
+        """),
+        src("""
+            def fetch(url, timeout=None):
+                return http_get(url, timeout=timeout)
+        """),
+        "fetch",
+    ),
+    Case(
+        "a method sets an attribute of its own object",
+        "state_mutated",
+        src("""
+            class Decoder:
+                def decode(self, data):
+                    return data.decode()
+        """),
+        src("""
+            class Decoder:
+                def decode(self, data):
+                    self.seen_data = True
+                    return data.decode()
+        """),
+        "Decoder.decode",
+    ),
+    Case(
         "exports reordered",
         "export_changed",
         src("""
@@ -908,6 +937,34 @@ CLEAN_TWINS = [
     ),
 ]
 
+PENDING_TWINS = [  # cuts that wait for a measurement before they go in: strict xfail until then
+    Case(
+        "a helper renamed everywhere, the condition otherwise the same",
+        "condition_changed",
+        src("""
+            def _is_ready(job):
+                return job.done
+
+
+            def run(job):
+                if _is_ready(job):
+                    return job.result
+                return None
+        """),
+        src("""
+            def is_ready(job):
+                return job.done
+
+
+            def run(job):
+                if is_ready(job):
+                    return job.result
+                return None
+        """),
+        "run",
+    ),
+]
+
 NOISE = [
     Case(
         "a new local before an unchanged guard",
@@ -1076,7 +1133,7 @@ def plant(name: str) -> Case:
 # ---------------------------------------------------------------------------------------------- the fixtures themselves
 
 
-@pytest.mark.parametrize("case", PLANTS + CLEAN_TWINS + NOISE, ids=lambda c: c.name)
+@pytest.mark.parametrize("case", PLANTS + CLEAN_TWINS + PENDING_TWINS + NOISE, ids=lambda c: c.name)
 def test_fixture_is_what_it_says(case: Case) -> None:
     base, head = _units(case.base), _units(case.head)
     if case.setting == "added":
@@ -1114,6 +1171,13 @@ def test_a_planted_bug_yields_its_fact_at_its_line(case: Case) -> None:
 
 @pytest.mark.parametrize("case", CLEAN_TWINS, ids=lambda c: c.name)
 def test_the_same_edit_done_safely_does_not_yield_that_fact(case: Case) -> None:
+    facts = body_facts(PATH, case.base, case.head)
+    assert [f for f in facts if f.kind == case.kind] == []
+
+
+@pytest.mark.xfail(strict=True, reason="the consistent-rename cut waits for a TEST-2 rerun (condition_changed hit 1 gold)")
+@pytest.mark.parametrize("case", PENDING_TWINS, ids=lambda c: c.name)
+def test_a_renamed_helper_alone_does_not_change_a_condition(case: Case) -> None:
     facts = body_facts(PATH, case.base, case.head)
     assert [f for f in facts if f.kind == case.kind] == []
 

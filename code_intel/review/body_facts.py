@@ -10,14 +10,14 @@ A function on both sides (base vs head):
 - ``guard_removed``: an early exit (``if ..: raise/return/continue/break``), an ``assert`` or a ``try`` is gone (only
   the outermost of guards removed together);
 - ``condition_changed``: an ``if`` / ternary / ``assert`` test is different (``<`` to ``<=``, ``and`` to ``or``, ...);
-- ``default_changed``: a parameter's default is different, or added or dropped;
+- ``default_changed``: a parameter's default is different or dropped (one added changes no existing caller);
 - ``except_widened``: a handler now catches a broader class (``Exception``, ``BaseException``, bare);
 - ``except_swallowed``: a handler that raised now ends quietly, or a new ``try`` does;
 - ``return_changed``: a return now gives another shape (``None``, a tuple of other arity, another literal type), or
   the function can now fall off its end;
 - ``read_before_set``: a local set on every path at the base is set only inside a branch at the head, then read;
 - ``loop_bounds_changed``: a ``for`` loop's iterable (``range`` arguments, a slice) or a ``while`` test changed;
-- ``state_mutated``: the head mutates a parameter, ``self.<attr>`` (not in a constructor) or a global;
+- ``state_mutated``: the head mutates a parameter or a global (never ``self`` or ``cls``: a method's own object);
 - ``name_renamed_one_side``: a string key or attribute name changed here while the old one is still used elsewhere
   in the file.
 
@@ -82,7 +82,7 @@ _MUTATORS = frozenset(
     {"append", "extend", "insert", "update", "pop", "popitem", "remove", "clear", "setdefault", "add", "discard", "sort", "reverse"}
 )
 _BROAD = frozenset({"Exception", "BaseException"})
-_CONSTRUCTORS = frozenset({"__init__", "__new__", "__post_init__"})  # they own self: setting its attributes is their job
+_RECEIVERS = frozenset({"self", "cls"})  # a method's own object: setting its state is the method's job
 _RENAME_CUTOFF = 0.6  # on names lower-cased with underscores dropped; pairs are 1:1, the old name must still be used
 _QUIET_CALLS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "log", "print", "critical"})
 _EXITS = (ast.Raise, ast.Return, ast.Continue, ast.Break)
@@ -337,7 +337,7 @@ class _Pair:
         b, h = _defaults(self.b_orig.args), _defaults(self.h_orig.args)
         out = []
         for name in sorted(set(b) & set(h)):
-            if _dump(b[name]) != _dump(h[name]):
+            if b[name] is not None and _dump(b[name]) != _dump(h[name]):  # a default added: every caller passed it
                 old, new = _text(b[name]) or "(no default)", _text(h[name]) or "(no default)"
                 what = f"parameter `{name}` default `{old}` -> `{new}`"
                 out.append(self._fact("default_changed", self.h_orig.lineno, what, self.b_orig.lineno))
@@ -389,7 +389,7 @@ class _Pair:
         skip = {k for k, _ in _mutates(self.b_orig, params, globs)}  # mutated at the base already
         out = []
         for key, node in _mutates(self.h_orig, params, globs):
-            if key not in skip and not (self.h_orig.name in _CONSTRUCTORS and key.startswith("self.")):
+            if key not in skip:
                 skip.add(key)
                 out.append(self._fact("state_mutated", _ln(node), f"now mutates `{key}`: `{_text(node)}` (the base did not)"))
         return out
@@ -437,8 +437,8 @@ def _foreign_mutations(fn: Fn, params: set[str], tree: ast.Module) -> list[tuple
     """Mutations of a parameter (never self or cls) or a module global, first one of each."""
     globs = {n for g in _own(fn) if isinstance(g, ast.Global) for n in g.names} | _module_names(tree)
     out, seen = [], set()
-    for key, node in _mutates(fn, params - {"self", "cls"}, globs & _globals_written(fn)):
-        if key.startswith("self.") or key in seen:
+    for key, node in _mutates(fn, params, globs & _globals_written(fn)):
+        if key in seen:
             continue
         seen.add(key)
         out.append((_ln(node), f"mutates `{key}`, which it does not own: `{_text(node)}`"))
@@ -768,13 +768,10 @@ def _root(node: ast.expr) -> ast.expr:
 
 
 def _key(target: ast.expr, params: set[str], globs: set[str]) -> str | None:
-    """``x`` for a parameter or global *x* being mutated, ``self.attr`` for an attribute of self; else None."""
+    """``x`` for a parameter or global *x* being mutated; else None. ``self`` and ``cls`` never count: keeping its own
+    object's state is what a method is for."""
     root = _root(target)
-    if not isinstance(root, ast.Name):
-        return None
-    if root.id == "self" and isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-        return f"self.{target.attr}"
-    if (root.id in params and root.id != "self") or root.id in globs:
+    if isinstance(root, ast.Name) and root.id not in _RECEIVERS and (root.id in params or root.id in globs):
         return root.id
     return None
 
