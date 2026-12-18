@@ -192,7 +192,6 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
     from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL
-    from code_intel.review.engine import filter_report
 
     started = time.perf_counter()
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
@@ -249,7 +248,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         if flags_last:
             answer.flags_last()
         report.stats["total_s"] = round(time.perf_counter() - started, 1)
-        report = filter_report(report, min_severity, max_findings)
+        report = _filtered(report, answer, min_severity, max_findings)
         _emit(report, answer, fmt, out_path, {"context": None, "reach": None})
         _exit_on(fail_on, report, answer)
         return
@@ -281,7 +280,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if flags_last:
         answer.flags_last()
     report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
-    report = filter_report(report, min_severity, max_findings)
+    report = _filtered(report, answer, min_severity, max_findings)
     _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
                                           "reach": reach if with_reach else None} | _peers_key(block, with_reach))
     _exit_on(fail_on, report, answer)
@@ -732,6 +731,18 @@ def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, secti
     markdown = fmt == "markdown"
     tail = "".join(_SECTIONS[k][0 if markdown else 1] + f"{v}\n" for k, v in asked.items() if v)
     click.echo((render_answer_markdown if markdown else render_answer)(report, answer) + tail, nl=markdown)
+
+
+def _filtered(report: Report, answer: Answer, min_severity: str, max_findings: int | None) -> Report:
+    """The report's findings at *min_severity* and up, at most *max_findings* of them
+    (:func:`code_intel.review.engine.filter_report`). A cut is said in the answer's notes too, which the JSON and the
+    text show (the answer copied the report's notes before the cut), and counted in ``summary.findings_cut``."""
+    from code_intel.review.engine import filter_report
+
+    report = filter_report(report, min_severity, max_findings)
+    if report.findings_cut:
+        answer.notes.append(f"{report.findings_cut} lower-ranked finding(s) not shown (--max-findings {max_findings})")
+    return report
 
 
 def _json(report: Report, answer: Answer) -> dict[str, Any]:

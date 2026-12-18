@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
@@ -38,7 +37,6 @@ def _review(git_repo, *flags: str, name: str = "shop") -> dict:
     return json.loads(res.stdout)
 
 
-@pytest.mark.xfail(strict=True, reason="the cut's note is written to the report's notes after the answer copied them")
 def test_a_review_that_cut_its_findings_says_so_in_its_json(git_repo):
     whole = _review(git_repo, name="whole")
     cut = _review(git_repo, "--max-findings", "1", name="cut")
