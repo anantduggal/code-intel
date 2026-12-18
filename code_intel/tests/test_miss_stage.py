@@ -190,6 +190,36 @@ def test_a_file_partial_record_that_shows_the_bug_keeps_it_shown_and_a_draw_part
     assert ms.counts([row])["not_raised_partial_path"] == 0
 
 
+def test_a_record_partial_for_a_listed_sites_file_keeps_the_bug_out_of_context():
+    gold = GOLD | {"sites": [["shop/api.py", 4, 6]]}  # the code the bug's explanation rests on
+    man = {"shown": [], "partial": False, "partial_paths": ["shop/api.py"]}  # a cut read of the site's file
+    row = one(report(), gold, manifest=man)
+    assert (row["stage"], row["partial_scope"]) == ("NOT-RAISED", "path")
+    assert one(report(), GOLD, manifest=man)["stage"] == "CONTEXT"  # a bug with no site there is still proved unshown
+
+
+@pytest.mark.parametrize(
+    ("path", "stage"),
+    [
+        ("/private/work/repo/shop/cart.py", "NOT-RAISED"),  # this repo under another spelling, or another tree
+        ("/private/work/repo/shop/api.py", "CONTEXT"),  # another file
+        ("/private/work/repo/xshop/cart.py", "CONTEXT"),  # not at a folder boundary
+    ],
+)
+def test_a_file_in_doubt_outside_the_root_keeps_only_its_own_bug_out_of_context(path, stage):
+    assert one(report(), manifest={"shown": [], "partial": False, "partial_paths": [path]})["stage"] == stage
+
+
+def test_a_read_outside_the_root_never_shows_the_bug_but_keeps_it_out_of_context():
+    near = {"path": "/private/work/repo/shop/cart.py", "start": 30, "end": 50, "by": "file_read"}
+    row = one(report(), manifest={"shown": [near], "partial": False})
+    assert (row["stage"], row["shown"], row["partial_scope"]) == ("NOT-RAISED", False, "path")
+    far = near | {"start": 200, "end": 260}  # meets none of its places
+    assert one(report(), manifest={"shown": [far], "partial": False})["stage"] == "CONTEXT"
+    site = near | {"path": "/private/work/repo/shop/api.py", "start": 1, "end": 9}
+    assert one(report(), GOLD | {"sites": [["shop/api.py", 4, 6]]}, manifest={"shown": [site]})["stage"] == "NOT-RAISED"
+
+
 def test_the_counts_per_stage_and_reason():
     golds = [GOLD, {"id": "g2", "path": "x.py"}, {"id": "g5", "path": "shop/far.py", "line": 3}]
     rep = report(issues=[{"path": "shop/cart.py", "line": 41, "what": "x"}], facts=[{"path": "shop/cart.py", "line": 1}])

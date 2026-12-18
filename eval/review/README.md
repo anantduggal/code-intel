@@ -106,7 +106,9 @@ stage) go to stdout.
 For a reviewer with tools, pass the manifest `shown_events.py` writes from its saved tool events (`--manifest`):
 without it, the files it read itself and the replies its tools gave count as never shown, and CONTEXT is overstated.
 A record that may hold less than was shown says so: `partial` for the whole draw, `partial_paths` for some files
-only; a bug it shows nowhere is then NOT-RAISED, not CONTEXT (`not_raised_partial` counts them).
+only; a bug it shows nowhere is then NOT-RAISED, not CONTEXT (`not_raised_partial` counts them), when its file or a
+site listed with it is in doubt. A read left absolute outside the record's root that ends in such a file never shows
+the bug (it may be another tree), and keeps it out of CONTEXT too.
 
 ```bash
 python -m eval.review.miss_stage --gold gold.jsonl --report review.json --draft d1.json --draft d2.json \
