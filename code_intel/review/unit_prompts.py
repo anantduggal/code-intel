@@ -73,6 +73,10 @@ EVIDENCE = """What code-intel shows for this finding (the lines and flags it cit
 
 NO_EVIDENCE = "Nothing from code-intel is shown for this finding: judge from the code below."
 
+#: the base body's place when the unit has none: a unit new in this change, or a block whose old text is only in
+#: the change's removed lines
+NO_BASE_BODY = "(not shown: the unit is new, or its old lines are only the change's removed lines)"
+
 UNIT_PROMPT = """You review ONE unit of a pull request: {unit}. Decide whether this change introduces a bug in this \
 unit, or through it in code that uses it.
 
@@ -121,8 +125,11 @@ The code around it (head line numbers):
 
 {evidence}
 
-The whole body of the unit it is in:
+The whole body of the unit it is in, at the head:
 {body}
+
+The same unit before the change (base line numbers):
+{base_body}
 
 The change:
 {diff}
@@ -130,12 +137,12 @@ The change:
 Is this finding wrong at this commit? It is wrong when the code shown makes the failure impossible (a guard, a \
 check, a type, a default, an earlier return) or does not do what the finding says it does. Read the lines the \
 finding names before you answer.
-- "yes": it is wrong. Quote the one line, exactly as shown, that proves it.
-- "no": the code shown lets the failure happen. Quote the line where it happens.
+- "yes": it is wrong. Quote the one line of the head's code, exactly as shown, that proves it.
+- "no": the head's code lets the failure happen. Quote the line where it happens.
 - "unsure": the code shown settles neither, and "proof" is empty.
 
-Then: does the same failure happen before this change? Read the change's removed lines (their base line numbers are \
-marked "b") and answer "at_base":
+Then: does the same failure happen before this change? Read the unit before the change and the change's removed \
+lines (their base line numbers are marked "b"), and answer "at_base":
 - "yes": the old code fails the same way, so this change did not introduce it;
 - "no": the old code did not fail this way;
 - "unsure": the change shown cannot tell.
@@ -179,9 +186,12 @@ def unit_prompt(
     )
 
 
-def verify_prompt(*, finding: str, code: str, body: str, diff: str, evidence: str | None) -> str:
-    """The prompt that asks whether one finding is wrong at the commit, with code-intel's evidence for it: the lines
-    and flags it cites, one per line (an empty one reads :data:`NONE_FOUND`). None is the ablation without the graph
-    (:data:`NO_EVIDENCE`)."""
+def verify_prompt(*, finding: str, code: str, body: str, base_body: str, diff: str, evidence: str | None) -> str:
+    """The prompt that asks whether one finding is wrong at the commit, and whether the same failure was there before
+    the change. It shows code-intel's evidence for the finding: the lines and flags it cites, one per line (an empty
+    one reads :data:`NONE_FOUND`; None is the ablation without the graph, :data:`NO_EVIDENCE`). It also shows the
+    unit's whole base body (empty for a new unit: :data:`NO_BASE_BODY`), so the base is judged on the code as it was,
+    not on the removed lines alone. Both arms get the base body: it is the change's own code, not code-intel's."""
     shown = NO_EVIDENCE if evidence is None else EVIDENCE.format(evidence=evidence.strip() or NONE_FOUND)
-    return VERIFY_PROMPT.format(finding=finding, code=code, evidence=shown, body=body, diff=diff)
+    base = base_body.rstrip() or NO_BASE_BODY
+    return VERIFY_PROMPT.format(finding=finding, code=code, evidence=shown, body=body, base_body=base, diff=diff)
