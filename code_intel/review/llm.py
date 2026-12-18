@@ -472,9 +472,9 @@ def fill_template(
         "head": head,
         "description": description,
     }
-    out = template
-    for name, value in values.items():
-        out = out.replace("{" + name + "}", value)
+    # one pass over the template alone: a value put in (code, a diff) is never searched for the next name, so code
+    # that writes ``{head}`` or ``{base}`` reaches the model as it is in the repository
+    out = re.sub(r"\{(" + "|".join(values) + r")\}", lambda m: values[m[1]], template)
     if review_context and "{review_context}" not in template:
         out = review_context.rstrip() + "\n\n" + out
     tail = [text for name, text in (("evidence", evidence), ("reach", reach)) if text and "{" + name + "}" not in template]

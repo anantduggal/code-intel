@@ -731,6 +731,10 @@ def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after
     # code-intel's review_context answer: where {review_context} is, else before the text
     assert fill_template("A {review_context}", diff="", evidence="", base="", head="", review_context="RC") == "A RC"
     assert fill_template("A", diff="", evidence="", base="", head="", review_context="RC") == "RC\n\nA"
+    # one pass over the template: code put in keeps its own braces, never filled by a later name
+    code = 'log(f"deploy {head} from {base}: {diff}")'
+    filled = fill_template("Review {review_context}\n{diff}", diff=code, evidence="", base="B1", head="H1", review_context=code)
+    assert filled == f"Review {code}\n{code}"
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls)
     real_run = backend.subprocess.run

@@ -140,7 +140,7 @@ def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_review_contex
     assert all("call it" in gt.DESCRIPTIONS[t].lower() for t in gt.TOOLS)
     assert "Worked example" in gt.INSTRUCTIONS and 'callers("total")' in gt.INSTRUCTIONS
     # its answer is in the prompt: no text still tells the model to fetch it first
-    assert "is above the diff" in gt.GRAPH_NOTE and "UNVERIFIED" in gt.GRAPH_NOTE
+    assert "already in this prompt" in gt.GRAPH_NOTE and "UNVERIFIED" in gt.GRAPH_NOTE
     for text in (gt.GRAPH_NOTE, gt.INSTRUCTIONS, *gt.DESCRIPTIONS.values()):
         assert "FIRST" not in text and "Call review_context first" not in text
 
