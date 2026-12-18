@@ -161,3 +161,72 @@ def test_retries_are_capped_and_a_draw_still_invalid_at_the_last_is_final(tmp_pa
     assert dv.main([*argv, "--attempt", "3"]) == 4
     out = json.loads(capsys.readouterr().out)
     assert out["final"] and out["verdict"].startswith("invalid after 3 attempt") and out["retry"] == [1]
+
+
+def test_a_codex_call_is_read_once_and_a_failed_one_is_no_answer():
+    """Each item also appears in its started event; a call that failed (no answer, or an error as the answer, as
+    detect_changes on an export with no .git) is not code-intel's answer."""
+    lines = [
+        json.dumps({"type": "item.started", "item": {"type": "mcp_tool_call", "server": "code_intel", "tool": "context"}}),
+        _event("mcp_tool_call", server="code_intel", tool="context", status="completed"),
+        _event("mcp_tool_call", server="code_intel", tool="detect_changes", status="failed"),
+        _event("mcp_tool_call", server="code_intel", tool="impact", status="failed", error={"message": "closed"}),
+        _event("command_execution", command="code-intel why x", exit_code=2, status="failed"),
+        _event("command_execution", command="code-intel callers y", exit_code=0, status="completed"),
+    ]
+    d = dv.Draw()
+    dv.count_codex(lines, d, dv.SERVERS)
+    assert (d.mcp, d.cli, d.failed) == (1, 1, 3)
+
+
+def test_a_draw_whose_every_code_intel_call_failed_is_invalid():
+    d = dv.Draw()
+    dv.count_codex([_event("mcp_tool_call", server="code_intel", tool="detect_changes", status="failed")] * 4, d, dv.SERVERS)
+    out = dv.verdicts(None, {1: d})
+    assert (out["valid"], out["draws"][0]["failed"]) == (False, 4)
+    assert out["draws"][0]["why"] == "no code-intel context injected, and all 4 code-intel call(s) failed"
+
+
+def test_a_claude_tool_result_error_is_a_failed_call():
+    lines = [
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "mcp__code-intel__review_context", "input": {}},
+                        {"type": "tool_use", "id": "t2", "name": "mcp__code-intel__impact", "input": {}},
+                    ]
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "no git repository"},
+                        {"type": "tool_result", "tool_use_id": "t2", "content": "3 callers"},
+                    ]
+                },
+            }
+        ),
+    ]
+    d = dv.Draw()
+    dv.count_claude(lines, d, dv.SERVERS)
+    assert (d.mcp, d.failed) == (1, 1)
+
+
+def test_a_harness_prompt_proves_the_injected_context_reached_the_model(tmp_path, capsys):
+    """An arm that injects review-context's output itself: valid only when that output is in the prompt it sent."""
+    context = "## Code-intel review context\n\n- `shop.cart.total` returns None now; 2 callers.\n"
+    assert dv.carries("Review this change.\r\n\n" + context.replace("\n", "\r\n") + "\nThe diff: ...", context)
+    assert not dv.carries("Review this change. The diff: ...", context) and not dv.carries("anything", "  \n")
+    (tmp_path / "ctx.md").write_text(context)
+    (tmp_path / "sent.txt").write_text("Review this change.\n\n" + context)
+    (tmp_path / "bare.txt").write_text("Review this change.\n")
+    assert dv.main(["--prompt", str(tmp_path / "sent.txt"), "--context", str(tmp_path / "ctx.md")]) == 0
+    assert json.loads(capsys.readouterr().out)["injected_from"] == "prompt"
+    assert dv.main(["--prompt", str(tmp_path / "bare.txt"), "--context", str(tmp_path / "ctx.md")]) == 3
+    with pytest.raises(SystemExit):
+        dv.main(["--prompt", str(tmp_path / "sent.txt")])

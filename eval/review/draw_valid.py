@@ -15,11 +15,15 @@ Sources, any of them (a draw is the union of what they say about it):
 - ``--events``: a ``CODE_INTEL_CODEX_EVENTS`` folder, one ``<draw:03d>-<attempt>.jsonl`` per Codex call (attempts of
   one draw are added up). Code-intel calls are ``mcp_tool_call`` items of a code-intel server, and
   ``command_execution`` items that run the code-intel CLI.
+- ``--prompt`` with ``--context``: for a harness that injects code-intel's output itself (its review-context
+  markdown), whether that output reached the prompt it sent, whole.
 - ``--stream``: a Claude Code stream-json transcript, one draw. Code-intel calls are ``tool_use`` of a code-intel MCP
   tool (``mcp__<server>__<tool>``) and Bash commands that run the CLI; the init event says whether the server
   connected.
 
-A server counts as code-intel's when its name is ``code_intel``, ``codeintel`` or ``code-intel`` (``--server`` adds
+A code-intel call counts only when it brought back an answer: a call that failed (an error, a failed command) is
+counted apart, in ``failed``. A Codex item is read once, from its ``item.completed`` event. A server counts as
+code-intel's when its name is ``code_intel``, ``codeintel`` or ``code-intel`` (``--server`` adds
 another). Draws are numbered from 1, as the review numbers them.
 
     python -m eval.review.draw_valid [--review R.json] [--events DIR] [--stream S.jsonl]
@@ -124,6 +128,7 @@ class Draw:
 
     mcp: int = 0
     cli: int = 0
+    failed: int = 0  # code-intel calls that brought back no answer about the code: an error, or a failed command
     harness_error: list[str] = field(default_factory=list)
 
 
@@ -181,16 +186,35 @@ def ours(server: str, servers: Sequence[str]) -> bool:
     return server.lower() in servers
 
 
+def _finished(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    """Each finished item of a Codex event stream, once: an item also appears in its ``item.started`` and
+    ``item.updated`` events, which are skipped."""
+    for event in _decoded(lines):
+        if isinstance(event, dict) and event.get("type", "item.completed") == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict):
+                yield item
+
+
 def count_codex(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
     """Add one Codex call's code-intel calls to *d*: MCP calls of a code-intel server (or of an unnamed one: the
-    review's codex runs have no other), and commands that run the CLI."""
-    for item in (i for event in _decoded(lines) for i in _dicts(event)):
+    review's codex runs have no other), and commands that run the CLI. A call that failed (``status`` failed: no
+    answer, or an answer that is an error) or a command that exited non-zero counts in ``failed``, not as a call."""
+    for item in _finished(lines):
         kind = item.get("type")
         if kind == "mcp_tool_call" and ours(str(item.get("server") or servers[0]), servers):
-            d.mcp += 1
-        elif kind == "command_execution":
-            cmd = item.get("command")
-            d.cli += runs_cli(" ".join(cmd) if isinstance(cmd, list) else str(cmd or ""))
+            ok = item.get("status", "completed") == "completed" and not item.get("error")
+        elif kind == "command_execution" and runs_cli(_command(item.get("command"))):
+            ok = item.get("status") != "failed" and item.get("exit_code") in (0, None)
+        else:
+            continue
+        d.mcp += ok and kind == "mcp_tool_call"
+        d.cli += ok and kind == "command_execution"
+        d.failed += not ok
+
+
+def _command(cmd: Any) -> str:
+    return " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
 
 
 def from_events(folder: Path, draws: dict[int, Draw], servers: Sequence[str]) -> None:
@@ -207,15 +231,21 @@ def _tool(name: str, servers: Sequence[str]) -> bool:
 
 
 def count_claude(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
-    """Add a Claude Code stream-json run's code-intel calls to *d*, and a code-intel server that did not connect."""
-    for event in _decoded(lines):
+    """Add a Claude Code stream-json run's code-intel calls to *d*, and a code-intel server that did not connect. A
+    call whose ``tool_result`` is an error counts in ``failed``, not as a call."""
+    events = [e for e in _decoded(lines) if isinstance(e, dict)]
+    errors = {r.get("tool_use_id") for e in events for r in _dicts(e) if r.get("type") == "tool_result" and r.get("is_error")}
+    for event in events:
         for s in (event.get("mcp_servers") or []) if event.get("subtype") == "init" else []:
             if ours(str(s.get("name")), servers) and s.get("status") != "connected":
                 d.harness_error.append(f"the code-intel MCP server is {s.get('status')}")
         for use in (i for i in _dicts(event) if i.get("type") == "tool_use"):
             name, command = str(use.get("name") or ""), str((use.get("input") or {}).get("command") or "")
-            d.mcp += _tool(name, servers)
-            d.cli += name == "Bash" and runs_cli(command)
+            mcp, cli = _tool(name, servers), name == "Bash" and runs_cli(command)
+            failed = (mcp or cli) and use.get("id") is not None and use.get("id") in errors
+            d.mcp += mcp and not failed
+            d.cli += cli and not failed
+            d.failed += bool(failed)
 
 
 def draw_numbers(review: dict[str, Any] | None, draws: dict[int, Draw]) -> list[int]:
@@ -232,19 +262,32 @@ def _why(d: Draw, ablation: bool, injected_by: str) -> str:
         return f"code-intel context injected ({injected_by})"
     if d.mcp + d.cli:
         return f"{d.mcp + d.cli} code-intel call(s)"
+    if d.failed:
+        return f"no code-intel context injected, and all {d.failed} code-intel call(s) failed"
     return "no code-intel context injected and no code-intel call"
 
 
-def verdicts(review: dict[str, Any] | None, draws: dict[int, Draw]) -> dict[str, Any]:
-    """Each draw's verdict, and the draws to retry."""
+def carries(prompt: str, context: str) -> bool:
+    """Whether *prompt* holds code-intel's *context* (its output that the harness says it injected), whole."""
+    want = context.replace("\r\n", "\n").strip()
+    return bool(want) and want in prompt.replace("\r\n", "\n")
+
+
+def verdicts(review: dict[str, Any] | None, draws: dict[int, Draw], *, prompt: bool | None = None) -> dict[str, Any]:
+    """Each draw's verdict, and the draws to retry. *prompt*: whether a harness's own prompt carried code-intel's
+    context (:func:`carries`), for an arm whose review JSON does not say."""
     done, how = injected(review)
+    if prompt is not None and not done:
+        done, how = prompt, "prompt"
     ablation = is_ablation(review)
     rows = []
     for n in draw_numbers(review, draws):
         d = draws.get(n, Draw())
         valid = ablation or done is True or d.mcp + d.cli > 0
         why = _why(d, ablation, how if done else "")
-        rows.append({"draw": n, "valid": valid, "why": why, "mcp": d.mcp, "cli": d.cli, "harness_error": d.harness_error})
+        rows.append(
+            {"draw": n, "valid": valid, "why": why, "mcp": d.mcp, "cli": d.cli, "failed": d.failed, "harness_error": d.harness_error}
+        )
     retry = [r["draw"] for r in rows if not r["valid"]]
     return {"valid": not retry, "retry": retry, "injected": done, "injected_from": how or None, "draws": rows}
 
@@ -264,11 +307,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--events", help="a CODE_INTEL_CODEX_EVENTS folder (Codex calls)")
     parser.add_argument("--stream", help="a Claude Code stream-json transcript (one draw)")
     parser.add_argument("--server", action="append", default=[], help="another name of the code-intel MCP server")
+    parser.add_argument("--prompt", help="the prompt a harness sent (with --context: did code-intel's context reach it?)")
+    parser.add_argument("--context", help="code-intel's output that the harness injected (review-context's markdown)")
     parser.add_argument("--attempt", type=int, default=1, help="which attempt of these draws this is (1 = the first)")
     parser.add_argument("--max-attempts", type=int, default=3, help="the draw and its retries (default 3)")
     args = parser.parse_args(argv)
-    if not (args.review or args.events or args.stream):
-        parser.error("give at least one of --review, --events, --stream")
+    if not (args.review or args.events or args.stream or args.prompt):
+        parser.error("give at least one of --review, --events, --stream, --prompt")
     servers = (*SERVERS, *(s.lower() for s in args.server))
     review = json.loads(Path(args.review).read_text()) if args.review else None
     draws: dict[int, Draw] = {}
@@ -278,7 +323,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from_events(Path(args.events), draws, servers)
     if args.stream:
         count_claude(Path(args.stream).read_text().splitlines(), draws.setdefault(1, Draw()), servers)
-    out = capped(verdicts(review, draws), args.attempt, args.max_attempts)
+    if bool(args.prompt) != bool(args.context):
+        parser.error("--prompt and --context go together")
+    shown = carries(Path(args.prompt).read_text(), Path(args.context).read_text()) if args.prompt else None
+    out = capped(verdicts(review, draws, prompt=shown), args.attempt, args.max_attempts)
     print(json.dumps(out))
     return 0 if out["valid"] else 4 if out["final"] else 3
 
