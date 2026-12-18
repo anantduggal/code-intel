@@ -874,7 +874,7 @@ def _callers(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[d
         site = _call_site(ix, e, ids, seen)
         at = _still_calling(ctx, *site) if site is not None and unit.kind == "removed" else site
         if at is not None:
-            out.append(_caller_item(ctx, unit, *at, made=made))
+            out.append(_caller_item(ctx, unit, *at, made=made, reads=(e.metadata or {}).get("call_type") == "property"))
     framework = [] if unit.kind == "removed" else _framework_callers(ctx, ix, unit)
     return framework + [i for *_, i in sorted(out, key=lambda t: t[:3])]
 
@@ -932,17 +932,19 @@ def _still_calling(ctx: Context, src: Any, line: int) -> tuple[Any, int] | None:
     return head, at if at is not None else line + (head.start_line or 0) - (src.start_line or 0)
 
 
-def _caller_item(ctx: Context, unit: ReviewUnit, src: Any, line: int, made: str | None = None) -> tuple[bool, str, int, dict[str, Any]]:
+def _caller_item(
+    ctx: Context, unit: ReviewUnit, src: Any, line: int, made: str | None = None, reads: bool = False
+) -> tuple[bool, str, int, dict[str, Any]]:
     """A caller at its head call line, with the lines after it that show how the result is used, behind its sort key
     (whether its file is in the change, its path, its line). *made* names the class a constructor's caller constructs
-    there."""
+    there; *reads* marks a property read there (no parentheses, but the getter runs)."""
     b = min(span(src)[1], line + CALL_AFTER)
     in_pr = ctx.changed_file(src.file_path)
     lines = ctx.head.lines(src.file_path)
     how = f" (constructs {made})" if made else ""
     text = f"{src.file_path}:{line} in {qual_of(src.id)}{how}:  {_at(lines, line).strip()}"
     text += "".join(f"\n    {_at(lines, n).rstrip()[:_LINE_CHARS]}" for n in range(line + 1, b + 1))
-    why = f"constructs `{made}`, which runs `{unit.symbol}`" if made else f"calls `{unit.symbol}`"
+    why = f"constructs `{made}`, which runs `{unit.symbol}`" if made else f"{'reads' if reads else 'calls'} `{unit.symbol}`"
     return in_pr, src.file_path, line, _item("caller", src.file_path, line, b, src.id, in_pr, why, text)
 
 
@@ -960,7 +962,8 @@ def _callees(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[d
         own = snap.lines(unit.path)
         call = f"{unit.path}:{line}:  {_at(own, line).strip()}  ->  " if line else ""
         text = f"{call}{dst.file_path}:{d}:  {_at(snap.lines(dst.file_path), d).strip()}"
-        out[dst.id] = _item("callee", dst.file_path, d, d, dst.id, ctx.changed_file(dst.file_path), f"`{unit.symbol}` calls it", text)
+        how = "reads" if (e.metadata or {}).get("call_type") == "property" else "calls"
+        out[dst.id] = _item("callee", dst.file_path, d, d, dst.id, ctx.changed_file(dst.file_path), f"`{unit.symbol}` {how} it", text)
     return sorted(out.values(), key=lambda i: (i["in_pr"], i["path"], i["line"]))
 
 
