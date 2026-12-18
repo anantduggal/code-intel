@@ -1739,7 +1739,6 @@ def test_a_changed_call_names_the_base_call_it_replaced() -> None:
 
 
 # -- cuts measured on clean public commits (cq-modequiv-f33f6ba): each twin goes quiet, each guard keeps its fact --------
-CUTS_PENDING = "module-fact noise cuts proposed from the clean-commit examples, not built yet"
 
 CUT_TWINS = [  # (name, path, base, head): no module kind may fire
     ("a type alias modernised", PATH, "from typing import Tuple\n\nSpan = Tuple[int, int]\n", "Span = tuple[int, int]\n"),
@@ -1816,6 +1815,56 @@ CUT_GUARDS = [  # (name, path, kind, base, head, marker): the same shapes readin
         "import os\n",
         "import os\n\nDB_URL = os.environ['ORDERS_DB_URL']\n",
         "DB_URL =",
+    ),
+    # cut 1 must not read a runtime lookup or a flag combination as a type: these keep module_value_changed
+    (
+        "an environment variable renamed",
+        PATH,
+        "module_value_changed",
+        "import os\n\nDB_URL = os.environ['DB_URL']\n",
+        "import os\n\nDB_URL = os.environ['DATABASE_URL']\n",
+        "DATABASE_URL",
+    ),
+    (
+        "a config key renamed",
+        PATH,
+        "module_value_changed",
+        "TIMEOUT = CONFIG['timeout']\n",
+        "TIMEOUT = CONFIG['read_timeout']\n",
+        "read_timeout",
+    ),
+    (
+        "a settings item switched",
+        PATH,
+        "module_value_changed",
+        "from shop import settings\n\nHOST = settings.HOSTS['eu']\n",
+        "from shop import settings\n\nHOST = settings.HOSTS['us']\n",
+        "HOSTS['us']",
+    ),
+    (
+        "regex flags changed",
+        PATH,
+        "module_value_changed",
+        "import re\n\nFLAGS = re.I | re.M\n",
+        "import re\n\nFLAGS = re.I | re.S\n",
+        "re.S",
+    ),
+    (
+        "a permission combination changed",
+        PATH,
+        "module_value_changed",
+        "DEFAULT = Perm.READ | Perm.WRITE\n",
+        "DEFAULT = Perm.READ | Perm.ADMIN\n",
+        "Perm.ADMIN",
+    ),
+    # cut 3 must count a call to this module's own function as reading outside: it can read anything
+    (
+        "a new constant from a local loader",
+        PATH,
+        "constant_added",
+        "import os\n\n\ndef _load():\n    return os.environ.get('LIMIT', '1')\n",
+        "import os\n\n\ndef _load():\n    return os.environ.get('LIMIT', '1')\n\n\nLIMIT = int(_load())\n",
+        "LIMIT = int(",
     ),
     (
         "a new constant from this file's location",
