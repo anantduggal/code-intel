@@ -444,6 +444,25 @@ fails (or cannot import) at the head. With `--run-tests` the head runs first. On
 tracked files where no selected test runs at the head, the base is skipped, and a note starting `TESTS DID NOT RUN`
 quotes the error. See [ADR 0097](decisions/0097-review-facts-a-model-cites.md).
 
+### Installed packages' contracts (`--package-contracts`, off by default)
+
+A change that calls a function of an installed package relies on that function's contract, and the contract is not in
+the repository. `--package-contracts` reads it from the repository's own site-packages. For each call on a line the
+change added, it finds the callee named through the file's own imports and shows its signature, the first lines of
+its docstring, its raise and assert lines (each raise with the `if` that guards it), a `None` it can return, and a
+deprecation. A class called is shown by its `__init__`. The source is parsed, never imported or run; the repository's
+own modules and the standard library are left out.
+
+With `--units`, each unit gets the contracts of its own calls (at most 8 functions, about 600 tokens).
+`--reach-sections contracts` puts the whole change's contracts, about 1,500 tokens at most, ahead of the reach
+context's code. The site-packages folder comes from `--site-packages DIR` (repeatable), else
+`CODE_INTEL_SITE_PACKAGES`, else the repository's `.venv`, `venv` or `env`. When none is found the contracts are left
+out and `stats.package_contracts` says why. A unit prompt that cannot show them is recorded in
+`stats.unit_parts_not_shown`, so a run meant to show them never passes for one without them.
+
+It is off by default because it is not measured yet: nobody knows whether showing these contracts catches more real
+bugs or only adds wrong comments.
+
 ### Review skills (`--skills`)
 
 With `--skills`, the model also gets short checklists, and only for the kinds of code the change touches. A **review
