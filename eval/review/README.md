@@ -94,6 +94,7 @@ by default the saved prefix's; with `--output-bytes N` (the runner's budget, bot
 ```bash
 python -m eval.review.shown_events draw.json --injected review_context.txt --root /work/repo --out manifest.json
 python -m eval.review.shown_events --batch draws.jsonl   # one {"draw", "out"} per line; counts only on stdout
+python -m eval.review.shown_events draw.json --diff change.diff --out manifest.json   # format 2: the change's diff
 ```
 
 ### What a runner saves for each tool call (format 2)

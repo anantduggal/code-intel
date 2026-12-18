@@ -28,6 +28,13 @@ drops the middle, so when a reply was saved cut, how much of a long read the mod
 
 Either way the lines left uncredited make their file partial (``long_output``).
 
+A draw saved in format 2 (``"tool_events_format": 2``, eval/review/README.md) is exact instead: each reply is what
+the model saw and ``reply_cut`` says where the runner cut it. A whole reply is whole however long; a cut one is
+credited with its two ends, its tail placed by the output's line count, and what the runner dropped is proved
+unshown, so length alone makes nothing ``cut`` or ``long_output``. Diff rows at the top of a cut diff's tail, above
+any file header, are ``unplaced`` (``diff_tail``) unless the change's own diff (``--diff``) places them. A
+runner's own file reads (``file_read`` events) are placed by their numbered lines.
+
 ``partial`` is true when the record cannot rule out a line anywhere, with each reason counted in ``reasons``:
 
 - ``cut``: an MCP reply, or a command output whose places come from its text (grep rows over several files, diff
@@ -48,6 +55,8 @@ Either way the lines left uncredited make their file partial (``long_output``).
   with nothing, like a read saved cut with an empty prefix, and their files are in doubt);
 - ``unknown_events``: an event of a type this reader does not know, which may have shown code;
 - ``reads_not_saved``: the draw's own file reads are counted, not saved (a Claude draw's).
+- ``bad_reply_cut``: a format-2 ``reply_cut`` that does not fit its reply (or is missing): that event is read as
+  unsaved.
 
 ``reason_detail`` says where each draw-wide ``cut`` and ``unplaced`` came from: ``cut:mcp:<tool>``, ``cut:git diff``,
 ``cut:grep``; ``unplaced:script:<prog>``, ``unplaced:program:<prog>`` (``program:git cat-file``), ``unplaced:xargs``,
@@ -67,6 +76,7 @@ Model-free, stdlib only. Only spans are written, never code.
 usage: python -m eval.review.shown_events DRAW.json [--injected REVIEW_CONTEXT.txt] [--root PREFIX] --out manifest.json
        python -m eval.review.shown_events --batch draws.jsonl   # one {"draw", "out", "injected"?, "root"?} per line
        [--output-bytes N] [--cut N]   # the runner's output budget (0: strict prefix) and the saver's cut
+       [--diff DIFF]   # the change's own diff ("diff" per batch line): format 2 places a cut diff's tail by it
 """
 
 from __future__ import annotations
@@ -90,6 +100,8 @@ J = dict[str, Any]
 FORMAT = "code-intel.shown-events/2"
 #: A saved reply this long was cut there: what followed is not in the record. It must match the runner that saves.
 CUT = 2000
+#: The cut of a record that saved each reply whole, or as the runner cut it (format 2): never reached.
+NEVER = 1 << 62
 #: The runner's output budget in bytes, both ends together; 0: credit only the saved prefix (a strict lower bound).
 OUTPUT_BYTES = 0
 #: The least mean line length assumed past the saved prefix when crediting a budget.
@@ -203,48 +215,115 @@ def script_of(command: Any) -> str:
     return shlex.join(argv) if isinstance(command, list) else str(command or "")
 
 
-def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str | None, str]], Counter[str], bool]:
-    """(code-intel MCP calls, (script, output or None if not saved, cwd) of each command, what the record lacks, file
-    reads saved) of one draw JSON: a Codex draw's ``tool_events`` (``cwd`` when an event saved one), or a Claude
-    draw's ``mcp_items`` with replies (its other tools are counted, not saved).
+@dataclass(frozen=True)
+class View:
+    """What a runner showed the model of an output it cut (format 2): the output's first characters, its last, and its
+    line count. What it dropped between them is proved unshown."""
+
+    head: str
+    tail: str
+    lines: int
+
+    @property
+    def head_lines(self) -> int:
+        """Output lines 1..h reached the model (a line the cut went through counts)."""
+        return self.head.count("\n") + (bool(self.head) and not self.head.endswith("\n"))
+
+    @property
+    def tail_lines(self) -> int:
+        """Output lines L - t + 1..L reached the model."""
+        return self.tail.count("\n") + (bool(self.tail) and not self.tail.endswith("\n"))
+
+    @property
+    def text(self) -> str:
+        """The rows the model saw, with the head's last row ended so the tail's first is a row of its own."""
+        return self.head + ("\n" if self.head and not self.head.endswith("\n") else "") + self.tail
+
+
+def view_of(reply: str, cut: Any) -> View | None:
+    """The runner's view of a reply saved in format 2: None when it showed the whole output. Raises ValueError when
+    ``reply_cut`` does not fit the reply (the ends longer than it, a line count shorter than an end's)."""
+    if cut is None:
+        return None
+    if not isinstance(cut, dict):
+        raise ValueError("reply_cut")
+    h, t, n = (cut.get(k) for k in ("head", "tail", "lines"))
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (h, t, n)):
+        raise ValueError("reply_cut")
+    assert isinstance(h, int) and isinstance(t, int) and isinstance(n, int)
+    if h + t > len(reply):
+        raise ValueError("reply_cut")
+    view = View(reply[:h], reply[len(reply) - t :] if t else "", n)
+    if n < max(view.head_lines, view.tail_lines):
+        raise ValueError("reply_cut")
+    return view
+
+
+@dataclass
+class Events:
+    """One draw's saved tool events, as the manifest reads them."""
+
+    calls: list[Call] = field(default_factory=list)  # code-intel MCP calls, each reply as the model saw it
+    commands: list[tuple[str, str | None, str, View | None]] = field(default_factory=list)  # script, output, cwd, cut
+    reads: list[tuple[str, str, View | None]] = field(default_factory=list)  # a runner's own file reads: path, reply, cut
+    gaps: Counter[str] = field(default_factory=Counter)  # what the record lacks
+    saved: bool = False  # the draw's own file reads are saved (its shell commands, or file_read events)
+    exact: bool = False  # format 2: each reply is what the model saw, and a runner's cut says where it sits
+
+
+def events_of(draw: J) -> Events:
+    """The tool events of one draw JSON: a Codex draw's ``tool_events`` (``cwd`` when an event saved one), or a
+    Claude draw's ``mcp_items`` with replies (its other tools are counted, not saved). A draw marked
+    ``"tool_events_format": 2`` is exact: each ``reply`` is what the model saw, ``reply_cut`` says where the runner cut
+    it (null: it showed all of it), and ``file_read`` events are the runner's own file reads.
 
     A tool event saved without its content (a bare type string, a command with no ``command``, a call with no
     ``reply``) showed the model something the record does not hold: ``no_events`` when every tool event is so,
-    ``events_bare`` when some are, or when a command kept its command line but not its output. An event of a type
-    neither known to show code nor known not to is ``unknown_events``. Known non-tool events do not count."""
+    ``events_bare`` when some are, or when a command kept its command line but not its output. In format 2 a
+    ``reply_cut`` that does not fit its reply (or is missing) is ``bad_reply_cut``: that event is read as unsaved. An
+    event of a type neither known to show code nor known not to is ``unknown_events``. Known non-tool events do not
+    count."""
     gaps: Counter[str] = Counter()
     events = draw.get("tool_events")
     if isinstance(events, list):
-        found: list[Call] = []
-        commands: list[tuple[str, str | None, str]] = []
+        out = Events(saved=True, exact=draw.get("tool_events_format") == 2)
         tools = empty = no_output = 0
         for e in events:
             kind = str(e.get("type") or "") if isinstance(e, dict) else str(e)
             tool = str(e.get("tool") or "") if isinstance(e, dict) else ""
-            if kind not in TOOL_EVENTS:
+            if kind not in TOOL_EVENTS and not (out.exact and kind == "file_read"):
                 gaps["unknown_events"] += kind not in OTHER_EVENTS
                 continue
             if kind == "tool_call" and isinstance(e, dict) and ALIASES.get(tool, tool) not in CODE_INTEL_TOOLS:
                 continue
             tools += 1
-            if not isinstance(e, dict):
+            if not isinstance(e, dict) or (kind == "command_execution" and e.get("command") is None):
                 empty += 1
-            elif kind == "command_execution":
-                if e.get("command") is None:
-                    empty += 1
-                    continue
+                continue
+            reply = None if "reply" not in e else str(e.get("reply") or "")
+            view: View | None = None
+            if out.exact and reply is not None:
+                try:
+                    view = view_of(reply, e["reply_cut"] if "reply_cut" in e else {})
+                except ValueError:
+                    gaps["bad_reply_cut"] += 1
+                    reply = None  # where the cut sits is not known: read as an event without its output
+            if kind == "command_execution":
                 no_output += "reply" not in e
-                reply = None if "reply" not in e else str(e.get("reply") or "")
-                commands.append((script_of(e.get("command")), reply, str(e.get("cwd") or "")))
-            elif "reply" not in e:
-                empty += 1
+                out.commands.append((script_of(e.get("command")), reply, str(e.get("cwd") or ""), view))
+            elif reply is None:
+                empty += "reply" not in e
+            elif kind == "file_read":
+                out.reads.append((str(e.get("path") or ""), reply, view))
             else:
-                found.append(Call("mcp", tool, _args(e.get("arguments")), True, str(e.get("reply") or ""), "completed"))
+                text = view.text if view else reply
+                out.calls.append(Call("mcp", tool, _args(e.get("arguments")), True, text, "completed"))
         if tools and empty == tools:
             gaps["no_events"] += 1
         elif empty or no_output:
             gaps["events_bare"] += 1
-        return found, commands, +gaps, True
+        out.gaps = +gaps
+        return out
     items = draw.get("mcp_items")
     if isinstance(items, list) and any(isinstance(i, dict) and "reply" in i for i in items):
         whole = [i for i in items if isinstance(i, dict) and "reply" in i]
@@ -253,9 +332,9 @@ def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str | None, str]], C
             for i in whole
         ]
         gaps["events_bare"] += len(whole) < len(items)
-        return found, [], +gaps, False
+        return Events(calls=found, gaps=+gaps)
     gaps["no_events"] += 1
-    return [], [], gaps, False
+    return Events(gaps=gaps)
 
 
 # -- what a shell command put on the screen ----------------------------------------------------------------------------
@@ -656,14 +735,77 @@ def _cap(order: list[Span | None], output: str, *, whole: bool, cut: int, output
     return (kept, short) if short else (spans, set())
 
 
+def _seen(order: list[Span | None], view: View) -> tuple[list[Span], set[str]]:
+    """The lines of a command's range-placed reads (*order*, in output order; None for other output) that a runner
+    showed: output lines 1..h and L - t + 1..L (format 2), each placed by the read it falls in, and the files some of
+    whose lines cannot be placed either way. A read's place in the output is known from the start up to the first read
+    (or other output) of unknown length, and from the end back to the last one; with only one such, the line count
+    gives its length too. A line whose place is known and lies between the two ends is proved unshown. A read's stated
+    range is taken as what it printed, as :func:`_cap` takes it."""
+    spans = [s for s in order if s is not None and s[0] != _FILLER]
+    if not spans:
+        return [], set()
+    total, h = view.lines, min(view.head_lines, view.lines)
+    first_tail = max(total - view.tail_lines + 1, 1)
+    size = [None if s is None or s[2] >= TO_END else s[2] - s[1] + 1 for s in order]
+    start: list[int | None] = [None] * len(order)  # placed from the output's start
+    end: list[int | None] = [None] * len(order)  # placed from its end
+    pos = 1
+    for i, n in enumerate(size):
+        start[i] = pos
+        if n is None:
+            break
+        pos += n
+    pos = total
+    for i in reversed(range(len(order))):
+        end[i] = pos
+        if size[i] is None:
+            break
+        pos -= size[i] or 0
+    kept: list[Span] = []
+    short: set[str] = set()
+    for i, s in enumerate(order):
+        if s is None or s[0] == _FILLER:
+            continue
+        a, b, n = start[i], end[i], size[i]
+        if n is None and a is not None and b is not None:
+            n = b - a + 1 if b >= a else None  # the one read of unknown length: the line count gives it
+        elif n is not None and a is not None and b is None:
+            b = a + n - 1  # before the read of unknown length: placed from the start alone
+        elif n is not None and b is not None and a is None:
+            a = b - n + 1  # after it: placed from the end alone
+        last = s[1] + n - 1 if n is not None else None
+        if a is not None and h >= a:  # the head reaches into this read
+            k = h - a + 1 if n is None else min(h - a + 1, n)
+            kept.append((s[0], s[1], s[1] + k - 1))
+        if b is not None and last is not None and first_tail <= b:  # the tail reaches back into it
+            k = b - first_tail + 1 if n is None else min(b - first_tail + 1, n)
+            kept.append((s[0], last - k + 1, last))
+        if n is None or a is None or b is None or b - a + 1 != n:
+            short.add(s[0])  # where some of its lines sat in the output is not known
+    return kept, short
+
+
 def shown_by_command(
-    script: str, output: str, cwd: str = "", *, saved: bool = True, cut: int = CUT, output_bytes: int = OUTPUT_BYTES
+    script: str,
+    output: str,
+    cwd: str = "",
+    *,
+    saved: bool = True,
+    cut: int = CUT,
+    output_bytes: int = OUTPUT_BYTES,
+    view: View | None = None,
+    change: str = "",
 ) -> Shown:
     """The lines one shell command put on the screen, from its script and its saved output (the last stage's). *cwd*:
     where it ran, if the event saved it (else the repo's folder). *saved*: whether its output was saved at all.
-    *output_bytes*: the runner's output budget (0: credit only the saved prefix of a cut output)."""
+    *output_bytes*: the runner's output budget (0: credit only the saved prefix of a cut output). *view*: where a
+    runner cut the output it showed (format 2; *output* is then the reply, and nothing is cut at *cut*). *change*: the
+    change's own diff, which places the rows a runner's cut left at the top of a diff's tail."""
     out = Shown()
-    pipe = _Pipe(script, output, saved, cwd, out, cut)
+    if view is not None:
+        output, cut = view.text, NEVER
+    pipe = _Pipe(script, output, saved, cwd, out, cut, view, change)
     commands, bodies = _heredocs(script)
     commands, _ = _mask(commands)
     words = _words(commands)
@@ -687,8 +829,11 @@ def shown_by_command(
             pipe.run([first, *stages[1:]])
             if len(out.order) == before:
                 out.order.append(None)  # output that is not a placed read: how long it was is unknown
-    kept, short = _cap(out.order, output, whole=saved and len(output) < cut, cut=cut, output_bytes=output_bytes)
-    if short:
+    if view is not None:
+        kept, short = _seen(out.order, view)
+    else:
+        kept, short = _cap(out.order, output, whole=saved and len(output) < cut, cut=cut, output_bytes=output_bytes)
+    if short or view is not None:
         ranged = {s for s in out.order if s is not None}
         out.head = [s for s in out.head if s not in ranged] + kept
         for path in short:
@@ -711,6 +856,8 @@ class _Pipe:
     cwd: str
     out: Shown
     cut: int = CUT
+    view: View | None = None  # where a runner cut the output (format 2)
+    change: str = ""  # the change's own diff, which places the rows at the top of a cut diff's tail
 
     @property
     def printed(self) -> bool:
@@ -896,10 +1043,12 @@ class _Pipe:
             else:
                 self.out.from_output = True
                 self.out.cut_by.add("grep")
+            hits: dict[str, list[int]] = {}
             for m in found:
-                path = m["path"] or single
-                if path:
-                    self.out.head.append((_join(self.cwd, path), int(m["line"]), int(m["line"])))
+                if path := m["path"] or single:
+                    hits.setdefault(_join(self.cwd, path), []).append(int(m["line"]))
+            for path, numbers in hits.items():
+                self.out.head.extend(_runs(path, numbers))  # adjacent rows as one span
             if any(not (m["path"] or single) for m in found):
                 self.flag("grep_rows_without_path")
             return
@@ -917,6 +1066,32 @@ class _Pipe:
             elif flagged and (m := _NUMBERED.match(r)) and not m["path"]:
                 k = stream.first + int(m["line"]) - 1
                 self.out.head.append((path, k, k))
+
+    def diff_tail(self, view: View) -> None:
+        """A diff a runner cut: the head's rows placed as any diff's, the tail's from its first file header on. Rows
+        above that header have no file or hunk to place them, unless the tail is found in the change's own diff, whose
+        rows place them; else they are code the record cannot place (``diff_tail``). The dropped middle is unshown."""
+        _hunks(view.head, self.out)
+        if self.change and (at := self.change.find(view.tail)) >= 0 and view.tail:
+            rows = _diff_rows(self.change)
+            first = self.change.count("\n", 0, at)
+            seen: dict[tuple[str, str], list[int]] = {}
+            for old, o, new, n in rows[first : first + view.tail_lines]:
+                if old and o is not None:
+                    seen.setdefault((old, "base"), []).append(o)
+                if new and n is not None:
+                    seen.setdefault((new, "head"), []).append(n)
+            for (path, side), lines in seen.items():
+                (self.out.base if side == "base" else self.out.head).extend(_runs(path, lines))
+            return
+        rows = view.tail.split("\n")
+        header = min(
+            next((k for k, r in enumerate(rows) if r.startswith("diff --git ")), len(rows)),
+            next((k for k, r in enumerate(rows[:-1]) if r.startswith("--- ") and rows[k + 1].startswith("+++ ")), len(rows)),
+        )
+        if any(r.strip() for r in rows[:header]):
+            self.flag("diff_tail")
+        _hunks("\n".join(rows[header:]), self.out)
 
     def git(self, args: list[str]) -> None:
         """``git diff`` (and ``git show`` of the head) print the change's hunks, placed by the rows saved, on both
@@ -953,6 +1128,9 @@ class _Pipe:
         if sub == "diff" or (sub == "show" and all(r == "HEAD" for r in revs)):
             self.out.from_output = True
             self.out.cut_by.add(f"git {sub}")
+            if self.view is not None:
+                self.diff_tail(self.view)
+                return None
             for path in _hunks(self.output, self.out):
                 if not whole:
                     self.out.partial_paths.setdefault(path, set()).add("long_output")  # its hunk went on past the save
@@ -1025,6 +1203,36 @@ def _hunks(diff: str, out: Shown) -> set[str]:
     return {p for p in (old, new) if p} if left_old > 0 or left_new > 0 else set()
 
 
+def _diff_rows(diff: str) -> list[tuple[str | None, int | None, str | None, int | None]]:
+    """Each line of a whole diff as (base path, base line, head path, head line): a context row has both, a removed
+    row the base's, an added row the head's, a header neither. Counted by each hunk's header, as :func:`_hunks`."""
+    rows: list[tuple[str | None, int | None, str | None, int | None]] = []
+    old = new = None
+    left_old = left_new = o = n = 0
+    for row in diff.split("\n"):
+        if left_old > 0 or left_new > 0:
+            tag = row[:1] or " "
+            if tag in " -+":
+                rows.append((old, o if tag in " -" else None, new, n if tag in " +" else None))
+                if tag in " -":
+                    o, left_old = o + 1, left_old - 1
+                if tag in " +":
+                    n, left_new = n + 1, left_new - 1
+                continue
+            if tag != "\\":
+                left_old = left_new = 0
+        rows.append((None, None, None, None))
+        if row.startswith("--- "):
+            old = None if row[4:] == "/dev/null" else row[4:].removeprefix("a/")
+        elif row.startswith("+++ "):
+            new = None if row[4:] == "/dev/null" else row[4:].removeprefix("b/")
+        elif m := _HUNK.match(row):
+            o, n = int(m[1]), int(m[3])
+            left_old = 1 if m[2] is None else int(m[2])
+            left_new = 1 if m[4] is None else int(m[4])
+    return rows
+
+
 # -- the manifest ------------------------------------------------------------------------------------------------------
 
 
@@ -1044,9 +1252,10 @@ def _sites(text: str) -> Iterator[tuple[str, int, int]]:
         yield m[1], int(m[2]), int(m[3] or m[2])
 
 
-def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, output_bytes: int = OUTPUT_BYTES) -> J:
+def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, output_bytes: int = OUTPUT_BYTES, change: str = "") -> J:
     """The ``shown`` spans, ``partial`` flag and ``partial_paths`` of one draw, with the reasons counted, the output
-    cap's assumption recorded and its commands tallied."""
+    cap's assumption recorded and its commands tallied. *change*: the change's own diff (format 2 places the rows at
+    the top of a cut diff's tail with it)."""
     spans: set[tuple[str, str, int, int, str]] = set()
     reasons: Counter[str] = Counter()
     detail: Counter[str] = Counter()  # what each draw-wide reason came from: which tool's reply, which command
@@ -1067,14 +1276,29 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
     if injected and draw.get("review_context_in_prompt", True):
         for path, a, b in _sites(injected):
             add(path, "head", a, b, "review_context")
-    found, commands, gaps, reads = events_of(draw)
+    ev = events_of(draw)
+    found, gaps = ev.calls, ev.gaps
+    limit = NEVER if ev.exact else cut  # an exact record's replies are what the model saw: none was cut by the saver
     reasons.update(gaps)
-    if "no_events" not in gaps and not reads:
+    if "no_events" not in gaps and not ev.saved:
         reasons["reads_not_saved"] += 1
+    for path, reply, view in ev.reads:  # a runner's own file reads: numbered lines, one run of them
+        numbered: list[int] = []
+        for part, end in ((view.head, "last"), (view.tail, "first")) if view else ((reply, ""),):
+            nums = [int(m[1]) for r in part.split("\n") if (m := _NL.match(r))]
+            if end == "last" and len(nums) >= 2 and nums[-1] != nums[-2] + 1:
+                nums[-1] = nums[-2] + 1  # the row the cut went through, its number cut short: the row after the one before
+            if end == "first" and len(nums) >= 2 and nums[0] != nums[1] - 1:
+                nums[0] = nums[1] - 1  # the tail's first row, cut through its number: the row before the next
+            numbered += nums
+        for _, a, b in _runs(path, numbered):
+            add(path, "head", a, b, "file_read")
+        if not numbered and reply.strip() and (repo := repo_path(path)):
+            unsure.setdefault(repo, set()).add("unplaced")  # it showed lines with no numbers to place them
     for call in found:
         if not call.ok:
             continue
-        if len(call.text) >= cut:
+        if len(call.text) >= limit:
             reasons["cut"] += 1
             detail[f"cut:mcp:{ALIASES.get(call.tool, call.tool)}"] += 1
         if ALIASES.get(call.tool, call.tool) == "review_context":
@@ -1086,13 +1310,15 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
                 add(p.path, "head", p.line, p.end or p.line, "mcp_reply")
         for path, a, b in _sites(call.text):
             add(path, "head", a, b, "mcp_reply")
-    for script, output, cwd in commands:
-        s = shown_by_command(script, output or "", cwd, saved=output is not None, cut=cut, output_bytes=output_bytes)
+    for script, output, cwd, view in ev.commands:
+        s = shown_by_command(
+            script, output or "", cwd, saved=output is not None, cut=limit, output_bytes=output_bytes, view=view, change=change
+        )
         tally["placed" if s.head or s.base else "unplaced" if s.unplaced or s.relative or s.partial_paths else "other"] += 1
         reasons["unplaced"] += s.unplaced
         detail.update(f"unplaced:{why}" for why in s.why)
         reasons["relative_path"] += s.relative
-        cut_saved = output is not None and len(output) >= cut
+        cut_saved = output is not None and len(output) >= limit
         reasons["cut"] += s.from_output and cut_saved
         if s.from_output and cut_saved:
             detail.update(f"cut:{by}" for by in s.cut_by)
@@ -1106,15 +1332,17 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
             if (repo := repo_path(path)) and not (root and repo.startswith("/")):  # with a root, an absolute one is another tree
                 unsure.setdefault(repo, set()).update(why)
     reasons = +reasons
+    mode = "exact" if ev.exact else "bytes" if output_bytes else "strict"
     return {
         "format": FORMAT,
+        "events_format": 2 if ev.exact else 1,
         "shown": [{"path": p, "side": side, "start": a, "end": b, "by": by} for p, side, a, b, by in sorted(spans)],
         "partial": bool(reasons),
         "reasons": dict(sorted(reasons.items())),
         "partial_paths": sorted(unsure),
         "path_reasons": dict(sorted(Counter(r for why in unsure.values() for r in why).items())),
         "reason_detail": dict(sorted(detail.items())),
-        "cap": {"mode": "bytes" if output_bytes else "strict", "output_bytes": output_bytes, "line_bytes": LINE_BYTES, "cut": cut},
+        "cap": {"mode": mode, "output_bytes": output_bytes, "line_bytes": LINE_BYTES, "cut": cut},
         "calls": len(found),
         "commands": dict(sorted(tally.items())),
     }
@@ -1123,9 +1351,10 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
 # -- command line ------------------------------------------------------------------------------------------------------
 
 
-def _one(draw: str, out: str, injected: str | None, root: str, cut: int, output_bytes: int) -> J:
+def _one(draw: str, out: str, injected: str | None, root: str, cut: int, output_bytes: int, change: str | None = None) -> J:
     text = Path(injected).read_text() if injected else ""
-    m = manifest(json.loads(Path(draw).read_text()), text, root, cut=cut, output_bytes=output_bytes)
+    diff = Path(change).read_text() if change else ""
+    m = manifest(json.loads(Path(draw).read_text()), text, root, cut=cut, output_bytes=output_bytes, change=diff)
     _write(Path(out), json.dumps(m, indent=1) + "\n")
     return m
 
@@ -1164,12 +1393,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--batch", help='JSON lines, one draw each: {"draw", "out", "injected"?, "root"?}')
     ap.add_argument("--output-bytes", type=int, default=OUTPUT_BYTES, help="the runner's output budget in bytes (0: strict)")
     ap.add_argument("--cut", type=int, default=CUT, help="the length the saver cut replies at")
+    ap.add_argument("--diff", help="the change's own diff (format 2: places the rows at the top of a cut diff's tail)")
     a = ap.parse_args(argv)
     if a.batch:
         jobs = [json.loads(line) for line in Path(a.batch).read_text().splitlines() if line.strip()]
-        ms = [_one(j["draw"], j["out"], j.get("injected"), j.get("root", a.root), a.cut, a.output_bytes) for j in jobs]
+        ms = [
+            _one(j["draw"], j["out"], j.get("injected"), j.get("root", a.root), a.cut, a.output_bytes, j.get("diff", a.diff)) for j in jobs
+        ]
     elif a.draw and a.out:
-        ms = [_one(a.draw, a.out, a.injected, a.root, a.cut, a.output_bytes)]
+        ms = [_one(a.draw, a.out, a.injected, a.root, a.cut, a.output_bytes, a.diff)]
     else:
         ap.error("give a DRAW and --out, or --batch")
     print(json.dumps(summary(ms)))

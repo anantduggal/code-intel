@@ -230,7 +230,6 @@ def test_a_cut_diff_that_begins_the_changes_own_doubts_only_the_files_it_did_not
     assert "cut_diff" in m["path_reasons"]
 
 
-@GAP
 @pytest.mark.parametrize(
     "text",
     [
