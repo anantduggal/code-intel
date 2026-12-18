@@ -67,6 +67,7 @@ MAX_CALLERS, MAX_CALLEES, MAX_TESTS = 8, 8, 5
 MAX_ROUTES = 3  # routes shown as an entry point's callers; more would crowd its code callers out of MAX_CALLERS
 MAX_CONTRACTS, MAX_FIELDS, MAX_SIBLINGS = 3, 6, 4
 CALL_AFTER = 3  # lines shown after a caller's call line: how it uses the result
+_CONSTRUCTOR_INIT = "constructor_init"  # the graph's tier for a constructed class's edge to the __init__ it runs
 _LINE_CHARS = 240
 FIELDS = ("unit", "diff", "body", "callers", "callees", "tests", "linked", "callee_contracts", "fields", "siblings", "contracts")
 GRAPH_FIELDS = ("callers", "callees", "tests", "linked")  # None without a graph
@@ -869,13 +870,24 @@ def _callers(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[d
     head: that is the breakage. One that is gone at the head is not shown."""
     seen: set[tuple[str, int]] = set()
     out: list[tuple[bool, str, int, dict[str, Any]]] = []
-    for e in ix.callers(unit.id):
+    for e, made in _caller_edges(ix, unit.id):
         site = _call_site(ix, e, ids, seen)
         at = _still_calling(ctx, *site) if site is not None and unit.kind == "removed" else site
         if at is not None:
-            out.append(_caller_item(ctx, unit, *at))
+            out.append(_caller_item(ctx, unit, *at, made=made))
     framework = [] if unit.kind == "removed" else _framework_callers(ctx, ix, unit)
     return framework + [i for *_, i in sorted(out, key=lambda t: t[:3])]
+
+
+def _caller_edges(ix: Index, sid: str) -> Iterator[tuple[Any, str | None]]:
+    """Each edge that calls *sid*, with None. The graph's edge from a constructed class to the ``__init__`` it runs has
+    no call line of its own: in its place come the edges that construct the class, each with the class's name."""
+    for e in ix.callers(sid):
+        if (e.metadata or {}).get("resolution_tier") != _CONSTRUCTOR_INIT:
+            yield e, None
+            continue
+        made = qual_of(e.source_id)
+        yield from ((site, made) for site in ix.callers(e.source_id))
 
 
 def _framework_callers(ctx: Context, ix: Index, unit: ReviewUnit) -> list[dict[str, Any]]:
@@ -920,15 +932,18 @@ def _still_calling(ctx: Context, src: Any, line: int) -> tuple[Any, int] | None:
     return head, at if at is not None else line + (head.start_line or 0) - (src.start_line or 0)
 
 
-def _caller_item(ctx: Context, unit: ReviewUnit, src: Any, line: int) -> tuple[bool, str, int, dict[str, Any]]:
+def _caller_item(ctx: Context, unit: ReviewUnit, src: Any, line: int, made: str | None = None) -> tuple[bool, str, int, dict[str, Any]]:
     """A caller at its head call line, with the lines after it that show how the result is used, behind its sort key
-    (whether its file is in the change, its path, its line)."""
+    (whether its file is in the change, its path, its line). *made* names the class a constructor's caller constructs
+    there."""
     b = min(span(src)[1], line + CALL_AFTER)
     in_pr = ctx.changed_file(src.file_path)
     lines = ctx.head.lines(src.file_path)
-    text = f"{src.file_path}:{line} in {qual_of(src.id)}:  {_at(lines, line).strip()}"
+    how = f" (constructs {made})" if made else ""
+    text = f"{src.file_path}:{line} in {qual_of(src.id)}{how}:  {_at(lines, line).strip()}"
     text += "".join(f"\n    {_at(lines, n).rstrip()[:_LINE_CHARS]}" for n in range(line + 1, b + 1))
-    return in_pr, src.file_path, line, _item("caller", src.file_path, line, b, src.id, in_pr, f"calls `{unit.symbol}`", text)
+    why = f"constructs `{made}`, which runs `{unit.symbol}`" if made else f"calls `{unit.symbol}`"
+    return in_pr, src.file_path, line, _item("caller", src.file_path, line, b, src.id, in_pr, why, text)
 
 
 def _callees(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[dict[str, Any]]:

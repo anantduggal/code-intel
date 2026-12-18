@@ -24,11 +24,11 @@ from code_intel.advanced.trace import (
     _CONSTRUCTORS,
     _CONSTRUCTS,
     _DEF_KINDS,
-    _DISPATCH,
     _NESTED,
     _OVERRIDE,
     OVERRIDE_CONFIDENCE,
     EdgeInfo,
+    _call_via,
 )
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.tools.impact import dependent_weight
@@ -423,9 +423,10 @@ class MemoryView:
 
 
 def _via(etype: str, metadata: Any) -> str:
-    """trace's label for a stored edge: a CALLS edge of tier override_dispatch (a call on a base-typed receiver that
-    may run this override) is a dispatch hop. Tested on the metadata as the loader stores it, as trace tests it."""
-    return _DISPATCH if etype == "CALLS" and '"override_dispatch"' in json.dumps(metadata) else etype
+    """trace's label for a stored edge (:func:`code_intel.advanced.trace._call_via`): a CALLS edge of tier
+    override_dispatch is a dispatch hop, one of tier constructor_init a constructor hop. Tested on the metadata as the
+    loader stores it, as trace tests it."""
+    return _call_via(etype, json.dumps(metadata) if metadata else None)
 
 
 def _value(enum_or_str: Any) -> Any:
