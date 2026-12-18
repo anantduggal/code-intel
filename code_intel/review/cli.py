@@ -185,7 +185,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     report = _review(repo_path, range_spec, cache=cache, graphs=not plain and not no_graph_context, log=log)
     report.findings = [f for f in report.findings if f.rule not in rules_off]
     if dump_units:
-        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context), indent=1))
+        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path), indent=1))
         return
     if verify_path:
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
@@ -357,12 +357,12 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     return result
 
 
-def _units_dump(report: Report, *, graph: bool) -> dict[str, Any]:
+def _units_dump(report: Report, *, graph: bool, repo: Path) -> dict[str, Any]:
     """``--dump-units``: every unit (its place, kind, tokens, the spans it shows and what its budget cut) and the
     changes no unit holds."""
     from code_intel.review.unit_pass import build_units
 
-    made, skipped = build_units(report, graph=graph)
+    made, skipped = build_units(report, graph=graph, repo=repo)
     rows = []
     for u in made:
         spans = u.spans() if hasattr(u, "spans") else []
@@ -392,7 +392,7 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
                 name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=False)
             else:
                 name, complete = pick(backend)
-            ran = unit_pass.run(report, complete, model, graph=graph, draws=draws, description=description, log=log)
+            ran = unit_pass.run(report, complete, model, repo=repo, graph=graph, draws=draws, description=description, log=log)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)

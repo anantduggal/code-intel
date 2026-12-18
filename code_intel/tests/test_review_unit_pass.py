@@ -61,7 +61,7 @@ def units(monkeypatch):
     """The builder's stand-in: two units of shop/cart.py; ``graph`` is recorded as the run asked for it."""
     asked: list[bool] = []
 
-    def review_units(_report, *, graph=True, max_tokens=6000):
+    def review_units(_report, *, repo, graph=True, max_tokens=6000):
         asked.append(graph)
         return [StandIn("total", "shop/cart.py", (1, 4), graph=graph), StandIn("count", "shop/cart.py", (7, 8), graph=graph)], [
             {"path": "README.md", "reason": "not Python"}
@@ -95,7 +95,7 @@ def test_each_unit_is_asked_alone_with_its_own_fields_and_a_place_any_draw_raise
             return json.dumps({"verdict": "no bug", "issues": []})
         return json.dumps({"verdict": "bug", "issues": [NONE_TOTAL]})
 
-    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), complete, "m", draws=2)
+    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), complete, "m", repo=shop.path, draws=2)
     assert len(prompts) == 4 and ran.calls == 4  # one call per unit and draw
     assert "+ changed in total" in prompts[0] and "ITS DIRECT CALLERS" in prompts[0] and "count" not in prompts[0].split("\n")[0]
     assert [(c["path"], c["line"], c["unit"]) for c in ran.issues] == [("shop/cart.py", 3, "total")]  # once, over draws
@@ -108,7 +108,11 @@ def test_without_the_graph_a_unit_is_its_diff_and_body_alone(shop, units):
 
     prompts: list[str] = []
     unit_pass.run(
-        review(shop.path, "HEAD~1..HEAD", graphs=False), lambda p, _m: prompts.append(p) or '{"verdict": "no bug"}', "m", graph=False
+        review(shop.path, "HEAD~1..HEAD", graphs=False),
+        lambda p, _m: prompts.append(p) or '{"verdict": "no bug"}',
+        "m",
+        repo=shop.path,
+        graph=False,
     )
     assert units == [False] and all("ITS DIRECT CALLERS" not in p for p in prompts) and "+ changed in total" in prompts[0]
 
@@ -134,7 +138,7 @@ def test_one_verify_call_per_finding_drops_it_only_on_a_yes_that_quotes_shown_co
         return json.dumps({"wrong_at_this_commit": said, "proof": proof})
 
     issue = Issue("minor", "shop/cart.py", 3, NONE_TOTAL["what"])
-    made, _ = unit_pass.build_units(report, graph=True)
+    made, _ = unit_pass.build_units(report, graph=True, repo=shop.path)
     out, records = unit_pass.verify(shop.path, report, [issue], made, check, "checker-x")
     assert len(asked) == 1 and "shop/cart.py:3: total() returns None" in asked[0]
     assert "    3          return None" in asked[0]  # the head's lines around it, numbered

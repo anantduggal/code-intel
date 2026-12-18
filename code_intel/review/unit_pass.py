@@ -93,11 +93,12 @@ def prompts() -> tuple[str, str]:
     return UNIT_PROMPT, VERIFY_PROMPT
 
 
-def build_units(report: Report, *, graph: bool) -> tuple[list[Any], list[Any]]:
-    """The change's units and the changes no unit holds (:func:`code_intel.review.unit_review.review_units`)."""
+def build_units(report: Report, *, graph: bool, repo: Path) -> tuple[list[Any], list[Any]]:
+    """The change's units and the changes no unit holds (:func:`code_intel.review.unit_review.review_units`). *repo*:
+    where the units' blobs are read (without the graph there is no snapshot to read them from)."""
     from code_intel.review import unit_review  # pyright: ignore[reportAttributeAccessIssue]
 
-    made = unit_review.review_units(report, graph=graph)
+    made = unit_review.review_units(report, repo=repo, graph=graph)
     units, skipped = made if isinstance(made, tuple) else (made, getattr(made, "skipped", []))
     return list(units), list(skipped)
 
@@ -150,6 +151,7 @@ def run(
     complete: Callable[[str, str], str],
     model: str,
     *,
+    repo: Path,
     graph: bool = True,
     draws: int = 1,
     description: str = "",
@@ -160,7 +162,7 @@ def run(
     from code_intel.review.llm import _answer_object, _near, parse_issues
 
     started = time.perf_counter()
-    units, skipped = build_units(report, graph=graph)
+    units, skipped = build_units(report, graph=graph, repo=repo)
     if len(units) > max_units:  # the largest changes first; the rest recorded as cut
         order = sorted(units, key=lambda u: -len(str(u.fields().get("diff", "")).splitlines()))
         kept = {id(u) for u in order[:max_units]}
