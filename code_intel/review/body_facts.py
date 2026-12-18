@@ -37,7 +37,11 @@ another module). Statements under ``if __name__ == "__main__":`` never run at im
 
 Model-free and read-only: :func:`body_facts` takes a file's base and head source and pairs functions by qualified
 name. A body the same up to a consistent rename of its locals, a reformat, a comment or a docstring gives no fact;
-an added guard gives none either (only a removed one does). A new file is all new code.
+an added guard gives none either (only a removed one does). A new file is all new code. Inside a function, a test is
+paired with its base twin by kind and by the first statement it guards, and a try by its first statement; when that
+statement changed too, the tests (or tries) left over are paired one kind at a time in line order when both sides have
+as many, so a test changed with its branch is a changed condition and a try with a new first statement is no removed
+guard.
 """
 
 from __future__ import annotations
@@ -358,7 +362,7 @@ class _Pair:
         conditions, changed_tests = self._conditions()
         return [
             *conditions,
-            *self._removed_guards(changed_tests),
+            *self._removed_guards(changed_tests, self._kept_tries()),
             *self._defaults(),
             *self._handlers(),
             *self._returns(),
@@ -385,12 +389,8 @@ class _Pair:
         and the dumps of the base tests so paired."""
         b_only = _unmatched(_tests(self.b), _tests(self.h))
         h_only = _unmatched(_tests(self.h), _tests(self.b))
-        out, changed, paired = [], set(), set()
-        for bt in b_only:
-            ht = next((h for h in h_only if h[0] == bt[0] and h[3] == bt[3] and id(h[2]) not in paired), None)
-            if ht is None:
-                continue
-            paired.add(id(ht[2]))
+        out, changed = [], set()
+        for bt, ht in _paired_tests(b_only, h_only):
             changed.add(bt[1])
             b_node, h_node = self._orig("b", bt[2]), self._orig("h", ht[2])
             if _text(b_node) != _text(h_node) and not _renamed_in_file(b_node, h_node, self.names):
@@ -398,9 +398,11 @@ class _Pair:
                 out.append(self._fact(kind, h_node.lineno, f"{bt[0]} test `{_text(b_node)}` -> `{_text(h_node)}`", b_node.lineno))
         return out, changed
 
-    def _removed_guards(self, changed_tests: set[str]) -> list[BodyFact]:
-        """Base guards the head lacks, the outermost of any removed together (a changed condition is not one)."""
-        gone = [self._orig("b", g[2]) for g in _unmatched(_guards(self.b), _guards(self.h)) if g[1] not in changed_tests]
+    def _removed_guards(self, changed_tests: set[str], kept_tries: set[int]) -> list[BodyFact]:
+        """Base guards the head lacks, the outermost of any removed together (a changed condition is not one, nor a
+        try the head still has with another first statement)."""
+        unmatched = _unmatched(_guards(self.b), _guards(self.h))
+        gone = [self._orig("b", g[2]) for g in unmatched if g[1] not in changed_tests and id(g[2]) not in kept_tries]
         spans = [(_ln(g), _end(g)) for g in gone]
         out = []
         for g, (a, z) in zip(gone, spans, strict=True):
@@ -418,11 +420,16 @@ class _Pair:
                 out.append(self._fact("default_changed", self.h_orig.lineno, what, self.b_orig.lineno))
         return out
 
+    def _tries(self) -> tuple[list[ast.Try], list[ast.Try]]:
+        return [n for n in _own(self.b) if isinstance(n, ast.Try)], [n for n in _own(self.h) if isinstance(n, ast.Try)]
+
+    def _kept_tries(self) -> set[int]:
+        """The base tries the head still has (:func:`_try_pairs`), whatever their first statement now is."""
+        return {id(bt) for bt, _ in _try_pairs(*self._tries()) if bt is not None}
+
     def _handlers(self) -> list[BodyFact]:
-        b_tries = [n for n in _own(self.b) if isinstance(n, ast.Try)]
-        h_tries = [n for n in _own(self.h) if isinstance(n, ast.Try)]
         out = []
-        for bt, bh, hh in _handler_pairs(b_tries, h_tries):
+        for bt, bh, hh in _handler_pairs(*self._tries()):
             ob, oh = (self._orig("b", bh) if bh is not None else None), self._orig("h", hh)
             out += [self._fact(k, line, what, base) for k, line, what, base in _handler_facts(bt, ob, oh, quiet=_quiet)]
         return out
@@ -811,12 +818,64 @@ def _new_statements(base: ast.Module, head: ast.Module) -> ast.Module:
 def _handler_pairs(
     b_tries: list[ast.Try], h_tries: list[ast.Try]
 ) -> Iterator[tuple[ast.Try | None, ast.ExceptHandler | None, ast.ExceptHandler]]:
-    """Each head handler with its base try (paired by the try's first statement) and its base handler, by position."""
-    b_by = {_dump(t.body[0]) if t.body else "": t for t in b_tries}
-    for ht in h_tries:
-        bt = b_by.get(_dump(ht.body[0]) if ht.body else "")
+    """Each head handler with its base try (:func:`_try_pairs`) and its base handler, by position."""
+    for bt, ht in _try_pairs(b_tries, h_tries):
         for i, hh in enumerate(ht.handlers):
             yield bt, (bt.handlers[i] if bt is not None and i < len(bt.handlers) else None), hh
+
+
+def _try_pairs(b_tries: list[ast.Try], h_tries: list[ast.Try]) -> list[tuple[ast.Try | None, ast.Try]]:
+    """Each head try with its base try: the one with the same first statement, else one left over in line order
+    (:func:`_in_order`), so a try whose first statement changed keeps its handlers' history."""
+    found = _same_first_statement(b_tries, h_tries)
+    taken = {id(b) for b in found.values() if b is not None}
+    rest_b, rest_h = [b for b in b_tries if id(b) not in taken], [h for h in h_tries if found[id(h)] is None]
+    found.update({id(h): b for b, h in _in_order(rest_b, rest_h, kind=lambda _: "try", line=_ln)})
+    return [(found[id(h)], h) for h in h_tries]
+
+
+def _same_first_statement(b_tries: list[ast.Try], h_tries: list[ast.Try]) -> dict[int, ast.Try | None]:
+    """Each head try (by id) with the base try that starts with the same statement, or None."""
+    b_by = {_first_statement(t): t for t in b_tries}
+    return {id(h): b_by.get(_first_statement(h)) for h in h_tries}
+
+
+def _first_statement(t: ast.Try) -> str:
+    return _dump(t.body[0]) if t.body else ""
+
+
+_T = TypeVar("_T")
+
+
+def _in_order(xs: list[_T], ys: list[_T], *, kind: Callable[[_T], str], line: Callable[[_T], int]) -> list[tuple[_T, _T]]:
+    """Leftovers of both sides matched one kind at a time in line order, where both have as many of that kind: the
+    only pairing of what changed beyond recognition that is not a guess."""
+
+    def by_kind(items: list[_T]) -> dict[str, list[_T]]:
+        out: dict[str, list[_T]] = defaultdict(list)
+        for item in sorted(items, key=line):
+            out[kind(item)].append(item)
+        return out
+
+    bx, by = by_kind(xs), by_kind(ys)
+    return [pair for k, xk in bx.items() if len(xk) == len(by.get(k, [])) for pair in zip(xk, by[k], strict=True)]
+
+
+def _paired_tests(b_only: list[_Test], h_only: list[_Test]) -> list[tuple[_Test, _Test]]:
+    """Each base test with the head test that replaced it: the same kind guarding the same first statement, else one
+    of that kind left over in line order (:func:`_in_order`): a test changed together with what it guards."""
+    pairs: list[tuple[_Test, _Test]] = []
+    taken: set[int] = set()
+    rest: list[_Test] = []
+    for bt in b_only:
+        ht = next((h for h in h_only if h[0] == bt[0] and h[3] == bt[3] and id(h[2]) not in taken), None)
+        if ht is None:
+            rest.append(bt)
+            continue
+        taken.add(id(ht[2]))
+        pairs.append((bt, ht))
+    left = [h for h in h_only if id(h[2]) not in taken]
+    return pairs + _in_order(rest, left, kind=lambda t: t[0], line=lambda t: _ln(t[2]))
 
 
 def _handler_facts(
