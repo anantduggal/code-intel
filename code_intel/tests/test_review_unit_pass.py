@@ -328,3 +328,29 @@ def test_the_verify_call_of_a_finding_on_a_removed_line_reads_the_base_numbered_
     assert "[base: " in asked[0] and "   b2      items = [i for i in items if i]" in asked[0]  # the base's line 2
     assert records[0]["unit"] == "shop/cart.py:total:Function"  # placed through the unit's base-diff span
     assert records[0]["outcome"] == "dropped"  # "return sum(items)" is shown (base line 3 and the head body)
+
+
+@pytest.mark.parametrize(
+    "proof, quoted",
+    [
+        ("return None", True),  # a whole shown line
+        ("if not items:", True),  # a whole line of the diff, its numbering left out
+        ("return  sum(items)", True),  # whitespace aside, eight characters and more of a line
+        ("pass", True),  # short, but a whole shown line
+        ("return", False),  # a fragment of a line quotes nothing
+        ("3", False),  # nor a line number
+        (")", False),
+        ("return None\nreturn sum(items)", False),  # one line, not two
+        ("total(items) + 1", True),  # code-intel's evidence line is quotable too
+    ],
+)
+def test_a_proof_quotes_shown_code_only_as_a_whole_line_or_eight_characters_of_one(proof, quoted):
+    shown = "\n".join(
+        [
+            "    2      if not items:\n    3          return None\n    4      pass",  # the window
+            "shop/api.py:5 in checkout:  return total(items) + 1",  # the evidence
+            "    1 | def total(items):\n    4 |     return sum(items)",  # the body
+            "     2 +      if not items:",  # the diff
+        ]
+    )
+    assert unit_pass._quoted(proof, shown) is quoted
