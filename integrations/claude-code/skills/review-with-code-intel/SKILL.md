@@ -1,6 +1,7 @@
 ---
 name: review-with-code-intel
 description: Review a code change (a PR, a branch, a diff) by querying the code-intel graph in a loop. First the change, its flags and the code a level or two around it, then deep hypotheses about how the change can break, each decided by more queries, then judgement. Use it for every review where code-intel's tools are available.
+allowed-tools: Bash(code-intel review-context *)
 ---
 
 # Review a change with code-intel
@@ -10,11 +11,22 @@ outside the diff from memory or a guess. Use the tools you are given and skip on
 review context: step 1 says where to get it. (The MCP server serves the other tools named here with
 `CODE_INTEL_TOOLS=core,advanced,coupling,detect_changes,diff_impact`.)
 
-1. **code-intel's review context, first.** Start from code-intel's answer for the change: the changed symbols, and
-   every flag it raises with its proof and code. If your prompt already holds it (it opens with `## CODE-INTEL FLAGS`
-   or `## FLAGGED PLACES`), read it there. Otherwise call `review_context`; where that tool is absent, run
-   `code-intel review-context BASE..HEAD --format markdown` in the shell. Do not judge before you have read it. Then
-   read the diff hunks, and the old version of anything rewritten or moved.
+## code-intel's review context for this change
+
+code-intel ran this when the skill loaded, for the range in `CODE_INTEL_REVIEW_RANGE` (the uncommitted changes when
+that is unset). It opens with `## CODE-INTEL FLAGS:`.
+
+!`code-intel review-context --format markdown`
+
+Begin your answer with one log line: `code-intel context: ` followed by the first line of the context above. If the
+context is not there (an error or a policy note in its place), begin with `code-intel context: MISSING`: the review
+is then invalid, so say so and stop. If it covers no change, or not this one, run `code-intel review-context
+BASE...HEAD --format markdown` for this change's range first (or call `review_context`), and log its first line instead.
+
+1. **code-intel's review context, first.** Read the context above before judging anything: the changed symbols, and
+   every flag code-intel raises with its proof and code. If your prompt also holds a review context (it opens with
+   `## CODE-INTEL FLAGS` or `## FLAGGED PLACES`), read that too. Then read the diff hunks, and the old version of
+   anything rewritten or moved.
 2. **Outside the diff, one or two levels.**
    - `callers` of each changed symbol, and `impact` with `max_depth=2` for a public symbol or a hub. Its callers
      follow every reference: calls, imports, subclasses, type uses;

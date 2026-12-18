@@ -747,8 +747,8 @@ def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) 
     sys.exit(2)
 
 
-@click.command("review-context", epilog=_RANGE_HELP)
-@click.argument("range_spec", metavar="[RANGE]", required=False)
+@click.command("review-context", epilog=_RANGE_HELP + " With none given, RANGE is read from CODE_INTEL_REVIEW_RANGE.")
+@click.argument("range_spec", metavar="[RANGE]", required=False, envvar="CODE_INTEL_REVIEW_RANGE")
 @click.option("--repo", default=".", show_default=True, help="Repository root")
 @click.option("--tokens", type=int, default=12_000, show_default=True, help="Token budget for the flags and their code")
 @click.option("--flag", "flag_id", default=None, help="One flag's context alone (its id), a page at a time")
@@ -763,7 +763,8 @@ def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_
                            every: bool, cache: bool) -> None:
     """Every flag code-intel raises about a change, each with its proof and the code behind it (in the change and
     outside it), ranked within a token budget, in one call and with no model: what a model reviewing the change reads
-    first. A flag's 'more' names the calls that show what did not fit."""
+    first. A flag's 'more' names the calls that show what did not fit. The review skill runs it with no RANGE when it
+    loads, so a harness or a user sets the change's range in CODE_INTEL_REVIEW_RANGE."""
     from code_intel.review.review_context import build, markdown
 
     if every and flag_id is not None:
