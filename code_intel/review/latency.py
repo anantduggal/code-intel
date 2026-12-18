@@ -20,9 +20,10 @@ def together(first: Callable[[], _First], second: Callable[[], _Second]) -> tupl
 
 def in_order(calls: Sequence[Callable[[], _Result]], workers: int) -> list[_Result]:
     """Run *calls* on up to *workers* threads and return their results in the calls' order. A call that raises stops
-    the rest: no call starts after it, the running ones finish, and the error of the first call that failed, in the
-    calls' order, is raised, as a loop over them would raise it. The pool starts calls in order, so a call before a
-    failed one has always started. One worker runs them one after another on this thread."""
+    the rest: once the failure is seen, the calls not yet started are cancelled (a worker may have taken one more in
+    between), the running ones finish, and the error of the first call that failed, in the calls' order, is raised, as
+    a loop over them would raise it. The pool starts calls in order, so a call before a failed one has always started.
+    One worker runs them one after another on this thread."""
     if workers <= 1 or len(calls) <= 1:
         return [call() for call in calls]
     with ThreadPoolExecutor(max_workers=min(workers, len(calls))) as pool:
