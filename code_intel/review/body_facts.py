@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import copy
 import difflib
+import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -71,6 +72,8 @@ _MUTATORS = frozenset(
     {"append", "extend", "insert", "update", "pop", "popitem", "remove", "clear", "setdefault", "add", "discard", "sort", "reverse"}
 )
 _BROAD = frozenset({"Exception", "BaseException"})
+_CONSTRUCTORS = frozenset({"__init__", "__new__", "__post_init__"})  # they own self: setting its attributes is their job
+_RENAME_CUTOFF = 0.6  # on names lower-cased with underscores dropped; pairs are 1:1, the old name must still be used
 _QUIET_CALLS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "log", "print", "critical"})
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 Fn = ast.FunctionDef | ast.AsyncFunctionDef
@@ -153,9 +156,11 @@ def _text(node: ast.AST | None, limit: int = 80) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
-def _canonical(fn: Fn) -> tuple[Fn, dict[int, ast.AST]]:
-    """A copy of *fn* with its docstring dropped and its parameters and locals renamed ``v0, v1, ...`` in order of first
-    use, and a map from each copy node's id to the original node (for quoting and lines)."""
+def _canonical(fn: Fn, *, rename: bool = False) -> tuple[Fn, dict[int, ast.AST]]:
+    """A copy of *fn* with its docstring dropped and comparisons in one direction (``b > a`` is ``a < b``, ``range(n)``
+    is ``range(0, n, 1)``), and a map from each copy node's id to the original node (for quoting and lines). *rename*:
+    also parameters and locals renamed ``v0, v1, ...`` in order of first use, which only says whether two bodies are the
+    same up to a consistent rename: comparing parts that way would let one new local renumber every later name."""
     clone = copy.deepcopy(fn)
     back = {id(c): o for c, o in zip(ast.walk(clone), ast.walk(fn), strict=True)}
     body = clone.body
@@ -165,7 +170,7 @@ def _canonical(fn: Fn) -> tuple[Fn, dict[int, ast.AST]]:
     local = {a.arg for a in ast.walk(clone.args) if isinstance(a, ast.arg)}
     local |= {n.id for n in _own(clone) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     names: dict[str, str] = {}
-    for n in ast.walk(clone):
+    for n in ast.walk(clone) if rename else ():
         if isinstance(n, ast.arg) and n.arg in local:
             n.arg = names.setdefault(n.arg, f"v{len(names)}")
         elif isinstance(n, ast.Name) and n.id in local:
@@ -203,7 +208,8 @@ class _Pair:
         self.head_lines = head_src.splitlines()
 
     def same(self) -> bool:
-        return _dump(self.b) == _dump(self.h)
+        """The same body up to a consistent rename of locals, docstrings and comparison direction aside."""
+        return _dump(_canonical(self.b_orig, rename=True)[0]) == _dump(_canonical(self.h_orig, rename=True)[0])
 
     def facts(self) -> list[BodyFact]:
         return [
@@ -246,12 +252,16 @@ class _Pair:
                 continue
             paired.add(id(match[2]))
             b_node, h_node = self._orig("b", bt[2]), self._orig("h", match[2])
+            if _text(b_node) == _text(h_node):
+                continue
             kind = "loop_bounds_changed" if bt[0] == "while" else "condition_changed"
             out.append(self._fact(kind, h_node.lineno, f"{bt[0]} test `{_text(b_node)}` -> `{_text(h_node)}`", b_node.lineno))
         changed_tests = {bt[1] for bt in b_only if any(id(ht[2]) in paired for ht in h_only if ht[0] == bt[0] and ht[3] == bt[3])}
-        for g in _unmatched(b_guards, h_guards):
-            if g[1] in changed_tests:
-                continue  # reported as a changed condition
+        gone = [g for g in _unmatched(b_guards, h_guards) if g[1] not in changed_tests]  # else: a changed condition
+        spans = [(_ln(self._orig("b", g[2])), getattr(self._orig("b", g[2]), "end_lineno", 0) or 0) for g in gone]
+        for g, (a, z) in zip(gone, spans, strict=True):
+            if any(a2 <= a and z <= z2 and (a2, z2) != (a, z) for a2, z2 in spans):
+                continue  # inside another guard the change removed: that one says it
             node = self._orig("b", g[2])
             out.append(self._fact("guard_removed", self._head_line(_ln(node)), f"base guard `{_text(node, 100)}` is gone", _ln(node)))
         return out
@@ -345,7 +355,10 @@ class _Pair:
                 (
                     n
                     for n in _own(self.h_orig)
-                    if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load) and _ln(n) > _ln(nested)
+                    if isinstance(n, ast.Name)
+                    and n.id == name
+                    and isinstance(n.ctx, ast.Load)
+                    and _ln(n) > (holder.end_lineno or _ln(holder))
                 ),
                 None,
             )
@@ -377,7 +390,7 @@ class _Pair:
         b = {k for k, _ in _mutates(self.b_orig, params, globs)}
         out, seen = [], set()
         for key, node in _mutates(self.h_orig, params, globs):
-            if key in b or key in seen:
+            if key in b or key in seen or (key.startswith("self.") and self.h_orig.name in _CONSTRUCTORS):
                 continue
             seen.add(key)
             out.append(self._fact("state_mutated", _ln(node), f"now mutates `{key}`: `{_text(node)}` (the base did not)"))
@@ -390,10 +403,12 @@ class _Pair:
         file_rest = "\n".join(
             line for i, line in enumerate(self.head_lines, 1) if not (self.h_orig.lineno <= i <= (self.h_orig.end_lineno or 0))
         )
+        taken: set[str] = set()
         for old in sorted(gone):
-            close = difflib.get_close_matches(old[1], [n[1] for n in new if n[0] == old[0]], n=1, cutoff=0.6)
-            if not close or old[1] not in file_rest:
+            close = _closest(old[1], [n[1] for n in new if n[0] == old[0] and n[1] not in taken])
+            if not close or not _still_used(old, file_rest):
                 continue
+            taken.add(close[0])
             node = h[(old[0], close[0])]
             out.append(
                 self._fact(
@@ -444,6 +459,8 @@ def _module(path: str, base: ast.Module, head: ast.Module, head_src: str) -> lis
             if lost:
                 out.append(fact("export_changed", h_node.lineno, f"`__all__` no longer lists {', '.join(sorted(lost))}", b_node.lineno))
             continue
+        if (name.startswith("__") and name.endswith("__")) or _docs_conf(path):
+            continue  # `__version__` bumps every release; Sphinx settings are not code a caller reads
         renamed = _key_renames(b_node.value, h_node.value, head_src, h_node)
         out += [
             fact(
@@ -657,7 +674,7 @@ def _key(target: ast.expr, params: set[str], globs: set[str]) -> str | None:
 def _mutates(fn: ast.AST, params: set[str], globs: set[str]) -> Iterator[tuple[str, ast.AST]]:
     for n in _own(fn):
         targets: list[ast.expr] = []
-        if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+        if isinstance(n, (ast.Assign, ast.AugAssign)) or (isinstance(n, ast.AnnAssign) and n.value is not None):
             targets = n.targets if isinstance(n, ast.Assign) else [n.target]
             targets = [t for t in targets if isinstance(t, (ast.Attribute, ast.Subscript))]
         elif isinstance(n, ast.Delete):
@@ -683,6 +700,14 @@ def _names_used(fn: ast.AST) -> dict[tuple[str, str], ast.expr]:
         elif isinstance(n, ast.Attribute):
             out.setdefault(("attribute", n.attr), n)
     return out
+
+
+def _still_used(old: tuple[str, str], text: str) -> bool:
+    """The old key (quoted) or attribute (a whole word after a dot) still appears in *text*."""
+    kind, name = old
+    if kind == "key":
+        return f"'{name}'" in text or f'"{name}"' in text
+    return re.search(rf"\.{re.escape(name)}\b", text) is not None
 
 
 def _shares_a_name(a: ast.expr, b: ast.expr) -> bool:
@@ -853,7 +878,20 @@ def _key_renames(b: ast.expr, h: ast.expr, head_src: str, h_node: ast.stmt) -> l
     )
     out = []
     for old in sorted(gone):
-        close = difflib.get_close_matches(old, sorted(new), n=1, cutoff=0.6)
-        if close and (f"'{old}'" in rest or f'"{old}"' in rest):
+        close = _closest(old, sorted(new - {n for _, n in out}))
+        if close and _still_used(("key", old), rest):
             out.append((old, close[0]))
     return out
+
+
+def _closest(name: str, candidates: list[str]) -> list[str]:
+    """The candidate most like *name* (``user_id`` ~ ``userId``), as a one-item list, or []."""
+    norm = lambda x: x.lower().replace("_", "")  # noqa: E731
+    by_norm = {norm(c): c for c in candidates}
+    hit = difflib.get_close_matches(norm(name), list(by_norm), n=1, cutoff=_RENAME_CUTOFF)
+    return [by_norm[hit[0]]] if hit else []
+
+
+def _docs_conf(path: str) -> bool:
+    parts = path.split("/")
+    return parts[-1] == "conf.py" and any(p.startswith("doc") for p in parts[:-1])

@@ -198,7 +198,8 @@ def review_snapshots(
     report.facts = changed_symbol_facts(ctx, report.changed, report.findings)
     inside, inside_findings = in_symbol(ctx)  # facts about the changed code itself (body_facts)
     report.facts += inside
-    report.findings = _merge([*report.findings, *inside_findings])
+    if checks is DEFAULT_CHECKS:  # flags with the default checks; a caller that names its checks gets just those
+        report.findings = _merge([*report.findings, *inside_findings])
     timings["checks_s"] = round(time.perf_counter() - t, 3)
     report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
     report.stats["not_in_graph"] = parsed.files
