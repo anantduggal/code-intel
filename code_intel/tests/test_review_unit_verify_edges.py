@@ -333,7 +333,7 @@ def test_when_every_unit_fails_the_unit_review_alone_stops_with_the_reason(git_r
     repo = _shop(git_repo("shop"))
     res = _units_review(repo, _units_answer(lambda _p: "the model went away"), monkeypatch, "--units-only")
     assert res.exit_code == 2 and res.stdout.strip() == ""
-    assert "the unit review failed (RuntimeError: every unit failed; the first: the call for the unit" in res.stderr
+    assert "the unit review failed (UnitsFailed: every unit failed; the first: the call for the unit" in res.stderr
 
 
 def test_when_every_unit_fails_the_whole_change_review_stands_alone(git_repo, monkeypatch):
@@ -345,6 +345,8 @@ def test_when_every_unit_fails_the_whole_change_review_stands_alone(git_repo, mo
     data = json.loads(res.stdout)
     assert ("shop/m.py", 1) in [(i["path"], i["line"]) for i in data["issues"]]
     assert "every unit failed" in data["stats"]["unit_review"]["error"] and data["stats"]["units_added"]["claims"] == 0
+    unit_stats = data["stats"]["unit_review"]  # the calls the failed units made still count, and say which failed
+    assert unit_stats["call_errors"] > 0 and unit_stats["units_failed"] == unit_stats["units"] >= 1
     assert any(n.startswith("UNIT REVIEW FAILED: no unit's claims are added") for n in data["notes"])
     assert not data["model"].endswith("+ units")
 

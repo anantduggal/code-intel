@@ -459,6 +459,7 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
     from code_intel.review import unit_pass
     from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
 
+    name = ""
     try:
         with tempfile.TemporaryDirectory(prefix="code-intel-review-head-") as head:
             if backend == "claude-agent":
@@ -473,7 +474,9 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
         why = f"{type(exc).__name__}: {exc}"
         if not alone:
             report.notes.append(f"UNIT REVIEW FAILED: no unit's claims are added ({why[:300]}); the whole-change review stands alone")
-            return unit_pass.UnitRun(error=why[:300])
+            failed = exc.run if isinstance(exc, unit_pass.UnitsFailed) else unit_pass.UnitRun()  # its calls still count
+            failed.error, failed.backend = why[:300], name
+            return failed
         click.echo(f"Error: {exc}" if isinstance(exc, NoBackend) else f"Error: the unit review failed ({why})", err=True)
         sys.exit(2)
     ran.backend = name
