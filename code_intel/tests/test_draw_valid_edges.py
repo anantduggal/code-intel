@@ -163,3 +163,14 @@ def test_a_cli_error_after_another_segments_output_is_a_failed_call():
         command("bash -lc 'echo == callers; code-intel callers x 2>&1 | head'", output="== callers\nError: no graph for this repository\n")
     )
     assert (d.cli, d.failed) == (0, 1)
+
+
+# -- third pass ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(strict=True, reason="a CLI run that printed nothing, its error sent to /dev/null and its exit hidden, counts")
+def test_a_cli_run_whose_output_is_empty_is_not_an_answer():
+    """``2>/dev/null`` drops the CLI's ``Error:`` and ``| head`` exits 0: the event records an empty output, so the
+    model got nothing. (A run whose stdout went to a file is left to the owner: a later ``cat`` of it is the answer.)"""
+    d = counted(command("bash -lc 'code-intel callers shop.cart.total 2>/dev/null | head -20'", output=""))
+    assert (d.cli, d.failed) == (0, 1)
