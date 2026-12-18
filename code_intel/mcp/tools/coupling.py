@@ -15,6 +15,9 @@ from code_intel.mcp.formatting import format_symbol_table
 from code_intel.mcp.hints import coupling_hints
 from code_intel.mcp.scope import ScopeType, build_scope_clause
 
+#: The columns of the coupling table.
+_HEADERS = ["File", "Score", "Co-changes", "Recent Commits"]
+
 
 def _query_coupling(
     adapter: KuzuAdapter, file_path: str, scope: ScopeType = None
@@ -84,53 +87,35 @@ def format_coupling(
     Returns:
         Structured markdown with coupling table and next-step hints.
     """
-    parts: list[str] = []
-
-    if staleness_header:
-        parts.append(staleness_header)
-
+    parts = [staleness_header] if staleness_header else []
     parts.append(f"# Change Coupling: {file_path}\n")
-
-    # Check if file exists in graph
-    file_rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.file_path = $fp RETURN count(n)",
-        {"fp": file_path},
-    )
-    file_count = int(file_rows[0][0]) if file_rows else 0
-    if file_count == 0:
-        parts.append(f"File `{file_path}` not found in the graph.\n")
-        if include_hints:
-            parts.append(coupling_hints(0, None))
-        return "\n".join(parts)
-
+    if not _file_in_graph(adapter, file_path):
+        return _without_pairs(parts, f"File `{file_path}` not found in the graph.\n", include_hints)
     pairs = _query_coupling(adapter, file_path, scope=scope)
-
     if not pairs:
-        parts.append("No coupling data found for this file.\n")
-        if include_hints:
-            parts.append(coupling_hints(0, None))
-        return "\n".join(parts)
-
-    # Build markdown table
-    headers = ["File", "Score", "Co-changes", "Recent Commits"]
-    table_rows: list[list[Any]] = []
-    for p in pairs:
-        commits_str = ", ".join(p["sample_commits"][:3]) if p["sample_commits"] else "-"
-        table_rows.append(
-            [
-                p["other_file"],
-                f"{p['score']:.3f}",
-                str(p["co_change_count"]),
-                commits_str,
-            ]
-        )
-
-    parts.append(format_symbol_table(table_rows, headers))
+        return _without_pairs(parts, "No coupling data found for this file.\n", include_hints)
+    parts.append(format_symbol_table([_table_row(p) for p in pairs], _HEADERS))
     parts.append("")
-
-    # Next-step hints
     if include_hints:
-        top_score = pairs[0]["score"] if pairs else None
-        parts.append(coupling_hints(len(pairs), top_score))
-
+        parts.append(coupling_hints(len(pairs), pairs[0]["score"]))
     return "\n".join(parts)
+
+
+def _file_in_graph(adapter: KuzuAdapter, file_path: str) -> bool:
+    """Whether any node of the graph lies in ``file_path``."""
+    rows = adapter.query("MATCH (n:CodeNode) WHERE n.file_path = $fp RETURN count(n)", {"fp": file_path})
+    return (int(rows[0][0]) if rows else 0) != 0
+
+
+def _without_pairs(parts: list[str], message: str, include_hints: bool) -> str:
+    """The reply when there is no table: ``parts``, then ``message``, then the no-coupling hints if asked for."""
+    parts.append(message)
+    if include_hints:
+        parts.append(coupling_hints(0, None))
+    return "\n".join(parts)
+
+
+def _table_row(pair: dict[str, Any]) -> list[str]:
+    """One coupled file as a row: its path, score, co-change count and up to three recent commits."""
+    commits = ", ".join(pair["sample_commits"][:3]) if pair["sample_commits"] else "-"
+    return [pair["other_file"], f"{pair['score']:.3f}", str(pair["co_change_count"]), commits]
