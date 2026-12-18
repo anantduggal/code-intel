@@ -129,3 +129,15 @@ def test_coverage_rows_from_the_stand_in_builder_are_refused():
     with pytest.raises(ValueError, match="stand-in"):
         uw.coverage_rows([{"gold_id": "g", "unit": "stand-in:3", "builder": "stand-in"}])
     assert uw.coverage_rows([{"id": "g", "unit": "u1"}]) == {"g": {"id": "g", "unit": "u1"}}
+
+
+def test_coverage_built_with_the_other_graph_setting_is_refused():
+    """Unit ids match either way, but a gold in a caller is shown only with the graph: mixing the two would read it
+    as not-in-unit."""
+    draw = answer(verdict="no bug")
+    draw["stats"]["unit_review"]["graph"] = True
+    off = {"g": {"gold_id": "g", "unit": "u1", "builder": "review-units graph=False"}}
+    with pytest.raises(ValueError, match="graph"):
+        uw.walk(draw, off, [GOLD])
+    on = {"g": {"gold_id": "g", "unit": "u1", "builder": "review-units graph=True"}}
+    assert uw.walk(draw, on, [GOLD])[0]["where"] == "unit-no-bug"
