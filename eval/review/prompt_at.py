@@ -129,6 +129,10 @@ class UnitView:
     context: list[dict[str, Any]] = field(default_factory=list)  # kind, path, line, end_line, side, code
     own: list[dict[str, Any]] = field(default_factory=list)  # its numbered facts: n, kind, path, line
     parts: list[str] | None = None
+    kind: str = ""  # function / method / class / module / removed
+    more: dict[str, int] = field(default_factory=dict)  # context field -> items left out (the unit's budget or cap)
+    cut: list[str] = field(default_factory=list)  # what the unit's prompt says it did not show, e.g. a capped body
+    graph: bool = False  # code-intel's context items were attached to it
 
 
 def _hits(gold: Gold, path: Any, lo: int, hi: int, n: int) -> bool:
@@ -378,6 +382,8 @@ class _Seen:
     own: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     parts: dict[str, list[str]] = field(default_factory=dict)
     facts: dict[str, dict[str, Any]] | None = None
+    calls: list[str] = field(default_factory=list)  # every prompt the stand-in model was sent, in order
+    numbered: bool = False  # the pin numbers each unit's own facts (unit_pass._own_items)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -394,7 +400,8 @@ def _hooks(seen: _Seen, mods: dict[str, Any]) -> list[tuple[Any, str, Any]]:
     numbered facts, the change's numbered facts, and each unit's calls (its parts on a pin that splits, else its one
     prompt). A seam a pin lacks is left alone."""
     done: list[tuple[Any, str, Any]] = []
-    _swap(done, mods["backend"], "pick", lambda _old: lambda _name: ("stand-in", lambda _prompt, _model: NO_BUG))
+    seen.numbered = mods["unit_pass"] is not None and hasattr(mods["unit_pass"], "_own_items")
+    _swap(done, mods["backend"], "pick", lambda _old: lambda _name: ("stand-in", _stand_in(seen)))
     _swap(done, mods["unit_review"], "review_units", lambda old: _record_units(seen, old))
     _swap(done, mods["unit_pass"], "render_unit", lambda old: _record_rendered(seen, old))
     _swap(done, mods["unit_pass"], "_own_items", lambda old: _record_own(seen, old))
@@ -404,6 +411,17 @@ def _hooks(seen: _Seen, mods: dict[str, Any]) -> list[tuple[Any, str, Any]]:
     else:
         _swap(done, mods["unit_pass"], "_ask_unit", lambda old: _record_parts(seen, old, many=False))
     return done
+
+
+def _stand_in(seen: _Seen) -> Callable[[str, str], str]:
+    """The model: it answers "no bug" to every prompt, and keeps each prompt it is sent, in order."""
+
+    def complete(prompt: str, _model: str) -> str:
+        with seen.lock:
+            seen.calls.append(prompt)
+        return NO_BUG
+
+    return complete
 
 
 def _record_units(seen: _Seen, old: Callable[..., Any]) -> Callable[..., Any]:
@@ -470,6 +488,10 @@ def _view(unit: Any, seen: _Seen) -> UnitView:
         context,
         seen.own.get(uid, []),
         seen.parts.get(uid),
+        str(getattr(unit, "kind", "")),
+        {str(k): int(v) for k, v in (getattr(unit, "more", None) or {}).items()},
+        [str(c) for c in getattr(unit, "cut", None) or []],
+        bool(getattr(unit, "graph", False)),
     )  # pyright: ignore[reportArgumentType]
 
 
@@ -483,11 +505,22 @@ def _modules() -> dict[str, Any]:
     return out
 
 
-def capture(
-    repo: str, rng: str, *, description: str = "", extra: Sequence[str] = ()
-) -> tuple[list[UnitView], dict[str, dict[str, Any]] | None, str]:
-    """Review *rng* in *repo* in-process with the stand-in model, and return what each unit was shown and sent, the
-    change's numbered facts (None when none were numbered), and the error type when the review failed ("")."""
+@dataclass
+class Capture:
+    """One change's rebuilt review: every unit, the change's numbered facts (None when none were numbered), every
+    prompt the model was sent in order, the rebuilt review's own recorded prompt sha256, whether the pin numbers each
+    unit's facts, and the error type when the review failed ("")."""
+
+    units: list[UnitView]
+    facts: dict[str, dict[str, Any]] | None
+    error: str
+    calls: list[str] = field(default_factory=list)
+    rebuilt_sha256: str | None = None
+    numbered: bool = False
+
+
+def capture_change(repo: str, rng: str, *, description: str = "", extra: Sequence[str] = ()) -> Capture:
+    """Review *rng* in *repo* in-process with the stand-in model (see :class:`Capture`)."""
     from click.testing import CliRunner
 
     from code_intel.cli import cli
@@ -500,11 +533,100 @@ def capture(
             args += ["--format", "json", "--out", str(Path(tmp) / "review.json")]
             args += ["--description", description] if description else []
             res = CliRunner().invoke(cli, args, catch_exceptions=True)
+            rebuilt = recorded_sha256(Path(tmp) / "review.json")
     finally:
         for module, name, old in reversed(done):
             setattr(module, name, old)
     error = "" if res.exit_code == 0 else (type(res.exception).__name__ if res.exception else f"exit {res.exit_code}")
-    return [_view(u, seen) for u in seen.units.values()], seen.facts, error
+    units = [_view(u, seen) for u in seen.units.values()]
+    return Capture(units, seen.facts, error, list(seen.calls), rebuilt, seen.numbered)
+
+
+def capture(
+    repo: str, rng: str, *, description: str = "", extra: Sequence[str] = ()
+) -> tuple[list[UnitView], dict[str, dict[str, Any]] | None, str]:
+    """:func:`capture_change`'s units, numbered facts and error."""
+    got = capture_change(repo, rng, description=description, extra=extra)
+    return got.units, got.facts, got.error
+
+
+def recorded_sha256(review_json: Path) -> str | None:
+    """The whole-change prompt's sha256 a review JSON records (``stats.model_prompt.sha256``); None when it has none."""
+    try:
+        stats = json.loads(review_json.read_text()).get("stats") or {}
+    except (OSError, ValueError):
+        return None
+    sent = stats.get("model_prompt")
+    return str(sent["sha256"]) if isinstance(sent, dict) and sent.get("sha256") else None
+
+
+def caller_cut(unit: UnitView) -> str:
+    """Why the unit's prompt showed, or did not show, its callers' code: ``shown``, ``shown_some_cut`` (some shown,
+    more left out), ``budget_or_cap`` (code-intel found callers and the unit's budget or cap left all out),
+    ``none_found``, or ``no_graph`` (no context was attached at all)."""
+    if not unit.graph:
+        return "no_graph"
+    shown = any(str(i.get("kind")) == "caller" for i in unit.context)
+    left = unit.more.get("callers", 0)
+    if shown:
+        return "shown_some_cut" if left else "shown"
+    return "budget_or_cap" if left else "none_found"
+
+
+def unit_record(unit: UnitView, numbered: bool) -> dict[str, Any]:
+    """PRIVATE: one unit as its prompt carried it. The shown runs and items verbatim (items with their code), the
+    sha256 of each call's prompt in order, what it left out, and its own numbered items (None on a pin with none)."""
+    return {
+        "id": unit.id,
+        "path": unit.path,
+        "start": unit.start,
+        "end": unit.end,
+        "kind": unit.kind,
+        "sent": bool(unit.parts),
+        "parts": [_sha(p) for p in unit.parts or []],
+        "shown": [list(s) for s in unit.shown],
+        "items": [dict(i) for i in unit.context],
+        "more": dict(unit.more),
+        "cut": list(unit.cut),
+        "asked": [str(i.get("n")) for i in unit.own] if numbered else None,
+        "caller_cut": caller_cut(unit),
+    }
+
+
+def whole_record(got: Capture, recorded: str | None) -> dict[str, Any]:
+    """The whole-change call(s): every prompt the model was sent that is no unit's, once each in order, by sha256.
+    ``match``: the arm's recorded sha256 equals the rebuilt review's own (None when either has none), so the rebuilt
+    whole-change prompt is the one the arm sent."""
+    units = {p for u in got.units for p in u.parts or []}
+    whole = [p for p in dict.fromkeys(got.calls) if p not in units]
+    match = None if recorded is None or got.rebuilt_sha256 is None else recorded == got.rebuilt_sha256
+    return {
+        "parts": [_sha(p) for p in whole],
+        "recorded_sha256": recorded,
+        "rebuilt_sha256": got.rebuilt_sha256,
+        "match": match,
+    }
+
+
+def whole_prompts(got: Capture) -> list[str]:
+    units = {p for u in got.units for p in u.parts or []}
+    return [p for p in dict.fromkeys(got.calls) if p not in units]
+
+
+def change_record(rows: Sequence[dict[str, Any]], got: Capture, rng: str, base: Path) -> dict[str, Any]:
+    """PRIVATE: one reviewed change for ``--units-out``: every unit (:func:`unit_record`) and the whole-change call
+    (:func:`whole_record`, against the arm's review JSON when a runs row names one as ``review``)."""
+    review = next((r["review"] for r in rows if r.get("review")), None)
+    recorded = recorded_sha256(base / review) if review else None
+    first = rows[0] if rows else {}
+    return {
+        "range": rng,
+        **({"pr": first["pr"]} if first.get("pr") is not None else {}),
+        "ids": [gold_of(r).id for r in rows],
+        "error": got.error or None,
+        "units": [unit_record(u, got.numbered) for u in got.units],
+        "whole": whole_record(got, recorded),
+    }
 
 
 def head_source(repo: str, rng: str, path: str) -> str | None:
@@ -548,12 +670,18 @@ class _Out:
     rows: list[dict[str, Any]] = field(default_factory=list)
     private: list[dict[str, Any]] = field(default_factory=list)
     prompts: dict[str, str] = field(default_factory=dict)  # sha256 -> the prompt, for --prompt-dir only
+    changes: list[dict[str, Any]] = field(default_factory=list)  # --units-out: one record per reviewed change
 
 
 def _run(args: argparse.Namespace) -> _Out:
     out = _Out()
     for (repo, rng, desc), mine in _rows_of(Path(args.runs)).items():
-        units, facts, error = capture(repo, rng, description=desc, extra=shlex.split(args.extra))
+        got = capture_change(repo, rng, description=desc, extra=shlex.split(args.extra))
+        units, facts, error = got.units, got.facts, got.error
+        if args.units_out:
+            out.changes.append(change_record(mine, got, rng, Path(args.runs).parent))
+            every = [p for u in units for p in u.parts or []] + whole_prompts(got)
+            out.prompts |= {_sha(p): p for p in every if args.prompt_dir}
         for raw in mine:
             gold = gold_of(raw)
             if error:
@@ -573,6 +701,8 @@ def _write(args: argparse.Namespace, out: _Out) -> None:
         Path(args.out).write_text("".join(json.dumps(r) + "\n" for r in out.rows))
     if args.private:
         Path(args.private).write_text("".join(json.dumps(r) + "\n" for r in out.private))
+    if args.units_out:
+        Path(args.units_out).write_text("".join(json.dumps(r) + "\n" for r in out.changes))
     if args.prompt_dir:
         folder = Path(args.prompt_dir)
         folder.mkdir(parents=True, exist_ok=True)
@@ -591,6 +721,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", help="the per-gold rows (labels only, no text): keep them next to the data")
     parser.add_argument("--private", help="PRIVATE: per gold, the unit ids at it and the sha256 of each call's prompt")
     parser.add_argument("--prompt-dir", help="PRIVATE: write those prompts here as <sha256>.txt")
+    parser.add_argument(
+        "--units-out",
+        help="PRIVATE: per change, every unit (shown runs, items with code, cut) and the whole-change call; all prompts to --prompt-dir",
+    )
     args = parser.parse_args(argv)
     if args.tree:
         sys.path.insert(0, str(Path(args.tree).resolve()))
