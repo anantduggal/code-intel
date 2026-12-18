@@ -44,6 +44,10 @@ Either way the lines left uncredited make their file partial (``long_output``).
 - ``unknown_events``: an event of a type this reader does not know, which may have shown code;
 - ``reads_not_saved``: the draw's own file reads are counted, not saved (a Claude draw's).
 
+``reason_detail`` says where each draw-wide ``cut`` and ``unplaced`` came from: ``cut:mcp:<tool>``, ``cut:git diff``,
+``cut:grep``; ``unplaced:script:<prog>``, ``unplaced:xargs``, ``unplaced:named_by_variable``, ``unplaced:grep_unnumbered``,
+``unplaced:other_commit_cut``, ... So a read-out can tell which source to scope next.
+
 ``partial_paths`` lists the repo paths whose unshown lines are unknown for reasons that touch only that file, with
 the reasons counted in ``path_reasons``: ``long_output``, ``cut`` (a grep of that file alone, saved cut), and
 ``unplaced`` for a named file printed with no place
@@ -226,6 +230,8 @@ class Shown:
     partial_paths: dict[str, set[str]] = field(default_factory=dict)
     order: list[Span | None] = field(default_factory=list)  # range-placed reads in output order; None: other output
     cut_paths: set[str] = field(default_factory=set)  # files whose rows alone placed lines from the output
+    cut_by: set[str] = field(default_factory=set)  # what placed lines from the output (a cut save then hides some)
+    why: set[str] = field(default_factory=set)  # why it printed code from files the record does not name
 
     @property
     def long_output(self) -> bool:
@@ -512,6 +518,11 @@ class _Pipe:
         """Whether the command printed anything (an output not saved may have)."""
         return not self.saved or bool(self.output.strip())
 
+    def flag(self, why: str) -> None:
+        """Code printed from files the record does not name, and why (counted in the manifest's ``reason_detail``)."""
+        self.out.unplaced = True
+        self.out.why.add(why)
+
     def unsure(self, path: str) -> None:
         """A named file printed with nothing to place its lines: its unshown lines are unknown."""
         if self.printed:
@@ -522,7 +533,8 @@ class _Pipe:
         last = len(stages) - 1
         stream: _Stream | None = None
         if any(argv[0].rsplit("/", 1)[-1] == "xargs" for argv in stages):
-            self.out.unplaced |= self.printed  # files named by the stream: not in the record
+            if self.printed:
+                self.flag("xargs")  # files named by the stream: not in the record
             return None
         for n, argv in enumerate(stages):
             prog, args = argv[0].rsplit("/", 1)[-1], argv[1:]
@@ -566,14 +578,16 @@ class _Pipe:
                 ranges = [(1, count[0])] if prog == "head" else [(count[0], TO_END)]
         elif prog in _SCRIPTS:  # a script that names a file and printed something: code, perhaps, from any file
             text = " ".join(args) + (self.script if "<<" in self.script else "")
-            self.out.unplaced |= self.printed and bool(_SOURCE.search(text))
+            if self.printed and _SOURCE.search(text):
+                self.flag(f"script:{prog}")
             return None
         elif prog in _FILTERS:  # it prints from the files it names, reshaped
             files, ranges = [a for a in args if _SOURCE.fullmatch(a.strip("'\""))], None
         if not files:
             return None
         if not all(_named(f) for f in files):
-            self.out.unplaced |= self.printed  # which files, the record does not say
+            if self.printed:
+                self.flag("named_by_variable")  # which files, the record does not say
             return None
         if ranges is None:
             for f in files:
@@ -643,10 +657,11 @@ class _Pipe:
             one = len(files) == 1 and _named(files[0]) and bool(_SOURCE.fullmatch(files[0])) and not recursive
             single = files[0] if one else ""  # one file, not a folder: rows without a path are its
             if not self.saved or not rows:
-                if not self.saved:
-                    self.out.unplaced = not single  # what it printed is not in the record
+                if not self.saved:  # what it printed is not in the record
                     if single:
                         self.unsure(single)
+                    else:
+                        self.flag("grep_unsaved")
                 return
             found = [m for r in rows if (m := _NUMBERED.match(r))]
             # numbered by -n, or every row is "path:line:" as a grep with line numbers on by default prints
@@ -654,17 +669,19 @@ class _Pipe:
                 if single:
                     self.unsure(single)
                 else:
-                    self.out.unplaced = True
+                    self.flag("grep_unnumbered")
                 return
             if single and all(not m["path"] for m in found):
                 self.out.cut_paths.add(_join(self.cwd, single))  # one file's rows: a cut save leaves only it in doubt
             else:
                 self.out.from_output = True
+                self.out.cut_by.add("grep")
             for m in found:
                 path = m["path"] or single
                 if path:
                     self.out.head.append((_join(self.cwd, path), int(m["line"]), int(m["line"])))
-            self.out.unplaced |= any(not (m["path"] or single) for m in found)
+            if any(not (m["path"] or single) for m in found):
+                self.flag("grep_rows_without_path")
             return
         if stream is None or not self.printed:
             return
@@ -699,7 +716,8 @@ class _Pipe:
             span = span or next((a[2:] for a in rest if a.startswith("-L") and len(a) > 2), "1,")
             m = re.fullmatch(r"(\d+),(\d*)", span)
             if not files or not _named(files[-1]):
-                self.out.unplaced |= self.printed
+                if self.printed:
+                    self.flag("named_by_variable")
             elif not m:
                 self.unsure(files[-1])
             else:
@@ -714,6 +732,7 @@ class _Pipe:
             return None
         if sub == "diff" or (sub == "show" and all(r == "HEAD" for r in revs)):
             self.out.from_output = True
+            self.out.cut_by.add(f"git {sub}")
             for path in _hunks(self.output, self.out):
                 if not whole:
                     self.out.partial_paths.setdefault(path, set()).add("long_output")  # its hunk went on past the save
@@ -723,7 +742,7 @@ class _Pipe:
                 for path in _diff_paths(self.output):
                     self.unsure(path)
             else:
-                self.out.unplaced = True  # its files past the save are not in the record
+                self.flag("other_commit_cut")  # its files past the save are not in the record
         return None
 
 
@@ -801,6 +820,7 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
     cap's assumption recorded and its commands tallied."""
     spans: set[tuple[str, str, int, int, str]] = set()
     reasons: Counter[str] = Counter()
+    detail: Counter[str] = Counter()  # what each draw-wide reason came from: which tool's reply, which command
     unsure: dict[str, set[str]] = {}
     tally: Counter[str] = Counter()
 
@@ -827,6 +847,7 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
             continue
         if len(call.text) >= cut:
             reasons["cut"] += 1
+            detail[f"cut:mcp:{ALIASES.get(call.tool, call.tool)}"] += 1
         if ALIASES.get(call.tool, call.tool) == "review_context":
             for path, a, b in _sites(call.text):
                 add(path, "head", a, b, "review_context")
@@ -840,9 +861,12 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
         s = shown_by_command(script, output or "", cwd, saved=output is not None, cut=cut, output_bytes=output_bytes)
         tally["placed" if s.head or s.base else "unplaced" if s.unplaced or s.relative or s.partial_paths else "other"] += 1
         reasons["unplaced"] += s.unplaced
+        detail.update(f"unplaced:{why}" for why in s.why)
         reasons["relative_path"] += s.relative
         cut_saved = output is not None and len(output) >= cut
         reasons["cut"] += s.from_output and cut_saved
+        if s.from_output and cut_saved:
+            detail.update(f"cut:{by}" for by in s.cut_by)
         if cut_saved:
             for path in s.cut_paths:
                 s.partial_paths.setdefault(path, set()).add("cut")
@@ -860,6 +884,7 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
         "reasons": dict(sorted(reasons.items())),
         "partial_paths": sorted(unsure),
         "path_reasons": dict(sorted(Counter(r for why in unsure.values() for r in why).items())),
+        "reason_detail": dict(sorted(detail.items())),
         "cap": {"mode": "bytes" if output_bytes else "strict", "output_bytes": output_bytes, "line_bytes": LINE_BYTES, "cut": cut},
         "calls": len(found),
         "commands": dict(sorted(tally.items())),
@@ -887,6 +912,7 @@ def summary(manifests: Iterable[J]) -> J:
     for m in ms:
         commands.update(m["commands"])
     caps = Counter(f"{m['cap']['mode']}:{m['cap']['output_bytes']}" for m in ms if "cap" in m)
+    detail: Counter[str] = Counter(k for m in ms for k in m.get("reason_detail", {}))
     return {
         "draws": len(ms),
         "partial": sum(m["partial"] for m in ms),
@@ -896,6 +922,7 @@ def summary(manifests: Iterable[J]) -> J:
         "spans_by": dict(sorted(by.items())),
         "commands": dict(sorted(commands.items())),
         "cap": dict(sorted(caps.items())),
+        "reason_detail": dict(sorted(detail.items())),  # draws with each source of a draw-wide reason
     }
 
 
