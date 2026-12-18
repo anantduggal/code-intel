@@ -1,7 +1,7 @@
 """eval/review/unit_misswalk.py at the edges of what a unit review writes.
 
-Each strict xfail is a gold the walk files under the wrong first loss, or a read it credits that the model never saw.
-Its premise comes from the review's own code, named in the test. The guards pin what a fix must keep.
+Each spec was a strict xfail first: a gold the walk filed under the wrong first loss, or a read it credited that the
+model never saw. Its premise comes from the review's own code, named in the test. The guards pin what the fix keeps.
 """
 
 from __future__ import annotations
@@ -76,7 +76,6 @@ def where(answer, unit_id, gold=GOLD):
 # -- the unit the coverage names is not the unit that raised it, or the unit its verify record is filed under ------
 
 
-@pytest.mark.xfail(strict=True, reason="only the named unit's own issues are read: a finding another unit raised is lost")
 def test_a_gold_another_unit_raised_is_not_read_as_no_bug():
     """A coverage row names ONE unit per gold: the smallest view among the units that show it at its best part. A caller
     unit (u2) that shows cart.py 30-60 as a callee raised the bug there. It was grounded, verified, and kept first,
@@ -97,7 +96,6 @@ def test_a_gold_no_unit_raised_stays_unit_no_bug_or_other_line():
     assert where(answer, "u1") == "unit-other-line"
 
 
-@pytest.mark.xfail(strict=True, reason="only the named unit's verify records and the unplaced ones are read")
 def test_a_verify_drop_filed_under_another_unit_is_read_as_verify():
     """The gold is in an unchanged helper (util.py 100-110). u1 shows it as a callee (util.py 95-130) and u2 as a
     caller (util.py 100-120). The coverage row names u1: callee comes before caller in its part order (diff, body,
@@ -114,7 +112,6 @@ def test_a_verify_drop_filed_under_another_unit_is_read_as_verify():
 # -- kept by the verify call or by grounding, but moved to the bugs already there ------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="a finding moved to pre_existing reads as merged-away")
 @pytest.mark.parametrize(
     "verify",
     [
@@ -161,7 +158,6 @@ def test_premise_the_no_graph_answer_drops_off_diff_claims_and_records_no_gate()
     assert "pre_gate_issues" not in report.stats
 
 
-@pytest.mark.xfail(strict=True, reason="with no gate records, the diff-only drop reads as merged-away")
 def test_the_no_graph_arms_diff_only_drop_is_read_as_grounding():
     """The same draw as the review writes it: no pre_gate_issues, the drop counted and noted. The first loss is the
     no-graph arm's grounding (on or near a changed line), so the two arms' grounding counts compare."""
@@ -192,7 +188,6 @@ def numbered(path, n):
     return "".join(f"{i:6}\t# {path} line {i}\n" for i in range(1, n + 1))
 
 
-@pytest.mark.xfail(strict=True, reason="a cat or a range anywhere in the command counts for every file it names")
 @pytest.mark.parametrize(
     "command",
     [
@@ -205,7 +200,6 @@ def test_a_command_that_only_searched_the_file_is_a_file_read(command):
     assert uw.read_level(uw.reads([event(command)]), uw.gold_span(GOLD)) == "file"
 
 
-@pytest.mark.xfail(strict=True, reason="the command's output is never read: a cut or failed print counts as lines")
 @pytest.mark.parametrize(
     ("command", "output", "exit_code", "gold"),
     [
