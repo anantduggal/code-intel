@@ -122,10 +122,10 @@ def body_facts(path: str, base: str | None, head: str | None) -> list[BodyFact]:
         b_tree, h_tree = ast.parse(base or ""), ast.parse(head)  # no base: a new file, all of it new code
     except (SyntaxError, ValueError, RecursionError):
         return []
-    b_funcs = dict(_functions(b_tree))
+    b_funcs = _paired_defs(b_tree)
     out: list[BodyFact] = []
-    for qual, h_fn in _functions(h_tree):
-        b_fn = b_funcs.get(qual)
+    for key, h_fn in _paired_defs(h_tree).items():
+        qual, b_fn = key[0], b_funcs.get(key)
         if b_fn is None:
             out += _added(path, qual, h_fn, h_tree)
         else:
@@ -149,6 +149,27 @@ def _functions(tree: ast.Module) -> Iterator[tuple[str, Fn]]:
                 yield from walk([*n.body, *n.orelse], prefix)
 
     yield from walk(tree.body, "")
+
+
+def _paired_defs(tree: ast.Module) -> dict[tuple[str, str, int], Fn]:
+    """Each def keyed by (qualified name, role, k): the k-th def of that name in that role, so an ``@overload`` stub,
+    a property's getter and its setter, or a def per platform branch each meet their own counterpart at the base."""
+    seen: Counter[tuple[str, str]] = Counter()
+    out: dict[tuple[str, str, int], Fn] = {}
+    for qual, fn in _functions(tree):
+        role = (qual, _role(fn))
+        out[(*role, seen[role])] = fn
+        seen[role] += 1
+    return out
+
+
+def _role(fn: Fn) -> str:
+    """``overload``, ``getter``, ``setter`` or ``deleter`` from the def's decorators; '' for any other def."""
+    names = (d.attr if isinstance(d, ast.Attribute) else d.id if isinstance(d, ast.Name) else "" for d in fn.decorator_list)
+    return next((n for n in names if n in _ROLES), "")
+
+
+_ROLES = frozenset({"overload", "getter", "setter", "deleter"})
 
 
 def _own(node: ast.AST) -> Iterator[ast.AST]:
