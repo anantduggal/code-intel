@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from code_intel.freshness.delta import (
     StorageDelta,
     _stored_edges,
     compute_storage_delta,
+    consume_normalized_delta,
     storage_fingerprint,
 )
 from code_intel.graph import KnowledgeGraph
@@ -73,6 +75,11 @@ def test_base_plus_delta_is_the_new_stored_graph_and_dirty_docs_are_exact(tmp_pa
     for name, base, new, changed, root in _replay(tmp_path):
         before = storage_fingerprint(base)
         delta, after = compute_storage_delta(before, new, files_changed=changed, base_rev="r")
+        # A refresh owns the base fingerprint. Compare every field including row order
+        # and the search invalidation set before checking the patched rows below.
+        private = storage_fingerprint(base, normalized=True)
+        assert private == before, name
+        assert consume_normalized_delta(private, new, changed) == replace(delta, base_rev=None), name
         assert not delta.full
         assert _rows(_apply(_stored(base), delta)) == _rows(_stored(new)), name
         assert after.nodes == storage_fingerprint(new).nodes and after.edges == storage_fingerprint(new).edges

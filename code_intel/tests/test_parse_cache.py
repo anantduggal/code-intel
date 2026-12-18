@@ -88,3 +88,38 @@ def test_build_parses_each_file_once_and_graph_is_unchanged(tmp_path: Path, monk
     build(repo.path, tmp_path / "uncached" / "graph.db", incremental=False)
 
     assert _graph_fingerprint(tmp_path / "cached" / "graph.db") == _graph_fingerprint(tmp_path / "uncached" / "graph.db")
+
+
+def test_nested_build_does_not_evict_its_callers_trees() -> None:
+    parser = Parser(PY)
+    source = b"x = 1\n"
+    with pc.parse_session():
+        tree = pc.cached_parse(parser, source)
+        pc.with_parse_session(pc.release_build_trees)()
+        assert pc.cached_parse(parser, source) is tree
+
+
+def test_full_and_incremental_release_before_graph_analysis(tmp_path, monkeypatch) -> None:
+    from code_intel.graph import KnowledgeGraph
+
+    repo = Repo(tmp_path / "repo")
+    for name in ("cart", "pricing", "tax", "stock", "order", "receipt"):
+        repo.write(f"{name}.py", f"def {name}_count(): return 1\n")
+    repo.commit("add shop")
+    db = tmp_path / "state" / "graph.db"
+    seen = []
+    canonicalize = KnowledgeGraph.canonicalize_order
+
+    def check(graph, *, normalize=False):
+        session = pc._session
+        assert session is not None and session.misses > 0
+        assert not session.trees
+        seen.append(session.misses)
+        return canonicalize(graph, normalize=normalize)
+
+    monkeypatch.setattr(KnowledgeGraph, "canonicalize_order", check)
+    build(repo.path, db, incremental=False)
+    repo.write("cart.py", "def cart_count(): return 2\n")
+    repo.commit("edit one function")
+    assert "Incremental build complete" in build(repo.path, db, incremental=True)
+    assert len(seen) == 2
