@@ -121,3 +121,51 @@ def test_strata_count_every_reply_and_repeats_within_one(tmp_path):
     )
     assert len(rows) == 1 and len(rows[0]["key"]["occurrences"]) == 2
     assert strata["evidence/caller"] == {"places_per_reply_median": 0.5, "duplicates_per_reply": 0.5, "bug_file": [1, 2]}
+
+
+PRICING = 'def price(item):\n    """The item\'s price; None without a list price."""\n    if item.list_price is None:\n        return None\n    return item.list_price * 2\n'
+CHECKOUT = "from shop.pricing import price\n\n\ndef checkout(item):\n    p = price(item)\n    return p or 0\n"
+JOBS = "def fill(video, store):\n    video.thumbnail_url = store.upload(video)\n"
+CART = "from shop.pricing import price\n\n\ndef total(items):\n    return sum(price(i) for i in items)\n\n\ndef thumb(video):\n    return video.thumbnail_url.lower()\n"
+
+
+def test_the_peers_block_is_one_place_per_contract_other_call_and_field_site(git_repo, tmp_path):
+    repo = git_repo("shop")
+    for path, text in {
+        "shop/__init__.py": "",
+        "shop/pricing.py": PRICING,
+        "shop/checkout.py": CHECKOUT,
+        "shop/jobs.py": JOBS,
+        "shop/cart.py": "def count(items):\n    return len(items)\n",
+    }.items():
+        repo.write(path, text)
+    base = repo.commit("shop")
+    repo.write("shop/cart.py", CART)
+    head = repo.commit("cart total and thumb")
+    shown = {}
+    for arm, flag in (("on", "--peers"), ("off", "--no-peers")):
+        result = CliRunner().invoke(
+            cli, ["review", f"{base}..{head}", "--repo", str(repo.path), "--no-model", "--reach", flag, "--format", "json"]
+        )
+        assert result.exit_code == 0, result.output
+        shown[arm] = tmp_path / f"{arm}.json"
+        shown[arm].write_text(result.stdout)
+    rows, strata = _run(tmp_path, [{"case": "c1", "review": str(shown["on"]), "reach": str(shown["on"])}])
+    peers = {(r["item"]["path"], r["item"]["line"]): r for r in rows if any(s.startswith("peers/") for s in r["key"]["strata"])}
+    contract = peers[("shop/pricing.py", 1)]
+    assert contract["key"]["strata"] == ["peers/contract"]
+    assert contract["item"]["text"] == (
+        "`price`, which the change calls: def price(item): | doc: The item's price; None without a list price. | "
+        "returns at 4: None (a value elsewhere)"
+    )
+    sibling = peers[("shop/checkout.py", 5)]
+    assert sibling["key"]["strata"] == ["peers/sibling"] and sibling["item"]["text"] == "`checkout` also calls `price`: p = price(item)"
+    field = peers[("shop/jobs.py", 2)]
+    assert field["key"]["strata"] == ["peers/field"]
+    assert field["item"]["text"] == "`fill` writes `.thumbnail_url`, which the change reads: video.thumbnail_url = store.upload(video)"
+    assert {"peers/contract", "peers/sibling", "peers/field"} <= set(strata)
+    for r in rows:
+        assert not rp._LEAK.search(r["item"]["text"])
+    (tmp_path / "off").mkdir()
+    off, _ = _run(tmp_path / "off", [{"case": "c1", "review": str(shown["off"]), "reach": str(shown["off"])}])
+    assert not any(s.startswith("peers/") for r in off for s in r["key"]["strata"])  # without --peers there is no block

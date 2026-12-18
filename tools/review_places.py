@@ -4,12 +4,13 @@ A review's JSON (``code-intel review --format json``) holds the check findings w
 about each changed symbol (callers, callees, tests, history); ``code-intel review-context --format json`` holds the
 flags the model reads first, with their proof sites and code; the code outside the diff that a model's prompt shows
 (the reach walk: a review JSON's ``reach`` text, from ``review --no-model --reach --format json`` at the same tree)
-gives one place per symbol block. Each place becomes one row:
+gives one place per symbol block; and the peers block (the same JSON's ``peers`` text, with ``--peers``) gives one
+place per callee contract, other call site and field reader or writer. Each place becomes one row:
 
 - ``item``: ``case``, ``path``, ``line``, ``side`` ("LEFT" for a base-side place) and ``text``: only what code-intel
   stated about that one place, in neutral words (no rule, tool or severity names: the audit's leak-marker scan);
 - ``key``: ``strata`` (``check/<rule>``, ``review_context/<kind>``, ``evidence/<fact kind>``, ``reach/<caller |
-  callee>``), ``rules`` (for the
+  callee>``, ``peers/<contract | sibling | field>``), ``rules`` (for the
   leak scan), ``span`` and ``occurrences`` (``generator``/``check``/``section``, ``draw``, ``rank`` in its list,
   ``source``).
 
@@ -18,7 +19,8 @@ Rows are deduped per (case, path, line, text), keeping every occurrence. The mod
 
 usage: python tools/review_places.py MANIFEST.jsonl OUT_DIR [--gold GOLD.json]
   MANIFEST: one reply per line: {"case": "c001", "review": "<review JSON>", "context": "<review-context JSON>"
-            (optional), "reach": "<review JSON with a reach text>" (optional), "draw": <any> (optional)}
+            (optional), "reach": "<review JSON with a reach text, and a peers text with --peers>" (optional),
+            "draw": <any> (optional)}
   GOLD:     {"c001": ["<gold path>", ...]} (optional), for STRATA.json's bug_file
   OUT_DIR:  places.jsonl and STRATA.json
 """
@@ -129,13 +131,66 @@ def reach_places(reach: str) -> Iterator[J]:
         yield from _some(_place(path, int(first), "RIGHT", text, f"reach/{direction}", "reach", rank, span=[int(first), int(last)]))
 
 
+# The peers block's rows (code_intel.review.peers / data_sites): a callee's head and its contract rows, its other call
+# sites ("also ..."), and each field site under the name it is listed for.
+_CALLEE = re.compile(r"^- (\S+) \((\S+):(\d+)\), called at (.+):$")
+_ROW = re.compile(r"^    (?!also )(\S.*)$")
+_SIBLING = re.compile(r"^    also (\S+):(\d+) in (\S+) calls (\S+):  (.*)$")
+_NAME = re.compile(r"^- `([^`]+)`, which the change (.+) \(`[^`]+`\); elsewhere:$")
+_FIELD = re.compile(r"^  - (\S+):(\d+)(?: in (\S+))? (reads|writes|declares) (\S+):  (.*)$")
+
+
+def peers_places(peers: str, rules: set[str]) -> Iterator[J]:
+    """One place per callee contract (at the callee's def), per other call site of it and per field site, in the order
+    shown; the "(N more ...)" and "too common" rows name no place."""
+    callee: list[Any] = []  # [name, path, line, rows]
+    name: tuple[str, str] = ("", "")
+    rank = 0
+    for line in (peers or "").splitlines():
+        if m := _CALLEE.match(line):
+            yield from _contract(callee, rules, rank)
+            rank, callee = rank + 1, [m[1], m[2], int(m[3]), []]
+        elif callee and (m := _ROW.match(line)):
+            callee[3].append(m[1])
+        elif m := _SIBLING.match(line):
+            text = neutral(f"`{m[3]}` also calls `{m[4]}`: {m[5].strip()}", rules)
+            yield from _some(_place(m[1], int(m[2]), "RIGHT", text, "peers/sibling", "peers", rank))
+        elif m := _NAME.match(line):
+            yield from _contract(callee, rules, rank)
+            rank, callee, name = rank + 1, [], (m[1], m[2])
+        elif m := _FIELD.match(line):
+            where = f"`{m[3]}`" if m[3] else "module-level code"
+            text = neutral(f"{where} {m[4]} `{m[5]}`, which the change {name[1]}: {m[6].strip()}", rules)
+            yield from _some(_place(m[1], int(m[2]), "RIGHT", text, "peers/field", "peers", rank))
+    yield from _contract(callee, rules, rank)
+
+
+def _contract(callee: list[Any], rules: set[str], rank: int) -> Iterator[J]:
+    """A callee's contract as one place at its def: what the block says it takes, raises and returns."""
+    if callee:
+        name, path, line, rows = callee
+        yield from _some(
+            _place(
+                path,
+                line,
+                "RIGHT",
+                neutral(f"`{name}`, which the change calls: " + " | ".join(rows), rules),
+                "peers/contract",
+                "peers",
+                rank,
+            )
+        )
+
+
 def _rules_of(review: J, context: J) -> set[str]:
     return {str(x.get("rule")) for x in [*(review.get("findings") or []), *(context.get("flags") or [])] if x.get("rule")}
 
 
 def _occurrence(p: J, draw: Any) -> J:
     kind, _, name = p["stratum"].partition("/")
-    dim = {"check": "check", "review_context": "generator", "evidence": "section", "reach": "section"}.get(kind, "section")
+    dim = {"check": "check", "review_context": "generator", "evidence": "section", "reach": "section", "peers": "section"}.get(
+        kind, "section"
+    )
     return {dim: name, "stratum": p["stratum"], "draw": draw, "rank": p["rank"], "source": p["source"]}
 
 
@@ -145,7 +200,8 @@ def rows_of(case: str, replies: list[tuple[J, J, J, Any]]) -> list[J]:
     for review, context, reach, draw in replies:
         rules = _rules_of(review, context)
         shown = str(reach.get("reach") or review.get("reach") or "")
-        for p in [*review_places(review, rules), *context_places(context, rules), *reach_places(shown)]:
+        peers = str(reach.get("peers") or review.get("peers") or "")
+        for p in [*review_places(review, rules), *context_places(context, rules), *reach_places(shown), *peers_places(peers, rules)]:
             k = (p["path"], p["line"], p["text"], p["side"])
             row = merged.setdefault(
                 k,
