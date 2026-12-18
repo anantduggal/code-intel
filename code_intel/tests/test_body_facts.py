@@ -1740,7 +1740,7 @@ def test_a_changed_call_names_the_base_call_it_replaced() -> None:
 
 # -- cuts measured on clean public commits (cq-modequiv-f33f6ba): each twin goes quiet, each guard keeps its fact --------
 
-CUT_TWINS = [  # (name, path, base, head): no module kind may fire
+CUT_TWINS = [  # (name, path, base, head): no module kind may fire (cut 3 off: a computed constant is stated)
     ("a type alias modernised", PATH, "from typing import Tuple\n\nSpan = Tuple[int, int]\n", "Span = tuple[int, int]\n"),
     ("a union alias rewritten with |", PATH, "from typing import Union\n\nValue = Union[int, str]\n", "Value = int | str\n"),
     ("an alias narrowed to another type", PATH, "Headers = MutableMapping[str, str]\n", "Headers = Mapping[str, str]\n"),
@@ -1756,14 +1756,6 @@ CUT_TWINS = [  # (name, path, base, head): no module kind may fire
         "import sys\n\nfrom setuptools import setup\n\nsetup(name='shop', version='1.0')\n",
         "import sys\n\nfrom setuptools import setup\n\nif sys.version_info < (3, 10):\n    sys.stderr.write('3.10 or later')\n\nsetup(name='shop', version='1.1')\n",
     ),
-    ("a new pattern compiled from a literal", PATH, "import re\n", "import re\n\nTOKEN = re.compile(r'[a-z]+')\n"),
-    (
-        "a new set built from this module's own names",
-        PATH,
-        "LOW = (1, 2)\nHIGH = (8, 9)\n",
-        "LOW = (1, 2)\nHIGH = (8, 9)\nEDGES = frozenset(LOW + HIGH)\n",
-    ),
-    ("a new string built from builtins over a range", PATH, "", "SAFE = ''.join(chr(i) for i in range(32, 127) if i not in (34, 60))\n"),
     (
         "a forward-reference alias modernised",
         PATH,
