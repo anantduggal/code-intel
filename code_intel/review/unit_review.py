@@ -57,6 +57,7 @@ UNIT_TOKENS = 6_000
 BODY_TOKENS = 3_000
 CHANGE_CONTEXT = 20  # lines kept around each changed line when a body is capped
 MAX_CALLERS, MAX_CALLEES, MAX_TESTS = 8, 8, 5
+MAX_ROUTES = 3  # routes shown as an entry point's callers; more would crowd its code callers out of MAX_CALLERS
 CALL_AFTER = 3  # lines shown after a caller's call line: how it uses the result
 _LINE_CHARS = 240
 FIELDS = ("unit", "diff", "body", "callers", "callees", "tests", "linked")
@@ -686,7 +687,9 @@ def _framework_callers(ctx: Context, ix: Index, unit: ReviewUnit) -> list[dict[s
     else the kind of entry point a decorator makes it. Without these an entry point's callers read "none found"."""
     routes = sorted(ix.routes.get(unit.id, []), key=lambda n: (n.file_path, n.start_line or 0, n.id))
     if routes:
-        return [_route_item(ctx, unit, r) for r in routes]
+        more = len(routes) - MAX_ROUTES
+        tail = [_item("caller", unit.path, None, None, unit.id, True, "routes to it", f"({more} more route{'s' * (more > 1)})")]
+        return [_route_item(ctx, unit, r) for r in routes[:MAX_ROUTES]] + (tail if more > 0 else [])
     kind = entry_point(ix, unit.id)
     text = f"a {kind}: its framework calls `{unit.symbol}`, not code the graph sees"
     return [_item("caller", unit.path, unit.start, unit.start, unit.id, True, kind, text)] if kind else []
