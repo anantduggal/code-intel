@@ -486,9 +486,9 @@ def _attach(ctx: Context, unit: ReviewUnit, ids: set[str], max_tokens: int) -> N
     _take(budget, unit, "caller", _callers(ctx, ix, unit, ids), MAX_CALLERS)
     _take(budget, unit, "callee", _callees(ctx, ix, unit, ids), MAX_CALLEES)
     _take(budget, unit, "test", [_test_item(t) for t in ix.selected_tests(unit.id)], MAX_TESTS)
-    if unit.kind == "removed":  # its callers and callees were read from the base
+    if unit.kind == "removed":  # its own callees were read from the base; its callers are shown at the head
         for item in unit.items:
-            item["side"] = "base" if item["kind"] in ("caller", "callee") else item["side"]
+            item["side"] = "base" if item["kind"] == "callee" else item["side"]
 
 
 def _take(budget: list[int], unit: ReviewUnit, kind: str, found: list[dict[str, Any]], cap: int) -> None:
@@ -529,23 +529,45 @@ def _linked_item(ctx: Context, sid: str, why: str) -> dict[str, Any]:
 
 
 def _callers(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[dict[str, Any]]:
-    """Callers that are not units, outside the change first, each at its call line once."""
-    snap = ctx.base if unit.kind == "removed" else ctx.head
+    """Callers that are not units, outside the change first, each at its call line once, shown at the head. A removed
+    unit's callers come from the base graph (the head has no edge to it) and are shown where they still call it at the
+    head: that is the breakage. One that is gone at the head is not shown."""
     seen: set[tuple[str, int]] = set()
     out: list[tuple[bool, str, int, dict[str, Any]]] = []
     for e in ix.callers(unit.id):
-        src = ix.symbols.get(e.source_id)
-        line = (e.metadata or {}).get("call_line") or (src.start_line if src else None) or 1
-        if src is None or e.source_id in ids or ix.is_test(src) or (src.id, line) in seen:
-            continue
-        seen.add((src.id, line))
-        b = min(span(src)[1], line + CALL_AFTER)
-        in_pr = ctx.changed_file(src.file_path)
-        lines = snap.lines(src.file_path)
-        text = f"{src.file_path}:{line} in {qual_of(src.id)}:  {_at(lines, line).strip()}"
-        text += "".join(f"\n    {_at(lines, n).rstrip()[:_LINE_CHARS]}" for n in range(line + 1, b + 1))
-        out.append((in_pr, src.file_path, line, _item("caller", src.file_path, line, b, src.id, in_pr, f"calls `{unit.symbol}`", text)))
+        site = _call_site(ix, e, ids, seen)
+        at = _still_calling(ctx, *site) if site is not None and unit.kind == "removed" else site
+        if at is not None:
+            out.append(_caller_item(ctx, unit, *at))
     return [i for *_, i in sorted(out, key=lambda t: t[:3])]
+
+
+def _call_site(ix: Index, e: Any, ids: set[str], seen: set[tuple[str, int]]) -> tuple[Any, int] | None:
+    """The caller and its call line, once each; None for an unknown symbol, a unit or a test."""
+    src = ix.symbols.get(e.source_id)
+    line = (e.metadata or {}).get("call_line") or (src.start_line if src else None) or 1
+    if src is None or e.source_id in ids or ix.is_test(src) or (src.id, line) in seen:
+        return None
+    seen.add((src.id, line))
+    return src, line
+
+
+def _still_calling(ctx: Context, src: Any, line: int) -> tuple[Any, int] | None:
+    """A base caller of a removed unit at the head: the same symbol, its call line moved by as much as its def moved.
+    A caller that is not a unit has no changed line, so the shift is the same all through it."""
+    head = ctx.hix.symbols.get(src.id)
+    if head is None:
+        return None
+    return head, line + (head.start_line or 0) - (src.start_line or 0)
+
+
+def _caller_item(ctx: Context, unit: ReviewUnit, src: Any, line: int) -> tuple[bool, str, int, dict[str, Any]]:
+    b = min(span(src)[1], line + CALL_AFTER)
+    in_pr = ctx.changed_file(src.file_path)
+    lines = ctx.head.lines(src.file_path)
+    text = f"{src.file_path}:{line} in {qual_of(src.id)}:  {_at(lines, line).strip()}"
+    text += "".join(f"\n    {_at(lines, n).rstrip()[:_LINE_CHARS]}" for n in range(line + 1, b + 1))
+    return in_pr, src.file_path, line, _item("caller", src.file_path, line, b, src.id, in_pr, f"calls `{unit.symbol}`", text)
 
 
 def _callees(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[dict[str, Any]]:
