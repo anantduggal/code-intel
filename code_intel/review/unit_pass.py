@@ -211,7 +211,7 @@ def run(
             text = complete(prompt, model)
             out.calls += 1
             verdicts.append(str(_answer_object(text).get("verdict", "")).strip().lower())
-            raised += [c | {"unit": unit.id} for c in parse_issues(text) if not any(_near(c, r) for r in raised)]
+            raised += [_claim(c, unit) for c in parse_issues(text) if not any(_near(c, r) for r in raised)]
         out.issues += [c for c in raised if not any(_near(c, d) for d in out.issues)]
         out.records.append(
             {
@@ -232,6 +232,15 @@ def run(
 #: How strongly a shown span ties a line to its unit: the unit's own change, then its own body, then any line it shows
 #: of a neighbour (a caller, a callee, a linked unit). A body also shows context lines around the unit's own lines.
 _TIER = {"diff": 0, "body": 1}
+
+
+def _claim(claim: dict[str, Any], unit: Any) -> dict[str, Any]:
+    """A unit's claim, tagged with its unit's id and, when the model named no symbol, the unit's own: the unit is
+    changed code and its prompt asks what this change breaks, so a claim it raises at a caller is about the change,
+    not a bug already there (:meth:`code_intel.review.issues.Facts.grade`). A module block names no symbol."""
+    qual = str(getattr(unit, "qual", "") or "")
+    named = {"symbol": qual} if qual and not qual.startswith("<") and not claim.get("symbol") else {}
+    return claim | named | {"unit": unit.id}
 
 
 def _unit_of(units: list[Any], issue: Issue) -> Any | None:
