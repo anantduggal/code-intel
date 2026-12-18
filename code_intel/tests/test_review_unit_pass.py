@@ -274,3 +274,57 @@ def test_a_prompt_module_without_a_base_body_is_still_served(shop, monkeypatch):
     said = json.dumps({"wrong_at_this_commit": "no", "proof": "return None"})
     out, records = unit_pass.verify(shop.path, report, [Issue("minor", "shop/cart.py", 3, "x")], [unit], lambda _p, _m: said, "c")
     assert len(out) == 1 and records[0]["outcome"] == "confirmed"
+
+
+@dataclass
+class Shown:
+    """A unit by the lines it shows: (path, first, last, part) as the builder's spans() gives them."""
+
+    id: str
+    shown: list[tuple[str, int, int, str]]
+    kind: str = "function"
+
+    def fields(self) -> dict[str, str]:
+        return {"unit": self.id, "diff": "", "body": ""}
+
+    def spans(self) -> list[tuple[str, int, int, str]]:
+        return self.shown
+
+
+def test_a_finding_is_placed_in_the_unit_that_shows_its_line_on_its_side():
+    from code_intel.review.issues import Issue
+
+    gone = Shown("gone", [("pkg/m.py", 3, 6, "base-body"), ("pkg/m.py", 4, 4, "base-diff"), ("pkg/uses.py", 5, 5, "caller")], "removed")
+    user = Shown("use", [("pkg/uses.py", 1, 9, "body"), ("pkg/uses.py", 2, 2, "diff")])
+    caller_of_user = Shown("other", [("pkg/uses.py", 7, 7, "caller")])
+    place = lambda path, line, side="": unit_pass._unit_of([gone, caller_of_user, user], Issue("minor", path, line, "x", side=side))  # noqa: E731
+    assert place("pkg/m.py", 4, "LEFT") is gone  # a removed line: the unit that shows it at the base
+    assert place("pkg/m.py", 4) is None  # the same number at the head is another line
+    assert place("pkg/uses.py", 7) is user  # its own body wins over a neighbour that shows the line as a caller
+    assert place("pkg/uses.py", 5) is user and unit_pass._unit_of([gone], Issue("minor", "pkg/uses.py", 5, "x")) is gone
+    assert place("pkg/uses.py", 20) is None
+
+
+def test_the_verify_call_of_a_finding_on_a_removed_line_reads_the_base_numbered_as_base(git_repo):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Issue
+
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", "def total(items):\n    items = [i for i in items if i]\n    return sum(items)\n")
+    repo.commit("cart")
+    repo.write("shop/cart.py", "def total(items):\n    return sum(items)\n")
+    repo.commit("a falsy item counts again")
+    report = review(repo.path, "HEAD~1..HEAD")
+    made, _ = unit_pass.build_units(report, graph=True, repo=repo.path)
+    asked: list[str] = []
+
+    def check(prompt: str, _model: str) -> str:
+        asked.append(prompt)
+        return json.dumps({"wrong_at_this_commit": "yes", "proof": "return sum(items)"})
+
+    issue = Issue("minor", "shop/cart.py", 2, "The filter of falsy items is gone.", side="LEFT")
+    out, records = unit_pass.verify(repo.path, report, [issue], made, check, "checker-x")
+    assert "[base: " in asked[0] and "   b2      items = [i for i in items if i]" in asked[0]  # the base's line 2
+    assert records[0]["unit"] == "shop/cart.py:total:Function"  # placed through the unit's base-diff span
+    assert records[0]["outcome"] == "dropped"  # "return sum(items)" is shown (base line 3 and the head body)

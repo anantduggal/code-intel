@@ -228,26 +228,50 @@ def run(
     return out
 
 
+_OWN_PARTS = ("diff", "body")  # a unit's own code; caller, callee and linked lines are its neighbours'
+
+
 def _unit_of(units: list[Any], issue: Issue) -> Any | None:
-    """The unit an issue's place sits in (its path, its span), or None."""
+    """The unit whose shown lines hold the issue's place, on the issue's side, or None. A base-side issue (``LEFT``: a
+    line the change removed) matches a span whose part starts with ``base-``; a head-side one, any other span, so a
+    removed unit's callers, shown at the head, hold the finding that a call to it now breaks. A unit's own code (its
+    diff or body) wins over lines it shows of its neighbours. A unit without spans matches by its head span."""
+    if issue.line is None:
+        return None
+    base = getattr(issue, "side", "") == "LEFT"
+    neighbour = None
     for u in units:
-        span = tuple(getattr(u, "span", ()) or ())
-        if getattr(u, "path", "") == issue.path and len(span) == 2 and issue.line is not None and span[0] <= issue.line <= span[1]:
-            return u
-    return None
+        spans = u.spans() if callable(getattr(u, "spans", None)) else []
+        if not spans:
+            span = tuple(getattr(u, "span", ()) or ())
+            spans = [(getattr(u, "path", ""), span[0], span[1], "body")] if len(span) == 2 else []
+        for path, lo, hi, part in spans:
+            if path != issue.path or not lo <= issue.line <= hi or str(part).startswith("base-") is not base:
+                continue
+            if str(part).removeprefix("base-") in _OWN_PARTS:
+                return u
+            neighbour = neighbour or u
+    return neighbour
 
 
-def _around(repo: Path, report: Report, path: str, line: int | None) -> str:
-    """The head's lines around *line* of *path*, numbered ("" without a line)."""
+def _around(repo: Path, report: Report, path: str, line: int | None, side: str = "") -> str:
+    """The lines around *line* of *path*, numbered ("" without a line): the head's, or with *side* ``LEFT`` (a line
+    the change removed) the base's, headed as such and numbered ``b12`` as the units write base lines, so a base line
+    is never read as a head line."""
     if line is None:
         return ""
+    base = side == "LEFT"
     if report.context is not None:
-        lines = report.context.head.lines(path)
+        lines = (report.context.base if base else report.context.head).lines(path)
     else:
         from code_intel.review.snapshot import git
 
-        lines = str(git(repo, "show", f"{report.head_sha}:{path}", check=False)).splitlines()
+        sha = report.base_sha if base else report.head_sha
+        lines = str(git(repo, "show", f"{sha}:{path}", check=False)).splitlines()
     lo, hi = max(1, line - VERIFY_LINES), min(len(lines), line + VERIFY_LINES)
+    if base:
+        rows = [f"{'b' + str(n):>5}  {lines[n - 1]}" for n in range(lo, hi + 1)]
+        return "\n".join(["[base: these lines as they were before the change; the change removed the finding's line]", *rows])
     return "\n".join(f"{n:5d}  {lines[n - 1]}" for n in range(lo, hi + 1))
 
 
@@ -272,7 +296,7 @@ def verify(
     for issue in issues:
         unit = _unit_of(units, issue)
         fields = _Blank(unit.fields()) if unit is not None else _Blank()
-        code = _around(repo, report, issue.path, issue.line)
+        code = _around(repo, report, issue.path, issue.line, getattr(issue, "side", ""))
         cited = evidence(report, unit, issue, graph=graph)
         shown = "\n".join((code, cited or "", fields["body"], fields["diff"]))
         place = f"{issue.path}:{issue.line}" if issue.line else issue.path
