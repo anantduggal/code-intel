@@ -56,7 +56,7 @@ def test_a_diff_of_an_older_commit_is_not_the_changes_sides(script):
     # its line numbers are the file's at that commit, not at the change's base or head
     out = "commit abc\n--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -400,6 +400,9 @@\n x\n"
     shown = se.shown_by_command(script, out)
-    assert (shown.head, shown.base, shown.unplaced) == ([], [], True)
+    assert (shown.head, shown.base, shown.unplaced or bool(shown.partial_paths)) == ([], [], True)  # per-path: its files
 
 
 def test_a_diff_cut_by_head_shows_the_rows_it_printed_not_the_hunk_its_header_names():
@@ -67,7 +67,7 @@ def test_a_diff_cut_by_head_shows_the_rows_it_printed_not_the_hunk_its_header_na
 
 def test_sed_reads_two_files_as_one_stream_so_its_range_is_not_each_files():
     shown = se.shown_by_command("sed -n '1,20p' shop/a.py shop/b.py", "x\n" * 20)
-    assert ("shop/b.py", 1, 20) not in shown.head and shown.unplaced
+    assert ("shop/b.py", 1, 20) not in shown.head and (shown.unplaced or "shop/b.py" in shown.partial_paths)
 
 
 @pytest.mark.parametrize(
@@ -85,7 +85,7 @@ def test_a_subshells_cd_ends_with_it_and_glued_separators_split(script, output, 
 @pytest.mark.parametrize("script", ["head -n -5 shop/cart.py", "head -c 100 shop/cart.py"])
 def test_head_counts_that_are_not_first_lines_are_not_read_as_lines_one_to_ten(script):
     shown = se.shown_by_command(script, "x\n" * 30)
-    assert (shown.head, shown.unplaced) == ([], True)
+    assert (shown.head, shown.unplaced or bool(shown.partial_paths)) == ([], True)  # per-path: the file
 
 
 def test_a_range_past_the_streams_end_shows_nothing():
@@ -132,10 +132,7 @@ def test_bare_strings_of_non_tool_events_are_not_missing_tool_events():
 
 # -- second pass: the reworked writer ----------------------------------------------------------------------------------
 
-GAP = pytest.mark.xfail(strict=True)
 
-
-@GAP
 @pytest.mark.parametrize(
     ("script", "output", "head"),
     [
@@ -150,14 +147,12 @@ def test_a_stage_led_by_a_shell_keyword_is_the_command_after_it(script, output, 
     assert se.shown_by_command(script, output).head == head
 
 
-@GAP
 @pytest.mark.parametrize("script", ["for f in shop/a.py shop/b.py; do sed -n 1,40p $f; done", "F=shop/cart.py; cat $F"])
 def test_a_file_named_by_a_variable_is_not_a_file_named_dollar(script):
     shown = se.shown_by_command(script, "x")
     assert all("$" not in path for path, _, _ in shown.head) and (shown.unplaced or shown.relative)
 
 
-@GAP
 def test_the_cut_a_caller_gives_is_the_cut_the_diff_reader_uses():
     body = "".join(f" line{i:04d} padding padding padding\n" for i in range(100))
     diff = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -1,400 +1,400 @@\n" + body  # whole: 3458 chars, under the cut given
@@ -165,7 +160,6 @@ def test_the_cut_a_caller_gives_is_the_cut_the_diff_reader_uses():
     assert (shown.head, shown.base) == ([("shop/cart.py", 1, 100)], [("shop/cart.py", 1, 100)])
 
 
-@GAP
 def test_a_hunk_past_the_output_cap_is_capped_like_a_read():
     # the same 1000 lines through cat are credited 1-128 and long_output; through a new file's hunk, all 1000
     new = "--- /dev/null\n+++ b/shop/new.py\n@@ -0,0 +1,1000 @@\n" + "".join(f"+x{i}\n" for i in range(400))

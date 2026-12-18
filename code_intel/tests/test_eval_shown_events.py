@@ -65,21 +65,35 @@ def test_the_lines_a_command_put_on_the_screen(script, output, head):
 
 
 @pytest.mark.parametrize(
-    ("script", "output"),
+    ("script", "output", "paths"),
     [
-        ("tail -n 30 shop/cart.py", "x"),  # the last lines of a file of unknown length
-        ("sed -n '/def total/,/^def /p' shop/cart.py", "def total(): ..."),
-        ("rg total shop", "shop/cart.py:    return total"),  # no line numbers
-        ("git --no-pager show HEAD~1:shop/cart.py | sed -n '1,40p'", "def total(): ..."),
-        ("cat shop/a.py shop/b.py | grep -n x", "3:x"),  # numbers of a stream of two files
-        ("nl -ba shop/cart.py | awk 'NR>3'", "     4\tx"),
-        ("rg -l total shop | xargs sed -n '1,20p'", "def total(): ..."),  # files the record does not name
-        ("python3 - <<'EOF'\nprint(open('shop/cart.py').read())\nEOF", "def total(): ..."),
+        ("tail -n 30 shop/cart.py", "x", ["shop/cart.py"]),  # the last lines of a file of unknown length
+        ("sed -n '/def total/,/^def /p' shop/cart.py", "def total(): ...", ["shop/cart.py"]),
+        ("git --no-pager show HEAD~1:shop/cart.py | sed -n '1,40p'", "def total(): ...", ["shop/cart.py"]),
+        ("cat shop/a.py shop/b.py | grep -n x", "3:x", ["shop/a.py", "shop/b.py"]),  # numbers of a stream of two files
+        ("nl -ba shop/cart.py | awk 'NR>3'", "     4\tx", ["shop/cart.py"]),
+        ("grep total shop/cart.py", "    return total", ["shop/cart.py"]),  # one file, no numbers
+        ("awk '/total/' shop/cart.py", "    return total", ["shop/cart.py"]),
     ],
 )
-def test_code_a_command_printed_with_nothing_to_place_it_is_unplaced(script, output):
+def test_a_named_file_printed_with_nothing_to_place_it_makes_only_that_file_partial(script, output, paths):
     shown = se.shown_by_command(script, output)
-    assert (shown.head, shown.unplaced) == ([], True)
+    assert (shown.head, shown.unplaced, sorted(shown.partial_paths)) == ([], False, paths)
+
+
+@pytest.mark.parametrize(
+    ("script", "output"),
+    [
+        ("rg total shop", "shop/cart.py:    return total"),  # no line numbers, files of a folder
+        ("grep -r total shop", "shop/cart.py:    return total"),
+        ("rg -l total shop | xargs sed -n '1,20p'", "def total(): ..."),  # files the record does not name
+        ("python3 - <<'EOF'\nprint(open('shop/cart.py').read())\nEOF", "def total(): ..."),
+        ("cat $F", "def total(): ..."),
+    ],
+)
+def test_code_printed_from_files_the_record_does_not_name_makes_the_draw_partial(script, output):
+    shown = se.shown_by_command(script, output)
+    assert (shown.head, shown.unplaced, shown.partial_paths) == ([], True, {})
 
 
 @pytest.mark.parametrize(
@@ -131,40 +145,49 @@ def test_a_diff_a_command_printed_shows_both_sides_of_the_rows_it_printed():
     )
 
 
-def test_a_diff_saved_cut_is_placed_by_its_hunk_headers():
-    out = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,9 +35,11 @@ def total(items):\n x\n" + "y" * se.CUT
+def test_a_diff_saved_cut_shows_the_rows_saved_and_its_open_hunks_file_is_partial():
+    out = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,9 +35,11 @@ def total(items):\n x\n+" + "y" * se.CUT  # cut mid-row
     shown = se.shown_by_command("git diff", out)
-    assert (shown.head, shown.base) == ([("shop/cart.py", 35, 45)], [("shop/cart.py", 33, 41)])
+    assert (shown.head, shown.base) == ([("shop/cart.py", 35, 36)], [("shop/cart.py", 33, 33)])
+    assert shown.partial_paths == {"shop/cart.py": {"long_output"}}  # its hunk ran on past the save
+    whole = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,9 +35,11 @@\n x\n+y\n"  # | head: what was printed, whole
+    assert se.shown_by_command("git diff | head -5", whole).partial_paths == {}
 
 
-LONG = "x\n" * se.CUT  # a saved output cut at the saver's length: how long the real one was is unknown
+LONG = ("y" * 39 + "\n") * 100  # 4000 bytes of 40-byte lines, saved cut at 2000: 50 whole lines saved
 
 
 @pytest.mark.parametrize(
-    ("script", "output", "head", "long"),
+    ("script", "output", "budget", "head", "short"),
     [
-        ("cat shop/cart.py", "x\n" * 40, [("shop/cart.py", 1, END)], False),  # whole and short: all of it was shown
-        ("sed -n '1,200p' shop/cart.py", LONG, [("shop/cart.py", 1, 200)], False),  # under the cap
-        ("cat shop/cart.py", LONG, [("shop/cart.py", 1, 128)], True),  # its end unknown: only its head is placed
-        ("sed -n '1,400p' shop/cart.py", LONG, [("shop/cart.py", 1, 128), ("shop/cart.py", 273, 400)], True),
-        (
+        ("cat shop/cart.py", "x\n" * 40, 0, [("shop/cart.py", 1, END)], []),  # whole and short: all of it was shown
+        ("cat shop/cart.py", LONG, 0, [("shop/cart.py", 1, 50)], ["shop/cart.py"]),  # strict: the saved prefix only
+        ("sed -n '1,200p' shop/cart.py", LONG, 0, [("shop/cart.py", 1, 50)], ["shop/cart.py"]),
+        ("sed -n '1,200p' shop/cart.py", LONG, 40000, [("shop/cart.py", 1, 200)], []),  # 125 + 125 lines of 160 bytes
+        ("sed -n '1,400p' shop/cart.py", LONG, 40000, [("shop/cart.py", 1, 125), ("shop/cart.py", 276, 400)], ["shop/cart.py"]),
+        ("cat shop/cart.py", LONG, 40000, [("shop/cart.py", 1, 125)], ["shop/cart.py"]),  # its end unknown: head only
+        (  # two reads share the budget in output order: the second's head is what the first left
             "sed -n '1,100p' shop/a.py; sed -n '1,200p' shop/b.py",
             LONG,
-            [("shop/a.py", 1, 100), ("shop/b.py", 1, 28), ("shop/b.py", 73, 200)],
-            True,
+            40000,
+            [("shop/a.py", 1, 100), ("shop/b.py", 1, 25), ("shop/b.py", 76, 200)],
+            ["shop/b.py"],
         ),
+        ("grep -n x shop/z.py; sed -n '1,400p' shop/cart.py", LONG, 0, [], ["shop/cart.py"]),  # after other output: none
     ],
 )
-def test_a_long_read_saved_cut_shows_only_what_the_runners_output_cap_let_through(script, output, head, long):
-    shown = se.shown_by_command(script, output)
-    assert (shown.head, shown.long_output) == (head, long)
+def test_a_read_saved_cut_is_credited_only_with_what_reached_the_model(script, output, budget, head, short):
+    shown = se.shown_by_command(script, output, output_bytes=budget)
+    shown.head = [s for s in shown.head if s[0] != "shop/z.py"]
+    assert (shown.head, sorted(p for p, why in shown.partial_paths.items() if "long_output" in why)) == (head, short)
 
 
-def test_the_output_cap_is_the_runners_and_can_be_turned_off():
-    assert se.shown_by_command("sed -n '1,400p' shop/cart.py", LONG, output_lines=0).head == [("shop/cart.py", 1, 400)]
+def test_the_cap_and_its_assumption_are_in_the_manifest():
     m = se.manifest(codex(run("cat shop/cart.py", LONG)))
-    assert (m["reasons"], m["shown"][0]["end"]) == ({"long_output": 1}, 128)
-    assert se.manifest(codex(run("cat shop/cart.py", LONG)), output_lines=0)["partial"] is False
+    assert (m["partial"], m["partial_paths"], m["path_reasons"], m["shown"][0]["end"]) == (False, ["shop/cart.py"], {"long_output": 1}, 50)
+    assert m["cap"] == {"mode": "strict", "output_bytes": 0, "line_bytes": se.LINE_BYTES, "cut": se.CUT}
+    assert se.manifest(codex(run("cat shop/cart.py", LONG)), output_bytes=40000)["cap"]["mode"] == "bytes"
+    assert se.manifest(codex(run("cat shop/cart.py", None)))["reasons"] == {"events_bare": 1}  # no output saved
 
 
 def test_a_path_left_absolute_without_a_root_says_so_and_with_one_is_the_repos():
@@ -187,8 +210,9 @@ def codex(*events: dict | str) -> dict:
     return {"tool_events": list(events)}
 
 
-def run(script: str, reply: str = "") -> dict:
-    return {"type": "command_execution", "command": ["bash", "-lc", script], "reply": reply}
+def run(script: str, reply: str | None = "") -> dict:
+    event = {"type": "command_execution", "command": ["bash", "-lc", script]}
+    return event if reply is None else event | {"reply": reply}
 
 
 def test_a_codex_draws_manifest_has_every_span_with_what_showed_it():
@@ -219,7 +243,10 @@ def test_a_record_that_cannot_rule_a_line_out_says_why():
     claude = {"mcp_items": [{"tool": "search", "arguments": {}, "error": None, "reply": REPLY}]}
     m = se.manifest(claude)
     assert (m["partial"], m["reasons"], [s["by"] for s in m["shown"]]) == (True, {"reads_not_saved": 1}, ["mcp_reply"])
-    assert se.manifest(codex(run("tail -n 30 shop/cart.py", "x")))["reasons"] == {"unplaced": 1}
+    m = se.manifest(codex(run("tail -n 30 shop/cart.py", "x")))
+    assert (m["partial"], m["partial_paths"], m["path_reasons"]) == (False, ["shop/cart.py"], {"unplaced": 1})
+    assert se.manifest(codex(run("cat $F", "x")))["reasons"] == {"unplaced": 1}
+    assert se.manifest(codex({"type": "collab_call", "text": "?"}))["reasons"] == {"unknown_events": 1}
 
 
 def test_events_saved_without_their_content_cannot_prove_a_line_unshown():
@@ -266,8 +293,11 @@ def test_the_command_line_writes_one_manifest_per_draw_and_prints_counts_only(tm
     counts = json.loads(capsys.readouterr().out)
     assert counts == {
         "draws": 1,
-        "partial": 1,
-        "partial_by_reason": {"unplaced": 1},
+        "partial": 0,
+        "partial_by_reason": {},
+        "with_partial_paths": 1,  # the tail of shop/cart.py: that file only
+        "partial_paths_by_reason": {"unplaced": 1},
         "spans_by": {"file_read": 1},
         "commands": {"placed": 1, "unplaced": 1},
+        "cap": {"strict:0": 1},
     }
