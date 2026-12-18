@@ -209,3 +209,28 @@ def test_only_a_commands_completed_event_is_read():
 )
 def test_a_print_is_read_off_its_command_word(command, level):
     assert uw.read_level(uw.reads([_event("item.completed", command)]), uw.gold_span(GOLD)) == level
+
+
+@pytest.mark.parametrize(
+    ("command", "level"),
+    [
+        ("bash -lc 'sed -n 30,60p shop/cart.py 2>/dev/null'", "lines"),  # only stderr went away
+        ("bash -lc 'cat shop/cart.py >&2'", "lines"),  # to stderr, which the event's output holds
+        ("bash -lc 'cat shop/cart.py >> /tmp/all'", "file"),
+        ("bash -lc 'cat shop/cart.py &> /tmp/all'", "file"),
+        ("bash -lc 'nl -ba shop/cart.py | sed -n 30,60p > /tmp/s; sed -n 35,45p shop/cart.py'", "lines"),  # the second
+    ],
+)
+def test_a_segment_whose_output_went_to_a_file_prints_nothing(command, level):
+    assert uw.read_level(uw.reads([_event("item.completed", command)]), uw.gold_span(GOLD)) == level
+
+
+def test_a_no_graph_gold_is_grounding_only_when_every_claim_there_was_noted():
+    """The no-graph arm drops claims one by one and notes each: the gold is lost to grounding when every place a unit
+    raised at it has a note."""
+    draw = answer(raised=[38, 44])
+    del draw["stats"]["pre_gate_issues"]
+    draw["notes"] = ["not on the change (diff only): x (shop/cart.py:38)"]
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] != "grounding"
+    draw["notes"].append("not on the change (diff only): y (shop/cart.py:44)")
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "grounding"

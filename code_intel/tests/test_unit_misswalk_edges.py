@@ -267,7 +267,6 @@ def test_coverage_rows_as_the_builder_writes_them_are_checked_against_the_review
 # -- second pass, on the fixed walk ------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="one diff-only note at the gold makes it grounding, though another claim there went on")
 def test_a_no_graph_gold_with_one_claim_through_grounding_is_not_grounding():
     """The no-graph arm's grounding drops each claim on its own: here the claim at 31 is near a changed line and goes
     on (verified, ranked first), the one at 50 is not and is noted. Both are at the gold (40-42, ten lines either
@@ -279,7 +278,6 @@ def test_a_no_graph_gold_with_one_claim_through_grounding_is_not_grounding():
     assert where(answer, "u1") == "kept"
 
 
-@pytest.mark.xfail(strict=True, reason="a print whose stdout went to a file, or whose output is only an error, reads as lines")
 @pytest.mark.parametrize(
     ("command", "output", "exit_code"),
     [
@@ -292,7 +290,6 @@ def test_a_print_redirected_away_is_not_a_lines_read(command, output, exit_code)
     assert uw.read_level(uw.reads([event(command, output, exit_code)]), uw.gold_span(GOLD)) != "lines"
 
 
-@pytest.mark.xfail(strict=True, reason="the 'No such file' search is not anchored: another file's name can end in this one's")
 def test_a_missing_file_whose_name_ends_in_the_golds_does_not_fail_its_print():
     """cart.py is missing; art.py printed whole (59 lines, not cut)."""
     out = "cat: cart.py: No such file or directory\n" + "".join(f"l{i}\n" for i in range(1, 60))
