@@ -2,7 +2,7 @@
 
 A review agent that only reads code-intel's flags can pass over what code-intel's review concluded. This reads a
 stored review output (``code-intel review --format json``, or a list of its issues), takes the change's issues in the
-order the review ranked them, and numbers them F1, F2, ... The review skill shows the list when it loads and asks for a
+order the review ranked them, and numbers them F1, F2, ..., each with all its evidence rows. The review skill shows the list when it loads and asks for a
 CONFIRMED or REFUTED line on every number. Each site is written ``(path:line)``, as in the review context, so a tool
 relay keeps it. The bugs already there and the design notes are not listed: they are not this change's findings.
 """
@@ -15,8 +15,6 @@ from typing import Any
 
 SCHEMA = "code-intel.review-findings/1"
 HEADING = "## CODE-INTEL FINDINGS:"
-#: evidence rows shown under each finding; the model queries code-intel for the rest
-EVIDENCE = 3
 #: a finding with no ``source`` came from the model's pass of code-intel's review
 _SOURCE = {"graph": "from code-intel's checks"}
 
@@ -49,10 +47,10 @@ def markdown(rows: list[dict[str, Any]] | None) -> str:
             "the output of `code-intel review --format json`)"
         )
     last = f": answer each one, F1 to F{len(rows)}" if rows else ""
-    lines = [f"{HEADING} {len(rows)} raised by code-intel's review of this change{last}"]
-    for row in rows:
+    lines = [f"{HEADING} {len(rows)} of {len(rows)} raised by code-intel's review of this change{last}"]
+    for row in rows:  # every finding, each with every evidence row: none is cut for length
         lines.append(_head(row))
-        lines += [f"    evidence: {_cite(c)}" for c in (row.get("evidence") or [])[:EVIDENCE]]
+        lines += [f"    evidence: {_cite(c)}" for c in row.get("evidence") or []]
     return "\n".join(lines)
 
 
