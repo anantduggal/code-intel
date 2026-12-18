@@ -664,6 +664,9 @@ _NAMES = [
     "test_item_2_add_item",
     "test_price_of_rounding",
     "test_v2_price_of",
+    "test_item_2_add_item_item",
+    "test_api-v2_route",
+    "test_tot",
 ]
 
 
@@ -672,7 +675,9 @@ def test_the_word_index_finds_exactly_the_names_the_word_pattern_matches() -> No
 
     selector = Selector.__new__(Selector)
     selector.__dict__["_normalized_names"] = _NAMES
-    for name in ["total", "Cart.total", "cart_total", "CartTotal", "add_item", "item_2", "price_of", "v2_price", "of_empty_cart"]:
+    leaves = ["total", "Cart.total", "cart_total", "CartTotal", "add_item", "item_2", "price_of", "v2_price", "of_empty_cart"]
+    # an internal "__", a word twice in one name, a regex metacharacter, a leaf under 4 characters
+    for name in [*leaves, "cart__total", "item", "api-v2", "tot"]:
         leaf = tf._name_leaf(name)
         pattern = tf._name_pattern(name)
         assert (leaf is None) == (pattern is None)
@@ -730,3 +735,39 @@ def test_a_selector_reads_the_test_side_parameters_once_however_many_targets_it_
     selector = Selector(mem, roots={"": repo})
     assert [_key(selector.select([t])) for t in targets] == expected
     assert reads[0] == 1 and any(hit[1] == "fixture" for key in expected for hit in key)
+
+
+def _fixture_users_before(view, fixtures):
+    """``_fixture_users`` as it was before the test-side parameters were read once (verbatim): the reference."""
+    from code_intel.advanced import tests_for as tf
+
+    if not fixtures:
+        return []
+    names = {f.name for f, _, _, _ in fixtures.values()}
+    params = {nid: ps for nid, text in view.test_side_params().items() if (ps := set(tf._PARAM_NAME.findall(text or ""))) & names}
+    infos = view.infos(params)
+    out = []
+    for fixture, score, depth, may in fixtures.values():
+        scope = os.path.dirname(fixture.file_path)
+        same_file_only = os.path.basename(fixture.file_path) != "conftest.py"
+        for nid, ps in params.items():
+            info = infos.get(nid)
+            if info is None or fixture.name not in ps or info.id == fixture.id:
+                continue
+            in_scope = (info.file_path == fixture.file_path) if same_file_only else (not scope or info.file_path.startswith(scope + "/"))
+            if in_scope:
+                out.append((info, fixture, score, depth, may))
+    return out
+
+
+def test_reading_the_test_side_parameters_once_selects_what_the_former_pass_selected(shop_both, monkeypatch) -> None:
+    from code_intel.advanced import tests_for as tf
+
+    _, mem, graph, repo = shop_both
+    targets = _shop_targets(mem, graph)
+    shared = Selector(mem, roots={"": repo})
+    got = [_key(shared.select([t])) for t in targets]
+    monkeypatch.setattr(tf, "_fixture_users", lambda view, fixtures, _side=None: _fixture_users_before(view, fixtures))
+    before = Selector(mem, roots={"": repo})
+    assert [_key(before.select([t])) for t in targets] == got
+    assert any(hit[1] == "fixture" for key in got for hit in key)
