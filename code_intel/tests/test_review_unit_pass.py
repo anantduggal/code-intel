@@ -7,6 +7,7 @@ import json
 import sys
 import types
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -403,3 +404,66 @@ def test_a_units_claim_names_its_unit_unless_the_model_named_a_symbol():
     assert unit_pass._claim(claim, unit) == claim | {"symbol": "total", "unit": unit.id}  # about the change, by its unit
     assert unit_pass._claim(claim | {"symbol": "checkout"}, unit)["symbol"] == "checkout"  # the model's own stands
     assert "symbol" not in unit_pass._claim(claim, module)  # a module block names no symbol
+
+
+def test_code_intels_own_findings_are_not_put_to_the_verifier(shop, units):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Issue
+
+    report = review(shop.path, "HEAD~1..HEAD")
+    made, _ = unit_pass.build_units(report, graph=True, repo=shop.path)
+    proved = Issue("blocker", "shop/cart.py", 3, "a removed name is still imported", source="graph")
+    merged = Issue("major", "shop/cart.py", 2, "the model's sentence on a graph finding", source="model+graph")
+    asked: list[str] = []
+    said = json.dumps({"wrong_at_this_commit": "yes", "proof": "return None"})  # would drop a model claim
+    out, records = unit_pass.verify(shop.path, report, [proved, merged], made, lambda p, _m: asked.append(p) or said, "c")
+    assert asked == [] and out == [proved, merged]  # no call; a model's judgement never removes code-intel's own
+    assert [(r["outcome"], r["kept"]) for r in records] == [("graph", True), ("graph", True)]
+
+
+@pytest.mark.parametrize(
+    "proof, quoted",
+    [
+        ("shop/cart.py", False),  # the body's path line
+        ("ITS DIRECT CALLERS:", False),  # a heading
+        ("… 3 lines …", False),  # a gap row
+        ("flag [4b5c1189891a] contract-change (shop/cart.py:3): `total` now returns None", False),  # a flag row
+        ("[base: these lines as they were before the change]", False),  # the base window's heading
+        ("return total(items) + 1", True),  # the code of a caller row
+        ("total = compute(items)", True),  # either side of a callee row
+        ("def compute(items):", True),
+    ],
+)
+def test_a_proof_quotes_code_rows_only_never_a_path_heading_flag_or_gap(proof, quoted):
+    shown = "\n".join(
+        [
+            "[base: these lines as they were before the change]",
+            "   b2  return sum(items)",
+            "ITS DIRECT CALLERS:",
+            "shop/api.py:5 in checkout:  return total(items) + 1",
+            "ITS DIRECT CALLEES:",
+            "shop/cart.py:3:  total = compute(items)  ->  shop/calc.py:9:  def compute(items):",
+            "flag [4b5c1189891a] contract-change (shop/cart.py:3): `total` now returns None",
+            "shop/cart.py",
+            "    1 | def total(items):",
+            "      … 3 lines …",
+        ]
+    )
+    assert unit_pass._quoted(" ".join(proof.split()), shown) is quoted
+
+
+def test_the_flags_a_verify_call_is_shown_are_those_on_the_findings_side():
+    from types import SimpleNamespace
+
+    from code_intel.review.issues import Issue
+
+    def flag(line: int, side: str, rule: str) -> Any:
+        return SimpleNamespace(path="shop/m.py", line=line, side=side, id=rule, rule=rule, title=rule)
+
+    report: Any = SimpleNamespace(findings=[flag(5, "LEFT", "removed-still-referenced"), flag(5, "RIGHT", "contract-change")])
+    gone = Shown("gone", [("shop/m.py", 5, 6, "base-body")], "removed")
+    gone.span = (5, 6)  # pyright: ignore[reportAttributeAccessIssue]
+    at_base = unit_pass.evidence(report, gone, Issue("minor", "shop/m.py", 5, "x", side="LEFT"), graph=True) or ""
+    assert "removed-still-referenced" in at_base and "contract-change" not in at_base  # base lines: base flags only
+    at_head = unit_pass.evidence(report, None, Issue("minor", "shop/m.py", 5, "x"), graph=True) or ""
+    assert "contract-change" in at_head and "removed-still-referenced" not in at_head

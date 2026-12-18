@@ -417,7 +417,7 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
         result.issues = [i for i in kept if i.severity != "pre-existing"]
         result.pre_existing += [i for i in kept if i.severity == "pre-existing"]  # the bugs already there, apart
         result.checked_by = verify_model
-    unit_pass.record(report, ran, records, graph=graph, verify_calls=len(records))
+    unit_pass.record(report, ran, records, graph=graph, verify_calls=sum(r["outcome"] != "graph" for r in records))
     return result
 
 

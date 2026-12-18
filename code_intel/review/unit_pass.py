@@ -149,10 +149,13 @@ def evidence(report: Report, unit: Any, issue: Issue, *, graph: bool) -> str | N
         part = fields.get(key)
         if part:
             rows += [f"{title}:", *str(part).splitlines()]
-    span = tuple(getattr(unit, "span", ()) or ()) if unit is not None else ()
+    # the flags on the issue's side: a removed unit's span and a LEFT issue's line are base lines, the rest head lines
+    base = getattr(issue, "side", "") == "LEFT"
+    on_side = unit is not None and (getattr(unit, "kind", "") == "removed") is base
+    span = tuple(getattr(unit, "span", ()) or ()) if on_side else ()
     lo, hi = span if len(span) == 2 else ((issue.line or 0) - VERIFY_LINES, (issue.line or 0) + VERIFY_LINES)
     for f in report.findings:
-        if f.path == issue.path and f.line is not None and lo <= f.line <= hi:
+        if f.path == issue.path and f.line is not None and lo <= f.line <= hi and (f.side == "LEFT") is base:
             rows.append(f"flag [{f.id}] {f.rule} ({f.path}:{f.line}): {f.title}")
     return "\n".join(rows)
 
@@ -276,13 +279,31 @@ _PROOF_NUMBER = re.compile(r"^\s*b?\d+(?:\s+[-+|])?\s+")
 QUOTE_MIN = 8
 
 
+#: A row of code-intel's evidence that shows code: a caller ("path:12 in fn:  <call line>") or either side of a callee
+#: ("path:12:  <call line>  ->  path:30:  <def line>"). Headings, flag rows and test ids show no code.
+_EVIDENCE_CODE = re.compile(r"^\S+?:\d+(?: in [^:]+)?:\s+(\S.*)$")
+
+
+def _code_rows(shown: str) -> list[str]:
+    """The rows of *shown* that are code, whitespace joined: the numbered rows of the window, the unit's body and its
+    diff (their numbering left out), and the code in code-intel's caller and callee rows. A file path, a heading, a
+    flag row or a "… N lines …" gap is not code, so a proof cannot quote it."""
+    rows: list[str] = []
+    for raw in shown.splitlines():
+        if m := _NUMBERED.match(raw):
+            rows.append(raw[m.end() :])
+            continue
+        rows += [e.group(1) for part in raw.split("  ->  ") if (e := _EVIDENCE_CODE.match(part.strip()))]
+    return [joined for r in rows if (joined := " ".join(r.split()))]
+
+
 def _quoted(proof: str, shown: str) -> bool:
-    """Whether *proof* quotes code the checker was shown: within one shown line (whitespace aside), and either that
-    whole line or at least :data:`QUOTE_MIN` non-space characters of it. The shown lines' numbering is left out, and
-    the proof counts as written or with a leading number left out, so a line copied with its number counts and so does
-    code that itself starts with one (``1 + offset``). A fragment such as ``return``, a bracket or a line number quotes
-    nothing, so it cannot drop a finding."""
-    lines = [" ".join(_NUMBERED.sub("", raw, count=1).split()) for raw in shown.splitlines()]
+    """Whether *proof* quotes code the checker was shown: within one code row (:func:`_code_rows`; whitespace aside),
+    and either that whole row or at least :data:`QUOTE_MIN` non-space characters of it. The proof counts as written or
+    with a leading number left out, so a line copied with its number counts and so does code that itself starts with
+    one (``1 + offset``). A fragment such as ``return``, a bracket, a line number, a path or a heading quotes nothing,
+    so it cannot drop a finding."""
+    lines = _code_rows(shown)
     for said in {" ".join(proof.split()), " ".join(_PROOF_NUMBER.sub("", proof.strip(), count=1).split())}:
         enough = len(said.replace(" ", "")) >= QUOTE_MIN
         if said and any(said == line or (enough and said in line) for line in lines):
@@ -324,13 +345,20 @@ def verify(
     """One verify call per finding (:data:`VERIFY_PROMPT`), with code-intel's evidence for it (:func:`evidence`; none
     without the *graph*): kept unless the answer is "yes, wrong at this commit" with a quoted line of the code it was
     shown. A kept finding the answer says the base already had (``"at_base": "yes"``) becomes pre-existing, as a
-    reviewer's ``"new": false`` does (a blocker stays one). Returns the kept issues and one record per finding."""
+    reviewer's ``"new": false`` does (a blocker stays one). Code-intel's own findings (source ``graph`` or
+    ``model+graph``) are not put to the verifier: they rest on proof or on a rule, and a model's judgement never
+    removes one (as in :mod:`code_intel.review.crosscheck`); they are recorded as ``graph``. Returns the kept issues
+    and one record per finding."""
     from code_intel.review.llm import _answer_object
 
     kept: list[Issue] = []
     records: list[dict[str, Any]] = []
     for issue in issues:
         unit = _unit_of(units, issue)
+        if "graph" in issue.source:
+            kept.append(issue)
+            records.append({"unit": getattr(unit, "id", ""), "path": issue.path, "line": issue.line, "outcome": "graph", "kept": True})
+            continue
         fields = _Blank(unit.fields()) if unit is not None else _Blank()
         code = _around(repo, report, issue.path, issue.line, getattr(issue, "side", ""))
         cited = evidence(report, unit, issue, graph=graph)
