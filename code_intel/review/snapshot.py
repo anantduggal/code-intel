@@ -6,7 +6,7 @@ points, dead code) and without the slow, repo-global ones (communities, processe
 indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched; the
 folder goes when the review ends, also when it is stopped (:mod:`code_intel.review.scratch`).
 
-Cache each graph by Git tree and build code so a source-reader change can reuse both sides.
+Prefer an exact cached tree, then update the PR base or the nearest cached ancestor of a missing base.
 """
 
 from __future__ import annotations
@@ -22,14 +22,19 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 from code_intel.graph import KnowledgeGraph
+from code_intel.review.cache_versions import GraphReader, compatible_versions
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.sources import WORKTREE, Snapshot
 from code_intel.review.sources import read_blob as read_blob
+from pipeline.build_memory import build_collection_interval
+from pipeline.parse_cache import release_build_trees, with_parse_session
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
@@ -119,6 +124,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
         raise read_error
 
 
+@build_collection_interval()
+@with_parse_session
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
     """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
     TS/JS at its real paths, as ``code-intel build --repo`` builds it."""
@@ -133,6 +140,7 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     graph = detect_entry_points(graph, root)
     graph = analyze_heritage(graph, symtab, root)
     graph = analyze_types(graph, symtab, root)
+    release_build_trees()
     graph = detect_dead_code(graph, root)
     return graph
 
@@ -165,7 +173,8 @@ def _plans(
 #: own logic (its checks, facts, prompts, verifier) reads a snapshot and is not here, so two versions of the review
 #: share one cached build of the same tree: a paired comparison of a review change costs no second build.
 _GRAPH_CODE = ("pipeline", "code_intel/graph", "code_intel/graph.py", "code_intel/repo_config.py",
-               "code_intel/models.py", "code_intel/constants.py", "code_intel/review/snapshot.py")
+               "code_intel/models.py", "code_intel/constants.py", "code_intel/review/snapshot.py",
+               "code_intel/review/refresh.py", "code_intel/freshness/refresh.py", "code_intel/freshness/delta.py")
 
 
 def _code_version() -> str:
@@ -180,10 +189,10 @@ def _code_version() -> str:
     return h.hexdigest()[:12]
 
 
-#: Base and head build at once only for a tree of at most this many files. A build's memory grows with the tree: a
-#: 43,000-file repository peaked at 26-32 GB per side, so two at once could exhaust the machine. Above it they build
-#: in turn. CODE_INTEL_REVIEW_AT_ONCE=1 or 0 forces either way.
-AT_ONCE_MAX_FILES = 10_000
+@dataclass(frozen=True)
+class _Seed:
+    sha: str
+    graph: KnowledgeGraph
 
 
 class SnapshotBuilder:
@@ -205,23 +214,26 @@ class SnapshotBuilder:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def at(self, ref: str) -> Snapshot:
+    def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
+        source = _Seed(seed.sha, seed.graph) if seed is not None and seed.sha != WORKTREE else None
         if ref == WORKTREE:
             files = sorted(set(tracked_worktree(self.repo)))
-            return Snapshot(ref, WORKTREE, self.repo, build_graph(self.repo, files, self.log), files)
+            graph = _derive(self.repo, WORKTREE, self.repo, files, source, self.log)
+            return Snapshot(ref, WORKTREE, self.repo, graph, files)
         sha = resolve_ref(self.repo, ref)
-        graph, files, _ = commit_side(self.repo, sha, self._scratch.path / sha, self.cache_dir, self._version, self.log)
-        return Snapshot(ref, sha, self._scratch.path / sha, graph, files, repo=self.repo)
+        root = self._scratch.path / sha
+        graph, files, _ = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
+        return Snapshot(ref, sha, root, graph, files, repo=self.repo)
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
 
-        Two commits build at once, each in its own ``python -m code_intel.review.side`` process: the builds are
-        independent and CPU-bound, so a large repository's review waits about one build instead of two, for the
-        graphs :meth:`at` builds. A working tree, one commit twice, or a tree too large for two builds' memory
-        (:data:`AT_ONCE_MAX_FILES`) builds here, in turn. A side that fails raises with its process's reason."""
-        shas = [ref if ref == WORKTREE else resolve_ref(self.repo, ref) for ref in (base, head)]
-        if WORKTREE in shas or shas[0] == shas[1] or not self._at_once(shas[1]):
+        Build the base first so even a cache-free review can update its head.
+        Explicit parallel mode remains available for comparing independent builds."""
+        if os.environ.get("CODE_INTEL_REVIEW_AT_ONCE") != "1" or WORKTREE in (base, head):
+            return self._in_turn(base, head)
+        shas = [resolve_ref(self.repo, ref) for ref in (base, head)]
+        if shas[0] == shas[1]:
             return self._in_turn(base, head)
         procs: list[tuple[str, subprocess.Popen[bytes], Path]] = []
         try:
@@ -237,13 +249,6 @@ class SnapshotBuilder:
         return (Snapshot(base, shas[0], self._scratch.path / shas[0], bgraph, bfiles, repo=self.repo),
                 Snapshot(head, shas[1], self._scratch.path / shas[1], hgraph, hfiles, repo=self.repo),
                 {"base_graph_s": bsecs, "head_graph_s": hsecs, "graphs_at_once": 1})
-
-    def _at_once(self, sha: str) -> bool:
-        """Whether two builds of the tree at *sha* fit at once: by its size, unless CODE_INTEL_REVIEW_AT_ONCE says."""
-        forced = os.environ.get("CODE_INTEL_REVIEW_AT_ONCE", "")
-        if forced in ("0", "1"):
-            return forced == "1"
-        return len(tracked_at(self.repo, sha)) <= AT_ONCE_MAX_FILES
 
     def _start_side(self, sha: str) -> tuple[str, subprocess.Popen[bytes], Path]:
         work = self._scratch.path / f"side-{sha}"
@@ -269,7 +274,7 @@ class SnapshotBuilder:
         secs: dict[str, float] = {"graphs_at_once": 0}
         for name, ref in (("base", base), ("head", head)):
             t = time.perf_counter()
-            sides.append(self.at(ref))
+            sides.append(self.at(ref, seed=sides[0] if sides else None))
             secs[f"{name}_graph_s"] = round(time.perf_counter() - t, 3)
         return sides[0], sides[1], secs
 
@@ -287,7 +292,7 @@ def _quiet(_message: str) -> None:
 
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
-                log: Callable[[str], None] = _quiet) -> tuple[KnowledgeGraph, list[str], float]:
+                log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> tuple[KnowledgeGraph, list[str], float]:
     """One commit of *repo*, extracted into *root*: its files, its graph (built, or read from *cache_dir*) and the
     seconds that took. A module function, so a worker process can run it for one side of a review."""
     t = time.perf_counter()
@@ -295,36 +300,88 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         root.mkdir(parents=True)
         extract(repo, sha, root)
     files = [f for f in tracked_at(repo, sha) if (root / f).is_file()]  # export-ignore'd files are absent
-    return _cached(repo, sha, root, files, cache_dir, version, log), files, round(time.perf_counter() - t, 3)
+    return _cached(repo, sha, root, files, cache_dir, version, log, seed), files, round(time.perf_counter() - t, 3)
+
+
+def _load(path: Path) -> KnowledgeGraph | None:
+    try:
+        with path.open("rb") as f:
+            graph = GraphReader(f).load()
+        if isinstance(graph, KnowledgeGraph):
+            return graph
+    except FileNotFoundError:
+        return None
+    except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError, ValueError) as exc:
+        logger.info("Skipping unreadable review cache %s (%s)", path, exc)
+    return None
+
+
+def _ancestors(repo: Path, sha: str) -> Iterator[tuple[str, str]]:
+    """Nearest by parent hops, first parent on ties. Commit dates need not follow ancestry."""
+    history = str(git(repo, "log", "--format=%H %T %P", sha, "--"))
+    rows = {key: (tree, parents) for key, tree, *parents in map(str.split, history.splitlines())}
+    pending = deque([sha])
+    seen = {sha}
+    while pending:
+        key = pending.popleft()
+        tree, parents = rows[key]
+        if key != sha:
+            yield key, tree
+        for parent in parents:
+            if parent not in seen and parent in rows:
+                seen.add(parent)
+                pending.append(parent)
+
+
+def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
+    cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
+    if cached:
+        for commit, tree in _ancestors(repo, sha):
+            if tree in cached and (graph := _load(cached.pop(tree))) is not None:
+                return _Seed(commit, graph)
+    return None
+
+
+def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | None,
+            log: Callable[[str], None]) -> KnowledgeGraph:
+    reason = "no compatible cached ancestor"
+    if seed is not None:
+        if seed.sha == sha:
+            return seed.graph
+        from code_intel.review.refresh import update
+
+        result = update(repo, seed.sha, sha, seed.graph, root, files, log)
+        if isinstance(result, KnowledgeGraph):
+            log(f"Review graph refreshed from {seed.sha[:12]} to {sha[:12]}")
+            return result
+        reason = result.reason
+    message = f"Full review build for {sha[:12]} ({reason})"
+    logger.info(message)
+    log(message)
+    return build_graph(root, files, log)
 
 
 def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path | None, version: str,
-            log: Callable[[str], None]) -> KnowledgeGraph:
+            log: Callable[[str], None], seed: _Seed | None) -> KnowledgeGraph:
     if cache_dir is None:
-        return build_graph(root, files, log)
-    from code_intel.review.cache_versions import GraphReader, compatible_versions
-
+        return _derive(repo, sha, root, files, seed, log)
     tree = tree_id(repo, sha)
     path = cache_dir / f"{tree}-{version}.pickle"
     for candidate in compatible_versions(version, root):
-        hit = cache_dir / f"{tree}-{candidate}.pickle"
-        if not hit.is_file():
-            continue
-        try:
-            with hit.open("rb") as f:
-                graph = GraphReader(f).load()
-            if isinstance(graph, KnowledgeGraph):
-                log(f"Reused review snapshot {tree[:12]} ({candidate})")
-                return graph
-        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError, ValueError) as exc:
-            logger.info("Skipping unreadable review cache %s (%s)", hit, exc)
-    graph = build_graph(root, files, log)
+        graph = _load(cache_dir / f"{tree}-{candidate}.pickle")
+        if graph is not None:
+            log(f"Review graph cache hit for {sha[:12]}")
+            return graph
+    source = seed or _nearest(repo, sha, cache_dir, version)
+    graph = _derive(repo, sha, root, files, source, log)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        with open(tmp, "wb") as f:
-            pickle.dump(graph, f, protocol=5)
-        tmp.replace(path)
+        # Concurrent PRs can share a base. Never share a half-written temporary file.
+        with tempfile.TemporaryDirectory(dir=cache_dir) as folder:
+            tmp = Path(folder) / "graph"
+            with tmp.open("wb") as f:
+                pickle.dump(graph, f, protocol=5)
+            tmp.replace(path)
     except OSError as exc:
         logger.info("review cache not written (%s)", exc)
     return graph

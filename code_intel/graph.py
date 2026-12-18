@@ -155,10 +155,20 @@ class KnowledgeGraph:
                 del self._nodes[nid]
         return removed_ids
 
-    def remove_edges_for_sources(self, source_ids: set[str]) -> int:
-        """Remove all edges whose source_id is in source_ids. Returns count removed."""
+    def remove_edges_for_sources(self, source_ids: set[str], *, recheck_files: set[str] | None = None) -> int:
+        """Drop removed sources' edges and recheck unchanged files without losing their parsed definitions."""
         before = len(self._edges)
-        self._edges = [e for e in self._edges if e.source_id not in source_ids]
+        if recheck_files:
+            # Look up the source in place. A broad cascade can cover almost every node.
+            nodes = self._nodes
+            self._edges = [
+                e
+                for e in self._edges
+                if e.source_id not in source_ids
+                and (e.type == EdgeType.DEFINES or (src := nodes.get(e.source_id)) is None or src.file_path not in recheck_files)
+            ]
+        else:
+            self._edges = [e for e in self._edges if e.source_id not in source_ids]
         return before - len(self._edges)
 
     def remove_edges(self, edges: list[Edge]) -> int:

@@ -85,11 +85,14 @@ def _stored_edges(graph: KnowledgeGraph) -> dict[EdgeKey, Edge]:
     return kept
 
 
-def storage_fingerprint(graph: KnowledgeGraph) -> StorageFingerprint:
+def storage_fingerprint(graph: KnowledgeGraph, *, normalized: bool = False) -> StorageFingerprint:
     """Fingerprint the stored form of ``graph`` (take it before an incremental build mutates the graph)."""
+    # Both build paths normalize before serializing. A trusted pickle already has
+    # one live edge per key, so it needs no second map of keys to Edge objects.
+    edges = graph.iter_edges() if normalized else _stored_edges(graph).values()
     return StorageFingerprint(
         nodes={n.id: _node_row(n) for n in graph.iter_nodes()},
-        edges={k: _edge_row(e) for k, e in _stored_edges(graph).items()},
+        edges={(e.source_id, e.target_id, e.type.value): _edge_row(e) for e in edges},
         names={n.id: n.name for n in graph.iter_nodes()},
     )
 
@@ -149,37 +152,44 @@ def compute_storage_delta(
 
     Returns the delta and the new fingerprint, which a resident watcher keeps as the next build's ``before``.
     """
-    after_nodes: dict[str, int] = {}
-    after_names: dict[str, str] = {}
+    after = StorageFingerprint()
+    return _diff(before, graph, files_changed, base_rev, after), after
+
+
+def consume_normalized_delta(before: StorageFingerprint, graph: KnowledgeGraph, files_changed: Iterable[str]) -> StorageDelta:
+    """One-shot refresh only. Consume the private base fingerprint against a normalized graph.
+
+    Each live key occurs exactly once after normalize_for_storage. Removing it from
+    the base leaves precisely the deleted keys, without another graph-sized map.
+    """
+    return _diff(before, graph, files_changed, None, None)
+
+
+def _diff(
+    before: StorageFingerprint,
+    graph: KnowledgeGraph,
+    files_changed: Iterable[str],
+    base_rev: str | None,
+    after: StorageFingerprint | None,
+) -> StorageDelta:
+    files = set(files_changed)
+    dirty: set[str] = set()
     nodes_upsert: list[Node] = []
-    renamed: set[str] = set()  # same id, new name
-    by_file: dict[str, list[str]] = {}
+    renamed: set[str] = set()
     for n in graph.iter_nodes():
         h = _node_row(n)
-        after_nodes[n.id] = h
-        after_names[n.id] = n.name
+        if after is not None:
+            after.nodes[n.id] = h
+            after.names[n.id] = n.name
         if before.nodes.get(n.id) != h:
             nodes_upsert.append(n)
+            dirty.add(n.id)
             old_name = before.names.get(n.id)
             if old_name is not None and old_name != n.name:
                 renamed.add(n.id)
-        if n.file_path:
-            by_file.setdefault(n.file_path, []).append(n.id)
-    nodes_delete = tuple(sorted(before.nodes.keys() - after_nodes.keys()))
-
-    stored = _stored_edges(graph)
-    after_edges = {k: _edge_row(e) for k, e in stored.items()}
-    edges_upsert = tuple(stored[k] for k, h in after_edges.items() if before.edges.get(k) != h)
-    edges_delete = tuple(sorted(before.edges.keys() - after_edges.keys()))
-
-    files = tuple(sorted(set(files_changed)))
-    dirty: set[str] = {n.id for n in nodes_upsert}
-    for f in files:
-        dirty.update(by_file.get(f, ()))
-    for e in edges_upsert:
-        dirty.update((e.source_id, e.target_id))
-    for s, t, _ in edges_delete:
-        dirty.update((s, t))
+        if n.file_path and n.file_path in files:
+            dirty.add(n.id)
+    nodes_delete = tuple(sorted(i for i in before.nodes if graph.get_node(i) is None))
     for n in nodes_upsert:  # a class's body record skips its methods' lines
         owner = _method_owner(n.id, n.kind, n.file_path)
         if owner:
@@ -188,25 +198,42 @@ def compute_storage_delta(
         owner = _method_owner(node_id, node_id.rsplit(":", 1)[-1], node_id.rsplit(":", 2)[0])
         if owner:
             dirty.add(owner)
-    if renamed:  # headers name the top callers and callees
-        dirty.update(t for (s, t, _) in stored if s in renamed)
-        dirty.update(s for (s, t, _) in stored if t in renamed)
     groups = {n.id for n in nodes_upsert if n.kind in (NodeKind.COMMUNITY, NodeKind.PROCESS)}
     groups.update(i for i in nodes_delete if i.endswith((f":{NodeKind.COMMUNITY.value}", f":{NodeKind.PROCESS.value}")))
-    if groups:  # a member's body record names its community
-        member_types = (EdgeType.MEMBER_OF.value, EdgeType.STEP_IN_PROCESS.value)
-        dirty.update(s for (s, t, kind) in stored if kind in member_types and t in groups)
-    dirty &= after_nodes.keys()
+    member_types = (EdgeType.MEMBER_OF, EdgeType.STEP_IN_PROCESS)
+    edges_upsert: list[Edge] = []
+    edges = graph.iter_edges() if after is None else _stored_edges(graph).values()
+    for e in edges:
+        key = (e.source_id, e.target_id, e.type.value)
+        h = _edge_row(e)
+        if after is None:
+            old = before.edges.pop(key, None)
+        else:
+            after.edges[key] = h
+            old = before.edges.get(key)
+        if old != h:
+            edges_upsert.append(e)
+            dirty.update((e.source_id, e.target_id))
+        if renamed:  # headers name the top callers and callees
+            if e.source_id in renamed:
+                dirty.add(e.target_id)
+            if e.target_id in renamed:
+                dirty.add(e.source_id)
+        if groups and e.type in member_types and e.target_id in groups:
+            dirty.add(e.source_id)
+    deleted = before.edges.keys() if after is None else before.edges.keys() - after.edges.keys()
+    edges_delete = tuple(sorted(deleted))
+    for s, t, _ in edges_delete:
+        dirty.update((s, t))
 
-    delta = StorageDelta(
+    return StorageDelta(
         base_rev=base_rev,
         full=False,
         nodes_upsert=tuple(nodes_upsert),
         nodes_delete=nodes_delete,
-        edges_upsert=edges_upsert,
+        edges_upsert=tuple(edges_upsert),
         edges_delete=edges_delete,
-        search_dirty=frozenset(dirty),
+        search_dirty=frozenset(i for i in dirty if graph.get_node(i) is not None),
         search_delete=frozenset(nodes_delete),
-        files_changed=files,
+        files_changed=tuple(sorted(files)),
     )
-    return delta, StorageFingerprint(nodes=after_nodes, edges=after_edges, names=after_names)

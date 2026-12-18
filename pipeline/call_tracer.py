@@ -94,40 +94,29 @@ def trace_calls(
     name_to_nodes = _build_name_to_nodes_index(graph)
     module_import_names = _build_module_import_names(graph)
 
-    # Pass 1b: Extract raw calls from all files
+    # Resolution reads the indexes above and only appends edges. Resolve each
+    # file in the original order so its calls and scope hints can die before
+    # we parse the next file. Override dispatch still needs all resolved edges.
     parser = Parser(PY_LANGUAGE)
-    raw_calls: list[RawCall] = []
-    type_sources: dict[str, set[str]] = {}  # traced file -> the files whose declarations its calls read
-
-    for file_node in graph.iter_nodes():
-        if file_node.kind != NodeKind.FILE or not file_node.file_path.endswith(".py"):
-            continue
-        if changed_files is not None and file_node.file_path not in changed_files:
-            continue
-        type_sources[file_node.file_path] = set()
-        calls = _extract_calls_from_file(file_node.file_path, graph, repo_path, parser)
-        raw_calls.extend(calls)
-
-    # Pass 2: Resolve each call through 4 tiers
     stats = _ResolutionStats()
-    for call in raw_calls:
-        classes.reads = type_sources.setdefault(call.caller_file, set())
-        edge = _resolve_call(
-            call,
-            same_file_index,
-            import_name_index,
-            class_method_index,
-            name_to_nodes,
-            graph,
-            stats,
-            module_import_names,
-            classes,
-        )
-        if edge is not None:
-            graph.add_edge(edge)
+    for file_node in graph.iter_nodes():
+        path = file_node.file_path
+        if file_node.kind != NodeKind.FILE or not path.endswith(".py"):
+            continue
+        if changed_files is not None and path not in changed_files:
+            continue
+        reads: set[str] = set()
+        classes.reads = reads
+        for call in _extract_calls_from_file(path, graph, repo_path, parser):
+            edge = _resolve_call(
+                call, same_file_index, import_name_index, class_method_index,
+                name_to_nodes, graph, stats, module_import_names, classes,
+            )
+            if edge is not None:
+                graph.add_edge(edge)
+        # Even a file that lost its last call must forget its old dependencies.
+        graph.set_type_sources(path, reads)
     classes.reads = None
-    for path, read in type_sources.items():
-        graph.set_type_sources(path, read)
 
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
 

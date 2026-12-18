@@ -30,6 +30,7 @@ class _Session:
     trees: dict[tuple[bytes, Language | None], Tree] = field(default_factory=dict)
     hits: int = 0
     misses: int = 0
+    owned_by_build: bool = False
 
 
 _session: _Session | None = None
@@ -54,10 +55,24 @@ def with_parse_session(fn: F) -> F:
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        with parse_session():
+        if _session is not None:
+            return fn(*args, **kwargs)
+        with parse_session() as session:
+            if session is not None:
+                session.owned_by_build = True
             return fn(*args, **kwargs)
 
     return wrapper  # type: ignore[return-value]
+
+
+def release_build_trees() -> None:
+    """Free native trees after the last syntax pass, before graph-wide allocations.
+
+    A caller that opened its own parse session may still need its trees after
+    this build. Leave that cache and the session's hit/miss counters alone.
+    """
+    if _session is not None and _session.owned_by_build:
+        _session.trees.clear()
 
 
 def cached_parse(parser: Parser, source: bytes) -> Tree:
