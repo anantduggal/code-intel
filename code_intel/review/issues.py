@@ -260,8 +260,9 @@ def _place(i: Issue) -> str:
 
 
 def _text_only(report: Report) -> list[str]:
-    """The notice for a change with no code symbol in it: the graph checks have nothing to look at."""
-    if report.files and not report.changed and report.context is not None:
+    """The notice for a change with no code symbol in it: the graph checks have nothing to look at. Not when a changed
+    file is missing from a graph: its symbols are unknown, not absent (:attr:`Report.not_in_graph` says so)."""
+    if report.files and not report.changed and report.context is not None and not report.not_in_graph:
         return ["text-only change: no code symbol changed, so the graph checks do not apply"]
     return []
 

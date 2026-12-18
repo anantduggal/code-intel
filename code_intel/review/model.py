@@ -130,7 +130,8 @@ class Report:
     tests_to_run: list[str] = field(default_factory=list)
     units: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    problems: list[str] = field(default_factory=list)  # why the review is incomplete (code it could not see)
+    problems: list[str] = field(default_factory=list)  # why there is no change to review (an empty explicit range)
+    not_in_graph: list[str] = field(default_factory=list)  # changed files the graphs lack: reviewed from diff + text
     facts: list[Any] = field(default_factory=list)  # review.facts.Fact: what a model review can cite, by id
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
 
@@ -165,13 +166,14 @@ class Report:
             "stats": self.stats,
             "notes": self.notes,
             "problems": self.problems,
+            "not_in_graph": self.not_in_graph,
             "facts": [f.to_dict() for f in self.facts],
         }
 
     def verdict(self) -> str:
         c = self.counts()
         if self.problems:
-            return "incomplete"  # before any finding count: no findings in code the review could not see means nothing
+            return "incomplete"  # before any finding count: an empty explicit range reviewed nothing
         if c["error"]:
             return "changes-requested"
         if c["warning"]:
@@ -179,13 +181,23 @@ class Report:
         return "no-blocking-findings"
 
 
+
+def unseen_note(line: str) -> str:
+    """A changed file the graphs lack (:attr:`Report.not_in_graph`), as code-intel tells a model: no flag or fact there
+    means nothing, and the model reads that file from its diff and text."""
+    return f"NOT IN CODE-INTEL'S GRAPH (no flag or fact covers these files: read them from their diff and text): {line[:300]}"
+
 REPORT_SCHEMA: dict[str, Any] = {
     "schema": "const 'code-intel.review/1'",
     "base / head": "{ref, sha}; head.sha is 'WORKTREE' for uncommitted changes",
     "summary": "{findings, by_severity{error,warning,info}, changed_symbols, files, verdict}; verdict is "
                "'incomplete' whenever problems[] is not empty",
-    "problems[]": "why the review is incomplete: changed source files the graphs lack, or an empty explicit range; "
-                  "the CLI then exits 2",
+    "problems[]": "why there is no change to review: an explicit range with no changes (a wrong base or head); the CLI "
+                  "exits 2 before any model call",
+    "not_in_graph[]": "changed source files the graphs lack (a syntax error the parser drops, syntax newer than its "
+                      "grammar, a grammar not installed), one line per side and cause: the review reads them from "
+                      "their diff and text alone, with no graph check or context for them; stats.not_in_graph has "
+                      "one {path, side, why, deliberate} per file",
     "findings[]": (
         "{id (stable across runs: rule+symbol), rule, severity, confidence 0-1, title, message, "
         "path, line, side (RIGHT=head / LEFT=base; the anchor is on a changed line when one exists), symbol, "

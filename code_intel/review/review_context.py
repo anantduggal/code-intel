@@ -21,7 +21,7 @@ from typing import Any
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.review.checks import qual_of, span
-from code_intel.review.model import Finding, Report
+from code_intel.review.model import Finding, Report, unseen_note
 from code_intel.review.pack import DESIGN_RULES
 
 SCHEMA = "code-intel.review-context/1"
@@ -146,7 +146,7 @@ def build(
         "flags": fitted["flags"],
         "context": {"tests": [{"symbol": c.id, "tests": c.tests} for c in report.changed if c.tests]},
         "omitted": fitted["omitted"],
-        "notes": [f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems] + failed,
+        "notes": [f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems] + list(map(unseen_note, report.not_in_graph)) + failed,
     }
     out["timings"]["context_s"] = round(time.perf_counter() - started, 3)
     return out

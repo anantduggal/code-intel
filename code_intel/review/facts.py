@@ -34,7 +34,7 @@ from typing import Any
 from code_intel.constants import NodeKind
 from code_intel.review.callees import Callees, Route
 from code_intel.review.checks import Context, Index, class_id_of, is_test_path, qual_of
-from code_intel.review.model import ChangedSymbol, Finding, Report
+from code_intel.review.model import ChangedSymbol, Finding, Report, unseen_note
 from code_intel.review.snapshot import git
 
 KINDS = ("caller", "callee", "test", "history", "doc")
@@ -209,7 +209,7 @@ def _heading(shown: int, total: int) -> str:
 
 
 def _warnings(report: Report) -> list[str]:
-    return [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *_unknown(report)]
+    return [*(f"CODE-INTEL COULD NOT SEE: {p[:300]}" for p in report.problems), *map(unseen_note, report.not_in_graph), *_unknown(report)]
 
 
 def _graph_section(report: Report, cap: int, code_entries: int, budget: int, tools: bool) -> str:

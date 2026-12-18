@@ -23,7 +23,7 @@ from code_intel.review.checks import (
 from code_intel.review.config_keys import check_config_keys
 from code_intel.review.contract_changes import check_contracts
 from code_intel.review.contracts import check_unchecked_none
-from code_intel.review.coverage import coverage, empty_range
+from code_intel.review.coverage import before_build, coverage, empty_range
 from code_intel.review.drift import check_design_drift
 from code_intel.review.exception_flow import check_exception_flow
 from code_intel.review.facts import changed_symbol_facts
@@ -121,9 +121,11 @@ def review(
     checks=DEFAULT_CHECKS,
     log: Callable[[str], None] = lambda _m: None,
     graphs: bool = True,
+    note: Callable[[str], None] = lambda _m: None,
 ) -> Report:
     """Review the change *spec* (or *base* → *head*) of the git repository at *repo*. ``graphs=False`` stops after the
-    diff: no graph, no checks (the plain-model control of an evaluation)."""
+    diff: no graph, no checks (the plain-model control of an evaluation). *note* hears, before any graph is built, each
+    changed file the graphs will lack (:func:`code_intel.review.coverage.before_build`)."""
     repo = repo.resolve()
     t0 = time.perf_counter()
     if base is None or head is None:
@@ -146,12 +148,25 @@ def review(
         if not graphs:
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
+        for line in before_build(diff, lambda side, path: _blob(repo, base_sha if side == "base" else head_sha, path)):
+            note(line)
         t = time.perf_counter()
         bsnap, hsnap, built = sb.pair(base_sha, head_sha)
         timings |= built | {"graphs_s": round(time.perf_counter() - t, 3)}  # graphs_s: both sides, built at once
         review_snapshots(bsnap, hsnap, diff, checks=checks, report=report, timings=timings)
         report.stats["elapsed_s"] = round(time.perf_counter() - t0, 3)
     return report
+
+
+def _blob(repo: Path, sha: str, path: str) -> bytes | None:
+    """*path*'s bytes at *sha* (the file on disk for the working tree); None when it has none there."""
+    if sha == WORKTREE:
+        try:
+            return (repo / path).read_bytes()
+        except OSError:
+            return None
+    out = git(repo, "show", f"{sha}:{path}", check=False, binary=True)
+    return out if isinstance(out, bytes) and out else None
 
 
 def review_snapshots(
@@ -183,7 +198,8 @@ def review_snapshots(
     report.facts = changed_symbol_facts(ctx, report.changed, report.findings)
     timings["checks_s"] = round(time.perf_counter() - t, 3)
     report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
-    report.problems += parsed.problems
+    report.stats["not_in_graph"] = parsed.files
+    report.not_in_graph += parsed.not_in_graph
     report.notes += parsed.notes
     if _has_non_python_code(report):
         report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "

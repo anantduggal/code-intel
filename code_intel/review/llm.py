@@ -50,6 +50,13 @@ unless you add something."""
 REACH_NOTE = """Last is code the diff does not show: the changed symbols' callers one hop up and callees two hops \
 down, with line numbers. Use it to follow what the changed code passes values to and what passes values in."""
 
+UNSEEN_HEADING = "Changed files code-intel could not graph"
+UNSEEN_NOTE = """code-intel's graph lacks these changed files (see the NOT IN CODE-INTEL'S GRAPH lines): no flag, fact or \
+caller above covers them, so finding none there means nothing. Review each from its diff and from its head text below, \
+numbered as the head file."""
+UNSEEN_FILES = 5  # changed files the head graph lacks whose head text the prompt shows
+UNSEEN_CHARS = 40_000  # of their head text in all; past it, a file is named and read from the diff alone
+
 
 RANKED = "Report at most {n} findings, the one most likely to be a real problem first."
 NEAR_LINES = 2  # draws that cite lines this close in one file report the same place
@@ -67,10 +74,12 @@ def build_prompt(
     depends: str = "",
     checks: str = "",
     flags: str = "",
+    unseen: str = "",
 ) -> str:
     """The model's prompt: *instructions* (default: the findings answer), *flags* (code-intel's review_context answer,
-    :func:`review_context_block`), the diff, what depends on the change (*depends*: a heading line, then one line per
-    dependent), code-intel's facts, the reach, then *checks*: the review skills and checklists routed to this change
+    :func:`review_context_block`), the diff, the head text of the changed files the graph lacks (*unseen*:
+    :func:`unseen_files`), what depends on the change (*depends*: a heading line, then one line per dependent),
+    code-intel's facts, the reach, then *checks*: the review skills and checklists routed to this change
     (:mod:`code_intel.review.skills`). The per-change parts follow the instructions, so the instructions stay a prefix
     that the provider's prompt cache can reuse."""
     if len(diff_text) > max_diff:
@@ -81,6 +90,8 @@ def build_prompt(
     if flags:
         parts += ["", flags.rstrip()]
     parts += ["", "## Diff", "```diff", diff_text, "```"]
+    if unseen:
+        parts += ["", f"## {UNSEEN_HEADING}", UNSEEN_NOTE, "", unseen]
     if depends:
         parts += ["", "## " + depends]
     if context is not None:
@@ -447,6 +458,38 @@ def _issue_row(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def unseen_files(repo: Path, report: Report) -> str:
+    """The head text, numbered, of each changed file the head graph lacks (``stats["not_in_graph"]``, a path rule's
+    files aside), so the model reviews it from its diff and its text: code-intel has no graph context for it. At most
+    :data:`UNSEEN_FILES` files and :data:`UNSEEN_CHARS` characters; a file past them is named, to read in the diff."""
+    paths = [str(f["path"]) for f in report.stats.get("not_in_graph", []) if f.get("side") == "head" and not f.get("deliberate")]
+    out: list[str] = []
+    left = UNSEEN_CHARS
+    for n, path in enumerate(paths):
+        if n >= UNSEEN_FILES or left <= 0:
+            out.append(f"Not shown here (read them in the diff): {', '.join(paths[n:])}")
+            break
+        if report.head_sha == WORKTREE:
+            try:
+                text = (repo / path).read_text(errors="replace")
+            except OSError:
+                continue
+        else:
+            text = str(git(repo, "show", f"{report.head_sha}:{path}", check=False))
+        lines = text.splitlines()
+        numbered, used = [], 0
+        for k, line in enumerate(lines, 1):
+            row = f"{k:5}  {line}"
+            if used + len(row) > left:
+                numbered.append(f"… lines {k}-{len(lines)} not shown (read them in the diff)")
+                break
+            numbered.append(row)
+            used += len(row) + 1
+        left -= used
+        out.append(f"### {path} (head, {len(lines)} lines)\n```\n" + "\n".join(numbered) + "\n```")
+    return "\n\n".join(out)
+
+
 def fill_template(
     template: str,
     *,
@@ -530,6 +573,8 @@ def issues_pass(
         diff, context = diff_text(repo, report.base_sha, report.head_sha), None
     # code-intel's review_context answer, in every prompt with code-intel (the plain control gets none)
     flags, flag_count = review_context_block(report) if facts else ("", 0)
+    # the changed files the graph lacks, whole: what the model reviews them from (the plain control: the diff alone)
+    unseen = unseen_files(repo, report) if facts else ""
     if template is not None:  # the user's own prompt, with code-intel's evidence block (--prompt-file)
         from code_intel.review.facts import evidence_block
 
@@ -544,6 +589,8 @@ def issues_pass(
             reach=reach if facts else "",
             review_context=flags,
         ) + (USE_CODE_INTEL if facts and not graph_tools else "")
+        if unseen:
+            prompt += f"\n\n## {UNSEEN_HEADING}\n{UNSEEN_NOTE}\n\n{unseen}\n"
     else:
         prompt = build_prompt(
             diff,
@@ -553,6 +600,7 @@ def issues_pass(
             depends=_depends(repo, report, diff),
             checks=checks if facts else "",
             flags=flags,
+            unseen=unseen,
         )
     log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
     # proof every draw had code-intel's context in its prompt, tool calls or not: an evaluation scores a draw only
@@ -566,7 +614,13 @@ def issues_pass(
     }
     # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
     docs = sum(f.kind == "doc" for f in report.facts) if facts else 0  # the project's docs: counted apart from code facts
-    sent: dict[str, Any] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
+    sent: dict[str, Any] = {
+        "chars": len(prompt),
+        "facts": len(report.facts) - docs if facts else 0,
+        "docs": docs,
+        "draws": draws,
+        "unseen_chars": len(unseen),
+    }
     if template is not None:  # which prompt went out, so a run can be matched to another harness's prompt
         sent["sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
     report.stats["model_prompt"] = sent

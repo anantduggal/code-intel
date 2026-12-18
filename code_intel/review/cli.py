@@ -182,7 +182,10 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
     repo_path = Path(repo).resolve()
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
-    report = _review(repo_path, range_spec, cache=cache, graphs=not plain and not no_graph_context, log=log)
+    # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
+    report = _review(repo_path, range_spec, cache=cache, graphs=not plain and not no_graph_context, log=log,
+                     note=lambda m: click.echo(f"Note: {m}", err=True))
+    _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     report.findings = [f for f in report.findings if f.rule not in rules_off]
     if dump_units:
         click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path), indent=1))
@@ -190,7 +193,6 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if verify_path:
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
         _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path, checkers)
-        _exit_if_incomplete(report)  # a blind review's drops mean nothing
         return
     _describe(repo_path, report, description)
     if with_rules and report.context is not None:
@@ -212,7 +214,6 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.stats["total_s"] = round(time.perf_counter() - started, 1)
         report = filter_report(report, min_severity, max_findings)
         _emit(report, answer, fmt, out_path, {"context": None, "reach": None})
-        _exit_if_incomplete(report)
         _exit_on(fail_on, report, answer)
         return
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
@@ -229,12 +230,13 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     report = filter_report(report, min_severity, max_findings)
     _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
                                           "reach": reach if with_reach else None})
-    _exit_if_incomplete(report)
     _exit_on(fail_on, report, answer)
 
 
-def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None]) -> Report:
-    """The graph review of *spec* (or, with ``graphs`` False, just the diff), exiting 2 with the reason on an error."""
+def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None],
+            note: Callable[[str], None] = lambda _m: None) -> Report:
+    """The graph review of *spec* (or, with ``graphs`` False, just the diff), exiting 2 with the reason on an error.
+    *note* hears each changed file the graphs will lack, before they build."""
     from code_intel.review.engine import review
 
     if not (repo / ".git").exists():
@@ -242,7 +244,7 @@ def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Cal
         sys.exit(2)
     try:
         return review(repo, spec, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
-                      graphs=graphs)
+                      graphs=graphs, note=note)
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
@@ -583,12 +585,18 @@ def _json(report: Report, answer: Answer) -> dict[str, Any]:
     return answer.to_dict() | {k: v for k, v in report.to_dict().items() if k != "notes"}
 
 
-def _exit_if_incomplete(report: Report) -> None:
-    """Exit 2 (an error), each reason on stderr, when the review could not see the change: never a clean pass."""
+def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) -> None:
+    """Exit 2 (an error), the report printed and each reason on stderr, when there is no change to review (an explicit
+    range with no changes: a wrong base or head), before any model call: never a clean pass. A changed file the graphs
+    lack is not such a reason: the review reads it from its diff and text (:attr:`Report.not_in_graph`)."""
+    from code_intel.review.issues import answer
+
+    if not report.problems:
+        return
+    _emit(report, answer(report), fmt, out_path, {})
     for problem in report.problems:
         click.echo(f"Error: incomplete review: {problem}", err=True)
-    if report.problems:
-        sys.exit(2)
+    sys.exit(2)
 
 
 @click.command("review-context", epilog=_RANGE_HELP)

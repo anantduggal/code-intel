@@ -133,6 +133,11 @@ Choosing the model:
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, the codex model); `--max-issues` caps
   the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
+- A changed file the graphs lack does not stop the review. Such a file has a syntax error the Python parser drops,
+  syntax newer than its grammar, or a language whose grammar is not installed. The model reads it from its diff and
+  its head text, with no graph context for it, and every other file keeps its own. The review names those files and
+  why: in `not_in_graph`, in `stats.not_in_graph`, and in a note on stderr before the model runs. Only an explicit
+  range with no changes stops the review, with exit 2, before any model call.
 - `--no-model` runs the graph checks alone, with no network; their errors and warnings are the issues.
 
 The project's own docs (`--docs-context`, opt-in): the model also gets the passages of the repository's docs that name
