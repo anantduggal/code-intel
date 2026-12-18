@@ -47,7 +47,8 @@ from typing import Any
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.review.checks import Context, Index, is_test_path, qual_of, span
+from code_intel.models import Node
+from code_intel.review.checks import Context, Index, entry_point, is_test_path, qual_of, span
 from code_intel.review.linemap import Diff, FileDiff, git_diff
 from code_intel.review.model import Report
 from code_intel.review.snapshot import git
@@ -676,7 +677,25 @@ def _callers(ctx: Context, ix: Index, unit: ReviewUnit, ids: set[str]) -> list[d
         at = _still_calling(ctx, *site) if site is not None and unit.kind == "removed" else site
         if at is not None:
             out.append(_caller_item(ctx, unit, *at))
-    return [i for *_, i in sorted(out, key=lambda t: t[:3])]
+    framework = [] if unit.kind == "removed" else _framework_callers(ctx, ix, unit)
+    return framework + [i for *_, i in sorted(out, key=lambda t: t[:3])]
+
+
+def _framework_callers(ctx: Context, ix: Index, unit: ReviewUnit) -> list[dict[str, Any]]:
+    """For an entry point, the caller its graph callers leave out: each route that runs it, where it is declared, or
+    else the kind of entry point a decorator makes it. Without these an entry point's callers read "none found"."""
+    routes = sorted(ix.routes.get(unit.id, []), key=lambda n: (n.file_path, n.start_line or 0, n.id))
+    if routes:
+        return [_route_item(ctx, unit, r) for r in routes]
+    kind = entry_point(ix, unit.id)
+    text = f"a {kind}: its framework calls `{unit.symbol}`, not code the graph sees"
+    return [_item("caller", unit.path, unit.start, unit.start, unit.id, True, kind, text)] if kind else []
+
+
+def _route_item(ctx: Context, unit: ReviewUnit, route: Node) -> dict[str, Any]:
+    at = route.start_line or 1
+    text = f"{route.file_path}:{at} route {route.name}: the framework calls `{unit.symbol}` for each request"
+    return _item("caller", route.file_path, at, at, route.id, ctx.changed_file(route.file_path), "routes to it", text)
 
 
 def _call_site(ix: Index, e: Any, ids: set[str], seen: set[tuple[str, int]]) -> tuple[Any, int] | None:
