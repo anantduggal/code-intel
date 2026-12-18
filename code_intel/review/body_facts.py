@@ -901,18 +901,36 @@ def _tested(scope: ast.AST) -> dict[str, int]:
 
 
 def _unguarded(scope: ast.AST) -> list[tuple[int, str]]:
-    """Maybe-None names used as ``x.attr`` / ``x[..]`` / ``x(..)`` with no test of that name before the use."""
+    """Maybe-None names used as ``x.attr`` / ``x[..]`` / ``x(..)`` with no test of that name before the use. An
+    annotation is a type, not a use (:func:`_in_annotations`)."""
     maybe, tested = _maybe_none(scope), _tested(scope)
     out, seen = [], set()
-    for n in _own(scope):
-        base = n.value if isinstance(n, (ast.Attribute, ast.Subscript)) else n.func if isinstance(n, ast.Call) else None
-        if not isinstance(base, ast.Name) or base.id not in maybe or base.id in seen:
+    for n, name in _value_uses(scope):
+        if name not in maybe or name in seen:
             continue
         line = _ln(n)
-        if line >= maybe[base.id] and tested.get(base.id, 10**9) > line:
-            seen.add(base.id)
-            out.append((line, f"`{base.id}` can be None (set line {maybe[base.id]}) and is used unchecked: `{_text(n)}`"))
+        if line >= maybe[name] and tested.get(name, 10**9) > line:
+            seen.add(name)
+            out.append((line, f"`{name}` can be None (set line {maybe[name]}) and is used unchecked: `{_text(n)}`"))
     return out
+
+
+def _value_uses(scope: ast.AST) -> Iterator[tuple[ast.AST, str]]:
+    """Each ``x.attr`` / ``x[..]`` / ``x(..)`` in *scope*, outside its annotations, with the name ``x``."""
+    types = _in_annotations(scope)
+    for n in _own(scope):
+        base = n.value if isinstance(n, (ast.Attribute, ast.Subscript)) else n.func if isinstance(n, ast.Call) else None
+        if isinstance(base, ast.Name) and id(n) not in types:
+            yield n, base.id
+
+
+def _in_annotations(scope: ast.AST) -> set[int]:
+    """The ids of every node inside *scope*'s annotations (its parameters', its return's and its annotated
+    assignments'): they are evaluated in the enclosing scope, or never, so a parameter named there is not used."""
+    roots = [n.annotation for n in _own(scope) if isinstance(n, (ast.arg, ast.AnnAssign)) and n.annotation is not None]
+    if isinstance(scope, _FUNCS) and scope.returns is not None:
+        roots.append(scope.returns)
+    return {id(m) for r in roots for m in ast.walk(r)}
 
 
 # -- keys and attributes renamed ---------------------------------------------------------------------------------------

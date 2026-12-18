@@ -518,6 +518,33 @@ ADDED_PLANTS = [
     ),
 ]
 
+ADDED_PLANTS.append(
+    Case(
+        "optional type argument used unchecked, past its annotation",
+        "unguarded_optional",
+        EXISTING,
+        EXISTING
+        + src("""
+
+
+            import typing as t
+
+            V = t.TypeVar("V")
+
+
+            def convert(value: str, type: type[V] | None = None) -> V:
+                text = value.strip()
+                if not text:
+                    raise ValueError("empty")
+                return type.mro()[0](text)
+        """),
+        "convert",
+        at="return type.mro()[0](text)",
+        mentions=("type",),
+        setting="added",
+    )
+)
+
 MODULE_PLANTS = [
     Case(
         "constant value changed",
@@ -783,6 +810,31 @@ CLEAN_TWINS = [
                     return data.decode()
         """),
         "Decoder.decode",
+    ),
+    Case(
+        "an optional type named only in annotations, the body checks it",
+        "unguarded_optional",
+        EXISTING,
+        EXISTING
+        + src("""
+
+
+            import typing as t
+
+            V = t.TypeVar("V")
+
+
+            @t.overload
+            def convert(value: str, type: type[V] | None = None) -> V: ...
+
+
+            def convert(value: str, type: type[V] | None = None) -> V | str:
+                if type is None:
+                    return value
+                return type(value)
+        """),
+        "convert",
+        setting="added",
     ),
     Case(
         "exports reordered",
