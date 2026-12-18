@@ -230,3 +230,79 @@ def test_a_harness_prompt_proves_the_injected_context_reached_the_model(tmp_path
     assert dv.main(["--prompt", str(tmp_path / "bare.txt"), "--context", str(tmp_path / "ctx.md")]) == 3
     with pytest.raises(SystemExit):
         dv.main(["--prompt", str(tmp_path / "sent.txt")])
+
+
+def test_failed_calls_are_listed_by_tool_with_their_errors_first_words():
+    """What an audit needs to tell a broken setup (an unknown ref: every call fails the same way) from a model's
+    guesses (an ambiguous or unknown name)."""
+    answer_error = {"content": [{"type": "text", "text": "error: unknown ref 'BASE'\n  (the export has no .git)"}], "isError": True}
+    lines = [
+        _event("mcp_tool_call", server="code_intel", tool="detect_changes", status="failed", result=answer_error),
+        _event("mcp_tool_call", server="code_intel", tool="detect_changes", status="failed", result=answer_error),
+        _event("mcp_tool_call", server="code_intel", tool="impact", status="failed", error={"message": "server closed"}),
+        _event(
+            "mcp_tool_call",
+            server="code_intel",
+            tool="callers",
+            status="failed",
+            result={"content": [{"type": "text", "text": "ambiguous name 'total': 3 symbols"}]},
+        ),
+        _event(
+            "command_execution",
+            command="cd /w && code-intel review-context A..B",
+            exit_code=2,
+            aggregated_output="\nError: unknown revision A\nusage: ...",
+        ),
+        _event("mcp_tool_call", server="code_intel", tool="context", status="completed"),
+    ]
+    d = dv.Draw()
+    dv.count_codex(lines, d, dv.SERVERS)
+    assert (d.mcp, d.failed) == (1, 5)
+    assert d.by_tool() == {
+        "callers": {"count": 1, "errors": {"ambiguous name 'total': 3 symbols": 1}},
+        "cli:review-context": {"count": 1, "errors": {"Error: unknown revision A": 1}},
+        "detect_changes": {"count": 2, "errors": {"error: unknown ref 'BASE'": 2}},
+        "impact": {"count": 1, "errors": {"server closed": 1}},
+    }
+    row = dv.verdicts(None, {1: d})["draws"][0]
+    assert row["valid"] and row["failed_by_tool"]["detect_changes"]["count"] == 2  # one call answered: valid
+
+
+def test_a_claude_error_is_listed_under_its_tool():
+    lines = [
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "mcp__code_intel__detect_changes", "input": {}},
+                        {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "code-intel why total | head"}},
+                    ]
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "unknown ref BASE"},
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t2",
+                            "is_error": True,
+                            "content": [{"type": "text", "text": "Error: no graph"}],
+                        },
+                    ]
+                },
+            }
+        ),
+    ]
+    d = dv.Draw()
+    dv.count_claude(lines, d, dv.SERVERS)
+    assert d.by_tool() == {
+        "cli:why": {"count": 1, "errors": {"Error: no graph": 1}},
+        "detect_changes": {"count": 1, "errors": {"unknown ref BASE": 1}},
+    }
+    assert dv.cli_call("uvx --from code-intel code-intel review-context A..B") == "review-context"
+    assert dv.cli_call("python -m code_intel.cli") == "" and dv.cli_call("rg code-intel") is None

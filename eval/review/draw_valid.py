@@ -22,7 +22,8 @@ Sources, any of them (a draw is the union of what they say about it):
   connected.
 
 A code-intel call counts only when it brought back an answer: a call that failed (an error, a failed command) is
-counted apart, in ``failed``. A Codex item is read once, from its ``item.completed`` event. A server counts as
+counted apart, in ``failed``, and listed in ``failed_by_tool`` with its error's first words (``cli:<subcommand>`` for
+the CLI). A Codex item is read once, from its ``item.completed`` event. A server counts as
 code-intel's when its name is ``code_intel``, ``codeintel`` or ``code-intel`` (``--server`` adds
 another). Draws are numbered from 1, as the review numbers them.
 
@@ -40,6 +41,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -99,26 +101,42 @@ def _program(words: Sequence[str]) -> int:
     return i
 
 
-def _is_cli(words: Sequence[str]) -> bool:
-    """Whether the program of these words is code-intel, or ``python -m code_intel``."""
+def _cli_sub(words: Sequence[str]) -> str | None:
+    """The subcommand when the program of these words is code-intel or ``python -m code_intel`` (``""`` with none);
+    ``None`` when it is another program."""
     i = _program(words)
     name = words[i].rsplit("/", 1)[-1] if i < len(words) else ""
     if name == "code-intel":
-        return True
+        return words[i + 1] if i + 1 < len(words) else ""
     rest = list(words[i + 1 :])
     if not _PYTHON.match(name) or "-m" not in rest:
-        return False
-    module = (rest[rest.index("-m") + 1 :] or [""])[0]
-    return module == "code_intel" or module.startswith("code_intel.")
+        return None
+    k = rest.index("-m") + 1
+    module = rest[k] if k < len(rest) else ""
+    if module != "code_intel" and not module.startswith("code_intel."):
+        return None
+    return rest[k + 1] if k + 1 < len(rest) else ""
+
+
+def cli_call(command: str) -> str | None:
+    """The code-intel subcommand *command* runs in one of its segments (``""`` with none), or ``None``."""
+    for segment in _SEGMENTS.split(command):
+        words = segment.replace("'", " ").replace('"', " ").replace("(", " ").replace(")", " ").split()
+        sub = _cli_sub(words) if words else None
+        if sub is not None:
+            return sub
+    return None
 
 
 def runs_cli(command: str) -> bool:
     """Whether *command* runs the code-intel CLI in any of its segments."""
-    for segment in _SEGMENTS.split(command):
-        words = segment.replace("'", " ").replace('"', " ").replace("(", " ").replace(")", " ").split()
-        if words and _is_cli(words):
-            return True
-    return False
+    return cli_call(command) is not None
+
+
+def gist(text: str, width: int = 80) -> str:
+    """An error's first words: its first non-blank line, spaces collapsed, at most *width* characters."""
+    line = next((x for x in text.splitlines() if x.strip()), "")
+    return " ".join(line.split())[:width]
 
 
 @dataclass
@@ -130,6 +148,20 @@ class Draw:
     cli: int = 0
     failed: int = 0  # code-intel calls that brought back no answer about the code: an error, or a failed command
     harness_error: list[str] = field(default_factory=list)
+    failures: Counter[tuple[str, str]] = field(default_factory=Counter)  # (tool, the error's first words) -> calls
+
+    def fail(self, tool: str, error: str) -> None:
+        self.failed += 1
+        self.failures[(tool, gist(error))] += 1
+
+    def by_tool(self) -> dict[str, dict[str, Any]]:
+        """The failed calls per tool: how many, and how many per error's first words."""
+        out: dict[str, dict[str, Any]] = {}
+        for (tool, error), n in sorted(self.failures.items()):
+            row = out.setdefault(tool, {"count": 0, "errors": {}})
+            row["count"] += n
+            row["errors"][error] = n
+        return out
 
 
 def injected(review: dict[str, Any] | None) -> tuple[bool | None, str]:
@@ -201,16 +233,38 @@ def count_codex(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
     review's codex runs have no other), and commands that run the CLI. A call that failed (``status`` failed: no
     answer, or an answer that is an error) or a command that exited non-zero counts in ``failed``, not as a call."""
     for item in _finished(lines):
-        kind = item.get("type")
-        if kind == "mcp_tool_call" and ours(str(item.get("server") or servers[0]), servers):
-            ok = item.get("status", "completed") == "completed" and not item.get("error")
-        elif kind == "command_execution" and runs_cli(_command(item.get("command"))):
-            ok = item.get("status") != "failed" and item.get("exit_code") in (0, None)
-        else:
+        call = _codex_call(item, servers)
+        if call is None:
             continue
-        d.mcp += ok and kind == "mcp_tool_call"
-        d.cli += ok and kind == "command_execution"
-        d.failed += not ok
+        kind, tool, ok, error = call
+        if not ok:
+            d.fail(tool, error)
+        elif kind == "mcp":
+            d.mcp += 1
+        else:
+            d.cli += 1
+
+
+def _codex_call(item: dict[str, Any], servers: Sequence[str]) -> tuple[str, str, bool, str] | None:
+    """``(kind, tool, ok, error)`` of a Codex item that is a code-intel call (``mcp`` or ``cli``), else ``None``."""
+    if item.get("type") == "mcp_tool_call" and ours(str(item.get("server") or servers[0]), servers):
+        ok = item.get("status", "completed") == "completed" and not item.get("error")
+        return "mcp", str(item.get("tool") or "?"), ok, "" if ok else _item_error(item)
+    sub = cli_call(_command(item.get("command"))) if item.get("type") == "command_execution" else None
+    if sub is None:
+        return None
+    ok = item.get("status") != "failed" and item.get("exit_code") in (0, None)
+    return "cli", f"cli:{sub}", ok, "" if ok else str(item.get("aggregated_output") or f"exit {item.get('exit_code')}")
+
+
+def _item_error(item: dict[str, Any]) -> str:
+    """A failed MCP call's error: the transport's message, else the text of the error the tool answered."""
+    error = item.get("error")
+    if isinstance(error, dict) and error.get("message"):
+        return str(error["message"])
+    if error:
+        return str(error)
+    return next((str(x["text"]) for x in _dicts(item.get("result")) if isinstance(x.get("text"), str)), "")
 
 
 def _command(cmd: Any) -> str:
@@ -234,18 +288,39 @@ def count_claude(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
     """Add a Claude Code stream-json run's code-intel calls to *d*, and a code-intel server that did not connect. A
     call whose ``tool_result`` is an error counts in ``failed``, not as a call."""
     events = [e for e in _decoded(lines) if isinstance(e, dict)]
-    errors = {r.get("tool_use_id") for e in events for r in _dicts(e) if r.get("type") == "tool_result" and r.get("is_error")}
+    errors = {
+        r.get("tool_use_id"): _result_text(r) for e in events for r in _dicts(e) if r.get("type") == "tool_result" and r.get("is_error")
+    }
     for event in events:
         for s in (event.get("mcp_servers") or []) if event.get("subtype") == "init" else []:
             if ours(str(s.get("name")), servers) and s.get("status") != "connected":
                 d.harness_error.append(f"the code-intel MCP server is {s.get('status')}")
         for use in (i for i in _dicts(event) if i.get("type") == "tool_use"):
-            name, command = str(use.get("name") or ""), str((use.get("input") or {}).get("command") or "")
-            mcp, cli = _tool(name, servers), name == "Bash" and runs_cli(command)
-            failed = (mcp or cli) and use.get("id") is not None and use.get("id") in errors
-            d.mcp += mcp and not failed
-            d.cli += cli and not failed
-            d.failed += bool(failed)
+            tool = _claude_tool(use, servers)
+            if tool is None:
+                continue
+            if use.get("id") is not None and use.get("id") in errors:
+                d.fail(tool, errors[use.get("id")])
+            elif tool.startswith("cli:"):
+                d.cli += 1
+            else:
+                d.mcp += 1
+
+
+def _claude_tool(use: dict[str, Any], servers: Sequence[str]) -> str | None:
+    """The code-intel tool a Claude tool_use calls (its MCP tool, or ``cli:<subcommand>`` in Bash), else ``None``."""
+    name = str(use.get("name") or "")
+    if _tool(name, servers):
+        return name.split("__", 2)[2]
+    sub = cli_call(str((use.get("input") or {}).get("command") or "")) if name == "Bash" else None
+    return None if sub is None else f"cli:{sub}"
+
+
+def _result_text(result: dict[str, Any]) -> str:
+    content = result.get("content")
+    if isinstance(content, str):
+        return content
+    return next((str(x["text"]) for x in _dicts(content) if isinstance(x.get("text"), str)), "")
 
 
 def draw_numbers(review: dict[str, Any] | None, draws: dict[int, Draw]) -> list[int]:
@@ -286,7 +361,16 @@ def verdicts(review: dict[str, Any] | None, draws: dict[int, Draw], *, prompt: b
         valid = ablation or done is True or d.mcp + d.cli > 0
         why = _why(d, ablation, how if done else "")
         rows.append(
-            {"draw": n, "valid": valid, "why": why, "mcp": d.mcp, "cli": d.cli, "failed": d.failed, "harness_error": d.harness_error}
+            {
+                "draw": n,
+                "valid": valid,
+                "why": why,
+                "mcp": d.mcp,
+                "cli": d.cli,
+                "failed": d.failed,
+                "failed_by_tool": d.by_tool(),
+                "harness_error": d.harness_error,
+            }
         )
     retry = [r["draw"] for r in rows if not r["valid"]]
     return {"valid": not retry, "retry": retry, "injected": done, "injected_from": how or None, "draws": rows}
