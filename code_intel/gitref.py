@@ -14,6 +14,21 @@ class BadRef(ValueError):
     """A ref that is not a commit, a branch, a tag or a range of them."""
 
 
+class NotARepository(BadRef):
+    """No git repository holds the folder: no ref resolves there, and a diff is not "no changes" but no answer."""
+
+
+def check_repository(repo_path: str) -> None:
+    """Raise NotARepository unless ``repo_path`` is inside a git repository (an exported tree has none)."""
+    try:
+        res = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=repo_path or None, capture_output=True, text=True, timeout=10)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise BadRef(f"cannot run git: {exc}") from exc
+    if res.returncode != 0:
+        where = repo_path or "the current folder"
+        raise NotARepository(f"{where} is not in a git repository")
+
+
 def check_ref(repo_path: str, ref: str) -> None:
     """Raise BadRef unless ``ref`` is a commit-ish or a range ``A..B`` / ``A...B`` (one side may be empty)."""
     if not ref or not ref.strip():
@@ -37,8 +52,11 @@ def check_ref(repo_path: str, ref: str) -> None:
         except (subprocess.SubprocessError, OSError) as exc:
             raise BadRef(f"cannot run git: {exc}") from exc
         if res.returncode != 0:
+            check_repository(repo_path)  # a folder with no repository resolves no ref: say that, not "unknown ref"
             raise BadRef(f"unknown ref: {side!r}")
 
 
 def bad_ref_message(exc: BadRef) -> str:
+    if isinstance(exc, NotARepository):
+        return f"**No git repository:** {exc}. This tool reads git history: run the server in a git checkout of the change.\n"
     return f"**Bad ref:** {exc}. Pass a commit, branch or tag, or a range such as `HEAD~3` or `main..HEAD`.\n"

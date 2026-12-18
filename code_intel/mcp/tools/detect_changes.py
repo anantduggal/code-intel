@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from code_intel.db import KuzuAdapter
-from code_intel.gitref import BadRef, bad_ref_message, check_ref
+from code_intel.gitref import BadRef, bad_ref_message, check_ref, check_repository
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType
@@ -61,7 +61,8 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
         List of changed file paths (all files, not just Python).
 
     Raises:
-        BadRef: ``ref`` is not a commit-ish or a range of them (checked before it reaches ``git diff``).
+        BadRef: ``ref`` is not a commit-ish or a range of them (checked before it reaches ``git diff``), or
+            NotARepository: no git repository holds ``repo_path`` (an exported tree), so there is no diff to read.
     """
     if ref is not None:
         check_ref(repo_path, ref)
@@ -79,6 +80,7 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
         return []
 
     if result.returncode != 0:
+        check_repository(repo_path)  # no repository is no answer, never "no changes"
         return []
     return [f for f in result.stdout.strip().splitlines() if f]
 
