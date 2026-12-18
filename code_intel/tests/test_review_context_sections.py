@@ -13,6 +13,7 @@ finding in an unnamed file is still dropped.
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 from types import SimpleNamespace
 
@@ -248,3 +249,25 @@ def test_only_the_history_guard_stops_the_blame_early_and_it_says_so(shop, monke
     with caplog.at_level("WARNING", logger=cs.__name__):
         [s] = cs.build(report.context, ("history",))
     assert s.text == "" and "safety guard stopped the blame" in caplog.text
+
+
+_TIE = """
+from code_intel.review.context_sections import _partners
+code = {f"shop/m{k}.py" for k in range(6)}
+commits = [("2026-01-02", {"docs/notes.md", *code}), ("2026-01-01", {"docs/notes.md", *code})]
+print(_partners(commits, code, code)[0].with_most)
+"""
+
+
+def test_a_co_change_partner_names_the_same_changed_file_under_any_hash_seed():
+    """Six changed files tie as the partner's most frequent companion: the row names the first by path, whatever the
+    interpreter's hash seed (a set's order follows the seed)."""
+    import subprocess
+    import sys
+
+    seen = set()
+    for seed in range(8):
+        env = {**os.environ, "PYTHONHASHSEED": str(seed)}
+        out = subprocess.run([sys.executable, "-c", _TIE], env=env, capture_output=True, text=True, check=True)
+        seen.add(out.stdout.strip())
+    assert seen == {"shop/m0.py"}
