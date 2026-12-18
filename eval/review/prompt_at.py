@@ -62,6 +62,7 @@ import ast
 import hashlib
 import importlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -700,14 +701,24 @@ def _write(args: argparse.Namespace, out: _Out) -> None:
     if args.out:
         Path(args.out).write_text("".join(json.dumps(r) + "\n" for r in out.rows))
     if args.private:
-        Path(args.private).write_text("".join(json.dumps(r) + "\n" for r in out.private))
+        _private(Path(args.private), "".join(json.dumps(r) + "\n" for r in out.private))
     if args.units_out:
-        Path(args.units_out).write_text("".join(json.dumps(r) + "\n" for r in out.changes))
+        _private(Path(args.units_out), "".join(json.dumps(r) + "\n" for r in out.changes))
     if args.prompt_dir:
         folder = Path(args.prompt_dir)
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder.chmod(0o700)
         for sha, text in out.prompts.items():
-            (folder / f"{sha}.txt").write_text(text)
+            _private(folder / f"{sha}.txt", text)
+
+
+def _private(path: Path, text: str) -> None:
+    """Write a PRIVATE file (it holds unit ids, paths or code), readable by its owner only. A new file is created
+    0o600; an existing one keeps its old mode when opened, so it is narrowed to 0o600 before any byte is written."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as out:
+        os.fchmod(out.fileno(), 0o600)
+        out.write(text)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

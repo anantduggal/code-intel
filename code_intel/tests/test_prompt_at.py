@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from eval.review import prompt_at as pa
 
@@ -249,9 +250,11 @@ def test_the_whole_change_call_is_every_prompt_no_unit_sent_and_its_hash_is_chec
     assert pa.whole_record(got, None)["match"] is None
 
 
-def test_units_out_lists_every_unit_and_the_whole_change_call_of_a_real_review(git_repo, tmp_path, capsys):
+def test_units_out_lists_every_unit_and_the_whole_change_call_of_a_real_review(git_repo, tmp_path, capsys, request):
     """Whole change plus units: every unit the run built, once per change; the whole-change prompt by hash, with every
     prompt in --prompt-dir; the arm's recorded hash checked against the rebuilt review's own."""
+    old_umask = os.umask(0o022)  # a permissive umask, so the owner-only modes below come from prompt_at, not the shell
+    request.addfinalizer(lambda: os.umask(old_umask))
     repo = git_repo("shop")
     repo.write("shop/__init__.py", "")
     repo.write("shop/helpers.py", HELPERS)
@@ -268,11 +271,14 @@ def test_units_out_lists_every_unit_and_the_whole_change_call_of_a_real_review(g
         (tmp_path / "runs.jsonl").write_text(json.dumps(row) + "\n")
         argv = ["--runs", str(tmp_path / "runs.jsonl"), "--extra", "--units --no-cache"]
         assert pa.main([*argv, "--units-out", str(tmp_path / "units.jsonl"), "--prompt-dir", str(tmp_path / "p")]) == 0
-        capsys.readouterr()
+        printed = capsys.readouterr().out
+        assert "shop/" not in printed and "return" not in printed  # the counts on stdout never carry a path or code
         (change,) = [json.loads(x) for x in (tmp_path / "units.jsonl").read_text().splitlines()]
         return change
 
     change = run(None)
+    assert (tmp_path / "units.jsonl").stat().st_mode & 0o777 == 0o600 and (tmp_path / "p").stat().st_mode & 0o777 == 0o700
+    assert all(f.stat().st_mode & 0o777 == 0o600 for f in (tmp_path / "p").iterdir())
     assert (change["range"], change["pr"], change["ids"], change["error"]) == ("HEAD~1..HEAD", 7, ["d1"], None)
     total = next(u for u in change["units"] if u["id"].startswith("shop/cart.py:total"))
     assert total["sent"] and total["kind"] == "function" and any(s[3] == "diff" for s in total["shown"]) and total["asked"] is None
@@ -284,3 +290,45 @@ def test_units_out_lists_every_unit_and_the_whole_change_call_of_a_real_review(g
     if rebuilt is not None:  # the review records its whole-change prompt's hash
         assert run({"stats": {"model_prompt": {"sha256": rebuilt}}})["whole"]["match"] is True
         assert run({"stats": {"model_prompt": {"sha256": "0" * 64}}})["whole"]["match"] is False
+
+
+def test_private_outputs_are_owner_only_also_when_the_file_existed(tmp_path):
+    old = tmp_path / "old.jsonl"
+    old.write_text("before")
+    old.chmod(0o644)
+    pa._private(old, "after")
+    pa._private(tmp_path / "new.jsonl", "fresh")
+    assert old.read_text() == "after" and old.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "new.jsonl").stat().st_mode & 0o777 == 0o600
+
+
+def test_an_existing_private_file_is_narrowed_before_any_byte_is_written(tmp_path, monkeypatch):
+    old = tmp_path / "old.jsonl"
+    old.write_text("before")
+    old.chmod(0o644)
+    modes: list[int] = []
+    real = os.fdopen
+
+    class Spy:
+        """The opened file, noting its mode at each write."""
+
+        def __init__(self, fd: int, *args: object, **kwargs: object) -> None:
+            self.f = real(fd, *args, **kwargs)  # type: ignore[call-overload]
+
+        def fileno(self) -> int:
+            return self.f.fileno()
+
+        def write(self, text: str) -> int:
+            modes.append(os.fstat(self.f.fileno()).st_mode & 0o777)
+            return self.f.write(text)
+
+        def __enter__(self) -> Spy:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.f.close()
+
+    monkeypatch.setattr(pa.os, "fdopen", Spy)
+    pa._private(old, "after")
+    assert modes == [0o600]  # never a byte of the new text while the old, wider mode is still on the file
+    assert old.read_text() == "after"
