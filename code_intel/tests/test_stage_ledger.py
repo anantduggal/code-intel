@@ -75,6 +75,35 @@ def test_a_never_drafted_gold_says_what_could_have_hidden_a_draft():
     assert sl.drafts(review(), GOLD, 10).hidden == []
 
 
+def test_a_never_drafted_gold_says_whether_its_units_answered():
+    """Every unit whose span holds the gold answered: the model was asked and said nothing near it. A unit that holds
+    it and never answered (no draw answered) hides a draft. A unit with no call that fits the line has no record, so
+    no span: in the gold's file it leaves open whether it held the gold; in another file it does not count."""
+    answered = review()
+    answered["stats"]["units"] = [{"id": f"{CART}:Cart.total:Method", "path": CART, "span": [35, 50], "verdict": "no bug", "issues": []}]
+    row = sl.ledger_row(answered, GOLD, near_lines=10, top=5, gates={})
+    assert (row["stage"], row["hidden"], row["units_at"]) == (
+        "never-drafted",
+        [],
+        {"covering": 1, "verdicts": {"no bug": 1}, "silent_in_file": 0},
+    )
+
+    failed = json.loads(json.dumps(answered))
+    failed["stats"]["units_failed"] = [{"unit": f"{CART}:Cart.total:Method", "path": CART, "reason": "timeout"}]
+    assert sl.drafts(failed, GOLD, 10).hidden == ["unit-unanswered"]
+
+    over = json.loads(json.dumps(answered))
+    over["stats"]["unit_review"] = {"base_over": {f"{CART}:Cart.load:Method": 900_000, "shop/api.py:<module>": 900_000}}
+    over["stats"]["address_all"] = {"units": {"base_over": {f"{CART}:Cart.load:Method": 900_000}}}
+    assert sl.drafts(over, GOLD, 10).hidden == ["unit-unanswered-in-file"]
+    assert sl.units_at(over["stats"], GOLD)["silent_in_file"] == 1  # api.py is another file; the id is counted once
+
+    rows = [sl.ledger_row(r, GOLD, near_lines=10, top=5, gates={}) for r in (answered, failed, over, review())]
+    arm = sl.counts(rows, sl.STAGES)["now4f"]
+    assert arm["never_drafted_units"] == {"units-answered": 2, "unit-silent": 1, "no-unit": 1}
+    assert arm["never_drafted_hidden"] == {"none": 2, "unit-unanswered": 1, "unit-unanswered-in-file": 1}
+
+
 def test_an_extra_gate_of_a_later_pin_is_read_after_grounding():
     gates = {"none-gate": "stats.none_gate"}
     r = review(claims=[(CART, 41, "kept")], stats={"none_gate": [{"path": CART, "line": 41, "kept": False}]})
