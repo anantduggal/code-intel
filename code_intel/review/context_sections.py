@@ -249,12 +249,13 @@ def _partners(commits: list[tuple[str, set[str]]], changed: set[str], code: set[
                 together[f] += 1
                 pairs[f].update(files & code)
                 last.setdefault(f, date)  # newest first
-    out = [
-        _Partner(f, n, n / (len(mine) + total[f] - n), pairs[f].most_common(1)[0][0], last[f])
-        for f, n in together.items()
-        if n >= MIN_CO_CHANGES
-    ]
+    out = [_Partner(f, n, n / (len(mine) + total[f] - n), _most(pairs[f]), last[f]) for f, n in together.items() if n >= MIN_CO_CHANGES]
     return sorted(out, key=lambda p: (-p.jaccard, -p.together, p.path))
+
+
+def _most(counts: Counter[str]) -> str:
+    """The most counted name; a tie goes to the first by name (never to the order a set gave them)."""
+    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
 
 
 def _present(repo: Path, base: str, paths: list[str]) -> set[str]:
