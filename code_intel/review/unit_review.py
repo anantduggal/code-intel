@@ -12,7 +12,8 @@ same with or without one. A unit is:
   several defs of one name, a base def is paired with the head def the diff aligns it with, so adding or removing
   one of them never makes another read as removed;
 - a removed one (``removed``, at its base lines); one removed from a file and added under the same name in another is
-  one unit, at its new place, with the old lines in its diff;
+  one unit, at its new place, with the old lines in its diff. One whose name its file still defines at the head (an
+  alternate, a redefinition) is ``…@b<base line>`` and has no graph items: its callers reach the def still there;
 - the changed lines of a class body outside its methods (``class``): its header and its field lines;
 - per file, the changed lines outside every class and function (``module``).
 
@@ -198,6 +199,7 @@ class _Share:
     old_path: str | None = None
     head_stubs: list[tuple[int, int]] = field(default_factory=list)  # the head's folded @overload stubs, when one changed
     base_stubs: list[tuple[int, int]] = field(default_factory=list)  # the base's
+    shadowed: bool = False  # a removed def whose name and kind the head still defines in its file
 
 
 def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
@@ -336,10 +338,12 @@ def _shares(fd: FileDiff, old_lines: list[str], new_lines: list[str]) -> list[_S
         for n, text in h.removed.items():
             share_of(_innermost(old_owners, n), old_into, pair).removed[n] = text
     heads = {_key(o, new_into, None): o for o in new_owners if o not in new_into}
+    names = {(o.qual, o.kind) for o in new_owners}
     bases = {_key(o, old_into, pair): o for o in old_owners if o not in old_into}
     for s in by_key.values():
         s.head = heads.get(s.key) if fd.new_path else None
         s.base = bases.get(s.key) if fd.old_path else None
+        s.shadowed = s.head is None and s.base is not None and (s.base.qual, s.base.kind) in names
         if s.key in stubbed:  # a signature changed: the body shows every stub of each side with its implementation
             s.head_stubs = [(o.start, o.end) for o, impl in new_into.items() if impl is s.head]
             s.base_stubs = [(o.start, o.end) for o, impl in old_into.items() if impl is s.base]
@@ -467,7 +471,7 @@ def _unit(path: str, share: _Share, old: Reader, new: Reader) -> ReviewUnit:
     else:
         where = (share.old_path or path) if removed else path
         node_kind = _NODE_KIND[owner.kind]
-        suffix = "" if owner.last else f"@{owner.start}"  # another def of this name follows; the graph names the last
+        suffix = _suffix(owner, removed and share.shadowed)
         unit = ReviewUnit(f"{where}:{qual}:{node_kind}{suffix}", qual, where, "removed" if removed else kind, owner.start, owner.end)
     unit.diff, diff_spans = _diff(share, path)
     unit.body, body_spans = _body(unit, share, (old if removed else new)(unit.path))
@@ -476,6 +480,15 @@ def _unit(path: str, share: _Share, old: Reader, new: Reader) -> ReviewUnit:
         base_lines = old(share.old_path or path)
         unit.old_body = _gapped(base_lines, list(range(share.base.start, min(share.base.end, len(base_lines)) + 1)), "b")
     return unit
+
+
+def _suffix(owner: _Owner, shadowed: bool) -> str:
+    """The id's tail. The graph names the last def of a name, so an earlier one gets "@<line>". A removed def whose name
+    the head still defines gets "@b<base line>": the graph's id is the def still there (its own unit, with the callers
+    that now reach it), so the removed one takes no graph items, and its "b" line never collides with a head line."""
+    if shadowed:
+        return f"@b{owner.start}"
+    return "" if owner.last else f"@{owner.start}"
 
 
 def _diff(share: _Share, path: str) -> tuple[str, list[tuple[str, int, int, str]]]:
