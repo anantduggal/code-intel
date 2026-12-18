@@ -26,7 +26,7 @@ from code_intel.review.contracts import check_unchecked_none
 from code_intel.review.coverage import before_build, coverage, empty_range
 from code_intel.review.drift import check_design_drift
 from code_intel.review.exception_flow import check_exception_flow
-from code_intel.review.facts import changed_symbol_facts
+from code_intel.review.facts import changed_symbol_facts, in_symbol
 from code_intel.review.fields import check_field_contracts
 from code_intel.review.fix_history import check_readds_fixed_code
 from code_intel.review.latency import together
@@ -196,6 +196,9 @@ def review_snapshots(
     report.tests_to_run = selected[:40]
     report.units = units(ctx, report)
     report.facts = changed_symbol_facts(ctx, report.changed, report.findings)
+    inside, inside_findings = in_symbol(ctx)  # facts about the changed code itself (body_facts)
+    report.facts += inside
+    report.findings = _merge([*report.findings, *inside_findings])
     timings["checks_s"] = round(time.perf_counter() - t, 3)
     report.stats = _stats(bsnap, hsnap, ctx, report, timings, tests_selected=len(selected))
     report.stats["not_in_graph"] = parsed.files
