@@ -30,8 +30,8 @@ Either way the lines left uncredited make their file partial (``long_output``).
 
 ``partial`` is true when the record cannot rule out a line anywhere, with each reason counted in ``reasons``:
 
-- ``cut``: an MCP reply, or a command output whose places come from its text (grep rows, diff rows), was saved cut at
-  :data:`CUT` characters;
+- ``cut``: an MCP reply, or a command output whose places come from its text (grep rows over several files, diff
+  rows), was saved cut at :data:`CUT` characters (a grep of one named file saved cut leaves only that file in doubt);
 - ``unplaced``: code printed from files the record does not name: a file named by a variable or a glob, ``xargs``, a
   python/node/ruby script that printed, a diff of another commit saved cut, a grep over several files without ``-n``;
 - ``relative_path``: a read named a path relative to a working directory the record does not say: after a ``cd`` to
@@ -39,12 +39,14 @@ Either way the lines left uncredited make their file partial (``long_output``).
   subshell too, as is a ``cwd`` the event saved);
 - ``absolute_path``: a path is still absolute with no ``--root`` to make it the repo's, so no gold can match it;
 - ``no_events``: the draw saved no tool events, or each only as its type (no command, no reply);
-- ``events_bare``: some tool events were saved that way, or a command without its output;
+- ``events_bare``: some tool events were saved that way, or a command without its output (its reads are then credited
+  with nothing, like a read saved cut with an empty prefix, and their files are in doubt);
 - ``unknown_events``: an event of a type this reader does not know, which may have shown code;
 - ``reads_not_saved``: the draw's own file reads are counted, not saved (a Claude draw's).
 
 ``partial_paths`` lists the repo paths whose unshown lines are unknown for reasons that touch only that file, with
-the reasons counted in ``path_reasons``: ``long_output``, and ``unplaced`` for a named file printed with no place
+the reasons counted in ``path_reasons``: ``long_output``, ``cut`` (a grep of that file alone, saved cut), and
+``unplaced`` for a named file printed with no place
 (``tail -n 30 f``, ``head -n -K f``, ``sed -n '/x/,/y/p' f``, a later file of a ``sed`` or ``cat`` stream, ``cat f |
 awk ...``, ``cat f | grep x``, ``git show rev:f``, ``git blame`` with no range, ``awk``/``perl``/``jq`` on ``f``, a
 diff of another commit saved whole: its files). A bug in any other file can still be called never shown.
@@ -112,6 +114,7 @@ _CLOSERS = frozenset({"fi", "done", "esac", "}"})
 _OPERATORS = ("&>>", "<<<", "&&", "||", ";;", "|&", ">>", "&>", ">&", "<&", "<<", ">|", ";", "&", "|", "(", ")", "<", ">")
 _PUNCT = frozenset(";&|<>()")
 _OPEN, _CLOSE = "\x00(", "\x00)"  # a subshell's start and end, as _pipelines yields them
+_FILLER = "\x00lines"  # output lines of a known count that show no code (head's "==> f <==" headers)
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _SITE = re.compile(r"\(([^()\s]+):(\d+)(?:-(\d+))?\)")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -222,6 +225,7 @@ class Shown:
     relative: bool = False
     partial_paths: dict[str, set[str]] = field(default_factory=dict)
     order: list[Span | None] = field(default_factory=list)  # range-placed reads in output order; None: other output
+    cut_paths: set[str] = field(default_factory=set)  # files whose rows alone placed lines from the output
 
     @property
     def long_output(self) -> bool:
@@ -416,7 +420,7 @@ def _cap(order: list[Span | None], output: str, *, whole: bool, cut: int, output
     one is credited from its start (and, with a budget, its end), read by read, stopping at any other output or at a
     read whose length is unknown: the saved prefix's lines with no budget; ``output_bytes / 2`` bytes at each end with
     one, as lines of ``max(LINE_BYTES, 2 x the prefix's mean line)`` bytes."""
-    spans = [s for s in order if s is not None]
+    spans = [s for s in order if s is not None and s[0] != _FILLER]
     if whole or not spans:
         return spans, set()
     prefix = output[:cut]
@@ -435,7 +439,8 @@ def _cap(order: list[Span | None], output: str, *, whole: bool, cut: int, output
             break
         n = size[i]
         take = left if n is None else min(left, n)
-        kept.append((s[0], s[1], s[1] + take - 1))
+        if s[0] != _FILLER:
+            kept.append((s[0], s[1], s[1] + take - 1))
         taken[i] += take
         left -= take
         if n is None:
@@ -446,11 +451,12 @@ def _cap(order: list[Span | None], output: str, *, whole: bool, cut: int, output
         if s is None or n is None or left <= 0:
             break
         take = min(left, n - taken[i])
-        if take > 0:
+        if take > 0 and s[0] != _FILLER:
             kept.append((s[0], s[2] - take + 1, s[2]))
+        if take > 0:
             taken[i] += take
         left -= take
-    short = {s[0] for i, s in enumerate(order) if s is not None and (size[i] is None or taken[i] < size[i])}
+    short = {s[0] for s, n, t in zip(order, size, taken, strict=True) if s is not None and s[0] != _FILLER and (n is None or t < n)}
     return (kept, short) if short else (spans, set())
 
 
@@ -586,7 +592,11 @@ class _Pipe:
             for f in files:
                 self.unsure(f)
             return None
-        for f in files:
+        quiet = any(a in ("-q", "--quiet", "--silent") for a in args)
+        headers = prog in ("head", "tail") and not quiet and (len(files) > 1 or "-v" in args or "--verbose" in args)
+        for k, f in enumerate(files):
+            if headers:  # "==> f <==", after a blank line from the second file on
+                self.out.order.append((_FILLER, 1, 1 if k == 0 else 2))
             for a, b in ranges:
                 self.read(f, a, b)
         return None
@@ -646,7 +656,10 @@ class _Pipe:
                 else:
                     self.out.unplaced = True
                 return
-            self.out.from_output = True
+            if single and all(not m["path"] for m in found):
+                self.out.cut_paths.add(_join(self.cwd, single))  # one file's rows: a cut save leaves only it in doubt
+            else:
+                self.out.from_output = True
             for m in found:
                 path = m["path"] or single
                 if path:
@@ -658,8 +671,8 @@ class _Pipe:
         if (stream.offset is None and not flagged) or not self.saved:
             self.unsure(stream.path)  # the matching lines, with no number (or no record) to place them
             return
-        self.out.from_output = True
         path = _join(self.cwd, stream.path)
+        self.out.cut_paths.add(path)  # the stream is one file's
         for r in rows:  # a row with no number is another command's output: the saved output is the whole script's
             if stream.offset is not None and (m := _NL.match(r)):
                 k = int(m[1]) + stream.offset
@@ -828,7 +841,11 @@ def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, out
         tally["placed" if s.head or s.base else "unplaced" if s.unplaced or s.relative or s.partial_paths else "other"] += 1
         reasons["unplaced"] += s.unplaced
         reasons["relative_path"] += s.relative
-        reasons["cut"] += s.from_output and output is not None and len(output) >= cut
+        cut_saved = output is not None and len(output) >= cut
+        reasons["cut"] += s.from_output and cut_saved
+        if cut_saved:
+            for path in s.cut_paths:
+                s.partial_paths.setdefault(path, set()).add("cut")
         for side, rows in (("head", s.head), ("base", s.base)):
             for path, a, b in rows:
                 add(path, side, a, b, "file_read")
