@@ -309,14 +309,18 @@ A model-free step re-places issues already stored:
 python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
 ```
 
-The input is a JSON object with a `findings` or `issues` list (its other keys are kept), or a bare list, of objects
-with `path` and `line`. An issue stays where it is when it has no line, lies within 3 lines of a changed hunk or of a
-removed line, or is on the base side (`side` LEFT). Otherwise it moves to the nearest changed line of the innermost
-changed Python function that holds its line. Failing that, an issue in a Python file moves to the first changed line
-of the one changed function it names in code form: its `symbol`, a call `name(`, a dotted `x.name`, or a backticked
-name. A name in plain prose does not count. Otherwise it stays. A moved issue gets `bites_at` (its old place),
-`anchored` (`from`, `rule`, `function`) and "(bites at path:line)" in its text. The step reads only git, prints how
-many issues moved and by which rule, and a second run changes nothing.
+The input holds objects with `path` and `line`. In a `code-intel review --format json` output, the step places
+`issues`, the review's answer. The output's `findings` (code-intel's own graph findings) and `pre_existing` stay as
+they are. Any other file has its `findings` list placed (another reviewer's findings), or is a bare list, placed
+whole. Every other key is kept.
+
+An issue stays where it is when it has no line, lies within 3 lines of a changed hunk or of a removed line, or is on
+the base side (`side` LEFT). Otherwise it moves to the nearest changed line of the innermost changed Python function
+that holds its line. Failing that, an issue in a Python file moves to the first changed line of the one changed
+function it names in code form: its `symbol`, a call `name(`, a dotted `x.name`, or a backticked name. A name in
+plain prose does not count. Otherwise it stays. A moved issue gets `bites_at` (its old place), `anchored` (`from`,
+`rule`, `function`) and "(bites at path:line)" in its text. The step reads only git. It prints which list it placed
+(`list`) and how many issues moved, by which rule, and a second run changes nothing.
 
 It is off by default because it is not measured yet: nobody knows whether placing issues on the change helps a
 reader, or a judge, find the bug.
