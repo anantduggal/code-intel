@@ -416,13 +416,13 @@ def test_wrappers_are_skipped_with_their_options_and_values(command, cli):
     assert _ran(command).cli == cli
 
 
-def test_a_cli_run_that_printed_only_its_usage_or_an_error_fails_with_its_first_line():
-    """Click prints a usage error as its usage, then ``Error:``; cli.py's own errors are ``Error: <message>`` first.
-    Either way no answer about the code, listed under the call with its first words. A warning before an answer is
-    still an answer."""
+def test_a_cli_run_that_printed_only_its_usage_or_an_error_fails_with_its_error_line():
+    """Click prints a usage error as its usage, then ``Error:``; cli.py's own errors are ``Error: <message>``, then
+    ``Next:``. Either way no answer about the code, listed under the call with its error line (usage alone: a note
+    that it was usage only). A warning before an answer is still an answer."""
     usage = "Usage: code-intel callers [OPTIONS] SYMBOL\nTry 'code-intel callers --help' for help.\n\nError: No such option: --x\n"
     d = _ran("code-intel callers --x shop.cart.total | head", usage)
-    assert (d.cli, d.failed, d.by_tool()["cli:callers"]["errors"]) == (0, 1, {"Usage: code-intel callers [OPTIONS] SYMBOL": 1})
+    assert (d.cli, d.failed, d.by_tool()["cli:callers"]["errors"]) == (0, 1, {"Error: No such option: --x": 1})
     assert _ran("code-intel --help", "").by_tool() == {"cli:--help": {"count": 1, "errors": {"usage only: no answer about the code": 1}}}
     assert _ran("code-intel callers x 2>&1", "Warning: --frontend is deprecated\nshop/api.py:12 in checkout\n").cli == 1
 
@@ -440,14 +440,14 @@ def test_a_claude_bash_run_of_the_cli_that_printed_an_error_is_a_failed_call():
     assert (d.cli, d.failed) == (0, 1)
 
 
-def test_the_reviews_record_and_the_events_of_a_draw_give_the_larger_count(tmp_path):
-    """Two records of the same MCP calls: a draw's calls are the larger, so a call one record missed still counts, and
-    a draw valid by either record is valid."""
+def test_a_draw_with_events_is_judged_by_them_and_the_reviews_record_stands_in_for_one_without(tmp_path):
+    """Two records of the same MCP calls, never added: the events say what the model got (draws 1 and 2), and the
+    relay's record counts for a draw whose events were not kept (draw 3)."""
     r = review(
-        model_prompt={"draws": 2},
+        model_prompt={"draws": 3},
         code_intel_context={"injected": False, "chars": 0},
-        graph_tool_calls=[{"callers": 3}, {}],
-        graph_tools_started=[True, True],
+        graph_tool_calls=[{"callers": 3}, {}, {"impact": 2}],
+        graph_tools_started=[True, True, True],
     )
     (tmp_path / "001-1.jsonl").write_text(_event("mcp_tool_call", server="code_intel", tool="callers", status="completed"))
     (tmp_path / "002-1.jsonl").write_text(_event("mcp_tool_call", server="code_intel", tool="impact", status="completed"))
@@ -455,4 +455,21 @@ def test_the_reviews_record_and_the_events_of_a_draw_give_the_larger_count(tmp_p
     dv.from_review(r, draws)
     dv.from_events(tmp_path, draws, dv.SERVERS)
     out = dv.verdicts(r, draws)
-    assert [(d["draw"], d["valid"], d["mcp"]) for d in out["draws"]] == [(1, True, 3), (2, True, 1)]
+    assert [(d["draw"], d["valid"], d["mcp"]) for d in out["draws"]] == [(1, True, 1), (2, True, 1), (3, True, 2)]
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "cli"),
+    [
+        # a lookup runs nothing, and a redirect is no subcommand
+        ("command -v code-intel >/dev/null && code-intel callers x", "shop/api.py:12\n", 1),
+        ("command -v code-intel", "/w/.venv/bin/code-intel\n", 0),
+        ("code-intel >/dev/null 2>&1", "", 0),
+        # two runs that asked, the later one failed: its error ends the output
+        ("code-intel callers a; code-intel callers b", "shop/api.py:12\nError: no symbol b\n  Next: code-intel search b\n", 0),
+        # the CLI's error in the middle of another run's answer is that run's, not the output's end
+        ("code-intel callers a; code-intel callers b", "Error: no symbol a\nshop/api.py:12\n", 1),
+    ],
+)
+def test_each_run_of_the_cli_in_a_command_is_judged(command, output, cli):
+    assert _ran(command, output).cli == cli

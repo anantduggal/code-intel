@@ -131,7 +131,6 @@ def test_the_same_calls_from_the_review_and_the_events_count_once(tmp_path):
 # -- second pass, on the fixed check ------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="only the first segment that runs the CLI is judged: a lookup or help before a real call fails it")
 @pytest.mark.parametrize(
     ("text", "output"),
     [
@@ -146,7 +145,6 @@ def test_a_real_call_after_a_lookup_or_help_in_the_same_command_counts(text, out
     assert (counted(command(text, output=output)).cli, counted(command(text, output=output)).failed) == (1, 0)
 
 
-@pytest.mark.xfail(strict=True, reason="the relay's record wins over the events, which say the model got no answer")
 def test_a_relay_call_codex_timed_out_is_not_an_answer(tmp_path):
     """The relay logs a call when its reply is ready; Codex may have given up on it first (its tool timeout), and its
     event says failed. The model never got that answer: with no other call and no injected context, the draw is
@@ -160,7 +158,6 @@ def test_a_relay_call_codex_timed_out_is_not_an_answer(tmp_path):
     assert dv.verdicts(review, draws)["draws"][0]["valid"] is False
 
 
-@pytest.mark.xfail(strict=True, reason="only the output's first line is read for the CLI's error")
 def test_a_cli_error_after_another_segments_output_is_a_failed_call():
     d = counted(
         command("bash -lc 'echo == callers; code-intel callers x 2>&1 | head'", output="== callers\nError: no graph for this repository\n")

@@ -16,7 +16,8 @@ Sources, any of them (a draw is the union of what they say about it):
   review gave that call (files of one number are added up; the review numbers every Codex call from one counter, so
   ``k`` is 1). Code-intel calls are ``mcp_tool_call`` items of a code-intel server, and ``command_execution`` items
   that run the code-intel CLI. With ``--review`` too, the review's record of its relay's calls and these events are
-  two records of the same MCP calls: a draw's MCP calls are the larger count, never the sum.
+  two records of the same MCP calls, never added: a draw with events is judged by them (the relay logs a call once its
+  reply is ready, which Codex may have given up on), and the relay's record stands in for a draw with none.
 - ``--prompt`` with ``--context``: for a harness that injects code-intel's output itself (its review-context
   markdown), whether that output reached the prompt it sent, whole.
 - ``--stream``: a Claude Code stream-json transcript, one draw. Code-intel calls are ``tool_use`` of a code-intel MCP
@@ -24,7 +25,8 @@ Sources, any of them (a draw is the union of what they say about it):
   connected.
 
 A code-intel call counts only when it brought back an answer: a call that failed (an error, a failed or declined
-command, a CLI run that printed only its usage or its ``Error: <message>``, which a pipe's exit code hides) is counted
+command, a command whose CLI runs only printed usage, or whose output ends in the CLI's ``Error: <message>``, which a
+pipe's exit code hides; ``command -v code-intel`` runs nothing) is counted
 apart, in ``failed``, and listed in ``failed_by_tool`` with its error's first words (``cli:<subcommand>`` for the CLI).
 A call whose answer never came (a Codex item that never completed, a Claude tool_use with an id and no tool_result:
 the run was cut) is not counted at all. A git-reading tool that answers ``no_repository`` (the server's folder has no git repository, as an
@@ -95,6 +97,8 @@ _WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
 }
 #: Words that make a CLI run print its usage, never an answer (click's ``--help``; ``--version`` is no option of it)
 _USAGE_ONLY = frozenset({"--help", "--version"})
+#: A shell redirect: ``2>&1``, ``>/dev/null``, or an operator whose target is the next word (``> out.txt``)
+_REDIRECT = re.compile(r"^\d*(?:>>?|<)(&\d+|&-)?(.*)$")
 _EVENT_FILE = re.compile(r"^(\d+)-(\d+)$")
 
 
@@ -112,6 +116,8 @@ def _program(words: Sequence[str]) -> int:
         w, nxt = words[i].rsplit("/", 1)[-1], words[i + 1] if i + 1 < len(words) else ""
         if _ASSIGN.match(words[i]):
             i += 1
+        elif w == "command" and nxt in ("-v", "-V"):
+            return len(words)  # a lookup of the program: it runs nothing
         elif w in _SHELLS and nxt.startswith("-") and "c" in nxt:
             i += 2
         elif w == "uv" and nxt == "run":
@@ -141,14 +147,39 @@ def _cli_args(words: Sequence[str]) -> list[str] | None:
     return rest[k + 1 :]
 
 
-def cli_args(command: str) -> list[str] | None:
-    """The words after the CLI's program in the first of *command*'s segments that runs it, or ``None``."""
+def _unredirected(args: Sequence[str]) -> list[str]:
+    """*args* without shell redirects (``2>&1``, ``>/dev/null``, ``> out.txt`` with its target)."""
+    out: list[str] = []
+    target = False
+    for w in args:
+        m = _REDIRECT.match(w)
+        if target or m:
+            target = bool(m) and not (m[1] or m[2])
+            continue
+        out.append(w)
+    return out
+
+
+def cli_runs(command: str) -> list[list[str]]:
+    """Each run of the CLI in *command*'s segments: the words after its program, redirects left out."""
+    runs = []
     for segment in _SEGMENTS.split(command):
         words = segment.replace("'", " ").replace('"', " ").replace("(", " ").replace(")", " ").split()
         args = _cli_args(words) if words else None
         if args is not None:
-            return args
-    return None
+            runs.append(_unredirected(args))
+    return runs
+
+
+def asks(args: Sequence[str]) -> bool:
+    """Whether a CLI run asks about the code: a subcommand, and no ``--help`` or ``--version`` (usage only)."""
+    return bool(args) and not args[0].startswith("-") and not _USAGE_ONLY & set(args)
+
+
+def cli_args(command: str) -> list[str] | None:
+    """The words of *command*'s first CLI run that asks about the code, else of its first run; ``None`` with none."""
+    runs = cli_runs(command)
+    return next((a for a in runs if asks(a)), runs[0]) if runs else None
 
 
 def cli_call(command: str) -> str | None:
@@ -157,15 +188,21 @@ def cli_call(command: str) -> str | None:
     return None if args is None else args[0] if args else ""
 
 
-def no_answer(args: Sequence[str], output: str) -> str | None:
-    """Why a CLI run that did not fail brought back no answer about the code, or ``None``: it printed only its usage
-    (no subcommand, ``--help``, an unknown option) or its one error style (``Error: <message>``, cli.py's ``_fail``,
-    whose exit code a pipe hides)."""
+def no_answer(runs: Sequence[Sequence[str]], output: str) -> str | None:
+    """Why a command's CLI runs (:func:`cli_runs`), none of which failed, brought back no answer about the code, or
+    ``None``. None asked about the code (no subcommand, ``--help``, ``--version``: usage only); or the output ends in
+    the CLI's one error style (``Error: <message>`` and its ``Next:`` lines: cli.py's ``_fail``, or click's usage
+    error), whose exit code a pipe hides; or, when the CLI ran once, its output starts with its usage or its error. A
+    run that asked and the error of another run in one output (``a; b``) read as the later one's."""
+    lines = [x for x in output.splitlines() if x.strip()]
     first = gist(output)
-    if first.startswith(("Error:", "Usage:")):
+    if not any(asks(a) for a in runs):
+        return first if first.startswith(("Error:", "Usage:")) else "usage only: no answer about the code"
+    told = [x for x in lines if not x.startswith("  Next:")]
+    if told and told[-1].startswith("Error:"):
+        return gist(told[-1])
+    if len(runs) == 1 and first.startswith(("Error:", "Usage:")):
         return first
-    if not args or _USAGE_ONLY & set(args):
-        return "usage only: no answer about the code"
     return None
 
 
@@ -188,6 +225,7 @@ class Draw:
     mcp: int = 0
     cli: int = 0
     relay: int = 0  # the review's own record of its relay's calls: the same MCP calls as the events, when both are read
+    events: bool = False  # Codex's events of this draw were read: they say what the model got
     failed: int = 0  # code-intel calls that brought back no answer about the code: an error, or a failed command
     harness_error: list[str] = field(default_factory=list)
     failures: Counter[tuple[str, str]] = field(default_factory=Counter)  # (tool, the error's first words) -> calls
@@ -200,8 +238,10 @@ class Draw:
             self.harness_error.append(SETUP_ERROR)
 
     def mcp_calls(self) -> int:
-        """The draw's MCP calls: the larger of two records of the same calls, never their sum."""
-        return max(self.mcp, self.relay)
+        """The draw's MCP calls that brought back an answer. With Codex's events read, the events' count: the relay
+        logs a call once its reply is ready, which Codex may have given up on (its tool timeout). Without, the relay's
+        record. Never the sum of two records of the same calls."""
+        return self.mcp if self.events else max(self.mcp, self.relay)
 
     def by_tool(self) -> dict[str, dict[str, Any]]:
         """The failed calls per tool: how many, and how many per error's first words."""
@@ -353,7 +393,7 @@ def _codex_call(item: dict[str, Any], servers: Sequence[str]) -> Call | None:
         return None
     status, code, output = item.get("status", "completed"), item.get("exit_code"), str(item.get("aggregated_output") or "")
     ran = status == "completed" and code in (0, None)
-    why = no_answer(args, output) if ran else None
+    why = no_answer(cli_runs(command), output) if ran else None
     text = why or output or ("" if ran else f"exit {code}" if code is not None else str(status))
     ok = ran and why is None
     sub = args[0] if args else ""
@@ -379,7 +419,9 @@ def from_events(folder: Path, draws: dict[int, Draw], servers: Sequence[str]) ->
     for f in sorted(folder.glob("*.jsonl")):
         m = _EVENT_FILE.match(f.stem)
         if m:
-            count_codex(f.read_text().splitlines(), draws.setdefault(int(m[1]), Draw()), servers)
+            d = draws.setdefault(int(m[1]), Draw())
+            d.events = True
+            count_codex(f.read_text().splitlines(), d, servers)
 
 
 def _tool(name: str, servers: Sequence[str]) -> bool:
@@ -428,7 +470,7 @@ def _claude_tool(use: dict[str, Any], servers: Sequence[str]) -> str | None:
 
 def _bash_no_answer(use: dict[str, Any], output: str) -> str | None:
     """:func:`no_answer` for a Bash tool_use that ran the CLI and the text of its result."""
-    return no_answer(cli_args(str((use.get("input") or {}).get("command") or "")) or [], output)
+    return no_answer(cli_runs(str((use.get("input") or {}).get("command") or "")), output)
 
 
 def _result_text(result: dict[str, Any]) -> str:
