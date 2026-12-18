@@ -248,6 +248,14 @@ class _Asked:
     failed: list[str] = field(default_factory=list)  # each draw left with no answer, and why
 
 
+class UnitsFailed(RuntimeError):
+    """Every unit was left with no answer. :attr:`run` holds the calls made, so their count and time stay recorded."""
+
+    def __init__(self, message: str, run: UnitRun) -> None:
+        super().__init__(message)
+        self.run = run
+
+
 #: Seconds before a unit call that raised is made once more: a rate limit or a dropped connection often clears by then.
 UNIT_RETRY_WAIT = 10.0
 
@@ -333,7 +341,7 @@ def run(
         _fold(out, unit, got)
     out.seconds = time.perf_counter() - started
     if units and len(out.failed) == len(units):
-        raise RuntimeError(f"every unit failed; the first: {out.failed[0]['reason']}")
+        raise UnitsFailed(f"every unit failed; the first: {out.failed[0]['reason']}", out)
     if out.failed:
         log(f"unit review: {len(out.failed)} unit(s) left out with no answer: {', '.join(f['unit'] for f in out.failed)}")
     return out
