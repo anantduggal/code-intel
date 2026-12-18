@@ -135,11 +135,14 @@ def test_a_call_by_name_takes_the_servers_arguments_and_answers_bad_calls_with_t
     assert gt.answer(report, repo.path, "review_context", {})  # the flags, or where to start without review_context
 
 
-def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_to_start_with_review_context():
+def test_every_allowed_tool_says_when_to_call_it_and_the_note_says_review_context_is_above():
     assert set(gt.DESCRIPTIONS) == set(gt.TOOLS)
-    assert all("Call it" in gt.DESCRIPTIONS[t] for t in gt.TOOLS)
+    assert all("call it" in gt.DESCRIPTIONS[t].lower() for t in gt.TOOLS)
     assert "Worked example" in gt.INSTRUCTIONS and 'callers("total")' in gt.INSTRUCTIONS
-    assert "call it FIRST" in gt.GRAPH_NOTE and "UNVERIFIED" in gt.GRAPH_NOTE
+    # its answer is in the prompt: no text still tells the model to fetch it first
+    assert "is above the diff" in gt.GRAPH_NOTE and "UNVERIFIED" in gt.GRAPH_NOTE
+    for text in (gt.GRAPH_NOTE, gt.INSTRUCTIONS, *gt.DESCRIPTIONS.values()):
+        assert "FIRST" not in text and "Call review_context first" not in text
 
 
 def test_codex_gets_one_server_with_the_allow_list_and_a_draw_tag(change, tmp_path):
@@ -207,14 +210,13 @@ def test_the_stats_count_draws_that_never_called_and_draws_that_did_not_start_wi
     tools.log.write_text(
         "1 started\n1 call review_context 3.0\n1 call callers 1.0\n"  # as asked
         "2 started\n2 call context 2.0\n2 call review_context 4.0\n"  # review_context, but not first
-        "3 started\n"  # came up, never called, even when asked again
+        "3 started\n"  # came up, never called: not asked again, its prompt had review_context's answer
     )
     for draw in (1, 2, 3):
-        tools.record(draw, reprompted=draw == 3)
+        tools.record(draw)
     stats = tools.stats()
     assert stats["graph_tool_first"] == ["review_context", "context", None]
-    assert (stats["graph_tools_idle"], stats["graph_tools_not_first"], stats["graph_tools_reprompts"]) == (1, 1, 1)
-    assert "FIRST action, before any shell command" in gt.GRAPH_NOTE
+    assert (stats["graph_tools_idle"], stats["graph_tools_not_first"]) == (1, 1) and "graph_tools_reprompts" not in stats
 
 
 def test_the_review_side_answers_a_forwarded_call_and_keeps_the_sites_it_showed_by_draw(change):

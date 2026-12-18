@@ -313,8 +313,9 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
     written outside *tree*, so the model never sees it.
 
     With *graph_tools* (``--graph-tools``), each call is a draw with code-intel's graph as its one MCP server, and
-    :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so, whatever the prompt. A draw whose server came up but was never called is
-    asked once more (:data:`~code_intel.review.graph_tools.REPROMPT`), and every draw's calls are recorded.
+    :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so, whatever the prompt, and every draw's calls are recorded.
+    A draw that calls no tool is not asked again: its prompt already carries review_context's answer
+    (:func:`code_intel.review.llm.review_context_block`).
 
     With :data:`EVENTS_ENV` set, each call's event stream is kept in that folder; with :data:`EXEC_ENV`, the model can
     run code in an environment the caller installed (:data:`CODEX_EXEC_NOTE`)."""
@@ -357,15 +358,12 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
             prompt += CODEX_NOTE if note else ""
         if graph_tools is None:
             return run(prompt, model, None, f"{next(calls):03d}-1")
-        from code_intel.review.graph_tools import GRAPH_NOTE, REPROMPT
+        from code_intel.review.graph_tools import GRAPH_NOTE
 
         prompt += GRAPH_NOTE  # also with a prompt of the user's own: the model is always told the tools are there
         draw = graph_tools.next_draw()
         text = run(prompt, model, graph_tools.overrides(draw), f"{draw:03d}-1")
-        reprompted = graph_tools.needs_reprompt(draw)
-        if reprompted:
-            text = run(prompt + REPROMPT, model, graph_tools.overrides(draw), f"{draw:03d}-2")
-        graph_tools.record(draw, reprompted=reprompted)
+        graph_tools.record(draw)
         return text
 
     return complete

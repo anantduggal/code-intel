@@ -38,7 +38,11 @@ def test_parallel_checks_match_serial_and_one_model_receives_the_same_facts(git_
     assert bool(report.findings) == broken
     diff = llm.diff_text(repo.path, serial.base_sha, serial.head_sha)
     expected = llm.build_prompt(
-        diff, llm.pack_context(serial, serial.context), instructions=llm.issues_prompt(10), depends=llm._depends(repo.path, serial, diff)
+        diff,
+        llm.pack_context(serial, serial.context),
+        instructions=llm.issues_prompt(10),
+        depends=llm._depends(repo.path, serial, diff),
+        flags=llm.review_context_block(serial)[0],
     )
     sent = []
 
