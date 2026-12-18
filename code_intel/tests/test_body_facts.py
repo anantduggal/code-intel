@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import textwrap
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -1042,6 +1043,370 @@ PENDING_TWINS = [  # cuts that wait for a measurement before they go in: strict 
     ),
 ]
 
+_WAIT = "\n\n\ndef wait(client):\n    return client.poll(TIMEOUT_S)\n"
+
+VALUE_PLANTS = [  # module and class values beyond a top-level NAME = literal (constant_changed): module_value_changed
+    Case(
+        "annotated constant value changed",
+        "module_value_changed",
+        src("TIMEOUT_S: int = 30" + _WAIT),
+        src("TIMEOUT_S: int = 5" + _WAIT),
+        "<module>",
+        at="TIMEOUT_S: int = 5",
+        mentions=("30", "5"),
+        setting="module",
+    ),
+    Case(
+        "constant built by a call, its literal changed",
+        "module_value_changed",
+        src('import os\n\nTIMEOUT_S = float(os.environ.get("TIMEOUT_S", "30"))' + _WAIT),
+        src('import os\n\nTIMEOUT_S = float(os.environ.get("TIMEOUT_S", "5"))' + _WAIT),
+        "<module>",
+        at='TIMEOUT_S = float(os.environ.get("TIMEOUT_S", "5"))',
+        mentions=("30", "5"),
+        setting="module",
+    ),
+    Case(
+        "config item set at module level changed",
+        "module_value_changed",
+        src("""
+            CONFIG = {}
+            CONFIG["timeout_s"] = 30
+
+
+            def wait(client):
+                return client.poll(CONFIG["timeout_s"])
+        """),
+        src("""
+            CONFIG = {}
+            CONFIG["timeout_s"] = 5
+
+
+            def wait(client):
+                return client.poll(CONFIG["timeout_s"])
+        """),
+        "<module>",
+        at='CONFIG["timeout_s"] = 5',
+        mentions=("timeout_s", "30", "5"),
+        setting="module",
+    ),
+    Case(
+        "settings class default changed",
+        "module_value_changed",
+        src("""
+            class Settings:
+                timeout_s = 30
+                retries = 3
+
+
+            def wait(client):
+                return client.poll(Settings.timeout_s)
+        """),
+        src("""
+            class Settings:
+                timeout_s = 5
+                retries = 3
+
+
+            def wait(client):
+                return client.poll(Settings.timeout_s)
+        """),
+        "Settings",
+        at="timeout_s = 5",
+        mentions=("timeout_s", "30", "5"),
+        setting="module",
+    ),
+    Case(
+        "constant in a module-level import fallback changed",
+        "module_value_changed",
+        src("""
+            try:
+                import fastjson as json
+                BATCH = 100
+            except ImportError:
+                import json
+                BATCH = 10
+        """),
+        src("""
+            try:
+                import fastjson as json
+                BATCH = 100
+            except ImportError:
+                import json
+                BATCH = 0
+        """),
+        "<module>",
+        at="BATCH = 0",
+        mentions=("10", "0"),
+        setting="module",
+    ),
+]
+
+VALUE_TWINS = [  # module_value_changed (and constant_changed) must stay quiet on these
+    Case(
+        "an annotated constant re-annotated, its value the same",
+        "module_value_changed",
+        src("from typing import Final\n\nTIMEOUT_S: int = 30" + _WAIT),
+        src("from typing import Final\n\nTIMEOUT_S: Final[int] = 30" + _WAIT),
+        "<module>",
+    ),
+    Case(
+        "a constant's call split over lines, the same call",
+        "module_value_changed",
+        src('import os\n\nTIMEOUT_S = float(os.environ.get("TIMEOUT_S", "30"))' + _WAIT),
+        src('import os\n\nTIMEOUT_S = float(\n    os.environ.get("TIMEOUT_S", "30"),\n)' + _WAIT),
+        "<module>",
+    ),
+    Case(
+        "settings class attributes reordered, the values the same",
+        "module_value_changed",
+        src("""
+            class Settings:
+                timeout_s = 30
+                retries = 3
+        """),
+        src("""
+            class Settings:
+                retries = 3
+                timeout_s = 30
+        """),
+        "<module>",
+    ),
+    Case(
+        "a new setting beside unchanged ones",
+        "module_value_changed",
+        src("""
+            class Settings:
+                timeout_s = 30
+        """),
+        src("""
+            class Settings:
+                timeout_s = 30
+                retries: int = 3
+        """),
+        "<module>",
+    ),
+    Case(
+        "a constant renamed everywhere, its value the same",
+        "module_value_changed",
+        src("TIMEOUT = 30\n\n\ndef wait(client):\n    return client.poll(TIMEOUT)\n"),
+        src("TIMEOUT_S = 30" + _WAIT),
+        "<module>",
+    ),
+]
+
+MODULE_FACT_KINDS = ("import_time_effect", "module_value_changed", "constant_added", "import_retargeted")
+
+_ORDERS = """
+from shop.util import fmt
+
+
+def label(order):
+    return fmt(order.id)
+"""
+
+MODULE_FACT_PLANTS = [  # a modified file's module statements: base vs head; fact on "<module>"
+    Case(
+        "a new import-time call spread over lines",
+        "import_time_effect",
+        src(_ORDERS),
+        src(
+            _ORDERS
+            + """
+
+signals.connect(
+    "order_paid",
+    label,
+    weak=False,
+)
+"""
+        ),
+        "<module>",
+        at="signals.connect(",
+        mentions=("signals.connect",),
+        setting="module",
+    ),
+    Case(
+        "an import-time call's arguments changed",
+        "import_time_effect",
+        src("import logging\n\nlogging.basicConfig(level=logging.INFO)\n" + _ORDERS),
+        src("import logging\n\nlogging.basicConfig(level=logging.DEBUG)\n" + _ORDERS),
+        "<module>",
+        at="logging.basicConfig(level=logging.DEBUG)",
+        mentions=("basicConfig",),
+        setting="module",
+    ),
+    Case(
+        "a new import-time call inside a module-level try",
+        "import_time_effect",
+        src("import locale\n" + _ORDERS),
+        src("import locale\n\ntry:\n    locale.setlocale(locale.LC_ALL, '')\nexcept locale.Error:\n    pass\n" + _ORDERS),
+        "<module>",
+        at="locale.setlocale(locale.LC_ALL, '')",
+        mentions=("setlocale",),
+        setting="module",
+    ),
+    Case(
+        "a new computed upper-case constant",
+        "constant_added",
+        src("import os\n" + _ORDERS),
+        src('import os\n\nDEFAULT_TIMEOUT = float(os.environ.get("ORDERS_TIMEOUT", "30"))\n' + _ORDERS),
+        "<module>",
+        at="DEFAULT_TIMEOUT = float(",
+        mentions=("DEFAULT_TIMEOUT",),
+        setting="module",
+    ),
+    Case(
+        "an import retargeted to another module",
+        "import_retargeted",
+        src("from json import dumps\n" + _ORDERS),
+        src("from simplejson import dumps\n" + _ORDERS),
+        "<module>",
+        at="from simplejson import dumps",
+        mentions=("dumps", "simplejson"),
+        setting="module",
+    ),
+    Case(
+        "a module import swapped under the same name",
+        "import_retargeted",
+        src("import json\n" + _ORDERS),
+        src("import ujson as json\n" + _ORDERS),
+        "<module>",
+        at="import ujson as json",
+        mentions=("ujson",),
+        setting="module",
+    ),
+    Case(
+        "an import fallback retargeted",
+        "import_retargeted",
+        src("try:\n    from fastjson import dumps\nexcept ImportError:\n    from json import dumps\n" + _ORDERS),
+        src("try:\n    from fastjson import dumps\nexcept ImportError:\n    from simplejson import dumps\n" + _ORDERS),
+        "<module>",
+        at="from simplejson import dumps",
+        mentions=("simplejson",),
+        setting="module",
+    ),
+]
+
+MODULE_FACT_NEW_FILE_PLANTS = [  # a new file (base None or ""): every module statement is new
+    Case(
+        "a new file registers a handler at import",
+        "import_time_effect",
+        "",
+        src(_ORDERS + '\n\nsignals.connect("order_paid", label)\n'),
+        "<module>",
+        at='signals.connect("order_paid", label)',
+        mentions=("signals.connect",),
+        setting="module",
+    ),
+    Case(
+        "a new file reads a required setting at import",
+        "import_time_effect",
+        "",
+        src("import os\n\nos.environ['ORDERS_DB_URL']\n" + _ORDERS),
+        "<module>",
+        at="os.environ['ORDERS_DB_URL']",
+        mentions=("ORDERS_DB_URL",),
+        setting="module",
+    ),
+    Case(
+        "a new file computes an upper-case constant",
+        "constant_added",
+        "",
+        src('import os\n\nDEFAULT_TIMEOUT = float(os.environ.get("ORDERS_TIMEOUT", "30"))\n' + _ORDERS),
+        "<module>",
+        at="DEFAULT_TIMEOUT = float(",
+        mentions=("DEFAULT_TIMEOUT",),
+        setting="module",
+    ),
+]
+
+MODULE_FACT_TWINS = [  # module edits a reader need not check: no module kind and no constant_changed
+    Case(
+        "an import-time call moved below a function",
+        "",
+        src("import logging\n\nlogging.basicConfig(level=logging.INFO)\n" + _ORDERS),
+        src("import logging\n" + _ORDERS + "\n\nlogging.basicConfig(level=logging.INFO)\n"),
+        "<module>",
+    ),
+    Case(
+        "an import-time call split over lines, the same call",
+        "",
+        src("import logging\n\nlogging.basicConfig(level=logging.INFO, force=True)\n" + _ORDERS),
+        src("import logging\n\nlogging.basicConfig(\n    level=logging.INFO,\n    force=True,\n)\n" + _ORDERS),
+        "<module>",
+    ),
+    Case(
+        "a script entry point added",
+        "",
+        src(_ORDERS),
+        src(_ORDERS + '\n\nif __name__ == "__main__":\n    print(label(object()))\n'),
+        "<module>",
+    ),
+    Case(
+        "a new literal constant",
+        "",
+        src(_ORDERS),
+        src("PAGE_SIZE = 50\n" + _ORDERS),
+        "<module>",
+    ),
+    Case(
+        "a new type variable",
+        "",
+        src("import typing as t\n" + _ORDERS),
+        src('import typing as t\n\nT = t.TypeVar("T")\n' + _ORDERS),
+        "<module>",
+    ),
+    Case(
+        "a module logger added",
+        "",
+        src(_ORDERS),
+        src("import logging\n\nLOG = logging.getLogger(__name__)\nlogger = logging.getLogger(__name__)\n" + _ORDERS),
+        "<module>",
+    ),
+    Case(
+        "a dunder set from a call",
+        "",
+        src(_ORDERS),
+        src('from importlib import metadata\n\n__version__ = metadata.version("shop")\n' + _ORDERS),
+        "<module>",
+    ),
+    Case(
+        "an import made relative, the same module",
+        "",
+        src(_ORDERS),
+        src(_ORDERS.replace("from shop.util import fmt", "from .util import fmt")),
+        "<module>",
+    ),
+    Case(
+        "imports reordered and one added",
+        "",
+        src("import os\nimport sys\n" + _ORDERS),
+        src("import sys\nimport os\nimport json\n" + _ORDERS),
+        "<module>",
+    ),
+    Case(
+        "type-checking imports added",
+        "",
+        src(_ORDERS),
+        src("from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.models import Order\n" + _ORDERS),
+        "<module>",
+    ),
+]
+
+MODULE_FACT_NEW_FILE_TWINS = [  # a new file whose module statements need no note
+    Case(
+        "a new file of imports, literal constants, a logger, a type variable and functions",
+        "",
+        "",
+        src(
+            "import logging\nimport typing as t\n\n__all__ = ['label']\nPAGE_SIZE = 50\nLOG = logging.getLogger(__name__)\n"
+            'T = t.TypeVar("T")\n' + _ORDERS + '\n\nif __name__ == "__main__":\n    print(label(object()))\n'
+        ),
+        "<module>",
+    ),
+]
+
 NOISE = [
     Case(
         "a new local before an unchanged guard",
@@ -1210,7 +1575,7 @@ def plant(name: str) -> Case:
 # ---------------------------------------------------------------------------------------------- the fixtures themselves
 
 
-@pytest.mark.parametrize("case", PLANTS + CLEAN_TWINS + PENDING_TWINS + NOISE, ids=lambda c: c.name)
+@pytest.mark.parametrize("case", PLANTS + CLEAN_TWINS + PENDING_TWINS + VALUE_TWINS + MODULE_FACT_TWINS + NOISE, ids=lambda c: c.name)
 def test_fixture_is_what_it_says(case: Case) -> None:
     base, head = _units(case.base), _units(case.head)
     if case.setting == "added":
@@ -1226,7 +1591,9 @@ def test_fixture_is_what_it_says(case: Case) -> None:
 def test_every_kind_has_a_plant() -> None:
     from code_intel.review.body_facts import KINDS
 
-    assert {c.kind for c in PLANTS} == set(KINDS)
+    planted = {c.kind for c in PLANTS}
+    assert planted <= set(KINDS)
+    assert set(KINDS) <= planted | {c.kind for c in VALUE_PLANTS + MODULE_FACT_PLANTS + MODULE_FACT_NEW_FILE_PLANTS}
     assert {c.kind for c in CLEAN_TWINS} <= set(KINDS)
 
 
@@ -1256,6 +1623,84 @@ def test_the_same_edit_done_safely_does_not_yield_that_fact(case: Case) -> None:
 def test_a_renamed_helper_alone_does_not_change_a_condition(case: Case) -> None:
     facts = body_facts(PATH, case.base, case.head)
     assert [f for f in facts if f.kind == case.kind] == []
+
+
+@pytest.mark.parametrize("case", VALUE_PLANTS, ids=lambda c: c.name)
+def test_pending_value_plant_is_what_it_says(case: Case) -> None:
+    """Each changes one value: the head line it points at is new, and nothing else in the file moved."""
+    want = line_of(case.head, case.at)
+    assert case.at.strip() not in case.base
+    base, head = case.base.splitlines(), case.head.splitlines()
+    assert len(base) == len(head) and [n for n, (b, h) in enumerate(zip(base, head), 1) if b != h] == [want]
+
+
+@pytest.mark.parametrize("case", VALUE_PLANTS, ids=lambda c: c.name)
+def test_a_changed_module_or_class_value_yields_module_value_changed(case: Case) -> None:
+    facts = body_facts(PATH, case.base, case.head)
+    want = line_of(case.head, case.at)
+    hits = [f for f in facts if f.kind == case.kind and abs(f.line - want) <= LINE_SLACK and f.symbol == case.symbol]
+    assert hits, f"no {case.kind} fact on {case.symbol} near head line {want}: {facts}"
+    for text in case.mentions:
+        assert text in hits[0].what, f"{text!r} not quoted in {hits[0].what!r}"
+
+
+@pytest.mark.parametrize("case", VALUE_TWINS, ids=lambda c: c.name)
+def test_a_module_or_class_value_kept_yields_no_value_fact(case: Case) -> None:
+    facts = body_facts(PATH, case.base, case.head)
+    assert [f for f in facts if f.kind in ("constant_changed", "module_value_changed")] == []
+
+
+def test_the_module_kinds_are_the_ones_the_switch_gates() -> None:
+    """CODE_INTEL_REVIEW_MODULE_FACTS gates exactly these; constant_changed stays an in-symbol kind."""
+    from code_intel.review.body_facts import KINDS, MODULE_KINDS
+
+    assert frozenset(MODULE_KINDS) == frozenset(MODULE_FACT_KINDS) and set(MODULE_KINDS) <= set(KINDS)
+    assert "constant_changed" not in MODULE_KINDS
+
+
+def _module_facts(facts: list[Any]) -> list[Any]:
+    return [f for f in facts if f.kind in (*MODULE_FACT_KINDS, "constant_changed")]
+
+
+@pytest.mark.parametrize("case", MODULE_FACT_PLANTS + MODULE_FACT_NEW_FILE_PLANTS, ids=lambda c: c.name)
+def test_module_statement_plant_is_what_it_says(case: Case) -> None:
+    line_of(case.head, case.at)
+    assert case.kind in MODULE_FACT_KINDS and case.symbol == "<module>"
+    if case.base:
+        assert _units(case.base)["<module>"] != _units(case.head)["<module>"], "a plant changes the module's statements"
+
+
+@pytest.mark.parametrize("case", MODULE_FACT_PLANTS, ids=lambda c: c.name)
+def test_a_new_or_changed_module_statement_yields_its_fact(case: Case) -> None:
+    facts = body_facts(PATH, case.base, case.head)
+    want = line_of(case.head, case.at)
+    hits = [f for f in facts if f.kind == case.kind and abs(f.line - want) <= LINE_SLACK and f.symbol == "<module>"]
+    assert hits, f"no {case.kind} fact near head line {want}: {facts}"
+    assert hits[0].what.strip() and hits[0].risk.strip()
+    for text in case.mentions:
+        assert text in hits[0].what, f"{text!r} not quoted in {hits[0].what!r}"
+
+
+@pytest.mark.parametrize("case", MODULE_FACT_NEW_FILE_PLANTS, ids=lambda c: c.name)
+def test_a_module_statement_in_a_new_file_yields_its_fact(case: Case) -> None:
+    want = line_of(case.head, case.at)
+    for base in (None, ""):
+        facts = body_facts(PATH, base, case.head)
+        hits = [f for f in facts if f.kind == case.kind and abs(f.line - want) <= LINE_SLACK and f.symbol == "<module>"]
+        assert hits, f"{base!r}: no {case.kind} fact near head line {want}: {facts}"
+        for text in case.mentions:
+            assert text in hits[0].what, f"{text!r} not quoted in {hits[0].what!r}"
+
+
+@pytest.mark.parametrize("case", MODULE_FACT_TWINS, ids=lambda c: c.name)
+def test_a_module_edit_a_reader_need_not_check_yields_no_module_fact(case: Case) -> None:
+    assert _module_facts(body_facts(PATH, case.base, case.head)) == []
+
+
+@pytest.mark.parametrize("case", MODULE_FACT_NEW_FILE_TWINS, ids=lambda c: c.name)
+def test_a_new_file_of_quiet_module_statements_yields_no_module_fact(case: Case) -> None:
+    for base in (None, ""):
+        assert _module_facts(body_facts(PATH, base, case.head)) == [], repr(base)
 
 
 @pytest.mark.parametrize("case", NOISE, ids=lambda c: c.name)

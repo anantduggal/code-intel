@@ -29,6 +29,12 @@ The module body as one unit, ``<module>``: ``constant_changed``, ``export_change
 config key renamed on one side (``name_renamed_one_side``), a module-level handler widened or swallowed, and
 ``unguarded_optional`` in new module statements.
 
+Module statements (their own switch, ``MODULE_KINDS``): ``import_time_effect`` (a module-level call or expression that
+now runs at import, new or changed; moved is the same), ``module_value_changed`` (a module or class value changed where
+``constant_changed`` does not reach: annotated, computed, an ``X["k"]`` item, inside if / try / with, a class default),
+``constant_added`` (a new UPPER_CASE name computed at import) and ``import_retargeted`` (a name now imported from
+another module). Statements under ``if __name__ == "__main__":`` never run at import and are left out.
+
 Model-free and read-only: :func:`body_facts` takes a file's base and head source and pairs functions by qualified
 name. A body the same up to a consistent rename of its locals, a reformat, a comment or a docstring gives no fact;
 an added guard gives none either (only a removed one does). A new file is all new code.
@@ -40,7 +46,7 @@ import ast
 import copy
 import difflib
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TypeVar, cast
@@ -59,7 +65,12 @@ KINDS = (
     "unguarded_optional",
     "constant_changed",
     "export_changed",
+    "import_time_effect",
+    "module_value_changed",
+    "constant_added",
+    "import_retargeted",
 )
+MODULE_KINDS = frozenset({"import_time_effect", "module_value_changed", "constant_added", "import_retargeted"})  # their own switch
 
 RISK = {
     "guard_removed": "inputs the guard stopped now run on: an error or a wrong result where it used to stop early",
@@ -75,6 +86,12 @@ RISK = {
     "unguarded_optional": "when the value is None, the attribute, item or call raises (AttributeError / TypeError)",
     "constant_changed": "every reader of the module-level value now gets the new one",
     "export_changed": "`from module import *` and code naming the dropped entry lose it",
+    "import_time_effect": "it runs whenever the module is imported, in every importer, tests and tools included: a registration, "
+    "patch, I/O or environment read at import",
+    "module_value_changed": "every reader of the module or class value now gets the new one",
+    "constant_added": "computed once at import and fixed for the process: if what it reads (environment, files, other modules) "
+    "differs or is not ready then, every reader gets that value",
+    "import_retargeted": "every use of the name in this file now gets the other module's object, with its own behaviour",
 }
 MODULE = "<module>"
 
@@ -87,6 +104,11 @@ _RECEIVERS = frozenset({"self", "cls"})  # a method's own object: setting its st
 _RENAME_CUTOFF = 0.6  # on names lower-cased with underscores dropped; pairs are 1:1, the old name must still be used
 _QUIET_CALLS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "log", "print", "critical"})
 _EXITS = (ast.Raise, ast.Return, ast.Continue, ast.Break)
+_TRY_STAR: tuple[type, ...] = (ast.TryStar,) if hasattr(ast, "TryStar") else ()
+# calls whose result is a module-level helper, not a value read at import: typing constructs and loggers
+_QUIET_MAKERS = frozenset(
+    {"TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "NamedTuple", "namedtuple", "TypedDict", "TypeAliasType", "getLogger", "get_logger"}
+)
 _BLOCKS = (ast.If, ast.For, ast.While, ast.Try, ast.With, ast.AsyncFor, ast.AsyncWith)
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
@@ -113,6 +135,7 @@ class BodyFact:
     what: str  # what changed, quoting base -> head
     risk: str  # what can break
     base_line: int | None = None  # the base line it came from (the removed guard, the old condition, ...)
+    name: str = ""  # module statements: the module-level name whose readers matter ("" = the whole module)
 
 
 def body_facts(path: str, base: str | None, head: str | None) -> list[BodyFact]:
@@ -506,10 +529,183 @@ def _module(path: str, base: ast.Module, head: ast.Module, head_src: str) -> lis
     for bt, bh, hh in _handler_pairs(b_tries, h_tries):
         out += [fact(*f) for f in _handler_facts(bt, bh, hh, quiet=_silent, added_handlers=True)]
     out += [fact("unguarded_optional", line, what) for line, what in _unguarded(_new_statements(base, head))]
-    return out
+    return out + list(_module_statements(path, base, head))
 
 
 _Raw = tuple[str, int, str, int | None]  # (kind, line, what, base line)
+
+
+# -- module statements: what runs, is bound or is imported at import time ---------------------------------------------
+def _module_statements(path: str, base: ast.Module, head: ast.Module) -> Iterator[BodyFact]:
+    """A module-level statement that now runs at import, a module or class value changed beyond what
+    ``constant_changed`` reads, a new computed constant, and an import that binds a name from another module."""
+    if _docs_conf(path):
+        return
+    b_values, h_values = _scoped_values(base), _scoped_values(head)
+    yield from _effects(path, base, head)
+    yield from _values(path, b_values, h_values, set(_constants(base)) & set(_constants(head)))
+    yield from _added_constants(path, {k for s, k in b_values if s == MODULE}, head)
+    yield from _retargets(path, _bindings(base), _bindings(head))
+
+
+def _flat(body: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """*body*'s statements through if / try / with blocks, never into a def or class, and not into an
+    ``if __name__ == "__main__":`` block, which an import never runs."""
+    for s in body:
+        if isinstance(s, ast.If) and _main_guard(s):
+            continue
+        if isinstance(s, (ast.If, ast.Try, ast.With, ast.AsyncWith, *_TRY_STAR)):
+            yield from _flat(_inner(s))
+        else:
+            yield s
+
+
+def _inner(s: ast.stmt) -> list[ast.stmt]:
+    handlers = [x for h in getattr(s, "handlers", []) for x in h.body]
+    return [*getattr(s, "body", []), *getattr(s, "orelse", []), *handlers, *getattr(s, "finalbody", [])]
+
+
+def _main_guard(s: ast.If) -> bool:
+    t = s.test
+    return isinstance(t, ast.Compare) and isinstance(t.left, ast.Name) and t.left.id == "__name__"
+
+
+def _effects(path: str, base: ast.Module, head: ast.Module) -> Iterator[BodyFact]:
+    """Module-level expression statements (a call, or any expression but a docstring) the base did not run."""
+    b_effects = [s for s in _flat(base.body) if _effect(s)]
+    by_callee = {_callee(s): s for s in b_effects}
+    for s in _unmatched_effects(b_effects, head):
+        was = by_callee.get(_callee(s))
+        what = f"runs at import: `{_text(s)}`" + (f"; the base ran `{_text(was)}`" if was is not None else ", new")
+        yield BodyFact(path, s.lineno, MODULE, "import_time_effect", what, RISK["import_time_effect"], was.lineno if was else None)
+
+
+def _unmatched_effects(b_effects: list[ast.stmt], head: ast.Module) -> Iterator[ast.stmt]:
+    """The head's module-level effects with no same statement left at the base (one that moved is the same)."""
+    left = Counter(_dump(s) for s in b_effects)
+    for s in (s for s in _flat(head.body) if _effect(s)):
+        if left[_dump(s)] > 0:
+            left[_dump(s)] -= 1
+        else:
+            yield s
+
+
+def _effect(s: ast.stmt) -> bool:
+    return isinstance(s, ast.Expr) and not isinstance(s.value, ast.Constant)
+
+
+def _callee(s: ast.stmt) -> str:
+    v = getattr(s, "value", None)
+    return _text(v.func) if isinstance(v, ast.Call) else _dump(s)
+
+
+_Values = dict[tuple[str, str], list[tuple[str, ast.stmt]]]  # (scope, name or item) -> [(value dump, statement)]
+
+
+def _scoped_values(tree: ast.Module) -> _Values:
+    """Every value bound at import: names and ``X["k"]`` items at module level and in class bodies (any depth),
+    through if / try / with, keyed by scope (``<module>`` or the class's qualified name)."""
+    out: _Values = defaultdict(list)
+
+    def visit(body: list[ast.stmt], scope: str) -> None:
+        for s in _flat(body):
+            if isinstance(s, ast.ClassDef):
+                visit(s.body, s.name if scope == MODULE else f"{scope}.{s.name}")
+            elif (key := _value_key(s)) is not None:
+                out[(scope, key)].append((_dump(cast("ast.expr", getattr(s, "value", None))), s))
+
+    visit(tree.body, MODULE)
+    return out
+
+
+def _value_key(s: ast.stmt) -> str | None:
+    """``NAME`` or ``NAME['key']`` for an assignment (annotated or not, with a value) to one name or one constant item."""
+    t = _single_target(s)
+    if isinstance(t, ast.Name):
+        return None if t.id.startswith("__") and t.id.endswith("__") else t.id
+    if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and isinstance(t.slice, ast.Constant):
+        return f"{t.value.id}[{t.slice.value!r}]"
+    return None
+
+
+def _single_target(s: ast.stmt) -> ast.expr | None:
+    """The one target of an assignment that has a value (annotated or not); None otherwise."""
+    if isinstance(s, ast.Assign) and len(s.targets) == 1:
+        return s.targets[0]
+    return s.target if isinstance(s, ast.AnnAssign) and s.value is not None else None
+
+
+def _values(path: str, b: _Values, h: _Values, plain: set[str]) -> Iterator[BodyFact]:
+    """Each module or class value whose head assignment matches none of the base's, where ``constant_changed`` (a
+    top-level literal ``NAME = ...`` on both sides, *plain*) does not already state it: one fact per name."""
+    for (scope, key), h_vals in h.items():
+        b_vals = b.get((scope, key))
+        if not b_vals or (scope == MODULE and key in plain):
+            continue
+        old = {d for d, _ in b_vals}
+        new = next((s for d, s in h_vals if d not in old), None)
+        if new is not None:
+            was = b_vals[0][1]
+            what = f"`{key}` = `{_text(getattr(was, 'value', None))}` -> `{_text(getattr(new, 'value', None))}`"
+            name = key.split("[", 1)[0] if scope == MODULE else scope.split(".", 1)[0]
+            yield BodyFact(path, new.lineno, scope, "module_value_changed", what, RISK["module_value_changed"], was.lineno, name)
+
+
+def _added_constants(path: str, b_names: set[str], head: ast.Module) -> Iterator[BodyFact]:
+    """New UPPER_CASE module-level names whose value is computed at import (not a literal, a typing helper or a logger)."""
+    for s in _flat(head.body):
+        key = _value_key(s)
+        value = getattr(s, "value", None)
+        if key and key.isupper() and "[" not in key and key not in b_names and value is not None and not _literal(value):
+            if not _quiet_maker(value):
+                what = f"new `{key}` = `{_text(value)}`, computed once at import"
+                yield BodyFact(path, s.lineno, MODULE, "constant_added", what, RISK["constant_added"], None, key)
+
+
+def _quiet_maker(v: ast.expr) -> bool:
+    return isinstance(v, ast.Call) and _text(v.func).rsplit(".", 1)[-1] in _QUIET_MAKERS
+
+
+def _bindings(tree: ast.Module) -> dict[str, dict[str, ast.stmt]]:
+    """Each name a module-level import binds -> {its source (``pkg.mod.attr``, dots kept for relative): the import}."""
+    out: dict[str, dict[str, ast.stmt]] = defaultdict(dict)
+    for s in _flat(tree.body):
+        for name, source in _bound(s):
+            out[name][source] = s
+    return out
+
+
+def _bound(s: ast.stmt) -> Iterator[tuple[str, str]]:
+    """(name, source) for each name an import binds: `import a as x` binds x, `import a` binds a (a dotted
+    `import a.b` binds a package and is left out); `from m import y as z` binds z from ``m.y``."""
+    if isinstance(s, ast.ImportFrom):
+        yield from _bound_from(s)
+    elif isinstance(s, ast.Import):
+        yield from ((a.asname or a.name, a.name) for a in s.names if a.asname or "." not in a.name)
+
+
+def _bound_from(s: ast.ImportFrom) -> Iterator[tuple[str, str]]:
+    mod, sep = "." * s.level + (s.module or ""), "." if s.module else ""
+    return ((a.asname or a.name, f"{mod}{sep}{a.name}") for a in s.names if a.name != "*")
+
+
+def _retargets(path: str, b: dict[str, dict[str, ast.stmt]], h: dict[str, dict[str, ast.stmt]]) -> Iterator[BodyFact]:
+    """A name the head imports from a source the base never used for it (the same dotted tail is the same source)."""
+    for name, sources in h.items():
+        old = b.get(name)
+        if not old:
+            continue
+        for src, s in sources.items():
+            if not any(_same_tail(src, o) for o in old):
+                was = next(iter(old.items()))
+                what = f"`{name}` now comes from `{src}`; the base imported it from `{was[0]}`"
+                yield BodyFact(path, s.lineno, MODULE, "import_retargeted", what, RISK["import_retargeted"], was[1].lineno)
+                break
+
+
+def _same_tail(a: str, b: str) -> bool:
+    a, b = a.lstrip("."), b.lstrip(".")
+    return a == b or a.endswith(f".{b}") or b.endswith(f".{a}")
 
 
 def _constant_facts(path: str, base: ast.Module, head: ast.Module, head_src: str) -> Iterator[_Raw]:
