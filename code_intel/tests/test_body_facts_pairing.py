@@ -4,7 +4,8 @@ A test is paired with its base twin by kind and by the first statement it guards
 When that statement changed as well, the pair was lost: the changed test said nothing, a guard whose test changed read
 as removed, and a try whose first statement changed read as removed, its handlers never compared (a widened one
 missed, an unchanged quiet one reported as newly quiet). Now the tests (and tries) still unpaired are matched in line
-order, one kind at a time, when both sides have as many of that kind: the only pairing that is not a guess.
+order when both sides have as many with the same key: the kind, where it sits (the statements holding it) and the type
+of the first statement it guards. A guard removed while an unrelated one is added elsewhere never pairs.
 """
 
 from __future__ import annotations
@@ -95,6 +96,49 @@ def test_a_guard_or_a_try_that_is_gone_is_still_a_removed_guard():
     assert _facts(GUARD, gone_guard) == [(2, "guard_removed")]
     gone_try = "def read(path):\n    data = open(path).read()\n    return data\n"
     assert [k for _, k in _facts(READ, gone_try)] == ["guard_removed"]
+
+
+def test_a_removed_guard_never_pairs_with_an_unrelated_new_test_in_a_loop():
+    base = """\
+    def score(x, y):
+        if x is None:
+            return 0
+        out = x * 2
+        for i in range(3):
+            out += i
+        return out
+    """
+    head = """\
+    def score(x, y):
+        out = x * 2
+        for i in range(3):
+            if i == y:
+                continue
+            out += i
+        return out
+    """
+    assert _facts(base, head) == [(2, "guard_removed")]
+
+
+def test_a_removed_try_never_pairs_with_an_unrelated_new_try():
+    base = """\
+    def parse(p):
+        try:
+            x = int(p)
+        except ValueError:
+            return None
+        return x
+    """
+    head = """\
+    def parse(p):
+        x = int(p)
+        try:
+            send(x)
+        except OSError:
+            pass
+        return x
+    """
+    assert "guard_removed" in [k for _, k in _facts(base, head)]
 
 
 MODULE = """\
