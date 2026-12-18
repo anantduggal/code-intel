@@ -72,8 +72,8 @@ TOOL_TIMEOUT_S = 60
 #: Each tool says WHEN to call it, not only what it returns: how a tool is described decides whether a model uses it.
 DESCRIPTIONS = {
     "review_context": "Every flag code-intel raises on this change (graph checks, contract and field changes, design "
-    "drift, rules), each with its proof and the code involved, ranked. Its first page is already in your prompt, above the diff; call it again "
-    "for a flag's next page (flag=<id>, page=2) or a flag that did not fit.",
+    "drift, rules), each with its proof and the code involved, ranked. Its first page is already in your prompt, "
+    "above the diff; call it again for a flag's next page (flag=<id>, page=2) or a flag that did not fit.",
     "context": "Tell me about X: where it is defined (file:line), its first lines of code, its callers and callees, "
     "its parents and subclasses. Call it for any name in the diff you need to place.",
     "callers": "Who calls X, with file:line, across the whole repository. Call it whenever a changed function's "
@@ -103,9 +103,9 @@ Worked example. The diff makes `def total(items)` in shop/cart.py raise ValueErr
 GRAPH_NOTE = (
     "\n\nYou can query code-intel's graph of the change's head with its tools: review_context, context, callers, "
     "impact (direction callers, callees or both; max_depth up to 3), coupling and why. review_context's answer for "
-    "this change is above the diff: every flag code-intel raises, with its proof and code. Read it first. Call "
-    "review_context again only for a flag's next page (flag=<id>, page=2) or a flag that did not fit. 1. Confirm every "
-    "claim about code outside the diff with callers, impact or context, and cite what the tool returned (its path and "
+    "this change is above the diff: the flags code-intel raises, ranked, with their proof and code. Read it first. "
+    "Call review_context again only for a flag's next page (flag=<id>, page=2) or a flag that did not fit. Confirm "
+    "every claim about code outside the diff with callers, impact or context, and cite what the tool returned (its path and "
     "line) in the evidence. A claim about code outside the diff that cites no code-intel result is marked UNVERIFIED."
 )
 #: A site a reply shows: ``(path:line)``, as :func:`_where` writes it, or a range ``(path:first-last)``, as
