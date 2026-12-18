@@ -60,6 +60,7 @@ class RawCall:
     enclosing_class_id: str | None  # If inside a method, the class node ID
     via_alias: str | None = None  # Local alias the call went through (``f = obj.m; f()``)
     as_value: bool = False  # The name is used as a value (passed, stored, assigned), not called: a REFERENCES edge
+    as_read: bool = False  # An attribute loaded elsewhere (``box.size + 1``): an edge only if it is a property's read
     local_names: frozenset[str] = frozenset()  # Names bound in the caller's own scope (not by import)
     local_imports: frozenset[str] = frozenset()  # Names bound by imports inside the caller
     receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
@@ -101,6 +102,8 @@ def trace_calls(
     parser = Parser(PY_LANGUAGE)
     stats = _ResolutionStats()
     value_stats = _ResolutionStats()  # names used as values, kept apart from the calls' counts
+    read_stats = _ResolutionStats()  # attributes loaded under a property's name, kept apart too
+    properties = _property_names(graph)
     for file_node in graph.iter_nodes():
         path = file_node.file_path
         if file_node.kind != NodeKind.FILE or not path.endswith(".py"):
@@ -110,12 +113,15 @@ def trace_calls(
         reads: set[str] = set()
         classes.reads = reads
         for call in _extract_calls_from_file(path, graph, repo_path, parser):
+            if call.as_read and call.call_name not in properties:
+                continue  # no property has that name: nothing a read of it could run
+            counted = read_stats if call.as_read else value_stats if call.as_value else stats
             edge = _resolve_call(
                 call, same_file_index, import_name_index, class_method_index,
-                name_to_nodes, graph, value_stats if call.as_value else stats, module_import_names, classes,
+                name_to_nodes, graph, counted, module_import_names, classes,
             )
-            if edge is not None and call.as_value:
-                edge = _as_reference(edge, graph)
+            if edge is not None and (call.as_value or call.as_read):
+                edge = _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
             if edge is not None:
                 graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
@@ -126,8 +132,8 @@ def trace_calls(
     inits = _add_constructor_inits(graph, classes)
 
     logger.info(
-        "Override dispatch: %d edges; constructor __init__: %d edges; value references resolved: %d",
-        dispatched, inits, value_stats.resolved)
+        "Override dispatch: %d edges; constructor __init__: %d edges; value references resolved: %d; property-named "
+        "reads resolved: %d", dispatched, inits, value_stats.resolved, read_stats.resolved)
     logger.info(
         "Call tracing complete: %d calls extracted, %d resolved (same_file=%d, import_resolved=%d, receiver_method=%d, global_fuzzy=%d), %d recursive self-calls, %d bare names bound locally or to an external import, %d skipped",
         stats.total,
@@ -150,21 +156,46 @@ _FUZZY_TIER = "global_fuzzy"
 _PROPERTY_DECORATORS = frozenset({"property", "cached_property", "getter", "setter", "deleter"})
 
 
-def _as_reference(edge: Edge, graph: KnowledgeGraph) -> Edge | None:
-    """A name used as a value, resolved as a call to it would be, as a ``REFERENCES`` edge with the call's metadata
-    (``call_line`` is where it is used). Only to a function or method, and not to a property (reading it runs its
-    getter: it is not a value); never by a fuzzy match on the name alone (``global_fuzzy``), and never to the scope
-    itself."""
+def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on_class: bool = False) -> Edge | None:
+    """A name used without being called, resolved as a call to it would be, with the call's metadata (``call_line``
+    is where it is used). A property read through an instance runs its getter: a ``CALLS`` edge of call type
+    ``property`` that keeps ``dispatch_from``, so it reaches the getter's overrides as a method call reaches a
+    method's; *on_class* (``Box.size``, ``cls.size``) gives the property object, which runs nothing. Any other
+    function or method used as a value is a ``REFERENCES`` edge; *read_only* (an attribute loaded where it is no
+    value: ``box.size + 1``) keeps only the property's read. Never by a fuzzy match on the name alone
+    (``global_fuzzy``), and never to the scope itself."""
     meta = edge.metadata or {}
     if meta.get("resolution_tier") == _FUZZY_TIER or edge.source_id == edge.target_id:
         return None
     if not edge.target_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}")):
         return None
+    kept = {k: v for k, v in meta.items() if k != "arg_count"}
     if _is_property(graph.get_node(edge.target_id)):
+        if on_class:
+            return None
+        # ``dispatch_from`` stays: a read through a base type reaches every override, as a method call does.
+        return Edge(source_id=edge.source_id, target_id=edge.target_id, type=EdgeType.CALLS,
+                    confidence=edge.confidence, metadata=kept | {"call_type": "property"})
+    if read_only:
         return None
-    kept = {k: v for k, v in meta.items() if k not in ("dispatch_from", "arg_count")}
+    kept.pop("dispatch_from", None)
     return Edge(source_id=edge.source_id, target_id=edge.target_id, type=EdgeType.REFERENCES,
                 confidence=edge.confidence, metadata=kept)
+
+
+def _on_class_object(call: RawCall, classes: _ClassResolver) -> bool:
+    """Whether *call* names an attribute of a class object itself (``Box.size``, ``cls.size``), not of an instance."""
+    if call.call_type != "attribute" or call.receiver_hint is not None:
+        return False
+    receiver = call.receiver or ""
+    if receiver == "cls" and call.enclosing_class_id:
+        return True
+    return receiver.partition(".")[0] not in call.local_names and classes.class_object(receiver, call.caller_file) is not None
+
+
+def _property_names(graph: KnowledgeGraph) -> frozenset[str]:
+    """The names of the repository's properties: an attribute loaded under any other name reads none."""
+    return frozenset(n.name for n in graph.iter_nodes() if n.kind == NodeKind.METHOD and _is_property(n))
 
 
 def _is_property(node: Node | None) -> bool:
@@ -879,14 +910,33 @@ _VALUE_FIELDS = {
 
 def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path: str, enclosing_class_id: str | None) -> None:
     """A name or ``a.b`` used as a value (passed, stored, assigned, returned) is resolved as a call to it would be,
-    and marked ``as_value`` (a ``REFERENCES`` edge). A name anywhere else is not: called, assigned to, a decorator,
-    a parameter, or part of a longer name."""
-    if not _in_value_position(node):
+    and marked ``as_value`` (a ``REFERENCES`` edge, or a property's read). An attribute loaded anywhere else
+    (``box.size + 1``, ``if self.flag``, ``box.name.upper()``) is marked ``as_read``: an edge only if it is a
+    property's. Neither is a name called, assigned to, deleted, or a bare name in any other place."""
+    value = _in_value_position(node)
+    if not value and not (node.type == "attribute" and _is_load(node)):
         return
     raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id)
     if raw is not None:
-        raw.as_value = True
+        raw.as_value, raw.as_read = value, not value
         out.append(raw)
+
+
+_STORES = {"assignment": "left", "for_statement": "left", "for_in_clause": "left", "as_pattern": "alias"}
+
+
+def _is_load(node: Any) -> bool:
+    """Whether the attribute *node* is read where it stands: not the function a call calls, not a target that is
+    assigned, looped over or deleted (``self.n += 1`` reads it first, so it is read)."""
+    child, parent = node, node.parent
+    if parent is not None and parent.type == "call" and _same_node(parent.child_by_field_name("function"), child):
+        return False
+    while parent is not None and parent.type in _TARGET_GROUPS:
+        child, parent = parent, parent.parent
+    if parent is None or parent.type == "delete_statement":
+        return False
+    field = _STORES.get(parent.type)
+    return field is None or not _same_node(parent.child_by_field_name(field), child)
 
 
 def _in_value_position(node: Any) -> bool:
