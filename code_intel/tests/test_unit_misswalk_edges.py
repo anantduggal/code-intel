@@ -241,7 +241,7 @@ def test_an_events_folder_with_partial_and_odd_lines_is_read(tmp_path):
         "3",
         "null",
         json.dumps({"item": {"type": "command_execution", "command": None}}),
-        event("bash -lc 'sed -n 35,45p shop/cart.py'"),
+        event("bash -lc 'sed -n 35,45p shop/cart.py'", numbered(CART, 11)),
         '{"type": "item.completed", "item": {"type": "comm',
     ]
     (folder / "001-1.jsonl").write_text("\n".join(lines))
@@ -294,3 +294,39 @@ def test_a_missing_file_whose_name_ends_in_the_golds_does_not_fail_its_print():
     """cart.py is missing; art.py printed whole (59 lines, not cut)."""
     out = "cat: cart.py: No such file or directory\n" + "".join(f"l{i}\n" for i in range(1, 60))
     assert uw.read_level(uw.reads([event("bash -lc 'cat cart.py art.py'", out, 1)]), ("art.py", 40, 42)) == "lines"
+
+
+# -- third pass ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(strict=True, reason="a raised place the review folded into a near one never went to grounding, so it has no note")
+def test_a_near_duplicate_raised_by_another_unit_does_not_hide_the_grounding_drop():
+    """u1 raised 50 and u2 raised 51. unit_pass._fold passes a claim on only when no earlier one is within
+    llm.NEAR_LINES (2) on the same file, so only 50 went to grounding, and the no-graph filter dropped it. Nothing at
+    the gold went on: the first loss is grounding."""
+    u1 = unit("u1", CART, (30, 60), raised=[(CART, 50)])
+    u2 = unit("u2", "shop/api.py", (1, 20), raised=[(CART, 51)])
+    answer = draw([u1, u2], graph=False)
+    del answer["stats"]["pre_gate_issues"]
+    answer["notes"] = [f"not on the change (diff only): x ({CART}:50)"]
+    assert where(answer, "u1") == "grounding"
+
+
+@pytest.mark.xfail(strict=True, reason="'No such file' is read only on a nonzero exit, which a pipe's last stage hides")
+def test_a_print_that_failed_behind_a_pipe_is_not_a_lines_read():
+    out = "nl: /repo/shop/cart.py: No such file or directory\n"
+    ran = uw.reads([event("bash -lc 'nl -ba /repo/shop/cart.py | sed -n 30,60p'", out, 0)])
+    assert uw.read_level(ran, uw.gold_span(GOLD)) != "lines"
+
+
+@pytest.mark.xfail(strict=True, reason="a recorded empty output reads as lines")
+def test_a_print_with_an_empty_recorded_output_is_not_a_lines_read():
+    """The event recorded what the command printed: nothing. (An event with no output recorded still counts.)"""
+    assert uw.read_level(uw.reads([event("bash -lc 'sed -n 35,45p shop/cart.py'", "", 0)]), uw.gold_span(GOLD)) != "lines"
+
+
+def test_a_print_with_no_output_recorded_counts_as_seen():
+    """Guard: an older stream records no output; the print counts."""
+    item = {"type": "command_execution", "command": "bash -lc 'sed -n 35,45p shop/cart.py'", "exit_code": 0}
+    ran = uw.reads([json.dumps({"type": "item.completed", "item": item})])
+    assert uw.read_level(ran, uw.gold_span(GOLD)) == "lines"
