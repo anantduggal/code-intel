@@ -3,8 +3,10 @@ module-level block). A model reviews each unit alone with one general question s
 whether that finding is wrong at the commit. Text only: the units are built and the calls run elsewhere. Nothing
 here names a kind of bug from one repository.
 
-Both arms of an evaluation read the same text. The arm without code-intel's graph gets :data:`NO_CONTEXT` in place
-of the :data:`CONTEXT` block, so the two arms differ in that block alone."""
+code-intel's context is in every prompt: each unit's direct callers, callees, tests and linked units, and each
+finding's evidence in its verification call. The model never has to ask for it. Leaving it out (:data:`NO_CONTEXT`,
+:data:`NO_EVIDENCE`) is a measurement ablation only, never a default: a caller passes ``None`` for every graph part
+on purpose. The ablation reads the same text otherwise, so the two arms differ in those blocks alone."""
 
 from __future__ import annotations
 
@@ -64,6 +66,13 @@ NONE_FOUND = "none found"
 
 NO_CONTEXT = "Nothing outside this unit is shown: judge from the change, the unit's body and the description."
 
+#: what code-intel shows for one finding in its verification call: the caller, callee and test lines and the flags
+#: the finding cites, so the verdict rests on the same code the finding does
+EVIDENCE = """What code-intel shows for this finding (the lines and flags it cites):
+{evidence}"""
+
+NO_EVIDENCE = "Nothing from code-intel is shown for this finding: judge from the code below."
+
 UNIT_PROMPT = """You review ONE unit of a pull request: {unit}. Decide whether this change introduces a bug in this \
 unit, or through it in code that uses it.
 
@@ -107,6 +116,8 @@ The finding:
 The code around it (head line numbers):
 {code}
 
+{evidence}
+
 The whole body of the unit it is in:
 {body}
 
@@ -134,14 +145,15 @@ def unit_prompt(
     unit: str,
     diff: str,
     body: str,
-    description: str = "",
-    callers: str | None = None,
-    callees: str | None = None,
-    tests: str | None = None,
-    linked: str | None = None,
+    description: str,
+    callers: str | None,
+    callees: str | None,
+    tests: str | None,
+    linked: str | None,
 ) -> str:
-    """The prompt for one unit. Every graph part None is the arm without the graph (:data:`NO_CONTEXT`); with the
-    graph, an empty part reads :data:`NONE_FOUND`. Each part is one line per item, as code-intel lists them."""
+    """The prompt for one unit. Each graph part is one line per item, as code-intel lists them; an empty one reads
+    :data:`NONE_FOUND`. Required, so no caller leaves the context out by omission: every part None is the ablation
+    without the graph (:data:`NO_CONTEXT`)."""
     parts = {"callers": callers, "callees": callees, "tests": tests, "linked": linked}
     shown = any(v is not None for v in parts.values())
     context = CONTEXT.format(**{k: (v or "").strip() or NONE_FOUND for k, v in parts.items()}) if shown else NO_CONTEXT
@@ -157,6 +169,9 @@ def unit_prompt(
     )
 
 
-def verify_prompt(*, finding: str, code: str, body: str, diff: str) -> str:
-    """The prompt that asks whether one finding is wrong at the commit."""
-    return VERIFY_PROMPT.format(finding=finding, code=code, body=body, diff=diff)
+def verify_prompt(*, finding: str, code: str, body: str, diff: str, evidence: str | None) -> str:
+    """The prompt that asks whether one finding is wrong at the commit, with code-intel's evidence for it: the lines
+    and flags it cites, one per line (an empty one reads :data:`NONE_FOUND`). None is the ablation without the graph
+    (:data:`NO_EVIDENCE`)."""
+    shown = NO_EVIDENCE if evidence is None else EVIDENCE.format(evidence=evidence.strip() or NONE_FOUND)
+    return VERIFY_PROMPT.format(finding=finding, code=code, evidence=shown, body=body, diff=diff)
