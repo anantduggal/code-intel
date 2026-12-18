@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 from collections.abc import Callable
 from importlib.util import find_spec
 from pathlib import Path
@@ -192,6 +193,86 @@ def claude_checker(name: str) -> tuple[str, Complete, str] | None:
             raise NoBackend("the claude checker needs ANTHROPIC_API_KEY or the claude CLI; --checker none skips stage 4") from None
         return None
     return backend, complete, CLAUDE_MODEL
+
+
+def same_family(reviewer: str) -> tuple[str, Complete, str] | None:
+    """The reviewer's own family, to check its issues when the other family is missing or fails: Claude (the API or
+    the CLI, as :func:`pick` finds it) for a Claude review, Codex for a Codex one. None when it is missing too."""
+    if reviewer == "codex":
+        return ("codex", codex_complete, CODEX_MODEL) if shutil.which("codex") else None
+    try:
+        name, complete = pick("auto")
+    except NoBackend:
+        return None
+    return name, complete, CLAUDE_MODEL
+
+
+class Checking:
+    """Stage 4's model calls, never silently skipped. The other family answers while it can; when it is missing, or
+    a call to it fails (a usage limit, a network error), the reviewer's own family answers that call and every later
+    one, so a run never ends with its findings unchecked because one family was out. A same-family check is weaker
+    than a cross-family one, so the run says which family answered how many calls, and why (:meth:`stats`)."""
+
+    def __init__(self, other: tuple[str, Complete, str] | None, same: tuple[str, Complete, str] | None, why: str = ""):
+        self.other, self.same = other, same
+        self.why = why  # why the same family answers ("" while the other one does)
+        self.calls = {"other": 0, "same": 0}
+        self.errors: list[str] = []
+        self._lock = threading.Lock()
+
+    @property
+    def model(self) -> str:
+        """Who checked, as the review's ``checked_by`` says it: the other family's model, the same family's marked so,
+        or both."""
+        other = self.other[2] if self.other is not None and (self.calls["other"] or not self.calls["same"]) else ""
+        same = f"{self.same[2]} (same family: {self.why})" if self.same is not None and (self.calls["same"] or not other) else ""
+        return " + ".join(x for x in (other, same) if x)
+
+    def complete(self, prompt: str, _model: str) -> str:
+        other = self.other
+        if other is not None and not self.why:
+            try:
+                out = other[1](prompt, other[2])
+            except Exception as exc:  # the same family answers instead, and the run says why
+                with self._lock:
+                    self.errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
+                    self.why = self.why or f"the {other[0]} check failed: {type(exc).__name__}"
+                if self.same is None:
+                    raise
+            else:
+                with self._lock:
+                    self.calls["other"] += 1
+                return out
+        if self.same is None:
+            raise NoBackend("no model family is available to check the findings")
+        out = self.same[1](prompt, self.same[2])
+        with self._lock:
+            self.calls["same"] += 1
+        return out
+
+    def stats(self) -> dict[str, object]:
+        return {
+            "other": self.other[2] if self.other is not None else "",
+            "same": self.same[2] if self.same is not None else "",
+            "calls": dict(self.calls),
+            "why_same": self.why,
+            "errors": self.errors[:5],
+        }
+
+
+def checking(name: str, reviewer: str) -> Checking | None:
+    """Stage 4 for a review by *reviewer* (``claude`` or ``codex``) with ``--checker`` *name*: None for ``none`` or
+    when no family is available at all; else a :class:`Checking`, the other family first. A missing other family
+    stops the review only when it was named (``--checker codex`` for a Claude review); with ``auto`` the same family
+    checks, and says so."""
+    if name == "none":
+        return None
+    other = (claude_checker if reviewer == "codex" else checker)(name)
+    same = same_family(reviewer)
+    if other is None:
+        why = "the codex CLI is not on PATH" if reviewer != "codex" else "neither ANTHROPIC_API_KEY nor the claude CLI"
+        return Checking(None, same, why) if same is not None else None
+    return Checking(other, same)
 
 
 def codex_complete(prompt: str, model: str) -> str:

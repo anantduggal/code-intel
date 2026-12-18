@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.review import backend
+from code_intel.review.backend import Checking
 from code_intel.review.issues import Answer, Cite, Issue
 from code_intel.review.model import Report
 from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
@@ -259,9 +260,10 @@ def test_a_real_defect_the_base_already_had_is_kept_among_the_bugs_already_there
 def test_a_check_that_cannot_run_keeps_the_issues_and_says_they_are_unverified(shop, model, monkeypatch):
     model["issues"] = [CALLER]
     monkeypatch.setattr(backend, "checker", lambda _name: None)
+    monkeypatch.setattr(backend, "same_family", lambda _reviewer: None)  # neither family can check
     data = json.loads(run(shop, "--format", "json")[1])
     assert len(data["issues"]) == 1 and data["checked_by"] == ""
-    assert data["notes"][0].startswith("UNVERIFIED: the second model family did not check these issues (no second")
+    assert data["notes"][0].startswith("UNVERIFIED: the second model family did not check these issues (no model family")
 
 
 def test_a_claim_away_from_the_change_is_listed_apart_not_as_this_changes_issue(shop, model):
@@ -1140,3 +1142,94 @@ def test_without_flags_last_the_ranking_is_unchanged(shop, model):
     model["issues"] = [CALLER]
     data = json.loads(run(shop, "--format", "json")[1])
     assert data["graph_flags"] == []
+
+
+# --- stage 4 never silently skips: the same family checks when the other is missing or fails --------------------------
+# The other family checks while it can. When it is missing (--checker auto), or a call to it fails (a usage limit, a
+# network error), the reviewer's own family checks instead, and the review says so: checked_by marks it, stats.checker
+# counts which family answered each call, and a note names the reason. Only --checker none, or no family at all,
+# leaves the issues unverified.
+
+
+def _verdicts(prompt: str, _model: str) -> str:
+    n = prompt.count("### candidate ")
+    keys = {"real": "yes", "proof": "shown", "severity": "major", "new": "yes", "reachable": "unknown"}
+    return json.dumps({"verdicts": [{"id": k} | keys for k in range(1, n + 1)]})
+
+
+def test_without_the_other_family_the_same_family_checks_and_the_review_says_so(shop, model, monkeypatch):
+    model["issues"] = [CALLER]
+    same: list[str] = []
+    monkeypatch.setattr(backend, "checker", lambda _name: None)  # no codex CLI
+    monkeypatch.setattr(backend, "same_family", lambda _r: ("fake-claude", lambda p, m: same.append(p) or _verdicts(p, m), "claude-x"))
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert same and data["unchecked"] == "" and data["checked_by"] == "claude-x (same family: the codex CLI is not on PATH)"
+    assert data["stats"]["checker"]["calls"] == {"other": 0, "same": len(same)}
+    assert data["notes"][0].startswith("CHECKED BY THE SAME MODEL FAMILY for 1 call(s): the codex CLI is not on PATH")
+
+
+def test_when_the_other_family_fails_the_same_family_answers_that_call_and_the_rest(shop, model, monkeypatch):
+    model["issues"] = [CALLER]
+    other: list[str] = []
+
+    def out_of_budget(prompt: str, _model: str) -> str:
+        other.append(prompt)
+        raise RuntimeError("usage limit reached")
+
+    monkeypatch.setattr(backend, "checker", lambda _name: ("codex", out_of_budget, "codex-x"))
+    monkeypatch.setattr(backend, "same_family", lambda _r: ("fake-claude", _verdicts, "claude-x"))
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert len(other) == 1 and data["unchecked"] == "" and data["unverified"] == 0  # checked, not left unverified
+    assert data["checked_by"] == "claude-x (same family: the codex check failed: RuntimeError)"
+    assert data["stats"]["checker"]["errors"] == ["RuntimeError: usage limit reached"]
+
+
+def test_after_one_failure_the_other_family_is_not_asked_again():
+    asked: list[str] = []
+
+    def failing(prompt: str, _model: str) -> str:
+        asked.append(prompt)
+        raise TimeoutError("slow")
+
+    check = Checking(("codex", failing, "codex-x"), ("claude", lambda p, _m: f"same:{p}", "claude-x"))
+    assert [check.complete(p, "ignored") for p in ("a", "b", "c")] == ["same:a", "same:b", "same:c"]
+    assert asked == ["a"] and check.calls == {"other": 0, "same": 3} and check.model.startswith("claude-x (same family")
+
+
+def test_a_check_by_the_other_family_reads_as_before(shop, model, monkeypatch):
+    model["issues"] = [CALLER]
+    monkeypatch.setattr(backend, "checker", lambda _name: ("codex", _verdicts, "codex-x"))
+    monkeypatch.setattr(backend, "same_family", lambda _r: ("fake-claude", _verdicts, "claude-x"))
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert data["checked_by"] == "codex-x" and data["stats"]["checker"]["calls"]["same"] == 0
+    assert not any(n.startswith("CHECKED BY THE SAME MODEL FAMILY") for n in data["notes"])
+
+
+def test_checker_none_still_checks_nothing(shop, model, monkeypatch):
+    model["issues"] = [CALLER]
+    monkeypatch.setattr(backend, "same_family", lambda _r: (_ for _ in ()).throw(AssertionError("not asked")))
+    data = json.loads(run(shop, "--checker", "none", "--format", "json")[1])
+    assert data["checked_by"] == "" and data["unchecked"] == "--checker none"
+
+
+def test_unit_review_verifies_with_the_same_family_when_the_other_is_missing(shop, monkeypatch):
+    def reviewer(prompt: str, _model: str) -> str:
+        return json.dumps({"verdict": "bug", "issues": [CALLER]})
+
+    verified: list[str] = []
+
+    def same(prompt: str, _model: str) -> str:
+        verified.append(prompt)
+        return json.dumps({"wrong_at_this_commit": "no", "proof": ""})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", reviewer))
+    monkeypatch.setattr(backend, "checker", lambda _name: None)
+    monkeypatch.setattr(backend, "same_family", lambda _r: ("fake-claude", same, "claude-x"))
+    res = CliRunner().invoke(
+        cli,
+        ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--units", "--units-only", "--draws", "1", "--format", "json"],
+    )
+    assert res.exit_code == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert verified and data["unchecked"] == "" and data["checked_by"].startswith("claude-x (same family")
+    assert data["stats"]["checker"]["calls"]["same"] == len(verified) == data["stats"]["unit_review"]["verify_calls"]

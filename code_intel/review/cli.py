@@ -485,8 +485,7 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
     (without the graph: on the diff alone, as the plain control), then one verify call per finding by the other
     family. A model that cannot answer is an error, as in a whole-change review."""
     from code_intel.review import unit_pass
-    from code_intel.review.backend import NoBackend, claude_checker
-    from code_intel.review.backend import checker as pick_checker
+    from code_intel.review.backend import NoBackend, checking
     from code_intel.review.issues import answer
     from code_intel.review.linemap import git_diff
 
@@ -496,21 +495,20 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
     diff = None if graph else git_diff(repo, report.base_sha, report.head_sha)
     result = answer(report, ran.issues, model=f"{model} via {name} (units" + ("" if graph else ", no graph context") + ")",
                     plain=not graph, diff=diff)
-    picked = None
+    check = None
     if checker != "none":
         try:
-            picked = (claude_checker if backend == "codex" else pick_checker)(checker)
+            check = checking(checker, "codex" if backend == "codex" else "claude")
         except NoBackend:
-            picked = None
+            check = None
     records: list[dict[str, Any]] = []
-    if picked is None:
-        result.unchecked = "no verify: " + ("--checker none" if checker == "none" else "no second model family")
+    if check is None:
+        result.unchecked = "no verify: " + ("--checker none" if checker == "none" else "no model family is available")
     else:
-        _, verify_complete, verify_model = picked
-        kept, records = unit_pass.verify(repo, report, result.issues, ran.units, verify_complete, verify_model, graph=graph)
+        kept, records = unit_pass.verify(repo, report, result.issues, ran.units, check.complete, check.model, graph=graph)
         result.issues = [i for i in kept if i.severity != "pre-existing"]
         result.pre_existing += [i for i in kept if i.severity == "pre-existing"]  # the bugs already there, apart
-        result.checked_by = verify_model
+        _checked_by(report, result, check)
     unit_pass.record(report, ran, records, graph=graph, verify_calls=sum(r["outcome"] != "graph" for r in records))
     return result
 
@@ -521,7 +519,7 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, revi
     issues (``codex`` for ``--backend codex``); the checker is the other one."""
     if name is None:
         return
-    from code_intel.review.backend import NoBackend, checker, claude_checker
+    from code_intel.review.backend import NoBackend, checking
     from code_intel.review.crosscheck import crosscheck, unchecked
     from code_intel.review.llm import diff_text
 
@@ -530,17 +528,30 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, revi
                    "is for --verify, to check another family's findings", err=True)
         sys.exit(2)
     try:
-        picked = (claude_checker if reviewer == "codex" else checker)(name)
+        check = checking(name, reviewer)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
-    if picked is None:
-        missing = "neither ANTHROPIC_API_KEY nor the claude CLI" if reviewer == "codex" else "the codex CLI is not on PATH"
-        why = "--checker none" if name == "none" else f"no second model family: {missing}"
+    if check is None:
+        why = "--checker none" if name == "none" else "no model family is available to check them"
         answer.checked(unchecked(report, answer.issues, why))
         return
-    _, complete, model = picked
-    answer.checked(crosscheck(repo, report, answer.issues, complete, model, diff_text(repo, report.base_sha, report.head_sha)))
+    done = crosscheck(repo, report, answer.issues, check.complete, check.model, diff_text(repo, report.base_sha, report.head_sha))
+    _checked_by(report, answer, check, done)
+
+
+def _checked_by(report: Report, answer: Answer, check: Any, done: Any = None) -> None:
+    """Record who checked: ``checked_by`` names each family that answered, ``stats.checker`` counts its calls, and a
+    same-family check is said in the notes (it is weaker than a cross-family one)."""
+    if done is not None:
+        if not done.error:
+            done.by = check.model
+        answer.checked(done)
+    else:
+        answer.checked_by = check.model
+    report.stats["checker"] = check.stats()
+    if check.calls["same"]:
+        answer.notes.insert(0, f"CHECKED BY THE SAME MODEL FAMILY for {check.calls['same']} call(s): {check.why}")
 
 
 def _checkers(name: str, model: str, backend: str) -> Any:
