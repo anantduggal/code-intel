@@ -56,7 +56,9 @@ outputs:
     description: The rendered comment (markdown)
     value: ${{ steps.report.outputs.comment-file }}
   build-mode:
-    description: incremental | full
+    description: >-
+      The build's own mode: incremental (on the cached base graph), full, current (the cached graph already matched)
+      or reuse (a kept graph published again)
     value: ${{ steps.build.outputs.mode }}
 
 runs:
@@ -95,15 +97,12 @@ runs:
       id: build
       shell: bash
       run: |
+        # --incremental builds on the restored base graph, and falls back to a full build when there is none or too much
+        # changed. The mode is the build's own report (--json), not a guess from files on disk: a build publishes its
+        # files under graphs/<rev>/ behind CURRENT, so testing for graph-dir/manifest.json never built incrementally.
         start=$SECONDS
-        db="${{ inputs.graph-dir }}/graph.db"
-        if [ -f "${{ inputs.graph-dir }}/manifest.json" ]; then
-          mode=incremental
-          code-intel build --repo . --db "$db" --incremental ${{ inputs.build-args }}
-        else
-          mode=full
-          code-intel build --repo . --db "$db" ${{ inputs.build-args }}
-        fi
+        summary=$(code-intel build --repo . --db "${{ inputs.graph-dir }}/graph.db" --incremental --json ${{ inputs.build-args }})
+        mode=$(python -c 'import json, sys; print(json.loads(sys.argv[1])["mode"])' "$summary")
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"
 
