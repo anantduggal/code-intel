@@ -30,10 +30,11 @@ adds or removes one.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
-from code_intel.constants import NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.parser import extract_file_symbols
@@ -87,12 +88,26 @@ def module_names(path: str) -> set[str]:
     return {p.stem}
 
 
+@dataclass(frozen=True)
+class ChangedNames:
+    """The names a change can rebind elsewhere, by how another file can reach them."""
+
+    definitions: frozenset[str] = frozenset()  # module-scope defs added or removed: an import or a bare name binds them
+    modules: frozenset[str] = frozenset()  # module stems of added or removed files: any whole-word mention
+
+    def __bool__(self) -> bool:
+        return bool(self.definitions or self.modules)
+
+    def __len__(self) -> int:
+        return len(self.definitions | self.modules)
+
+
 def changed_definition_names(
     old_names_by_file: dict[str, set[str]],
     repo_path: Path,
     present_files: Iterable[str],
     added_or_gone_files: Iterable[str],
-) -> set[str]:
+) -> ChangedNames:
     """Names whose definition set changed between the previous build and the working tree.
 
     Args:
@@ -107,22 +122,67 @@ def changed_definition_names(
         old = old_names_by_file.get(f, set())
         new = parsed_definition_names(repo_path, f) if f in present and f.endswith(".py") else set()
         changed |= old ^ new
-    for f in added_or_gone_files:
-        changed |= module_names(f)
-    return changed
+    modules = {m for f in added_or_gone_files for m in module_names(f)}
+    return ChangedNames(frozenset(changed), frozenset(modules))
 
 
-def files_mentioning(repo_path: Path, names: set[str], candidates: Iterable[str]) -> set[str]:
-    """Candidate files whose text contains any of ``names`` as a whole identifier."""
-    if not names:
+def _alternation(names: Iterable[str]) -> str:
+    return "|".join(re.escape(n) for n in sorted(names))
+
+
+#: An import statement, as text: at a line start (after indentation) or after ``;`` or ``:`` (``if T: import x``),
+#: ``from m import`` with a parenthesised list (a comment inside it is skipped whole, ``)`` and all) or a line
+#: (backslash continuations kept), or ``import`` and its line.
+#: A superset is safe (comments that read like imports match too); a statement it missed would not be.
+_IMPORT_STATEMENT = re.compile(
+    r"(?:^|[;:])[ \t]*(?:from[ \t]+[.\w]+[ \t]+import[ \t]*(?:\((?:#[^\n]*|[^)#])*\)|(?:[^\n\\]|\\\n)*)|import[ \t]+(?:[^\n\\;]|\\\n)*)",
+    re.MULTILINE,
+)
+
+
+def _matcher(names: ChangedNames) -> Callable[[str], bool] | None:
+    """Whether a file's text may resolve differently after the change.
+
+    A module stem counts anywhere, as a whole identifier. A definition name counts only where another file can bind
+    it: an import statement (``from m import name``, ``import a.name``) or, for a name the call tracer may match by name
+    alone (tier 4: not on its builtin blocklist), a bare call or decorator (``name(...)``, ``@name``). Heritage and
+    types resolve a bare name only through the file itself or its imports (pipeline/type_names.TypeNames.resolve);
+    ``x.name`` is a typed receiver or a member of an imported module, which the edge and type-source cascades cover.
+    A local variable, a parameter, a comment or a string that only reads like the name binds nothing.
+    """
+    defs = names.definitions - names.modules
+    stems = re.compile(r"\b(?:" + _alternation(names.modules) + r")\b") if names.modules else None
+    in_import = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
+    callable_ = sorted(defs - BUILTIN_BLOCKLIST)
+    called = (
+        re.compile(r"(?<![.\w])(?:" + _alternation(callable_) + r")\s*\(|@[ \t]*(?:" + _alternation(callable_) + r")\b")
+        if callable_
+        else None
+    )
+    if stems is None and in_import is None:
+        return None
+
+    def matches(text: str) -> bool:
+        if stems is not None and stems.search(text):
+            return True
+        if called is not None and called.search(text):
+            return True
+        return in_import is not None and any(in_import.search(m.group(0)) for m in _IMPORT_STATEMENT.finditer(text))
+
+    return matches
+
+
+def files_mentioning(repo_path: Path, names: ChangedNames, candidates: Iterable[str]) -> set[str]:
+    """Candidate files that may resolve differently after the change (:func:`_matcher`): one read of each."""
+    matches = _matcher(names)
+    if matches is None:
         return set()
-    pattern = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
     hits: set[str] = set()
     for f in candidates:
         try:
             text = (repo_path / f).read_text(errors="replace")
         except OSError:
             continue
-        if pattern.search(text):
+        if matches(text):
             hits.add(f)
     return hits
