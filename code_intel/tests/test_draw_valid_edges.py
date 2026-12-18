@@ -126,3 +126,43 @@ def test_the_same_calls_from_the_review_and_the_events_count_once(tmp_path):
     dv.from_review({"stats": {"graph_tool_calls": [{"callers": 2}], "graph_tools_started": [True]}}, draws)
     dv.from_events(tmp_path, draws, dv.SERVERS)
     assert draws[1].mcp == 2
+
+
+# -- second pass, on the fixed check ------------------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(strict=True, reason="only the first segment that runs the CLI is judged: a lookup or help before a real call fails it")
+@pytest.mark.parametrize(
+    ("text", "output"),
+    [
+        ("bash -lc 'command -v code-intel && code-intel callers shop.cart.total'", "/w/.venv/bin/code-intel\n" + TOTAL),
+        ("bash -lc 'code-intel --version; code-intel callers shop.cart.total'", "code-intel 0.9\n" + TOTAL),
+    ],
+    ids=["lookup-first", "version-first"],
+)
+def test_a_real_call_after_a_lookup_or_help_in_the_same_command_counts(text, output):
+    """``command -v`` looks the program up and runs nothing; ``--version`` prints no answer. The call after it answered.
+    Before the fix both counted (any run of the CLI did): a valid draw is now retried."""
+    assert (counted(command(text, output=output)).cli, counted(command(text, output=output)).failed) == (1, 0)
+
+
+@pytest.mark.xfail(strict=True, reason="the relay's record wins over the events, which say the model got no answer")
+def test_a_relay_call_codex_timed_out_is_not_an_answer(tmp_path):
+    """The relay logs a call when its reply is ready; Codex may have given up on it first (its tool timeout), and its
+    event says failed. The model never got that answer: with no other call and no injected context, the draw is
+    invalid. When a draw has events, they say what the model got."""
+    failed = event("mcp_tool_call", server="code_intel", tool="review_context", status="failed", error={"message": "request timed out"})
+    (tmp_path / "001-1.jsonl").write_text(failed + "\n")
+    review = {"stats": {"graph_tool_calls": [{"review_context": 1}], "graph_tools_started": [True]}}
+    draws: dict[int, dv.Draw] = {}
+    dv.from_review(review, draws)
+    dv.from_events(tmp_path, draws, dv.SERVERS)
+    assert dv.verdicts(review, draws)["draws"][0]["valid"] is False
+
+
+@pytest.mark.xfail(strict=True, reason="only the output's first line is read for the CLI's error")
+def test_a_cli_error_after_another_segments_output_is_a_failed_call():
+    d = counted(
+        command("bash -lc 'echo == callers; code-intel callers x 2>&1 | head'", output="== callers\nError: no graph for this repository\n")
+    )
+    assert (d.cli, d.failed) == (0, 1)
