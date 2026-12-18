@@ -731,7 +731,7 @@ def _type_expr(v: ast.expr) -> bool:
 
 def _type_like(v: ast.expr, *, in_slice: bool) -> bool:
     if isinstance(v, ast.Subscript):
-        return _type_name(v.value, in_slice=False) and _type_like(v.slice, in_slice=True)
+        return _type_subscript(v)
     if isinstance(v, ast.BinOp):
         return isinstance(v.op, ast.BitOr) and all(_type_like(x, in_slice=in_slice) for x in (v.left, v.right))
     if isinstance(v, (ast.Tuple, ast.List)):
@@ -741,9 +741,20 @@ def _type_like(v: ast.expr, *, in_slice: bool) -> bool:
     return _type_name(v, in_slice=in_slice)
 
 
+def _type_subscript(v: ast.Subscript) -> bool:
+    """A generic over a type name; anything under ``Literal[...]`` is part of the type."""
+    if not _type_name(v.value, in_slice=False):
+        return False
+    return _text(v.value).rsplit(".", 1)[-1] == "Literal" or _type_like(v.slice, in_slice=True)
+
+
 def _type_constant(v: ast.Constant, *, in_slice: bool) -> bool:
-    """None and ``...``; inside a subscript also a forward reference or a ``Literal`` value."""
-    return v.value is None or v.value is Ellipsis or (in_slice and isinstance(v.value, (str, int, bool)))
+    """None and ``...``; inside a subscript also a forward reference, a CamelCase name in quotes (``'Layout'``), never
+    a key such as ``Color['RED']``."""
+    if v.value is None or v.value is Ellipsis:
+        return True
+    tail = v.value.rsplit(".", 1)[-1] if isinstance(v.value, str) else ""
+    return in_slice and tail.isidentifier() and tail[:1].isupper() and not tail.isupper()
 
 
 def _type_name(v: ast.expr, *, in_slice: bool) -> bool:

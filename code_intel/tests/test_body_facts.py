@@ -1764,6 +1764,18 @@ CUT_TWINS = [  # (name, path, base, head): no module kind may fire
         "LOW = (1, 2)\nHIGH = (8, 9)\nEDGES = frozenset(LOW + HIGH)\n",
     ),
     ("a new string built from builtins over a range", PATH, "", "SAFE = ''.join(chr(i) for i in range(32, 127) if i not in (34, 60))\n"),
+    (
+        "a forward-reference alias modernised",
+        PATH,
+        "from typing import Dict\n\nRegionMap = Dict['Layout', Region]\n",
+        "RegionMap = dict['Layout', Region]\n",
+    ),
+    (
+        "a literal alias made optional with |",
+        PATH,
+        "from typing import Literal, Optional\n\nMode = Optional[Literal['r', 'w']]\n",
+        "from typing import Literal\n\nMode = Literal['r', 'w'] | None\n",
+    ),
 ]
 
 CUT_GUARDS = [  # (name, path, kind, base, head, marker): the same shapes reading a runtime value keep their fact
@@ -1887,6 +1899,11 @@ def test_a_noise_shape_from_clean_commits_yields_no_module_fact(name: str, path:
 def test_a_runtime_value_beside_a_cut_keeps_its_fact(name: str, path: str, kind: str, base: str, head: str, marker: str) -> None:
     want = line_of(head, marker)
     assert [f for f in body_facts(path, base, head) if f.kind == kind and f.line == want]
+
+
+def test_an_enum_member_looked_up_by_name_keeps_its_fact() -> None:
+    base, head = "DEFAULT_COLOR = Color['RED']\n", "DEFAULT_COLOR = Color['BLUE']\n"
+    assert [f for f in body_facts(PATH, base, head) if f.kind == "module_value_changed" and f.line == 1]
 
 
 @pytest.mark.parametrize("case", NOISE, ids=lambda c: c.name)
