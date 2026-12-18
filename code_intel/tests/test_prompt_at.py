@@ -97,6 +97,25 @@ def test_a_gold_no_unit_holds_takes_its_parts_from_the_calls_that_carried_someth
     assert (row["shown"], row["elsewhere"], row["parts"], row["near_parts"]) == ("no-unit", {"caller": 1}, 2, [2])
 
 
+def test_the_private_rows_name_the_units_and_the_exact_prompts_of_each_gold():
+    """For a read of the very prompts the model saw: the units holding the gold first (sent or not), then the sent
+    units whose calls carried something near it, each with its calls' prompt hashes in order. A unit with nothing at
+    the gold is not listed."""
+    held = unit("u1", parts=["p1", "p2"])
+    unsent = unit("u4", symbol="Cart.tax", start=35, end=50, parts=[])
+    carrier = unit(
+        "u2", symbol="Cart.pay", start=100, end=120, context=[item("caller", 41, code="    x = total()")], parts=["    x = total()"]
+    )
+    bystander = unit("u3", symbol="Cart.refund", start=200, end=220, parts=["frame"])
+    got = pa.private_row([bystander, carrier, held, unsent], GOLD)
+    assert [(u["unit"], u["holds"], u["sent"], len(u["prompts"])) for u in got["units"]] == [
+        ("u1", True, True, 2),
+        ("u4", True, False, 0),
+        ("u2", False, True, 1),
+    ]
+    assert got["units"][0]["prompts"][0] == pa._sha("p1") and got["stage"] == "never-drafted"
+
+
 def test_the_owner_of_a_line_is_cut_as_the_units_are():
     """The outermost def owns its nested defs; a class owns only its body outside its members; decorators belong to
     their def; anything else is the module's."""
@@ -153,12 +172,17 @@ def test_a_real_review_is_read_model_free_and_writes_no_text(git_repo, tmp_path,
     ]
     (tmp_path / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in runs))
     out = tmp_path / "rows.jsonl"
+    private, prompts = tmp_path / "private.jsonl", tmp_path / "prompts"
     argv = ["--runs", str(tmp_path / "runs.jsonl"), "--extra", "--units --units-only --no-cache", "--out", str(out)]
-    assert pa.main(argv) == 0
+    assert pa.main([*argv, "--private", str(private), "--prompt-dir", str(prompts)]) == 0
     printed = capsys.readouterr().out
     rows = {r["id"]: r for r in map(json.loads, out.read_text().splitlines())}
     assert all("error" not in r for r in rows.values()), rows
     assert (rows["d1"]["shown"], rows["d1"]["named"], rows["d1"]["parts"]) == ("diff", "own-unit", 1)
     assert (rows["d2"]["shown"], rows["d2"]["named"]) == ("no-unit", "named-elsewhere")
+    secret = {r["id"]: r for r in map(json.loads, private.read_text().splitlines())}
+    own = secret["d1"]["units"][0]
+    assert own["holds"] and own["unit"].startswith("shop/cart.py:total")  # PRIVATE: the unit's id, for the read
+    assert "return None" in (prompts / f"{own['prompts'][0]}.txt").read_text()  # the very prompt its call carried
     for text in (printed, out.read_text()):
         assert "shop/" not in text and "total" not in text and "rate(" not in text and "return" not in text
