@@ -132,6 +132,7 @@ Fn = ast.FunctionDef | ast.AsyncFunctionDef
 _N = TypeVar("_N", bound=ast.AST)
 _Test = tuple[str, str, ast.expr, str]  # (statement kind, test dump, test node, what the statement does)
 _Guard = tuple[str, str, ast.stmt]  # (kind, signature, node)
+_Place = Callable[[ast.AST], str]  # a node -> the kinds of the statements holding it in its function
 
 
 @dataclass(frozen=True)
@@ -351,6 +352,8 @@ class _Pair:
         self.b_orig, self.h_orig = base, head
         self.head_lines = head_src.splitlines()
         self.names = names  # the head file's names (_file_names)
+        b_up, h_up = _parents(self.b), _parents(self.h)
+        self.places: tuple[_Place, _Place] = (lambda n: _place(n, b_up), lambda n: _place(n, h_up))
 
     def same(self) -> bool:
         """The same body up to a consistent rename of locals, docstrings and comparison direction aside."""
@@ -390,7 +393,7 @@ class _Pair:
         b_only = _unmatched(_tests(self.b), _tests(self.h))
         h_only = _unmatched(_tests(self.h), _tests(self.b))
         out, changed = [], set()
-        for bt, ht in _paired_tests(b_only, h_only):
+        for bt, ht in _paired_tests(b_only, h_only, self.places):
             changed.add(bt[1])
             b_node, h_node = self._orig("b", bt[2]), self._orig("h", ht[2])
             if _text(b_node) != _text(h_node) and not _renamed_in_file(b_node, h_node, self.names):
@@ -425,11 +428,11 @@ class _Pair:
 
     def _kept_tries(self) -> set[int]:
         """The base tries the head still has (:func:`_try_pairs`), whatever their first statement now is."""
-        return {id(bt) for bt, _ in _try_pairs(*self._tries()) if bt is not None}
+        return {id(bt) for bt, _ in _try_pairs(*self._tries(), self.places) if bt is not None}
 
     def _handlers(self) -> list[BodyFact]:
         out = []
-        for bt, bh, hh in _handler_pairs(*self._tries()):
+        for bt, bh, hh in _handler_pairs(*self._tries(), self.places):
             ob, oh = (self._orig("b", bh) if bh is not None else None), self._orig("h", hh)
             out += [self._fact(k, line, what, base) for k, line, what, base in _handler_facts(bt, ob, oh, quiet=_quiet)]
         return out
@@ -816,22 +819,38 @@ def _new_statements(base: ast.Module, head: ast.Module) -> ast.Module:
 
 # -- handlers ------------------------------------------------------------------------------------------------------------
 def _handler_pairs(
-    b_tries: list[ast.Try], h_tries: list[ast.Try]
+    b_tries: list[ast.Try], h_tries: list[ast.Try], places: tuple[_Place, _Place] | None = None
 ) -> Iterator[tuple[ast.Try | None, ast.ExceptHandler | None, ast.ExceptHandler]]:
     """Each head handler with its base try (:func:`_try_pairs`) and its base handler, by position."""
-    for bt, ht in _try_pairs(b_tries, h_tries):
+    for bt, ht in _try_pairs(b_tries, h_tries, places):
         for i, hh in enumerate(ht.handlers):
             yield bt, (bt.handlers[i] if bt is not None and i < len(bt.handlers) else None), hh
 
 
-def _try_pairs(b_tries: list[ast.Try], h_tries: list[ast.Try]) -> list[tuple[ast.Try | None, ast.Try]]:
-    """Each head try with its base try: the one with the same first statement, else one left over in line order
-    (:func:`_in_order`), so a try whose first statement changed keeps its handlers' history."""
+def _try_pairs(
+    b_tries: list[ast.Try], h_tries: list[ast.Try], places: tuple[_Place, _Place] | None = None
+) -> list[tuple[ast.Try | None, ast.Try]]:
+    """Each head try with its base try: the one with the same first statement, else, inside a function (*places*), one
+    left over in the same place starting with the same type of statement (:func:`_in_order`), so a try whose first
+    statement changed keeps its handlers' history and a removed try never meets an unrelated new one."""
     found = _same_first_statement(b_tries, h_tries)
+    if places is not None:
+        found.update(_leftover_tries(b_tries, h_tries, found, places))
+    return [(found[id(h)], h) for h in h_tries]
+
+
+def _leftover_tries(
+    b_tries: list[ast.Try], h_tries: list[ast.Try], found: dict[int, ast.Try | None], places: tuple[_Place, _Place]
+) -> dict[int, ast.Try | None]:
+    """The head tries (by id) the first statement left unpaired, each with its base try by :func:`_in_order`."""
     taken = {id(b) for b in found.values() if b is not None}
     rest_b, rest_h = [b for b in b_tries if id(b) not in taken], [h for h in h_tries if found[id(h)] is None]
-    found.update({id(h): b for b, h in _in_order(rest_b, rest_h, kind=lambda _: "try", line=_ln)})
-    return [(found[id(h)], h) for h in h_tries]
+    keys = (_try_key(places[0]), _try_key(places[1]))
+    return {id(h): b for b, h in _in_order(rest_b, rest_h, keys=keys, line=_ln)}
+
+
+def _try_key(place: _Place) -> Callable[[ast.Try], str]:
+    return lambda t: f"{place(t)} {type(t.body[0]).__name__ if t.body else ''}"
 
 
 def _same_first_statement(b_tries: list[ast.Try], h_tries: list[ast.Try]) -> dict[int, ast.Try | None]:
@@ -847,23 +866,26 @@ def _first_statement(t: ast.Try) -> str:
 _T = TypeVar("_T")
 
 
-def _in_order(xs: list[_T], ys: list[_T], *, kind: Callable[[_T], str], line: Callable[[_T], int]) -> list[tuple[_T, _T]]:
-    """Leftovers of both sides matched one kind at a time in line order, where both have as many of that kind: the
-    only pairing of what changed beyond recognition that is not a guess."""
+def _in_order(
+    xs: list[_T], ys: list[_T], *, keys: tuple[Callable[[_T], str], Callable[[_T], str]], line: Callable[[_T], int]
+) -> list[tuple[_T, _T]]:
+    """Leftovers of both sides matched one key at a time in line order, where both have as many with that key (a kind,
+    where it sits, what it starts with): the only pairing of what changed beyond recognition that is not a guess."""
 
-    def by_kind(items: list[_T]) -> dict[str, list[_T]]:
+    def by_kind(items: list[_T], key: Callable[[_T], str]) -> dict[str, list[_T]]:
         out: dict[str, list[_T]] = defaultdict(list)
         for item in sorted(items, key=line):
-            out[kind(item)].append(item)
+            out[key(item)].append(item)
         return out
 
-    bx, by = by_kind(xs), by_kind(ys)
+    bx, by = by_kind(xs, keys[0]), by_kind(ys, keys[1])
     return [pair for k, xk in bx.items() if len(xk) == len(by.get(k, [])) for pair in zip(xk, by[k], strict=True)]
 
 
-def _paired_tests(b_only: list[_Test], h_only: list[_Test]) -> list[tuple[_Test, _Test]]:
+def _paired_tests(b_only: list[_Test], h_only: list[_Test], places: tuple[_Place, _Place]) -> list[tuple[_Test, _Test]]:
     """Each base test with the head test that replaced it: the same kind guarding the same first statement, else one
-    of that kind left over in line order (:func:`_in_order`): a test changed together with what it guards."""
+    left over of that kind, in the same place, guarding the same type of statement (:func:`_in_order`): a test changed
+    together with what it guards, never a removed guard and an unrelated new one."""
     pairs: list[tuple[_Test, _Test]] = []
     taken: set[int] = set()
     rest: list[_Test] = []
@@ -875,7 +897,27 @@ def _paired_tests(b_only: list[_Test], h_only: list[_Test]) -> list[tuple[_Test,
         taken.add(id(ht[2]))
         pairs.append((bt, ht))
     left = [h for h in h_only if id(h[2]) not in taken]
-    return pairs + _in_order(rest, left, kind=lambda t: t[0], line=lambda t: _ln(t[2]))
+    keys = (_test_key(places[0]), _test_key(places[1]))
+    return pairs + _in_order(rest, left, keys=keys, line=lambda t: _ln(t[2]))
+
+
+def _test_key(place: _Place) -> Callable[[_Test], str]:
+    """A test's kind, where it sits and the type of the first statement it guards."""
+    return lambda t: f"{t[0]} {place(t[2])} {t[3].split('(', 1)[0]}"
+
+
+def _parents(fn: ast.AST) -> dict[int, ast.AST]:
+    return {id(c): n for n in ast.walk(fn) for c in ast.iter_child_nodes(n)}
+
+
+def _place(node: ast.AST, up: dict[int, ast.AST]) -> str:
+    """The kinds of the statements holding *node* inside its function, innermost first: where it sits."""
+    kinds, cur = [], up.get(id(node))
+    while cur is not None and not isinstance(cur, _FUNCS):
+        if isinstance(cur, ast.stmt):
+            kinds.append(type(cur).__name__)
+        cur = up.get(id(cur))
+    return "/".join(kinds)
 
 
 def _handler_facts(
