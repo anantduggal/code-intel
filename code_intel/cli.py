@@ -48,6 +48,7 @@ from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
+from pipeline.build_memory import build_collection_interval
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -58,7 +59,7 @@ from pipeline.fingerprint import (
     create_manifest,
 )
 from pipeline.heritage import analyze_heritage
-from pipeline.parse_cache import with_parse_session
+from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
 from pipeline.scan import ScanContext, build_scan_context, disabled_languages
 from pipeline.type_analyzer import analyze_types
@@ -363,6 +364,7 @@ def _stored_graph_serves(
     return "reuse", revision
 
 
+@build_collection_interval()
 @with_parse_session  # each file is tree-sitter-parsed once per build, shared by all stages
 def _build_into(
     repo: str,
@@ -492,6 +494,7 @@ def _build_into(
     _log("Analyzing types...")
     stage("types")
     graph = analyze_types(graph, symbol_table, repo_path)
+    release_build_trees()
 
     _log("Detecting communities...")
     stage("layer2_prep")
@@ -527,6 +530,10 @@ def _build_into(
     _log("Saving to KuzuDB...")
     stage("database")
     adapter.bulk_load(graph)
+    if not enrich:
+        # Only enrichment queries the database again. Release its native buffers
+        # before pickle and search allocate their own graph-sized structures.
+        adapter.close()
 
     # ── Serialize pickle for incremental builds (Phase 46) ──
     pickle_path = output_dir / "graph.pickle"

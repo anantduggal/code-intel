@@ -68,6 +68,10 @@ def collect_name_reads(
         reads, import_uses = _file_reads(tree, tops, registered)
         if node.metadata is None:
             node.metadata = {}
+        # A reused File can acquire unbound_imports during resolution. Reinsert
+        # read facts after it, as in a clean build. The database stores JSON text,
+        # so replacing existing dict values in place changes three rows on a rename.
+        node.metadata.pop("name_reads", None)
         node.metadata["name_reads"] = reads
         _set_or_drop(node.metadata, "unread_imports", [u.row() for u in unread_imports(tree, import_uses, source)])
         _set_or_drop(node.metadata, "unread_nested", unread_nested(tree.root_node, import_uses))
@@ -157,10 +161,9 @@ def _reads_through(reads: list[Read], roots: frozenset[str]) -> Counter[tuple[st
 
 
 def _set_or_drop(meta: dict[str, Any], key: str, value: list[Any]) -> None:
+    meta.pop(key, None)
     if value:
         meta[key] = value
-    else:
-        meta.pop(key, None)
 
 
 def read_names_in_source(source: bytes, parser: Parser | None = None) -> Iterator[tuple[str, int]]:

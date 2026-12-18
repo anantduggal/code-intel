@@ -68,3 +68,17 @@ def test_a_writer_of_a_small_graph_opens_with_native_sizing_and_a_reader_with_th
     db.open_database(path)
 
     assert pools == [512 << 20, 0]  # 0 is Kuzu's native sizing
+
+
+def test_copy_workers_are_bounded_without_limiting_readers(tmp_path, monkeypatch):
+    import code_intel.db as db
+
+    threads = []
+    monkeypatch.setattr(db.kuzu, "Database", lambda *args, **kwargs: threads.append(kwargs["max_num_threads"]))
+    path = tmp_path / "graph.db"
+    monkeypatch.setattr(db.os, "cpu_count", lambda: 64)
+    db.open_database(path)
+    db.open_database(path, read_only=True)
+    monkeypatch.setattr(db.os, "cpu_count", lambda: 1)
+    db.open_database(path)
+    assert threads == [2, 0, 1]
