@@ -155,6 +155,31 @@ MODIFIED_PLANTS = [
         mentions=("and", "or"),
     ),
     Case(
+        "argument swapped for an imported constant",
+        "condition_changed",
+        src("""
+            from config import TIMEOUT
+
+
+            def expired(elapsed, timeout=TIMEOUT):
+                if elapsed > timeout:
+                    return True
+                return False
+        """),
+        src("""
+            from config import TIMEOUT
+
+
+            def expired(elapsed, timeout=TIMEOUT):
+                if elapsed > TIMEOUT:
+                    return True
+                return False
+        """),
+        "expired",
+        at="if elapsed > TIMEOUT",
+        mentions=("timeout", "TIMEOUT"),
+    ),
+    Case(
         "default changed",
         "default_changed",
         src("""
