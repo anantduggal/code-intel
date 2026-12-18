@@ -446,15 +446,62 @@ def _skip_reason(share: _Share, path: str, old: Reader, new: Reader) -> str | No
     """Why the share makes no unit, or None when it is a change of code. Its owner's code is compared as Python tokens
     on both sides: comments, blank lines, the owner's docstring and whitespace inside a line drop out, while the order
     of statements, their indentation (block structure) and every string stay. A def moved to another file is never
-    trivial: its place changed. A side that does not tokenize is a change."""
+    trivial: its place changed. Nor is a def or statement moved across the other in its scope (:func:`_placed_alike`):
+    a def moved below the module line that uses it at import time breaks the import. A side that does not tokenize is
+    a change."""
     if share.old_path and share.old_path != path and share.removed and share.added:
         return None
-    base = _tokens(old(share.old_path or path), share.base, share.base_stubs, share.key[1] == "module")
-    head = _tokens(new(path), share.head, share.head_stubs, share.key[1] == "module")
+    old_lines, new_lines = old(share.old_path or path), new(path)
+    base = _tokens(old_lines, share.base, share.base_stubs, share.key[1] == "module")
+    head = _tokens(new_lines, share.head, share.head_stubs, share.key[1] == "module")
     if base is None or base != head:
         return None
-    code_added = Counter(t.rstrip() for t in share.added.values() if _code(t))
-    return MOVED if code_added and code_added == Counter(t.rstrip() for t in share.removed.values() if _code(t)) else TRIVIAL
+    added = Counter(t.rstrip() for t in share.added.values() if _code(t))
+    removed = Counter(t.rstrip() for t in share.removed.values() if _code(t))
+    if not added and not removed:  # only comments and blank lines: nothing moved that runs
+        return TRIVIAL
+    if not all(_placed_alike(old_lines, new_lines, s) for s in _scopes(share)):
+        return None
+    return MOVED if added and added == removed else TRIVIAL
+
+
+def _scopes(share: _Share) -> list[str]:
+    """The scopes whose order of defs and statements a share's place depends on, as dotted class quals ("" is the
+    module): a module share's is the module; a def's, the scope it sits in; a class body's, its scope and its own."""
+    qual, kind, _nth = share.key
+    if kind == "module":
+        return [""]
+    parent = qual.rpartition(".")[0]
+    return [parent, qual] if kind == "class" else [parent]
+
+
+def _placed_alike(old_lines: list[str], new_lines: list[str], scope: str) -> bool:
+    """Whether every statement of *scope* has the same defs above it on both sides. Only defs and statements that both
+    sides have count: defs moved past each other are alike, a def or a statement moved across the other is not."""
+    base, head = _defined_before(old_lines, scope), _defined_before(new_lines, scope)
+    if base is None or head is None:
+        return False
+    names = base[1] & head[1]
+    return all(base[0][s] & names == head[0][s] & names for s in base[0].keys() & head[0].keys())
+
+
+def _defined_before(lines: list[str], scope: str) -> tuple[dict[str, frozenset[str]], frozenset[str]] | None:
+    """For each statement of *scope* (its syntax tree, without positions, comments or whitespace), the names of the
+    scope's defs and classes above it; and all of their names. None when the file does not parse."""
+    try:
+        body = ast.parse("\n".join(lines)).body
+    except (SyntaxError, ValueError):
+        return None
+    for name in filter(None, scope.split(".")):
+        body = next((n.body for n in body if isinstance(n, ast.ClassDef) and n.name == name), [])
+    seen: set[str] = set()
+    above: dict[str, frozenset[str]] = {}
+    for node in body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            seen.add(node.name)
+        else:
+            above.setdefault(ast.dump(node), frozenset(seen))
+    return above, frozenset(seen)
 
 
 def _code(text: str) -> bool:
