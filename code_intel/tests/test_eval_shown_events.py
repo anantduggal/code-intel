@@ -134,7 +134,7 @@ def test_a_saved_command_is_its_shell_script_whether_saved_as_a_string_or_an_arg
 REPLY = "## Results\n1. apply_discount [shop/cart.py:10-14] -- matched: apply discount\n"
 
 
-def codex(*events: dict) -> dict:
+def codex(*events: dict | str) -> dict:
     return {"tool_events": list(events)}
 
 
@@ -171,6 +171,18 @@ def test_a_record_that_cannot_rule_a_line_out_says_why():
     m = se.manifest(claude)
     assert (m["partial"], m["reasons"], [s["by"] for s in m["shown"]]) == (True, {"reads_not_saved": 1}, ["mcp_reply"])
     assert se.manifest(codex(run("tail -n 30 shop/cart.py", "x")))["reasons"] == {"unplaced": 1}
+
+
+def test_events_saved_without_their_content_cannot_prove_a_line_unshown():
+    assert se.manifest(codex("command_execution", "mcp_tool_call"))["reasons"] == {"no_events": 1}  # bare type strings
+    m = se.manifest(codex(run("sed -n '1,5p' shop/cart.py"), "command_execution"))
+    assert (m["partial"], m["reasons"], len(m["shown"])) == (True, {"events_bare": 1}, 1)  # what was saved still shows
+    assert se.manifest(codex({"type": "command_execution"}))["reasons"] == {"no_events": 1}  # no command
+    assert se.manifest(codex({"type": "mcp_tool_call", "tool": "search"}))["reasons"] == {"no_events": 1}  # no reply
+    assert se.manifest(codex({"type": "agent_message", "text": "done"}))["partial"] is False  # not a tool event
+    assert se.manifest(codex())["partial"] is False  # no tools used: nothing missing
+    claude = {"mcp_items": [{"tool": "search", "arguments": {}, "reply": REPLY}, {"tool": "callers", "status": "completed"}]}
+    assert se.manifest(claude)["reasons"] == {"events_bare": 1, "reads_not_saved": 1}
 
 
 def test_review_context_injected_in_the_prompt_counts_unless_the_draw_says_it_was_not():
