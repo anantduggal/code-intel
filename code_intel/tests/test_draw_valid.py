@@ -393,3 +393,66 @@ def test_calls_yields_each_code_intel_call_with_its_arguments_and_reply():
     assert (one.kind, one.tool, one.args, one.ok, one.text, one.status) == ("mcp", "impact", {"symbol": "x"}, True, "3 sites", "completed")
     with pytest.raises(ValueError):
         list(dv.calls([], dv.SERVERS, "gemini"))
+
+
+def _ran(command, output="shop/api.py:12 in checkout\n", **item):
+    d = dv.Draw()
+    dv.count_codex([_event("command_execution", command=command, aggregated_output=output, exit_code=0, **item)], d, dv.SERVERS)
+    return d
+
+
+@pytest.mark.parametrize(
+    ("command", "cli"),
+    [
+        ("timeout -s KILL 60 code-intel callers x", 1),  # an option with its value, then the duration
+        ("/usr/bin/timeout --preserve-status 30 code-intel why y", 1),
+        ("nice -5 code-intel callers x", 1),
+        ("sudo -u ci env -u HOME code-intel impact z", 1),
+        ("timeout 60 rg -n code-intel src", 0),  # code-intel is rg's argument
+        ("nice -n 10 python -m code_intel callers x", 1),
+    ],
+)
+def test_wrappers_are_skipped_with_their_options_and_values(command, cli):
+    assert _ran(command).cli == cli
+
+
+def test_a_cli_run_that_printed_only_its_usage_or_an_error_fails_with_its_first_line():
+    """Click prints a usage error as its usage, then ``Error:``; cli.py's own errors are ``Error: <message>`` first.
+    Either way no answer about the code, listed under the call with its first words. A warning before an answer is
+    still an answer."""
+    usage = "Usage: code-intel callers [OPTIONS] SYMBOL\nTry 'code-intel callers --help' for help.\n\nError: No such option: --x\n"
+    d = _ran("code-intel callers --x shop.cart.total | head", usage)
+    assert (d.cli, d.failed, d.by_tool()["cli:callers"]["errors"]) == (0, 1, {"Usage: code-intel callers [OPTIONS] SYMBOL": 1})
+    assert _ran("code-intel --help", "").by_tool() == {"cli:--help": {"count": 1, "errors": {"usage only: no answer about the code": 1}}}
+    assert _ran("code-intel callers x 2>&1", "Warning: --frontend is deprecated\nshop/api.py:12 in checkout\n").cli == 1
+
+
+def test_a_claude_bash_run_of_the_cli_that_printed_an_error_is_a_failed_call():
+    """Bash's result is no error when a pipe exits 0: the CLI's ``Error:`` line says it brought back no answer."""
+    use = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "code-intel callers x 2>&1 | head"}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "Error: no graph at '.code-intel/graph.db'.\n"}
+    lines = [
+        json.dumps({"type": "assistant", "message": {"content": [use]}}),
+        json.dumps({"type": "user", "message": {"content": [result]}}),
+    ]
+    d = dv.Draw()
+    dv.count_claude(lines, d, dv.SERVERS)
+    assert (d.cli, d.failed) == (0, 1)
+
+
+def test_the_reviews_record_and_the_events_of_a_draw_give_the_larger_count(tmp_path):
+    """Two records of the same MCP calls: a draw's calls are the larger, so a call one record missed still counts, and
+    a draw valid by either record is valid."""
+    r = review(
+        model_prompt={"draws": 2},
+        code_intel_context={"injected": False, "chars": 0},
+        graph_tool_calls=[{"callers": 3}, {}],
+        graph_tools_started=[True, True],
+    )
+    (tmp_path / "001-1.jsonl").write_text(_event("mcp_tool_call", server="code_intel", tool="callers", status="completed"))
+    (tmp_path / "002-1.jsonl").write_text(_event("mcp_tool_call", server="code_intel", tool="impact", status="completed"))
+    draws: dict[int, dv.Draw] = {}
+    dv.from_review(r, draws)
+    dv.from_events(tmp_path, draws, dv.SERVERS)
+    out = dv.verdicts(r, draws)
+    assert [(d["draw"], d["valid"], d["mcp"]) for d in out["draws"]] == [(1, True, 3), (2, True, 1)]

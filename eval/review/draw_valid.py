@@ -12,18 +12,22 @@ Sources, any of them (a draw is the union of what they say about it):
   ``stats.unit_review.graph``: true injects
   into every unit prompt, false is the ablation. Per draw, ``stats.graph_tool_calls`` (``{tool: count}``, draw order)
   and ``stats.graph_tools_started`` (false: the relay never came up).
-- ``--events``: a ``CODE_INTEL_CODEX_EVENTS`` folder, one ``<draw:03d>-<attempt>.jsonl`` per Codex call (attempts of
-  one draw are added up). Code-intel calls are ``mcp_tool_call`` items of a code-intel server, and
-  ``command_execution`` items that run the code-intel CLI.
+- ``--events``: a ``CODE_INTEL_CODEX_EVENTS`` folder, one ``<n:03d>-<k>.jsonl`` per Codex call, by the number the
+  review gave that call (files of one number are added up; the review numbers every Codex call from one counter, so
+  ``k`` is 1). Code-intel calls are ``mcp_tool_call`` items of a code-intel server, and ``command_execution`` items
+  that run the code-intel CLI. With ``--review`` too, the review's record of its relay's calls and these events are
+  two records of the same MCP calls: a draw's MCP calls are the larger count, never the sum.
 - ``--prompt`` with ``--context``: for a harness that injects code-intel's output itself (its review-context
   markdown), whether that output reached the prompt it sent, whole.
 - ``--stream``: a Claude Code stream-json transcript, one draw. Code-intel calls are ``tool_use`` of a code-intel MCP
   tool (``mcp__<server>__<tool>``) and Bash commands that run the CLI; the init event says whether the server
   connected.
 
-A code-intel call counts only when it brought back an answer: a call that failed (an error, a failed command) is
-counted apart, in ``failed``, and listed in ``failed_by_tool`` with its error's first words (``cli:<subcommand>`` for
-the CLI). A git-reading tool that answers ``no_repository`` (the server's folder has no git repository, as an
+A code-intel call counts only when it brought back an answer: a call that failed (an error, a failed or declined
+command, a CLI run that printed only its usage or its ``Error: <message>``, which a pipe's exit code hides) is counted
+apart, in ``failed``, and listed in ``failed_by_tool`` with its error's first words (``cli:<subcommand>`` for the CLI).
+A call whose answer never came (a Codex item that never completed, a Claude tool_use with an id and no tool_result:
+the run was cut) is not counted at all. A git-reading tool that answers ``no_repository`` (the server's folder has no git repository, as an
 exported tree) is also a harness error: the setup's, not the model's. A Codex item is read once, from its ``item.completed`` event. A server counts as
 code-intel's when its name is ``code_intel``, ``codeintel`` or ``code-intel`` (``--server`` adds
 another). Draws are numbered from 1, as the review numbers them.
@@ -55,12 +59,11 @@ NO_REPOSITORY = "no_repository"
 SETUP_ERROR = "the code-intel server's folder has no git repository (no_repository): the harness's setup, not the model"
 # A command runs the CLI when the PROGRAM of one of its segments is code-intel (any path) or ``python -m code_intel``.
 # Segments: split on ``&&``, ``||``, ``;``, ``|``, ``$(`` and backticks. Before the program: env assignments
-# (``X=1``) and wrappers (``bash -lc``, ``uv run``/``uvx`` with their options, ``env``, ``time``...). Never an argument
-# (``rg code-intel``).
+# (``X=1``) and wrappers (``bash -lc``, ``uv run``/``uvx``, ``env``, ``timeout 60``, ``nice -n 10``..., with their
+# options). Never an argument (``rg code-intel``).
 _SEGMENTS = re.compile(r"&&|\|\||[;|\n`]|\$\(")
 _ASSIGN = re.compile(r"^\w+=")
 _PYTHON = re.compile(r"^python(?:\d+(?:\.\d+)?)?$")
-_PLAIN_WRAPPERS = {"env", "exec", "time", "nice", "command", "sudo", "nohup"}
 _SHELLS = {"sh", "bash", "zsh"}
 _UV_VALUE_OPTIONS = {
     "--python",
@@ -77,13 +80,28 @@ _UV_VALUE_OPTIONS = {
     "--env-file",
     "--with-requirements",
 }
+#: A wrapper before the program: its options that take a value, and how many plain words it takes before the program
+#: (``timeout 60``: the duration).
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "env": (frozenset({"-u", "--unset", "-C", "--chdir"}), 0),
+    "exec": (frozenset({"-a"}), 0),
+    "time": (frozenset({"-f", "--format", "-o", "--output"}), 0),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "timeout": (frozenset({"-s", "--signal", "-k", "--kill-after"}), 1),
+    "command": (frozenset(), 0),
+    "sudo": (frozenset({"-u", "--user", "-g", "--group"}), 0),
+    "nohup": (frozenset(), 0),
+    "uvx": (frozenset(_UV_VALUE_OPTIONS), 0),
+}
+#: Words that make a CLI run print its usage, never an answer (click's ``--help``; ``--version`` is no option of it)
+_USAGE_ONLY = frozenset({"--help", "--version"})
 _EVENT_FILE = re.compile(r"^(\d+)-(\d+)$")
 
 
-def _skip_uv_options(words: Sequence[str], i: int) -> int:
-    """The index past ``uv run``/``uvx`` options, a value-taking one with its value (``--from code-intel``)."""
+def _skip_options(words: Sequence[str], i: int, values: frozenset[str] | set[str]) -> int:
+    """The index past a wrapper's options from *i*, one of *values* with its value (``--from code-intel``)."""
     while i < len(words) and words[i].startswith("-"):
-        i += 2 if words[i] in _UV_VALUE_OPTIONS else 1
+        i += 2 if words[i] in values else 1
     return i
 
 
@@ -91,27 +109,28 @@ def _program(words: Sequence[str]) -> int:
     """The index of a segment's program: past env assignments and wrappers."""
     i = 0
     while i < len(words):
-        w, nxt = words[i], words[i + 1] if i + 1 < len(words) else ""
-        if _ASSIGN.match(w) or w in _PLAIN_WRAPPERS:
+        w, nxt = words[i].rsplit("/", 1)[-1], words[i + 1] if i + 1 < len(words) else ""
+        if _ASSIGN.match(words[i]):
             i += 1
         elif w in _SHELLS and nxt.startswith("-") and "c" in nxt:
             i += 2
         elif w == "uv" and nxt == "run":
-            i = _skip_uv_options(words, i + 2)
-        elif w == "uvx":
-            i = _skip_uv_options(words, i + 1)
+            i = _skip_options(words, i + 2, _UV_VALUE_OPTIONS)
+        elif w in _WRAPPERS:
+            values, plain = _WRAPPERS[w]
+            i = _skip_options(words, i + 1, values) + plain
         else:
             return i
     return i
 
 
-def _cli_sub(words: Sequence[str]) -> str | None:
-    """The subcommand when the program of these words is code-intel or ``python -m code_intel`` (``""`` with none);
+def _cli_args(words: Sequence[str]) -> list[str] | None:
+    """The words after the program when it is code-intel or ``python -m code_intel`` (the subcommand first);
     ``None`` when it is another program."""
     i = _program(words)
     name = words[i].rsplit("/", 1)[-1] if i < len(words) else ""
     if name == "code-intel":
-        return words[i + 1] if i + 1 < len(words) else ""
+        return list(words[i + 1 :])
     rest = list(words[i + 1 :])
     if not _PYTHON.match(name) or "-m" not in rest:
         return None
@@ -119,16 +138,34 @@ def _cli_sub(words: Sequence[str]) -> str | None:
     module = rest[k] if k < len(rest) else ""
     if module != "code_intel" and not module.startswith("code_intel."):
         return None
-    return rest[k + 1] if k + 1 < len(rest) else ""
+    return rest[k + 1 :]
+
+
+def cli_args(command: str) -> list[str] | None:
+    """The words after the CLI's program in the first of *command*'s segments that runs it, or ``None``."""
+    for segment in _SEGMENTS.split(command):
+        words = segment.replace("'", " ").replace('"', " ").replace("(", " ").replace(")", " ").split()
+        args = _cli_args(words) if words else None
+        if args is not None:
+            return args
+    return None
 
 
 def cli_call(command: str) -> str | None:
     """The code-intel subcommand *command* runs in one of its segments (``""`` with none), or ``None``."""
-    for segment in _SEGMENTS.split(command):
-        words = segment.replace("'", " ").replace('"', " ").replace("(", " ").replace(")", " ").split()
-        sub = _cli_sub(words) if words else None
-        if sub is not None:
-            return sub
+    args = cli_args(command)
+    return None if args is None else args[0] if args else ""
+
+
+def no_answer(args: Sequence[str], output: str) -> str | None:
+    """Why a CLI run that did not fail brought back no answer about the code, or ``None``: it printed only its usage
+    (no subcommand, ``--help``, an unknown option) or its one error style (``Error: <message>``, cli.py's ``_fail``,
+    whose exit code a pipe hides)."""
+    first = gist(output)
+    if first.startswith(("Error:", "Usage:")):
+        return first
+    if not args or _USAGE_ONLY & set(args):
+        return "usage only: no answer about the code"
     return None
 
 
@@ -150,6 +187,7 @@ class Draw:
 
     mcp: int = 0
     cli: int = 0
+    relay: int = 0  # the review's own record of its relay's calls: the same MCP calls as the events, when both are read
     failed: int = 0  # code-intel calls that brought back no answer about the code: an error, or a failed command
     harness_error: list[str] = field(default_factory=list)
     failures: Counter[tuple[str, str]] = field(default_factory=Counter)  # (tool, the error's first words) -> calls
@@ -160,6 +198,10 @@ class Draw:
         self.failures[(tool, gist(error) or (NO_REPOSITORY if setup else ""))] += 1
         if setup and SETUP_ERROR not in self.harness_error:
             self.harness_error.append(SETUP_ERROR)
+
+    def mcp_calls(self) -> int:
+        """The draw's MCP calls: the larger of two records of the same calls, never their sum."""
+        return max(self.mcp, self.relay)
 
     def by_tool(self) -> dict[str, dict[str, Any]]:
         """The failed calls per tool: how many, and how many per error's first words."""
@@ -198,7 +240,7 @@ def from_review(review: dict[str, Any], draws: dict[int, Draw]) -> None:
     started = stats.get("graph_tools_started") or []
     for n, calls in enumerate(stats.get("graph_tool_calls") or [], 1):
         d = draws.setdefault(n, Draw())
-        d.mcp += sum(int(v) for v in (calls or {}).values())
+        d.relay += sum(int(v) for v in (calls or {}).values())
         if n <= len(started) and started[n - 1] is False:
             d.harness_error.append("the code-intel relay never came up")
 
@@ -306,11 +348,15 @@ def _codex_call(item: dict[str, Any], servers: Sequence[str]) -> Call | None:
         text = _all_text(item.get("result")) if ok else _item_error(item)
         return Call("mcp", str(item.get("tool") or "?"), _args(item.get("arguments")), ok, text, status, item.get("id"))
     command = _command(item.get("command")) if item.get("type") == "command_execution" else ""
-    sub = cli_call(command) if command else None
-    if sub is None:
+    args = cli_args(command) if command else None
+    if args is None:
         return None
-    ok = item.get("status") != "failed" and item.get("exit_code") in (0, None)
-    text = str(item.get("aggregated_output") or ("" if ok else f"exit {item.get('exit_code')}"))
+    status, code, output = item.get("status", "completed"), item.get("exit_code"), str(item.get("aggregated_output") or "")
+    ran = status == "completed" and code in (0, None)
+    why = no_answer(args, output) if ran else None
+    text = why or output or ("" if ran else f"exit {code}" if code is not None else str(status))
+    ok = ran and why is None
+    sub = args[0] if args else ""
     return Call("cli", f"cli:{sub}", {"command": command}, ok, text, "completed" if ok else "failed", item.get("id"))
 
 
@@ -349,8 +395,12 @@ def _claude_calls(events: list[dict[str, Any]], servers: Sequence[str]) -> Itera
         if tool is None:
             continue
         result = results.get(use.get("id")) if use.get("id") is not None else None
+        if result is None and use.get("id") is not None:
+            continue  # its answer never came: the run was cut
         ok = not (result is not None and result.get("is_error"))
         text = "" if result is None else _all_text(result.get("content")) if ok else _result_text(result)
+        why = _bash_no_answer(use, text) if ok and tool.startswith("cli:") and result is not None else None
+        ok, text = why is None and ok, why or text
         status = "completed" if ok else NO_REPOSITORY if NO_REPOSITORY in text else "failed"
         yield Call("cli" if tool.startswith("cli:") else "mcp", tool, _args(use.get("input")), ok, text, status, use.get("id"))
 
@@ -376,6 +426,11 @@ def _claude_tool(use: dict[str, Any], servers: Sequence[str]) -> str | None:
     return None if sub is None else f"cli:{sub}"
 
 
+def _bash_no_answer(use: dict[str, Any], output: str) -> str | None:
+    """:func:`no_answer` for a Bash tool_use that ran the CLI and the text of its result."""
+    return no_answer(cli_args(str((use.get("input") or {}).get("command") or "")) or [], output)
+
+
 def _result_text(result: dict[str, Any]) -> str:
     content = result.get("content")
     if isinstance(content, str):
@@ -395,8 +450,8 @@ def _why(d: Draw, ablation: bool, injected_by: str) -> str:
         return "the ablation arm (unit review without graph context)"
     if injected_by:
         return f"code-intel context injected ({injected_by})"
-    if d.mcp + d.cli:
-        return f"{d.mcp + d.cli} code-intel call(s)"
+    if d.mcp_calls() + d.cli:
+        return f"{d.mcp_calls() + d.cli} code-intel call(s)"
     if d.failed:
         return f"no code-intel context injected, and all {d.failed} code-intel call(s) failed"
     return "no code-intel context injected and no code-intel call"
@@ -418,14 +473,14 @@ def verdicts(review: dict[str, Any] | None, draws: dict[int, Draw], *, prompt: b
     rows = []
     for n in draw_numbers(review, draws):
         d = draws.get(n, Draw())
-        valid = ablation or done is True or d.mcp + d.cli > 0
+        valid = ablation or done is True or d.mcp_calls() + d.cli > 0
         why = _why(d, ablation, how if done else "")
         rows.append(
             {
                 "draw": n,
                 "valid": valid,
                 "why": why,
-                "mcp": d.mcp,
+                "mcp": d.mcp_calls(),
                 "cli": d.cli,
                 "failed": d.failed,
                 "failed_by_tool": d.by_tool(),
