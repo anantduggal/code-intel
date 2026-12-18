@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import tokenize
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
@@ -215,17 +216,11 @@ def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
             continue
         shares += [(fd.new_path or fd.old_path or "", s) for s in _shares(fd, old(fd.old_path or ""), new(fd.new_path or ""))]
     for path, share in _join_renames(list(_join_moves(shares)), old, new):
-        if _trivial(share, path):
+        why = _skip_reason(share, path, old, new)
+        if why:
             lines = sorted(share.added) or sorted(share.removed)
             side = "head" if share.added else "base"
-            skipped.append(
-                {
-                    "path": path,
-                    "span": [lines[0], lines[-1]],
-                    "side": side,
-                    "reason": "comments, blank lines, docstrings or whitespace only",
-                }
-            )
+            skipped.append({"path": path, "span": [lines[0], lines[-1]], "side": side, "reason": why})
         else:
             units.append(_unit(path, share, old, new))
     return Units(sorted(units, key=lambda u: (u.path, u.start, u.id)), skipped)
@@ -441,21 +436,66 @@ def _past_signature(owner: _Owner | None, lines: list[str]) -> str:
     return "\n".join(t.strip() for t in lines[owner.sig_end : owner.end]) if owner else ""
 
 
-def _trivial(share: _Share, path: str) -> bool:
-    """Only comments, blank lines and docstrings changed, or only whitespace inside lines. A def moved to another
-    file is never trivial: its place changed."""
+TRIVIAL = "comments, blank lines, docstrings or whitespace only"
+MOVED = "moved within the file, code unchanged"
+
+
+def _skip_reason(share: _Share, path: str, old: Reader, new: Reader) -> str | None:
+    """Why the share makes no unit, or None when it is a change of code. Its owner's code is compared as Python tokens
+    on both sides: comments, blank lines, the owner's docstring and whitespace inside a line drop out, while the order
+    of statements, their indentation (block structure) and every string stay. A def moved to another file is never
+    trivial: its place changed. A side that does not tokenize is a change."""
     if share.old_path and share.old_path != path and share.removed and share.added:
-        return False
-    doc_new = [share.head.doc] if share.head and share.head.doc else []
-    doc_old = [share.base.doc] if share.base and share.base.doc else []
-    added = [t for n, t in share.added.items() if not _quiet(t, n, doc_new)]
-    removed = [t for n, t in share.removed.items() if not _quiet(t, n, doc_old)]
-    return Counter("".join(t.split()) for t in added) == Counter("".join(t.split()) for t in removed)
+        return None
+    base = _tokens(old(share.old_path or path), share.base, share.base_stubs, share.key[1] == "module")
+    head = _tokens(new(path), share.head, share.head_stubs, share.key[1] == "module")
+    if base is None or base != head:
+        return None
+    code_added = Counter(t.rstrip() for t in share.added.values() if _code(t))
+    return MOVED if code_added and code_added == Counter(t.rstrip() for t in share.removed.values() if _code(t)) else TRIVIAL
 
 
-def _quiet(text: str, line: int, docs: list[tuple[int, int]]) -> bool:
+def _code(text: str) -> bool:
     t = text.strip()
-    return not t or t.startswith("#") or any(a <= line <= b for a, b in docs)
+    return bool(t) and not t.startswith("#")
+
+
+#: tokens that carry no code: compared away
+_NOT_CODE = {tokenize.COMMENT, tokenize.NL, tokenize.ENCODING, tokenize.ENDMARKER}
+
+
+def _tokens(lines: list[str], owner: _Owner | None, stubs: list[tuple[int, int]], module: bool) -> list[tuple[int, int, str]] | None:
+    """The code tokens of one side of a share: those starting on its region's lines (:func:`_region`), without the
+    owner's docstring, each with its block depth relative to the region's first token. Depth, not INDENT and DEDENT
+    tokens: an indent's width is style and a dedent before a def belongs to the block it closes, while how deep a line
+    sits is the code's structure. None when the file does not tokenize."""
+    region = _region(lines, owner, stubs, module)
+    doc = owner.doc if owner is not None and owner.doc else (0, -1)
+    try:
+        found = list(tokenize.generate_tokens(iter([t + "\n" for t in lines]).__next__))
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    out: list[tuple[int, int, str]] = []
+    depth, first = 0, None
+    for t in found:
+        depth += (t.type == tokenize.INDENT) - (t.type == tokenize.DEDENT)
+        if t.start[0] not in region or t.type in _NOT_CODE | {tokenize.INDENT, tokenize.DEDENT} or doc[0] <= t.start[0] <= doc[1]:
+            continue
+        first = depth if first is None else first
+        out.append((depth - first, t.type, "" if t.type == tokenize.NEWLINE else t.string))
+    return out
+
+
+def _region(lines: list[str], owner: _Owner | None, stubs: list[tuple[int, int]], module: bool) -> set[int]:
+    """A share's lines on one side: a module share's are the file's lines outside every def and class; a class's, its
+    span without its members; a function's, its span (nested defs included) and its folded ``@overload`` stubs."""
+    if module:
+        inside = {n for o in owners(lines) or [] for n in range(o.start, o.end + 1)}
+        return {n for n in range(1, len(lines) + 1) if n not in inside}
+    if owner is None:
+        return set()
+    span = {n for n in range(owner.start, owner.end + 1) if not any(a <= n <= b for a, b in owner.members)}
+    return span | {n for a, b in stubs for n in range(a, b + 1)}
 
 
 # --- a unit's diff and body -------------------------------------------------------------------------------------------
@@ -474,7 +514,7 @@ def _unit(path: str, share: _Share, old: Reader, new: Reader) -> ReviewUnit:
         suffix = _suffix(owner, removed and share.shadowed)
         unit = ReviewUnit(f"{where}:{qual}:{node_kind}{suffix}", qual, where, "removed" if removed else kind, owner.start, owner.end)
     unit.diff, diff_spans = _diff(share, path)
-    unit.body, body_spans = _body(unit, share, (old if removed else new)(unit.path))
+    unit.body, body_spans = _body(unit, share, (old if _on_base(unit, share) else new)(unit.path))
     unit.shown = diff_spans + body_spans
     if share.base is not None and not removed:
         base_lines = old(share.old_path or path)
@@ -516,13 +556,20 @@ def _runs(path: str, lines: Iterable[int], part: str) -> list[tuple[str, int, in
     return out
 
 
+def _on_base(unit: ReviewUnit, share: _Share) -> bool:
+    """Whether the unit's own lines are base lines: a removed def's, or a module share that only removed lines (its
+    head has no line at those numbers; a deleted file has no head at all)."""
+    return unit.kind == "removed" or (unit.kind == "module" and not share.added)
+
+
 def _body(unit: ReviewUnit, share: _Share, lines: list[str]) -> tuple[str, list[tuple[str, int, int, str]]]:
-    """The unit's numbered code: whole, or capped (:func:`_keep`) when over ``BODY_TOKENS``."""
+    """The unit's numbered code: whole, or capped (:func:`_keep`) when over ``BODY_TOKENS``. Base lines are numbered
+    ``b<n>`` under ``[base] <path>`` and their spans are ``base-body``."""
+    on_base = _on_base(unit, share)
     owner = share.base if unit.kind == "removed" else share.head
-    changed = set(share.removed if unit.kind == "removed" else share.added)
+    changed = set(share.removed if on_base else share.added)
     if unit.kind == "module":
-        texts = share.added if changed else share.removed
-        keep = {m for n, t in texts.items() if t.strip() and not t.strip().startswith("#") for m in range(n - 2, n + 3)}
+        keep = {m for n in changed if _code((share.removed if on_base else share.added)[n]) for m in range(n - 2, n + 3)}
     elif unit.kind == "class" and owner is not None:
         keep = {n for n in range(owner.start, owner.end + 1) if not any(a <= n <= b for a, b in owner.members)}
     else:
@@ -533,9 +580,9 @@ def _body(unit: ReviewUnit, share: _Share, lines: list[str]) -> tuple[str, list[
         whole = len(keep)
         keep = _keep(owner, changed) & keep
         unit.cut.append(f"body: {len(keep)} of {whole} lines shown")
-    text = _gapped(lines, sorted(keep), "b" if unit.kind == "removed" else "")
-    mark = "[base] " if unit.kind == "removed" else ""
-    return (f"{mark}{unit.path}\n{text}" if text else ""), _runs(unit.path, keep, "base-body" if unit.kind == "removed" else "body")
+    text = _gapped(lines, sorted(keep), "b" if on_base else "")
+    mark = "[base] " if on_base else ""
+    return (f"{mark}{unit.path}\n{text}" if text else ""), _runs(unit.path, keep, "base-body" if on_base else "body")
 
 
 def _keep(owner: _Owner, changed: set[int]) -> set[int]:
