@@ -53,7 +53,8 @@ END = se.TO_END
         # shows no code
         ("wc -l shop/cart.py", "120 shop/cart.py", []),
         ("grep -l total -r shop", "shop/cart.py", []),
-        ("python -m pytest -q", "5 passed", []),
+        ("python --version", "Python 3.12.1", []),  # a program asked about itself
+        ("pytest -q | wc -l", "7", []),  # counted, not printed
         ("git log --oneline -3", "abc fix", []),
         ("sed -n '1,80p' shop/cart.py > /tmp/x; wc -l /tmp/x", "80 /tmp/x", []),  # to a file, not the screen
         ("head -n 5 shop/cart.py 2>/dev/null >> /tmp/x", "", []),
@@ -373,3 +374,75 @@ def test_the_command_line_writes_one_manifest_per_draw_and_prints_counts_only(tm
         "cap": {"strict:0": 1},
         "reason_detail": {},
     }
+
+
+# -- a program the reader does not know: doubt, not "no code" -----------------------------------------------------------
+
+
+def why(script: str, output: str = "def total(): ...") -> tuple[bool, list[str]]:
+    shown = se.shown_by_command(script, output)
+    return shown.unplaced, sorted(shown.why)
+
+
+@pytest.mark.parametrize(
+    ("script", "reason"),
+    [
+        ("grep -rn total shop | python3 summarize.py", "script:python3"),  # a later stage, after a grep that returns early
+        ("git diff | node count.js", "script:node"),
+        ("git cat-file -p HEAD:shop/cart.py", "program:git cat-file"),
+        ("git add -p shop/cart.py", "program:git add"),
+        ("source scripts/env.sh", "shell_script"),
+        ("cat run.sh | bash", "shell_script"),
+        ('echo "$(cat shop/cart.py)"', "command_substitution"),  # quoted: one word, its command hidden from the pipes
+        ('X="$(sed -n 1,9p shop/cart.py)"; echo "$X"', "command_substitution"),
+        ("cat <<EOF\n$(sed -n 1,9p shop/cart.py)\nEOF", "command_substitution"),  # an unquoted here-document expands
+        ("awk 'NR<50' $F", "named_by_variable"),
+        ("diff -r shop old_shop", "program:diff"),
+        ("uv run pytest -q", "program:uv"),
+    ],
+)
+def test_more_forms_that_print_code_the_record_cannot_place_put_the_draw_in_doubt(script, reason):
+    assert why(script) == (True, [reason])
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "pytest --version",
+        "command -v pytest",
+        "git log --stat -3",
+        "git stash list",
+        "cat <<'EOF'\nnotes: $(this is not run) and def total(): ...\nEOF",  # a here-document is input, not commands
+        "cat <<EOF\nplain notes\nEOF",
+        'echo "root: $(git rev-parse --show-toplevel)"',  # a substitution known to print no code
+        "awk '{print $(NF)}' shop/cart.py",  # single quotes: no substitution, one named file
+        "sed -i 's/a/b/' shop/cart.py",  # edits in place, prints nothing
+        "for f in shop/a.py shop/b.py; do wc -l $f; done",
+    ],
+)
+def test_programs_and_forms_known_to_print_no_unplaced_code_keep_the_draw_whole(script):
+    assert why(script)[0] is False
+
+
+def test_a_named_files_edited_or_diffed_lines_leave_only_those_files_in_doubt():
+    for script, paths in (
+        ("sed 's/a/b/' shop/cart.py", ["shop/cart.py"]),
+        ("diff -u shop/a.py shop/b.py", ["shop/a.py", "shop/b.py"]),
+        ("git log -L 40,45:shop/cart.py", ["shop/cart.py"]),
+    ):
+        out = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -40,2 +40,2 @@\n-x\n+y\n" if "log" in script else "x"
+        shown = se.shown_by_command(script, out)
+        assert (shown.unplaced, sorted(shown.partial_paths)) == (False, paths), script
+
+
+def test_wrappers_lead_the_command_they_run():
+    for script in ("stdbuf -oL sed -n 1,9p shop/cart.py", "nice -5 sed -n 1,9p shop/cart.py", "ionice -c 3 sed -n 1,9p shop/cart.py"):
+        assert se.shown_by_command(script, "x").head == [("shop/cart.py", 1, 9)], script
+    shown = se.shown_by_command("source .venv/bin/activate && sed -n 1,9p shop/cart.py", "x")
+    assert (shown.head, shown.unplaced) == ([("shop/cart.py", 1, 9)], False)
+
+
+def test_a_program_that_printed_nothing_puts_nothing_in_doubt():
+    assert why("pytest -q", "")[0] is False
+    m = se.manifest(codex(run("pytest -q", "1 failed\nshop/cart.py:41: in total\n    return sum(items)\n")))
+    assert (m["partial"], m["reason_detail"]) == (True, {"unplaced:program:pytest": 1})
