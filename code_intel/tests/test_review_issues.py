@@ -728,6 +728,9 @@ def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after
     filled = fill_template("{x} {base} {{json}}", diff="D", evidence="", base="b1", head="h1")
     assert filled == "{x} b1 {{json}}"  # only code-intel's names are filled; other braces stay
     assert fill_template("A", diff="", evidence="EV", base="", head="") == "A\n\nEV\n"  # no {evidence}: the block follows
+    # code-intel's review_context answer: where {review_context} is, else before the text
+    assert fill_template("A {review_context}", diff="", evidence="", base="", head="", review_context="RC") == "A RC"
+    assert fill_template("A", diff="", evidence="", base="", head="", review_context="RC") == "RC\n\nA"
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls)
     real_run = backend.subprocess.run
@@ -747,16 +750,47 @@ def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after
     code, out, err = run(shop, *args)
     assert code == 0, err
     sent = calls[-1]["prompt"]
-    assert sent.startswith(
-        f"Review {shop.git('rev-parse', 'HEAD~1').strip()}..{shop.git('rev-parse', 'HEAD').strip()}. Answer as ```json\n"
+    assert sent.startswith("## CODE-INTEL FLAGS: ")  # code-intel's review_context answer, before one's own prompt
+    assert (
+        f"\n\nReview {shop.git('rev-parse', 'HEAD~1').strip()}..{shop.git('rev-parse', 'HEAD').strip()}. Answer as ```json\n"
         + '{"findings": [{"file"'
-    )
+    ) in sent
     assert "+        return None" in sent and "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE" in sent  # diff, then evidence
     assert backend.CODEX_NOTE not in sent  # one's own prompt goes as it is
     data = json.loads(out)
     assert [(i["path"], i["line"]) for i in data["issues"]] == [("shop/api.py", 5)]
     assert data["issues"][0]["what"].startswith("checkout adds 1 to None. total() can return None")
     assert data["stats"]["model_prompt"]["sha256"] == hashlib.sha256(sent.encode()).hexdigest()
+
+
+def test_every_prompt_with_code_intel_carries_its_review_context_above_the_diff_and_the_control_none(shop, monkeypatch):
+    from code_intel.review import engine, llm
+
+    sent: list[str] = []
+
+    def complete(prompt: str, _model: str) -> str:
+        sent.append(prompt)
+        return '{"issues": []}'
+
+    report = engine.review(shop.path, "HEAD~1..HEAD")
+    llm.issues_pass(shop.path, report, complete, draws=2)
+    block, flags = llm.review_context_block(report)
+    assert flags >= 1 and len(sent) == 2 and all(block.rstrip() in p for p in sent)  # every draw, not left to a tool
+    assert all(p.index("## CODE-INTEL FLAGS: ") < p.index("## Diff") for p in sent)  # up front, above the diff
+    ctx = report.stats["code_intel_context"]
+    assert ctx == {"injected": True, "plain": False, "flags": flags, "chars": len(block), "sha256": ctx["sha256"]}
+    assert ctx["sha256"] == hashlib.sha256(block.encode()).hexdigest()
+    plain = engine.review(shop.path, "HEAD~1..HEAD", graphs=False)
+    sent.clear()
+    llm.issues_pass(shop.path, plain, complete, facts=False)
+    assert "CODE-INTEL FLAGS" not in sent[0] and plain.stats["code_intel_context"]["injected"] is False
+
+    def broken(_report: object, **_kw: object) -> dict:
+        raise RuntimeError("no context")
+
+    monkeypatch.setattr("code_intel.review.review_context.build", broken)
+    with pytest.raises(RuntimeError):  # never a prompt without it: the review stops, loudly
+        llm.issues_pass(shop.path, engine.review(shop.path, "HEAD~1..HEAD"), complete)
 
 
 def test_a_prompt_file_keeps_the_code_the_diff_does_not_show(shop, monkeypatch, tmp_path):

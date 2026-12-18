@@ -72,8 +72,8 @@ TOOL_TIMEOUT_S = 60
 #: Each tool says WHEN to call it, not only what it returns: how a tool is described decides whether a model uses it.
 DESCRIPTIONS = {
     "review_context": "Every flag code-intel raises on this change (graph checks, contract and field changes, design "
-    "drift, rules), each with its proof and the code involved, ranked. Call it FIRST, before judging. flag and page "
-    "drill into one flag.",
+    "drift, rules), each with its proof and the code involved, ranked. Its first page is already in your prompt, above the diff; call it again "
+    "for a flag's next page (flag=<id>, page=2) or a flag that did not fit.",
     "context": "Tell me about X: where it is defined (file:line), its first lines of code, its callers and callees, "
     "its parents and subclasses. Call it for any name in the diff you need to place.",
     "callers": "Who calls X, with file:line, across the whole repository. Call it whenever a changed function's "
@@ -87,29 +87,26 @@ DESCRIPTIONS = {
     "change a regression, to see why the code was as it was.",
 }
 INSTRUCTIONS = """code-intel's graph of the change's head, read only: who calls what across the whole repository, \
-not only the diff, and every flag code-intel raises. Call review_context first. Confirm every claim about code \
-outside the diff with these tools, and cite what they returned (its path and line).
+not only the diff, and every flag code-intel raises. review_context's answer for the change is already in the \
+prompt, above the diff: read it first. Confirm every claim about code outside the diff with these tools, and cite \
+what they returned (its path and line).
 
 Worked example. The diff makes `def total(items)` in shop/cart.py raise ValueError on an empty list.
-1. review_context flags the new exception: callers of total may not catch it.
+1. review_context's answer in the prompt flags the new exception: callers of total may not catch it.
 2. callers("total") returns `shop/api.py:checkout:Function  (shop/api.py:12)`: one caller.
 3. Read shop/api.py near line 12: checkout passes the cart's items unchecked and does not catch ValueError.
 4. The finding cites both: "checkout (shop/api.py:12) calls total, which now raises ValueError on an empty cart;
    callers lists it as the only caller, and it does not catch the error."
 """
+#: Follows every prompt of a draw that has the tools. The prompt already carries review_context's answer
+#: (:func:`code_intel.review.llm.review_context_block`), so a draw that never calls a tool still saw code-intel.
 GRAPH_NOTE = (
-    "\n\nYou can query code-intel's graph of the change's head with its tools: review_context (every flag code-intel "
-    "raises, with its code; call it FIRST), context, callers, impact (direction callers, callees or both; max_depth "
-    "up to 3), coupling and why. 1. Your FIRST action, before any shell command or file read: call review_context. "
-    "2. Confirm every claim about code outside "
-    "the diff with callers, impact or context, and cite what the tool returned (its path and line) in the evidence. "
-    "A claim about code outside the diff that cites no code-intel result is marked UNVERIFIED."
-)
-#: Said once to a draw whose relay started but which made no call, before it answers again.
-REPROMPT = (
-    "\n\nYou have not used code-intel's graph tools yet. Before you answer, call review_context, confirm what you "
-    "claim about code outside the diff with callers, impact or context, and cite what they return; then answer as "
-    "asked above."
+    "\n\nYou can query code-intel's graph of the change's head with its tools: review_context, context, callers, "
+    "impact (direction callers, callees or both; max_depth up to 3), coupling and why. review_context's answer for "
+    "this change is above the diff: every flag code-intel raises, with its proof and code. Read it first. Call "
+    "review_context again only for a flag's next page (flag=<id>, page=2) or a flag that did not fit. 1. Confirm every "
+    "claim about code outside the diff with callers, impact or context, and cite what the tool returned (its path and "
+    "line) in the evidence. A claim about code outside the diff that cites no code-intel result is marked UNVERIFIED."
 )
 #: A site a reply shows: ``(path:line)``, as :func:`_where` writes it, or a range ``(path:first-last)``, as
 #: review_context writes the lines of the code it shows.
@@ -463,28 +460,22 @@ class GraphTools:
             "sites": seen,
         }
 
-    def needs_reprompt(self, draw: int) -> bool:
-        """A draw whose relay came up and was never called: say once that the tools are there."""
-        seen = self.draw(draw)
-        return seen["started"] and not seen["calls"]
-
-    def record(self, draw: int, *, reprompted: bool) -> None:
-        """Keep what *draw* did, once its codex run (and any re-prompt) is over."""
-        entry = {"draw": draw, **self.draw(draw), "reprompted": reprompted}
+    def record(self, draw: int) -> None:
+        """Keep what *draw* did, once its codex run is over."""
+        entry = {"draw": draw, **self.draw(draw)}
         with self._lock:
             self.records.append(entry)
 
     def stats(self) -> dict[str, Any]:
         """The JSON report's ``stats`` keys, one entry per draw in draw order, and two counts over the draws: the ones
-        whose relay came up and that never called a tool, even when asked again (``graph_tools_idle``), and the ones
-        whose first call was not review_context (``graph_tools_not_first``)."""
+        whose relay came up and that never called a tool (``graph_tools_idle``: valid draws, since the prompt carries
+        review_context's answer), and the ones whose first call was not review_context (``graph_tools_not_first``)."""
         records = sorted(self.records, key=lambda r: r["draw"])
         return {
             "graph_tool_calls": [r["calls"] for r in records],
             "graph_tool_ms": [r["ms"] for r in records],
             "graph_tool_sites": [r["sites"] for r in records],
             "graph_tools_started": [r["started"] for r in records],
-            "graph_tools_reprompts": sum(r["reprompted"] for r in records),
             "graph_tool_first": [r["first"] for r in records],
             "graph_tools_idle": sum(r["started"] and not r["calls"] for r in records),
             "graph_tools_not_first": sum(r["first"] not in (None, "review_context") for r in records),

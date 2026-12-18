@@ -66,16 +66,20 @@ def build_prompt(
     instructions: str = "",
     depends: str = "",
     checks: str = "",
+    flags: str = "",
 ) -> str:
-    """The model's prompt: *instructions* (default: the findings answer), the diff, what depends on the change
-    (*depends*: a heading line, then one line per dependent), code-intel's facts, the reach, then *checks*: the review
-    skills and checklists routed to this change (:mod:`code_intel.review.skills`). They come last, with the other
-    per-change parts, so the instructions stay a prefix that the provider's prompt cache can reuse."""
+    """The model's prompt: *instructions* (default: the findings answer), *flags* (code-intel's review_context answer,
+    :func:`review_context_block`), the diff, what depends on the change (*depends*: a heading line, then one line per
+    dependent), code-intel's facts, the reach, then *checks*: the review skills and checklists routed to this change
+    (:mod:`code_intel.review.skills`). The per-change parts follow the instructions, so the instructions stay a prefix
+    that the provider's prompt cache can reuse."""
     if len(diff_text) > max_diff:
         diff_text = diff_text[:max_diff] + "\n… (diff truncated)"
     parts = [instructions or INSTRUCTIONS] + ([RANKED.format(n=max_findings)] if max_findings and not instructions else [])
     if context is not None:
         parts += ["", GRAPH_NOTE]
+    if flags:
+        parts += ["", flags.rstrip()]
     parts += ["", "## Diff", "```diff", diff_text, "```"]
     if depends:
         parts += ["", "## " + depends]
@@ -443,17 +447,49 @@ def _issue_row(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fill_template(template: str, *, diff: str, evidence: str, base: str, head: str, description: str = "", reach: str = "") -> str:
-    """A prompt of the user's own (``--prompt-file``): its ``{diff}``, ``{evidence}``, ``{reach}``, ``{base}``,
-    ``{head}`` and ``{description}`` filled in, and nothing else touched (JSON braces stay). Without ``{evidence}``,
-    code-intel's evidence block follows the text, and without ``{reach}``, the code the diff does not show (callers one
-    hop up, callees two down) follows that."""
-    values = {"diff": diff, "evidence": evidence, "reach": reach, "base": base, "head": head, "description": description}
+def fill_template(
+    template: str,
+    *,
+    diff: str,
+    evidence: str,
+    base: str,
+    head: str,
+    description: str = "",
+    reach: str = "",
+    review_context: str = "",
+) -> str:
+    """A prompt of the user's own (``--prompt-file``): its ``{diff}``, ``{evidence}``, ``{reach}``,
+    ``{review_context}``, ``{base}``, ``{head}`` and ``{description}`` filled in, and nothing else touched (JSON braces
+    stay). Without ``{review_context}``, code-intel's review_context answer goes before the text, so no draw reviews
+    without it; without ``{evidence}``, code-intel's evidence block follows the text, and without ``{reach}``, the code
+    the diff does not show (callers one hop up, callees two down) follows that."""
+    values = {
+        "diff": diff,
+        "evidence": evidence,
+        "reach": reach,
+        "review_context": review_context,
+        "base": base,
+        "head": head,
+        "description": description,
+    }
     out = template
     for name, value in values.items():
         out = out.replace("{" + name + "}", value)
+    if review_context and "{review_context}" not in template:
+        out = review_context.rstrip() + "\n\n" + out
     tail = [text for name, text in (("evidence", evidence), ("reach", reach)) if text and "{" + name + "}" not in template]
     return "\n\n".join([out.rstrip(), *tail]) + "\n" if tail else out
+
+
+def review_context_block(report: Report) -> tuple[str, int]:
+    """code-intel's review_context answer for *report*, the page the review_context tool gives first: every flag it
+    raises on the change, ranked, with its proof and code. Every prompt with code-intel carries it above the diff, so a
+    draw cannot review without code-intel's context, whether it calls a tool or not. Returns the text and its number of
+    flags. A failure is raised, never answered with an empty block: a review that cannot show it does not run."""
+    from code_intel.review import review_context
+
+    ctx = review_context.build(report, tokens=review_context.DEFAULT_TOKENS)
+    return review_context.markdown(ctx), len(ctx["flags"])
 
 
 def issues_pass(
@@ -492,6 +528,8 @@ def issues_pass(
         )
     else:
         diff, context = diff_text(repo, report.base_sha, report.head_sha), None
+    # code-intel's review_context answer, in every prompt with code-intel (the plain control gets none)
+    flags, flag_count = review_context_block(report) if facts else ("", 0)
     if template is not None:  # the user's own prompt, with code-intel's evidence block (--prompt-file)
         from code_intel.review.facts import evidence_block
 
@@ -504,6 +542,7 @@ def issues_pass(
             head=report.head_sha,
             description=description,
             reach=reach if facts else "",
+            review_context=flags,
         ) + (USE_CODE_INTEL if facts and not graph_tools else "")
     else:
         prompt = build_prompt(
@@ -513,8 +552,18 @@ def issues_pass(
             instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools),
             depends=_depends(repo, report, diff),
             checks=checks if facts else "",
+            flags=flags,
         )
     log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
+    # proof every draw had code-intel's context in its prompt, tool calls or not: an evaluation scores a draw only
+    # when "injected" is true or the draw is the plain control
+    report.stats["code_intel_context"] = {
+        "injected": bool(flags),
+        "plain": not facts,
+        "flags": flag_count,
+        "chars": len(flags),
+        "sha256": hashlib.sha256(flags.encode()).hexdigest() if flags else "",
+    }
     # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
     docs = sum(f.kind == "doc" for f in report.facts) if facts else 0  # the project's docs: counted apart from code facts
     sent: dict[str, Any] = {"chars": len(prompt), "facts": len(report.facts) - docs if facts else 0, "docs": docs, "draws": draws}
