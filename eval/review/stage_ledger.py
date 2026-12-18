@@ -20,6 +20,11 @@ stage lost it. This reads one review JSON per missed gold (the answer and its ``
 
 "Near" is the scorer's rule: the same file, within ``near`` lines of the gold's span or of one of its ``sites``.
 
+Whatever a pin names its records, each row also says WHERE in the review JSON any item with a ``path`` and ``line``
+sat near the gold (``near_at``: key paths such as ``stats.units[].issues[]``, never a value; a key that is not a plain
+identifier shows as ``<key>``), and the counts tally them. So the ledger reads a pin whose field names differ from the
+ones above: its stages show up as key paths even before the stage list is adapted to them.
+
     python -m eval.review.stage_ledger --runs rows.jsonl [--near 10] [--top 5] [--gate none=stats.none_gate] [--out ledger.jsonl]
 
 ``--runs``: one line per missed gold, ``{"review": path, "gold": [path, lo, hi] | {"path", "start", "end"}, "sites"?:
@@ -32,9 +37,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -165,11 +171,35 @@ def disputed(review: dict[str, Any], gold: Gold, n: int) -> bool:
     return bool(at) and bool(at[0].get("disputed") or (at[0].get("check") or {}).get("verdict") == "no")
 
 
+_PLAIN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
+
+
+def _placed(node: Any, path: str = "") -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every dict with a ``path`` and a ``line`` in *node*, with its key path (``[]`` for a list item, ``<key>`` for a
+    key that is not a plain identifier)."""
+    if isinstance(node, dict):
+        if "path" in node and "line" in node:
+            yield path, node
+        for k, v in node.items():
+            key = str(k) if _PLAIN.match(str(k)) else "<key>"
+            yield from _placed(v, f"{path}.{key}" if path else key)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _placed(v, f"{path}[]")
+
+
+def near_at(review: dict[str, Any], gold: Gold, n: int) -> list[str]:
+    """The key paths of the review JSON where an item sat near *gold*: every stage that held it, by its own name."""
+    return sorted({where for where, item in _placed(review) if near(item, gold, n)})
+
+
 def ledger_row(review: dict[str, Any], gold: Gold, *, near_lines: int, top: int, gates: dict[str, str]) -> dict[str, Any]:
-    """One gold's row: its stage, its draft sources, the hidden reasons, and whether a final cut was a dispute."""
+    """One gold's row: its stage, its draft sources, the hidden reasons, where in the JSON items sat near it, and
+    whether a final cut was a dispute."""
     stage = first_loss(review, gold, near_lines=near_lines, top=top, gates=gates)
     found = drafts(review, gold, near_lines)
     row: dict[str, Any] = {"id": gold.id, "arm": gold.arm, "stage": stage, "drafted_in": found.sources, "hidden": found.hidden}
+    row["near_at"] = near_at(review, gold, near_lines)
     if stage == "final-cut":
         row["disputed"] = disputed(review, gold, near_lines)
     return row
@@ -194,6 +224,7 @@ def counts(rows: Sequence[dict[str, Any]], stages: Sequence[str]) -> dict[str, A
             "never_drafted_hidden": dict(Counter(h for r in never for h in r["hidden"] or ["none"])),
             "drafted_in": dict(Counter(s for r in mine for s in r["drafted_in"])),
             "final_cut_disputed": sum(bool(r.get("disputed")) for r in mine),
+            "near_at": dict(sorted(Counter(k for r in mine for k in r.get("near_at") or []).items())),
         }
     return out
 

@@ -112,3 +112,13 @@ def test_the_command_line_prints_counts_and_keeps_no_text(tmp_path, capsys):
 def test_a_bad_gate_spec_is_refused():
     with pytest.raises(ValueError, match=r"NAME=stats\.key"):
         sl.main(["--runs", "x.jsonl", "--gate", "none"])
+
+
+def test_where_in_the_json_items_sat_near_the_gold_is_named_whatever_the_pin_calls_its_records():
+    """A later pin's records under names the ledger does not know (a None gate, a fold) still show up, by key path:
+    never a value, and a key that is not a plain identifier shows as <key>."""
+    r = review(units=[(CART, 41)], claims=[(CART, 41, "kept")], issues=[(CART, 90)])
+    r["stats"]["none_gate_v2"] = {"shop/cart.py:total": [{"path": CART, "line": 42, "kept": False}]}
+    row = sl.ledger_row(r, GOLD, near_lines=10, top=5, gates={})
+    assert row["near_at"] == ["stats.none_gate_v2.<key>[]", "stats.pre_gate_issues[]", "stats.units[].issues[]"]
+    assert sl.counts([row], sl.STAGES)["now4f"]["near_at"]["stats.pre_gate_issues[]"] == 1
