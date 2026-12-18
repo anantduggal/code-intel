@@ -245,3 +245,79 @@ def test_changed_read_inputs_reread_only_files_that_name_them(git_repo, monkeypa
     assert _shape(after) == _clean(repo, head)
     assert "user.py" in read
     assert (read >= bystanders) if every else not (read & bystanders)
+
+
+# `import app.utils` names no file: the import resolves by suffix, to the nearest `utils` module, and the two candidates
+# are equally near. A full build lists files in path order; an edit re-adds the files it re-parses last, so the tie
+# must not be broken by the order the graph holds its files in.
+_TIED = {
+    "app/__init__.py": "",
+    "app/x/__init__.py": "",
+    "app/y/__init__.py": "",
+    "app/z/__init__.py": "",
+    "app/x/utils.py": "def one():\n    return 1\n",
+    "app/y/utils.py": "def two():\n    return 2\n",
+    "app/z/m.py": "import app.utils\n\n\ndef f():\n    return app.utils.one()\n",
+}
+_TIE_SHAPES = {
+    # the first candidate is re-parsed (and goes last in the graph), and so is its importer
+    "a tied candidate and its importer edited": {
+        "app/x/utils.py": _TIED["app/x/utils.py"] + "\n\ndef added():\n    return 3\n",
+        "app/z/m.py": _TIED["app/z/m.py"] + "\n\ndef g():\n    return 4\n",
+    },
+    # a new candidate that comes first in path order
+    "a tied candidate added": {"app/w/__init__.py": "", "app/w/utils.py": "def three():\n    return 3\n"},
+}
+
+
+@pytest.mark.parametrize("shape", list(_TIE_SHAPES))
+def test_a_suffix_import_tie_resolves_as_in_a_full_build(git_repo, shape):
+    repo = git_repo()
+    for path, text in _TIED.items():
+        repo.write(path, text)
+    base = repo.commit("two equally near utils modules")
+    for path, text in _TIE_SHAPES[shape].items():
+        repo.write(path, text)
+    head = repo.commit("one is edited or a third is added")
+    with SnapshotBuilder(repo.path) as builder:
+        after = builder.at(head, seed=builder.at(base))
+    with SnapshotBuilder(repo.path) as builder:
+        clean = builder.at(head).graph
+
+    def target(graph):
+        (edge,) = [e for e in graph.iter_edges() if e.type == EdgeType.IMPORTS and e.source_id.startswith("app/z/m.py:")]
+        return edge.target_id.split(":")[0], edge.confidence
+
+    assert target(clean)[1] == 0.5  # a suffix match among several candidates
+    assert target(after.graph) == target(clean)
+    assert _shape(after.graph) == _shape(clean)
+
+
+def test_a_suffix_import_tie_keeps_a_full_builds_pick_when_a_module_has_two_files(git_repo):
+    # `x.a` is both x/a.py and x/a/__init__.py; a full build walks it first at x/a.py, before x/a/Models/a.py, though
+    # its file (the package) sorts after it. The tie must keep that walk order, in a full build and in an edit.
+    repo = git_repo()
+    files = {
+        "x/__init__.py": "",
+        "x/a.py": "",
+        "x/a/__init__.py": "",
+        "x/a/Models/a.py": "",
+        "x/a/zz/imp.py": "import x.nope.a\n",
+    }
+    for path, text in files.items():
+        repo.write(path, text)
+    base = repo.commit("x.a and x.a.Models.a, equally near the importer")
+    repo.write("x/a/Models/a.py", "def edited():\n    return 1\n")
+    repo.write("x/a/zz/imp.py", files["x/a/zz/imp.py"] + "\n\ndef g():\n    return 2\n")
+    head = repo.commit("the second candidate and the importer edited")
+    with SnapshotBuilder(repo.path) as builder:
+        after = builder.at(head, seed=builder.at(base))
+    with SnapshotBuilder(repo.path) as builder:
+        clean = builder.at(head).graph
+
+    def target(graph):
+        (edge,) = [e for e in graph.iter_edges() if e.type == EdgeType.IMPORTS and e.source_id.startswith("x/a/zz/imp.py:")]
+        return edge.target_id.split(":")[0], edge.confidence
+
+    assert target(clean) == ("x/a/__init__.py", 0.5)
+    assert target(after.graph) == target(clean)
