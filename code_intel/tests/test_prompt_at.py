@@ -250,6 +250,50 @@ def test_the_whole_change_call_is_every_prompt_no_unit_sent_and_its_hash_is_chec
     assert pa.whole_record(got, None)["match"] is None
 
 
+def _numbered(n: str, kind: str) -> dict:
+    return {"n": n, "kind": kind, "id": f"id-{n}", "path": CART, "line": 4, "unit": "u", "text": f"text {n}"}
+
+
+def test_numbered_lists_every_item_verbatim_in_item_order():
+    facts = {"E10": _numbered("E10", "fact:caller"), "E2": _numbered("E2", "fact:body")}
+    got = pa.Capture([], facts, "", items={"F1": _numbered("F1", "finding"), "C3": _numbered("C3", "check")})
+    assert pa.numbered_record(got) == [facts["E2"], facts["E10"], got.items["C3"], got.items["F1"]]
+    assert pa.numbered_record(pa.Capture([], None, "")) == []
+
+
+def test_change_record_carries_the_numbered_items(tmp_path):
+    got = pa.Capture([], {"E1": _numbered("E1", "fact:test")}, "")
+    rec = pa.change_record([{"gold": [CART, 4, 4], "defect": "d1"}], got, "a...b", tmp_path)
+    assert rec["numbered"] == [_numbered("E1", "fact:test")]
+
+
+def test_the_flag_and_finding_numbering_is_recorded_through_its_seam():
+    class Address:
+        @staticmethod
+        def fact_items(facts):
+            return [_numbered("E1", "fact:caller")]
+
+        @staticmethod
+        def flag_items(flags):
+            return [_numbered(f"C{f['rank']}", "check") for f in flags]
+
+        @staticmethod
+        def finding_items(findings):
+            return [_numbered("F1", "finding")]
+
+    seen = pa._Seen()
+    done = pa._hooks(seen, {"backend": None, "unit_review": None, "unit_pass": None, "address": Address})
+    try:
+        assert Address.flag_items([{"rank": 2}]) == [_numbered("C2", "check")]  # the seam returns what it made
+        Address.finding_items([{}])
+        Address.fact_items([])
+    finally:
+        for module, name, old in reversed(done):
+            setattr(module, name, old)
+    assert sorted(seen.items) == ["C2", "F1"] and sorted(seen.facts or {}) == ["E1"]
+    assert Address.flag_items([{"rank": 5}]) == [_numbered("C5", "check")] and "C5" not in seen.items  # restored
+
+
 def test_units_out_lists_every_unit_and_the_whole_change_call_of_a_real_review(git_repo, tmp_path, capsys, request):
     """Whole change plus units: every unit the run built, once per change; the whole-change prompt by hash, with every
     prompt in --prompt-dir; the arm's recorded hash checked against the rebuilt review's own."""
@@ -282,6 +326,7 @@ def test_units_out_lists_every_unit_and_the_whole_change_call_of_a_real_review(g
     assert (change["range"], change["pr"], change["ids"], change["error"]) == ("HEAD~1..HEAD", 7, ["d1"], None)
     total = next(u for u in change["units"] if u["id"].startswith("shop/cart.py:total"))
     assert total["sent"] and total["kind"] == "function" and any(s[3] == "diff" for s in total["shown"]) and total["asked"] is None
+    assert change["numbered"] == []  # nothing is numbered unless every item must be answered
     assert change["whole"]["parts"], "the whole-change call went out"
     for sha in [*total["parts"], *change["whole"]["parts"]]:
         assert (tmp_path / "p" / f"{sha}.txt").is_file()
