@@ -76,3 +76,23 @@ budget, or absent. Only spans are written, never code, and the gold stays with w
 python -m eval.review.reach_shown manifest --arm draw1.json --full full.json --diff change.diff --out manifest.json
 python -m eval.review.reach_shown where --manifest manifest.json --gold gold.jsonl --out where.jsonl
 ```
+
+## Where a review lost each missed bug (`miss_stage.py`)
+
+For each known bug, the first stage of the review that let it go, from the review's own records, so the question
+"what are we bad at" can be asked again on any practice or fresh set. `CAUGHT`: a top-5 final comment within 10 lines
+of the bug, on its file and side, that the judge says is the bug. Otherwise the first of: `GOLD` (the bug cannot be
+placed), `CONTEXT` (nothing the model was shown held its lines, its function or a site listed with it, and no draft
+touched it), `SHOWN-IGNORED` (shown, nothing raised in the window), `RAISED-LOST` (raised by a draft, then `merged`
+away, ranked `rank>5`, or `placed>10` lines off), `JUDGE` (a top comment in the window judged another thing).
+`NO-REVIEW` (no report, or an in-flight placeholder or error with no comments), `UNJUDGED` (a top comment in the
+window with no vote) and `NOT-RAISED` (nothing raised, and what was shown unknown) are never guessed into a miss. A
+comment on a range (`start_line` to `line`) is near when any of its lines is. Each row keeps every stage's facts, the
+bug's `kind` and the change's `size` (from `--diff`); the counts (per stage and reason, misses per kind, median size per
+stage) go to stdout.
+
+```bash
+python -m eval.review.miss_stage --gold gold.jsonl --report review.json --draft d1.json --draft d2.json \
+    --manifest manifest.json --diff change.diff --votes votes.jsonl --out stages.jsonl
+python -m eval.review.miss_stage --batch changes.jsonl --out stages.jsonl --counts counts.json   # one change per line
+```
