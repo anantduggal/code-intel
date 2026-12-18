@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from collections.abc import Callable
@@ -384,7 +385,25 @@ def issues_prompt(max_issues: int, facts: bool = True, design: bool = False, *, 
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     text = ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **_WITH[facts], **(asked if design else _NO_DESIGN))
+    if anchoring():
+        text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text
+
+
+#: Where an issue is placed: the default line spec of :data:`ISSUES`, and the one :func:`anchoring` asks for instead.
+_LINE_SPEC = '"line": <line in the new file, or the old file for removed code>, '
+_ANCHORED_LINE_SPEC = (
+    '"line": <the CHANGED line, inside a diff hunk, that introduces it: in the new file, or the old file for removed '
+    'code>, "bites_at": {"path": "<file>", "line": <where it goes wrong, when that is elsewhere, e.g. a caller>}, '
+)
+
+
+def anchoring() -> bool:
+    """Whether issues are anchored on the change that introduces them (``CODE_INTEL_REVIEW_ANCHOR=1``): the prompt asks
+    for that line and, apart, where the issue bites, and :func:`_anchored` moves an issue placed off every changed hunk
+    (:mod:`code_intel.review.anchor`). Off by default until measured: a moved issue sits inside the change, so the
+    grounding rule for claims outside the change would no longer see it there."""
+    return os.environ.get("CODE_INTEL_REVIEW_ANCHOR") == "1"
 
 
 @dataclass
@@ -633,7 +652,8 @@ def issues_pass(
     finally:
         timings["model_s"] = time.perf_counter() - start
     for answer in answers:
-        out.issues += [c for c in parse_issues(answer) if not any(_near(c, d) for d in out.issues)]
+        placed = _anchored(repo, report, parse_issues(answer))  # on the change that introduces each, bites-at kept
+        out.issues += [c for c in placed if not any(_near(c, d) for d in out.issues)]
         out.design += parse_design(answer) if design else []
         walk = parse_walk(answer)
         out.walk += walk
@@ -646,6 +666,22 @@ def issues_pass(
         "walked": walked,
     }
     return out
+
+
+def _anchored(repo: Path, report: Report, issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*issues* placed on the changed line that introduces each (:mod:`code_intel.review.anchor`); as they are when the
+    change cannot be read (no context, or git fails)."""
+    from code_intel.review.anchor import Anchors, place_all
+    from code_intel.review.linemap import git_diff
+
+    if not issues or report.context is None or not anchoring():
+        return issues
+    head = report.context.head
+    try:
+        anchors = Anchors(git_diff(repo, report.base_sha, report.head_sha), lambda p: "\n".join(head.lines(p)) or None)
+    except (OSError, RuntimeError, ValueError):
+        return issues
+    return place_all(issues, anchors)
 
 
 DEPENDS_CAP = 40  # entries in the prefetched list: the nearest callers of a large change, few enough to read them all
