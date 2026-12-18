@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1103,6 +1105,46 @@ def test_units_only_keeps_the_unit_review_alone(shop, model, monkeypatch):
     code, out, err = run(shop, "--units", "--units-only", "--checker", "none", "--draws", "1", "--format", "json")
     assert code == 0, err
     assert asked["whole"] == 0 and "units_added" not in json.loads(out)["stats"]
+
+
+def test_the_unit_calls_run_while_the_whole_change_review_does(shop, model, monkeypatch):
+    # each kind's first call waits until the other kind's first call has started: one after the other, it times out
+    both = threading.Barrier(2, timeout=10)
+    first = {"whole": True, "unit": True}
+    lock = threading.Lock()
+
+    def complete(prompt: str, _model: str) -> str:
+        kind = "whole" if "## Diff" in prompt else "unit"
+        with lock:
+            wait, first[kind] = first[kind], False
+        if wait:
+            both.wait()  # a broken barrier raises: the model failed, and the review exits 2
+        return json.dumps({"verdict": "bug", "issues": [ON_CHANGE] if kind == "whole" else [CALLER]})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    code, out, err = run(shop, "--units", "--draws", "1", "--format", "json")
+    assert code == 0, err
+    data = json.loads(out)
+    assert {(i["path"], i["line"]) for i in data["issues"]} == {("shop/cart.py", 3), ("shop/api.py", 5)}
+    assert data["stats"]["units_added"] == {"claims": 1, "added": 1, "drafts": 1}
+
+
+def test_when_the_whole_change_review_fails_the_unit_calls_end_before_the_review_does(shop, model, monkeypatch):
+    failed, ended = threading.Event(), threading.Event()
+
+    def complete(prompt: str, _model: str) -> str:
+        if "## Diff" in prompt:
+            failed.set()
+            raise RuntimeError("out of budget")
+        failed.wait(10)
+        time.sleep(0.5)  # still running when the whole-change failure reaches the command
+        ended.set()
+        return json.dumps({"verdict": "no bug", "issues": []})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    code, _out, err = run(shop, "--units", "--draws", "1", "--format", "json")
+    assert code == 2 and "the model review failed" in err and "out of budget" in err
+    assert ended.is_set()  # no unit call outlives the review (nor the fake model it was given)
 
 
 def _graph(line: int, proven: bool = False) -> Issue:

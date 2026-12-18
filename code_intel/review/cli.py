@@ -252,17 +252,26 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         _emit(report, answer, fmt, out_path, {"context": None, "reach": None})
         _exit_on(fail_on, report, answer)
         return
-    ran = None
-    if units and not no_model:  # the units' calls first; their findings join the whole-change drafts below
-        ran = _unit_drafts(repo_path, report, backend, model=review_model, draws=draws, log=log, graph=True,
-                           packages=packages if package_contracts else None, peers=peers, description=told)
-    answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
-                     max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
-                     checks=routed.checks if routed else "",
-                     template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
-                     description=told, extra=ran.issues if ran is not None else None)
-    if ran is not None:
-        _record_units(report, ran)
+    units_ran = None
+    if units and not no_model:  # the units' calls run while the whole-change draws do; their findings join those drafts
+        from code_intel.review.latency import meanwhile
+
+        units_ran = meanwhile(functools.partial(_unit_drafts, repo_path, report, backend, model=review_model, draws=draws, log=log,
+                                                graph=True, packages=packages if package_contracts else None, peers=peers,
+                                                description=told))
+    try:
+        answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
+                         max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
+                         checks=routed.checks if routed else "",
+                         template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
+                         description=told, extra=units_ran)
+    except (Exception, SystemExit):
+        if units_ran is not None:  # the unit calls end with the review, never after it
+            with contextlib.suppress(Exception, SystemExit):
+                units_ran()
+        raise
+    if units_ran is not None:
+        _record_units(report, units_ran())
     if routed is None or _admit(report, answer, routed, started):
         checking = time.perf_counter()
         _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude")
@@ -358,9 +367,10 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
-            description: str = "", graph_tools: bool = False, extra: list[dict[str, Any]] | None = None) -> Answer:
-    """The review's answer; *backend* None: code-intel's checks alone. *extra*: the unit review's claims, added to
-    the drafts after the whole-change ones, each place once (a whole-change draft's wording first). A model that cannot answer is an error with its
+            description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None) -> Answer:
+    """The review's answer; *backend* None: code-intel's checks alone. *extra*: waits for the unit review, which runs
+    meanwhile; its claims are added to the drafts after the whole-change ones, each place once (a whole-change draft's
+    wording first). A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes). ``graph_tools``: the codex model can call code-intel's graph while it reviews
     (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats."""
@@ -400,8 +410,9 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     if extra is not None:
         from code_intel.review.llm import _near
 
-        added = [c for c in extra if not any(_near(c, d) for d in drafts.issues)]
-        report.stats["units_added"] = {"claims": len(extra), "added": len(added), "drafts": len(drafts.issues)}
+        claims = extra().issues
+        added = [c for c in claims if not any(_near(c, d) for d in drafts.issues)]
+        report.stats["units_added"] = {"claims": len(claims), "added": len(added), "drafts": len(drafts.issues)}
         drafts.issues += added
         name += " + units"
     started = time.perf_counter()
