@@ -106,6 +106,7 @@ _QUIET_CALLS = frozenset({"debug", "info", "warning", "warn", "error", "exceptio
 _EXITS = (ast.Raise, ast.Return, ast.Continue, ast.Break)
 _TRY_STAR: tuple[type, ...] = (ast.TryStar,) if hasattr(ast, "TryStar") else ()
 # calls whose result is a module-level helper, not a value read at import: typing constructs and loggers
+_TYPING_HOMES = frozenset({"typing", "typing_extensions", "collections.abc", "collections"})
 _QUIET_MAKERS = frozenset(
     {"TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "NamedTuple", "namedtuple", "TypedDict", "TypeAliasType", "getLogger", "get_logger"}
 )
@@ -572,22 +573,23 @@ def _main_guard(s: ast.If) -> bool:
 
 def _effects(path: str, base: ast.Module, head: ast.Module) -> Iterator[BodyFact]:
     """Module-level expression statements (a call, or any expression but a docstring) the base did not run."""
-    b_effects = [s for s in _flat(base.body) if _effect(s)]
-    by_callee = {_callee(s): s for s in b_effects}
-    for s in _unmatched_effects(b_effects, head):
+    b_effects, h_effects = [s for s in _flat(base.body) if _effect(s)], [s for s in _flat(head.body) if _effect(s)]
+    by_callee = {_callee(s): s for s in _left_over(b_effects, h_effects)}  # a base effect the head still runs is no "was"
+    for s in _left_over(h_effects, b_effects):
         was = by_callee.get(_callee(s))
         what = f"runs at import: `{_text(s)}`" + (f"; the base ran `{_text(was)}`" if was is not None else ", new")
         yield BodyFact(path, s.lineno, MODULE, "import_time_effect", what, RISK["import_time_effect"], was.lineno if was else None)
 
 
-def _unmatched_effects(b_effects: list[ast.stmt], head: ast.Module) -> Iterator[ast.stmt]:
-    """The head's module-level effects with no same statement left at the base (one that moved is the same)."""
-    left = Counter(_dump(s) for s in b_effects)
-    for s in (s for s in _flat(head.body) if _effect(s)):
-        if left[_dump(s)] > 0:
-            left[_dump(s)] -= 1
+def _left_over(xs: list[ast.stmt], ys: list[ast.stmt]) -> list[ast.stmt]:
+    """The statements of *xs* with no same statement left in *ys* (one that moved is the same), in order."""
+    left, out = Counter(_dump(y) for y in ys), []
+    for x in xs:
+        if left[_dump(x)] > 0:
+            left[_dump(x)] -= 1
         else:
-            yield s
+            out.append(x)
+    return out
 
 
 def _effect(s: ast.stmt) -> bool:
@@ -704,8 +706,11 @@ def _retargets(path: str, b: dict[str, dict[str, ast.stmt]], h: dict[str, dict[s
 
 
 def _same_tail(a: str, b: str) -> bool:
+    """The same source: equal, one the other's dotted tail (relative vs absolute), or one typing name moved between
+    its homes (``typing.Callable`` -> ``collections.abc.Callable``)."""
     a, b = a.lstrip("."), b.lstrip(".")
-    return a == b or a.endswith(f".{b}") or b.endswith(f".{a}")
+    (am, _, an), (bm, _, bn) = a.rpartition("."), b.rpartition(".")
+    return a == b or a.endswith(f".{b}") or b.endswith(f".{a}") or (an == bn and {am, bm} <= _TYPING_HOMES)
 
 
 def _constant_facts(path: str, base: ast.Module, head: ast.Module, head_src: str) -> Iterator[_Raw]:

@@ -1703,6 +1703,41 @@ def test_a_new_file_of_quiet_module_statements_yields_no_module_fact(case: Case)
         assert _module_facts(body_facts(PATH, base, case.head)) == [], repr(base)
 
 
+MOVES_PENDING = "typing / typing_extensions / collections.abc are one home for a name (follow-up to the first cut)"
+
+TYPING_MOVES = [  # the same name from another of its standard homes: a modernisation, not another object
+    ("from typing import Callable, Sequence\n", "from collections.abc import Callable, Sequence\n"),
+    ("from typing_extensions import Protocol\n", "from typing import Protocol\n"),
+    ("import typing\nfrom typing import Iterator\n", "import typing\nfrom collections.abc import Iterator\n"),
+]
+
+
+@pytest.mark.parametrize(("base", "head"), TYPING_MOVES, ids=["typing-to-abc", "extensions-to-typing", "one-of-two"])
+def test_a_name_moved_between_its_standard_homes_is_no_retarget(base: str, head: str) -> None:
+    facts = body_facts(PATH, src(base + _ORDERS), src(head + _ORDERS))
+    assert [f for f in facts if f.kind == "import_retargeted"] == []
+
+
+_CONNECT_A = 'signals.connect("order_paid", label)\n'
+_CONNECT_B = 'signals.connect("order_refunded", label)\n'
+
+
+def test_a_new_call_beside_an_unchanged_one_of_the_same_callee_is_new() -> None:
+    base = src(_ORDERS + "\n\n" + _CONNECT_A)
+    head = src(_ORDERS + "\n\n" + _CONNECT_A + _CONNECT_B)
+    want = line_of(head, "order_refunded")
+    (fact,) = [f for f in body_facts(PATH, base, head) if f.kind == "import_time_effect"]
+    assert fact.line == want and fact.base_line is None
+    assert "new" in fact.what and "the base ran" not in fact.what
+
+
+def test_a_changed_call_names_the_base_call_it_replaced() -> None:
+    base = src("import logging\n\nlogging.basicConfig(level=logging.INFO)\n" + _ORDERS)
+    head = src("import logging\n\nlogging.basicConfig(level=logging.DEBUG)\n" + _ORDERS)
+    (fact,) = [f for f in body_facts(PATH, base, head) if f.kind == "import_time_effect"]
+    assert fact.base_line == line_of(base, "basicConfig") and "logging.INFO" in fact.what and "logging.DEBUG" in fact.what
+
+
 @pytest.mark.parametrize("case", NOISE, ids=lambda c: c.name)
 def test_an_edit_a_reader_need_not_check_yields_no_fact(case: Case) -> None:
     assert body_facts(PATH, case.base, case.head) == []
