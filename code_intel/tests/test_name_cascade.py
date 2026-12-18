@@ -68,6 +68,7 @@ def test_changed_directory_names_are_the_directories_a_change_creates_or_empties
     assert changed_directory_names(old, {"shop/api/v1/routes.py"}, set()) == {"api", "v1"}
     assert changed_directory_names(old, set(), {"shop/tax/rates.py"}) == set()
     assert changed_directory_names(old, set(), {"shop/tax/rates.py", "shop/tax/zones.py"}) == {"tax"}
+    # Any path counts here, but the refresh passes only the source files it re-reads, so editing docs/ cascades nothing.
     assert changed_directory_names(old, set(), {"docs/index.md"}) == {"docs"}
     assert changed_directory_names(old, {"setup2.py"}, {"setup.py"}) == set()  # top-level files: their stems count
     assert changed_directory_names(old, {"docs/safe-delete/index.md", ".github/ci.yml"}, set()) == set()  # no identifier
