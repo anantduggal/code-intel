@@ -11,6 +11,7 @@ anything else keeps it. What each unit and each verify call did is kept in the r
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -121,12 +122,16 @@ def render_unit(unit: Any, *, graph: bool, description: str = "") -> str:
     )
 
 
-def render_verify(*, finding: str, code: str, body: str, diff: str, evidence: str | None) -> str:
+def render_verify(*, finding: str, code: str, body: str, diff: str, evidence: str | None, base_body: str = "") -> str:
     """The verify prompt: the prompt module's ``verify_prompt`` when installed, else this module's template.
-    *evidence*: code-intel's evidence for the finding (:func:`evidence`); None only without the graph."""
+    *evidence*: code-intel's evidence for the finding (:func:`evidence`); None only without the graph. *base_body*: the
+    unit's whole body before the change ("" for a new unit), given to a prompt module that asks for it."""
     mod = _prompt_module()
     if mod is not None and callable(getattr(mod, "verify_prompt", None)):
-        return mod.verify_prompt(finding=finding, code=code, body=body, diff=diff, evidence=evidence)
+        kw: dict[str, Any] = {"finding": finding, "code": code, "body": body, "diff": diff, "evidence": evidence}
+        if "base_body" in inspect.signature(mod.verify_prompt).parameters:  # a prompt module without it is still served
+            kw["base_body"] = base_body
+        return mod.verify_prompt(**kw)
     shown = "(not given: a review without code-intel's graph)" if evidence is None else evidence or "(none found)"
     return VERIFY_PROMPT.format_map(_Blank(finding=finding, code=code, body=body, diff=diff, evidence=shown))
 
@@ -271,7 +276,10 @@ def verify(
         cited = evidence(report, unit, issue, graph=graph)
         shown = "\n".join((code, cited or "", fields["body"], fields["diff"]))
         place = f"{issue.path}:{issue.line}" if issue.line else issue.path
-        prompt = render_verify(finding=f"{place}: {issue.what}", code=code, body=fields["body"], diff=fields["diff"], evidence=cited)
+        base_body = str(getattr(unit, "old_body", "") or "") if unit is not None else ""  # not in `shown`: a proof is head code
+        prompt = render_verify(
+            finding=f"{place}: {issue.what}", code=code, body=fields["body"], diff=fields["diff"], evidence=cited, base_body=base_body
+        )
         try:
             answer = _answer_object(complete(prompt, model))
         except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked
