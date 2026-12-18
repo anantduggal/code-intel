@@ -1,0 +1,164 @@
+"""eval/review/prompt_at.py: what each unit's prompt showed at each missed gold. Model-free, counts only."""
+
+from __future__ import annotations
+
+import json
+
+from eval.review import prompt_at as pa
+
+CART = "shop/cart.py"
+GOLD = pa.gold_of({"gold": [CART, 40, 41], "defect": "g1", "arm": "now4f", "stage": "never-drafted"})
+
+
+def unit(uid="u1", *, symbol="Cart.total", start=30, end=60, shown=(), context=(), own=(), parts=("prompt",)):
+    return pa.UnitView(
+        uid,
+        symbol,
+        CART,
+        start,
+        end,
+        list(shown),
+        [dict(c) for c in context],
+        [dict(o) for o in own],
+        None if parts is None else list(parts),
+    )
+
+
+def item(kind, line, end=None, code="x = 1", path=CART, side="head"):
+    return {"kind": kind, "path": path, "line": line, "end_line": end or line, "side": side, "code": code}
+
+
+def test_where_the_units_own_diff_and_body_showed_the_gold():
+    """The diff beats the body; a capped body that kept only lines near the gold is near-only; a unit that holds the
+    gold and shows none of it is not-shown; no unit holding it is no-unit. A base line's number is not a head line's."""
+    assert pa.shown_at(unit(shown=[(CART, 41, 41, "diff"), (CART, 30, 60, "body")]), GOLD, 10) == "diff"
+    assert pa.shown_at(unit(shown=[(CART, 30, 60, "body")]), GOLD, 10) == "body"
+    assert pa.shown_at(unit(shown=[(CART, 30, 32, "body"), (CART, 48, 50, "body")]), GOLD, 10) == "near-only"
+    assert pa.shown_at(unit(shown=[(CART, 55, 60, "body"), (CART, 40, 41, "base-body")]), GOLD, 10) == "not-shown"
+    rows = [pa.gold_row([unit(shown=[(CART, 30, 60, "body")])], None, GOLD, ("Cart.total", "function"))]
+    rows.append(pa.gold_row([unit(shown=[(CART, 40, 41, "diff")], parts=[])], None, GOLD, ("Cart.total", "function")))
+    rows.append(pa.gold_row([unit(start=1, end=10)], None, GOLD, ("Cart.total", "function")))
+    assert [r["shown"] for r in rows] == ["body", "not-sent", "no-unit"]  # a prompt that never went out showed nothing
+
+
+def test_code_intels_context_at_and_near_the_gold_is_counted_by_kind():
+    """A callee item spanning the gold is at it; a caller 6 lines off is near; a base item and a far one are neither.
+    Another unit that shows the gold as its callee is counted apart (elsewhere); one whose call never went out is not."""
+    holding = unit(context=[item("callee", 38, 44), item("caller", 47), item("caller", 41, side="base"), item("test", 200)])
+    other = unit("u2", symbol="Cart.pay", start=100, end=120, context=[item("callee", 39, 42)])
+    unsent = unit("u3", symbol="Cart.refund", start=200, end=220, context=[item("callee", 40, 41)], parts=[])
+    row = pa.gold_row([holding, other, unsent], None, GOLD, ("Cart.total", "function"))
+    assert (row["context_at"], row["context_near"], row["elsewhere"]) == ({"callee": 1}, {"caller": 1}, {"callee": 1})
+
+
+def test_numbered_facts_near_the_gold_say_whether_a_call_carried_them():
+    """E1 sits at the gold and is in u1's call; E2 is u1's, near the gold, but its call never went out (u1's other
+    part did not carry it); E3 is u2's and u2's call carried it; E6 is u2's and its call did not; E4 is no unit's; E5
+    is far. None when the run numbered no facts."""
+    facts = {
+        "E1": {"n": "E1", "kind": "fact:callers", "path": CART, "line": 41},
+        "E2": {"n": "E2", "kind": "fact:raises", "path": CART, "line": 45},
+        "E3": {"n": "E3", "kind": "fact:writes", "path": CART, "line": 33},
+        "E4": {"n": "E4", "kind": "fact:reads", "path": CART, "line": 50},
+        "E5": {"n": "E5", "kind": "fact:reads", "path": CART, "line": 300},
+        "E6": {"n": "E6", "kind": "fact:reads", "path": CART, "line": 36},
+    }
+    holding = unit(own=[facts["E1"], facts["E2"]], parts=["frame\nE1 [id] callers of total (shop/cart.py:41)"])
+    other = unit("u2", symbol="Cart.pay", start=100, end=120, own=[facts["E3"], facts["E6"]], parts=["E3 [id] writes (shop/cart.py:33)"])
+    assert pa.facts_at(facts, [holding, other], GOLD, 10) == (
+        {"sent": 1, "not-sent": 1, "sent-elsewhere": 1, "other-unit": 1, "no-unit": 1},
+        {"fact:callers": 1, "fact:writes": 1},
+    )
+    assert pa.facts_at(None, [holding], GOLD, 10) is None
+
+
+def test_a_split_prompt_says_which_part_carried_what_sat_near_the_gold():
+    """u1's prompt went out in 3 parts: part 2 carries the callee item at the gold, part 3 the numbered fact."""
+    callee = item("callee", 39, 42, code="\n    def rate(self):\n        return self.base * 2")
+    holding = unit(
+        context=[callee],
+        own=[{"n": "E1", "kind": "fact:callers", "path": CART, "line": 41}],
+        parts=["frame part 1", "frame part 2\n    def rate(self):", "frame part 3\nE1 [id] callers (shop/cart.py:41)"],
+    )
+    assert pa.parts_at([holding], GOLD, 10) == (3, [2, 3])
+    row = pa.gold_row([holding], None, GOLD, ("Cart.total", "function"))
+    assert pa.counts([row])["now4f"]["golds_near_in_a_later_part"] == 1
+
+
+def test_a_gold_no_unit_holds_takes_its_parts_from_the_calls_that_carried_something_near_it():
+    """The gold sits in a caller of u2 (no unit holds it): u2's prompt went out in 2 parts and part 2 carried that
+    caller; u3 went out whole and carried nothing near the gold."""
+    caller = item("caller", 38, 43, code="    subtotal = total(items) + fee")
+    carrier = unit(
+        "u2", symbol="Cart.pay", start=100, end=120, context=[caller], parts=["frame 1", "frame 2\n    subtotal = total(items) + fee"]
+    )
+    bystander = unit("u3", symbol="Cart.refund", start=200, end=220, parts=["frame"])
+    row = pa.gold_row([carrier, bystander], None, GOLD, ("Cart.checkout", "function"))
+    assert (row["shown"], row["elsewhere"], row["parts"], row["near_parts"]) == ("no-unit", {"caller": 1}, 2, [2])
+
+
+def test_the_owner_of_a_line_is_cut_as_the_units_are():
+    """The outermost def owns its nested defs; a class owns only its body outside its members; decorators belong to
+    their def; anything else is the module's."""
+    src = "import os\n\n\nclass Cart:\n    TAX = 2\n\n    @property\n    def total(self):\n        def inner():\n            return 1\n        return inner()\n"
+    assert [pa.owner_at(src, n) for n in (1, 5, 7, 10)] == [
+        ("<module>", "module"),
+        ("Cart", "class"),
+        ("Cart.total", "function"),
+        ("Cart.total", "function"),
+    ]
+    assert pa.owner_at("def broken(:\n", 1) is None
+
+
+def test_whether_the_golds_function_was_named():
+    owner = ("Cart.total", "function")
+    assert pa.named([unit()], owner, CART) == "own-unit"
+    assert pa.named([unit(parts=[])], owner, CART) == "own-unit-not-sent"  # its prompt alone passed the line: no call
+    caller = unit("u2", symbol="Cart.pay", start=100, end=120, parts=["    return self.total() + fee"])
+    assert pa.named([caller], owner, CART) == "named-elsewhere"
+    assert pa.named([unit("u2", symbol="Cart.pay", parts=["totally"])], owner, CART) == "not-named"  # a whole word only
+    assert (pa.named([], ("<module>", "module"), CART), pa.named([], None, CART)) == ("module-level", "unknown")
+
+
+def test_the_counts_are_per_arm_split_by_stage_and_an_invalid_draw_is_apart():
+    bad = pa.gold_of({"gold": [CART, 40, 41], "id": "g2", "arm": "now4f", "valid": False, "stage": "never-drafted"})
+    rows = [pa.gold_row([unit(shown=[(CART, 40, 41, "diff")])], None, g, ("Cart.total", "function")) for g in (GOLD, bad)]
+    rows.append({"id": "g3", "arm": "now4f", "error": "RuntimeError"})
+    got = pa.counts(rows)
+    assert sorted(got) == ["now4f", "now4f (INVALID)"]
+    arm = got["now4f"]
+    assert (arm["golds"], arm["errors"], arm["shown"], arm["named"]) == (2, {"RuntimeError": 1}, {"diff": 1}, {"own-unit": 1})
+    assert arm["by_stage"] == {"never-drafted": {"golds": 1, "shown": {"diff": 1}}} and arm["golds_with_numbered_facts"] == 0
+
+
+HELPERS = "def rate(base):\n    factor = 2\n    return base * factor\n"
+CART_BASE = "from shop.helpers import rate\n\n\ndef total(items):\n    return sum(items)\n"
+CART_HEAD = "from shop.helpers import rate\n\n\ndef total(items):\n    if not items:\n        return None\n    return rate(sum(items))\n"
+
+
+def test_a_real_review_is_read_model_free_and_writes_no_text(git_repo, tmp_path, capsys):
+    """The change makes total() return None for an empty cart and call rate(). A gold at that line had its own unit and
+    was in its diff; a gold in the unchanged rate() had no unit, and total()'s prompt names it. Nothing is sent to a
+    model, and the rows and the printed counts hold no code, path or name."""
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/helpers.py", HELPERS)
+    repo.write("shop/cart.py", CART_BASE)
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD)
+    repo.commit("an empty cart has no total")
+    runs = [
+        {"repo": str(repo.path), "range": "HEAD~1..HEAD", "gold": ["shop/cart.py", 6, 6], "defect": "d1", "arm": "t"},
+        {"repo": str(repo.path), "range": "HEAD~1..HEAD", "gold": ["shop/helpers.py", 3, 3], "defect": "d2", "arm": "t"},
+    ]
+    (tmp_path / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in runs))
+    out = tmp_path / "rows.jsonl"
+    argv = ["--runs", str(tmp_path / "runs.jsonl"), "--extra", "--units --units-only --no-cache", "--out", str(out)]
+    assert pa.main(argv) == 0
+    printed = capsys.readouterr().out
+    rows = {r["id"]: r for r in map(json.loads, out.read_text().splitlines())}
+    assert all("error" not in r for r in rows.values()), rows
+    assert (rows["d1"]["shown"], rows["d1"]["named"], rows["d1"]["parts"]) == ("diff", "own-unit", 1)
+    assert (rows["d2"]["shown"], rows["d2"]["named"]) == ("no-unit", "named-elsewhere")
+    for text in (printed, out.read_text()):
+        assert "shop/" not in text and "total" not in text and "rate(" not in text and "return" not in text
