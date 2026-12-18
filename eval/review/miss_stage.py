@@ -38,8 +38,11 @@ Inputs, one change at a time (or ``--batch``, one change per line)::
   list, ranked in order; an explicit ``rank`` wins).
 - ``--draft``: each draft's own JSON (the review's answer is its drafts merged); their claims count as raised.
 - ``--manifest``: what code-intel showed, from ``python -m eval.review.reach_shown manifest`` (diff hunks, facts,
-  reach blocks); ``--diff``: the diff the model read (both sides of every hunk count as shown). Without either, and
-  with nothing shown in the report, ``shown`` is unknown and the CONTEXT stage is skipped (never guessed).
+  reach blocks), or what a reviewer with tools put in front of itself, from ``python -m eval.review.shown_events``:
+  ``shown`` (``[{path, side, start, end, by}]``, ``by`` naming what showed it) and ``partial`` (a saved reply was cut,
+  so a bug shown nowhere in the record may still have been shown: NOT-RAISED, never CONTEXT); ``--diff``: the diff
+  the model read (both sides of every hunk count as shown). Without either, and with nothing shown in the report,
+  ``shown`` is unknown and the CONTEXT stage is skipped (never guessed).
 - ``--votes``: JSON lines, one judge vote each: the gold's ``id`` (``gold``), the comment's ``rank`` (or its ``path``
   and ``line``), and the vote (``same``: true/false, or ``vote``/``verdict``: same/yes vs not-same/no).
 
@@ -179,7 +182,7 @@ def _records(report: Any, label: str) -> list[dict[str, Any]]:
 
 def shown_spans(report: Any, manifest: dict[str, Any] | None = None, diff: str | None = None) -> list[tuple[Span, str]]:
     """Each run of lines the model was shown, with what showed it: the diff's hunks (both sides), code-intel's facts,
-    its flags and their evidence, the units of a unit review, and a reach_shown manifest's reach blocks."""
+    its flags and their evidence, the units of a unit review, and a manifest's reach blocks and ``shown`` spans."""
     out: list[tuple[Span, str]] = []
     if diff is not None:
         out += [(s, "diff") for s in diff_spans(diff)]
@@ -187,6 +190,10 @@ def shown_spans(report: Any, manifest: dict[str, Any] | None = None, diff: str |
         out += [((d["path"], "head", d["start"], d["end"]), "diff") for d in manifest.get("diff") or []]
         out += [((f["path"], "head", f["line"], f["line"]), "fact") for f in manifest.get("facts") or [] if f.get("line")]
         out += [((b["path"], "head", b["start"], b["shown_to"]), "reach") for b in manifest.get("blocks") or [] if b.get("shown")]
+        out += [
+            ((s["path"], _side(s.get("side")), int(s["start"]), int(s.get("end") or s["start"])), str(s.get("by") or "manifest"))
+            for s in manifest.get("shown") or []
+        ]
     if isinstance(report, dict):
         out += [((f["path"], "head", f["line"], f["line"]), "fact") for f in report.get("facts") or [] if f.get("path") and f.get("line")]
         for f in report.get("findings") or [] if "issues" in report else []:  # code-intel's flags; a plain arm's findings are its comments
@@ -266,9 +273,12 @@ def stage_of(
     *,
     window: int = WINDOW,
     top: int = TOP,
+    partial: bool = False,
 ) -> dict[str, Any]:
     """One gold item's row: its stage, the reason when RAISED-LOST, and every stage's facts. *spans* None: what the
-    model was shown is unknown, so the CONTEXT stage is skipped."""
+    model was shown is unknown, so the CONTEXT stage is skipped. *partial*: the record of what was shown was cut, so
+    a bug it does not show was not proved unshown: NOT-RAISED with ``shown_partial``, not CONTEXT (a bug it shows
+    stays shown)."""
     gold = gold_of(item)
     if gold is None:
         return {"id": str(item.get("id", "")), "kind": item.get("kind"), "stage": "GOLD", "reason": "cannot be placed (no file or line)"}
@@ -291,7 +301,7 @@ def stage_of(
     if any(c["same"] for c in top_in):
         return row | {"stage": "CAUGHT"}
     if shown is not None and not shown and not raised and not in_window:
-        return row | {"stage": "CONTEXT"}
+        return row | ({"stage": "NOT-RAISED", "shown_partial": True} if partial else {"stage": "CONTEXT"})
     if not raised and not in_window and not judged_same:
         return row | {"stage": "NOT-RAISED" if shown is None else "SHOWN-IGNORED"}
     if top_in:
@@ -367,8 +377,9 @@ def stages(
     claims = draft_claims(report, drafts)
     spans = shown_spans(report, manifest, diff)
     known = bool(spans) or manifest is not None or diff is not None
+    partial = bool((manifest or {}).get("partial"))
     votes = list(votes)
-    return [stage_of(g, finals, claims, spans if known else None, votes, window=window, top=top) | size for g in golds]
+    return [stage_of(g, finals, claims, spans if known else None, votes, window=window, top=top, partial=partial) | size for g in golds]
 
 
 # --- command line -----------------------------------------------------------------------------------------------------
