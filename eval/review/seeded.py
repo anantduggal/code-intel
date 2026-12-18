@@ -394,7 +394,8 @@ def render(summary: dict[str, Any], label: str = "") -> str:
     rows = [f"## {label}".rstrip(), "", "| kind | n | detected | recall | false positives |", "|---|---:|---:|---:|---:|"]
     for k, v in s["by_kind"].items():
         rows.append(f"| {k} | {v['n']} | {v['detected']} | {v['recall']:.2f} | {v['false_positives']} |")
-    rows.append(f"| **all seeded** | {s['n']} | {s['detected']} | **{s['recall']:.2f}** | precision **{s['precision']}** |")
+    recall = "-" if s["recall"] is None else f"{s['recall']:.2f}"  # a clean-only run (--per-kind 0) seeds nothing
+    rows.append(f"| **all seeded** | {s['n']} | {s['detected']} | **{recall}** | precision **{s['precision']}** |")
     rows += ["", (f"Clean merged commits: {c['commits']}; errors {c['errors']} ({c['commits_with_error']} commits), "
                   f"warnings {c['warnings']}; commits with any warning/error: {c['commits_with_warning_or_error']}."),
              f"Seconds per case: {summary['seconds_per_case']}."]
@@ -424,13 +425,13 @@ def main(argv: list[str] | None = None) -> int:
         results += run_clean(repo, args.commit, args.clean)
     summary = summarize(results)
     label = f"{repo.name}@{resolve_ref(repo, args.commit)[:10]} (seed {args.seed}, {args.per_kind}/kind)"
-    print(render(summary, label))
-    if args.out:
+    if args.out:  # written before the table, so a long run's cases are kept whatever the table does
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({"label": label, "repo": repo.name, "commit": resolve_ref(repo, args.commit),
                                         "seed": args.seed, "per_kind": args.per_kind, "summary": summary,
                                         "cases": [asdict(r) for r in results],
                                         "elapsed_s": round(time.perf_counter() - t0, 1)}, indent=1) + "\n")
+    print(render(summary, label))
     return 0
 
 
