@@ -59,7 +59,10 @@ def test_the_review_cuts_its_findings_at_max_findings_and_says_so(git_repo):
     assert [f["path"] for f in cut["findings"]] == [whole["findings"][0]["path"]]
 
 
-@pytest.mark.xfail(strict=True, reason="a finding the review's JSON cut is counted as no finding at all")
+@pytest.mark.xfail(
+    strict=True,
+    reason="the review's JSON does not say it cut yet (test_review_findings_cut_edges); rank reads that record once it does",
+)
 def test_a_gold_at_a_finding_the_review_cut_is_not_counted_none(git_repo, tmp_path, capsys):
     whole = _review(git_repo, name="whole")
     second = whole["findings"][1]  # the one --max-findings 1 cuts
@@ -71,7 +74,6 @@ def test_a_gold_at_a_finding_the_review_cut_is_not_counted_none(git_repo, tmp_pa
     assert counts["none"] == 0  # ranked out by the cut, not missed: never the same bucket as no finding
 
 
-@pytest.mark.xfail(strict=True, reason="a null start hides the gold row's line")
 def test_a_gold_row_with_null_start_and_end_is_placed_by_its_line():
     review = {"findings": [finding(n, line=100 * n) for n in range(1, 8)]}
     assert ci_alone.first_rank(review, {"path": "shop/cart.py", "start": None, "end": None, "line": 600}) == 6
