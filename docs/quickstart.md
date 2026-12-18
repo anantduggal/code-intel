@@ -36,8 +36,11 @@ with call maps, tests, dead code and owners. See [Generated docs](generated-docs
 Register the MCP server with Claude Code (or any MCP client) over stdio:
 
 ```bash
-claude mcp add code-intel -- python -m code_intel.mcp.server --db "$PWD/click/.code-intel/graph.db"
+claude mcp add codeintel -- python -m code_intel.mcp.server --db "$PWD/click/.code-intel/graph.db"
 ```
+
+Name it `codeintel`, as `code-intel setup` does: the review skill's agents call its tools as `mcp__codeintel__<tool>`,
+and under another name they get none of them.
 
 Or serve it over HTTP on localhost:
 
