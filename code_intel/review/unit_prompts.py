@@ -40,7 +40,7 @@ UNIT_QUESTIONS: tuple[tuple[str, str], ...] = (
         "concurrency",
         "Concurrency: if this runs more than once at the same time (threads, async tasks, requests, retries), can two "
         "runs interleave badly: a check and then an act on shared state, an await between a read and its write, a "
-        "lock not held, work done twice or lost?",
+        "missing await, a blocking call inside async code, a lock not held, work done twice or lost?",
     ),
     (
         "left_behind",
@@ -90,9 +90,12 @@ The unit's whole new body (head line numbers):
 Answer each question for this unit, from the code shown:
 {questions}
 
-Report a bug only when the code shown shows how it happens: the changed line, and for a caller, state or concurrency \
-bug the line where it breaks. A doubt the code shown cannot settle is not a bug. A question that does not apply gets \
-"does not apply". Style, naming, comments, type hints and missing tests are not bugs. One defect per issue.
+Most units have no bug: "no bug" with no issues is the expected answer unless the code shown shows a failure. Report \
+a bug only when the code shown shows how it happens: the trigger (an input, a caller or a state), the wrong result, \
+and the head line where it happens; for a caller, state or concurrency bug also the line where it breaks. A doubt the \
+code shown cannot settle is not a bug. A question that does not apply gets "does not apply". Style, naming, comments, \
+type hints, logging, missing tests, and "consider adding validation" without a concrete failing input are not bugs. \
+One defect per issue.
 
 Answer with one JSON object and nothing else, "answers" first:
 {schema}
@@ -101,10 +104,10 @@ assumption about code not shown; 5-6 = plausible but unverified; below 5 = a sus
 when "issues" is not empty. Copy each evidence line from the code shown, with its path and line."""
 
 _ISSUE = (
-    '{{"path": "<file>", "line": <head line>, "symbol": "<function or class>", "what": "<ONE sentence: what goes '
-    'wrong, and for which input, caller or interleaving>", "confidence": <0-10>, "evidence": [{{"kind": '
+    '{{"path": "<file>", "line": <head line>, "symbol": "<function or class>", "what": "<ONE sentence: the trigger '
+    '(input, caller or interleaving), then the wrong result>", "confidence": <0-10>, "evidence": [{{"kind": '
     '"caller|callee|test|diff", "path": "<file>", "line": <line>, "text": "<the line, copied>"}}], "fix": "<one '
-    'sentence>"}}'
+    'sentence if you know it, else empty>"}}'
 )
 
 VERIFY_PROMPT = """You check one finding a reviewer reported about a pull request, against the code at the pull \
@@ -131,8 +134,15 @@ finding names before you answer.
 - "no": the code shown lets the failure happen. Quote the line where it happens.
 - "unsure": the code shown settles neither, and "proof" is empty.
 
+Then: does the same failure happen before this change? Read the change's removed lines (their base line numbers are \
+marked "b") and answer "at_base":
+- "yes": the old code fails the same way, so this change did not introduce it;
+- "no": the old code did not fail this way;
+- "unsure": the change shown cannot tell.
+
 Answer with one JSON object and nothing else:
-{{"wrong_at_this_commit": "yes" | "no" | "unsure", "proof": "<one line copied from the code shown, or empty>"}}"""
+{{"wrong_at_this_commit": "yes" | "no" | "unsure", "proof": "<one line copied from the code shown, or empty>", \
+"at_base": "yes" | "no" | "unsure"}}"""
 
 
 def _schema() -> str:
