@@ -15,6 +15,16 @@ those names (definitions added or removed in the changed files, plus module
 names of added or removed files) and the unchanged files that mention any of
 them. Mentioning is a textual superset (comments and strings count), which is
 safe: an extra cascade file costs time, a missing one costs correctness.
+
+Only a module-scope definition can bind such a name: an import binds a module,
+a function, a class or a constant, and a name-only call reaches only a
+module-level function or class (pipeline/call_tracer.py, tier 4). A method is
+reached through its class: a subclass (an INHERITS edge into the changed file),
+an importer of the class (an IMPORTS edge), or a typed receiver (the type-source
+cascade). Those files are in the edge-keyed cascade already, so methods, nested
+definitions and class attributes change no name here. Counting them re-did every
+file that mentions a common method name (``get``, ``update``) on each edit that
+adds or removes one.
 """
 
 from __future__ import annotations
@@ -28,21 +38,22 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.parser import extract_file_symbols
 
-_DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD, NodeKind.CONSTANT})
+_DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT})  # what an import or a bare call binds
 
 
 def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
 
-def _short(name: str) -> str:
-    return name.rsplit(".", 1)[-1]
+def _module_scope(node: Node) -> bool:
+    """A definition at module scope: not a method, not a class attribute (``Cart.TAX``), not nested in a def."""
+    return "." not in node.name and not (node.metadata or {}).get("nested_in")
 
 
 def _definition_names(nodes: Iterable[Node]) -> set[str]:
-    """The short, non-dunder names of the definitions among ``nodes``: what an import or a name-only call binds to."""
-    names = {_short(n.name) for n in nodes if n.kind in _DEF_KINDS}
-    return {name for name in names if not _is_dunder(name)}
+    """The non-dunder names of the module-scope definitions among ``nodes``: what an import or a name-only call
+    binds to."""
+    return {n.name for n in nodes if n.kind in _DEF_KINDS and _module_scope(n) and not _is_dunder(n.name)}
 
 
 def parsed_definition_names(repo_path: Path, file_path: str) -> set[str]:
