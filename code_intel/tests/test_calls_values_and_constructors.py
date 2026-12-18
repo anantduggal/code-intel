@@ -18,6 +18,7 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_python_graph
+from pipeline.invariants import check_invariants
 
 JOBS = """class Base:
     def __init__(self, n):
@@ -277,3 +278,12 @@ def test_a_constructed_class_reaches_the_init_it_runs(tmp_path: Path) -> None:
     assert set(_edges(graph, EdgeType.CALLS, f"{JOBS_ID}:Own:Class")) == {f"{JOBS_ID}:Own.__init__:Method"}  # its own
     assert _edges(graph, EdgeType.CALLS, f"{JOBS_ID}:Plain:Class") == {}  # no __init__ in the repository
     assert _edges(graph, EdgeType.CALLS, f"{JOBS_ID}:Base:Class") == {}  # never constructed here
+
+
+def test_a_graph_with_constructor_edges_passes_code_intel_check(tmp_path: Path) -> None:
+    """The dogfood job failed on main: constructor_init was not a known CALLS tier, so calls_have_known_tier flagged
+    every class-to-__init__ edge and `code-intel check` failed on code-intel's own graph."""
+    graph = _graph(tmp_path)
+    tiers = {(e.metadata or {}).get("resolution_tier") for e in graph.get_edges(edge_type=EdgeType.CALLS)}
+    assert "constructor_init" in tiers
+    assert check_invariants(graph) == []
