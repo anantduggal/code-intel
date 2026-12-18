@@ -1,7 +1,7 @@
 """Context a reviewer fetches beyond the diff and its call graph: why the changed lines exist, which files usually
 change with them, and which tests reach them.
 
-Three sections of the reach context (:func:`code_intel.review.reach.reach_context`), each asked for by name
+Four sections of the reach context (:func:`code_intel.review.reach.reach_context`), each asked for by name
 (``code-intel review --reach-sections history,cochange,tests``):
 
 - ``history``: for each changed hunk of code (a file the review's graph indexes; docs and changelogs are not code), the
@@ -12,6 +12,9 @@ Three sections of the reach context (:func:`code_intel.review.reach.reach_contex
   that touches more than ``BULK_FILES`` files (a rename or formatting sweep) says nothing about coupling and is left
   out; tests are left to the ``tests`` section.
 - ``tests``: the tests that reach each changed function or method, by name (the graph's test selection).
+- ``contracts``: the contract of each installed package function the change's added lines call (signature, docstring
+  head, raise lines), read from the repository's own site-packages (:mod:`code_intel.review.package_contracts`); it
+  has nothing to say unless the review was given the repository's packages (``--package-contracts``).
 
 Only the base's own history is read (``git log <base>``, its newest ``LOG_COMMITS`` non-merge commits), so nothing
 after the base can leak in, and a folder snapshot (no git) gets neither history section. Each section is capped, so
@@ -31,11 +34,12 @@ from pathlib import Path
 from code_intel.constants import NodeKind
 from code_intel.review.checks import Context, is_test_path, qual_of
 from code_intel.review.describe import Reason, why_of_lines
+from code_intel.review.package_contracts import Packages, change_text
 from code_intel.review.reach import changed_symbols
 from code_intel.review.snapshot import WORKTREE, git
 
-SECTIONS = ("history", "cochange", "tests")
-LABELS = {"history": "history", "cochange": "co-change", "tests": "tests"}
+SECTIONS = ("history", "cochange", "tests", "contracts")
+LABELS = {"history": "history", "cochange": "co-change", "tests": "tests", "contracts": "package contracts"}
 MAX_HUNKS = 8  # blamed hunks per review, in diff order; each is one git blame (more past formatting commits)
 COMMITS_PER_HUNK = 3
 HISTORY_SECONDS = 10.0  # no new hunk is blamed after this
@@ -70,12 +74,13 @@ def parse(spec: str) -> tuple[str, ...]:
     return tuple(s for s in SECTIONS if s in asked)
 
 
-def build(ctx: Context, names: tuple[str, ...]) -> list[Section]:
-    """Each asked section, in the order asked, timed; one with nothing to say has empty text."""
+def build(ctx: Context, names: tuple[str, ...], packages: Packages | None = None) -> list[Section]:
+    """Each asked section, in the order asked, timed; one with nothing to say has empty text. *packages*: the
+    repository's installed packages, for the ``contracts`` section (None: it has nothing to say)."""
     out = []
     for name in names:
         t0 = time.monotonic()
-        section = _BUILDERS[name](ctx)
+        section = contracts(ctx, packages) if name == "contracts" else _BUILDERS[name](ctx)
         section.secs = round(time.monotonic() - t0, 3)
         out.append(section)
     return out
@@ -277,6 +282,17 @@ def tests(ctx: Context) -> Section:
         rows.append("- no test reaches " + ", ".join(untested))
     if rows:
         section.text = "#### Tests that reach the changed functions\n" + "\n".join(rows) + "\n"
+    return section
+
+
+def contracts(ctx: Context, packages: Packages | None) -> Section:
+    """The contracts of the installed package functions the change's added lines call
+    (:mod:`code_intel.review.package_contracts`): signature, docstring head, raise lines. It names no file of the
+    repository: the functions are not in it."""
+    section = Section("contracts")
+    text = change_text(ctx, packages) if packages is not None else ""
+    if text:
+        section.text = "#### The contracts of the installed package functions this change calls\n" + text + "\n"
     return section
 
 

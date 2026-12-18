@@ -149,6 +149,13 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--dump-units", "dump_units", is_flag=True, default=False,
               help="With --units: print the units as JSON (their shown spans, tokens, cut) and the skipped changes, and "
                    "call no model")
+@click.option("--package-contracts", "package_contracts", is_flag=True, default=False,
+              help="Show the contract (signature, docstring head, raise lines) of each installed package function the "
+                   "change's added lines call, read from the repository's own site-packages: in each unit (--units), and "
+                   "as the reach section 'contracts'")
+@click.option("--site-packages", "site_packages", multiple=True, type=click.Path(file_okay=False, path_type=Path),
+              help="A site-packages directory for --package-contracts (repeatable); default: CODE_INTEL_SITE_PACKAGES, "
+                   "else the repository's .venv, venv or env")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False,
@@ -161,7 +168,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False,
-                   units: bool = False, no_graph_context: bool = False, dump_units: bool = False) -> None:
+                   units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
+                   package_contracts: bool = False, site_packages: tuple[Path, ...] = ()) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -187,8 +195,9 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                      note=lambda m: click.echo(f"Note: {m}", err=True))
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     report.findings = [f for f in report.findings if f.rule not in rules_off]
+    packages = _packages(report, repo_path, site_packages, log) if package_contracts or "contracts" in reach_sections else None
     if dump_units:
-        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path), indent=1))
+        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path, packages=packages), indent=1))
         return
     if verify_path:
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
@@ -200,7 +209,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
-    reach = _reach(report, reach_tokens, sections=reach_sections, order=reach_order) if with_reach or (not no_model and not units) else None
+    reach = (_reach(report, reach_tokens, sections=reach_sections, order=reach_order, packages=packages)
+             if with_reach or (not no_model and not units) else None)
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
@@ -209,7 +219,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
     if units and not no_model:
         answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
-                              graph=not no_graph_context,
+                              graph=not no_graph_context, packages=packages if package_contracts else None,
                               description=Path(description).read_text() if description and description != "-" else "")
         report.stats["total_s"] = round(time.perf_counter() - started, 1)
         report = filter_report(report, min_severity, max_findings)
@@ -359,24 +369,37 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     return result
 
 
-def _units_dump(report: Report, *, graph: bool, repo: Path) -> dict[str, Any]:
-    """``--dump-units``: every unit (its place, kind, tokens, the spans it shows and what its budget cut) and the
-    changes no unit holds."""
+def _packages(report: Report, repo: Path, given: tuple[Path, ...], log: Callable[[str], None]) -> Any:
+    """The repository's installed packages for ``--package-contracts`` (:func:`code_intel.review.package_contracts.
+    for_review`); None when no site-packages directory is found, and then the contracts are left out. Either way
+    ``stats["package_contracts"]`` says how many directories were read, or why none was."""
+    from code_intel.review.package_contracts import for_review, why_none
+
+    packages = for_review(report, repo, given)
+    report.stats["package_contracts"] = {"site_packages": len(packages.dirs)} if packages else {"site_packages": 0, "why": why_none(given)}
+    log(f"package contracts: {len(packages.dirs)} site-packages dir(s)" if packages else f"package contracts: {why_none(given)}")
+    return packages
+
+
+def _units_dump(report: Report, *, graph: bool, repo: Path, packages: Any = None) -> dict[str, Any]:
+    """``--dump-units``: every unit (its place, kind, tokens, the spans it shows, what its budget cut, and its package
+    contracts when asked for) and the changes no unit holds."""
     from code_intel.review.unit_pass import build_units
 
-    made, skipped = build_units(report, graph=graph, repo=repo)
+    made, skipped = build_units(report, graph=graph, repo=repo, packages=packages)
     rows = []
     for u in made:
         spans = u.spans() if hasattr(u, "spans") else []
         rows.append({"id": u.id, "kind": getattr(u, "kind", ""), "path": getattr(u, "path", ""), "qual": getattr(u, "qual", ""),
                      "span": list(getattr(u, "span", ()) or ()), "tokens": getattr(u, "tokens", 0),
-                     "spans": [list(s) for s in spans], "cut": list(getattr(u, "cut", []) or [])})
+                     "spans": [list(s) for s in spans], "cut": list(getattr(u, "cut", []) or []),
+                     "contracts": getattr(u, "contracts", None)})
     return {"base": report.base_sha, "head": report.head_sha, "graph": graph, "units": rows,
             "skipped": [s if isinstance(s, dict) else getattr(s, "__dict__", str(s)) for s in skipped]}
 
 
 def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws: int, checker: str, graph: bool,
-                 description: str, log: Callable[[str], None]) -> Answer:
+                 description: str, log: Callable[[str], None], packages: Any = None) -> Answer:
     """``--units``: one model call per unit (:mod:`code_intel.review.unit_pass`), the claims grounded as any model's
     (without the graph: on the diff alone, as the plain control), then one verify call per finding by the other
     family. A model that cannot answer is an error, as in a whole-change review."""
@@ -394,7 +417,8 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
                 name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=False)
             else:
                 name, complete = pick(backend)
-            ran = unit_pass.run(report, complete, model, repo=repo, graph=graph, draws=draws, description=description, log=log)
+            ran = unit_pass.run(report, complete, model, repo=repo, graph=graph, draws=draws, description=description, log=log,
+                                packages=packages)
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
@@ -485,7 +509,7 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
         sys.exit(1)
 
 
-def _reach(report: Report, tokens: int, *, sections: tuple[str, ...] = (), order: str = "nearest") -> str:
+def _reach(report: Report, tokens: int, *, sections: tuple[str, ...] = (), order: str = "nearest", packages: Any = None) -> str:
     """The reach context, in *order*; with *sections*, theirs go first, and the files they name are recorded for the
     verifier."""
     from code_intel.review.reach import reach_context
@@ -502,7 +526,7 @@ def _reach(report: Report, tokens: int, *, sections: tuple[str, ...] = (), order
         return reach_context(report.context, tokens, rank=rank)
     from code_intel.review import context_sections
 
-    built = context_sections.build(report.context, sections)
+    built = context_sections.build(report.context, sections, packages)
     text = reach_context(report.context, tokens, sections=built, rank=rank)
     context_sections.record(report.stats, built)
     return text

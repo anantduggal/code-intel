@@ -164,7 +164,7 @@ def test_sections_go_first_in_one_budget_and_a_larger_budget_shows_no_less_code(
         text = reach_context(ctx, tokens, sections=sections)
         assert seen <= _code(text)  # a larger budget never shows less code
         seen = _code(text)
-        squeezed |= all(s.shown for s in sections) and 0 < len(seen) < len(_code(plain))
+        squeezed |= all(s.shown for s in sections if s.text) and 0 < len(seen) < len(_code(plain))
     assert squeezed  # some budget holds every section and cuts code, never the reverse
 
 
