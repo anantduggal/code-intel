@@ -85,7 +85,7 @@ def test_a_never_drafted_gold_says_whether_its_units_answered():
     assert (row["stage"], row["hidden"], row["units_at"]) == (
         "never-drafted",
         [],
-        {"covering": 1, "verdicts": {"no bug": 1}, "silent_in_file": 0},
+        {"covering": 1, "verdicts": {"no bug": 1}, "silent_in_file": 0, "answer_draws": 0, "answered": {}, "unanswered": []},
     )
 
     failed = json.loads(json.dumps(answered))
@@ -102,6 +102,34 @@ def test_a_never_drafted_gold_says_whether_its_units_answered():
     arm = sl.counts(rows, sl.STAGES)["now4f"]
     assert arm["never_drafted_units"] == {"units-answered": 2, "unit-silent": 1, "no-unit": 1}
     assert arm["never_drafted_hidden"] == {"none": 2, "unit-unanswered": 1, "unit-unanswered-in-file": 1}
+
+
+def test_a_never_drafted_gold_says_which_unit_questions_its_units_answered():
+    """The holding unit answered "callers" in both draws and left "errors" empty; another unit answered "state". The
+    questions asked are every key any unit answered, so the gold's unanswered ones are errors and state. Keys and
+    counts only: no answer's text reaches a row or the counts."""
+    r = review()
+    r["stats"]["units"] = [
+        {
+            "id": "u1",
+            "path": CART,
+            "span": [35, 50],
+            "verdict": "no bug",
+            "issues": [],
+            "answers": [{"callers": "unchanged", "errors": " "}, {"callers": "same"}],
+        },
+        {"id": "u2", "path": CART, "span": [90, 99], "verdict": "no bug", "issues": [], "answers": [{"state": "fine"}]},
+    ]
+    row = sl.ledger_row(r, GOLD, near_lines=10, top=5, gates={})
+    at = row["units_at"]
+    assert (at["answer_draws"], at["answered"], at["unanswered"]) == (2, {"callers": 2}, ["errors", "state"])
+    arm = sl.counts([row, sl.ledger_row(review(), GOLD, near_lines=10, top=5, gates={})], sl.STAGES)["now4f"]
+    assert arm["never_drafted_answers"] == {
+        "golds_with_answer_draws": 1,
+        "answered": {"callers": 1},
+        "unanswered": {"errors": 1, "state": 1},
+    }
+    assert "unchanged" not in json.dumps(row) and "same" not in json.dumps(arm)
 
 
 def test_an_extra_gate_of_a_later_pin_is_read_after_grounding():
