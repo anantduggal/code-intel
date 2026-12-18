@@ -102,13 +102,14 @@ def format_coupling(
 
 
 def _file_in_graph(adapter: KuzuAdapter, file_path: str) -> bool:
-    """Whether any node of the graph lies in ``file_path``."""
+    """Whether the graph has a node whose file_path is exactly ``file_path`` (a non-zero count)."""
     rows = adapter.query("MATCH (n:CodeNode) WHERE n.file_path = $fp RETURN count(n)", {"fp": file_path})
     return (int(rows[0][0]) if rows else 0) != 0
 
 
 def _without_pairs(parts: list[str], message: str, include_hints: bool) -> str:
-    """The reply when there is no table: ``parts``, then ``message``, then the no-coupling hints if asked for."""
+    """The reply when there is no table: appends ``message`` (and the no-coupling hints, if asked for) to ``parts`` and
+    joins them."""
     parts.append(message)
     if include_hints:
         parts.append(coupling_hints(0, None))
@@ -116,6 +117,7 @@ def _without_pairs(parts: list[str], message: str, include_hints: bool) -> str:
 
 
 def _table_row(pair: dict[str, Any]) -> list[str]:
-    """One coupled file as a row: its path, score, co-change count and up to three recent commits."""
+    """One coupled file as a row: its path, score, co-change count, and the first three of its sample commits as stored
+    ("-" when it has none)."""
     commits = ", ".join(pair["sample_commits"][:3]) if pair["sample_commits"] else "-"
     return [pair["other_file"], f"{pair['score']:.3f}", str(pair["co_change_count"]), commits]
