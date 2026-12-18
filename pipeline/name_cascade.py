@@ -345,11 +345,15 @@ class GraphBindings:
     - ``bound``: the changed names each file binds itself, by a top-level def or class (tier 1) or a module-scope import
       (tier 2, or never matched by name). A bare call of one never reaches the name-only tier, so a definition of that
       name added or removed elsewhere cannot change it.
+    - ``aliases``: the names a from-import gives a changed name, aliases of aliases included
+      (``from .impl import helper as assist``). An import of ``assist`` resolves through ``helper``, so it counts as a
+      changed name itself.
     """
 
     importers: frozenset[str] = frozenset()
     recorded: frozenset[str] = frozenset()
     bound: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    aliases: frozenset[str] = frozenset()
 
     @classmethod
     def of(cls, graph: KnowledgeGraph, names: ChangedNames, changed_files: AbstractSet[str]) -> GraphBindings:
@@ -361,7 +365,27 @@ class GraphBindings:
             if own:
                 bound.setdefault(node.file_path, set()).update(own)
         changed = {f for f in changed_files if f.endswith(".py")}
-        return cls(_importers(recs, defs, changed), frozenset(recs), {f: frozenset(n) for f, n in bound.items()})
+        aliases = _aliases(recs, defs)  # a file binding an alias itself is not in ``bound``: it is matched, a superset
+        bound_by_file = {f: frozenset(n) for f, n in bound.items()}
+        return cls(_importers(recs, defs | aliases, changed), frozenset(recs), bound_by_file, aliases)
+
+
+def _renames(rec: PyImport) -> Iterator[tuple[str, str]]:
+    """(name, alias) of each name a from-import binds under another name."""
+    if rec.get("style") != "import":
+        yield from ((str(name), str(alias)) for name, alias in rec.get("names") or [] if alias and alias != name)
+
+
+def _aliases(recs: Mapping[str, list[PyImport]], defs: AbstractSet[str]) -> frozenset[str]:
+    """Every name a from-import binds to a changed name under another name, followed to a fixpoint: ``helper as
+    assist``, then ``assist as aid``. Any module counts, a superset of the ones that re-export a changed module."""
+    renames = {pair for rs in recs.values() for rec in rs for pair in _renames(rec)}
+    found: set[str] = set()
+    new = set(defs)
+    while new:
+        new = {alias for name, alias in renames if name in new} - found - defs
+        found |= new
+    return frozenset(found)
 
 
 def _own_bindings(node: Node, defs: AbstractSet[str], recs: dict[str, list[PyImport]]) -> AbstractSet[str]:
@@ -474,6 +498,8 @@ def files_mentioning(repo_path: Path, names: ChangedNames, candidates: Iterable[
     none for a file whose import the graph already shows rebinds."""
     if not names:
         return set()
+    if bindings is not None and bindings.aliases:
+        names = ChangedNames(names.definitions | bindings.aliases, names.modules)
     matches = _Matcher(names, bindings)
     hits: set[str] = set()
     for f in candidates:
