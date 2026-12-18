@@ -64,6 +64,15 @@ Other units of this change that it calls or that call it:
 
 NONE_FOUND = "none found"
 
+#: the contracts of the installed-package functions a unit calls, as code-intel reads them from the environment, one
+#: block per function (where it is defined, its signature, its docstring's first line, what it raises). Shown only
+#: when given: a unit that calls no package function gets nothing, not "none found".
+CONTRACTS = """The contracts of the installed package functions this unit calls (their signature, docstring and what \
+they raise):
+{contracts}
+A call that breaks a contract shown is a bug in this change: an argument the function does not take, a None it can \
+return used as a value, or an error it raises for an input this change now passes, left uncaught."""
+
 NO_CONTEXT = "Nothing outside this unit is shown: judge from the change, the unit's body and the description."
 
 #: what code-intel shows for one finding in its verification call: the caller, callee and test lines and the flags
@@ -167,13 +176,18 @@ def unit_prompt(
     callees: str | None,
     tests: str | None,
     linked: str | None,
+    contracts: str | None = None,
 ) -> str:
     """The prompt for one unit. Each graph part is one line per item, as code-intel lists them; an empty one reads
     :data:`NONE_FOUND`. Required, so no caller leaves the context out by omission: every part None is the ablation
-    without the graph (:data:`NO_CONTEXT`)."""
+    without the graph (:data:`NO_CONTEXT`). *contracts* (:data:`CONTRACTS`) follows the context when it holds any;
+    None or "" leaves the prompt as it is without it. It is optional while its builder is behind a flag; once that is
+    on by default, it becomes required like the graph parts."""
     parts = {"callers": callers, "callees": callees, "tests": tests, "linked": linked}
     shown = any(v is not None for v in parts.values())
     context = CONTEXT.format(**{k: (v or "").strip() or NONE_FOUND for k, v in parts.items()}) if shown else NO_CONTEXT
+    if contracts and contracts.strip():
+        context += "\n\n" + CONTRACTS.format(contracts=contracts.strip())
     questions = "\n".join(f"{n}. {text}" for n, (_, text) in enumerate(UNIT_QUESTIONS, 1))
     return UNIT_PROMPT.format(
         unit=unit,

@@ -78,3 +78,14 @@ def test_code_intels_context_cannot_be_left_out_by_omission():
         up.unit_prompt(**UNIT)  # pyright: ignore[reportCallIssue]
     with pytest.raises(TypeError):
         up.verify_prompt(finding="f", code="c", body="b", base_body="", diff="d")  # pyright: ignore[reportCallIssue]
+
+
+def test_package_contracts_are_shown_only_when_given_and_otherwise_change_nothing():
+    contracts = "pkg.fetch (site-packages/pkg/api.py:62)\n    def fetch(url, params=None, **kwargs)\n    raises: ValueError"
+
+    plain = up.unit_prompt(**UNIT, **GRAPH)
+    shown = up.unit_prompt(**UNIT, **GRAPH, contracts=contracts)
+
+    assert up.unit_prompt(**UNIT, **GRAPH, contracts=None) == plain == up.unit_prompt(**UNIT, **GRAPH, contracts=" ")
+    assert contracts in shown and "breaks a contract shown is a bug" in shown and "breaks a contract" not in plain
+    assert shown.index(GRAPH["callers"]) < shown.index(contracts) < shown.index("Answer each question")
