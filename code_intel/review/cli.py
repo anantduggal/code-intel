@@ -781,6 +781,26 @@ def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_
     click.echo(json.dumps(out, indent=1) if fmt == "json" else markdown(out))
 
 
+@click.command("review-findings")
+@click.option("--findings", "path", type=click.Path(dir_okay=False, path_type=Path), envvar="CODE_INTEL_REVIEW_FINDINGS",
+              default=None, help="A stored `code-intel review --format json` output, or a list of its issues "
+              "[env: CODE_INTEL_REVIEW_FINDINGS]")
+@click.option("--format", "fmt", type=click.Choice(["markdown", "json"]), default="markdown", show_default=True,
+              help="markdown for a model to answer; json (schema code-intel.review-findings/1) for a harness")
+def review_findings_command(path: Path | None, fmt: str) -> None:
+    """code-intel's own review findings for a change, numbered F1, F2, ... in the review's order, so a model reviewing
+    the change answers each one. With no file it says none were given (exit 0); a file it cannot read exits 2."""
+    from code_intel.review import stored_findings
+
+    try:
+        rows = stored_findings.numbered(stored_findings.load(path)) if path is not None else None
+    except (OSError, ValueError) as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+    out = stored_findings.as_json(rows)
+    click.echo(json.dumps(out, indent=1) if fmt == "json" else stored_findings.markdown(rows))
+
+
 def register(cli: click.Group) -> None:
     """Add ``code-intel review`` and ``code-intel setup --review`` to the main CLI.
 
@@ -789,6 +809,7 @@ def register(cli: click.Group) -> None:
     ``setup`` (code_intel/agent/setup.py) stays unaware of the review pack."""
     cli.add_command(review_command)
     cli.add_command(review_context_command)
+    cli.add_command(review_findings_command)
     setup = cli.commands.get("setup")
     if setup is not None and setup.callback is not None and not any(p.name == "review" for p in setup.params):
         _add_review_option(setup, setup.callback)
