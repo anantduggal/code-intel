@@ -8,8 +8,6 @@ Synthetic events; the file under review is shop/cart.py.
 
 from __future__ import annotations
 
-import pytest
-
 from eval.review import shown_events as se
 
 MARKER = "\n[... the runner dropped the middle of this output ...]\n"
@@ -80,12 +78,17 @@ def test_a_line_the_runner_cut_through_counts_as_shown():
     assert spans(m) == [(1, 129), (901, 1000)]
 
 
-def test_the_full_line_count_places_the_tail_across_reads_and_one_read_of_unknown_length():
-    # 300 lines of a.py, then all of b.py (700 lines, its length known only from the output's 1000)
+def test_the_full_line_count_places_a_read_of_unknown_length_only_when_it_is_the_only_read():
+    # alone, a read of unknown length is placed by the line count: all of b.py, 700 lines
+    reply, cut = runner_cut(lines(700), 128, 100)
+    m = se.manifest(draw(cmd("cat shop/b.py", reply, cut)))
+    assert (spans(m, "shop/b.py"), m["partial"], m["partial_paths"]) == ([(1, 128), (601, 700)], False, [])
+    # after 300 lines of a.py, b.py's length is not known: a stated range is only an upper bound (a.py may have
+    # ended first), so b.py's tail cannot be placed, and both files are in doubt
     reply, cut = runner_cut(lines(300) + lines(700), 128, 100)
     m = se.manifest(draw(cmd("sed -n '1,300p' shop/a.py; cat shop/b.py", reply, cut)))
-    assert (spans(m, "shop/a.py"), spans(m, "shop/b.py")) == ([(1, 128)], [(601, 700)])
-    assert (m["partial"], m["partial_paths"]) == (False, [])
+    assert (spans(m, "shop/a.py"), spans(m, "shop/b.py")) == ([(1, 128)], [])
+    assert (m["partial"], m["partial_paths"]) == (False, ["shop/a.py", "shop/b.py"])
 
 
 def test_a_runner_cut_grep_shows_its_two_ends_and_no_draw_wide_cut():
@@ -157,9 +160,8 @@ def test_a_runners_own_file_read_is_placed_by_its_numbered_lines():
 # names its own place, so a row cut through its path or number names a wrong one, or none. And a read's stated range is
 # only an upper bound: a file can end first. Positions that assume an earlier read printed its whole range credit a
 # subset of what was shown, so they are safe. A length worked out from the line count is not: it then credits lines
-# that were never shown and none that were, with no doubt. Each strict xfail is one gap; the guards pin what holds.
+# that were never shown and none that were, with no doubt. The guards pin what holds.
 
-GAP = pytest.mark.xfail(strict=True)
 ROWS = [4000 + 3 * k for k in range(600)]  # the matched lines, all past 4000: a credit below 4000 is a misread
 
 
@@ -169,7 +171,6 @@ def char_cut(output: str, head: int, tail: int) -> tuple[str, dict]:
     return h + MARKER + t, {"head": len(h), "tail": len(t), "lines": len(output.splitlines())}
 
 
-@GAP
 def test_a_tail_that_starts_inside_a_grep_rows_number_credits_no_line_by_it():
     out = "".join(f"{n}:    total = total + {n}\n" for n in ROWS)
     start = out.index("\n5500:") + 2  # the tail starts "500:", inside 5500's number
@@ -178,7 +179,6 @@ def test_a_tail_that_starts_inside_a_grep_rows_number_credits_no_line_by_it():
     assert [s for s in spans(m) if s[0] < 4000] == []
 
 
-@GAP
 def test_a_tail_that_starts_inside_a_grep_rows_path_or_number_puts_no_doubt_on_the_draw():
     out = "".join(f"shop/cart.py:{n}:    total = total + {n}\n" for n in ROWS)
     start = out.index("\nshop/cart.py:5500:") + len("\nshop/cart.py:5")  # the tail starts "500:    total"
@@ -194,7 +194,6 @@ def test_a_head_that_ends_inside_a_grep_rows_number_credits_no_line_by_it():
     assert ([s for s in spans(m) if s[0] < 4000], m["partial"]) == ([], False)
 
 
-@GAP
 def test_a_read_that_printed_less_than_its_range_leaves_the_read_of_unknown_length_in_doubt():
     # head -n 200 of a 120-line file, then all of a 400-line one: the model saw cart.py 1-8 and 301-400
     reply, cut = runner_cut(lines(120, text="a = 1") + lines(400), 128, 100)

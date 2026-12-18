@@ -393,7 +393,6 @@ def test_a_read_inside_a_command_substitution_is_not_a_line_on_the_screen(script
 # the counter on stderr.
 
 
-@GAP
 @pytest.mark.parametrize("output", ["    41\treturn sum(items)\n3\n", "41 |     x = 1\n3\n"], ids=["numbered-line", "linter-gutter"])
 def test_a_numbered_code_row_past_a_counter_is_not_a_count(output):
     assert one_command("python3 check.py | wc -l", output)["partial"] is True
