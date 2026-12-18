@@ -52,15 +52,16 @@ def test_code_with_braces_is_shown_as_it_is_and_an_empty_description_says_so():
     assert "1 | x = {'a': f'{y}'}" in prompt and "(none given)" in prompt
 
 
-def test_the_verify_prompt_asks_if_the_finding_is_wrong_at_the_commit_with_code_intels_evidence_and_a_quoted_proof():
+def test_the_verify_prompt_asks_if_the_finding_is_wrong_at_the_head_and_at_the_base_with_code_intels_evidence():
     finding = {"finding": "total returns None for an empty cart (shop/cart.py:3)", "code": "3 | return None"}
     cited = "shop/api.py:5 in checkout:  return total(items) + 1"
 
     prompt = up.verify_prompt(**finding, body=UNIT["body"], diff=UNIT["diff"], evidence=cited)
     ablation = up.verify_prompt(**finding, body=UNIT["body"], diff=UNIT["diff"], evidence=None)
 
-    answer = json.loads(re.sub(r"<[^>]*>", "", prompt.rsplit("\n", 1)[1]).replace('"yes" | "no" | "unsure"', '"no"'))
-    assert answer == {"wrong_at_this_commit": "no", "proof": ""}
+    example = prompt.split("nothing else:\n", 1)[1]
+    answer = json.loads(re.sub(r"<[^>]*>", "", example).replace('"yes" | "no" | "unsure"', '"no"'))
+    assert answer == {"wrong_at_this_commit": "no", "proof": "", "at_base": "no"}  # at the head, and paired at the base
     assert cited in prompt and "shop/cart.py:3" in prompt and up.NO_EVIDENCE in ablation and cited not in ablation
 
 
