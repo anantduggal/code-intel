@@ -101,14 +101,15 @@ def test_core_tools_have_no_output_schema(mcp):
 
 
 @pytest.mark.parametrize("tool", ["detect_changes", "diff_impact"])
-def test_a_bad_git_ref_is_bad_ref(tmp_path, monkeypatch, tool):
+def test_a_bad_git_ref_is_bad_ref_and_a_folder_with_no_repository_says_so(tmp_path, monkeypatch, tool):
     from code_intel.explorer.app import create_mcp_server
 
     monkeypatch.setenv("CODE_INTEL_TOOLS", "all")
     mcp = create_mcp_server(build_mcp_db(tmp_path))  # not a git repo: no ref resolves
-    for ref in ("no-such-branch", "--output=x.txt"):
-        is_error, data, text = _call(mcp, tool, ref=ref)
-        assert is_error and data["status"] == "bad_ref" and data["ref"] == ref and "Bad ref" in text
+    is_error, data, text = _call(mcp, tool, ref="--output=x.txt")  # refused before git sees it
+    assert is_error and data["status"] == "bad_ref" and data["ref"] == "--output=x.txt" and "Bad ref" in text
+    is_error, data, text = _call(mcp, tool, ref="no-such-branch")  # the folder, not the ref, is what is wrong
+    assert is_error and data["status"] == "no_repository" and "No git repository" in text and "Bad ref" not in text
 
 
 def test_the_schema_resource_states_the_contract(mcp):

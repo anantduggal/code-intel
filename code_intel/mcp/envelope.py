@@ -26,18 +26,20 @@ class Status(str, Enum):
     REJECTED = "rejected"  # the input was refused (e.g. a non-read-only Cypher query)
     BAD_INPUT = "bad_input"  # the input could not be run as given
     BAD_REF = "bad_ref"  # a git ref that is not a commit, branch, tag or range of them
+    NO_REPO = "no_repository"  # the server's folder is in no git repository, so no tool that reads git can answer
 
 
 def ref_error(repo_path: str, ref: str | None) -> CallToolResult | None:
     """A bad_ref error for a git ref that does not resolve (or would be read as an option), else None."""
-    from code_intel.gitref import BadRef, bad_ref_message, check_ref
+    from code_intel.gitref import BadRef, NotARepository, bad_ref_message, check_ref
 
     if ref is None:
         return None
     try:
         check_ref(repo_path, ref)
     except BadRef as exc:
-        return tool_error(Status.BAD_REF, bad_ref_message(exc).strip(), ref=ref, reason=str(exc))
+        status = Status.NO_REPO if isinstance(exc, NotARepository) else Status.BAD_REF
+        return tool_error(status, bad_ref_message(exc).strip(), ref=ref, reason=str(exc))
     return None
 
 

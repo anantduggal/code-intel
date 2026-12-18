@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.gitref import BadRef, check_ref
+from code_intel.gitref import BadRef, NotARepository, check_ref
 from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.synthesis.assembler import _git_log_commits
 from code_intel.tests.mcp_fixture import release_databases  # noqa: F401
@@ -77,6 +77,24 @@ def test_bad_refs_are_named(repo, ref):
 def test_a_range_diffs_as_before(repo):
     assert _get_changed_files(str(repo), "HEAD~1..HEAD") == ["shop/checkout.py"]
     assert _get_changed_files(str(repo), None) == ["shop/cart.py"]
+
+
+def test_a_folder_with_no_repository_is_named_never_an_unknown_ref_or_no_changes(repo, tmp_path):
+    from code_intel.gitref import bad_ref_message
+    from code_intel.mcp.tools.detect_changes import format_detect_changes
+
+    tree = tmp_path / "exported"  # a tree exported from a commit: its files, no .git
+    tree.mkdir()
+    for ref in ("HEAD", "HEAD~1..HEAD"):
+        with pytest.raises(NotARepository):
+            check_ref(str(tree), ref)
+    with pytest.raises(NotARepository):  # the working tree against HEAD: no diff to read, not an empty one
+        _get_changed_files(str(tree), None)
+    text = format_detect_changes(None, str(tree), None, "")  # type: ignore[arg-type]  # fails before the graph
+    assert text.startswith("**No git repository:**") and "No changes detected" not in text
+    with pytest.raises(BadRef) as unknown:  # in a repository, an unknown ref is still that
+        check_ref(str(repo), "no-such-branch")
+    assert not isinstance(unknown.value, NotARepository) and "Bad ref" in bad_ref_message(unknown.value)
 
 
 @pytest.mark.parametrize("tool", ["detect_changes", "diff_impact"])
