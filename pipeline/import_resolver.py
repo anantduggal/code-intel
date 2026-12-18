@@ -289,80 +289,50 @@ def _build_reexport_map(
 ) -> ReExportMap:
     """Pre-compute a map of re-exported names from __init__.py files.
 
-    Multi-pass fixed-point (up to 3 passes, matching _follow_reexport depth=3 limit).
-    Each pass resolves exports that depend on packages resolved in previous passes.
+    Each package's exports are worked out again, packages in module order, from the map so far, until a whole pass
+    changes nothing. A name re-exported along a chain of packages resolves however long the chain, and the map does not
+    depend on the order the packages are visited in: a package's exports only grow as the packages it imports from
+    resolve more names. (Packages were visited in set order, each pass reading the map it was filling, and a package
+    that had resolved one name was never visited again: what it re-exported from a package visited after it changed with
+    the hash seed.)
 
     Returns:
         {module_path: {exported_name: resolved_qualified_name}}
     """
-    # Collect all __init__.py modules
-    init_modules = {mod: fp for mod, fp in file_index.items() if fp.endswith("__init__.py")}
-
+    packages = sorted(mod for mod, fp in file_index.items() if fp.endswith("__init__.py"))
+    statements = {mod: _init_from_imports(file_index[mod], repo_path, _MODULE_PARSER) for mod in packages}
     reexport_map: ReExportMap = {}
-    unresolved_modules = set(init_modules.keys())
-
-    for _ in range(3):
-        progress = False
-        still_unresolved: set[str] = set()
-
-        for module_path in unresolved_modules:
-            file_path = init_modules[module_path]
-            exports = _parse_init_exports(
-                file_path, module_path, file_index, symbol_table, reexport_map, repo_path, _MODULE_PARSER
-            )
-            if exports:
-                if module_path in reexport_map:
-                    # Merge new exports into existing
-                    prev_count = len(reexport_map[module_path])
-                    reexport_map[module_path].update(exports)
-                    if len(reexport_map[module_path]) > prev_count:
-                        progress = True
-                else:
-                    reexport_map[module_path] = exports
-                    progress = True
-            else:
-                still_unresolved.add(module_path)
-
-        unresolved_modules = still_unresolved
-        if not progress:
-            break  # Fixed point reached
-
+    for _ in range(len(packages) + 1):  # a pass that changes the map resolves at least one more hop
+        changed = False
+        for module_path in packages:
+            exports = _init_exports(statements[module_path], symbol_table, reexport_map)
+            if exports and exports != reexport_map.get(module_path):
+                reexport_map[module_path] = exports
+                changed = True
+        if not changed:
+            break
     return reexport_map
 
 
-def _parse_init_exports(
-    file_path: str,
-    module_path: str,
-    file_index: dict[str, str],
-    symbol_table: SymbolTable,
-    existing_map: ReExportMap,
-    repo_path: Path,
-    parser: Parser,
-) -> dict[str, str] | None:
-    """Parse an __init__.py and resolve its re-exported names.
-
-    For each `from X import Y` statement, tries to resolve Y via:
+def _init_exports(
+    statements: list[tuple[str, RawImport]], symbol_table: SymbolTable, existing_map: ReExportMap
+) -> dict[str, str]:
+    """The names an __init__.py's ``from X import name [as alias]`` statements bind, each under the name the package
+    binds (the alias, if any), resolved via:
     1. Direct symbol_table lookup (module:name)
     2. Existing reexport_map lookup (for multi-hop chains)
 
-    Returns:
-        {name: qualified_name} or None if nothing resolved.
+    A later statement binding the same name wins, as it does when the package runs.
     """
     exports: dict[str, str] = {}
-    for resolved, raw in _init_from_imports(file_path, repo_path, parser):
-        for name, _alias in raw.imported_names:
-            # Try direct symbol table lookup
-            candidate = f"{resolved}:{name}"
-            target = symbol_table.get(candidate)
+    for resolved, raw in statements:
+        for name, alias in raw.imported_names:
+            target = symbol_table.get(f"{resolved}:{name}")
             if target and target.qualified_name:
-                exports[name] = target.qualified_name
-                continue
-
-            # Try multi-hop via existing map
-            if resolved in existing_map and name in existing_map[resolved]:
-                exports[name] = existing_map[resolved][name]
-
-    return exports if exports else None
+                exports[alias or name] = target.qualified_name
+            elif resolved in existing_map and name in existing_map[resolved]:
+                exports[alias or name] = existing_map[resolved][name]
+    return exports
 
 
 def _init_from_imports(file_path: str, repo_path: Path, parser: Parser) -> list[tuple[str, RawImport]]:
