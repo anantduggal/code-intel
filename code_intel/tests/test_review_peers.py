@@ -22,7 +22,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.review import peers, unit_pass
+from code_intel.review import graph_tools, peers, review_context, unit_pass
 from code_intel.review.engine import review
 from code_intel.review.unit_review import review_units
 
@@ -211,6 +211,54 @@ def test_the_review_command_shows_the_block_and_its_json_and_the_off_arm_shows_w
     assert on["stats"]["context_sections"]["files"]["shop/checkout.py"] == "peers"
     assert "peers" not in off and peers.HEADING not in off["reach"] and "context_sections" not in off["stats"]
     assert "peers" not in quiet and "reach" not in quiet  # asked only with --reach
+
+
+def test_review_context_shows_the_block_with_peers_and_by_default_shows_what_it_showed_before(shop):
+    """The answer an agent reads (its skill and setup rule run ``code-intel review-context``) carries the block too, off
+    by default as in review. Its markdown writes each row's place as every other site, so a relay keeps it."""
+    repo, base, head = shop
+
+    def run(*extra: str) -> str:
+        res = CliRunner().invoke(cli, ["review-context", f"{base}..{head}", "--repo", str(repo.path), "--no-cache", *extra])
+        assert res.exit_code == 0, res.output
+        return res.output
+
+    on, off, default = json.loads(run("--peers")), json.loads(run("--no-peers")), json.loads(run())
+    md_on, md_off = run("--format", "markdown", "--peers"), run("--format", "markdown")
+    full = json.loads(run("--all", "--peers"))
+    heading, _, rows = on["peers"].partition("\n")
+    sites = {(path, int(line)) for path, line, _ in graph_tools._SITE.findall(md_on)}  # pyright: ignore[reportPrivateUsage]
+
+    assert on["peers"].startswith(peers.HEADING) and "shop/jobs.py:2 in fill writes .thumbnail_url" in rows
+    assert "peers" not in off and _without(on, "peers", "timings") == _without(off, "timings") == _without(default, "timings")
+    assert md_on.startswith(md_off.rstrip("\n") + "\n\n## " + heading.lstrip("#").strip() + "\n") and heading not in md_on
+    assert "- (shop/jobs.py:2) in fill writes" in md_on and "also (shop/checkout.py:7) in checkout calls price" in md_on
+    assert {("shop/jobs.py", 2), ("shop/checkout.py", 7), ("tests/test_pricing.py", 5)} <= sites
+    assert "peers" not in json.loads(run("--flag", "no-such-flag", "--peers"))
+    assert review_context.answer_from(full)["peers"] == on["peers"] and "peers" not in review_context.answer_from(full, flag="x")
+
+
+def test_the_markdown_writes_each_rows_place_as_a_site_and_leaves_quoted_code_as_it_is():
+    """A sibling's lines after its call are quoted code, 8 spaces in. One that begins with a slice reads like a
+    place (``self.data[start.x:10``): rewritten, it would corrupt the code and give a relay a site the reply never
+    showed. Rows sit at most 4 spaces in: the contract head at 0, a field site at 2, an ``also`` at 4."""
+    code = "        self.data[start.x:10 + n],"
+    block = (
+        f"{peers.HEADING}- price (shop/pricing.py:1), called at shop/cart.py:9:\n"
+        f"    also shop/checkout.py:7 in checkout calls price:  total = price(\n{code}\n        tax)\n"
+        "- `.status`, which the change writes (`video.status = 'ready'`); elsewhere:\n"
+        "  - shop/jobs.py:2 in fill writes .status:  video.status = 'done'\n"
+    )
+    md = review_context.markdown({"flags": [], "omitted": {"flags": 0}, "peers": block})
+    sites = {path for path, _, _ in graph_tools._SITE.findall(md)}  # pyright: ignore[reportPrivateUsage]
+
+    assert "\n    also (shop/checkout.py:7) in checkout" in md and "\n  - (shop/jobs.py:2) in fill writes" in md
+    assert f"\n{code}\n" in md
+    assert sites == {"shop/pricing.py", "shop/checkout.py", "shop/jobs.py"}
+
+
+def _without(answer: dict[str, Any], *keys: str) -> dict[str, Any]:
+    return {k: v for k, v in answer.items() if k not in keys}
 
 
 def test_each_unit_gets_its_own_lines_peers_and_the_runner_passes_them_only_to_a_prompt_that_takes_them(shop, monkeypatch):
