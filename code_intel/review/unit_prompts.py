@@ -65,13 +65,14 @@ Other units of this change that it calls or that call it:
 NONE_FOUND = "none found"
 
 #: the contracts of the installed-package functions a unit calls, as code-intel reads them from the environment, one
-#: block per function (where it is defined, its signature, its docstring's first line, what it raises). Shown only
-#: when given: a unit that calls no package function gets nothing, not "none found".
-CONTRACTS = """The contracts of the installed package functions this unit calls (their signature, docstring and what \
-they raise):
+#: block per function (where it is defined, its signature, its docstring's first line, what it raises, a None return,
+#: a deprecation). Shown only when given: a unit that calls no package function gets nothing, not "none found".
+CONTRACTS = """The contracts of the installed package functions this unit calls, as their source states them (signature, \
+docstring, what they raise, whether they can return None, deprecation):
 {contracts}
 A call that breaks a contract shown is a bug in this change: an argument the function does not take, a None it can \
-return used as a value, or an error it raises for an input this change now passes, left uncaught."""
+return used as a value, or an error it raises for an input this change now passes, left uncaught. A deprecation alone \
+is not a bug."""
 
 NO_CONTEXT = "Nothing outside this unit is shown: judge from the change, the unit's body and the description."
 
