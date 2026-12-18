@@ -33,15 +33,17 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from code_intel.constants import BUILTIN_BLOCKLIST, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.call_tracer import import_bound_names
 from pipeline.parser import extract_file_symbols
+from pipeline.py_imports import PyImport, imported_module, module_keys, records
 
 _DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT})  # what an import or a bare call binds
 
@@ -329,6 +331,93 @@ def _called_bare(text: str, name: str, call: re.Pattern[str]) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class GraphBindings:
+    """How the previous graph says the unchanged files bind the changed definition names, as
+    pipeline/import_resolver.py and pipeline/call_tracer.py resolve them.
+
+    - ``importers``: files with an import of a changed name whose module may now resolve it differently. That is a
+      changed module, or one that re-exports from one (a star import of it, or an import of a changed name from it,
+      followed to the end of the chain). A module is matched by every dotted suffix of its path (``module_keys``), a
+      superset of the resolver's exact match under any source root, and a relative import climbing above the root
+      matches anything. ``import a.name.b`` counts wherever a changed name is a component.
+    - ``recorded``: the files the graph holds import records for. Any other file's imports are read from its text.
+    - ``bound``: the changed names each file binds itself, by a top-level def or class (tier 1) or a module-scope import
+      (tier 2, or never matched by name). A bare call of one never reaches the name-only tier, so a definition of that
+      name added or removed elsewhere cannot change it.
+    """
+
+    importers: frozenset[str] = frozenset()
+    recorded: frozenset[str] = frozenset()
+    bound: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, graph: KnowledgeGraph, names: ChangedNames, changed_files: AbstractSet[str]) -> GraphBindings:
+        defs = names.definitions - names.modules
+        recs: dict[str, list[PyImport]] = {}
+        bound: dict[str, set[str]] = {}
+        for node in graph.iter_nodes():
+            own = _own_bindings(node, defs, recs)
+            if own:
+                bound.setdefault(node.file_path, set()).update(own)
+        changed = {f for f in changed_files if f.endswith(".py")}
+        return cls(_importers(recs, defs, changed), frozenset(recs), {f: frozenset(n) for f, n in bound.items()})
+
+
+def _own_bindings(node: Node, defs: AbstractSet[str], recs: dict[str, list[PyImport]]) -> AbstractSet[str]:
+    """The changed names ``node`` binds in its own file: a top-level def or class (the call tracer's same-file index),
+    or, for a File, its module-scope imports. A Python File's import records are kept in ``recs``."""
+    if node.kind == NodeKind.FILE:
+        found = records(node) if node.file_path.endswith(".py") else []
+        if found:
+            recs[node.file_path] = found
+        return import_bound_names(node) & defs if found else frozenset()
+    if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and node.name in defs and _module_scope(node):
+        return {node.name}
+    return frozenset()
+
+
+def _import_links(recs: Mapping[str, list[PyImport]], defs: AbstractSet[str]) -> tuple[list[tuple[str, str]], ...]:
+    """(file, imported module) of each star import, of each from-import naming a changed name, and of each
+    ``import a.b`` with a changed name among its components."""
+    stars: list[tuple[str, str]] = []
+    named: list[tuple[str, str]] = []
+    components: list[tuple[str, str]] = []
+    for f, rs in recs.items():
+        for rec in rs:
+            module = imported_module(f, rec)
+            if rec.get("style") == "import":
+                if not defs.isdisjoint((rec.get("module_path") or "").split(".")):
+                    components.append((f, module))
+            elif rec.get("is_star"):
+                stars.append((f, module))
+            elif any(pair[0] in defs for pair in rec.get("names") or []):
+                named.append((f, module))
+    return stars, named, components
+
+
+def _may_name(module: str, keys: AbstractSet[str]) -> bool:
+    """Whether an imported module may be one of ``keys``; a relative import climbing above the root ("") may be any."""
+    return not module or module in keys
+
+
+def _reexport_keys(changed: set[str], links: list[tuple[str, str]]) -> set[str]:
+    """The module keys of the changed files and of every file re-exporting from them, chains followed to their end."""
+    reach = set(changed)
+    keys = {k for f in reach for k in module_keys(f)}
+    while grown := {f for f, module in links if f not in reach and _may_name(module, keys)}:
+        reach |= grown
+        keys.update(k for f in grown for k in module_keys(f))
+    return keys
+
+
+def _importers(recs: Mapping[str, list[PyImport]], defs: AbstractSet[str], changed: set[str]) -> frozenset[str]:
+    """Files importing a changed name from a changed module or a re-exporter of one (see :class:`GraphBindings`)."""
+    stars, named, components = _import_links(recs, defs)
+    keys = _reexport_keys(changed, [*stars, *named])
+    return frozenset({f for f, module in named if _may_name(module, keys)} | {f for f, _ in components})
+
+
 @dataclass
 class _Matcher:
     """Whether a file's text may resolve differently after the change.
@@ -341,14 +430,19 @@ class _Matcher:
     ``x.name`` is a typed receiver, which the type-source cascade covers. A local variable, a parameter, a comment or a
     string that only reads like the name binds nothing.
 
+    With :class:`GraphBindings` from the previous graph, an import counts only when its module may resolve the name
+    differently now, and a bare call or decorator only when the file binds the name neither by a top-level definition
+    nor by a module-scope import. A file the graph holds no import records for falls back to its text.
+
     Each test runs only when the ones before it found nothing, and each looks for one way to bind: a module stem as a
     whole identifier (``str.find``), a bare call as ``name(`` (one pattern per name, whose literal head lets the regex
     engine skip ahead; a ``\\b`` heading an alternation of every name makes it try each position of the text), a
-    decorator as ``@name``, the name inside the file's import statements, found from their few ``import`` words, and
-    last, the name after a dot whose owner those statements bind.
+    decorator as ``@name``, the name inside the file's import statements, read from the graph or found from their few
+    ``import`` words, and last, the name after a dot whose owner those statements bind.
     """
 
     names: ChangedNames
+    bindings: GraphBindings | None = None
 
     def __post_init__(self) -> None:
         defs = self.names.definitions - self.names.modules
@@ -357,29 +451,41 @@ class _Matcher:
         self.members = frozenset(defs)
         self.imported = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
         self.calls = [(name, re.compile(re.escape(name) + r"\s*\(")) for name in callable_]
-        self.decorators = re.compile(r"@[ \t]*(?:" + _alternation(callable_) + r")\b") if callable_ else None
+        self.decorators = re.compile(r"@[ \t]*(" + _alternation(callable_) + r")\b") if callable_ else None
 
-    def __call__(self, text: str) -> bool:
+    def __call__(self, text: str, path: str = "") -> bool:
+        bound = self.bindings.bound.get(path, frozenset()) if self.bindings is not None else frozenset()
         return (
             _has_identifier(text, self.stems)
-            or any(_called_bare(text, name, call) for name, call in self.calls)
-            or (self.decorators is not None and self.decorators.search(text) is not None)
-            or (self.imported is not None and any(self.imported.search(text, a, b) for a, b in _import_spans(text)))
+            or any(_called_bare(text, name, call) for name, call in self.calls if name not in bound)
+            or (self.decorators is not None and any(m.group(1) not in bound for m in self.decorators.finditer(text)))
+            or self._imports(text, path)
             or _member_of_import(text, self.members)
         )
 
+    def _imports(self, text: str, path: str) -> bool:
+        if self.bindings is not None and path in self.bindings.recorded:
+            return path in self.bindings.importers
+        return self.imported is not None and any(self.imported.search(text, a, b) for a, b in _import_spans(text))
 
-def files_mentioning(repo_path: Path, names: ChangedNames, candidates: Iterable[str]) -> set[str]:
-    """Candidate files that may resolve differently after the change (:class:`_Matcher`): one read of each."""
+
+def files_mentioning(repo_path: Path, names: ChangedNames, candidates: Iterable[str], bindings: GraphBindings | None = None) -> set[str]:
+    """Candidate files that may resolve differently after the change (:class:`_Matcher`): at most one read of each,
+    none for a file whose import the graph already shows rebinds."""
     if not names:
         return set()
-    matches = _Matcher(names)
+    matches = _Matcher(names, bindings)
     hits: set[str] = set()
     for f in candidates:
-        try:
-            text = (repo_path / f).read_text(errors="replace")
-        except OSError:
+        if not (bindings is not None and f in bindings.importers) and not _reads_as_match(matches, repo_path, f):
             continue
-        if matches(text):
-            hits.add(f)
+        hits.add(f)
     return hits
+
+
+def _reads_as_match(matches: _Matcher, repo_path: Path, path: str) -> bool:
+    try:
+        text = (repo_path / path).read_text(errors="replace")
+    except OSError:
+        return False
+    return matches(text, path)

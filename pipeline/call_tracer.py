@@ -425,24 +425,33 @@ def _package_dirs(names: Sequence[str], module_file: str) -> list[PurePosixPath]
     return [path.parents[len(names) - 2 - k] for k in range(len(names) - 1)]
 
 
+def import_bound_names(file_node: Node) -> frozenset[str]:
+    """Names the file binds at module scope by an import statement (internal or external). A bare call of one is never
+    matched by name elsewhere (tier 4), so a definition of that name added or removed in another file changes nothing
+    here (pipeline/name_cascade.py)."""
+    recs = (file_node.metadata or {}).get("py_imports") or ()
+    names = {n for rec in recs if not (rec.get("deferred") or rec.get("is_star")) for n in _bound_by_record(rec)}
+    names.discard("")
+    return frozenset(names)
+
+
+def _bound_by_record(rec: dict[str, Any]) -> list[str]:
+    """The names one import record binds: each alias or name, or ``a`` for ``import a.b.c``."""
+    pairs = rec.get("names") or []
+    if not pairs:  # ``import a.b.c`` binds ``a``
+        return [rec.get("module_path", "").split(".", 1)[0]]
+    return [pair[1] if len(pair) > 1 and pair[1] else pair[0] for pair in pairs]
+
+
 def _build_module_import_names(graph: KnowledgeGraph) -> dict[str, frozenset[str]]:
     """file_path -> names bound at module scope by an import statement (internal or external)."""
     out: dict[str, frozenset[str]] = {}
     for node in graph.iter_nodes():
         if node.kind != NodeKind.FILE or not node.metadata:
             continue
-        names: set[str] = set()
-        for rec in node.metadata.get("py_imports") or ():
-            if rec.get("deferred") or rec.get("is_star"):
-                continue
-            pairs = rec.get("names") or []
-            if not pairs:  # ``import a.b.c`` binds ``a``
-                names.add(rec.get("module_path", "").split(".", 1)[0])
-            for pair in pairs:
-                names.add(pair[1] if len(pair) > 1 and pair[1] else pair[0])
-        names.discard("")
+        names = import_bound_names(node)
         if names:
-            out[node.file_path] = frozenset(names)
+            out[node.file_path] = names
     return out
 
 
