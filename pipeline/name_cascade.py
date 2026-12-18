@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -129,7 +130,8 @@ def changed_definition_names(
 
 #: What precedes an ``import`` that starts a statement: the logical line's start (after indentation) or ``;`` or ``:``
 #: (``if TYPE_CHECKING: from m import name``), and ``from <module>`` for a from-import.
-_IMPORT_HEAD = re.compile(r"(?:^|[;:])[ \t]*(?:from[ \t]+[.\w]+[ \t]+)?$", re.MULTILINE)  # ^: a line's start too
+_GAP = r"(?:[ \t]|\\\r?\n)"  # a space, a tab or a line continuation
+_IMPORT_HEAD = re.compile(rf"(?:^|[;:]){_GAP}*(?:from{_GAP}+(?:[.\w]|\\\r?\n)+{_GAP}+)?$", re.MULTILINE)  # ^: a line's start too
 
 
 def _line_start(text: str, at: int) -> int:
@@ -197,6 +199,76 @@ def _has_identifier(text: str, names: Iterable[str]) -> bool:
     return False
 
 
+#: An identifier: a word that does not start with a digit.
+_IDENTIFIER = re.compile(r"[^\W\d]\w*")
+
+
+def _space_before(text: str, i: int) -> int:
+    """Where the whitespace (and line continuations) ending at ``i`` starts."""
+    while i > 0 and (text[i - 1].isspace() or text[i - 1] == "\\"):
+        i -= 1
+    return i
+
+
+def _owner(text: str, start: int, end: int) -> str:
+    """The identifier before the dot when the whole identifier ``text[start:end]`` is read as a member, ``owner.name``
+    (whitespace allowed around the dot); else ""."""
+    if end < len(text) and _is_word_char(text[end]):
+        return ""
+    dot = _space_before(text, start)
+    if dot == 0 or text[dot - 1] != ".":
+        return ""
+    owner_end = _space_before(text, dot - 1)
+    owner_start = owner_end
+    while owner_start > 0 and _is_word_char(text[owner_start - 1]):
+        owner_start -= 1
+    return text[owner_start:owner_end]
+
+
+def _member_after(text: str, end: int) -> str:
+    """The identifier read as a member right after ``text[:end]`` (``.name``, whitespace allowed around the dot); else
+    ""."""
+    dot = _space_after(text, end)
+    if dot >= len(text) or text[dot] != ".":
+        return ""
+    start = _space_after(text, dot + 1)
+    stop = start
+    while stop < len(text) and _is_word_char(text[stop]):
+        stop += 1
+    return text[start:stop]
+
+
+def _space_after(text: str, i: int) -> int:
+    """Where the whitespace (and line continuations) starting at ``i`` ends."""
+    while i < len(text) and (text[i].isspace() or text[i] == "\\"):
+        i += 1
+    return i
+
+
+def _found(text: str, word: str) -> Iterator[int]:
+    """Every position of ``word`` in ``text``, whole or not: one ``str.find`` scan."""
+    at = text.find(word)
+    while at >= 0:
+        yield at
+        at = text.find(word, at + 1)
+
+
+def _member_of_import(text: str, names: AbstractSet[str]) -> bool:
+    """Whether ``text`` reads one of ``names`` as a member of an identifier its import statements bind: ``api.name``
+    after ``import shop.api as api``, ``shop.api.name`` after ``import shop.api``, ``view_func=views.name``. Such a
+    module may re-export the name from a changed module, and the file's own edges go to that module, which did not
+    change. One scan per changed name or per bound identifier, whichever list is shorter."""
+    owners = {m.group() for a, b in _import_spans(text) for m in _IDENTIFIER.finditer(text, a, b)}
+    if len(names) <= len(owners):
+        return any(_owner(text, at, at + len(name)) in owners for name in names for at in _found(text, name))
+    return any(
+        _member_after(text, at + len(owner)) in names
+        for owner in owners
+        for at in _found(text, owner)
+        if at == 0 or not _is_word_char(text[at - 1])
+    )
+
+
 def _called_bare(text: str, name: str, call: re.Pattern[str]) -> bool:
     """Whether ``text`` calls ``name`` bare (``call`` matches ``name(``, whitespace allowed before the ``(``): no
     identifier character before it, and no dot (``x.name(...)`` calls an attribute)."""
@@ -211,16 +283,18 @@ class _Matcher:
     """Whether a file's text may resolve differently after the change.
 
     A module stem counts anywhere, as a whole identifier. A definition name counts only where another file can bind
-    it: an import statement (``from m import name``, ``import a.name``) or, for a name the call tracer may match by name
-    alone (tier 4: not on its builtin blocklist), a bare call or decorator (``name(...)``, ``@name``). Heritage and
-    types resolve a bare name only through the file itself or its imports (pipeline/type_names.TypeNames.resolve);
-    ``x.name`` is a typed receiver or a member of an imported module, which the edge and type-source cascades cover.
-    A local variable, a parameter, a comment or a string that only reads like the name binds nothing.
+    it: an import statement (``from m import name``, ``import a.name``); a member of an identifier the file's imports
+    bind (``api.name``: a module that may re-export the name); or, for a name the call tracer may match by name alone
+    (tier 4: not on its builtin blocklist), a bare call or decorator (``name(...)``, ``@name``). Heritage and types
+    resolve a bare name only through the file itself or its imports (pipeline/type_names.TypeNames.resolve); any other
+    ``x.name`` is a typed receiver, which the type-source cascade covers. A local variable, a parameter, a comment or a
+    string that only reads like the name binds nothing.
 
     Each test runs only when the ones before it found nothing, and each looks for one way to bind: a module stem as a
     whole identifier (``str.find``), a bare call as ``name(`` (one pattern per name, whose literal head lets the regex
     engine skip ahead; a ``\\b`` heading an alternation of every name makes it try each position of the text), a
-    decorator as ``@name``, and the name inside the file's import statements, found from their few ``import`` words.
+    decorator as ``@name``, the name inside the file's import statements, found from their few ``import`` words, and
+    last, the name after a dot whose owner those statements bind.
     """
 
     names: ChangedNames
@@ -229,6 +303,7 @@ class _Matcher:
         defs = self.names.definitions - self.names.modules
         callable_ = sorted(defs - BUILTIN_BLOCKLIST)
         self.stems = sorted(self.names.modules)
+        self.members = frozenset(defs)
         self.imported = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
         self.calls = [(name, re.compile(re.escape(name) + r"\s*\(")) for name in callable_]
         self.decorators = re.compile(r"@[ \t]*(?:" + _alternation(callable_) + r")\b") if callable_ else None
@@ -239,6 +314,7 @@ class _Matcher:
             or any(_called_bare(text, name, call) for name, call in self.calls)
             or (self.decorators is not None and self.decorators.search(text) is not None)
             or (self.imported is not None and any(self.imported.search(text, a, b) for a, b in _import_spans(text)))
+            or _member_of_import(text, self.members)
         )
 
 

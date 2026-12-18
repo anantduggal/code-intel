@@ -108,8 +108,9 @@ def test_files_mentioning_whole_identifiers(tmp_path) -> None:
 
 def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) -> None:
     """An added or removed module-scope name rebinds an import of it, and a bare call or decorator the call tracer
-    may match by name alone (not a blocklisted builtin). An attribute, a parameter, a local, a comment, a string, or a
-    bare base the file does not import (heritage resolves only the file's own names and imports) binds nothing.
+    may match by name alone (not a blocklisted builtin), and a member of a module the file imports (it may re-export
+    the name). An attribute of anything else, a parameter, a local, a comment, a string, or a bare base the file does
+    not import (heritage resolves only the file's own names and imports) binds nothing.
     A module stem counts anywhere."""
     files = {
         "attr.py": "def f(d):\n    return d.render_total(1)\n",
@@ -126,13 +127,20 @@ def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) 
         "builtin_import.py": "from shop.helpers import len\n",
         "pkg_attr.py": "import reminders\n\nreminders.send()\n",
         "stem_attr.py": "def f(shop):\n    return shop.reminders.send()\n",
+        # a member of a module the file imports, which may re-export it; not a member of a parameter
+        "module_member.py": "import shop.api as api\n\nHANDLER = api.render_total\n",
+        "from_module_member.py": "from shop import api\n\n\ndef f():\n    return api . render_total(1)\n",
+        "dotted_member.py": "import shop.api\n\nshop.api.render_total(1)\n",
+        "param_member.py": "def f(api):\n    return api.render_total(1)\n",
+        "continued_from.py": "from \\\nshop.helpers import render_total\n",
     }
     for name, text in files.items():
         (tmp_path / name).write_text(text)
     names = ChangedNames(frozenset({"render_total", "len"}), frozenset({"reminders"}))
     hits = files_mentioning(tmp_path, names, sorted(files))
     assert hits == {"bare.py", "decorated.py", "imported.py", "multiline.py", "deferred.py", "inline.py",
-                    "builtin_import.py", "pkg_attr.py", "stem_attr.py"}
+                    "builtin_import.py", "pkg_attr.py", "stem_attr.py", "module_member.py", "from_module_member.py",
+                    "dotted_member.py", "continued_from.py"}
 
 
 
