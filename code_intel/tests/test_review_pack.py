@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 
 import pytest
 
@@ -136,6 +137,55 @@ def test_skill_points_at_commands_that_exist():
     flags = {o for p in review.params for o in getattr(p, "opts", [])}
     for flag in ("--format", "--out", "--description", "--context"):
         assert flag in skill and flag in flags
+
+
+def _review_skill() -> tuple[str, str]:
+    """The review-with-code-intel skill as installed: its frontmatter and its body."""
+    from code_intel.review.install import pack_files
+
+    text = next(src for src, rel in pack_files() if rel == "skills/review-with-code-intel/SKILL.md").read_text()
+    _, front, body = text.split("---\n", 2)
+    return front, body
+
+
+def test_the_review_skill_puts_code_intels_review_context_in_front_of_the_model_when_it_loads(shop, monkeypatch):
+    """The model always has code-intel's answer: the skill runs it when it is invoked, pre-approved, before step 1,
+    so no draw starts without it, whether or not the model calls a tool. Its answer opens with the line that says so."""
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    front, body = _review_skill()
+    injected = re.search(r"^!`(code-intel review-context [^`]*)`$", body, re.MULTILINE)
+    assert injected is not None and body.index(injected.group(0)) < body.index("\n1. **")
+    assert re.search(r"^allowed-tools: Bash\(code-intel review-context \*\)$", front, re.MULTILINE)
+
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    monkeypatch.chdir(shop.path)  # the skill's command runs in the repository, as the agent's shell does
+    monkeypatch.setenv("CODE_INTEL_REVIEW_RANGE", "HEAD~1..HEAD")
+    res = CliRunner().invoke(cli, shlex.split(injected.group(1))[1:])
+
+    assert res.exit_code == 0, res.output
+    first = res.output.splitlines()[0]
+    assert first.startswith("## CODE-INTEL FLAGS: ") and not first.startswith("## CODE-INTEL FLAGS: 0 ")
+    assert "`code-intel context: MISSING`" in body and "## CODE-INTEL FLAGS:" in body
+
+
+def test_review_context_takes_its_range_from_the_environment_when_none_is_given(shop, monkeypatch):
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    args = ["review-context", "--repo", str(shop.path), "--no-cache"]
+    monkeypatch.setenv("CODE_INTEL_REVIEW_RANGE", "HEAD~1..HEAD")
+    from_env = json.loads(CliRunner().invoke(cli, args).output)
+    given = json.loads(CliRunner().invoke(cli, [*args[:1], "HEAD..HEAD", *args[1:]]).output)
+    monkeypatch.delenv("CODE_INTEL_REVIEW_RANGE")
+    unset = json.loads(CliRunner().invoke(cli, args).output)
+
+    assert [c["symbol"] for c in from_env["changed"]] == ["round_price"]
+    assert given["changed"] == [] and unset["changed"] == []  # a RANGE given wins; unset, the uncommitted changes
 
 
 # ── the optional LLM pass (a fake model; no network) ────────────────────────
