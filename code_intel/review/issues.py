@@ -53,6 +53,10 @@ _ABOUT_CHANGE = ("on a changed line", "from a changed line", "inside changed", "
 _SAME_PLACE = 2  # lines: a model claim this close to a graph issue in one file is about the same thing
 
 
+#: With :meth:`Answer.flags_last`, how many of code-intel's own findings stay among the ranked issues.
+FLAGS_KEPT = 1
+
+
 @dataclass
 class Cite:
     """One piece of an issue's evidence, and what code-intel knows of it (``fact`` empty: nothing)."""
@@ -112,6 +116,7 @@ class Answer:
     pre_existing: list[Issue] = field(default_factory=list)  # BUGS ALREADY THERE: real, not from this change
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
+    graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
@@ -140,6 +145,16 @@ class Answer:
         if error:
             self.notes.insert(0, f"UNVERIFIED: the second model family did not check these issues ({error})")
 
+    def flags_last(self, keep: int = FLAGS_KEPT) -> None:
+        """Rank code-intel's own unproven findings (:func:`is_flag`) after every model issue, in their
+        order, and keep at most *keep* of them among the ranked issues; the rest go to ``graph_flags``, a section no
+        reader ranks or scores. A proven one (a blocker with code-intel's proof) keeps its place: it is code-intel's
+        strongest evidence. The last step of a review, after stage 4 (which reorders the issues): a review with few
+        model issues then never fills its first lines with check findings."""
+        flags = [i for i in self.issues if is_flag(i)]
+        self.issues = [i for i in self.issues if not is_flag(i)] + flags[:keep]
+        self.graph_flags = flags[keep:] + self.graph_flags
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "verdict": self.verdict(),
@@ -158,6 +173,7 @@ class Answer:
             "pre_existing": [i.to_dict() for i in self.pre_existing],
             "unreachable": self.unreachable,
             "design": [d.to_dict() for d in self.design],
+            "graph_flags": [i.to_dict() for i in self.graph_flags],
         }
 
 
@@ -278,6 +294,14 @@ def from_graph(report: Report, *, with_model: bool) -> tuple[list[Issue], list[s
         else:
             notes.append(f"{f.title} ({f.path}:{f.line})" if f.line else f.title)
     return issues, notes
+
+
+def is_flag(i: Issue) -> bool:
+    """A finding of code-intel's own checks with no proof behind it: a flag, not a proven bug. Proof is structured, not
+    worded: :func:`_graph_issue` makes a finding of a :data:`PROVEN_RULES` rule a blocker and any other a major, and a
+    fix site keeps its finding's severity. One predicate, for :meth:`Answer.flags_last` and for any re-ranking that
+    measures it."""
+    return i.source == "graph" and i.severity != "blocker"
 
 
 def _graph_issue(f: Finding) -> Issue:

@@ -153,6 +153,14 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--no-graph-context", "no_graph_context", is_flag=True, default=False,
               help="With --units: each unit is its diff and body alone (no callers, callees, tests or linked units), and "
                    "no graph is built")
+@click.option("--units-only", "units_only", is_flag=True, default=False,
+              help="With --units: the unit review alone, each finding verified by its own call, as before; without it "
+                   "the units' findings join the whole-change review's drafts (deduped by place) and go through its "
+                   "grounding and cross-check. --no-graph-context implies it")
+@click.option("--flags-last", "flags_last", is_flag=True, default=False,
+              help="Rank code-intel's unproven check findings after every model issue and keep at most one of them "
+                   "among the ranked issues; the rest are listed apart, unranked (graph_flags). A proven finding keeps "
+                   "its place. Off until an A/B measures it")
 @click.option("--dump-units", "dump_units", is_flag=True, default=False,
               help="With --units: print the units as JSON (their shown spans, tokens, cut) and the skipped changes, and "
                    "call no model")
@@ -176,7 +184,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False,
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
-                   package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False) -> None:
+                   package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False,
+                   units_only: bool = False, flags_last: bool = False) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
@@ -193,6 +202,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("needs --reach or a model", param_hint="--reach-order")
     if (no_graph_context or dump_units) and not units:
         raise click.BadParameter("needs --units", param_hint="--no-graph-context / --dump-units")
+    if units_only and not units:
+        raise click.BadParameter("needs --units", param_hint="--units-only")
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
     repo_path = Path(repo).resolve()
@@ -217,33 +228,45 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
     _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
+    alone = units and (units_only or no_graph_context)  # the unit review alone; else units add to the whole-change review
     reach, block = (_reach_peers(report, reach_tokens, reach_sections, reach_order, packages, peers)
-                    if with_reach or (not no_model and not units) else (None, None))
+                    if with_reach or (not no_model and not alone) else (None, None))
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
     routed = None
     if (with_skills or time_budget is not None) and not plain and not no_model:
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
-    if units and not no_model:
+    told = Path(description).read_text() if description and description != "-" else ""
+    if alone and not no_model:
         answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
                               graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers,
-                              description=Path(description).read_text() if description and description != "-" else "")
+                              description=told)
+        if flags_last:
+            answer.flags_last()
         report.stats["total_s"] = round(time.perf_counter() - started, 1)
         report = filter_report(report, min_severity, max_findings)
         _emit(report, answer, fmt, out_path, {"context": None, "reach": None})
         _exit_on(fail_on, report, answer)
         return
+    ran = None
+    if units and not no_model:  # the units' calls first; their findings join the whole-change drafts below
+        ran = _unit_drafts(repo_path, report, backend, model=review_model, draws=draws, log=log, graph=True,
+                           packages=packages if package_contracts else None, peers=peers, description=told)
     answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                      max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
                      checks=routed.checks if routed else "",
                      template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
-                     description=Path(description).read_text() if description and description != "-" else "")
+                     description=told, extra=ran.issues if ran is not None else None)
+    if ran is not None:
+        _record_units(report, ran)
     if routed is None or _admit(report, answer, routed, started):
         checking = time.perf_counter()
         _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude")
         if not no_model and answer.checked_by:
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
+    if flags_last:
+        answer.flags_last()
     report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
     report = filter_report(report, min_severity, max_findings)
     _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
@@ -332,8 +355,9 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
-            description: str = "", graph_tools: bool = False) -> Answer:
-    """The review's answer; *backend* None: code-intel's checks alone. A model that cannot answer is an error with its
+            description: str = "", graph_tools: bool = False, extra: list[dict[str, Any]] | None = None) -> Answer:
+    """The review's answer; *backend* None: code-intel's checks alone. *extra*: the unit review's claims, added to
+    the drafts after the whole-change ones, each place once (a whole-change draft's wording first). A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes). ``graph_tools``: the codex model can call code-intel's graph while it reviews
     (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats."""
@@ -370,6 +394,13 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                    "checks alone", err=True)
         sys.exit(2)
     diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
+    if extra is not None:
+        from code_intel.review.llm import _near
+
+        added = [c for c in extra if not any(_near(c, d) for d in drafts.issues)]
+        report.stats["units_added"] = {"claims": len(extra), "added": len(added), "drafts": len(drafts.issues)}
+        drafts.issues += added
+        name += " + units"
     started = time.perf_counter()
     result = answer(report, drafts.issues, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""),
                   plain=plain, diff=diff, design=drafts.design if design and not plain else None)
@@ -406,16 +437,12 @@ def _units_dump(report: Report, *, graph: bool, repo: Path, packages: Any = None
             "skipped": [s if isinstance(s, dict) else getattr(s, "__dict__", str(s)) for s in skipped]}
 
 
-def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws: int, checker: str, graph: bool,
-                 description: str, log: Callable[[str], None], packages: Any = None, peers: bool = False) -> Answer:
-    """``--units``: one model call per unit (:mod:`code_intel.review.unit_pass`), the claims grounded as any model's
-    (without the graph: on the diff alone, as the plain control), then one verify call per finding by the other
-    family. A model that cannot answer is an error, as in a whole-change review."""
+def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws: int, log: Callable[[str], None],
+                 graph: bool, packages: Any, peers: bool, description: str) -> Any:
+    """The unit review's calls (:func:`code_intel.review.unit_pass.run`): its claims, records and calls, unverified.
+    A model that cannot answer is an error, as in a whole-change review."""
     from code_intel.review import unit_pass
-    from code_intel.review.backend import NoBackend, claude_checker, export_tree, pick, pick_agent, pick_codex
-    from code_intel.review.backend import checker as pick_checker
-    from code_intel.review.issues import answer
-    from code_intel.review.linemap import git_diff
+    from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
 
     try:
         with tempfile.TemporaryDirectory(prefix="code-intel-review-head-") as head:
@@ -433,6 +460,33 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
     except Exception as exc:  # noqa: BLE001 -- any model or network failure stops the review, loudly
         click.echo(f"Error: the unit review failed ({type(exc).__name__}: {exc})", err=True)
         sys.exit(2)
+    ran.backend = name
+    return ran
+
+
+def _record_units(report: Report, ran: Any) -> None:
+    """The unit review's stats when its findings joined the whole-change review: no verify calls of its own (the
+    whole-change cross-check checked them), and ``added`` says so."""
+    from code_intel.review import unit_pass
+
+    unit_pass.record(report, ran, [], graph=True, verify_calls=0)
+    report.stats["unit_review"]["added"] = True
+
+
+def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws: int, checker: str, graph: bool,
+                 description: str, log: Callable[[str], None], packages: Any = None, peers: bool = False) -> Answer:
+    """``--units``: one model call per unit (:mod:`code_intel.review.unit_pass`), the claims grounded as any model's
+    (without the graph: on the diff alone, as the plain control), then one verify call per finding by the other
+    family. A model that cannot answer is an error, as in a whole-change review."""
+    from code_intel.review import unit_pass
+    from code_intel.review.backend import NoBackend, claude_checker
+    from code_intel.review.backend import checker as pick_checker
+    from code_intel.review.issues import answer
+    from code_intel.review.linemap import git_diff
+
+    ran = _unit_drafts(repo, report, backend, model=model, draws=draws, log=log, graph=graph, packages=packages, peers=peers,
+                       description=description)
+    name = ran.backend
     diff = None if graph else git_diff(repo, report.base_sha, report.head_sha)
     result = answer(report, ran.issues, model=f"{model} via {name} (units" + ("" if graph else ", no graph context") + ")",
                     plain=not graph, diff=diff)

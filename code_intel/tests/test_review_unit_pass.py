@@ -165,7 +165,8 @@ def test_a_finding_the_verify_call_says_the_base_already_had_is_listed_apart_as_
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
     monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
     res = CliRunner().invoke(
-        cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--units", "--draws", "1", "--format", "json"]
+        cli,
+        ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--units", "--units-only", "--draws", "1", "--format", "json"],
     )
     assert res.exit_code == 0, res.stderr
     data = json.loads(res.stdout)
@@ -186,7 +187,8 @@ def test_the_review_command_runs_units_verifies_and_records_each(shop, units, mo
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
     monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
     res = CliRunner().invoke(
-        cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--units", "--draws", "1", "--format", "json"]
+        cli,
+        ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--units", "--units-only", "--draws", "1", "--format", "json"],
     )
     assert res.exit_code == 0, res.stderr
     data = json.loads(res.stdout)

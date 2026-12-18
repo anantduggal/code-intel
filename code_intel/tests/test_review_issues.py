@@ -1056,3 +1056,87 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
     assert "You cannot write files" not in on["prompt"]  # another python first on PATH, so the note names the path
     backend.codex_review_complete(tmp_path, note=False)("my own prompt", "m")  # a prompt of the user's own
     assert seen[-1]["prompt"] == "my own prompt" + backend.CODEX_EXEC_PATHS.format(bin=str(bin_dir))
+
+
+# --- unit review ADDS to the whole-change review; code-intel's unproven flags rank last -------------------------------
+# --units used to replace the whole-change review with one call per unit; now the units' claims join the whole-change
+# drafts, each place once (the whole-change wording first), and go through the same grounding and cross-check.
+# --units-only (and --no-graph-context) keep the unit review alone. --flags-last ranks code-intel's unproven check
+# findings after every model issue and keeps one of them among the ranked issues; the rest are listed apart.
+
+
+def _two_reviewers(monkeypatch, whole: list[dict[str, Any]], units: list[dict[str, Any]]) -> dict[str, int]:
+    """A fake model that answers the whole-change prompt (it has a "## Diff" section) with *whole* and each unit's
+    prompt with *units*; counts each kind of call."""
+    asked = {"whole": 0, "unit": 0}
+
+    def complete(prompt: str, _model: str) -> str:
+        kind = "whole" if "## Diff" in prompt else "unit"
+        asked[kind] += 1
+        found = whole if kind == "whole" else units
+        return json.dumps({"verdict": "bug" if found else "no bug", "issues": found})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    return asked
+
+
+def test_units_add_their_findings_to_the_whole_change_review(shop, model, monkeypatch):
+    near = ON_CHANGE | {"line": 2, "what": "A unit's wording of the same place."}  # within NEAR_LINES: one place
+    asked = _two_reviewers(monkeypatch, [ON_CHANGE], [CALLER, near])
+    code, out, err = run(shop, "--units", "--draws", "1", "--format", "json")
+    assert code == 0, err
+    data = json.loads(out)
+    assert asked["whole"] == 1 and asked["unit"] >= 1  # both reviews ran
+    assert {(i["path"], i["line"]) for i in data["issues"]} == {("shop/cart.py", 3), ("shop/api.py", 5)}
+    assert not any("A unit's wording" in i["what"] for i in data["issues"])  # the shared place keeps the whole-change wording
+    assert data["stats"]["units_added"] == {"claims": 2, "added": 1, "drafts": 1}
+    assert data["stats"]["unit_review"]["added"] is True and data["stats"]["unit_review"]["verify_calls"] == 0
+    assert model["checks"] and data["model"].endswith("+ units")  # one cross-check over all of them
+
+
+def test_units_only_keeps_the_unit_review_alone(shop, model, monkeypatch):
+    asked = _two_reviewers(monkeypatch, [ON_CHANGE], [CALLER])
+    monkeypatch.setattr(backend, "checker", lambda _name: None)
+    monkeypatch.setattr(backend, "claude_checker", lambda _name: None)
+    code, out, err = run(shop, "--units", "--units-only", "--checker", "none", "--draws", "1", "--format", "json")
+    assert code == 0, err
+    assert asked["whole"] == 0 and "units_added" not in json.loads(out)["stats"]
+
+
+def _graph(line: int, proven: bool = False) -> Issue:
+    why = (
+        "proved by code-intel: an import of a removed name"
+        if proven
+        else "code-intel rule new-dead-code; its precision is not measured yet"
+    )
+    return Issue("blocker" if proven else "major", "shop/cart.py", line, f"flag at {line}", [], "", "", "graph", why)
+
+
+def test_flags_last_ranks_unproven_flags_after_model_issues_and_keeps_one():
+    model_minor, model_major = Issue("minor", "shop/api.py", 5, "a model issue"), Issue("major", "shop/api.py", 9, "another")
+    answer = Answer(issues=[_graph(1), model_minor, _graph(2, proven=True), _graph(3), model_major])
+    answer.flags_last()
+    assert [i.what for i in answer.issues] == ["a model issue", "flag at 2", "another", "flag at 1"]  # proven keeps its place
+    assert [i.what for i in answer.graph_flags] == ["flag at 3"]
+    assert answer.to_dict()["graph_flags"][0]["line"] == 3
+    assert "CODE-INTEL FLAGS" in render_answer(Report("a", "b", "a" * 40, "b" * 40), answer)
+    assert "**Code-intel flags**" in render_answer_markdown(Report("a", "b", "a" * 40, "b" * 40), answer)
+
+
+def test_a_proven_rule_stays_in_place_under_flags_last_and_an_unproven_one_is_a_flag():
+    """Ties is_flag to _graph_issue: if a proven rule stopped being a blocker, it would sink below the model's issues."""
+    from code_intel.review.issues import PROVEN_RULES, _graph_issue, is_flag
+    from code_intel.review.model import Finding
+
+    proven = _graph_issue(Finding(next(iter(PROVEN_RULES)), "error", 0.9, "a proven break", "", "shop/api.py", 1))
+    unproven = _graph_issue(Finding("new-dead-code", "warning", 0.5, "never called", "", "shop/cart.py", 2))
+    assert not is_flag(proven) and is_flag(unproven)
+    answer = Answer(issues=[unproven, proven, Issue("minor", "shop/api.py", 5, "a model issue")])
+    answer.flags_last()
+    assert [i.what for i in answer.issues] == ["a proven break", "a model issue", "never called"]
+
+
+def test_without_flags_last_the_ranking_is_unchanged(shop, model):
+    model["issues"] = [CALLER]
+    data = json.loads(run(shop, "--format", "json")[1])
+    assert data["graph_flags"] == []
