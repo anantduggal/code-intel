@@ -27,6 +27,7 @@ With Codex's events (``CODE_INTEL_CODEX_EVENTS``), ``read`` says whether the mod
 the file its own command segment names (``a && b``, ``a; b``), by the command word of a pipe's first stage (``sed -n
 A,Bp``, ``head -n N``, ``cat``/``nl`` for the whole file; ``rg cat x.py`` prints nothing of x.py), through its later
 stages (``| cat`` passes what came in, ``| head -n N`` keeps its first N lines, ``| sed -n A,Bp`` its lines A to B).
+A segment whose output goes to a file (``> f``, ``>> f``) prints nothing.
 With the event's output: a print that failed (a nonzero exit and no output, or "No such file" for that path) does not
 count, nor do lines Codex cut from a long output before the model saw it (:data:`CODEX_CUT`). An event with no output
 recorded counts as seen.
@@ -80,6 +81,7 @@ _NUMBERED = re.compile(r"(?:^|[\s'\"(])(?:nl|cat\s+-\w*n)(?=\s)")  # a print tha
 _SEGMENTS = re.compile(r"&&|\|\||;|\n")
 _SHELL = re.compile(r"^\s*(?:\S*/)?(?:ba|z)?sh\s+-\w*c\s+")  # bash -lc '...', /bin/zsh -lc "..."
 _SINKS = ("cat", "nl", "less", "more", "tee")  # a pipe stage that passes what came in through
+_STDOUT_TO_FILE = re.compile(r"(?:^|[\s;])[1&]?>>?(?!&)")  # ``> f``, ``>> f``, ``1> f``, ``&> f``; not ``2> f``, ``>&2``
 _DIFF_ONLY = re.compile(r"^not on the change \(diff only\): .* \(([^()]+):(\d+)\)$")
 #: Codex's cut of a long command output before the model sees it: past MAX lines or bytes, only a head and a tail
 #: (each at most half the lines and half the bytes). The policy has changed between Codex versions: an approximation.
@@ -151,14 +153,17 @@ def _unit_stage(units: dict[str, dict[str, Any]], uid: Any, span: Span, near: in
     return "unit-other-line" if unit.get("issues") else "unit-no-bug"
 
 
-def _grounded_away(answer: dict[str, Any], span: Span, near: int) -> bool:
+def _grounded_away(answer: dict[str, Any], units: dict[str, dict[str, Any]], span: Span, near: int) -> bool:
     """Whether grounding dropped every claim at *span*: its gate records say so, or, with none at *span* (the no-graph
-    arm writes none), a "not on the change (diff only)" note at *span* does."""
+    arm writes none), a "not on the change (diff only)" note at each place a unit raised at *span* does (that arm
+    drops claims one by one: a claim it kept there goes on)."""
     gated = [i for i in (answer.get("stats") or {}).get("pre_gate_issues") or [] if at(i, span, near)]
     if gated:
         return not any(i.get("gate") == "kept" for i in gated)
-    noted = (_DIFF_ONLY.match(str(note)) for note in answer.get("notes") or [])
-    return any(m is not None and at({"path": m[1], "line": int(m[2])}, span, near) for m in noted)
+    noted = [m for note in answer.get("notes") or [] if (m := _DIFF_ONLY.match(str(note)))]
+    raised = [i for u in units.values() for i in u.get("issues") or [] if at(i, span, near)]
+    places = [(str(m[1]), int(m[2])) for m in noted]
+    return bool(raised) and all(any(at(i, (p, n, n), 0) for p, n in places) for i in raised)
 
 
 def first_loss(answer: dict[str, Any], units: dict[str, dict[str, Any]], uid: Any, span: Span, *, near: int, top: int) -> str:
@@ -167,7 +172,7 @@ def first_loss(answer: dict[str, Any], units: dict[str, dict[str, Any]], uid: An
     stage = _unit_stage(units, uid, span, near)
     if stage is not None:
         return stage
-    if _grounded_away(answer, span, near):
+    if _grounded_away(answer, units, span, near):
         return "grounding"
     checked = [v for v in verify_records(answer, units) if at(v, span, near)]
     if checked and not any(v.get("kept") for v in checked):
@@ -257,8 +262,8 @@ def prints(command: str, path: str) -> list[tuple[int, int]]:
     out: list[tuple[int, int]] = []
     for segment in _SEGMENTS.split(command):
         first, *rest = segment.split("|")
-        if not names(first, path):
-            continue
+        if not names(first, path) or _STDOUT_TO_FILE.search(segment):
+            continue  # another file's, or its output went to a file: the model saw none of it
         ranges = _ranges(first)
         for stage in rest:
             ranges = _through(stage, ranges)
@@ -271,7 +276,7 @@ def _failed(ran: Ran, path: str) -> bool:
     if ran.exit_code in (None, 0):
         return False
     out = ran.output or ""
-    return not out.strip() or re.search(rf"{re.escape(path)}: No such file", out) is not None
+    return not out.strip() or re.search(rf"(?:^|[\s/:'\"]){re.escape(path)}: No such file", out) is not None
 
 
 def _kept(lines: Sequence[str], max_lines: int, max_bytes: int) -> int:
