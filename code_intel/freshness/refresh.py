@@ -576,13 +576,14 @@ def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[st
 
 
 def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]:
-    """Files whose imports or calls targeted a removed symbol (one level, per D-03): they must be re-resolved."""
+    """Files whose imports, calls or value references targeted a removed symbol (one level, per D-03): they must be
+    re-resolved."""
     removed_symbol_ids = {nid for nid in removed_node_ids if not nid.endswith(":File")}
     if not removed_symbol_ids:
         return set()
     files: set[str] = set()
     for edge in graph.iter_edges():
-        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS) and edge.target_id in removed_symbol_ids:
+        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
             if source:
                 files.add(source.file_path)

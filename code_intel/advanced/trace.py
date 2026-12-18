@@ -57,6 +57,17 @@ TRACE_EDGE_TYPES = ("CALLS", "IMPORTS", "EXTENDS", "IMPLEMENTS", "USES_TYPE", "R
                     "ROUTES_TO")
 
 
+def _call_via(etype: str, meta: str | None) -> str:
+    """How a trace names a hop along an edge: a CALLS edge of the ``override_dispatch`` tier is a dispatch hop, one of
+    the ``constructor_init`` tier (a constructed class to the ``__init__`` it runs) a constructor hop; any other edge,
+    its type."""
+    if etype != "CALLS" or not meta:
+        return etype
+    if '"override_dispatch"' in meta:
+        return _DISPATCH
+    return _CONSTRUCTS if '"constructor_init"' in meta else etype
+
+
 @dataclass(frozen=True)
 class EdgeInfo:
     type: str
@@ -140,7 +151,7 @@ def _expand(
     out: list[tuple[str, str, EdgeInfo]] = []
     for src, dst, etype, conf, meta, far_kind in rows:
         kinds[dst if forward else src] = far_kind or ""
-        via = _DISPATCH if etype == "CALLS" and meta and '"override_dispatch"' in meta else etype
+        via = _call_via(etype, meta)
         out.append((src, dst, EdgeInfo(via, 1.0 if conf is None else float(conf), edge_line(meta))))
 
     # A method reaches the same-named methods of its class's direct subclasses (dynamic dispatch).
