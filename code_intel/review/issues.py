@@ -304,6 +304,15 @@ def is_flag(i: Issue) -> bool:
     return i.source == "graph" and i.severity != "blocker"
 
 
+def check_issues(report: Report) -> list[Issue]:
+    """Each of code-intel's check findings on a changed line (:func:`code_intel.review.facts.on_changed_lines`) as an
+    issue, as the review would raise it: the review JSON's ``check_issues`` with ``CODE_INTEL_REVIEW_CHECK_FACTS=1``,
+    whether or not it ranked among the issues (``--flags-last`` keeps one unproven check there)."""
+    from code_intel.review.facts import on_changed_lines
+
+    return [_graph_issue(f) for f in on_changed_lines(report.context, report.findings)]
+
+
 def _graph_issue(f: Finding) -> Issue:
     proof = PROVEN_RULES.get(f.rule)
     cites = [Cite("check", e.note, e.path, e.line, fact=e.fact or f.rule) for e in f.evidence[:4]]

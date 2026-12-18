@@ -16,6 +16,10 @@ analysis is in ADR 0097). So the review hands the model the places to open, and 
   changelog, a guide) that names a changed symbol, and the docstring of each changed public function or class, read
   at the base: the intent the change is judged against, for design as well as bugs. They are their own block
   section with their own cap, so they never displace a caller.
+- ``check`` (only with ``CODE_INTEL_REVIEW_CHECK_FACTS=1``, :func:`check_facts`): a finding of code-intel's own checks
+  anchored on a line the change added or removed, with that line's code (a removed line's from the base). Without the
+  switch such a finding reaches the model only as a flag; with it, it is also a fact the model sees with the others,
+  right after the proofs.
 
 An id names its place (``caller:shop/api.py:5``, ``test:tests/test_cart.py::test_total``, ``result:shop.cart.total``),
 so the same change gives the same ids on every run and the grounding can check a cited id exists. ``proof`` is what
@@ -24,6 +28,7 @@ lets an issue be a blocker.
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
@@ -37,7 +42,7 @@ from code_intel.review.checks import Context, Index, class_id_of, is_test_path, 
 from code_intel.review.model import ChangedSymbol, Finding, Report, unseen_note
 from code_intel.review.snapshot import git
 
-KINDS = ("caller", "callee", "test", "history", "doc")
+KINDS = ("caller", "callee", "test", "history", "doc", "check")
 MAX_CALLERS = 15  # per changed symbol: the review recipe opens the 15 nearest and says how many it did not
 MAX_TESTS = 5  # per changed symbol, closest first
 BLOCK_CAP = 40  # entries in a prompt's evidence block: more is context the model reads instead of the change
@@ -46,6 +51,12 @@ CODE_BUDGET = 12_000  # total graph characters, including citations and instruct
 SNIPPET_LINES = 8  # either side of a call: enough to see what the caller does with the result
 DOC_ENTRIES = 5  # passages in the block's docs section: the stated intent, not a second reading list
 DOC_BUDGET = 4_000  # characters of passages, apart from the code budget, so docs never push a caller out
+
+
+def check_facts_on() -> bool:
+    """``CODE_INTEL_REVIEW_CHECK_FACTS=1``: every check finding on a changed line is also a fact (:func:`check_facts`)
+    and an issue the review JSON stores (``check_issues``). Off by default."""
+    return os.environ.get("CODE_INTEL_REVIEW_CHECK_FACTS") == "1"
 
 
 @dataclass(frozen=True)
@@ -156,8 +167,12 @@ def merge(facts: list[Fact], more: list[Fact]) -> list[Fact]:
     return list({f.id: f for f in [*facts, *more]}.values())
 
 
+_KIND_TIER = {"check": (0, 1, 0), "history": (3, 0, 0)}  # a fact with no route that is not a caller: the rest are 5
+
+
 def _tier(f: Fact) -> tuple[int, int, int]:
-    """A definition outside the diff needs context even when it lives in the changed file."""
+    """A definition outside the diff needs context even when it lives in the changed file. A check on a changed line
+    comes right after the proofs."""
     if f.proof:
         return 0, 0, 0
     if f.route:
@@ -170,7 +185,7 @@ def _tier(f: Fact) -> tuple[int, int, int]:
         return (2 if effect <= 2 else 5), depth, effect
     if f.kind == "caller":
         return (4 if ", 2 hops" in f.fact else 1), 0, 0
-    return (3 if f.kind == "history" else 5), 0, 0
+    return _KIND_TIER.get(f.kind, (5, 0, 0))
 
 
 def _block_order(facts: list[Fact]) -> list[Fact]:
@@ -441,3 +456,45 @@ def as_lines(facts: list[Fact]) -> list[str]:
         text = f.route.describe(f.path) if f.route else f.text
         rows.append(f"[{f.id}] {f.fact}" + (" (PROOF)" if f.proof else "") + (f": {text}" if text else ""))
     return rows
+
+
+def on_changed_lines(ctx: Context | None, findings: list[Finding]) -> list[Finding]:
+    """code-intel's own check findings (source ``graph``) anchored on a line the change added (a head line) or
+    removed (side LEFT, a base line), in the order given."""
+    if ctx is None:
+        return []
+    out = []
+    for f in findings:
+        lines = (ctx.removed_by_file if f.side == "LEFT" else ctx.added_by_file).get(f.path, set())
+        if f.source == "graph" and f.line in lines:
+            out.append(f)
+    return out
+
+
+def check_facts(ctx: Context | None, findings: list[Finding]) -> list[Fact]:
+    """Each check finding on a changed line (:func:`on_changed_lines`) as a ``check`` fact: its rule and title, the
+    code of its line, and (for a removed line) the base's lines around it, since the head's numbers name other code.
+    A proven rule's finding is a proof."""
+    from code_intel.review.issues import PROVEN_RULES  # issues builds on this module
+
+    out: dict[str, Fact] = {}
+    for f in on_changed_lines(ctx, findings):
+        assert ctx is not None and f.line is not None
+        base = f.side == "LEFT"
+        lines = (ctx.base if base else ctx.head).lines(f.path)
+        near = range(max(1, f.line - SNIPPET_LINES), min(len(lines), f.line + SNIPPET_LINES) + 1)
+        text = lines[f.line - 1].strip()[:200] if f.line <= len(lines) else ""
+        where = " (a line the change removed, base numbering)" if base else ""
+        fact = Fact(
+            f"check:{f.rule}:{f.path}:{f.line}" + (":base" if base else ""),
+            "check",
+            f.symbol or f.path,
+            f.path,
+            f.line,
+            text,
+            f"code-intel's {f.rule} check{where}: {f.title}",
+            proof=f.rule in PROVEN_RULES,
+            passage=tuple((n, lines[n - 1]) for n in near) if base else (),
+        )
+        out.setdefault(fact.id, fact)
+    return list(out.values())
