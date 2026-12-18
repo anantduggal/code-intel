@@ -306,11 +306,11 @@ def _units_answer(fail: Callable[[str], str | None]) -> Callable[[str, str], str
     return complete
 
 
-def _units_review(repo: GitRepo, complete: Callable[[str, str], str], monkeypatch) -> Any:
+def _units_review(repo: GitRepo, complete: Callable[[str, str], str], monkeypatch, *extra: str) -> Any:
     monkeypatch.setattr(unit_pass, "_wait", lambda _s: None)
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
     return CliRunner().invoke(
-        cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--units", "--checker", "none", "--format", "json"]
+        cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--units", "--checker", "none", "--format", "json", *extra]
     )
 
 
@@ -328,12 +328,25 @@ def test_a_unit_with_no_answer_is_left_out_and_the_review_still_prints(git_repo,
     assert any(n.startswith("UNIT REVIEW: 1 unit(s) left out") for n in data["notes"])
 
 
-def test_when_every_unit_fails_the_review_stops_with_the_reason(git_repo, monkeypatch):
-    """Nothing reviewed is never a clean pass: with no unit answered, the review stops (exit 2), saying why."""
+def test_when_every_unit_fails_the_unit_review_alone_stops_with_the_reason(git_repo, monkeypatch):
+    """Nothing reviewed is never a clean pass: with --units-only and no unit answered, the review stops (exit 2)."""
     repo = _shop(git_repo("shop"))
-    res = _units_review(repo, _units_answer(lambda _p: "the model went away"), monkeypatch)
+    res = _units_review(repo, _units_answer(lambda _p: "the model went away"), monkeypatch, "--units-only")
     assert res.exit_code == 2 and res.stdout.strip() == ""
     assert "the unit review failed (RuntimeError: every unit failed; the first: the call for the unit" in res.stderr
+
+
+def test_when_every_unit_fails_the_whole_change_review_stands_alone(git_repo, monkeypatch):
+    """With --units the whole-change review covers the change by itself: a unit review that answered nothing is a
+    note, and the review prints what the whole-change draws found."""
+    repo = _shop(git_repo("shop"))
+    res = _units_review(repo, _units_answer(lambda _p: "the model went away"), monkeypatch)
+    assert res.exit_code == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert ("shop/m.py", 1) in [(i["path"], i["line"]) for i in data["issues"]]
+    assert "every unit failed" in data["stats"]["unit_review"]["error"] and data["stats"]["units_added"]["claims"] == 0
+    assert any(n.startswith("UNIT REVIEW FAILED: no unit's claims are added") for n in data["notes"])
+    assert not data["model"].endswith("+ units")
 
 
 @pytest.mark.parametrize(

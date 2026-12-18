@@ -233,6 +233,7 @@ class UnitRun:
     seconds: float = 0.0
     workers: int = 1  # unit calls in flight at once
     backend: str = ""  # the backend that answered (the CLI sets it)
+    error: str = ""  # why the unit review as a whole answered nothing, when the whole-change review went on without it
 
 
 @dataclass
@@ -600,3 +601,5 @@ def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], 
         "seconds": round(run_.seconds, 3),
         "workers": run_.workers,
     }
+    if run_.error:
+        report.stats["unit_review"]["error"] = run_.error
