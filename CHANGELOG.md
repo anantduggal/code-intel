@@ -32,20 +32,22 @@
   review without code-intel, the control for an evaluation. Two inputs are opt-in. `--docs-context` adds the
   project's own docs, and DESIGN NOTES. `--skills` adds short checklists for the kinds of code the change touches.
   See decisions 0097 and 0098.
-- **Unit review, `code-intel review --units`.** The model reads one changed unit at a time: a changed or removed
-  function or method, a class body's own lines, or a file's module-level lines. The units are cut from the diff and
-  both sides' syntax trees. Each unit shows its diff and its whole new body. Within a 6,000-token budget it also
-  shows the changed units one call away, its callers (with how they use the result), its callees and the tests that
-  reach it, and it names what a cap leaves out. An `@overload` stub folds into its implementation, and defs that
-  share a name are paired through the diff, so an implementation that is still there never reads as removed. Each
-  finding then gets one verify call by the other model family. It is dropped only when that call says it is wrong
-  and quotes code the checker was shown. `--dump-units` prints the units and calls no model. `--no-graph-context`
-  is the control without the graph.
+- **Unit review, `code-intel review --units`.** It adds a review of one changed unit at a time to the review of the
+  whole change: a changed or removed function or method, a class body's own lines, or a file's module-level lines.
+  The units are cut from the diff and both sides' syntax trees. Each unit shows its diff and its whole new body.
+  Within a 6,000-token budget it also shows the changed units one call away, its callers (with how they use the
+  result), its callees and the tests that reach it, and it names what a cap leaves out. An `@overload` stub folds
+  into its implementation, and defs that share a name are paired through the diff, so an implementation that is
+  still there never reads as removed. The units' findings join the whole-change review's drafts, each place once,
+  and go through its grounding and cross-check. `--units-only` reviews the units alone. Each finding then gets one
+  verify call by the other model family, and is dropped only when that call says it is wrong and quotes code the
+  checker was shown. `--dump-units` prints the units and calls no model. `--no-graph-context` is the control
+  without the graph.
 - **Another reviewer's findings, checked: `code-intel review --verify FILE`.** It reads any reviewer's JSON
   findings and runs the review's last two stages on them. Grounding drops a finding the graph contradicts, with the
   reason. Then the model family that did not write a finding checks it. That check flags a finding as disputed,
   pre-existing or unreachable, but never drops it.
-- **Four review inputs, off until measured.** They are built but off by default, because no one has measured yet
+- **Five review switches, off until measured.** They are built but off by default, because no one has measured yet
   whether they catch more real bugs or only add wrong comments:
   - `--peers`: what the changed lines rely on outside the diff, that is, the contracts of the functions they call,
     other calls of those functions, and other code that uses the same fields;
@@ -55,7 +57,9 @@
     from where it bites;
   - `CODE_INTEL_REVIEW_CHECK_FACTS=1`: each of code-intel's own check findings on an added or removed line is
     also a fact in the evidence block, right after the proofs, and an issue in the review JSON's `check_issues`,
-    whatever its rank. `stats.check_facts` counts them.
+    whatever its rank. `stats.check_facts` counts them;
+  - `--flags-last`: code-intel's unproven check findings rank after every model issue. At most one stays among the
+    ranked issues, and the rest are listed apart, unranked (`graph_flags`).
 - **Always-fresh graphs.** Every build publishes a new graph revision atomically, keeps the three newest, and
   leaves the last one current when it fails. Running servers switch to a new revision on their next request.
   `code-intel status` reports how far the graph is behind HEAD and the commit-to-queryable times, and exits 4 when
